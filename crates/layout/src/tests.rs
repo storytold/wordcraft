@@ -9,6 +9,7 @@ mod balanced_tail;
 mod bidi;
 mod budget;
 mod cell_floats;
+mod cell_para_shading;
 mod combining_marks;
 mod complex;
 mod float_top;
@@ -22,13 +23,17 @@ pub(crate) mod linear;
 mod missing_glyphs;
 mod nbsp;
 mod nested_cant_split;
+mod nested_table;
 mod numeral;
 mod pages;
+mod picture_glue;
+mod picture_glue_touching;
 mod styleref;
 mod table_contact;
 mod table_first_line;
 mod textbox;
 mod times_twin_fallback;
+mod tracked_effects;
 mod vertical;
 
 const WRAP_TEST_FONT: &str = "Source Sans 3";
@@ -38,11 +43,17 @@ fn lay(doc: &Document) -> DocLayout {
     layout(doc, &mut c, &LayoutOptions::default())
 }
 
-/// These pagination fixtures test physical boundaries, not the host's Aptos substitution.
+/// Sets the document's default font to the fixed test font: for fixtures whose widths were calibrated
+/// before Inter became the default document font.
+pub(super) fn in_wrap_test_font(doc: &mut Document) {
+    Arc::make_mut(&mut doc.styles).default_chr.font = Some(WRAP_TEST_FONT.into());
+}
+
+/// These pagination fixtures test physical boundaries, not the default font's widths.
 /// Keep their explicit spacing local; ordinary document/layout defaults remain unchanged.
 pub(super) fn pagination_fixture_document(text: &str) -> Document {
     let mut doc = Document::from_text(text);
-    Arc::make_mut(&mut doc.styles).default_chr.font = Some(WRAP_TEST_FONT.into());
+    in_wrap_test_font(&mut doc);
     Arc::make_mut(&mut doc.styles).default_chr.size = Some(12.0);
     for block in &mut doc.body {
         if let Block::Para(para) = Arc::make_mut(block) {
@@ -243,7 +254,7 @@ enum SpacingLocation {
 
 fn legacy_table_gap(mode: u32, allow: bool, location: SpacingLocation) -> f32 {
     let mut d = Document::new();
-    d.settings.compat_mode = mode;
+    d.settings.compat_mode = Some(mode);
     d.settings.allow_space_of_same_style_in_table = allow;
     let chr = wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(12.0), ..Default::default() };
     let mut a = wordcraft_doc::Paragraph::with_text("Alpha probe", chr.clone());
@@ -283,6 +294,118 @@ fn legacy_table_gap(mode: u32, allow: bool, location: SpacingLocation) -> f32 {
         .collect();
     assert_eq!(baselines.len(), 2);
     baselines[1] - baselines[0] - 24.0
+}
+
+/// #3407: an older-mode table without `w:tblInd`, as in the report, isn't moved out, neither by
+/// the first cell's own left margin (`w:tcMar`) nor by the table's default (`w:tblCellMar`): with
+/// a table margin of 1pt and cells of 7.2pt, the text starts 7.2pt in, as in Word 2013 mode.
+#[test]
+fn legacy_table_outdent_ignores_the_first_cells_own_margin() {
+    let text_x = |mode: u32| {
+        let mut d = Document::new();
+        d.settings.compat_mode = Some(mode);
+        let mut table = Table::new(1, 2, 400.0);
+        table.props.style = None;
+        table.props.cell_margins = Some([0.0, 1.0, 0.0, 0.0]);
+        for c in &mut table.rows[0].cells {
+            c.props.margins = Some([3.6, 7.2, 3.6, 7.2]);
+            c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Alpha", Default::default()))];
+        }
+        d.body = vec![Arc::new(Block::Table(table))];
+        let l = lay(&d);
+        let x = l.pages[0].items.iter().find_map(|i| match i {
+            Placed::Lines { para, x, .. } => Some(x + para.lines[0].cl_left(para.lines[0].c0).unwrap_or(0.0)),
+            _ => None,
+        });
+        x.unwrap() - d.last_section.margin_left
+    };
+    assert!((text_x(14) - 7.2).abs() < 0.01, "older mode: {}", text_x(14));
+    // Word 2013 mode doesn't move the table out: the text is in by the cell's margin alone.
+    assert!((text_x(15) - 7.2).abs() < 0.01, "Word 2013 mode: {}", text_x(15));
+}
+
+/// #3407, as measured in Word (compatibility mode 12, a .docx without `settings.xml`): with an
+/// explicit `w:tblInd` an older-mode table moves out by the first cell's own left margin
+/// (`w:tcMar`), so its text lines up with the body text whatever the table's default margin
+/// (`w:tblCellMar`); without `w:tblInd` it doesn't move out at all, and the text is in by the
+/// cell's margin. Word 2013 mode never moves the table out.
+#[test]
+fn legacy_table_outdent_depends_on_an_explicit_indent() {
+    let text_x = |mode: u32, indent: Option<f32>, table_margin: f32, first_cell_margin: f32| {
+        let mut d = Document::new();
+        d.settings.compat_mode = Some(mode);
+        let mut table = Table::new(1, 2, 400.0);
+        table.props.style = None;
+        table.props.indent = indent;
+        table.props.cell_margins = Some([0.0, table_margin, 0.0, table_margin]);
+        for (i, c) in table.rows[0].cells.iter_mut().enumerate() {
+            let m = if i == 0 { first_cell_margin } else { 7.2 };
+            c.props.margins = Some([3.6, m, 3.6, m]);
+            c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Alpha", Default::default()))];
+        }
+        d.body = vec![Arc::new(Block::Table(table))];
+        let l = lay(&d);
+        let x = l.pages[0].items.iter().find_map(|i| match i {
+            Placed::Lines { para, x, .. } => Some(x + para.lines[0].cl_left(para.lines[0].c0).unwrap_or(0.0)),
+            _ => None,
+        });
+        x.unwrap() - d.last_section.margin_left
+    };
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    // `w:tblInd` 0, table margins 0, cells 7.2pt (Word: text on the body text).
+    let x = text_x(12, Some(0.0), 0.0, 7.2);
+    assert!(near(x, 0.0), "older mode, explicit indent: {x}");
+    // `w:tblInd` 0, table margins 10pt, first cell 2pt (Word: text on the body text).
+    let x = text_x(12, Some(0.0), 10.0, 2.0);
+    assert!(near(x, 0.0), "older mode, explicit indent, own margin narrower: {x}");
+    // A non-zero indent still moves the text to the indent.
+    let x = text_x(12, Some(20.0), 10.0, 2.0);
+    assert!(near(x, 20.0), "older mode, indent 20pt: {x}");
+    // No `w:tblInd`: the table stays on the margin and the text is in by the cell's own margin.
+    let x = text_x(12, None, 0.0, 7.2);
+    assert!(near(x, 7.2), "older mode, no indent: {x}");
+    let x = text_x(12, None, 10.0, 2.0);
+    assert!(near(x, 2.0), "older mode, no indent, own margin narrower: {x}");
+    // Word 2013 mode doesn't move the table out: the text is in by the cell's margin alone.
+    for indent in [Some(0.0), None] {
+        let x = text_x(15, indent, 1.0, 7.2);
+        assert!(near(x, 7.2), "Word 2013 mode, indent {indent:?}: {x}");
+    }
+}
+
+/// #3407: older-mode files often leave `w:tblInd` off the table and put it (0) in the default
+/// table style, which the model doesn't keep. A table with a style and no indent of its own can't
+/// be told from one whose style gives it an indent, so it moves out by the first cell's margin and
+/// its text sits on the body text; a table with no style is known to have no indent and stays put.
+#[test]
+fn legacy_table_outdent_stays_for_a_table_with_a_style() {
+    let text_x = |mode: u32, style: Option<&str>| {
+        let mut d = Document::new();
+        d.settings.compat_mode = Some(mode);
+        let mut table = Table::new(1, 2, 400.0);
+        table.props.style = style.map(Into::into);
+        table.props.indent = None;
+        table.props.cell_margins = Some([0.0, 5.4, 0.0, 5.4]);
+        for c in &mut table.rows[0].cells {
+            c.props.margins = None;
+            c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Alpha", Default::default()))];
+        }
+        d.body = vec![Arc::new(Block::Table(table))];
+        let l = lay(&d);
+        let x = l.pages[0].items.iter().find_map(|i| match i {
+            Placed::Lines { para, x, .. } => Some(x + para.lines[0].cl_left(para.lines[0].c0).unwrap_or(0.0)),
+            _ => None,
+        });
+        x.unwrap() - d.last_section.margin_left
+    };
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    let x = text_x(12, Some("TableGrid"));
+    assert!(near(x, 0.0), "older mode, styled table: {x}");
+    let x = text_x(12, None);
+    assert!(near(x, 5.4), "older mode, no style, no indent: {x}");
+    let x = text_x(15, Some("TableGrid"));
+    // Word 2013 mode never moves the table out; its border (0.5pt) is half outside the edge.
+    assert!(near(x, 5.65), "Word 2013 mode: {x}");
 }
 
 #[test]
@@ -379,7 +502,7 @@ fn contextual_spacing_drops_the_space_after_a_cells_last_normal_paragraph() {
     // Where `allowSpaceOfSameStyleInTable` keeps same-style space in cells (modes 11/12/14), the
     // 12 pt stays.
     let mut legacy = Document::new();
-    legacy.settings.compat_mode = 14;
+    legacy.settings.compat_mode = Some(14);
     legacy.settings.allow_space_of_same_style_in_table = true;
     let gap = cell_end_gap_in(legacy, "Normal", true, None, None, "Beta probe");
     assert!((gap - kept).abs() < 0.01, "legacy {gap}, kept {kept}");
@@ -694,7 +817,7 @@ fn reading_layout_preserves_table_width_with_an_excessive_indent() {
     for rtl in [false, true] {
         let frame = |indent, view| {
             let mut doc = Document::from_text("Before.");
-            doc.settings.compat_mode = 15;
+            doc.settings.compat_mode = Some(15);
             let mut table = Table::new(2, 4, 468.0);
             table.props.fixed = true;
             table.props.indent = Some(indent);
@@ -1014,10 +1137,10 @@ fn word_cluster(kind: para::ClKind, adv: f32, break_after: bool) -> para::Cluste
         break_after,
         obj_h: 0.0,
         obj_d: 0.0,
+        run_h: 0.0,
         dot: false,
         kern: 0.0,
-        metric_notice: 0,
-        substituted_mask: 0,
+        font_notice: 0,
     }
 }
 
@@ -1971,6 +2094,40 @@ fn right_tab_whose_text_does_not_fit_moves_to_the_next_line_with_it() {
     }
 }
 
+/// Measured in Word: in a Word 2013 document (compatibility mode 15) the text after a right or
+/// centre tab past the right margin ends at the right indent, with the tab's leader; a stop
+/// between the indent and the margin stays. In Word 2010 mode it ends at the stop.
+#[test]
+fn a_right_or_centre_tab_past_the_margin_ends_at_the_indent_from_word_2013() {
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    let end_at = |mode: u32, align: TabAlign, indent_right: f32, pos: f32| {
+        let mut d = Document::from_text("Entry\t12");
+        d.settings.compat_mode = Some(mode);
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
+            p.tabs = Some(vec![TabStop { pos, align, leader: TabLeader::Dot }]);
+            p.indent_right = Some(indent_right);
+        })
+        .unwrap();
+        let l = lay(&d);
+        let para = l.pages[0].items.iter().find_map(|i| if let Placed::Lines { para, .. } = i { Some(para.clone()) } else { None }).unwrap();
+        assert_eq!(para.lines.len(), 1);
+        assert!(para.lines[0].leaders.iter().any(|(k, _)| *k == 5), "mode {mode} {align:?}: no leader");
+        l.caret(&Pos::body(0, 8)).unwrap().x
+    };
+    let end = |mode, align, indent_right| end_at(mode, align, indent_right, 500.0);
+    let near = |got: f32, want: f32, what: &str| assert!((got - want).abs() < 0.5, "{what}: the number ends at {got}, not {want}");
+    near(end(15, TabAlign::Right, 0.0), 540.0, "right tab, Word 2013");
+    near(end(15, TabAlign::Center, 0.0), 540.0, "centre tab, Word 2013");
+    near(end(15, TabAlign::Right, 36.0), 504.0, "right tab with a right indent, Word 2013");
+    near(end(14, TabAlign::Right, 0.0), 572.0, "right tab, Word 2010");
+    near(end_at(15, TabAlign::Right, 36.0, 450.0), 522.0, "right tab past the indent inside the margin, Word 2013");
+    // A stop inside the margin is the same in both modes.
+    near(end_at(15, TabAlign::Right, 0.0, 300.0), 372.0, "right tab inside the margin, Word 2013");
+    for align in [TabAlign::Right, TabAlign::Center] {
+        near(end_at(15, align, 0.0, 300.0), end_at(14, align, 0.0, 300.0), &format!("{align:?} tab inside the margin, Word 2013 and 2010"));
+    }
+}
+
 /// Measured in Word: leader dots are spaced by the dot's advance in whole 600-dpi pixels, sit on
 /// the page's grid of that pitch from the first place after the text before the tab, and stop at
 /// the last one that ends before the text after it.
@@ -2093,6 +2250,7 @@ fn a_centre_tab_moved_to_the_next_line_centres_its_text_on_the_stop() {
         let text = format!("{}\tWXYZWXWXYZ1.5", "x".repeat(n));
         let len = text.chars().count();
         let mut d = Document::from_text(&text);
+        in_wrap_test_font(&mut d);
         d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
             p.tabs = Some(vec![TabStop { pos: 460.0, align: TabAlign::Center, leader: TabLeader::None }]);
         })
@@ -2124,6 +2282,108 @@ fn left_tab_past_the_right_indent_does_not_add_a_line() {
     assert_eq!(para.lines.len(), 2, "{:?}", para.lines.iter().map(|l| (l.c0, l.c1)).collect::<Vec<_>>());
     let page = l.caret(&Pos::body(0, 5)).unwrap();
     assert!((page.x - 72.0).abs() < 0.5, "the text after the tab starts at the indent: {}", page.x);
+}
+
+/// A left tab whose stop lies behind a square-wrapped float, on a row that goes on past it: before
+/// Word 2013 mode the tabs keep counting their stops behind the float and the text after them goes
+/// on beside it, on the same row (a header with a centred logo between two names); in Word 2013
+/// mode the tab starts the span past the float and goes to the first stop there (#1840). Without
+/// room past the float, the tab starts the next line in both.
+#[test]
+fn a_left_tab_behind_a_float_keeps_its_text_on_the_row() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    // (top, beside, x of the line's first text) per line, with a 150pt square at `x`; `gap`
+    // spaces after the tabs.
+    let spaced = |lead: &str, tabs: usize, gap: usize, x: f32, compat: u32| {
+        let mut d = Document::from_text(&format!("{lead}{}{}Right", "\t".repeat(tabs), " ".repeat(gap)));
+        d.settings.compat_mode = Some(compat);
+        let float = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x, ..Default::default() };
+        d.insert_object(&Pos::body(0, 0), picture(150.0, 60.0, float), &Default::default()).unwrap();
+        let l = lay(&d);
+        let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { story: StoryRef::Body, .. })) else {
+            panic!()
+        };
+        let text = |ln: &para::Line| (ln.c0..ln.c1).position(|k| para.clusters[k].kind == para::ClKind::Text);
+        para.lines.iter().map(|ln| (ln.top, ln.beside, text(ln).and_then(|k| ln.xs.get(k).copied()).unwrap_or(-1.0))).collect::<Vec<_>>()
+    };
+    let lines = |lead: &str, tabs: usize, x: f32, compat: u32| spaced(lead, tabs, 0, x, compat);
+    // Default stops every 36pt: the fifth tab (180) is behind the float (150..300).
+    let beside = |ls: &[(f32, bool, f32)], x: f32| ls.len() == 2 && ls[1].1 && ls[1].0 == ls[0].0 && (ls[1].2 - x).abs() < 0.5;
+    // Word 2010 mode: the tenth tab is at 360; with six the text starts where the span does.
+    let row = lines("Left", 10, 150.0, 14);
+    assert!(beside(&row, 360.0), "{row:?}");
+    let row = lines("Left", 6, 150.0, 14);
+    assert!(beside(&row, 300.0), "{row:?}");
+    // Word 2013 mode: the fifth tab goes to the span's first stop (324), the sixth to 360.
+    let row = lines("Left", 6, 150.0, 15);
+    assert!(beside(&row, 360.0), "{row:?}");
+    // A float at the right edge leaves no span after it: the ninth tab (324) starts the next line
+    // and goes to the first stop there.
+    for compat in [14, 15] {
+        let wrapped = lines("Left", 9, 318.0, compat);
+        assert!(wrapped.len() == 2 && !wrapped[1].1 && (wrapped[1].2 - 36.0).abs() < 0.5, "{wrapped:?}");
+    }
+    // A tab with only the float's anchor before it starts the span past a float at 30..180 and
+    // goes to the first stop there, in both modes.
+    for compat in [14, 15] {
+        let row = lines("", 1, 30.0, compat);
+        assert!(beside(&row, 216.0), "{row:?}");
+    }
+    // Not compared with Word: spaces after the tabs carry the place past the end of the row's
+    // last span (300..468), so the text starts at that span's left rather than past the margin.
+    let row = spaced("Left", 6, 200, 150.0, 14);
+    assert!(beside(&row, 300.0), "{row:?}");
+}
+
+/// Before Word 2013 mode, text carried past a float by its tabs skips a span between two floats
+/// that ends before the carried place, and goes on in the span after them.
+#[test]
+fn text_after_tabs_behind_floats_skips_a_span_that_ends_before_it() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    let mut d = Document::from_text(&format!("Left{}Right", "\t".repeat(10)));
+    d.settings.compat_mode = Some(14);
+    // Floats at 150..250 and 290..330 leave spans 0..150, 250..290 and 330..468.
+    for (x, w) in [(290.0, 40.0), (150.0, 100.0)] {
+        let float = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x, ..Default::default() };
+        d.insert_object(&Pos::body(0, 0), picture(w, 60.0, float), &Default::default()).unwrap();
+    }
+    let l = lay(&d);
+    let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { story: StoryRef::Body, .. })) else {
+        panic!()
+    };
+    // The tenth tab is at 360, past the end of the middle span: "Right" goes on in the last one,
+    // at the stop rather than at the span's left (330).
+    let right: Vec<_> = para
+        .lines
+        .iter()
+        .filter_map(|ln| (ln.c0..ln.c1).position(|k| para.clusters[k].kind == para::ClKind::Text).filter(|_| ln.c0 > 0).map(|k| (ln.top, ln.xs[k])))
+        .collect();
+    let top = para.lines.first().map_or(-1.0, |ln| ln.top);
+    assert!(right.iter().any(|&(t, x)| t == top && (x - 360.0).abs() < 0.5), "{right:?}");
+}
+
+/// A left tab whose stop lies past the row's end, beside a float, still starts the next line
+/// (#1840) instead of carrying its text past the margin, and never leaves a line of its own.
+#[test]
+fn a_left_tab_past_the_row_beside_a_float_wraps_with_its_text() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    let mut d = Document::from_text("Name\tPage");
+    d.settings.compat_mode = Some(14);
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
+        p.tabs = Some(vec![TabStop { pos: 500.0, align: TabAlign::Left, leader: TabLeader::None }])
+    })
+    .unwrap();
+    let float = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 150.0, ..Default::default() };
+    d.insert_object(&Pos::body(0, 0), picture(150.0, 60.0, float), &Default::default()).unwrap();
+    let l = lay(&d);
+    let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { story: StoryRef::Body, .. })) else {
+        panic!()
+    };
+    let text =
+        |ln: &para::Line| (ln.c0..ln.c1).filter(|&k| para.clusters[k].kind == para::ClKind::Text).map(|k| ln.xs[k - ln.c0]).collect::<Vec<_>>();
+    let lines: Vec<_> = para.lines.iter().map(text).collect();
+    assert!(lines.len() == 2 && lines.iter().all(|t| !t.is_empty() && t.iter().all(|x| *x < 468.0)), "{lines:?}");
 }
 
 /// Beside a floating object the wrapped tab doesn't start its text in the span on the object's
@@ -3755,6 +4015,259 @@ fn a_vertical_merge_keeps_center_bottom_and_turned_text_in_first_page_body() {
     }
 }
 
+/// #8526: adjusting only the restart row's merged cells keeps multi-page grouped merges aligned
+/// inside the page where each restart row lands, without disturbing adjacent non-merged cells.
+#[test]
+fn grouped_vertical_merges_align_within_each_page_and_keep_neighbour_cells() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{HeightRule, VAlign, VMerge};
+    for valign in [VAlign::Center, VAlign::Bottom] {
+        for direction in [TextDirection::Horizontal, TextDirection::Up, TextDirection::Down] {
+            let mut d = Document::from_text("before");
+            let mut t = Table::new(60, 2, 468.0);
+            for (i, row) in t.rows.iter_mut().enumerate() {
+                row.props.height = Some(40.0);
+                row.props.height_rule = HeightRule::Exact;
+                let start = i % 5 == 0;
+                row.cells[0].props.vmerge = if start { VMerge::Restart } else { VMerge::Continue };
+                if start {
+                    row.cells[0].props.valign = Some(valign);
+                    row.cells[0].props.text_direction = direction;
+                    row.cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(&format!("GROUP {i} LABEL"), Default::default()))];
+                }
+                row.cells[1].props.valign = Some(VAlign::Center);
+                row.cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("neighbour", Default::default()))];
+            }
+            d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+            let l = lay(&d);
+            assert!(l.pages.len() >= 3, "table spans several pages: {}", l.pages.len());
+            let mut crossed = 0usize;
+            for page in &l.pages {
+                let body = page.body;
+                for item in &page.items {
+                    let Placed::Cell { rect, row, cell: 0, covered: false, .. } = item else { continue };
+                    if *row % 5 != 0 {
+                        continue;
+                    }
+                    let room = body.bottom() - rect.y;
+                    let span_h = 200.0f32;
+                    let visible_h = span_h.min(room);
+                    let crosses = span_h > room + 0.01;
+                    if crosses {
+                        crossed += 1;
+                    }
+                    let label = page.items.iter().find(|it| matches!(it, Placed::Lines { path, .. } if path.0 == [1, *row as u32, 0, 0]));
+                    let Some(label) = label else {
+                        panic!("{valign:?} {direction:?} row {row}: label missing on page {}", page.number);
+                    };
+                    if direction.is_turned() {
+                        let b = label.turned_bounds().unwrap();
+                        assert!(
+                            b.y >= rect.y - 0.5 && b.bottom() <= body.bottom() + 0.5,
+                            "{valign:?} {direction:?} row {row}: turned bounds {b:?} outside {rect:?} / {body:?}"
+                        );
+                        let mid = rect.x + rect.w / 2.0;
+                        if direction == TextDirection::Up {
+                            assert!(
+                                (b.bottom() - (rect.y + visible_h)).abs() < 2.0,
+                                "{valign:?} {direction:?} row {row}: Up bottom {} vs expected {}",
+                                b.bottom(),
+                                rect.y + visible_h
+                            );
+                            match valign {
+                                VAlign::Center => assert!(
+                                    (b.x + b.w / 2.0 - mid).abs() < 2.0,
+                                    "{valign:?} {direction:?} row {row}: Up center {} vs {mid}",
+                                    b.x + b.w / 2.0
+                                ),
+                                VAlign::Bottom => assert!(
+                                    b.x > mid,
+                                    "{valign:?} {direction:?} row {row}: Up bottom-aligned should lie on right half ({b:?} vs mid {mid})"
+                                ),
+                                VAlign::Top => {}
+                            }
+                        } else {
+                            match valign {
+                                VAlign::Center => assert!(
+                                    (b.x + b.w / 2.0 - mid).abs() < 2.0,
+                                    "{valign:?} {direction:?} row {row}: Down center {} vs {mid}",
+                                    b.x + b.w / 2.0
+                                ),
+                                VAlign::Bottom => assert!(
+                                    b.right() < mid,
+                                    "{valign:?} {direction:?} row {row}: Down bottom-aligned should lie on left half ({b:?} vs mid {mid})"
+                                ),
+                                VAlign::Top => {}
+                            }
+                        }
+                    } else if let Placed::Lines { para, l0, l1, y: top, .. } = label {
+                        let line_h = para.lines[*l1 - 1].top + para.lines[*l1 - 1].height - para.lines[*l0].top;
+                        let bottom = top + line_h;
+                        assert!(
+                            *top >= rect.y - 0.5 && bottom <= body.bottom() + 0.5,
+                            "{valign:?} {direction:?} row {row}: {top}..{bottom} outside {rect:?} / {body:?}"
+                        );
+                        let expected_top = match valign {
+                            VAlign::Center => rect.y + (visible_h - line_h) / 2.0,
+                            VAlign::Bottom => rect.y + visible_h - line_h,
+                            VAlign::Top => rect.y,
+                        };
+                        assert!(
+                            (*top - expected_top).abs() < 1.0,
+                            "{valign:?} {direction:?} row {row}: top {top}, expected {expected_top} (visible_h {visible_h}, rect {rect:?})"
+                        );
+                    }
+                    // Adjacent non-merged cell stays inside its own row and vertically centred.
+                    let neighbour = page.items.iter().find_map(|it| match it {
+                        Placed::Lines { path, para, l0, y, .. } if path.0 == [1, *row as u32, 1, 0] => Some((*y, para.lines[*l0].height)),
+                        _ => None,
+                    });
+                    let Some((ny, nh)) = neighbour else {
+                        panic!("{valign:?} {direction:?} row {row}: neighbour missing on page {}", page.number);
+                    };
+                    let expected_ny = rect.y + (40.0 - nh) / 2.0;
+                    assert!((ny - expected_ny).abs() < 1.0, "{valign:?} {direction:?} row {row}: neighbour shifted to {ny}, expected {expected_ny}");
+                }
+            }
+            assert!(crossed >= 2, "{valign:?} {direction:?}: expected multiple crossing merges, saw {crossed}");
+        }
+    }
+}
+
+/// #8526: replaying a crossing turned restart cell preserves its list labels and equation numbers
+/// without advancing the outer document's list or equation counters, even when many lists precede it.
+#[test]
+fn crossing_turned_merge_replays_lists_and_equations_without_advancing_outer_counters() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{HeightRule, NumRef, VAlign, VMerge};
+    let mut d = Document::new();
+    let shared_list = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    let cell_list = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    let earlier: Vec<u32> = (0..20).map(|_| Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered)).collect();
+    for &id in &earlier {
+        let mut p = Paragraph::with_text("prior list", Default::default());
+        p.props.numbering = Some(NumRef { num: id, level: 0 });
+        d.body.push(wordcraft_doc::para_block(p));
+    }
+    for text in ["shared one", "shared two"] {
+        let mut p = Paragraph::with_text(text, Default::default());
+        p.props.numbering = Some(NumRef { num: shared_list, level: 0 });
+        d.body.push(wordcraft_doc::para_block(p));
+    }
+    let eq_para = || {
+        let mut p = Paragraph::new();
+        p.insert_object(
+            0,
+            InlineObject::Equation {
+                linear: "a=b#".into(),
+                display: true,
+                math: wordcraft_doc::math::Math { nodes: wordcraft_doc::math::parse_linear("a=b#"), ..Default::default() },
+            },
+            &Default::default(),
+        )
+        .unwrap();
+        p
+    };
+    d.body.push(wordcraft_doc::para_block(eq_para()));
+
+    // A table whose merged turned groups cross page breaks, triggering `align_row_in` replay.
+    let groups = 12usize;
+    let mut t = Table::new(groups * 5, 2, 468.0);
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.props.height = Some(40.0);
+        row.props.height_rule = HeightRule::Exact;
+        let start = i % 5 == 0;
+        row.cells[0].props.vmerge = if start { VMerge::Restart } else { VMerge::Continue };
+        if start {
+            row.cells[0].props.valign = Some(VAlign::Center);
+            row.cells[0].props.text_direction = TextDirection::Up;
+            let mut p_shared = Paragraph::with_text("cell shared", Default::default());
+            p_shared.props.numbering = Some(NumRef { num: shared_list, level: 0 });
+            let mut p_local = Paragraph::with_text("cell local", Default::default());
+            p_local.props.numbering = Some(NumRef { num: cell_list, level: 0 });
+            let p_eq = eq_para();
+            row.cells[0].blocks = vec![wordcraft_doc::para_block(p_shared), wordcraft_doc::para_block(p_local), wordcraft_doc::para_block(p_eq)];
+        }
+        row.cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("neighbour", Default::default()))];
+    }
+    let table_block = d.body.len();
+    d.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+
+    let after_shared_block = d.body.len();
+    let mut after_shared = Paragraph::with_text("after shared", Default::default());
+    after_shared.props.numbering = Some(NumRef { num: shared_list, level: 0 });
+    d.body.push(wordcraft_doc::para_block(after_shared));
+
+    let after_local_block = d.body.len();
+    let mut after_local = Paragraph::with_text("after local", Default::default());
+    after_local.props.numbering = Some(NumRef { num: cell_list, level: 0 });
+    d.body.push(wordcraft_doc::para_block(after_local));
+
+    let after_eq_block = d.body.len();
+    d.body.push(wordcraft_doc::para_block(eq_para()));
+
+    let l = lay(&d);
+    let eq_text = |pl: &ParaLayout| -> String {
+        pl.maths
+            .iter()
+            .flat_map(|(_, m)| m.items.iter())
+            .filter_map(|it| match it {
+                crate::math::MItem::Glyphs { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+    let find_item = |target: &[u32]| {
+        l.pages
+            .iter()
+            .flat_map(|p| p.items.iter())
+            .find_map(|it| match it {
+                Placed::Lines { path, para, .. } if path.0.as_slice() == target => Some((it, para)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing paragraph at {target:?}"))
+    };
+    let find_para = |target: &[u32]| find_item(target).1;
+    let mut crossed = 0usize;
+    for g in 0..groups {
+        let row = g * 5;
+        let (_, rect, body) = l
+            .pages
+            .iter()
+            .find_map(|p| {
+                p.items.iter().find_map(|it| match it {
+                    Placed::Cell { rect, row: r, cell: 0, covered: false, .. } if *r == row => Some((p.number, *rect, p.body)),
+                    _ => None,
+                })
+            })
+            .unwrap_or_else(|| panic!("row {row} restart cell missing"));
+        let crosses = 200.0 > (body.bottom() - rect.y) + 0.01;
+        if crosses {
+            crossed += 1;
+        }
+        let (shared_item, cell_shared) = find_item(&[table_block as u32, row as u32, 0, 0]);
+        if crosses {
+            let b = shared_item.turned_bounds().unwrap();
+            assert!((b.bottom() - body.bottom()).abs() < 2.0, "group {g} Up bottom {} vs shortened frame bottom {}", b.bottom(), body.bottom());
+        }
+        let cell_local = find_para(&[table_block as u32, row as u32, 0, 1]);
+        let cell_eq = find_para(&[table_block as u32, row as u32, 0, 2]);
+        assert_eq!(cell_shared.label.as_ref().map(|l| l.text.as_str()), Some(format!("{}.", 3 + g).as_str()));
+        assert_eq!(cell_local.label.as_ref().map(|l| l.text.as_str()), Some(format!("{}.", 1 + g).as_str()));
+        let want_eq = format!("({})", 2 + g);
+        assert!(eq_text(cell_eq).contains(&want_eq), "group {g} eq: {:?} vs {want_eq}", eq_text(cell_eq));
+    }
+    assert!(crossed >= 2, "expected multiple crossing turned merges, saw {crossed}");
+
+    let outer_shared = find_para(&[after_shared_block as u32]);
+    let outer_local = find_para(&[after_local_block as u32]);
+    let outer_eq = find_para(&[after_eq_block as u32]);
+    assert_eq!(outer_shared.label.as_ref().map(|l| l.text.as_str()), Some(format!("{}.", 3 + groups).as_str()));
+    assert_eq!(outer_local.label.as_ref().map(|l| l.text.as_str()), Some(format!("{}.", 1 + groups).as_str()));
+    let want_outer_eq = format!("({})", 2 + groups);
+    assert!(eq_text(outer_eq).contains(&want_outer_eq), "outer eq: {:?} vs {want_outer_eq}", eq_text(outer_eq));
+}
+
 /// A 1×3 table after "before" whose middle cell holds `text` running `dir`.
 fn turned_table(dir: TextDirection, text: &str, row: Option<f32>) -> Document {
     let mut d = Document::from_text("before\nafter");
@@ -4667,6 +5180,67 @@ fn display_has_glyphs_and_marks() {
 }
 
 #[test]
+fn a_pilcrow_is_drawn_in_its_paragraph_marks_font() {
+    crate::test_fonts();
+    // Each paragraph's text and mark share a font, weight and slant: the ¶ is drawn as its text is.
+    let mut d = Document::from_text("Serif\nSans");
+    for (i, font) in ["Source Serif 4", "Source Sans 3"].into_iter().enumerate() {
+        let len = if i == 0 { 5 } else { 4 };
+        let set = |c: &mut wordcraft_doc::props::CharProps| {
+            c.font = Some(font.into());
+            c.bold = Some(true);
+            c.italic = Some(true);
+        };
+        d.format_range(&Pos::body(i, 0), &Pos::body(i, len), &set).unwrap();
+        set(&mut d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap().mark);
+    }
+    let l = lay(&d);
+    let items = display::page_display(&d, &l.pages[0], &display::DisplayOptions { marks: true, ..Default::default() });
+    let text: Vec<(u32, bool, bool)> = items
+        .iter()
+        .filter_map(|i| match i {
+            display::Draw::Glyphs { face, synth_bold, synth_italic, .. } => Some((face.id(), *synth_bold, *synth_italic)),
+            _ => None,
+        })
+        .collect();
+    let marks: Vec<Option<(u32, bool, bool)>> = items
+        .iter()
+        .filter_map(|i| match i {
+            display::Draw::Mark { ch: '¶', font, .. } => Some(font.map(|f| (f.face.id(), f.synth_bold, f.synth_italic))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text.len(), 2, "one glyph run per paragraph: {text:?}");
+    assert_ne!(text[0].0, text[1].0, "the two paragraphs are in different faces");
+    assert_eq!(marks, [Some(text[0]), Some(text[1])], "each ¶ in its paragraph's face");
+}
+
+#[test]
+fn a_reformatted_empty_paragraphs_pilcrow_takes_its_new_font_in_a_warm_layout() {
+    crate::test_fonts();
+    // Select all of "A", "", "B" and change the font: the empty paragraph's ¶ changes with it,
+    // even when the layout cache still holds the paragraph from before.
+    let mut d = Document::from_text("A\n\nB");
+    let opts = display::DisplayOptions { marks: true, ..Default::default() };
+    let pilcrows = |d: &Document, l: &DocLayout| -> Vec<Option<u32>> {
+        display::page_display(d, &l.pages[0], &opts)
+            .iter()
+            .filter_map(|i| match i {
+                display::Draw::Mark { ch: '¶', font, .. } => Some(font.map(|f| f.face.id())),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut cache = LayoutCache::new();
+    let before = pilcrows(&d, &layout(&d, &mut cache, &LayoutOptions::default()));
+    d.format_range(&Pos::body(0, 0), &Pos::body(2, 1), &|c| c.font = Some("Source Serif 4".into())).unwrap();
+    let warm = pilcrows(&d, &layout(&d, &mut cache, &LayoutOptions::default()));
+    let fresh = pilcrows(&d, &lay(&d));
+    assert_ne!(before[1], fresh[1], "the new font changes the empty paragraph's ¶: {before:?} {fresh:?}");
+    assert_eq!(warm, fresh, "a warm layout draws the marks as a fresh one does");
+}
+
+#[test]
 fn a_tracked_paragraph_mark_shows_in_its_authors_colour() {
     crate::test_fonts();
     let mut d = Document::from_text("Split\nhere");
@@ -4687,6 +5261,31 @@ fn a_tracked_paragraph_mark_shows_in_its_authors_colour() {
     };
     assert_eq!(marks(true), [Some(display::revision_color(0)), None]);
     assert_eq!(marks(false), [None, None]);
+}
+
+#[test]
+fn a_style_definition_format_change_does_not_draw_change_bars_on_every_line() {
+    let mut d = Document::from_text("Title Heading\nBody text");
+    d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("Heading1".into());
+    d.revisions.push(wordcraft_doc::Revision {
+        kind: wordcraft_doc::RevisionKind::Format,
+        author: "Editor".into(),
+        date: String::new(),
+        move_name: None,
+        date_utc: None,
+    });
+    // Style definition has a tracked change, but neither paragraph nor runs have direct changes.
+    if let Some(h) = std::sync::Arc::make_mut(&mut d.styles).get_mut("Heading1") {
+        h.chr.fmt_change = wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::CharProps { bold: Some(false), ..Default::default() });
+    }
+    let l = lay(&d);
+    let opts = display::DisplayOptions { markup: true, ..Default::default() };
+    let items = display::page_display(&d, &l.pages[0], &opts);
+    let change_bars: Vec<_> = items
+        .iter()
+        .filter(|i| matches!(i, display::Draw::Line { color, width, .. } if *color == display::CHANGE_BAR && (*width - 0.75).abs() < 1e-4))
+        .collect();
+    assert!(change_bars.is_empty(), "a style definition revision must not draw change bars on every line using that style");
 }
 
 #[test]
@@ -4814,15 +5413,83 @@ fn paragraphs_with_the_same_borders_join_in_one_shaded_box() {
     let fills: Vec<Rect> = items.iter().filter_map(|i| if let Placed::Fill { rect, .. } = i { Some(*rect) } else { None }).collect();
     let bars: Vec<(f32, f32)> =
         items.iter().filter_map(|i| if let Placed::Rule { x0, x1, y0, y1, .. } = i { (x0 == x1).then_some((*y0, *y1)) } else { None }).collect();
-    assert_eq!(fills.len(), 3, "{fills:?}");
+    // The title's shading, and one band for One and Two (#10496).
+    assert_eq!(fills.len(), 2, "{fills:?}");
     // The title: shaded from the top border's outer edge, its line below the border's room.
     assert!((line_y[1] - fills[0].y - 6.25).abs() < 0.01, "{line_y:?} {fills:?}");
     assert!((bars[0].0 - fills[0].y).abs() < 0.01, "{bars:?}");
     // Its box ends at its text: the space below it is not shaded (the next paragraph's borders differ).
     assert!(fills[1].y - fills[0].bottom() > 5.9, "{fills:?}");
-    // One and Two are one box: no gap between their shading or their bars.
-    assert!((fills[2].y - fills[1].bottom()).abs() < 0.01, "{fills:?}");
+    // One and Two are one box: one fill under both their lines, and no gap between their bars.
+    assert!(fills[1].y <= line_y[2] && fills[1].bottom() > line_y[3], "{line_y:?} {fills:?}");
     assert!((bars[2].0 - bars[1].1).abs() < 0.01, "{bars:?}");
+}
+
+#[test]
+fn consecutive_shaded_paragraphs_are_one_band() {
+    // #10496: each paragraph's shading was a fill of its own; where two met, a faint line showed.
+    let (black, grey) = (wordcraft_doc::props::Rgb(0, 0, 0), wordcraft_doc::props::Rgb(0x19, 0x19, 0x19));
+    let shaded = |middle| {
+        let mut d = Document::from_text("Before\nfirst shaded paragraph\nsecond shaded paragraph\nthird shaded paragraph\nAfter");
+        for i in 1..4 {
+            let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+            p.props.shading = Some(if i == 2 { middle } else { black });
+            (p.props.space_before, p.props.space_after) = (Some(0.0), Some(0.0));
+        }
+        let l = lay(&d);
+        let items = &l.pages[0].items;
+        let lines: Vec<(f32, f32)> = items
+            .iter()
+            .filter_map(|i| {
+                if let Placed::Lines { y, para, l0, l1, .. } = i { crate::page::item_bottom(*y, para, *l0, *l1).map(|b| (*y, b)) } else { None }
+            })
+            .collect();
+        let fills: Vec<Rect> = items.iter().filter_map(|i| if let Placed::Fill { rect, .. } = i { Some(*rect) } else { None }).collect();
+        (lines, fills)
+    };
+    let (lines, fills) = shaded(black);
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    // The band runs under all three paragraphs, and not under the ones around them.
+    assert!(fills[0].y <= lines[1].0 + 0.01 && fills[0].bottom() >= lines[3].1 - 0.01, "{lines:?} {fills:?}");
+    assert!(fills[0].y >= lines[0].1 - 0.01 && fills[0].bottom() <= lines[4].0 + 0.01, "{lines:?} {fills:?}");
+    // A paragraph shaded in another colour breaks the band.
+    let (_, fills) = shaded(grey);
+    assert_eq!(fills.len(), 3, "{fills:?}");
+}
+
+#[test]
+fn a_long_shaded_run_on_one_web_page_keeps_its_reading_order() {
+    // #10496 review: Web view's one page joins a long run of shaded paragraphs; a picture in front
+    // of the text, anchored in the middle of the run, is still read just after its anchor.
+    use wordcraft_doc::para::{Float, Wrap};
+    crate::test_fonts();
+    let n = 200;
+    let mut d = Document::from_text(&vec!["shaded"; n].join(
+        "
+",
+    ));
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(n - 1, 0), &|p| {
+        p.shading = Some(wordcraft_doc::Rgb(0xEE, 0xEE, 0xEE));
+        (p.space_before, p.space_after) = (Some(0.0), Some(0.0));
+    })
+    .unwrap();
+    let anchor = n / 2;
+    let f = Float { wrap: Wrap::InFrontOfText, x: 100.0, y: 4.0, ..Default::default() };
+    d.insert_object(&Pos::body(anchor, 0), rect_shape(50.0, 20.0, f), &Default::default()).unwrap();
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions { view: ViewMode::Web, web_width: 500.0, ..Default::default() });
+    assert_eq!(l.pages.len(), 1);
+    let page = &l.pages[0];
+    let fills = page.items.iter().filter(|i| matches!(i, Placed::Fill { .. })).count();
+    assert_eq!(fills, 1, "one band under the whole run");
+    // Every item keeps one place in reading order.
+    let mut ranks = page.reading.clone();
+    ranks.sort_unstable();
+    assert!(ranks.iter().copied().eq(0..page.items.len()), "{} ranks for {} items", page.reading.len(), page.items.len());
+    // The picture is drawn after the text but read right after its anchor's line.
+    let lines: Vec<usize> = page.items.iter().enumerate().filter(|(_, i)| matches!(i, Placed::Lines { .. })).map(|(k, _)| k).collect();
+    let shape = page.items.iter().position(|i| matches!(i, Placed::Shape { .. })).unwrap();
+    assert!(shape > lines[n - 1], "drawn over the text");
+    assert_eq!(page.reading[shape], page.reading[lines[anchor]] + 1, "read after its anchor");
 }
 
 #[test]
@@ -4975,6 +5642,35 @@ fn sections_land_on_the_side_their_break_and_numbering_ask_for() {
 }
 
 #[test]
+fn next_page_restarts_use_the_previous_displayed_page_number_for_parity() {
+    crate::test_fonts();
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+
+    let pages = |cover, restart, start, even_odd| -> Vec<(usize, u32, bool)> {
+        let mut d = Document::from_text("Cover\nContents");
+        let first = SectionProps { page_num_start: Some(cover), ..Default::default() };
+        d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(first));
+        d.last_section.start = start;
+        d.last_section.page_num_start = Some(restart);
+        d.settings.even_odd_headers = even_odd;
+        lay(&d).pages.iter().map(|p| (p.section, p.number, p.items.is_empty())).collect()
+    };
+
+    // A zero-numbered cover is even even though it is the first physical page.
+    assert_eq!(pages(0, 1, SectionStart::NextPage, true), [(0, 0, false), (1, 1, false)]);
+    assert_eq!(pages(0, 3, SectionStart::NextPage, true), [(0, 0, false), (1, 3, false)]);
+    assert_eq!(pages(0, 2, SectionStart::NextPage, true), [(0, 0, false), (0, 1, true), (1, 2, false)]);
+    assert_eq!(pages(0, 2, SectionStart::NextPage, false), [(0, 0, false), (1, 2, false)]);
+    assert_eq!(pages(1, 3, SectionStart::NextPage, true), [(0, 1, false), (0, 2, true), (1, 3, false)]);
+    assert_eq!(pages(1, 3, SectionStart::NextPage, false), [(0, 1, false), (1, 3, false)]);
+
+    // Explicit odd and even breaks still select their requested parity, including when the
+    // supplied restart number has to be corrected.
+    assert_eq!(pages(0, 2, SectionStart::OddPage, true), [(0, 0, false), (1, 3, false)]);
+    assert_eq!(pages(0, 1, SectionStart::EvenPage, true), [(0, 0, false), (0, 1, true), (1, 2, false)]);
+}
+
+#[test]
 fn a_section_starting_a_page_flushes_the_page_before_with_its_own_margins() {
     use wordcraft_doc::section::{SectionProps, SectionStart};
     // Section one ends its last page with a footnote pending; section two starts a new page
@@ -5010,6 +5706,163 @@ fn a_section_starting_a_page_flushes_the_page_before_with_its_own_margins() {
         assert!((x - 72.0).abs() < 0.01, "{start:?}: the footnote sits at section one's margin, not {x}");
         assert!(pages >= 2, "{start:?}: the section starts a page");
     }
+}
+
+#[test]
+fn footnotes_carried_onto_a_filler_page_keep_the_ending_sections_margins() {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    // Section one (72 pt margins, 468 pt of text) ends with a footnote too long for its last
+    // page; section two starts on an odd or even page, with 144 pt and 36 pt margins (432 pt of
+    // text). The blank page put in between is section one's: the rest of the note on it and the
+    // continuation separator above it keep section one's margin and width (#5620).
+    let sep = |cont: bool| {
+        let mut p = wordcraft_doc::Paragraph::new();
+        p.props.space_after = Some(0.0);
+        p.insert_object(0, InlineObject::note_separator(cont), &Default::default()).unwrap();
+        Some(vec![wordcraft_doc::para_block(p)])
+    };
+    for (start, custom) in
+        [(SectionStart::OddPage, false), (SectionStart::EvenPage, false), (SectionStart::OddPage, true), (SectionStart::EvenPage, true)]
+    {
+        let tag = format!("{start:?}, document separators: {custom}");
+        // Section one ends on page 1 (odd start) or page 2 (even start): the next is the filler.
+        let even = start == SectionStart::EvenPage;
+        let mut d = Document::from_text(if even { "Intro\nSection one text.\nTwo" } else { "Section one text.\nTwo" });
+        let end = usize::from(even);
+        if even {
+            d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+        }
+        let id = footnote(&mut d, &Pos::body(end, 5), &"A long footnote that runs on and on. ".repeat(200));
+        d.para_mut(StoryRef::Body, &Path::top(end)).unwrap().section = Some(Box::new(SectionProps::default()));
+        d.last_section.start = start;
+        d.last_section.margin_left = 144.0;
+        d.last_section.margin_right = 36.0;
+        if custom {
+            d.footnote_separators =
+                wordcraft_doc::NoteSeparators { separator: sep(false), continuation_separator: sep(true), continuation_notice: None };
+        }
+        // A footnote of the following section, long enough to continue past its first page:
+        // its continuation separator must be restored to that section's own width.
+        let following = if custom {
+            Some(footnote(&mut d, &Pos::body(end + 1, 0), &"A long section-two footnote that runs on and on. ".repeat(200)))
+        } else {
+            None
+        };
+        let l = lay(&d);
+        let filler = end + 1;
+        assert_eq!(l.pages.get(filler).map(|p| p.section), Some(0), "{tag}: the blank page is section one's");
+        // The page after it still starts section two with section two's margins.
+        assert_eq!(l.pages.get(filler + 1).map(|p| (p.section, p.body.x)), Some((1, 144.0)), "{tag}: section two's first page");
+        if let Some(following) = following {
+            let pieces = note_pieces(&l, following);
+            assert_eq!(pieces.first().map(|p| p.0), Some(filler + 1), "{tag}: section-two note starts on section two's page");
+            let continuation_page = pieces.iter().find_map(|p| (p.0 > filler + 1).then_some(p.0)).expect("section-two note continues");
+            let rules: Vec<f32> = l.pages[continuation_page]
+                .items
+                .iter()
+                .filter_map(|it| if let Placed::Rule { x0, y0, x1, y1, .. } = it { (y0 == y1).then_some(x1 - x0) } else { None })
+                .collect();
+            assert!(rules.iter().any(|w| (w - 432.0).abs() < 0.01), "{tag}: section-two continuation separator: {rules:?}");
+        }
+        let page = &l.pages[filler];
+        let notes: Vec<(f32, f32)> = page
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Lines { story: StoryRef::Part(n), x, para, l0, l1, .. } if *n == id => {
+                    let lines = para.lines.get(*l0..*l1).unwrap_or(&[]);
+                    let right = lines.iter().flat_map(|ln| (ln.c0..ln.c1).filter_map(|k| ln.cl_right(k))).fold(0.0f32, f32::max);
+                    Some((*x, *x + right))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!notes.is_empty(), "{tag}: the note continues onto the blank page");
+        for (x, right) in &notes {
+            assert!((x - 72.0).abs() < 0.01, "{tag}: the note sits at section one's margin, not {x}");
+            assert!(*right <= 540.01, "{tag}: the note stays inside section one's text, ends at {right}");
+        }
+        let rules: Vec<(f32, f32)> = page
+            .items
+            .iter()
+            .filter_map(|it| if let Placed::Rule { x0, y0, x1, y1, .. } = it { (y0 == y1).then_some((*x0, x1 - x0)) } else { None })
+            .collect();
+        assert!(
+            matches!(rules.as_slice(), [(x, w)] if (x - 72.0).abs() < 0.01 && (w - 468.0).abs() < 0.01),
+            "{tag}: section one's continuation separator, at its margin and across its text: {rules:?}"
+        );
+    }
+}
+
+#[test]
+fn footnotes_carried_onto_a_filler_page_keep_the_ending_sections_footnote_placement() {
+    use wordcraft_doc::section::{NotePos, NoteProps, SectionProps, SectionStart};
+    // Section one puts its footnotes beneath the text; section two (the default) puts
+    // them at the page bottom. The short rest of a note carried onto the blank page
+    // that puts section two on an odd page is section one's: it sits beneath that
+    // page's text, at its top, not down at the bottom where section two's placement
+    // would put it.
+    let mut d = Document::from_text("Section one text.\nTwo");
+    let id = footnote(&mut d, &Pos::body(0, 5), &"A long footnote that runs on and on. ".repeat(100));
+    let first = SectionProps { footnote_pr: NoteProps { pos: Some(NotePos::BeneathText), ..Default::default() }, ..Default::default() };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(first));
+    d.last_section.start = SectionStart::OddPage;
+    d.last_section.margin_left = 144.0;
+    d.last_section.margin_right = 36.0;
+    // Section two's own note, on its own page: the filler's placement swap must have
+    // been undone by then, or this note would sit beneath the text too.
+    let id2 = footnote(&mut d, &Pos::body(1, 0), "Section two's own note.");
+    let l = lay(&d);
+    let pieces = note_pieces(&l, id);
+    assert_eq!(pieces.len(), 2, "the note starts on section one's page and its rest carries onto the filler: {pieces:?}");
+    assert_eq!(pieces[1].0, 1, "the rest is on the filler page: {pieces:?}");
+    assert!(pieces[1].3 < 200.0, "the rest sits beneath the filler page's text (top {}), not at its bottom", pieces[1].3);
+    let own = note_pieces(&l, id2);
+    assert_eq!(own.len(), 1, "section two's short note fits on its own page: {own:?}");
+    assert_eq!(own[0].0, 2, "section two's note is on section two's page: {own:?}");
+    assert!(own[0].3 > 400.0, "section two's note sits at its page bottom (top {}), not beneath its text", own[0].3);
+}
+
+#[test]
+fn filler_page_separators_take_the_ending_sections_field_context() {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    // The continuation separator on the blank page is the ending section's: SECTION
+    // and SECTIONPAGES fields in it count that section, not the following one —
+    // whose field context is already installed when the filler page is finished.
+    // Section two runs to three pages; section one has two (its text page and the
+    // filler, which is section one's page), so both counts differ by section.
+    let body = format!("Section one text.\n{}", "Three pages of section two text. ".repeat(450));
+    let mut d = Document::from_text(&body);
+    footnote(&mut d, &Pos::body(0, 5), &"A long footnote that runs on and on. ".repeat(100));
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(SectionProps::default()));
+    d.last_section.start = SectionStart::OddPage;
+    let field = |instr: &str| InlineObject::Field {
+        instr: instr.into(),
+        result: String::new(),
+        locked: false,
+        dirty: false,
+        code: false,
+        form: String::new(),
+    };
+    let mut cont = wordcraft_doc::Paragraph::new();
+    cont.props.space_after = Some(0.0);
+    cont.insert_object(0, field("SECTIONPAGES"), &Default::default()).unwrap();
+    cont.insert_object(0, field("SECTION"), &Default::default()).unwrap();
+    d.footnote_separators = wordcraft_doc::NoteSeparators {
+        separator: None,
+        continuation_separator: Some(vec![wordcraft_doc::para_block(cont)]),
+        continuation_notice: None,
+    };
+    let l = lay(&d);
+    assert_eq!(l.pages.get(1).map(|p| p.section), Some(0), "the blank page is section one's");
+    let text: String = flat(display::page_display(&d, &l.pages[1], &Default::default()))
+        .iter()
+        .filter_map(|i| if let display::Draw::Glyphs { text, .. } = i { Some(text.as_str()) } else { None })
+        .collect();
+    assert!(
+        text.starts_with("12"),
+        "the filler's separator counts the ending section (its number 1, then its 2 pages including the filler): {text:?}"
+    );
 }
 
 #[test]
@@ -5232,6 +6085,166 @@ fn empty_center_tab_then_right_tab() {
     assert!((end - (72.0 + 468.0)).abs() < 1.0, "{end}");
 }
 
+/// A tab whose text doesn't fit moves to the next line with that text (Word), where it starts
+/// again from the indent and takes the first stop. Word's reference for docxide-pdf's
+/// `leading-tab-two-tabs` (#2531): the first tab stays on line 1, the second goes to line 2 and
+/// centres the text on the centre stop; it used to start line 2 at the margin.
+#[test]
+fn a_tab_that_wraps_moves_to_the_next_line_with_its_text() {
+    use wordcraft_doc::props::{TabAlign, TabStop};
+    let mut d = Document::from_text("\t\tGreetings, public");
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
+        p.indent_first = Some(26.95);
+        p.tabs = Some(vec![
+            TabStop { pos: 250.9, align: TabAlign::Center, leader: Default::default() },
+            TabStop { pos: 431.25, align: TabAlign::Left, leader: Default::default() },
+        ])
+    })
+    .unwrap();
+    let l = lay(&d);
+    let (line1, start, end) = (l.caret(&Pos::body(0, 0)).unwrap(), l.caret(&Pos::body(0, 2)).unwrap(), l.caret(&Pos::body(0, 19)).unwrap());
+    assert!(start.top > line1.top + 1.0, "the text wraps to line 2: {} vs {}", start.top, line1.top);
+    assert!((end.top - start.top).abs() < 0.5, "the text stays on one line");
+    let mid = (start.x + end.x) / 2.0;
+    assert!((mid - (72.0 + 250.9)).abs() < 0.5, "centred on the centre stop: {} .. {}", start.x, end.x);
+}
+
+/// Mid-line too: Word for Mac 16.114 puts "PrefixPrefixPrefixPrefix" (past the first stop) on
+/// line 1, and the tab and "Synthetic greeting" (which don't fit after the second stop) on line 2,
+/// where the tab lands on the first stop: the greeting starts at 72 + 108 pt.
+#[test]
+fn a_mid_line_tab_that_wraps_takes_the_first_stop() {
+    use wordcraft_doc::props::{TabAlign, TabStop};
+    let mut d = Document::from_text("PrefixPrefixPrefixPrefixPrefixPrefix\tSynthetic greeting\nNext");
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
+        p.indent_right = Some(468.0 - 451.3);
+        p.tabs = Some(vec![
+            TabStop { pos: 108.0, align: TabAlign::Left, leader: Default::default() },
+            TabStop { pos: 431.25, align: TabAlign::Left, leader: Default::default() },
+        ])
+    })
+    .unwrap();
+    let l = lay(&d);
+    // The caret before the prefix's last letter: at its end it would be at line 2's start.
+    let (prefix, greeting, next) = (l.caret(&Pos::body(0, 35)).unwrap(), l.caret(&Pos::body(0, 37)).unwrap(), l.caret(&Pos::body(1, 0)).unwrap());
+    assert!(prefix.x > 72.0 + 108.0, "the prefix passes the first stop: {}", prefix.x);
+    assert!(greeting.top > prefix.top + 1.0, "the greeting wraps to line 2");
+    assert!((greeting.x - 180.0).abs() < 0.5, "the greeting starts at the first stop: {}", greeting.x);
+    assert!(next.top > greeting.top + 1.0 && (next.x - 72.0).abs() < 0.01, "the next paragraph starts at the margin");
+}
+
+/// The first paragraph's lines: where each starts (character offset) and its tab leaders.
+fn tab_lines(d: &Document) -> Vec<(usize, usize)> {
+    let l = lay(d);
+    let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!() };
+    para.lines.iter().map(|l| (para.clusters.get(l.c0).map_or(usize::MAX, |c| c.start), l.leaders.len())).collect()
+}
+
+/// A leading tab has nothing to move with: the line breaks after it, and a word that fits a
+/// line but not after the tab goes whole to the next line instead of being split. A floating
+/// object's anchor before the tab takes no room, so it doesn't count either.
+#[test]
+fn a_word_after_a_leading_tab_is_not_split() {
+    let mut d = Document::from_text("\tWonderful");
+    let l = lay(&d);
+    let w = l.caret(&Pos::body(0, 10)).unwrap().x - l.caret(&Pos::body(0, 1)).unwrap().x;
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.indent_right = Some(468.0 - (w + 10.0))).unwrap();
+    assert_eq!(tab_lines(&d).iter().map(|l| l.0).collect::<Vec<_>>(), vec![0, 1]);
+    d.insert_object(&Pos::body(0, 0), picture(50.0, 30.0, page_float(300.0, 300.0)), &Default::default()).unwrap();
+    assert_eq!(tab_lines(&d).len(), 2, "after an anchor: no line of its own");
+}
+
+/// A tab before a word longer than a whole line stays: moving it would give it a line of its own.
+#[test]
+fn a_tab_before_a_word_longer_than_a_line_stays() {
+    let d = Document::from_text(&format!("[1]\t{}", "x".repeat(120)));
+    assert_eq!(tab_lines(&d).get(1).map(|l| l.0), Some(4));
+}
+
+/// A tab whose word fits a whole line but not after the first stop there stays too.
+#[test]
+fn a_tab_whose_word_would_not_fit_after_the_next_stop_stays() {
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    let mut d = Document::from_text("Head\tWonderful");
+    let l = lay(&d);
+    let w = l.caret(&Pos::body(0, 14)).unwrap().x - l.caret(&Pos::body(0, 5)).unwrap().x;
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
+        p.indent_right = Some(468.0 - (100.0 + w - 5.0));
+        p.tabs = Some(vec![TabStop { pos: 100.0, align: TabAlign::Left, leader: TabLeader::None }]);
+    })
+    .unwrap();
+    assert_eq!(tab_lines(&d).iter().map(|l| l.0).collect::<Vec<_>>(), vec![0, 5]);
+}
+
+/// A centre positional tab whose word doesn't fit goes to the next line with it: the room there
+/// is measured from the positional tab's place, not from the paragraph's first tab stop.
+#[test]
+fn a_positional_tab_that_wraps_moves_with_its_text() {
+    use wordcraft_doc::para::{PTabAlign, PTabBase};
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    let probe = lay(&Document::from_text("xx"));
+    let xw = probe.caret(&Pos::body(0, 2)).unwrap().x - probe.caret(&Pos::body(0, 1)).unwrap().x;
+    let before = "word word ";
+    // Too wide for the room after the prefix, narrower than the 468 pt line; the first stop at
+    // 430 pt would leave it only 38 pt.
+    let word = "x".repeat((430.0 / xw) as usize);
+    let mut d = ptab_doc(before, &word, ptab(PTabAlign::Center, PTabBase::Margin, TabLeader::None), (0.0, 0.0));
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
+        p.tabs = Some(vec![TabStop { pos: 430.0, align: TabAlign::Left, leader: TabLeader::None }]);
+    })
+    .unwrap();
+    assert_eq!(tab_lines(&d).get(1).map(|l| l.0), Some(before.len()));
+}
+
+/// On a hanging indent's first line the tab after the label ("[1]") stays with the label, also
+/// when the word after it would fit a whole line.
+#[test]
+fn a_hanging_indent_tab_stays_with_its_label() {
+    let probe = lay(&Document::from_text("xx"));
+    let xw = probe.caret(&Pos::body(0, 2)).unwrap().x - probe.caret(&Pos::body(0, 1)).unwrap().x;
+    // Wider than the 432 pt after the 36 pt stop, narrower than the 468 pt line.
+    let mut d = Document::from_text(&format!("[1]\t{}", "x".repeat((450.0 / xw) as usize)));
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
+        p.indent_left = Some(36.0);
+        p.indent_first = Some(-36.0);
+    })
+    .unwrap();
+    assert_eq!(tab_lines(&d).get(1).map(|l| l.0), Some(4));
+}
+
+/// #1839: a TOC entry whose title fits but whose page number doesn't. The tab moves to the next
+/// line with the number: its leader fills that line and the number ends at the right stop, also
+/// when the title already ends past the stop (the tab's next stop is past the right indent).
+#[test]
+fn a_toc_page_number_that_does_not_fit_moves_with_its_leader() {
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    let probe = lay(&Document::from_text("Heading\t63"));
+    let title = probe.caret(&Pos::body(0, 7)).unwrap().x - 72.0;
+    let num = probe.caret(&Pos::body(0, 10)).unwrap().x - probe.caret(&Pos::body(0, 8)).unwrap().x;
+    let width = title + num / 4.0;
+    for stop in [width, title - 10.0] {
+        let mut d = Document::from_text("Heading\t63");
+        d.settings.default_tab = 720.0;
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
+            p.indent_right = Some(468.0 - width);
+            p.tabs = Some(vec![TabStop { pos: stop, align: TabAlign::Right, leader: TabLeader::Dot }]);
+        })
+        .unwrap();
+        assert_eq!(tab_lines(&d), vec![(0, 0), (7, 1)], "stop {stop}");
+        let l = lay(&d);
+        let (head, end) = (l.caret(&Pos::body(0, 0)).unwrap(), l.caret(&Pos::body(0, 10)).unwrap());
+        assert!(end.top > head.top + 1.0, "the number is on line 2");
+        assert!((end.x - (72.0 + stop)).abs() < 0.5, "the number ends at the stop {stop}: {}", end.x);
+        // The leader the renderer draws spans line 2 from its start to the number.
+        let Some(Placed::Lines { para, x, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!() };
+        let line = &para.lines[1];
+        let (tab, _) = line.leaders[0];
+        let (from, to) = (x + line.cl_left(tab).unwrap(), x + line.cl_right(tab).unwrap());
+        assert!((from - head.x).abs() < 0.5, "the leader starts at the line start: {from}");
+        assert!((to - (end.x - num)).abs() < 0.5, "the leader ends at the number: {to}");
+    }
+}
+
 #[test]
 fn footnotes_sit_at_page_bottom() {
     crate::test_fonts();
@@ -5411,7 +6424,7 @@ fn word_2003_indent_lefts(
     para: &dyn Fn(&mut ParaProps),
 ) -> (Vec<f32>, Option<f32>) {
     let mut d = Document::from_text(&"Words beside the picture here. ".repeat(20));
-    d.settings.compat_mode = mode;
+    d.settings.compat_mode = Some(mode);
     d.settings.do_not_suppress_indentation = rules;
     let num = numbered.then(|| Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered));
     d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
@@ -6117,6 +7130,22 @@ fn line_numbers_follow_the_line_number_style() {
     assert!(styled.iter().all(|(size, color)| *size == 8.0 && *color == red), "{styled:?}");
 }
 
+/// A page break ending a paragraph keeps the paragraph mark with it, which Word draws on the
+/// break's line: the mark's line takes no line number. Word for Mac 16.114.4, a manuscript with
+/// `w:lnNumType w:countBy="1"` whose sections each end with a page break after their last text:
+/// the line numbers go on unbroken across each break.
+#[test]
+fn the_mark_kept_with_a_closing_page_break_takes_no_line_number() {
+    crate::test_fonts();
+    let mut d = Document::from_text("Text\u{000C}\nNext");
+    d.last_section.line_numbers = Some(Default::default());
+    let l = lay(&d);
+    // Line numbers per page: one beside "Text", one beside "Next" (2, not 3).
+    let numbers: Vec<usize> =
+        l.pages.iter().map(|pg| pg.items.iter().filter(|it| matches!(it, Placed::Lines { story, .. } if *story == DECOR_STORY)).count()).collect();
+    assert_eq!(numbers, [1, 1]);
+}
+
 /// #6018: German Word saves the "line number" style as `Zeilennummer`; the numbers still take
 /// its formatting, found by the built-in name.
 #[test]
@@ -6773,6 +7802,89 @@ fn repeated_header_moves_with_the_first_row_that_does_not_fit() {
     assert_eq!(rows_per_page(80.0)[0], vec![0, 1]);
     // Only the header fits: it goes to the next page with the first row instead of staying alone.
     assert_eq!(rows_per_page(40.0), vec![vec![], vec![0, 1, 2]]);
+}
+
+/// #6870: a table whose rows can't split and are all kept with the next (keep with next on the
+/// paragraphs of every row, the usual way to keep a short table on one page) moves to the next
+/// page whole when it doesn't fit, its repeated header row with it: the header row is never left
+/// alone at the foot of a page. Swept across the page break.
+#[test]
+fn a_repeated_header_moves_on_with_rows_kept_with_the_next() {
+    let doc = |fillers: usize| {
+        let mut d = Document::new();
+        for i in 0..fillers {
+            let mut p = wordcraft_doc::Paragraph::with_text(&format!("Filler {i}"), Default::default());
+            p.props.space_after = Some(0.0);
+            d.body.push(wordcraft_doc::para_block(p));
+        }
+        let mut t = Table::new(9, 2, 468.0);
+        for (ri, row) in t.rows.iter_mut().enumerate() {
+            row.props.header = ri == 0;
+            row.props.cant_split = true;
+            for cell in &mut row.cells {
+                let mut p = wordcraft_doc::Paragraph::with_text(&format!("Row {ri}"), Default::default());
+                p.props.keep_next = Some(true);
+                cell.blocks = vec![wordcraft_doc::para_block(p)];
+            }
+        }
+        d.insert_block(StoryRef::Body, &Path::top(d.body.len()), wordcraft_doc::Block::Table(t)).unwrap();
+        d
+    };
+    // The pages the table was found on, over the sweep.
+    let mut on_pages = std::collections::BTreeSet::new();
+    for fillers in 1..60 {
+        let pages: Vec<Vec<usize>> = lay(&doc(fillers))
+            .pages
+            .iter()
+            .map(|p| p.items.iter().filter_map(|i| if let Placed::Cell { row, cell: 0, .. } = i { Some(*row) } else { None }).collect())
+            .collect();
+        for (n, rows) in pages.iter().enumerate() {
+            assert!(rows.is_empty() || rows.iter().any(|r| *r != 0), "{fillers} fillers: page {} holds only the header row: {pages:?}", n + 1);
+        }
+        let with_rows: Vec<usize> = (0..pages.len()).filter(|n| !pages[*n].is_empty()).collect();
+        let [page] = with_rows[..] else { panic!("{fillers} fillers: the kept table stays on one page: {pages:?}") };
+        assert_eq!(pages[page], (0..9).collect::<Vec<usize>>(), "{fillers} fillers: every row, once");
+        on_pages.insert(page);
+    }
+    assert_eq!(on_pages.into_iter().collect::<Vec<_>>(), [0, 1], "the sweep moves the table across the page break");
+}
+
+/// #6870 review: rows kept with the next that are taller together than a page under the
+/// repeated header can't move on whole: they still run across the pages, every row once, and no
+/// page holds only the header row.
+#[test]
+fn rows_kept_with_the_next_taller_than_a_page_still_run_across_pages() {
+    let doc = |fillers: usize| {
+        let mut d = Document::new();
+        for i in 0..fillers {
+            let mut p = wordcraft_doc::Paragraph::with_text(&format!("Filler {i}"), Default::default());
+            p.props.space_after = Some(0.0);
+            d.body.push(wordcraft_doc::para_block(p));
+        }
+        let mut t = Table::new(61, 1, 468.0);
+        for (ri, row) in t.rows.iter_mut().enumerate() {
+            row.props.header = ri == 0;
+            row.props.cant_split = true;
+            let mut p = wordcraft_doc::Paragraph::with_text(&format!("Row {ri}"), Default::default());
+            p.props.keep_next = Some(true);
+            row.cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+        }
+        d.insert_block(StoryRef::Body, &Path::top(d.body.len()), wordcraft_doc::Block::Table(t)).unwrap();
+        d
+    };
+    for fillers in [1, 10, 25, 40] {
+        let pages: Vec<Vec<usize>> = lay(&doc(fillers))
+            .pages
+            .iter()
+            .map(|p| p.items.iter().filter_map(|i| if let Placed::Cell { row, cell: 0, .. } = i { Some(*row) } else { None }).collect())
+            .collect();
+        for (n, rows) in pages.iter().enumerate() {
+            assert!(rows.is_empty() || rows.iter().any(|r| *r != 0), "{fillers} fillers: page {} holds only the header row: {pages:?}", n + 1);
+        }
+        let body: Vec<usize> = pages.iter().flatten().copied().filter(|r| *r != 0).collect();
+        assert_eq!(body, (1..61).collect::<Vec<usize>>(), "{fillers} fillers: every row once, in order");
+        assert!(pages.iter().filter(|r| !r.is_empty()).count() >= 2, "{fillers} fillers: across pages: {pages:?}");
+    }
 }
 
 #[test]
@@ -7740,6 +8852,21 @@ fn a_tight_outline_is_worked_out_at_the_size_the_object_is_drawn() {
     assert_eq!(drawn, outline(&shape(300.0, 100.0), (300.0, 100.0)), "the outline of the shape at the size it is drawn");
     assert_ne!(drawn, outline(&shape(50.0, 100.0), (50.0, 100.0)), "not at its own size");
 }
+
+/// #6770 review: a group's members fill it however far its share of the page sizes it, past the
+/// 4000 pt an object's own size stops at.
+#[test]
+fn a_groups_members_fill_it_past_4000_pt() {
+    use wordcraft_doc::para::{GroupChild, RelSize, SizeFrom};
+    let mut d = Document::from_text("One");
+    let float = wordcraft_doc::para::Float { rel_h: Some(RelSize { from: SizeFrom::Page, pct: 600_000 }), ..page_float(0.0, 0.0) };
+    let member = GroupChild { x: 0.0, y: 0.0, obj: rect_shape(100.0, 100.0, Default::default()) };
+    let g = InlineObject::Group { w: 100.0, h: 100.0, float, ch_w: 100.0, ch_h: 100.0, children: vec![member], canvas: None };
+    d.insert_object(&Pos::body(0, 3), g, &Default::default()).unwrap();
+    let want = d.last_section.page_h * 6.0;
+    let r = shapes(&lay(&d).pages[0].items)[0];
+    assert!((r.h - want).abs() < 0.5, "{r:?}, not {want} high");
+}
 #[test]
 fn text_boxes_show_in_headers_footers_cells_and_notes() {
     crate::test_fonts();
@@ -7926,6 +9053,135 @@ fn line_spacing_does_not_scale_pictures() {
     // it, not (picture + descent) x 1.15.
     assert!((line.height - (144.0 + 0.15 * natural)).abs() < 0.01, "line {} for a 144pt picture (text {natural})", line.height);
     assert!((line.baseline - line.top - 144.0).abs() < 0.01, "the picture stands on the baseline");
+}
+
+#[test]
+fn picture_auto_spacing_leading() {
+    use wordcraft_doc::props::LineSpacing;
+    // Word Mac: single, 1.15 and double spacing add only the font's extra leading.
+    for (multiple, manual_break) in [1.0, 1.15, 2.0].into_iter().flat_map(|m| [false, true].map(|b| (m, b))) {
+        let mut d = Document::from_text("");
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.line_spacing = Some(LineSpacing::Multiple(multiple));
+        let chr = wordcraft_doc::CharProps { font: Some("Arial".into()), size: Some(10.0), ..Default::default() };
+        p.insert_object(0, picture(144.0, 144.0, Default::default()), &chr).unwrap();
+        if manual_break {
+            p.insert_text(p.len(), &wordcraft_doc::para::LINE_BREAK.to_string(), &chr).unwrap();
+        }
+        let l = lay(&d);
+        let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!() };
+        let line = &para.lines[0];
+        assert_eq!(line.end, if manual_break { para::LineEnd::LineBreak } else { para::LineEnd::Para });
+        let style = &para.styles[para.clusters[0].style as usize];
+        let natural = style.ascent + style.descent;
+        let expected = (144.0 + natural * (multiple - 1.0)).max(natural * multiple);
+        assert!((line.height - expected).abs() < 0.01, "{multiple}: {} vs {expected}", line.height);
+        assert!((line.baseline - line.top - 144.0).abs() < 0.01, "the picture stands on the baseline");
+    }
+}
+
+/// A text box is no picture: a line of one, alone or beside a picture, keeps the font's descent
+/// below it like a line with text, multiple spacing adding its share of the font's height (#2454;
+/// a legacy check box sizes its line as text of its size, see
+/// `lowered_pictures_and_check_boxes_take_words_line_heights`).
+#[test]
+fn textbox_keeps_line_descent() {
+    use wordcraft_doc::props::LineSpacing;
+    let mut failures = Vec::new();
+    for multiple in [1.0, 1.15, 2.0] {
+        for with_picture in [false, true] {
+            let mut d = Document::from_text("");
+            let id = d.add_part(
+                wordcraft_doc::PartKind::TextBox,
+                vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Box text", Default::default()))],
+            );
+            let mut object = picture(90.0, 144.0, Default::default());
+            if let InlineObject::Shape { kind, story, .. } = &mut object {
+                *kind = wordcraft_doc::para::ShapeKind::TextBox;
+                *story = Some(id);
+            }
+            let chr = wordcraft_doc::CharProps { font: Some("Arial".into()), size: Some(10.0), ..Default::default() };
+            let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            p.props.line_spacing = Some(LineSpacing::Multiple(multiple));
+            p.insert_object(0, object, &chr).unwrap();
+            if with_picture {
+                p.insert_object(p.len(), picture(90.0, 144.0, Default::default()), &chr).unwrap();
+            }
+            let l = lay(&d);
+            let para = l.pages[0]
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Placed::Lines { story: StoryRef::Body, para, .. } => Some(para),
+                    _ => None,
+                })
+                .unwrap();
+            let line = &para.lines[0];
+            let style = &para.styles[para.clusters[0].style as usize];
+            let tallest = para.clusters.iter().map(|c| c.obj_h).fold(0.0f32, f32::max);
+            assert!(tallest > style.ascent, "the fixture must exceed the text ascent");
+            assert!(line.height.is_finite());
+            let natural = style.ascent + style.descent;
+            let expected = (tallest + style.descent + (multiple - 1.0) * natural).max(natural * multiple);
+            if (line.height - expected).abs() >= 0.01 {
+                failures.push(format!("picture={with_picture}, spacing={multiple}: {} vs {expected}", line.height));
+            }
+            assert!((line.baseline - line.top - tallest).abs() < 0.01);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn picture_skips_hidden_box() {
+    use wordcraft_doc::props::LineSpacing;
+    let mut d = Document::from_text("");
+    let id = d.add_part(wordcraft_doc::PartKind::TextBox, vec![]);
+    let mut anchor = picture(90.0, 144.0, wordcraft_doc::para::Float { hidden: true, ..Default::default() });
+    if let InlineObject::Shape { kind, story, .. } = &mut anchor {
+        *kind = wordcraft_doc::para::ShapeKind::TextBox;
+        *story = Some(id);
+    }
+    let chr = wordcraft_doc::CharProps { font: Some("Arial".into()), size: Some(10.0), ..Default::default() };
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.line_spacing = Some(LineSpacing::Multiple(1.0));
+    p.insert_object(0, anchor, &chr).unwrap();
+    p.insert_object(p.len(), picture(90.0, 144.0, Default::default()), &chr).unwrap();
+    let l = lay(&d);
+    let para = l.pages[0]
+        .items
+        .iter()
+        .find_map(|i| match i {
+            Placed::Lines { story: StoryRef::Body, para, .. } => Some(para),
+            _ => None,
+        })
+        .unwrap();
+    assert!((para.lines[0].height - 144.0).abs() < 0.01, "hidden anchors take no font height");
+}
+
+#[test]
+fn odf_inline_pictures_keep_fractional_twips() {
+    let mut doc = Document::new();
+    let height = 72.0 * 2.5 / 2.54;
+    doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, picture(100.0, height, Default::default()), &Default::default()).unwrap();
+    let mut cache = LayoutCache::new();
+    let mut ascent = |doc: &Document| {
+        layout(doc, &mut cache, &LayoutOptions::default()).pages[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Placed::Lines { para, l0, .. } => Some(para.lines[*l0].text_asc),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let word = ascent(&doc);
+    doc.settings.odf = Some(wordcraft_doc::OdfLayout::default());
+    let odf = ascent(&doc);
+    assert!((odf - height).abs() < 0.001, "ODF height {odf} should keep the full {height} pt");
+    assert!(word < odf && odf - word < 0.05);
+    doc.settings.odf = None;
+    assert_eq!(ascent(&doc), word);
 }
 
 #[test]
@@ -8189,7 +9445,7 @@ fn an_inline_picture_moves_with_its_runs_position() {
 fn bare_turned_inline_picture_keeps_its_frame() {
     let room = |rot: f32, bare_turn: bool, compat: u32| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = compat;
+        d.settings.compat_mode = Some(compat);
         let float = wordcraft_doc::para::Float { rot, bare_turn, ..Default::default() };
         if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(0).map(std::sync::Arc::make_mut) {
             p.insert_object(0, picture(120.0, 60.0, float), &Default::default()).unwrap();
@@ -8373,7 +9629,8 @@ fn cell_margins_are_where_cell_text_starts() {
 /// Line count and, per line, how far the text (trailing spaces excluded) reaches.
 fn justified_lines(text: &str, compat_mode: u32, align: Align) -> (usize, Vec<f32>) {
     let mut d = Document::from_text(text);
-    d.settings.compat_mode = compat_mode;
+    in_wrap_test_font(&mut d);
+    d.settings.compat_mode = Some(compat_mode);
     d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.align = Some(align)).unwrap();
     let l = lay(&d);
     let mut ends = Vec::new();
@@ -8458,18 +9715,59 @@ fn leading_spaces_keep_their_width_in_justified_lines() {
     }
 }
 
+/// On a justified line of many spaces a word may overrun it by less of its width than on one of
+/// few: Word for Mac 16.114.4, Georgia 11 pt, "the" after 50 one-letter words fits up to 0.3388
+/// of its width with the space before it, after 13 four-letter words up to 0.349.
+#[test]
+fn a_word_overruns_a_justified_line_of_many_spaces_by_less() {
+    let chr = wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(12.0), ..Default::default() };
+    let para = |text: &str, align: Align, right: f32| {
+        let mut d = Document::new();
+        d.settings.compat_mode = Some(15);
+        let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
+        p.props = ParaProps { align: Some(align), indent_right: Some(right), ..Default::default() };
+        d.body = vec![wordcraft_doc::para_block(p)];
+        d
+    };
+    let first = |d: &Document| {
+        let l = lay(d);
+        let para = l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para) } else { None }).unwrap();
+        let line = &para.lines[0];
+        d.para(StoryRef::Body, &Path::top(0)).unwrap().text[line.start..line.stop].split_whitespace().count()
+    };
+    // Widths of "a", "the" and a space, from a left-aligned line.
+    let probe = para("a the", Align::Left, 0.0);
+    let l = lay(&probe);
+    let pl = l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para) } else { None }).unwrap();
+    let a = pl.x_of(0, 1).unwrap() - pl.x_of(0, 0).unwrap();
+    let sw = pl.x_of(0, 2).unwrap() - pl.x_of(0, 1).unwrap();
+    let the = pl.x_of(0, 5).unwrap() - pl.x_of(0, 2).unwrap();
+    let n = 48;
+    // n words "a", then "the": n spaces in all, the one before "the" included.
+    let natural = n as f32 * a + n as f32 * sw + the;
+    let full = probe.last_section.text_width();
+    let text = format!("{} the {}", vec!["a"; n].join(" "), vec!["tail"; 30].join(" "));
+    let share = 0.3337 + 0.215 / n as f32;
+    assert!(share < 0.34 && n as f32 * sw * 0.25 > 0.36 * (the + sw), "the word, not the spaces, sets the limit");
+    // 0.345 of the word overruns by more than Word allows here (0.338), less than the old 0.355.
+    for (overrun, words) in [((share - 0.004) * (the + sw), n + 1), (0.345 * (the + sw), n)] {
+        let d = para(&text, Align::Justify, full - (natural - overrun));
+        assert_eq!(first(&d), words, "overrun {overrun:.2} of the word's {:.2}", the + sw);
+    }
+}
+
 /// Measured in Word for Mac (compatibility mode 15, justified paragraphs of one repeated word,
 /// the right indent leaving room for N words plus one more that fits only if the spaces shrink):
 /// the spaces give up at most a quarter of their width, and a word with the space before it may
-/// overrun the line by at most 0.355 of its own width ("nn" fitted with its line's spaces 14.5%
-/// shrunk, "nnnn" with 25%). WordCraft allowed 20% whatever the word, so long words wrapped too
+/// overrun the line by at most 0.3337 + 0.215 / n of its own width, n the line's spaces ("nn"
+/// fitted with its line's spaces 14.5% shrunk, "nnnn" with 25%). WordCraft allowed 20% whatever the word, so long words wrapped too
 /// early and short ones too late.
 #[test]
 fn justified_spaces_shrink_a_quarter_at_most_and_by_the_word() {
     let chr = wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(12.0), ..Default::default() };
     let para = |text: &str, align: Align, right: f32| {
         let mut d = Document::new();
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
         p.props = ParaProps { align: Some(align), indent_right: Some(right), ..Default::default() };
         d.body = vec![wordcraft_doc::para_block(p)];
@@ -8491,7 +9789,7 @@ fn justified_spaces_shrink_a_quarter_at_most_and_by_the_word() {
         let w = pl.x_of(0, word.len()).unwrap() - pl.x_of(0, 0).unwrap();
         let sw = pl.x_of(0, word.len() + 1).unwrap() - pl.x_of(0, word.len()).unwrap();
         let spaces = n as f32 * sw;
-        let room = (0.25 * spaces).min(0.355 * (w + sw));
+        let room = (0.25 * spaces).min((0.3337 + 0.215 / n as f32) * (w + sw));
         let width = |overrun: f32| (n + 1) as f32 * w + spaces - overrun;
         let text = vec![word; 3 * n].join(" ");
         let full = probe.last_section.text_width();
@@ -8501,6 +9799,69 @@ fn justified_spaces_shrink_a_quarter_at_most_and_by_the_word() {
         }
         // Left-aligned text never shrinks.
         assert_eq!(first(&para(&text, Align::Left, full - width(0.1))), n, "'{word}' left-aligned");
+    }
+}
+
+/// Measured in Word for Windows (compatibility mode 15, a word after a run of 1, 3, 6 or 12
+/// spaces, Latin and Thai): the word may overrun the line by a quarter of the line's spaces,
+/// capped at 0.355 of its width with the whole run before it, not one space (a run typed to push
+/// the text along, as letters often are). Each run length is checked 0.1 pt inside and outside
+/// that room, and Thai text after a run of 12. A bookmark inside the run doesn't cut it short.
+/// Left-aligned and distributed lines never shrink: the DOCX reader maps `thaiDistribute`, which
+/// Word never shrinks, to distributed until #3072 tells the two apart.
+#[test]
+fn a_word_after_a_run_of_spaces_overruns_with_the_whole_run() {
+    for (word, run) in [("nn", 1), ("nn", 3), ("nn", 6), ("nn", 12), ("\u{0E01}\u{0E01}", 12)] {
+        overruns_with_the_whole_run(word, run);
+    }
+}
+
+/// [`a_word_after_a_run_of_spaces_overruns_with_the_whole_run`] for `word` six times, a run of
+/// `run` spaces, then more of `word`.
+fn overruns_with_the_whole_run(word: &str, run: usize) {
+    let chr = wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(12.0), ..Default::default() };
+    let para = |text: &str, align: Align, right: f32| {
+        let mut d = Document::new();
+        d.settings.compat_mode = Some(15);
+        let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
+        p.props = ParaProps { align: Some(align), indent_right: Some(right), ..Default::default() };
+        d.body = vec![wordcraft_doc::para_block(p)];
+        d
+    };
+    let first = |d: &Document| {
+        let l = lay(d);
+        let para = l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para) } else { None }).unwrap();
+        let line = &para.lines[0];
+        let text = &d.para(StoryRef::Body, &Path::top(0)).unwrap().text[line.start..line.stop];
+        text.split(|c: char| c.is_whitespace() || c == wordcraft_doc::para::OBJ).filter(|w| !w.is_empty()).count()
+    };
+    let n = 6;
+    let probe = para(&format!("{word} {word}"), Align::Left, 0.0);
+    let l = lay(&probe);
+    let pl = l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para) } else { None }).unwrap();
+    let w = pl.x_of(0, word.len()).unwrap() - pl.x_of(0, 0).unwrap();
+    let sw = pl.x_of(0, word.len() + 1).unwrap() - pl.x_of(0, word.len()).unwrap();
+    let spaces = (n - 1 + run) as f32 * sw;
+    let room = (0.25 * spaces).min(0.355 * (w + run as f32 * sw));
+    if run >= 6 {
+        assert!(room > 0.355 * (w + sw) + 0.5, "{word} after {run}: the run must allow more than one space would: {room:.2}");
+    }
+    let text = format!("{}{}{}", vec![word; n].join(" "), " ".repeat(run), vec![word; 20].join(" "));
+    let full = probe.last_section.text_width();
+    let width = |overrun: f32| (n + 1) as f32 * w + spaces - overrun;
+    // Before the run's last space: counting from the bookmark would leave one space.
+    let mid_run = vec![word; n].join(" ").len() + run - 1;
+    for marked in [false, true] {
+        for (overrun, words) in [(room - 0.1, n + 1), (room + 0.1, n)] {
+            let mut d = para(&text, Align::Justify, full - width(overrun));
+            if marked {
+                d.insert_object(&Pos::body(0, mid_run), InlineObject::BookmarkStart { name: "mid".into() }, &Default::default()).unwrap();
+            }
+            assert_eq!(first(&d), words, "{word} after {run}, bookmark in the run {marked}: overrun {overrun:.2} of {room:.2} allowed");
+        }
+    }
+    for align in [Align::Left, Align::Distribute] {
+        assert_eq!(first(&para(&text, align, full - width(0.1))), n, "{word} after {run}: {align:?} text never shrinks");
     }
 }
 
@@ -8517,7 +9878,7 @@ fn justified_line_with_a_tab_shrinks_only_the_spaces_after_it() {
     let tab_at = 200.0;
     let para = |text: &str, right: f32| {
         let mut d = Document::new();
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
         p.props = ParaProps {
             align: Some(Align::Justify),
@@ -8592,7 +9953,7 @@ fn justified_line_with_multiple_tabs_shrinks_only_spaces_after_last_tab() {
     let tab2_at = 240.0;
     let para = |text: &str, right: f32| {
         let mut d = Document::new();
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
         p.props = ParaProps {
             align: Some(Align::Justify),
@@ -8669,7 +10030,7 @@ fn justified_line_with_tab_and_no_spaces_after_it_does_not_shrink() {
     let tab_at = 200.0;
     let para = |text: &str, right: f32| {
         let mut d = Document::new();
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
         p.props = ParaProps {
             align: Some(Align::Justify),
@@ -8725,7 +10086,7 @@ fn justified_lines_with_tab_shrink_spaces_in_word_2013_mode() {
     let tab_at = 36.0; // default 0.5" tab stop
     let para = |text: &str, right: f32, mode: u32| {
         let mut d = Document::new();
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
         p.props = ParaProps { align: Some(Align::Justify), indent_right: Some(right), ..Default::default() };
         d.body = vec![wordcraft_doc::para_block(p)];
@@ -8777,7 +10138,7 @@ fn justified_line_with_leading_tab_shrinks_spaces() {
     let tab_at = 36.0; // default 0.5" tab stop
     let para = |text: &str, right: f32| {
         let mut d = Document::new();
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
         p.props = ParaProps { align: Some(Align::Justify), indent_right: Some(right), ..Default::default() };
         d.body = vec![wordcraft_doc::para_block(p)];
@@ -8813,7 +10174,7 @@ fn justified_line_with_non_left_tab_preserves_anchor_and_does_not_shrink() {
     let chr = wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(12.0), ..Default::default() };
     let para = |text: &str, right: f32, tabs: Vec<TabStop>| {
         let mut d = Document::new();
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
         p.props = ParaProps { align: Some(Align::Justify), indent_right: Some(right), tabs: Some(tabs), ..Default::default() };
         d.body = vec![wordcraft_doc::para_block(p)];
@@ -10346,9 +11707,10 @@ fn compatibility_mode_decides_where_a_table_s_edge_sits() {
     use wordcraft_doc::props::{Border, BorderStyle, Borders};
     let cell_text_x = |mode: u32| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let line = Some(Border { style: BorderStyle::Single, width: 0.5, color: None, space: 0.0 });
         let mut t = Table::new(1, 1, 200.0);
+        t.props.indent = Some(0.0);
         t.props.borders = Some(Borders { top: line, left: line, bottom: line, right: line, between: line, inside_v: line });
         t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("cell", Default::default()))];
         d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t))];
@@ -10356,7 +11718,8 @@ fn compatibility_mode_decides_where_a_table_s_edge_sits() {
         l.pages[0].items.iter().find_map(|i| if let Placed::Lines { x, .. } = i { Some(*x) } else { None }).unwrap()
     };
     // Word 2013+: the border at the margin (moved in by half its width), the text a cell margin
-    // inside it. Earlier modes: the text at the margin, the border a cell margin outside it.
+    // inside it. Earlier modes (with an explicit `w:tblInd`): the text at the margin, the border a
+    // cell margin outside it.
     assert!((cell_text_x(15) - (72.0 + 0.25 + 5.4)).abs() < 0.01, "{}", cell_text_x(15));
     assert!((cell_text_x(12) - 72.0).abs() < 0.01, "{}", cell_text_x(12));
 }
@@ -10405,7 +11768,7 @@ fn a_floating_table_moved_below_another_keeps_its_edge_before_word_2013_layout()
     use wordcraft_doc::props::TableFloat;
     let narrow_x = |mode: u32, in_cell: bool| {
         let mut d = Document::from_text("Body.");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let table = |w: f32, text: &str, dist: [f32; 4]| {
             let mut t = Table::new(1, 1, w);
             t.props.cell_margins = Some([0.0; 4]);
@@ -10678,6 +12041,73 @@ fn no_line_break_right_after_a_slash() {
     assert!(lines > 10, "{lines} lines");
 }
 
+/// Measured in Word for Windows 16.0.20527 (compatibility modes 14 and 15, TH SarabunPSK, Thai in
+/// `w:cs` runs, each side of the slash and the slash in runs of their own): a line can end right
+/// after a slash with Thai after it, in a Latin run or a `w:cs` one. With Thai only before it,
+/// only after a `w:cs` slash: in a Latin run ("แผนการพัฒนา" + "/planning") the word stays whole.
+/// A `w:cs` slash between a Latin letter or digit and Thai is a place to break before as well;
+/// between Latin letters and digits, in either run, a slash is neither.
+#[test]
+fn a_slash_next_to_thai_is_a_place_to_break_after() {
+    // (line ends after a slash, line ends before one) at widths that all hold the slashed word:
+    // words before it make it wrap, and it never splits for want of room. Eight of them, so that
+    // even after "2563" the line that breaks before the slash is wider than the narrowest.
+    let breaks = |parts: &[(&str, bool)]| {
+        let head = "word word word word word word word word ";
+        let mut p = wordcraft_doc::Paragraph::new();
+        p.text = format!("{head}{}", parts.iter().map(|(t, _)| *t).collect::<String>());
+        p.runs = std::iter::once(wordcraft_doc::Run { len: head.len(), props: Default::default() })
+            .chain(parts.iter().map(|&(t, cs)| wordcraft_doc::Run {
+                len: t.len(),
+                props: wordcraft_doc::CharProps { cs: cs.then_some(true), ..Default::default() },
+            }))
+            .collect();
+        let text = p.text.clone();
+        let (mut after, mut before) = (Vec::new(), false);
+        // 1 pt steps: the width that breaks before a slash, not after it, is as narrow as the slash.
+        for m in 100..=380 {
+            let mut d = Document::from_text("");
+            d.body = vec![wordcraft_doc::para_block(p.clone())];
+            d.last_section.margin_right = m as f32;
+            let l = lay(&d);
+            for it in &l.pages[0].items {
+                if let Placed::Lines { para, l0, l1, .. } = it {
+                    for line in &para.lines[*l0..*l1] {
+                        if line.stop < text.len() && text[..line.stop].ends_with('/') {
+                            after.push(line.stop);
+                        }
+                        before |= line.stop > head.len() && text[line.stop..].starts_with('/');
+                    }
+                }
+            }
+        }
+        (after, before, text)
+    };
+    let (t, l) = (true, false);
+    for (parts, after, before) in [
+        (&[("ดำเนินการ", t), ("/", t), ("แผนการพัฒนา", t)][..], true, false),
+        (&[("ดำเนินการ", t), ("/", l), ("แผนการพัฒนา", t)], true, false),
+        (&[("ปีงบประมาณ", t), ("/", t), ("2563", l)], true, false),
+        (&[("ปีงบประมาณ", t), ("/", l), ("2563", l)], false, false),
+        (&[("แผนการพัฒนา", t), ("/", t), ("planning", l)], true, false),
+        (&[("แผนการพัฒนา", t), ("/", l), ("planning", l)], false, false),
+        (&[("planning", l), ("/", l), ("แผนการพัฒนา", t)], true, false),
+        (&[("planning", l), ("/", t), ("แผนการพัฒนา", t)], true, true),
+        (&[("2563", l), ("/", l), ("แผนการพัฒนา", t)], true, false),
+        (&[("2563", l), ("/", t), ("แผนการพัฒนา", t)], true, true),
+        (&[("development", l), ("/", l), ("planning", l)], false, false),
+        (&[("development", l), ("/", t), ("planning", l)], false, false),
+        (&[("2563", l), ("/", t), ("2564", l)], false, false),
+    ] {
+        let (got_after, got_before, text) = breaks(parts);
+        assert_eq!((!got_after.is_empty(), got_before), (after, before), "{text:?}: (ends after a slash, ends before one)");
+    }
+    // A web address with a Thai last part breaks after the slash before the Thai only.
+    let (got, _, text) = breaks(&[("https://th.wiki.org/wiki/", l), ("ภาษาไทย", t)]);
+    assert!(!got.is_empty(), "no line of {text:?} ends after a slash");
+    assert!(got.iter().all(|&e| text[..e].ends_with("wiki/")), "{text:?} ends after another slash: {got:?}");
+}
+
 #[test]
 fn multiple_spacing_adds_a_multiple_of_the_tallest_run_not_of_the_mixed_line() {
     // A line mixing fonts is taller than either font's own line; Word adds (m - 1) x the tallest
@@ -10788,6 +12218,7 @@ fn a_path_after_a_space_wraps_whole() {
     // Down to the width where the path still fits on a line (it no longer does at 425 pt).
     for m in 100..=420 {
         let mut d = Document::from_text(text);
+        in_wrap_test_font(&mut d);
         d.last_section.margin_right = m as f32;
         let lines = body_lines(&lay(&d), text);
         if lines.len() < 2 {
@@ -11226,6 +12657,66 @@ fn chart_text_the_font_lacks_is_drawn_in_a_fallback_face() {
     assert!(xs.windows(2).all(|w| w[0] <= w[1]), "{xs:?}");
 }
 
+/// Chart titles and SmartArt labels use the same graphic text path, but both are laid out here.
+#[test]
+fn graphic_labels_use_one_covering_face_for_a_base_and_its_marks() {
+    use wordcraft_doc::graphic::{Graphic, GraphicItem, GraphicKind, TextAlign};
+    use wordcraft_doc::props::Rgb;
+    crate::test_fonts();
+    let (base, mark) = ('\u{221e}', '\u{338}');
+
+    let draw = |kind, label: &str, family: &str| {
+        let items = vec![GraphicItem::Text {
+            rect: [0.0, 20.0, 216.0, 20.0],
+            text: label.into(),
+            size: 12.0,
+            color: Rgb::BLACK,
+            bold: kind == GraphicKind::Chart,
+            align: TextAlign::Center,
+            font: Some(family.into()),
+            angle: 0.0,
+        }];
+        let graphic = Graphic { kind, items, ..Default::default() };
+        let object = InlineObject::Graphic { w: 216.0, h: 72.0, alt: String::new(), float: Default::default(), graphic: Arc::new(graphic) };
+        let mut doc = Document::new();
+        doc.insert_object(&Pos::body(0, 0), object, &Default::default()).unwrap();
+        let layout = lay(&doc);
+        assert!(layout.missing_glyphs(&doc, &Default::default(), None).chars.is_empty(), "{label:?} with {family}");
+        flat(display::page_display(&doc, &layout.pages[0], &Default::default()))
+            .into_iter()
+            .filter_map(|item| match item {
+                display::Draw::Glyphs { face, text, glyphs, .. } if !text.is_empty() => Some((face, text, glyphs)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let cluster = "\u{221e}\u{338}";
+    let label = "x \u{221e}\u{338} y";
+    for kind in [GraphicKind::Chart, GraphicKind::Diagram] {
+        let bold = kind == GraphicKind::Chart;
+        let serif = wordcraft_fonts::word::resolve("Source Serif 4", bold, false).face;
+        let sans = wordcraft_fonts::word::resolve("Source Sans 3", bold, false).face;
+        assert!(serif.covers(base) && !serif.covers(mark));
+        assert!(sans.covers(base) && sans.covers(mark));
+        let runs = draw(kind, label, "Source Serif 4");
+        let [(before, prefix, left), (fallback, marked, middle), (after, suffix, right)] = runs.as_slice() else { panic!("{kind:?}: {runs:?}") };
+        assert_eq!((prefix.as_str(), marked.as_str(), suffix.as_str()), ("x ", cluster, " y"));
+        assert_eq!((before.id(), after.id()), (serif.id(), serif.id()));
+        assert!(fallback.covers(base) && fallback.covers(mark));
+        assert!(middle.iter().all(|g| g.0 != 0));
+        assert!(left[0].1 < middle[0].1 && middle[0].1 < right[right.len() - 1].1);
+
+        // A covering face stays, as does a face that composes the pair into a glyph it has.
+        for (text, family, face) in [(label, "Source Sans 3", sans), ("x =\u{338} y", "Source Serif 4", serif)] {
+            let runs = draw(kind, text, family);
+            let [(actual, drawn, glyphs)] = runs.as_slice() else { panic!("{kind:?}: {runs:?}") };
+            assert_eq!(drawn, text);
+            assert_eq!(actual.id(), face.id());
+            assert!(glyphs.iter().all(|g| g.0 != 0));
+        }
+    }
+}
+
 /// A bundled Source Sans 3 font patched so its last cmap group (U+1F916) maps `first..=last`,
 /// registered in [`wordcraft_fonts::FontDb::global`] under `family`.
 fn diagram_test_font(family: &str, first: u32, last: u32) -> (Vec<u8>, String) {
@@ -11649,6 +13140,102 @@ fn a_floating_table_in_a_cell_takes_no_room_and_the_cell_holds_it() {
     assert!(bx > ix + 200.0, "beside text at {bx}, inner table text at {ix}");
     // The cell grows to hold the whole floating table.
     assert!(below_y > last_y + 10.0, "text below the outer table at {below_y}, the inner table's last row at {last_y}");
+}
+
+#[test]
+fn a_cells_end_mark_below_its_floating_table_adds_no_line() {
+    use wordcraft_doc::para::Anchor;
+    use wordcraft_doc::props::{NumRef, TableFloat};
+    // A cell holding a floating table as wide as the cell, then the empty end-of-cell paragraph
+    // it anchors: Word ends the cell with the table (docxide-pdf nested-final-mark-*). `before`
+    // empty paragraphs come first; `bookmark` puts a bookmark in the mark; `space` is its space
+    // before; `top` the table's distance from the text above it; `shows` gives the mark a
+    // number, shading or a border.
+    // Returns the gap from the inner table's text to the text below the outer table, a line's
+    // height, where a click on the text below lands, and how far the mark's line starts above
+    // that text.
+    const SHADE: wordcraft_doc::props::Rgb = wordcraft_doc::props::Rgb(200, 220, 240);
+    let gap = |y: f32, before: usize, bookmark: bool, space: f32, top: f32, shows: &str| {
+        let mut d = Document::from_text("Below");
+        let mut inner = Table::new(1, 1, 468.0);
+        inner.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Inner", Default::default()))];
+        inner.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, y, dist: [9.0, top, 9.0, 0.0], ..Default::default() });
+        let mut mark = wordcraft_doc::Paragraph::default();
+        mark.props.space_before = Some(space);
+        match shows {
+            "number" => {
+                let num = std::sync::Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+                mark.props.numbering = Some(NumRef { num, level: 0 });
+            }
+            "shading" => mark.props.shading = Some(SHADE),
+            "border" => mark.props.borders = Some(wordcraft_doc::props::Borders::box_(wordcraft_doc::props::Border::single(1.0))),
+            _ => {}
+        }
+        if bookmark {
+            mark.insert_object(0, InlineObject::BookmarkStart { name: "here".into() }, &Default::default()).unwrap();
+        }
+        let mut outer = Table::new(1, 1, 468.0);
+        let cell = &mut outer.rows[0].cells[0].blocks;
+        *cell = (0..before).map(|_| wordcraft_doc::para_block(Default::default())).collect();
+        cell.push(std::sync::Arc::new(wordcraft_doc::Block::Table(inner)));
+        cell.push(wordcraft_doc::para_block(mark));
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(outer)).unwrap();
+        let l = lay(&d);
+        let b = before as u32;
+        let (&[(_, iy, _)], &[(bx, below_y, _)]) = (&para_at(&l, &[0, 0, 0, b, 0, 0, 0])[..], &para_at(&l, &[1])[..]) else {
+            panic!("lines missing")
+        };
+        let line = l.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Lines { para, path, .. } if path.0 == [1] => para.lines.first().map(|l| l.height),
+                _ => None,
+            })
+            .unwrap();
+        let hit = l.hit(0, bx + 1.0, below_y + line / 2.0, StoryRef::Body).map(|p| p.path.0);
+        let mark = para_at(&l, &[0, 0, 0, b + 1]).first().map_or(f32::NAN, |m| below_y - m.1);
+        // The mark's shading stays in the cell, above the text after the table.
+        for it in &l.pages[0].items {
+            if let Placed::Fill { rect, color } = it
+                && *color == SHADE
+            {
+                assert!(rect.bottom() <= below_y + 0.01, "shading {rect:?} runs past the cell to {below_y}");
+            }
+        }
+        (below_y - iy, line, hit, mark)
+    };
+    let (g, line, hit, mark) = gap(0.0, 0, false, 0.0, 0.0, "");
+    assert!(g < line * 1.5, "the text below the outer table follows the inner table: gap {g}, line {line}");
+    assert_eq!(hit, Some(vec![1]), "a click on the text below the table lands there, not on the cell's mark");
+    // The mark's line stays in the cell, at its anchor, not over the text after the table.
+    assert!(mark > line * 0.5, "the mark's line starts {mark} above the text below the table");
+    // After text in the cell, a table placed at the mark's top hides it too, also with a
+    // distance from the text above.
+    let (g, line, _, _) = gap(0.0, 1, false, 0.0, 0.0, "");
+    assert!(g < line * 1.5, "no line below a table after text: gap {g}, line {line}");
+    let (g, line, _, _) = gap(0.0, 1, false, 0.0, 6.0, "");
+    assert!(g < line * 1.5, "no line below a table kept 6pt from the text above: gap {g}, line {line}");
+    // A bookmark in the mark leaves it empty.
+    let (g, line, _, _) = gap(0.0, 0, true, 0.0, 0.0, "");
+    assert!(g < line * 1.5, "a bookmarked mark adds no line either: gap {g}, line {line}");
+    // A table first in its cell isn't raised above the cell's top: no line for the mark.
+    let (g, line, _, _) = gap(-2.0, 0, false, 0.0, 0.0, "");
+    assert!(g < line * 1.5, "no line below a table first in its cell: gap {g}, line {line}");
+    // Raised above text before it in the cell, the table leaves the mark its line, as in Word.
+    let (g, line, _, _) = gap(-2.0, 1, false, 0.0, 0.0, "");
+    assert!(g > line * 1.5, "the mark keeps its line below a raised table: gap {g}, line {line}");
+    // A mark whose own space before already takes it below the table wasn't pushed: it keeps its line.
+    let (g, line, _, _) = gap(0.0, 0, false, 60.0, 0.0, "");
+    assert!(g > 60.0 + line * 0.5, "the mark below the table by its space before keeps its line: gap {g}, line {line}");
+    // A numbered mark shows its number: it keeps its line.
+    let (g, line, _, _) = gap(0.0, 0, false, 0.0, 0.0, "number");
+    assert!(g > line * 1.5, "a numbered mark keeps its line: gap {g}, line {line}");
+    // So does a shaded or bordered one.
+    let (g, line, _, _) = gap(0.0, 0, false, 0.0, 0.0, "shading");
+    assert!(g > line * 1.5, "a shaded mark keeps its line: gap {g}, line {line}");
+    let (g, line, _, _) = gap(0.0, 0, false, 0.0, 0.0, "border");
+    assert!(g > line * 1.5, "a bordered mark keeps its line: gap {g}, line {line}");
 }
 
 /// A floating (anchored, non-inline) picture in a cell grows the row to hold it too, the same
@@ -12235,6 +13822,108 @@ fn a_percentage_width_past_the_text_column_is_kept() {
 }
 
 #[test]
+fn a_percentage_table_before_word_2013_adds_its_outer_cell_margins() {
+    // Measured in Word for Windows on tables of two auto columns: in compatibility mode 14 and
+    // earlier (Word reads a file naming no mode as mode 12) a percentage is a share of the text
+    // width plus the first cell's left and the last cell's right margin, those margins added
+    // before the share is taken; in mode 15 it is a share of the text width (Word reads mode 16
+    // as 15).
+    let gap_at = |pct: f32, mode: u32, table_margins: (f32, f32), own: Option<f32>| {
+        let mut t = Table::new(1, 2, 225.0);
+        t.props.width_pct = Some(pct);
+        t.props.cell_margins = Some([0.0, table_margins.0, 0.0, table_margins.1]);
+        for (i, c) in t.rows[0].cells.iter_mut().enumerate() {
+            c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("x", Default::default()))];
+            if let Some(m) = own {
+                c.props.margins = Some(if i == 0 { [0.0, m, 0.0, table_margins.1] } else { [0.0, table_margins.0, 0.0, m] });
+            }
+        }
+        let mut d = Document::from_text("After");
+        d.settings.compat_mode = Some(mode);
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+        let text_width = d.sections().first().map_or(0.0, |(_, s)| s.text_width());
+        let l = lay(&d);
+        let [(x0, _, _)] = para_at(&l, &[0, 0, 0, 0])[..] else { panic!("first cell missing") };
+        let [(x1, _, _)] = para_at(&l, &[0, 0, 1, 0])[..] else { panic!("second cell missing") };
+        (x1 - x0, text_width)
+    };
+    let gap = |mode: u32, table_margins: (f32, f32), own: Option<f32>| gap_at(100.0, mode, table_margins, own);
+    let close =
+        |got: f32, want: f32, case: &str| assert!((got - want).abs() < 0.3, "{case}: second cell's text is {got} pt after the first's, Word {want}");
+    // Half the width: Word's table is 229.5pt with 3.75pt margins and 235.75pt with 10pt margins.
+    // Adding the margins after taking the share would make them 233.2pt and 245.7pt.
+    let (g, tw) = gap_at(50.0, 14, (3.75, 3.75), None);
+    close(g, (tw + 7.5) / 4.0, "mode 14, 50%, 3.75pt margins");
+    let (g, tw) = gap_at(50.0, 14, (10.0, 10.0), None);
+    close(g, (tw + 20.0) / 4.0, "mode 14, 50%, 10pt margins");
+    let (g, tw) = gap_at(50.0, 15, (10.0, 10.0), None);
+    close(g, tw / 4.0, "mode 15, 50%");
+    // A file naming no mode is read as the legacy mode, and a mode above 15 sizes as 15.
+    let (g, tw) = gap(wordcraft_doc::LEGACY_COMPAT_MODE, (3.75, 3.75), None);
+    close(g, (tw + 7.5) / 2.0, "no mode named");
+    let (g, tw) = gap(16, (10.0, 10.0), None);
+    close(g, tw / 2.0, "mode 16");
+    let (g, tw) = gap(14, (3.75, 3.75), None);
+    close(g, (tw + 7.5) / 2.0, "mode 14, 3.75pt margins");
+    let (g, tw) = gap(14, (2.5, 10.0), None);
+    close(g, (tw + 12.5) / 2.0, "mode 14, 2.5pt and 10pt margins");
+    // Cells' own margins: the first cell's left and the last cell's right count.
+    let (g, tw) = gap(14, (3.75, 3.75), Some(15.0));
+    close(g, (tw + 30.0) / 2.0 - 15.0 + 3.75, "mode 14, 15pt outer cell margins");
+    let (g, tw) = gap(15, (3.75, 3.75), Some(15.0));
+    close(g, tw / 2.0 - 15.0 + 3.75, "mode 15");
+    // Only the first row's outer cells count: measured in Word with own margins in each row.
+    let rows = |first: Option<f32>, second: Option<f32>| {
+        let mut t = Table::new(2, 2, 225.0);
+        t.props.width_pct = Some(100.0);
+        t.props.cell_margins = Some([0.0, 3.75, 0.0, 3.75]);
+        for (r, right) in [first, second].into_iter().enumerate() {
+            for c in &mut t.rows[r].cells {
+                c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("x", Default::default()))];
+            }
+            t.rows[r].cells[1].props.margins = right.map(|m| [0.0, 3.75, 0.0, m]);
+        }
+        let mut d = Document::from_text("After");
+        d.settings.compat_mode = Some(14);
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+        let tw = d.sections().first().map_or(0.0, |(_, s)| s.text_width());
+        let l = lay(&d);
+        let [(x0, _, _)] = para_at(&l, &[0, 0, 0, 0])[..] else { panic!("first cell missing") };
+        let [(x1, _, _)] = para_at(&l, &[0, 0, 1, 0])[..] else { panic!("second cell missing") };
+        (x1 - x0, tw)
+    };
+    let (g, tw) = rows(None, Some(15.0));
+    close(g, (tw + 7.5) / 2.0, "the second row's right margin");
+    let (g, tw) = rows(Some(15.0), None);
+    close(g, (tw + 3.75 + 15.0) / 2.0, "the first row's right margin");
+    let (g, tw) = rows(Some(15.0), Some(30.0));
+    close(g, (tw + 3.75 + 15.0) / 2.0, "both rows' right margins");
+    // A table in a cell: a share of the cell's room alone in every mode, measured in Word on a 100%
+    // table of two columns in a 200pt cell with 3.75pt margins.
+    for mode in [14, 15] {
+        let mut inner = Table::new(1, 2, 96.0);
+        inner.props.width_pct = Some(100.0);
+        inner.props.cell_margins = Some([0.0, 3.75, 0.0, 3.75]);
+        for c in &mut inner.rows[0].cells {
+            c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("x", Default::default()))];
+        }
+        let mut outer = Table::new(1, 2, 400.0);
+        outer.props.width = Some(400.0);
+        outer.props.fixed = true;
+        outer.props.cell_margins = Some([0.0, 3.75, 0.0, 3.75]);
+        outer.rows[0].cells[0].blocks =
+            vec![Arc::new(wordcraft_doc::Block::Table(inner)), wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())];
+        let mut d = Document::from_text("After");
+        d.settings.compat_mode = Some(mode);
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(outer)).unwrap();
+        let l = lay(&d);
+        let [(x0, _, _)] = para_at(&l, &[0, 0, 0, 0, 0, 0, 0])[..] else { panic!("the nested first cell is missing") };
+        let [(x1, _, _)] = para_at(&l, &[0, 0, 0, 0, 0, 1, 0])[..] else { panic!("the nested second cell is missing") };
+        close(x1 - x0, 192.5 / 2.0, &format!("in a cell, mode {mode}"));
+    }
+}
+
+#[test]
 fn a_floating_table_in_the_footer_leaves_the_footer_where_it_is() {
     crate::test_fonts();
     use wordcraft_doc::para::Anchor;
@@ -12537,6 +14226,7 @@ fn long_footnotes_continue_on_the_next_page() {
 /// sentences, with widow control `widow` in the note; the note's id.
 fn long_note_after(body: usize, note: usize, widow: bool) -> (Document, u32) {
     let mut d = Document::from_text(&"Body text line.\n".repeat(body));
+    in_wrap_test_font(&mut d);
     let mut p = wordcraft_doc::Paragraph::with_text(&"A long footnote that runs on. ".repeat(note), Default::default());
     p.props.widow_control = Some(widow);
     p.props.space_after = Some(0.0);
@@ -12884,7 +14574,7 @@ fn empty_lines_beside(wrap: wordcraft_doc::para::Wrap, free: f32, mode: u32) -> 
     use wordcraft_doc::para::{Anchor, Float, ShapeKind};
     let w = 468.0 - 9.0 - free;
     let mut d = Document::from_text("");
-    d.settings.compat_mode = mode;
+    d.settings.compat_mode = Some(mode);
     let float = Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: 9.0, ..Default::default() };
     let shape = InlineObject::Shape {
         kind: ShapeKind::Rectangle,
@@ -13084,6 +14774,114 @@ fn superscript_digits_advance_at_the_half_point_size() {
     let seven = width(7.0, VertAlign::Baseline);
     assert!((width(11.0, VertAlign::Superscript) - seven).abs() < 0.01, "{} vs {seven}", width(11.0, VertAlign::Superscript));
     assert!((width(11.0, VertAlign::Subscript) - seven).abs() < 0.01);
+}
+
+#[test]
+fn a_position_shift_moves_the_line_box_instead_of_growing_it() {
+    use wordcraft_doc::props::VertAlign;
+    // docxide-pdf `shifted-text-position-7-mixed0` and `raised-empty-size12-position7`: Word moves
+    // both edges of a raised or lowered run's box (ascent + raise, descent - raise, neither below
+    // zero), so a line of only lowered text keeps the plain line's height, a line of only raised
+    // text loses its descent, and a raised paragraph mark moves an empty line's box the same way.
+    let props = |position: f32, vert_align: VertAlign| wordcraft_doc::CharProps {
+        font: Some("Source Sans 3".into()),
+        size: Some(12.0),
+        position: Some(position),
+        vert_align: Some(vert_align),
+        ..Default::default()
+    };
+    // Each line's (height, baseline below its top) for `text` at `text_pos` and a mark at
+    // `mark_pos` aligned `mark_va`.
+    let lines_va = |text: &str, (text_pos, mark_pos): (f32, f32), mark_va: VertAlign| {
+        let mut p = wordcraft_doc::Paragraph::new();
+        p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Multiple(1.0));
+        if !text.is_empty() {
+            p.runs.push(wordcraft_doc::para::Run { len: text.len(), props: props(text_pos, VertAlign::Baseline) });
+            p.text.push_str(text);
+        }
+        p.mark = props(mark_pos, mark_va);
+        let mut d = Document::new();
+        d.body = vec![wordcraft_doc::para_block(p)];
+        let l = lay(&d);
+        let para = l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para.clone()) } else { None }).unwrap();
+        para.lines.iter().map(|x| (x.height, x.baseline - x.top)).collect::<Vec<_>>()
+    };
+    let lines = |text: &str, pos: (f32, f32)| lines_va(text, pos, VertAlign::Baseline);
+    let close = |a: (f32, f32), b: (f32, f32), what: &str| assert!((a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01, "{what}: {a:?} vs {b:?}");
+    // The (height, baseline) of a line whose box is (`a`, `d`) moved by `r`.
+    let moved = |(a, d): (f32, f32), r: f32| {
+        let (a, d) = ((a + r).max(0.0), (d - r).max(0.0));
+        (a + d, a)
+    };
+    let (h, asc) = lines("Hxg", (0.0, 0.0))[0];
+    let desc = h - asc;
+    // 7pt is more than the descent: a line of only raised text loses all of it.
+    assert!(desc < 7.0 && asc > 7.0, "{asc} {desc}");
+    let raised = (asc + 7.0, asc + 7.0);
+    close(moved((asc, desc), 7.0), raised, "the helper");
+    close(lines("Hxg", (-7.0, -7.0))[0], (h, asc - 7.0), "lowered text");
+    close(lines("Hxg", (7.0, 7.0))[0], raised, "raised text");
+    // Lowered further than its ascent: the ascent stops at nothing and the line grows by the rest.
+    assert!(asc < 20.0);
+    close(lines("Hxg", (-20.0, -20.0))[0], (desc + 20.0, 0.0), "text lowered past its ascent");
+    close(lines("", (0.0, 0.0))[0], (h, asc), "empty paragraph");
+    close(lines("", (0.0, 7.0))[0], raised, "raised empty mark");
+    close(lines("", (0.0, -7.0))[0], (h, asc - 7.0), "lowered empty mark");
+    // The empty line after a line break holds the mark.
+    let br = |pos: (f32, f32), va: VertAlign| lines_va(&format!("Hxg{}", wordcraft_doc::para::LINE_BREAK), pos, va);
+    let broken = br((0.0, 7.0), VertAlign::Baseline);
+    close(broken[0], (h, asc), "text before the break");
+    close(*broken.last().unwrap(), raised, "raised mark after a line break");
+    close(*br((0.0, -7.0), VertAlign::Baseline).last().unwrap(), (h, asc - 7.0), "lowered mark after a line break");
+    // A superscript or subscript mark keeps its small box (drawn at 0.65 × 12 = 7.8pt, rounded to
+    // the half point: 8pt), moved by its position.
+    let small = (asc * 8.0 / 12.0, desc * 8.0 / 12.0);
+    for va in [VertAlign::Superscript, VertAlign::Subscript] {
+        for r in [7.0, -7.0] {
+            close(lines_va("", (0.0, r), va)[0], moved(small, r), &format!("{va:?} empty mark at {r}"));
+            close(*br((0.0, r), va).last().unwrap(), moved(small, r), &format!("{va:?} mark at {r} after a line break"));
+        }
+    }
+    // A lowered legacy check box alone on a line is drawn on the unshifted baseline: the line
+    // still holds its top.
+    let mut d = Document::new();
+    let mut p = wordcraft_doc::Paragraph::new();
+    p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Multiple(1.0));
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let form = r#"<w:ffData><w:name w:val="Box"/><w:checkBox><w:sizeAuto/></w:checkBox></w:ffData>"#.to_string();
+    let field = InlineObject::Field { instr: "FORMCHECKBOX".into(), result: String::new(), locked: false, dirty: false, code: false, form };
+    let box_props = wordcraft_doc::CharProps { size: Some(12.0), position: Some(-7.0), ..Default::default() };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, field, &box_props).unwrap();
+    let l = lay(&d);
+    let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!() };
+    let c = para.clusters.iter().find(|c| matches!(c.kind, para::ClKind::Object(_))).unwrap();
+    let line = &para.lines[0];
+    assert!(line.baseline - c.obj_h - line.top >= -0.01, "the box's top is inside its line: {line:?} {c:?}");
+    // Unshifted text beside raised text keeps its descent: each run's box counts on its own.
+    let mut p = wordcraft_doc::Paragraph::new();
+    p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Multiple(1.0));
+    for (text, position) in [("Hxg ", 0.0), ("max", 7.0)] {
+        let props = wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(12.0), position: Some(position), ..Default::default() };
+        p.runs.push(wordcraft_doc::para::Run { len: text.len(), props });
+        p.text.push_str(text);
+    }
+    let mut d = Document::new();
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let l = lay(&d);
+    let mixed = l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para.lines[0].clone()) } else { None }).unwrap();
+    close((mixed.height, mixed.baseline - mixed.top), (asc + 7.0 + desc, asc + 7.0), "unshifted text beside raised text");
+    // Unshifted text beside lowered text keeps its ascent, the lowered run its deeper descent.
+    let mut p = wordcraft_doc::Paragraph::new();
+    p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Multiple(1.0));
+    for (text, position) in [("Hxg ", 0.0), ("max", -7.0)] {
+        p.runs.push(wordcraft_doc::para::Run { len: text.len(), props: props(position, VertAlign::Baseline) });
+        p.text.push_str(text);
+    }
+    let mut d = Document::new();
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let l = lay(&d);
+    let mixed = l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para.lines[0].clone()) } else { None }).unwrap();
+    close((mixed.height, mixed.baseline - mixed.top), (asc + desc + 7.0, asc), "unshifted text beside lowered text");
 }
 
 #[test]
@@ -14589,6 +16387,85 @@ fn keep_with_next_moves_a_paragraph_only_when_it_would_fit() {
     assert_eq!(pages(fit - 1, kn.clone(), kn.clone()), [1, 1, 1, 1, 1, 1], "a kept chain moves together");
 }
 
+/// #6919: keep with next can't hold a paragraph that holds a page (or column) break with the next
+/// one, which starts after the break wherever the paragraph goes. A Google Docs export puts its
+/// page breaks in Heading 1 paragraphs (kept with the next): moving one at the foot of a page to
+/// the next page left that page empty and the heading on the page after. With and without keep
+/// with next, such a paragraph lands on the same pages, at every place on the page, and so does
+/// a kept paragraph before it, which needs only the break's line beside it, not what follows.
+/// (A break line that doesn't fit at the foot of the page goes over either way, as in Word.)
+#[test]
+fn keep_with_next_never_moves_a_paragraph_holding_a_break() {
+    crate::test_fonts();
+    // Pages of the last paragraph before the break paragraph (a kept one with `chain`), the
+    // break paragraph's first and last lines, and the next paragraph.
+    let pages = |fillers: usize, brk: &str, keep: bool, chain: bool| {
+        let mut d = Document::new();
+        let para = |text: &str, keep_next: bool| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = ParaProps {
+                space_before: Some(0.0),
+                space_after: Some(0.0),
+                line_spacing: Some(wordcraft_doc::props::LineSpacing::Multiple(1.0)),
+                keep_next: keep_next.then_some(true),
+                ..Default::default()
+            };
+            wordcraft_doc::para_block(x)
+        };
+        d.body = (0..fillers).map(|i| para(&format!("F{i}"), chain && i + 1 == fillers)).collect();
+        d.body.push(para(brk, keep));
+        d.body.push(para("Heading", false));
+        let l = lay(&d);
+        let page = |block: usize, off: usize| l.caret(&Pos::body(block, off)).unwrap().page;
+        [page(fillers - 1, 0), page(fillers, 0), page(fillers, brk.len()), page(fillers + 1, 0)]
+    };
+    for brk in ["\u{C}", "\u{E}"] {
+        for chain in [false, true] {
+            for n in 20..80 {
+                assert_eq!(pages(n, brk, true, chain), pages(n, brk, false, chain), "{n} fillers, break {brk:?}, chain {chain}");
+            }
+        }
+    }
+}
+
+/// #6937 review: a kept heading before a kept paragraph that holds a break and is kept together
+/// counts that paragraph's bottom border, as the paragraph does when it moves whole: the heading
+/// goes over with it rather than staying alone at the foot of the page, at every place on the
+/// page, for a page and a column break.
+#[test]
+fn a_kept_heading_counts_the_border_of_a_kept_paragraph_holding_a_break() {
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    // Pages of the heading and of the break paragraph's first line.
+    let pages = |fillers: usize, brk: char| {
+        let mut d = Document::new();
+        let para = |text: &str, props: ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(12.0)), ..props };
+            wordcraft_doc::para_block(x)
+        };
+        d.body = (0..fillers).map(|i| para(&format!("F{i}"), ParaProps::default())).collect();
+        d.body.push(para("Heading", ParaProps { keep_next: Some(true), ..Default::default() }));
+        let bottom = Some(Border { space: 10.0, ..Border::single(4.0) });
+        let kept = ParaProps {
+            keep_next: Some(true),
+            keep_lines: Some(true),
+            borders: Some(Borders { bottom, ..Borders::default() }),
+            ..Default::default()
+        };
+        d.body.push(para(&format!("B{brk}tail"), kept));
+        d.body.push(para("After", ParaProps::default()));
+        let l = lay(&d);
+        (l.caret(&Pos::body(fillers, 0)).unwrap().page, l.caret(&Pos::body(fillers + 1, 0)).unwrap().page)
+    };
+    for brk in ['\u{C}', '\u{E}'] {
+        for n in 40..70 {
+            let (heading, b) = pages(n, brk);
+            assert_eq!(heading, b, "{n} fillers, break {brk:?}: the heading stays with B");
+        }
+    }
+}
+
 /// A kept heading goes with the paragraph after it when that paragraph cannot start on its
 /// page (#966): with widow/orphan control on, one line of it at the bottom of the page moves
 /// over with the rest, so only two lines below the heading hold it there. Word and LibreOffice
@@ -15086,7 +16963,7 @@ fn space_before_at_the_top_of_a_page_like_word() {
     };
     let probe_top = |blocks: Vec<std::sync::Arc<wordcraft_doc::Block>>, mode: u32| {
         let mut d = Document::new();
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let n = blocks.len();
         d.body = blocks;
         let l = lay(&d);
@@ -15442,6 +17319,100 @@ fn highlight_fill_is_marked_as_a_text_background() {
         .collect();
     assert!(glyphs.iter().any(|(t, bg)| t.contains("Marked") && *bg == yellow), "{glyphs:?}");
     assert!(glyphs.iter().any(|(t, bg)| t.contains("Plain") && bg.is_none()), "{glyphs:?}");
+}
+
+/// #6260: character shading and highlight are one fill per run of letters with the same colour,
+/// not one per letter: letter-sized rectangles meeting at fractional pixel edges left hairline
+/// seams between the letters. A run ends where the colour changes or text has no background.
+#[test]
+fn character_shading_is_one_fill_per_coloured_run() {
+    crate::test_fonts();
+    use wordcraft_doc::props::Highlight;
+    let blue = wordcraft_doc::Rgb(0xBB, 0xDD, 0xFF);
+    let yellow = wordcraft_doc::Rgb(255, 255, 0);
+    let shaded = wordcraft_doc::CharProps { shading: Some(blue), ..Default::default() };
+    let marked = wordcraft_doc::CharProps { highlight: Some(Highlight::Yellow), ..Default::default() };
+    let mut p = wordcraft_doc::Paragraph::with_text("Shaded", shaded.clone());
+    for (text, cp) in [("Marked", &marked), (" plain ", &Default::default()), ("Again", &shaded)] {
+        let n = p.len();
+        p.insert_text(n, text, cp).unwrap();
+    }
+    let mut d = Document::from_text("x");
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let l = lay(&d);
+    let items = display::page_display(&d, &l.pages[0], &display::DisplayOptions::default());
+    let fills: Vec<(wordcraft_doc::Rgb, Rect)> = items
+        .iter()
+        .filter_map(|i| if let display::Draw::Fill { color, rect, text_bg: true, .. } = i { Some((*color, *rect)) } else { None })
+        .collect();
+    let colors: Vec<wordcraft_doc::Rgb> = fills.iter().map(|f| f.0).collect();
+    assert_eq!(colors, vec![blue, yellow, blue], "one fill per run: {fills:?}");
+    let (first, second) = (fills[0].1, fills[1].1);
+    assert!((first.x + first.w - second.x).abs() < 0.001, "the shading and the highlight meet: {fills:?}");
+    assert!(fills.iter().all(|f| f.1.w > 0.0 && f.1.y == first.y && f.1.h == first.h), "{fills:?}");
+}
+
+/// #6260: right-to-left letters are laid out leftwards, and their shading joins into one fill too.
+#[test]
+fn right_to_left_character_shading_is_one_fill() {
+    crate::test_fonts();
+    let blue = wordcraft_doc::Rgb(0xBB, 0xDD, 0xFF);
+    let shaded = wordcraft_doc::CharProps { shading: Some(blue), ..Default::default() };
+    let mut p = wordcraft_doc::Paragraph::with_text("\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e9}\u{5dc}\u{5d5}\u{5dd}", shaded);
+    p.props.bidi = Some(true);
+    let mut d = Document::from_text("x");
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let l = lay(&d);
+    let items = display::page_display(&d, &l.pages[0], &display::DisplayOptions::default());
+    let fills: Vec<Rect> =
+        items.iter().filter_map(|i| if let display::Draw::Fill { rect, text_bg: true, .. } = i { Some(*rect) } else { None }).collect();
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    let glyphs = l.pages[0]
+        .items
+        .iter()
+        .find_map(|it| if let Placed::Lines { para, x, .. } = it { Some((para, *x)) } else { None })
+        .map(|(pl, x)| {
+            let ln = &pl.lines[0];
+            let edges = (ln.c0..ln.c1).filter_map(|k| Some((ln.cl_left(k)?, ln.cl_right(k)?)));
+            edges.fold((f32::MAX, f32::MIN), |(a, b), (l, r)| (a.min(x + l), b.max(x + r)))
+        })
+        .unwrap();
+    assert!((fills[0].x - glyphs.0).abs() < 0.001 && (fills[0].x + fills[0].w - glyphs.1).abs() < 0.001, "{fills:?} covers {glyphs:?}");
+}
+
+/// #6260 review: in mixed-direction text a shaded run's letters are not laid out in reading order.
+/// In `A\u{5d0}\u{5d1}B` the first Hebrew letter sits right of the second, so on screen `A` touches
+/// the second one; the run is still one fill. A fill still stops at unshaded text in between.
+#[test]
+fn mixed_direction_character_shading_joins_in_visual_order() {
+    crate::test_fonts();
+    let blue = wordcraft_doc::Rgb(0xBB, 0xDD, 0xFF);
+    let shaded = wordcraft_doc::CharProps { shading: Some(blue), ..Default::default() };
+    let plain = wordcraft_doc::CharProps::default();
+    let fills = |unshaded: &[usize], rtl: bool| {
+        let mut p = wordcraft_doc::Paragraph::with_text("", shaded.clone());
+        for (i, ch) in ["A", "\u{5d0}", "\u{5d1}", "B"].into_iter().enumerate() {
+            let n = p.len();
+            p.insert_text(n, ch, if unshaded.contains(&i) { &plain } else { &shaded }).unwrap();
+        }
+        p.props.bidi = Some(rtl);
+        let mut d = Document::from_text("x");
+        d.body = vec![wordcraft_doc::para_block(p)];
+        let l = lay(&d);
+        let items = display::page_display(&d, &l.pages[0], &display::DisplayOptions::default());
+        let fills: Vec<Rect> =
+            items.iter().filter_map(|i| if let display::Draw::Fill { rect, text_bg: true, .. } = i { Some(*rect) } else { None }).collect();
+        fills
+    };
+    for rtl in [false, true] {
+        let joined = fills(&[], rtl);
+        assert_eq!(joined.len(), 1, "rtl={rtl}: {joined:?}");
+        // Unshaded `\u{5d1}` sits between `A` and `\u{5d0}` on screen: two fills that don't meet.
+        let split = fills(&[2], rtl);
+        assert_eq!(split.len(), 2, "rtl={rtl}: {split:?}");
+        let (a, b) = if split[0].x < split[1].x { (split[0], split[1]) } else { (split[1], split[0]) };
+        assert!(a.x + a.w + 1.0 < b.x, "the fill does not cover the unshaded letter: rtl={rtl}: {split:?}");
+    }
 }
 
 /// #1252 review: an underline and strikethrough on a highlighted run carry the highlight, like
@@ -17291,6 +19262,53 @@ fn cell_frame_centres_empty() {
     assert!((frames[0].y - 66.5).abs() < 0.5, "Word frame top: {frames:?}");
 }
 
+/// #6939: a picture in front of the text counts in a cell's vertical alignment as one behind it
+/// does (#1871), in a cell merged down two rows too. Measured in Word: a 37.15 pt picture 2.95 pt
+/// above its paragraph, alone in a centred cell 41.05 pt tall, sits inside the cell, its top about
+/// 1 pt below the cell's (the picture's extent below the line is centred, so its top is
+/// (41.05 − 34.2) / 2 − 2.95 = 0.475 pt down); WordCraft centred the line alone and the picture
+/// ran 9.6 pt over the next row.
+#[test]
+fn a_picture_in_front_of_the_text_counts_in_a_merged_cell_s_vertical_alignment() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::{HeightRule, VAlign, VMerge};
+    let top = |wrap: Wrap| {
+        let mut d = Document::new();
+        let mut t = Table::new(2, 1, 109.35);
+        for (row, h) in t.rows.iter_mut().zip([34.15, 6.9]) {
+            row.props.height = Some(h);
+            row.props.height_rule = HeightRule::Exact;
+        }
+        for (ri, row) in t.rows.iter_mut().enumerate() {
+            let cell = &mut row.cells[0];
+            cell.props.valign = Some(VAlign::Center);
+            cell.props.margins = Some([0.0; 4]);
+            cell.props.vmerge = if ri == 0 { VMerge::Restart } else { VMerge::Continue };
+            let mut p = wordcraft_doc::Paragraph::with_text("", Default::default());
+            p.props.space_before = Some(0.0);
+            p.props.space_after = Some(0.0);
+            if ri == 0 {
+                let float = Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 30.2, y: -2.95, ..Default::default() };
+                p.insert_object(0, picture(34.05, 37.15, float), &Default::default()).unwrap();
+            }
+            cell.blocks = vec![wordcraft_doc::para_block(p)];
+        }
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let frames: Vec<_> =
+            l.pages[0].items.iter().filter_map(|item| if let Placed::Object { rect, .. } = item { Some(*rect) } else { None }).collect();
+        let [frame] = frames[..] else { panic!("{frames:?}") };
+        frame.y
+    };
+    // The table starts at the 72 pt top margin; the merged cell runs to 72 + 41.05.
+    for wrap in [Wrap::InFrontOfText, Wrap::BehindText] {
+        let y = top(wrap);
+        assert!((y - 72.475).abs() < 0.5, "{wrap:?}: the picture's top at {y}, not 72.475 (give or take the table's border)");
+        assert!(y + 37.15 <= 72.0 + 41.05 + 0.01, "{wrap:?}: inside the merged cell");
+    }
+}
+
 #[test]
 fn section_start_summed_spacing() {
     crate::test_fonts();
@@ -17853,7 +19871,7 @@ fn header_table_collision() {
 
     for (overlap, expected) in [(false, 140.0), (true, 100.0)] {
         let mut doc = Document::new();
-        doc.settings.compat_mode = 15;
+        doc.settings.compat_mode = Some(15);
         let table = |y, height| {
             let mut t = Table::new(1, 2, 300.0);
             t.props.cell_margins = Some([0.0; 4]);
@@ -18750,6 +20768,64 @@ fn a_hyphen_before_a_slash_is_a_break_opportunity_like_word() {
     panic!("no width in the sweep wrapped the paragraph");
 }
 
+/// Word breaks after a hyphen before an opening guillemet ("Office «North Ural»-" / "«Branch»"),
+/// where UAX #14 keeps a hyphen with a quotation mark (LB19), so the first width that wraps breaks
+/// there instead of moving "Ural»-«Branch»" whole. A non-breaking hyphen (U+2011) gains no
+/// break: its first wrap is at the space.
+#[test]
+fn a_hyphen_before_an_opening_guillemet_is_a_break_opportunity_like_word() {
+    let first_wrap = |text: &str| -> Vec<String> {
+        for m in 100..=540 {
+            let mut d = Document::from_text(text);
+            d.last_section.margin_right = m as f32;
+            let l = lay(&d);
+            let lines: Vec<String> = l.pages[0]
+                .items
+                .iter()
+                .filter_map(|it| if let Placed::Lines { para, l0, l1, .. } = it { Some(&para.lines[*l0..*l1]) } else { None })
+                .flatten()
+                .map(|line| text[line.start..line.stop].to_string())
+                .collect();
+            if lines.len() >= 2 {
+                return lines;
+            }
+        }
+        panic!("no width in the sweep wrapped {text:?}");
+    };
+    assert_eq!(first_wrap("Office «North Ural»-«Branch»"), ["Office «North Ural»-", "«Branch»"]);
+    assert_eq!(first_wrap("Office North Ural-«Branch»"), ["Office North Ural-", "«Branch»"]);
+    assert_eq!(first_wrap("Office «North Ural»\u{2011}«Branch»"), ["Office «North ", "Ural»\u{2011}«Branch»"]);
+}
+
+/// In German and Danish quotes the « closes ("»Haupt-« und »Nebeneingang«"): a hyphen before it
+/// gains no break, so at no width does a line start with the closing « stranded from its hyphen.
+#[test]
+fn a_hyphen_before_a_closing_guillemet_is_not_a_break_opportunity() {
+    for text in ["Der Eingang »Haupt-« und", "Der Eingang »Haupt-«, dann"] {
+        let mut wrapped = false;
+        for m in 100..=540 {
+            let mut d = Document::from_text(text);
+            d.last_section.margin_right = m as f32;
+            let l = lay(&d);
+            let lines: Vec<String> = l.pages[0]
+                .items
+                .iter()
+                .filter_map(|it| if let Placed::Lines { para, l0, l1, .. } = it { Some(&para.lines[*l0..*l1]) } else { None })
+                .flatten()
+                .map(|line| text[line.start..line.stop].to_string())
+                .collect();
+            if lines.len() >= 4 {
+                break; // narrower than "»Haupt-«" itself: the word is split wherever it overflows
+            }
+            if lines.len() >= 2 {
+                wrapped = true;
+            }
+            assert!(lines.iter().all(|line| !line.starts_with('«')), "m={m}: a line starts with the closing «: {lines:?}");
+        }
+        assert!(wrapped, "no width in the sweep wrapped {text:?}");
+    }
+}
+
 /// A row of hyphens wraps at any hyphen in Word: after a gap, the row first fills the line and
 /// its rest goes on the next, where UAX #14 (LB21) keeps the hyphens together and the whole row
 /// moved to the next line. The first width that wraps must leave `Deed ` and part of the row on
@@ -18947,6 +21023,41 @@ fn a_row_leaves_room_for_the_border_below_it() {
             assert!(end + border <= bottom + 0.02, "border {border}, {fill} filler lines: the last row ends at {end}, the margin at {bottom}");
         }
     }
+}
+
+#[test]
+fn labelled_picture_continuation() {
+    use wordcraft_doc::props::{LineSpacing, NumRef};
+    let mut heights = Vec::new();
+    for numbered in [false, true] {
+        let mut d = Document::new();
+        let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+        let chr = wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(10.0), ..Default::default() };
+        let mut p = Paragraph::with_text(&format!("Label{}", wordcraft_doc::para::LINE_BREAK), chr.clone());
+        p.props.line_spacing = Some(LineSpacing::Multiple(1.0));
+        if numbered {
+            p.props.numbering = Some(NumRef { num, level: 0 });
+        }
+        p.insert_object(p.len(), picture(144.0, 144.0, Default::default()), &chr).unwrap();
+        d.body = vec![wordcraft_doc::para_block(p)];
+        let l = lay(&d);
+        let para = l.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Lines { story: StoryRef::Body, para, .. } => Some(para),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(para.lines.len(), 2);
+        assert_eq!(para.label.is_some(), numbered);
+        assert_eq!(para.lines[0].end, LineEnd::LineBreak);
+        let line = &para.lines[1];
+        assert!((line.baseline - line.top - 144.0).abs() < 0.01);
+        heights.push(line.height);
+    }
+    println!("unlabelled/labelled continuation heights: {heights:?}");
+    assert!((heights[0] - heights[1]).abs() < 0.01, "the label is on the first line: {heights:?}");
 }
 
 /// A horizontal rule (VML `o:hr`) takes its whole line and is drawn across its share of it,
@@ -19172,6 +21283,110 @@ fn a_line_of_only_pictures_takes_no_descent() {
     assert!(para.lines.len() == 2 && (para.lines[0].height - 30.0).abs() < 0.01, "picture, then a line break: {}", para.lines[0].height);
 }
 
+/// At-least spacing off the document grid: a line of only pictures without a list label is as
+/// tall as the largest of their extent, the font's height and the spacing, the paragraph mark's
+/// descent not added below them; beside text (or a label) the text's descent is. Word for
+/// Mac 16.114.4, Georgia 11 pt at least 12 pt: an 80 pt picture alone in its paragraph moves the
+/// next line down 80 pt, not 80 pt plus the font's 2.4 pt descent (`cargo xtask word-compare`,
+/// probe `picture-atleast-12`).
+#[test]
+fn a_line_of_only_pictures_takes_no_descent_at_least_spaced() {
+    use wordcraft_doc::props::LineSpacing;
+    let line_of = |lead: &str, least: f32| {
+        let mut d = Document::from_text(lead);
+        if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(0).map(std::sync::Arc::make_mut) {
+            p.props.line_spacing = Some(LineSpacing::AtLeast(least));
+            let at = p.len();
+            p.insert_object(at, picture(60.0, 30.0, Default::default()), &Default::default()).unwrap();
+        }
+        let l = lay(&d);
+        let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!() };
+        (para.lines[0].height, para.lines[0].baseline - para.lines[0].top, para.styles[0].descent)
+    };
+    for lead in ["", "    "] {
+        let (h, base, _) = line_of(lead, 12.0);
+        assert!((h - 30.0).abs() < 0.01 && (base - 30.0).abs() < 0.01, "{lead:?}: line {h}, baseline {base}");
+        // Spacing taller than the picture: the line takes it, the picture on its bottom.
+        let (h, base, _) = line_of(lead, 50.0);
+        assert!((h - 50.0).abs() < 0.01 && (base - 50.0).abs() < 0.01, "{lead:?} at least 50: line {h}, baseline {base}");
+    }
+    let (h, base, desc) = line_of("Text ", 12.0);
+    assert!((h - (30.0 + desc)).abs() < 0.01 && (base - 30.0).abs() < 0.01, "with text: line {h}, baseline {base}");
+    // Lowered 25 pt, the picture reaches 5 above the baseline and 25 below: 30 pt in all, the
+    // font's height (ascent plus its own descent) only a floor.
+    let mut d = Document::from_text("");
+    if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(0).map(std::sync::Arc::make_mut) {
+        p.props.line_spacing = Some(LineSpacing::AtLeast(12.0));
+        let props = wordcraft_doc::CharProps { position: Some(-25.0), ..Default::default() };
+        p.insert_object(0, picture(60.0, 30.0, Default::default()), &props).unwrap();
+    }
+    let l = lay(&d);
+    let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!() };
+    assert!((para.lines[0].height - 30.0).abs() < 0.01, "lowered 25 pt: line {}", para.lines[0].height);
+}
+
+/// A tall list label makes its line tall enough for it, also on the line after an opening page
+/// break, where the label goes.
+#[test]
+fn a_tall_label_after_an_opening_page_break_sets_its_lines_height() {
+    let line_with_label = |opening_break: bool| {
+        let text = if opening_break { "Before\n\u{000C}x" } else { "Before\nx" };
+        let mut d = Document::from_text(text);
+        let id = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+        Arc::make_mut(&mut d.numbering).abstracts[0].levels[0].chr.size = Some(40.0);
+        d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num: id, level: 0 });
+        let l = lay(&d);
+        let para = l
+            .pages
+            .iter()
+            .flat_map(|pg| pg.items.iter())
+            .filter_map(|it| if let Placed::Lines { para, .. } = it { Some(para) } else { None })
+            .find(|para| para.label.is_some())
+            .unwrap();
+        para.lines[para.label_line()].height
+    };
+    let (plain, after_break) = (line_with_label(false), line_with_label(true));
+    assert!((plain - after_break).abs() < 0.01, "label line {after_break} after a break, {plain} without");
+    // The break's own line, which draws no label, isn't made taller by it.
+    let mut d = Document::from_text("Before\n\u{000C}x");
+    let id = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    Arc::make_mut(&mut d.numbering).abstracts[0].levels[0].chr.size = Some(40.0);
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num: id, level: 0 });
+    let l = lay(&d);
+    let para = l
+        .pages
+        .iter()
+        .flat_map(|pg| pg.items.iter())
+        .filter_map(|it| if let Placed::Lines { para, .. } = it { Some(para) } else { None })
+        .find(|para| para.label.is_some())
+        .unwrap();
+    assert!(para.lines[0].height < plain - 10.0, "the break's line {} takes the label's height {plain}", para.lines[0].height);
+}
+
+/// A numbered paragraph opening with a page break has its label on the line after the break:
+/// a picture there keeps the descent below it under at-least spacing, as beside text.
+#[test]
+fn a_labelled_picture_line_after_an_opening_page_break_keeps_its_descent() {
+    use wordcraft_doc::props::LineSpacing;
+    let mut d = Document::from_text("Before\n\u{000C}");
+    let id = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    let p = d.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    p.props.line_spacing = Some(LineSpacing::AtLeast(12.0));
+    p.props.numbering = Some(wordcraft_doc::props::NumRef { num: id, level: 0 });
+    let at = p.len();
+    p.insert_object(at, picture(60.0, 30.0, Default::default()), &Default::default()).unwrap();
+    let l = lay(&d);
+    let para = l
+        .pages
+        .iter()
+        .flat_map(|pg| pg.items.iter())
+        .filter_map(|it| if let Placed::Lines { para, .. } = it { Some(para) } else { None })
+        .find(|para| para.lines.len() == 2)
+        .unwrap();
+    let desc = para.styles[0].descent;
+    assert!((para.lines[1].height - (30.0 + desc)).abs() < 0.01, "picture line under the label: {} (want {})", para.lines[1].height, 30.0 + desc);
+}
+
 /// A kept-together paragraph starting a continuous section low on a page, with room there for
 /// one of its lines, moves whole to the next page, where it fits (#3907 review).
 #[test]
@@ -19342,7 +21557,7 @@ fn continuous_section_second_page_ignores_first_page_header_table() {
             p.props =
                 ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(20.0)), ..Default::default() };
         }
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let make_table = |y, height| {
             let mut t = Table::new(1, 2, 300.0);
             t.props.cell_margins = Some([0.0; 4]);
@@ -19588,6 +21803,100 @@ fn an_empty_mark_after_a_text_section_mark_stays_quiet() {
     assert!((gap(true) - gap(false)).abs() < 0.01, "text closing a section: {}, plain text: {}", gap(true), gap(false));
 }
 
+/// An empty list paragraph closing a continuous section takes no room, but as a list item it still
+/// takes the automatic space after off the item above, and as a same-style paragraph its
+/// contextual spacing: the next paragraph sits a line below the last item (#3976). Measured in
+/// Word for Mac (16.114, compatibility mode 15): "Intro", items "AAA" and "AAB", the empty
+/// paragraph (numbered or plain, closing a continuous section or not), "BBB". BBB below AAB:
+/// automatic spacing 13.05 (numbered mark) / 26.8 (plain), the mark's line kept without the
+/// break 13.05 + 26.8 / 26.8 + 13.05; List Paragraph with contextual spacing and 8 pt after 13.0 /
+/// 20.65, 13.0 + 19.9 / 20.65 + 12.25; without contextual spacing 20.65 / 20.65, 20.65 + 20.65 /
+/// 20.65 + 13.05; no space after a line each. The mark draws no label.
+#[test]
+fn an_empty_list_mark_closing_a_continuous_section_takes_the_space_after_above() {
+    use wordcraft_doc::ListKind;
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Spacing {
+        Auto,
+        Contextual8,
+        After8,
+        After0,
+    }
+    // BBB's top below AAB's, and whether the mark drew a label.
+    let gap = |spacing: Spacing, numbered: bool, closes: bool| {
+        let mut d = Document::new();
+        Arc::make_mut(&mut d.styles).upsert(wordcraft_doc::Style { id: "ListPara".into(), name: "ListPara".into(), ..Default::default() });
+        let list = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+        let plain = ParaProps { space_before: Some(0.0), space_after: Some(0.0), ..Default::default() };
+        let item = ParaProps {
+            numbering: Some(NumRef { num: list, level: 0 }),
+            ..match spacing {
+                Spacing::Auto => ParaProps {
+                    space_before: Some(5.0),
+                    space_after: Some(5.0),
+                    space_before_auto: Some(true),
+                    space_after_auto: Some(true),
+                    ..Default::default()
+                },
+                _ => ParaProps {
+                    style: Some("ListPara".into()),
+                    space_before: Some(0.0),
+                    space_after: Some(if spacing == Spacing::After0 { 0.0 } else { 8.0 }),
+                    contextual_spacing: Some(spacing == Spacing::Contextual8),
+                    ..Default::default()
+                },
+            }
+        };
+        let para = |text: &str, props: &ParaProps| {
+            let mut p = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            p.props = props.clone();
+            p
+        };
+        let mut mark = para("", if numbered { &item } else { &plain });
+        if closes {
+            mark.section = Some(Box::new(SectionProps { start: SectionStart::Continuous, ..Default::default() }));
+            d.last_section.start = SectionStart::Continuous;
+        }
+        d.body = [para("Intro", &plain), para("AAA", &item), para("AAB", &item), mark, para("BBB", &plain)]
+            .into_iter()
+            .map(wordcraft_doc::para_block)
+            .collect();
+        let l = lay(&d);
+        let top = |i: usize| l.caret(&Pos::body(i, 0)).unwrap().top;
+        let labelled =
+            l.pages[0].items.iter().any(|it| matches!(it, Placed::Lines { path, para, .. } if *path == Path::top(3) && para.label.is_some()));
+        (top(4) - top(2), labelled)
+    };
+    let (line, _) = gap(Spacing::After0, false, false);
+    let line = line / 2.0;
+    // (spacing, numbered mark, closes the section) → lines and space between AAB and BBB.
+    let cases = [
+        (Spacing::Auto, true, true, 1.0, 0.0),
+        (Spacing::Auto, false, true, 1.0, 14.0),
+        (Spacing::Auto, true, false, 2.0, 14.0),
+        (Spacing::Auto, false, false, 2.0, 14.0),
+        (Spacing::Contextual8, true, true, 1.0, 0.0),
+        (Spacing::Contextual8, false, true, 1.0, 8.0),
+        (Spacing::Contextual8, true, false, 2.0, 8.0),
+        (Spacing::Contextual8, false, false, 2.0, 8.0),
+        (Spacing::After8, true, true, 1.0, 8.0),
+        (Spacing::After8, false, true, 1.0, 8.0),
+        (Spacing::After8, true, false, 2.0, 16.0),
+        (Spacing::After8, false, false, 2.0, 8.0),
+        (Spacing::After0, true, true, 1.0, 0.0),
+        (Spacing::After0, false, true, 1.0, 0.0),
+        (Spacing::After0, true, false, 2.0, 0.0),
+    ];
+    for (spacing, numbered, closes, lines, space) in cases {
+        let (got, labelled) = gap(spacing, numbered, closes);
+        let want = lines * line + space;
+        assert!((got - want).abs() < 0.5, "{spacing:?}, numbered {numbered}, closes {closes}: BBB {got} below AAB, want {want} as in Word");
+        assert_eq!(labelled, numbered && !closes, "{spacing:?}, numbered {numbered}, closes {closes}: the mark's label");
+    }
+}
+
 /// dpkruse's Genuine Steps Certificate (#3907 review): a bulleted text paragraph closes a
 /// two-column continuous section, then an empty bulleted paragraph closes another. Word draws no
 /// bullet for the empty one wherever the text above ends, down to the foot of the page.
@@ -19804,6 +22113,7 @@ fn substituted_fonts_read_the_lines_of_each_shared_paragraph_piece() {
     let mut p = Paragraph::with_text(&lead, CharProps { font: Some("Source Sans 3".into()), ..Default::default() });
     p.insert_text(p.len(), "Missing font only on page two", &CharProps { font: Some("No Such Substituted Font".into()), ..Default::default() })
         .unwrap();
+    p.insert_text(p.len(), " 日", &CharProps { font: Some("Source Sans 3".into()), font_ea: Some("Cambria".into()), ..Default::default() }).unwrap();
     p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(17.0));
     let mut d = Document::new();
     d.last_section.page_h = 240.0;
@@ -19813,11 +22123,16 @@ fn substituted_fonts_read_the_lines_of_each_shared_paragraph_piece() {
     let lay = lay(&d);
     assert_eq!(lay.pages.len(), 2);
     assert!(DocLayout::substituted_fonts_on(&lay.pages[..1]).is_empty());
+    assert!(DocLayout::metric_font_notices_on(&lay.pages[..1]).is_empty());
     assert_eq!(
         DocLayout::substituted_fonts_on(&lay.pages[1..]).iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(),
-        vec!["No Such Substituted Font"]
+        vec!["No Such Substituted Font", "Cambria"]
     );
-    assert_eq!(DocLayout::substituted_fonts_on(&lay.pages).iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), vec!["No Such Substituted Font"]);
+    assert_eq!(lay.substituted_fonts().iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), vec!["No Such Substituted Font", "Cambria"]);
+    for pages in [&lay.pages[1..], &lay.pages[..]] {
+        let metric = DocLayout::metric_font_notices_on(pages);
+        assert_eq!(metric.iter().map(|(core, _)| *core).collect::<Vec<_>>(), vec!["Cambria"]);
+    }
 }
 
 fn boundary_header_para() -> Paragraph {
@@ -20881,6 +23196,38 @@ fn a_caption_kept_with_a_table_counts_its_space_after() {
     }
 }
 
+/// A table's ODT top margin comes after the caption's own spacing (#8395).
+#[test]
+fn a_kept_caption_counts_the_tables_space_before() {
+    use wordcraft_doc::props::{HeightRule, LineSpacing};
+
+    for (space, expected_page) in [(None, 0), (Some(4.0), 0), (Some(8.0), 1), (Some(f32::INFINITY), 0)] {
+        let mut doc = Document::from_text("First\nSecond\nThird\nFourth\nFifth\nCaption");
+        // Six 18 pt lines, 4 pt after the caption and a 28 pt row leave 6 pt for the table's margin.
+        doc.last_section.page_h = doc.last_section.margin_top + 146.0 + doc.last_section.margin_bottom;
+        doc.format_paragraphs(&Pos::body(0, 0), &Pos::body(5, 0), &|p| {
+            p.line_spacing = Some(LineSpacing::Exactly(18.0));
+            p.space_before = Some(0.0);
+            p.space_after = Some(0.0);
+        })
+        .unwrap();
+        doc.format_paragraphs(&Pos::body(5, 0), &Pos::body(5, 0), &|p| {
+            p.keep_next = Some(true);
+            p.space_after = Some(4.0);
+        })
+        .unwrap();
+        let mut table = Table::new(1, 1, 468.0);
+        table.props.space_before = space;
+        table.rows[0].props.height_rule = HeightRule::Exact;
+        table.rows[0].props.height = Some(28.0);
+        doc.insert_block(StoryRef::Body, &Path::top(6), Block::Table(table)).unwrap();
+        let layout = lay(&doc);
+        let page = &layout.pages[expected_page];
+        assert!(page.items.iter().any(|it| matches!(it, Placed::Lines { path, .. } if *path == Path::top(5))), "caption, {space:?}");
+        assert!(page.items.iter().any(|it| matches!(it, Placed::Cell { row: 0, .. })), "first row, {space:?}");
+    }
+}
+
 /// Before Word 2013 layout (compatibility mode 15, measured in Word for Mac in modes 12 and 14) a
 /// row split across pages divides its cells' text at any line, the repeated header row may stay
 /// alone at the foot of a page, and a caption kept with the table keeps with the header row only.
@@ -20893,7 +23240,7 @@ fn before_word_2013_layout_a_kept_caption_goes_with_the_header_row_only() {
     let fill = 44;
     for push in 0..120 {
         let mut d = Document::from_text(&format!("{}Caption", "filler\n".repeat(fill)));
-        d.settings.compat_mode = wordcraft_doc::LEGACY_COMPAT_MODE;
+        d.settings.compat_mode = Some(wordcraft_doc::LEGACY_COMPAT_MODE);
         d.format_paragraphs(&Pos::body(0, 0), &Pos::body(fill - 1, 0), &|p| {
             p.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(12.0));
             p.space_before = Some(0.0);
@@ -20943,7 +23290,7 @@ fn before_word_2013_layout_cells_of_a_table_without_a_style_drop_widow_control()
         [(wordcraft_doc::LEGACY_COMPAT_MODE, true), (wordcraft_doc::LEGACY_COMPAT_MODE, false), (wordcraft_doc::COMPAT_MODE_CURRENT, false)]
     {
         let mut d = Document::from_text("before");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let mut t = Table::new(1, 1, 468.0);
         if !styled {
             t.props.style = None;
@@ -20964,9 +23311,9 @@ fn a_reused_layout_cache_follows_a_change_of_compatibility_mode() {
     t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("cell", Default::default()))];
     d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
     let mut cache = LayoutCache::new();
-    d.settings.compat_mode = wordcraft_doc::LEGACY_COMPAT_MODE;
+    d.settings.compat_mode = Some(wordcraft_doc::LEGACY_COMPAT_MODE);
     assert!(!cell_para(&layout(&d, &mut cache, &LayoutOptions::default()), 0, 0).rp.widow_control);
-    d.settings.compat_mode = wordcraft_doc::COMPAT_MODE_CURRENT;
+    d.settings.compat_mode = Some(wordcraft_doc::COMPAT_MODE_CURRENT);
     assert!(cell_para(&layout(&d, &mut cache, &LayoutOptions::default()), 0, 0).rp.widow_control);
 }
 
@@ -21074,7 +23421,7 @@ fn a_floating_table_placed_by_an_offset_takes_its_indent_before_word_2013_only()
             c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Cell", Default::default()))];
         }
         let mut d = Document::from_text("Below");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
         lay(&d).pages[0]
             .items
@@ -21118,7 +23465,7 @@ fn a_floating_right_to_left_table_has_its_edge_at_its_offset() {
             c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Cell", Default::default()))];
         }
         let mut d = Document::from_text("Below");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
         lay(&d).pages[0]
             .items
@@ -21179,7 +23526,7 @@ fn a_floating_right_to_left_table_moves_by_its_first_rows_left_borders_from_word
             }
         }
         let mut d = Document::from_text("Below");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
         lay(&d).pages[0]
             .items
@@ -21236,7 +23583,7 @@ fn an_inline_right_to_left_table_moves_in_by_half_its_last_cells_left_border_fro
             c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Cell", Default::default()))];
         }
         let mut d = Document::from_text("Below");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
         lay(&d).pages[0]
             .items
@@ -21296,7 +23643,7 @@ fn a_first_rows_exception_border_is_the_half_border_a_table_moves_in_by() {
             }
         }
         let mut d = Document::from_text("Below");
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
         let l = lay(&d);
         let at = |row: u32| {
@@ -21444,6 +23791,112 @@ fn a_body_text_frame_respects_its_anchors() {
     assert!(at.top > 180.0, "margin-anchored frame should remain in body flow: {}", at.top);
 }
 
+/// A page-anchored body frame with no vertical offset or alignment (`<w:framePr w:wrap="around"/>`,
+/// which reads as page anchors at 0) stays where its paragraph is: consecutive ones one below the
+/// other, not all at the page's top edge (#10287).
+#[test]
+fn a_body_frame_with_no_vertical_position_stays_in_the_flow() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let mut d = Document::new();
+    let texts = ["Body 1", "Body 2", "Body 3", "Framed 1", "Framed 2", "Framed 3", "After 1"];
+    for (i, text) in texts.iter().enumerate() {
+        let mut p = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        if text.starts_with("Framed") {
+            p.props.frame = Some(TextFrame { h_anchor: "page".into(), v_anchor: "page".into(), wrap: "around".into(), ..Default::default() });
+        }
+        d.insert_block(StoryRef::Body, &Path::top(i), (*wordcraft_doc::para_block(p)).clone()).unwrap();
+    }
+    let l = lay(&d);
+    let at = |i: usize| l.caret(&Pos { story: StoryRef::Body, path: Path::top(i), off: 0 }).unwrap();
+    for i in 3..texts.len() {
+        assert!(at(i).top > at(i - 1).top, "{:?} at {} is not below {:?} at {}", texts[i], at(i).top, texts[i - 1], at(i - 1).top);
+    }
+    for (i, text) in texts.iter().enumerate().filter(|(_, t)| t.starts_with("Framed")) {
+        assert!((at(i).x - at(0).x).abs() < 0.5, "{text:?} starts at {}, the body at {}", at(i).x, at(0).x);
+    }
+}
+
+/// A page-anchored body frame with an x offset and a width but no vertical position keeps its
+/// horizontal place and width: it is placed at its x and its text wraps inside it, instead of
+/// being laid out at the left margin across the column (#10379). An x alignment does the same.
+#[test]
+fn a_body_frame_with_x_but_no_y_keeps_its_horizontal_place() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let framed_doc = |frame: TextFrame, text: &str| {
+        let mut d = Document::new();
+        d.insert_block(
+            StoryRef::Body,
+            &Path::top(0),
+            (*wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Body line", Default::default()))).clone(),
+        )
+        .unwrap();
+        let mut framed = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        framed.props.frame = Some(frame);
+        d.insert_block(StoryRef::Body, &Path::top(1), (*wordcraft_doc::para_block(framed)).clone()).unwrap();
+        let l = lay(&d);
+        (l.caret(&Pos { story: StoryRef::Body, path: Path::top(0), off: 0 }).unwrap(), l)
+    };
+
+    let text = "one two three four five six seven eight nine ten";
+    let (body, l) = framed_doc(
+        TextFrame { w: Some(150.0), x: 340.0, h_anchor: "page".into(), v_anchor: "page".into(), wrap: "notBeside".into(), ..Default::default() },
+        text,
+    );
+    let start = l.caret(&Pos { story: StoryRef::Body, path: Path::top(1), off: 0 }).unwrap();
+    assert!((start.x - 340.0).abs() < 0.5, "frame with an x offset starts at its x: {}", start.x);
+    assert!(start.x > body.x + 150.0, "frame starts well past the body margin, not at it: {} vs {}", start.x, body.x);
+    let end = l.caret(&Pos { story: StoryRef::Body, path: Path::top(1), off: text.len() }).unwrap();
+    assert!(end.top > start.top, "its text wraps inside the frame width, so its end is below its start");
+    assert!(end.x < start.x + 150.0 + 0.5, "its text ends inside the frame width: {}", end.x);
+
+    let (body, l) = framed_doc(
+        TextFrame {
+            w: Some(150.0),
+            x_align: Some("right".into()),
+            h_anchor: "page".into(),
+            v_anchor: "page".into(),
+            wrap: "notBeside".into(),
+            ..Default::default()
+        },
+        "Side note",
+    );
+    let at = l.caret(&Pos { story: StoryRef::Body, path: Path::top(1), off: 0 }).unwrap();
+    assert!(at.x > body.x + 300.0, "a right-aligned frame sits at the page's right, not the margin: {} vs {}", at.x, body.x);
+}
+
+/// Such frames with no vertical position stay in the flow where their paragraphs are, one below
+/// the other and above the text after them (#10379). One with only a width starts at the margin.
+#[test]
+fn successive_body_frames_with_no_y_stay_in_order_in_the_flow() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let text = "one two three four five six seven eight nine ten";
+    for x in [340.0, 0.0] {
+        let frame = TextFrame { w: Some(150.0), x, h_anchor: "page".into(), v_anchor: "page".into(), wrap: "around".into(), ..Default::default() };
+        let mut d = Document::new();
+        for (i, t) in ["Body line", text, text, "After line"].into_iter().enumerate() {
+            let mut p = wordcraft_doc::Paragraph::with_text(t, Default::default());
+            if t == text {
+                p.props.frame = Some(frame.clone());
+            }
+            d.insert_block(StoryRef::Body, &Path::top(i), (*wordcraft_doc::para_block(p)).clone()).unwrap();
+        }
+        let l = lay(&d);
+        let at = |i: usize, off: usize| l.caret(&Pos { story: StoryRef::Body, path: Path::top(i), off }).unwrap();
+        let body = at(0, 0);
+        let mut above = body.top;
+        for i in [1, 2] {
+            let (start, end) = (at(i, 0), at(i, text.len()));
+            assert!(start.top > above, "frame at {} is not below what is above it at {above}", start.top);
+            assert!((start.x - if x > 0.0 { x } else { body.x }).abs() < 0.5, "frame with x {x} starts at {}", start.x);
+            above = end.top;
+        }
+        assert!(at(3, 0).top > above, "the text after the frames is below them");
+    }
+}
+
 /// Body text after a page-anchored text frame wraps around the frame as its wrap mode says:
 /// below it for `notBeside`, beside it for `around`.
 #[test]
@@ -21484,6 +23937,120 @@ fn body_text_wraps_around_a_page_anchored_text_frame() {
     let next = caret_after("notBeside", 720.0);
     assert_eq!(next.page, 1, "text after a frame that fills the page starts on the next page: {next:?}");
     assert!(next.top < 172.0, "text on the next page starts at its top: {}", next.top);
+}
+
+/// A page-anchored body frame with no width fits its text before right alignment.
+#[test]
+fn a_right_aligned_widthless_body_frame_fits_its_text() {
+    use wordcraft_doc::props::TextFrame;
+
+    crate::test_fonts();
+    let mut d = Document::from_text("Unframed\nImplicit\nExplicit\nFixed\nIn the flow");
+    d.last_section.page_w = 432.0;
+    d.last_section.page_h = 600.0;
+    (d.last_section.margin_left, d.last_section.margin_right) = (36.0, 36.0);
+    let page_frame = TextFrame { h_anchor: "page".into(), v_anchor: "page".into(), wrap: "none".into(), ..Default::default() };
+    for (block, frame) in [
+        (1, TextFrame { x_align: Some("right".into()), y: 110.0, ..page_frame.clone() }),
+        (2, TextFrame { x_align: Some("right".into()), y: 155.0, w: Some(80.0), ..page_frame.clone() }),
+        (3, TextFrame { x: 340.0, y: 205.0, w: Some(80.0), ..page_frame.clone() }),
+        (4, TextFrame { wrap: "around".into(), ..page_frame }),
+    ] {
+        d.para_mut(StoryRef::Body, &Path::top(block)).unwrap().props.frame = Some(frame);
+    }
+
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 1);
+    let caret = |block, off| l.caret(&Pos::body(block, off)).unwrap();
+    let near = |value: f32, expected: f32| assert!((value - expected).abs() < 0.5, "{value} should be near {expected}");
+    let implicit = caret(1, 0);
+    near(implicit.top, 110.0);
+    near(caret(1, "Implicit".len()).x, 432.0);
+    assert!(implicit.x > 372.0, "the short frame starts near the right edge: {implicit:?}");
+
+    let explicit = caret(2, 0);
+    near(explicit.x, 352.0);
+    near(explicit.top, 155.0);
+    let fixed = caret(3, 0);
+    near(fixed.x, 340.0);
+    near(fixed.top, 205.0);
+    let first = caret(0, 0);
+    let flowing = caret(4, 0);
+    near(first.x, 36.0);
+    near(flowing.x, first.x);
+    assert!(flowing.top > first.top && flowing.top < implicit.top, "the unpositioned frame stays in the body flow: {flowing:?}");
+}
+
+fn right_aligned_widthless_body_frame(text: &str, first_indent: f32, spacing: Option<f32>) -> DocLayout {
+    use wordcraft_doc::props::TextFrame;
+
+    crate::test_fonts();
+    let mut d = Document::from_text(text);
+    d.last_section.page_w = 432.0;
+    (d.last_section.margin_left, d.last_section.margin_right) = (36.0, 36.0);
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.bidi = Some(false);
+    p.props.indent_first = Some(first_indent);
+    p.runs[0].props.spacing = spacing;
+    p.props.frame = Some(TextFrame {
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        x_align: Some("right".into()),
+        y: 110.0,
+        wrap: "none".into(),
+        ..Default::default()
+    });
+    lay(&d)
+}
+
+fn widthless_body_frame_geometry(l: &DocLayout) -> (&crate::para::ParaLayout, f32) {
+    l.pages[0]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Placed::Lines { path, para, x, .. } if *path == Path::top(0) => Some((para.as_ref(), *x)),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_widthless_body_frame_keeps_a_positive_first_line_indent_without_wrapping() {
+    let text = "alpha beta";
+    let l = right_aligned_widthless_body_frame(text, 36.0, None);
+    let start = l.caret(&Pos::body(0, 0)).unwrap();
+    let end = l.caret(&Pos::body(0, text.len())).unwrap();
+    let (_, frame_x) = widthless_body_frame_geometry(&l);
+    assert!((start.top - 110.0).abs() < 0.5, "{start:?}");
+    assert!((start.x - frame_x - 36.0).abs() < 0.5, "the first line keeps its indent: {start:?}");
+    assert!((end.top - start.top).abs() < 0.5, "the indent must leave room for both words: {start:?} to {end:?}");
+    assert!((end.x - 432.0).abs() < 0.5, "the text still reaches the right page edge: {end:?}");
+}
+
+#[test]
+fn a_widthless_body_frame_fits_the_visual_extent_of_a_mixed_bidi_line() {
+    let l = right_aligned_widthless_body_frame("abc אבג", 0.0, None);
+    let (para, x) = widthless_body_frame_geometry(&l);
+    assert_eq!(para.lines.len(), 1, "both runs fit on the same line");
+    let line = &para.lines[0];
+    assert!(line.vis.iter().any(crate::para::VisCl::is_rtl));
+    assert!(line.visual_end_x() > line.end_x() + 1.0, "the logical end is inside the visual line");
+    assert!((x + line.visual_end_x() - 432.0).abs() < 0.5, "the visual right edge reaches the page edge");
+}
+
+#[test]
+fn a_widthless_body_frame_measures_both_ends_of_a_negative_advance() {
+    for (spacing, negative) in [(None, false), (Some(-30.0), true)] {
+        // A single RTL letter in an LTR paragraph takes the visual-cluster measurement path.
+        let l = right_aligned_widthless_body_frame("ש", 0.0, spacing);
+        let (para, x) = widthless_body_frame_geometry(&l);
+        assert_eq!(para.lines.len(), 1);
+        let [cluster] = para.lines[0].vis.as_slice() else { panic!("expected one visual cluster") };
+        assert!(cluster.is_rtl() && cluster.w.abs() > 1.0);
+        assert_eq!(cluster.w < 0.0, negative, "cluster advance with spacing {spacing:?}");
+        let width = l.pages[0].w - x;
+        assert!((width - cluster.w.abs()).abs() < 0.5, "the frame width {width} should span the advance {}", cluster.w);
+    }
 }
 
 /// A page-anchored text frame is not content above the paragraph after it: a paragraph with a
@@ -21677,6 +24244,125 @@ fn top_and_bottom_float_in_cell_keeps_cache_hits_on_shift() {
     assert_eq!(c.misses, misses + 1, "only the edited cell paragraph should miss the cache");
 }
 
+/// #9830 review: a share in a header or footer is of the page as headers and footers are laid out
+/// on it, upright, even on a page whose body text runs down; the body's is of the page on its side.
+#[test]
+fn a_header_share_is_of_the_upright_page_in_a_turned_section() {
+    let mut d = Document::from_text("Body");
+    d.last_section.text_direction = wordcraft_doc::props::TextDirection::Down;
+    let (w, h) = (d.last_section.page_w, d.last_section.page_h);
+    let l = lay(&d);
+    let opts = LayoutOptions::default();
+    let base = |si| crate::share_base_on(&d, &l.pages[0], si, &opts, wordcraft_doc::para::SizeFrom::Page, true);
+    assert_eq!(base(None), w, "a header's share across is of the page's width");
+    assert_eq!(base(Some(0)), h, "the body's, laid out on the page on its side, is of its height");
+}
+
+/// #8530: a body paragraph framed against the page draws its pictures and shapes at the frame, in
+/// line with its text and floating (a letterhead's logo in a frame, say). They were left out.
+#[test]
+fn a_page_anchored_frame_draws_its_objects() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Logo \nBody");
+    let frame = TextFrame {
+        x: 300.0,
+        y: 100.0,
+        w: Some(200.0),
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "around".into(),
+        ..Default::default()
+    };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.frame = Some(frame);
+    d.insert_object(&Pos::body(0, 5), rect_shape(40.0, 20.0, Default::default()), &Default::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), rect_shape(30.0, 30.0, page_float(400.0, 500.0)), &Default::default()).unwrap();
+    let l = lay(&d);
+    // The floating one is drawn where it says; the one in line is drawn with its line.
+    let s = shapes(&l.pages[0].items);
+    assert!(s.iter().any(|r| (r.x - 400.0).abs() < 0.5 && (r.y - 500.0).abs() < 0.5), "floating, where it says: {s:?}");
+    // Both can be clicked and selected there: the one in line in the frame.
+    let objects: Vec<Rect> = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Object { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(objects.len(), 2, "{objects:?}");
+    assert!(
+        objects.iter().any(|r| (r.w - 40.0).abs() < 0.5 && r.x >= 300.0 && r.x < 500.0 && r.y >= 99.0 && r.y < 140.0),
+        "in line, in the frame: {objects:?}"
+    );
+}
+
+/// #9835 review: the body text after a page-anchored framed paragraph wraps around the paragraph's
+/// floating objects as their wrapping says, as it did when the paragraph flowed.
+#[test]
+fn body_text_wraps_around_a_page_anchored_frames_floats() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Logo\nBody text that runs along the top of the page beside the logo.");
+    let frame = TextFrame {
+        x: 400.0,
+        y: 20.0,
+        w: Some(100.0),
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "around".into(),
+        ..Default::default()
+    };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.frame = Some(frame);
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, ..page_float(72.0, 72.0) };
+    d.insert_object(&Pos::body(0, 0), rect_shape(150.0, 100.0, float), &Default::default()).unwrap();
+    let l = lay(&d);
+    let body = l.caret(&Pos::body(1, 0)).unwrap();
+    assert!(body.x >= 222.0, "the body text starts right of the logo: {body:?}");
+}
+
+/// #9835 review: a page-anchored framed paragraph's own text goes around its floating objects as
+/// their wrapping says, as the flow's does.
+#[test]
+fn a_page_anchored_frames_text_wraps_around_its_floats() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Framed text that runs over a few lines of the frame beside its picture.\nBody");
+    let frame = TextFrame {
+        x: 300.0,
+        y: 20.0,
+        w: Some(200.0),
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "around".into(),
+        ..Default::default()
+    };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.frame = Some(frame);
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, ..page_float(300.0, 20.0) };
+    d.insert_object(&Pos::body(0, 0), rect_shape(80.0, 60.0, float), &Default::default()).unwrap();
+    let l = lay(&d);
+    let first = l.caret(&Pos::body(0, 1)).unwrap();
+    assert!(first.x >= 380.0, "the frame's first line starts right of its picture: {first:?}");
+}
+
+/// #9835 review: a page-anchored framed paragraph's object in front of the text is raised over
+/// the text laid out after it, as the flow's floating objects are.
+#[test]
+fn a_page_anchored_frames_front_object_is_drawn_over_later_text() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Logo\nBody text under the logo.");
+    let frame =
+        TextFrame { x: 300.0, y: 20.0, w: Some(100.0), h_anchor: "page".into(), v_anchor: "page".into(), wrap: "none".into(), ..Default::default() };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.frame = Some(frame);
+    d.insert_object(&Pos::body(0, 0), rect_shape(150.0, 100.0, page_float(72.0, 72.0)), &Default::default()).unwrap();
+    let l = lay(&d);
+    let items = &l.pages[0].items;
+    let shape = items.iter().position(|it| matches!(it, Placed::Shape { .. })).unwrap();
+    let body = items.iter().position(|it| matches!(it, Placed::Lines { path, .. } if *path == Path::top(1))).unwrap();
+    assert!(shape > body, "the shape ({shape}) comes after the body text ({body})");
+}
+
 /// #9791: removing a section break from an empty shaded paragraph must invalidate its cached
 /// layout and bump its revision so its shading is drawn on the next pass.
 #[test]
@@ -21699,4 +24385,127 @@ fn removing_section_break_invalidates_cached_empty_para_layout() {
     let after = layout(&d, &mut c, &LayoutOptions::default());
     assert!(c.misses > misses, "removing the section break must miss the layout cache");
     assert_eq!(fill_count(&after), 1, "shading appears once the section break is removed");
+}
+
+/// #9835 review: a framed paragraph's float that covers the rest of the page is an obstruction at
+/// the page's top as the frame is: the body text it pushes down goes on to the next page.
+#[test]
+fn a_frames_float_covering_the_page_moves_the_body_text_on() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Logo\nBody");
+    let frame =
+        TextFrame { x: 300.0, y: 20.0, w: Some(100.0), h_anchor: "page".into(), v_anchor: "page".into(), wrap: "none".into(), ..Default::default() };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.frame = Some(frame);
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::TopAndBottom, ..page_float(72.0, 72.0) };
+    d.insert_object(&Pos::body(0, 0), rect_shape(200.0, 720.0, float), &Default::default()).unwrap();
+    let l = lay(&d);
+    let body = l.caret(&Pos::body(1, 0)).unwrap();
+    assert_eq!(body.page, 1, "the body text below the float's foot is on the next page: {body:?}");
+}
+
+/// #9835 review: a float wrapped top and bottom over a frame's first line moves the frame's text
+/// below it, as in the flow: the text is not drawn back at the frame's top, over the float.
+#[test]
+fn a_frames_top_and_bottom_float_moves_its_text_down() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Framed text.\nBody");
+    let frame = TextFrame {
+        x: 300.0,
+        y: 100.0,
+        w: Some(200.0),
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "around".into(),
+        ..Default::default()
+    };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.frame = Some(frame);
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::TopAndBottom, ..page_float(300.0, 100.0) };
+    d.insert_object(&Pos::body(0, 0), rect_shape(200.0, 40.0, float), &Default::default()).unwrap();
+    let l = lay(&d);
+    let first = l.caret(&Pos::body(0, 1)).unwrap();
+    assert!(first.top >= 140.0 - 0.5, "the frame's text starts below its float: {first:?}");
+}
+
+/// #9835 review: a frame aligned to the page's bottom moves up when its own float pushes its text
+/// down; its text is laid out again around the float where the frame ends up, not where it was.
+#[test]
+fn a_bottom_aligned_frames_text_keeps_clear_of_its_float() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Framed text that runs over a few lines at the foot of the page here.\nBody");
+    let frame = TextFrame {
+        w: Some(150.0),
+        y_align: Some("bottom".into()),
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "around".into(),
+        x: 300.0,
+        ..Default::default()
+    };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.frame = Some(frame);
+    let page_h = d.last_section.page_h;
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::TopAndBottom, ..page_float(300.0, page_h - 30.0) };
+    d.insert_object(&Pos::body(0, 0), rect_shape(150.0, 20.0, float), &Default::default()).unwrap();
+    let l = lay(&d);
+    let (top, bottom) = (page_h - 30.0, page_h - 10.0);
+    let len = d.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+    for off in 1..len {
+        let c = l.caret(&Pos::body(0, off)).unwrap();
+        assert!(c.top + c.height <= top + 0.5 || c.top >= bottom - 0.5, "a line at {off} overlaps the float ({top}..{bottom}): {c:?}");
+    }
+}
+
+/// #9835 review: laying a framed paragraph out again for its floats doesn't count its automatic
+/// equation number again: it and the next paragraph's read (1) and (2).
+#[test]
+fn a_frame_laid_out_again_keeps_its_equation_number() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let eq = |s: &str| InlineObject::Equation {
+        linear: s.into(),
+        display: true,
+        math: wordcraft_doc::math::Math { nodes: wordcraft_doc::math::parse_linear(s), ..Default::default() },
+    };
+    let mut d = Document::from_text("\nAfter");
+    let frame = TextFrame {
+        x: 300.0,
+        y: 100.0,
+        w: Some(200.0),
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "around".into(),
+        ..Default::default()
+    };
+    let p0 = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.props.frame = Some(frame);
+    p0.insert_object(0, eq("a=b#"), &Default::default()).unwrap();
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, ..page_float(300.0, 100.0) };
+    d.insert_object(&Pos::body(0, 0), rect_shape(40.0, 40.0, float), &Default::default()).unwrap();
+    let p1 = d.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    let n = p1.len();
+    p1.insert_object(n, eq("c=d#"), &Default::default()).unwrap();
+    assert_eq!(equation_numbers(&lay(&d)), ["(1)", "(2)"]);
+}
+
+/// A Wingdings bullet stored as its bare code (`§` = 0xA7, as Microsoft's specification documents
+/// store it) draws Wingdings' small square, as in Word, not a section sign.
+#[test]
+fn bare_code_wingdings_bullet_draws_its_square() {
+    crate::test_fonts();
+    let mut d = Document::from_text("one");
+    let numbering = Arc::make_mut(&mut d.numbering);
+    let id = numbering.add_list(wordcraft_doc::ListKind::BulletChar('\u{A7}'));
+    for a in &mut numbering.abstracts {
+        if let Some(l) = a.levels.first_mut() {
+            l.chr.font = Some("Wingdings".into());
+        }
+    }
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.numbering = Some(wordcraft_doc::props::NumRef { num: id, level: 0 })).unwrap();
+    let l = lay(&d);
+    let label = l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { para.label.clone() } else { None }).unwrap();
+    // The label reads as the standard character whether Wingdings is installed (which draws its
+    // own glyph at the private-use code, keeping Word's line height) or not.
+    assert_eq!(label.text, "\u{25AA}");
 }

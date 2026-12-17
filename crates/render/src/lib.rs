@@ -21,7 +21,7 @@ mod media;
 #[cfg(test)]
 use media::{CACHE_BYTES, MediaCache, OVERSIZED_GLYPHS_NOTED, cacheable, decode_pixmap_within, note_oversized_glyphs, shrink};
 pub use media::{decode_pixmap, decode_pixmap_fx, image_size, metafile_size};
-use media::{draw_page_picture, draw_vector, lock, pixmap_for, premul_pixmap, vector_for};
+use media::{draw_page_picture, draw_vector, lock, pixmap_for, placed_for, premul_pixmap, vector_for, vectors};
 
 mod color_glyph;
 pub mod icon_lib;
@@ -1020,8 +1020,12 @@ fn widened(path: &BezPath, d: f64) -> BezPath {
 }
 
 fn draw_mark(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
-    let Draw::Mark { x, baseline, size, ch, color: mark } = it else { return };
-    let face = wordcraft_fonts::word::resolve("Source Sans 3", false, false).face;
+    let Draw::Mark { x, baseline, size, ch, color: mark, font } = it else { return };
+    // The mark's own font where it has the character (the ¶ in its paragraph mark's font, weight
+    // and slant), otherwise the fixed mark face.
+    let own = font.filter(|f| f.face.glyph_for(*ch) != 0);
+    let (synth_bold, synth_italic) = own.map_or((false, false), |f| (f.synth_bold, f.synth_italic));
+    let face = own.map_or_else(|| wordcraft_fonts::word::resolve("Source Sans 3", false, false).face, |f| f.face);
     let gid = face.glyph_for(*ch);
     let face = if gid == 0 {
         match FontDb::global().fallback_for(*ch, face.id()) {
@@ -1034,9 +1038,15 @@ fn draw_mark(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     let gid = face.glyph_for(*ch);
     let o = FontDb::global().outline(&face, gid);
     let k = *size as f64 / face.upem.max(1.0);
+    // Synthetic italic and bold as for text (see `draw_glyphs`).
+    let skew = if synth_italic { Affine::new([1.0, 0.0, -0.21, 1.0, 0.0, 0.0]) } else { Affine::IDENTITY };
     ctx.set_paint(color(fr.opts.ink(mark.unwrap_or(fr.opts.mark_color)), 0.9));
-    ctx.set_transform(fr.view * Affine::translate((*x as f64, *baseline as f64)) * Affine::scale(k));
+    ctx.set_transform(fr.view * Affine::translate((*x as f64, *baseline as f64)) * skew * Affine::scale(k));
     ctx.fill_path(&o);
+    if synth_bold {
+        ctx.set_stroke(kurbo::Stroke::new(face.upem * 0.03).with_join(kurbo::Join::Miter));
+        ctx.stroke_path(&o);
+    }
 }
 
 fn draw_mark_text(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
@@ -1067,8 +1077,10 @@ fn draw_image(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     if !r.overlaps(*fr.visible) {
         return;
     }
-    if let Some(v) = vector_for(doc, media) {
-        draw_vector(ctx, &v, &r, crop, *alpha, view);
+    let vector_cache = vectors();
+    if let Some(v) = vector_for(vector_cache, doc, media) {
+        let items = placed_for(vector_cache, doc, media, &v, &r, crop);
+        draw_vector(ctx, &v, &r, &items, *alpha, view);
         return;
     }
     let pm = match pixmap_for(doc, media, *fx) {
@@ -1327,7 +1339,9 @@ fn draw_shape(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     if let Some(s) = stroke {
         ctx.set_paint(color(fr.opts.ink(*s), 1.0));
         ctx.set_stroke(
-            kurbo::Stroke::new(if stroke_width.is_nan() { 0.25 } else { stroke_width.clamp(0.25, 200.0) } as f64)
+            // As the PDF exporter strokes it, and as `LineDash::pattern_with_cap` sizes the caps:
+            // 0.25 to 200 pt, a non-finite width 0.75 pt.
+            kurbo::Stroke::new(if stroke_width.is_finite() { stroke_width.clamp(0.25, 200.0) } else { 0.75 } as f64)
                 .with_caps(screen_cap(*cap))
                 .with_dashes(0.0, safe_dashes(dash.iter().map(|v| f64::from(*v)), path_len_bound(&path))),
         );

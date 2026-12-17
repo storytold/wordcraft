@@ -133,13 +133,21 @@ impl SpoolBackend for Recorder {
 fn discover_printers(a: &mut WordApp) {
     let ctx = crate::test_harness::context();
     a.run("ui.printSettings", json!({"refresh": true})).unwrap();
-    for _ in 0..40 {
+    // `Recorder::spool()` uses `ThreadJobs` when `Reply::Hold` is active; under load (e.g.
+    // FreeBSD QEMU) the worker thread can take longer than 200 ms to deliver the printer list,
+    // leaving `a.printing.discovering()` true and `ready()` false.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
         a.poll_printing(&ctx);
         if a.printing.ready() {
             return;
         }
+        if !a.printing.discovering() || std::time::Instant::now() >= deadline {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    assert!(!a.printing.discovering(), "printer discovery did not finish in time");
     // Discovery runs on native hosts only: where the test host isn't one, the app has found the
     // recorder's printer and chosen it, as `native_print.rs` sets its own up.
     let name = if crate::printing::printer_name(&a.printing.settings).is_empty() {
@@ -652,6 +660,43 @@ fn the_print_pages_of_two_windows_decide_separately() {
     assert!(a.enter_window(first));
     assert_eq!(a.print.said, Some(1), "the first window said it, so its page doesn't repeat it");
     assert_eq!(a.printing.message, failure);
+}
+
+#[test]
+fn typing_in_print_pages_selects_the_range_and_clearing_it_prints_all() {
+    use egui::accesskit::Role;
+
+    let rec = Recorder::new(Reply::Fail("no paper")).without_choosing();
+    let mut a = app();
+    a.services.print = Some(rec.spool());
+    a.run("text.insert", json!({"text": "first\u{c}second\u{c}third"})).unwrap();
+    a.run("file.print", json!({})).unwrap();
+    let mut h = harness(a);
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    for (text, mode, message) in
+        [("1,3", "custom", "2 of 3 pages will print"), ("4", "custom", "page 4 doesn't exist"), ("", "all", "3 of 3 pages will print")]
+    {
+        h.get_by_role_and_label(Role::TextInput, "Pages").click();
+        h.run_steps(1);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run_steps(1);
+        if text.is_empty() {
+            h.key_press(egui::Key::Backspace);
+        } else {
+            h.get_by_role_and_label(Role::TextInput, "Pages").type_text(text);
+        }
+        h.run_steps(3);
+        assert_eq!(h.state().print.settings.range, mode);
+        assert_eq!(h.state().print.settings.pages, text);
+        assert!(h.query_all_by_label_contains(message).next().is_some(), "{message}");
+        if text == "4" {
+            crate::print_page::print_requested(h.state_mut(), &ctx);
+            assert_eq!(rec.sent_count(), 0, "an invalid range never reaches the spooler");
+        }
+    }
+    crate::print_page::print_requested(h.state_mut(), &ctx);
+    assert_eq!(rec.sent_count(), 1);
 }
 
 /// Return on the Print page prints, as in Word, where ⌘P opens on Print as the default

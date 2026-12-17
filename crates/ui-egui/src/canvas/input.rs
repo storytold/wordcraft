@@ -10,13 +10,15 @@ use craft::ui::primitives::Draw;
 
 use super::links::{field_showing_code, follow_link, is_generated_bookmark_link, link_under};
 use super::revision_tip::revision_under;
-use super::story::{enters_header_footer, in_text_box, part_kind, text_box_host};
+use super::story::{double_click_leaves, enters_header_footer, in_text_box, part_kind, text_box_host};
 use super::{CanvasState, DocLayout, PartKind, Pos, Pos2, StoryRef, WordApp, json};
 use crate::objects::ObjectGesture;
 
 /// See [`CanvasState::unit_drag`].
 pub(super) struct UnitDrag {
     pub(super) unit: &'static str,
+    /// A paragraph drag can start in the selection bar or in the text. Only the bar uses the arrow.
+    from_bar: bool,
     /// Clicks in a row that made it (2 or 3; 1 for Ctrl/⌘+click).
     clicks: u8,
     start: Pos,
@@ -28,7 +30,7 @@ pub(super) struct UnitDrag {
 /// so its release isn't a caret click.
 pub(crate) fn hold_document_selection(app: &mut WordApp, clicks: u8) {
     let (start, end) = app.session.sel.ordered();
-    app.canvas.unit_drag = Some(UnitDrag { unit: "document", clicks, start, last: end.clone(), end });
+    app.canvas.unit_drag = Some(UnitDrag { unit: "document", from_bar: true, clicks, start, last: end.clone(), end });
     app.canvas.dragging = true;
 }
 
@@ -57,6 +59,12 @@ fn apply_format_painter(app: &mut WordApp) {
     }
 }
 
+/// The text cursor a `ShellInfo` uses over page text: native Windows paints its own I-beam so it
+/// contrasts with dark pages, while other native shells and Web shells use the system text cursor.
+pub(crate) fn text_cursor(shell: &ShellInfo) -> Cursor {
+    if shell.os == Os::Windows && shell.runtime == Runtime::Native { Cursor::Painted(PaintedCursor::IBeam) } else { Cursor::System(CursorIcon::Text) }
+}
+
 /// The page's text tool: selection, caret placement and the page's editor input of one pass. Built
 /// inside the page-view body and dropped there, so nothing outlives the pass; `body` is this
 /// pass's placement, never the last pass's record.
@@ -64,8 +72,8 @@ pub(crate) struct PageTextTool<'a> {
     app: &'a mut WordApp,
     layout: Arc<DocLayout>,
     body: &'a PageBody<'a>,
-    /// The Windows shell draws its own I-beam.
-    draws_ibeam: bool,
+    /// The cursor over page text for the active shell.
+    text_cursor: Cursor,
     /// The modifier a link tip names for following the link.
     link_key: &'static str,
 }
@@ -98,9 +106,9 @@ impl<'a> PageTextTool<'a> {
     /// drawn (Windows, native: on the web the host OS is the browser's) and which key follows a link.
     // PLAN: the sheet's `pass` and `ctx` parameters are not taken: the page's keys run from `run_page_tool` (S-L240) and the tip goes through `ToolContext::tip`; canvas-w9 drops both from its call.
     pub(crate) fn new(app: &'a mut WordApp, layout: Arc<DocLayout>, body: &'a PageBody<'a>, shell: &ShellInfo) -> Self {
-        let draws_ibeam = shell.os == Os::Windows && shell.runtime == Runtime::Native;
+        let text_cursor = text_cursor(shell);
         let link_key = if shell.os == Os::Mac { "⌘" } else { "Ctrl" };
-        PageTextTool { app, layout, body, draws_ibeam, link_key }
+        PageTextTool { app, layout, body, text_cursor, link_key }
     }
 
     fn pointer_at(&self, pos: Pos2, clicks: u32) -> Option<(usize, f32, f32, u8)> {
@@ -288,18 +296,19 @@ impl CanvasTool for PageTextTool<'_> {
     }
 
     fn cursor(&self, cx: &ToolContext<'_>) -> Cursor {
-        let text = || if self.draws_ibeam { Cursor::Painted(PaintedCursor::IBeam) } else { Cursor::System(CursorIcon::Text) };
+        let text = || self.text_cursor.clone();
         let Some(pointer) = cx.pointer else { return text() };
         if let Some(c) = ObjectGesture::cursor(&*self.app, &self.layout, self.body, pointer.pos, pointer.mods) {
             return c;
         }
-        // Off the paper the arrow shows, except while a drag that began on the page is still held.
-        let Some((page, x, y)) = page_of(self.body.pages, pointer.pos) else {
-            let held = self.app.canvas.dragging || self.app.canvas.unit_drag.is_some();
-            return if held { text() } else { Cursor::System(CursorIcon::Default) };
+        // Off the paper a held drag keeps its pointer. The selection bar takes precedence
+        // over the Format Painter there too (#8434).
+        let arrow = if let Some((page, x, y)) = page_of(self.body.pages, pointer.pos) {
+            self.app.session.sel.focus.story == StoryRef::Body && !pointer.mods.alt && self.layout.selection_bar_at(page, x, y).is_some()
+        } else {
+            self.app.canvas.unit_drag.as_ref().map_or(!self.app.canvas.dragging, |drag| drag.from_bar)
         };
-        // The selection bar keeps its arrow.
-        if self.app.session.sel.focus.story == StoryRef::Body && !pointer.mods.alt && self.layout.selection_bar_at(page, x, y).is_some() {
+        if arrow {
             return Cursor::System(CursorIcon::Default);
         }
         if self.app.session.painter.is_some() {
@@ -384,7 +393,7 @@ fn handle_primary_press(
         app.canvas.hf_press_switched = false;
     }
     // A double-click that enters or leaves a header/footer is handled on release.
-    let hf_switch = hf_enter || app.canvas.hf_press_switched || (matches!(story, StoryRef::Part(_)) && !in_text_box(app) && hf_zone.is_none());
+    let hf_switch = hf_enter || app.canvas.hf_press_switched || (double_click_leaves(app, story) && hf_zone.is_none());
     // Clicking into a footnote/endnote or a text box edits it; clicking outside a text box goes
     // back to where it is. While editing a header/footer, only its own text boxes are in reach.
     let story = pointer_story(app, layout, page, x, y, story);
@@ -460,7 +469,7 @@ fn handle_primary_press(
             let (start, end) = app.session.sel.ordered();
             (unit, start, end)
         };
-        app.canvas.unit_drag = Some(UnitDrag { unit, clicks, start, end, last: line });
+        app.canvas.unit_drag = Some(UnitDrag { unit, from_bar: true, clicks, start, end, last: line });
         app.canvas.dragging = true;
         return true;
     }
@@ -482,7 +491,17 @@ fn handle_primary_press(
         return true;
     }
     app.canvas.column_drag = None;
+    let previous_story = app.session.sel.focus.story;
     let _ = app.run("caret.set", json!({"pos": pj, "extend": mods.shift}));
+    // Open Shape Format on entry when it has a target. Further clicks keep a tab the user chose.
+    if !mods.shift
+        && !mods.command
+        && app.session.sel.focus.story != previous_story
+        && in_text_box(app)
+        && crate::ribbon::has_shape_selected(&app.session)
+    {
+        app.ui.tab = "Shape Format".into();
+    }
     // Double-click selects a word, triple-click a paragraph, Ctrl/⌘+click a sentence; holding
     // the button and dragging then extends by whole units (Word, #549).
     let unit = match clicks {
@@ -495,7 +514,7 @@ fn handle_primary_press(
     if let Some(unit) = unit {
         let _ = app.run(&format!("select.{unit}"), json!({}));
         let (start, end) = app.session.sel.ordered();
-        app.canvas.unit_drag = Some(UnitDrag { unit, clicks, start, end, last: pos });
+        app.canvas.unit_drag = Some(UnitDrag { unit, from_bar: false, clicks, start, end, last: pos });
     }
     app.session.set_page_hint(page);
     app.canvas.dragging = true;
@@ -514,9 +533,19 @@ fn pointer_story(app: &WordApp, layout: &DocLayout, page: usize, x: f32, y: f32,
         (None, Some(s)) if is_note(s) => s,
         (None, Some(s)) if is_box(s) && !in_hf => s,
         (None, Some(StoryRef::Body)) if is_note(story) => StoryRef::Body,
+        (None, None) if is_note(story) && above_note(layout, page, x, y, story) => StoryRef::Body,
         _ if is_box(story) => host,
         _ => story,
     }
+}
+
+/// Whether (x, y) on `page`, on no story's text, lies above the text of `note` on that page and
+/// there is body text there: blank space beside or below the body text, which is the body's, as the
+/// notes sit below the body. Blank space beside or between the note's own lines stays the note's.
+fn above_note(layout: &DocLayout, page: usize, x: f32, y: f32, note: StoryRef) -> bool {
+    // The note's topmost line on the page: the one nearest the page's top-left corner.
+    let note_top = layout.hit(page, 0.0, 0.0, note).and_then(|pos| layout.caret_on(&pos, page)).filter(|c| c.page == page).map(|c| c.top);
+    note_top.is_none_or(|top| y < top - 2.0) && layout.hit(page, x, y, StoryRef::Body).is_some()
 }
 
 /// A release that completes a multi-click. The press already selected the word or paragraph (and a
@@ -556,7 +585,7 @@ fn handle_completed_click(app: &mut WordApp, pointer: &PagePointer<'_>) -> bool 
             }
             return true;
         }
-        if matches!(story, StoryRef::Part(_)) && !in_text_box(app) && hf_zone.is_none() {
+        if double_click_leaves(app, story) && hf_zone.is_none() {
             let _ = app.run("insert.closeHeader", json!({}));
             if let Some(pos) = layout.hit(page, x, y, StoryRef::Body) {
                 app.session.set_selection(wordcraft_engine::Selection::caret(pos));
@@ -572,10 +601,12 @@ fn handle_completed_click(app: &mut WordApp, pointer: &PagePointer<'_>) -> bool 
             return true;
         }
         let _ = app.run("select.word", json!({}));
+        apply_format_painter(app);
         return true;
     }
     if clicks >= 3 {
         let _ = app.run("select.paragraph", json!({"cell": true}));
+        apply_format_painter(app);
         return true;
     }
     false

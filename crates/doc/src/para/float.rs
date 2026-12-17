@@ -131,6 +131,11 @@ pub struct RelSize {
     pub pct: u32,
 }
 
+/// Longest side a share of the page or a margin gives an object, points: ten times the largest
+/// page Word makes (22 inches), the most a share reaches (1000 %, as Word reads it). It bounds a
+/// group's members as the group scales them too, not the 4000 pt an object's own size stops at.
+pub const MAX_SHARE_LEN: f32 = 15_840.0;
+
 impl RelSize {
     /// The length this share gives of `base` (points), `None` for a share of 0.
     pub fn of(self, base: f32) -> Option<f32> {
