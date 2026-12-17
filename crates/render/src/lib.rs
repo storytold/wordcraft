@@ -12,6 +12,7 @@ use wordcraft_doc::Document;
 use wordcraft_doc::para::ShapeKind;
 use wordcraft_doc::props::Rgb;
 use wordcraft_fonts::FontDb;
+use wordcraft_geom::Rect;
 use wordcraft_layout::Page;
 use wordcraft_layout::display::Paint;
 use wordcraft_layout::display::{DisplayOptions, Draw, Stroke, page_layers};
@@ -306,6 +307,83 @@ impl RenderOptions {
             for s in &g.stops {
                 let alpha = 1.0 - s.transparency.clamp(0.0, 100.0) / 100.0;
                 unders.push(composite(self.ink(s.color), alpha, paper));
+            }
+        }
+        if unders.is_empty() {
+            unders.push(self.paper_of(doc));
+        }
+        match &doc.settings.page_pattern {
+            Some(p) => {
+                let alpha = 1.0 - p.transparency.clamp(0.0, 100.0) / 100.0;
+                let (fore, back) = (self.ink(p.fore), self.ink(p.back));
+                let mut out = Vec::with_capacity(unders.len() * 2);
+                for u in &unders {
+                    out.push(composite(fore, alpha, *u));
+                    out.push(composite(back, alpha, *u));
+                }
+                out
+            }
+            None => unders,
+        }
+    }
+
+    /// Every colour the page's fill can show behind `rects` (page coordinates, points) on
+    /// `page`: a gradient sampled across each rectangle, including the colours between its
+    /// stops, each composited over the paper; a pattern's marks and gaps composited over those;
+    /// else the single colour [`RenderOptions::visible_fill`] gives. A contrast check reads the
+    /// worst of them, so only the fill behind the text counts: a stop outside the text's
+    /// rectangle and a colour between stops both count where they lie.
+    pub fn visible_fills_in(&self, doc: &Document, page: &Page, rects: &[Rect]) -> Vec<Rgb> {
+        if self.read_paper.is_some() {
+            return vec![self.paper_of(doc)];
+        }
+        let paper = self.ink(self.paper);
+        let composite = |over: Rgb, alpha: f32, under: Rgb| {
+            let alpha = alpha.clamp(0.0, 1.0);
+            let mix = |a: u8, b: u8| (f32::from(a) * alpha + f32::from(b) * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
+            Rgb(mix(over.0, under.0), mix(over.1, under.1), mix(over.2, under.2))
+        };
+        let mut unders: Vec<Rgb> = Vec::new();
+        if let Some(g) = doc.settings.page_gradient.as_ref().filter(|g| gradient_paints(g))
+            && let Some(paint) = media::page_gradient_paint(page, g, |c| self.ink(c))
+            && let Paint::Linear { p0, p1, .. } = &paint
+            && let Some(fill_rect) = media::page_fill_rect(page)
+        {
+            let (p0, p1) = (*p0, *p1);
+            let d = (p1.0 - p0.0, p1.1 - p0.1);
+            let dd = (d.0 * d.0 + d.1 * d.1).max(1e-6);
+            let stop_ts: Vec<f32> = g.stops.iter().filter(|s| s.pos.is_finite()).map(|s| (s.pos / 100.0).clamp(0.0, 1.0)).collect();
+            let t_of = |x: f32, y: f32| ((x - p0.0) * d.0 + (y - p0.1) * d.1) / dd;
+            for r in rects {
+                // The part of the rectangle inside the page's fill area; outside it the paper shows.
+                let (x0, y0) = (r.x.max(fill_rect.x0 as f32), r.y.max(fill_rect.y0 as f32));
+                let (x1, y1) = (r.right().min(fill_rect.x1 as f32), r.bottom().min(fill_rect.y1 as f32));
+                if !(x0 < x1 && y0 < y1) {
+                    unders.push(self.paper_of(doc));
+                    continue;
+                }
+                let corners = [t_of(x0, y0), t_of(x1, y0), t_of(x1, y1), t_of(x0, y1)];
+                let tmin = corners.iter().copied().fold(f32::INFINITY, f32::min).clamp(0.0, 1.0);
+                let tmax = corners.iter().copied().fold(f32::NEG_INFINITY, f32::max).clamp(0.0, 1.0);
+                // Endpoints and uniform samples across the span the rectangle covers, so a
+                // colour between two stops (which can have worse contrast than either) is seen.
+                const STEPS: usize = 32;
+                let mut ts: Vec<f32> = (0..=STEPS).map(|k| tmin + (tmax - tmin) * k as f32 / STEPS as f32).collect();
+                // The stops inside the span and the midpoint to the next stop: narrow bands. A
+                // huge stop list is only sampled uniformly, so a hostile JSON file stays bounded.
+                if stop_ts.len() <= 128 {
+                    let mut inside = Vec::with_capacity(stop_ts.len() + 2);
+                    inside.push(tmin);
+                    inside.extend(stop_ts.iter().copied().filter(|t| *t > tmin && *t < tmax));
+                    inside.push(tmax);
+                    for w in inside.windows(2) {
+                        ts.push((w[0] + w[1]) * 0.5);
+                    }
+                }
+                for t in ts {
+                    let (colour, alpha) = paint.at(p0.0 + d.0 * t, p0.1 + d.1 * t);
+                    unders.push(composite(colour, alpha, paper));
+                }
             }
         }
         if unders.is_empty() {

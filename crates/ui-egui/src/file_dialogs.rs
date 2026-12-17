@@ -264,11 +264,10 @@ impl WordApp {
                 self.add_fonts(fonts)
             }
             // The background picture's size limit must see the raw bytes: its own check runs
-            // before any encoding, so an oversized selection allocates nothing and an accepted
-            // one is encoded once, inside `background_picture_contents`.
+            // before anything is retained, and an accepted one stays raw until Apply encodes it.
             AfterPick::BackgroundPicture => {
                 let (_, bytes) = files.swap_remove(0);
-                self.background_picture_contents(&bytes, background)
+                self.background_picture_contents(bytes, background)
             }
             after => {
                 let (name, bytes) = files.swap_remove(0);
@@ -359,7 +358,7 @@ impl WordApp {
                 };
                 // The picture settings from when the picker opened, not the draft's now: the pane
                 // may have reloaded another document's fill while it was open.
-                self.background_picture_contents(&bytes, background)
+                self.background_picture_contents(bytes, background)
             }
             AfterPick::Font => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
@@ -629,21 +628,21 @@ impl WordApp {
         }
     }
 
-    /// The background draft's picture from bytes the browser's picker handed over (no path): the
-    /// data is hashed once here, not on every repaint, and refused past the picture size limit
-    /// before the encode. `background` is the pick's origin from when the request started.
-    fn background_picture_contents(&mut self, bytes: &[u8], background: Option<BackgroundPick>) -> Result<Value, String> {
+    /// The background draft's picture from the picked bytes (a path pick read under the picker's
+    /// roots, or the browser's bytes): the bytes are hashed once here, not on every repaint, kept
+    /// raw until Apply encodes them, and refused past the picture size limit. `background` is
+    /// the pick's origin from when the request started.
+    fn background_picture_contents(&mut self, bytes: Vec<u8>, background: Option<BackgroundPick>) -> Result<Value, String> {
         if bytes.len() as u64 > crate::paste_picture::MAX_FILE_BYTES {
             self.status(tl!("The picture is larger than 200 MB."));
             return Err("the picture is larger than 200 MB".to_string());
         }
-        let data = wordcraft_engine::cmd::insert::base64_encode(bytes);
         let pick = background.unwrap_or_else(|| self.background_pick());
         let doc_id = self.session.document_id();
-        let data_key = crate::format_background::picture_cache_key(Some(data.as_str()), &None, doc_id, |_| 0);
+        let data_key = crate::format_background::picture_cache_key(Some(&bytes), &None, doc_id, |_| 0);
         self.background.fill = crate::format_background::DraftFill::Picture {
             media: None,
-            data: Some(data),
+            data: Some(bytes),
             data_key,
             fill_type: pick.fill_type.clone(),
             transparency: pick.transparency,

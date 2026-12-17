@@ -56,9 +56,11 @@ pub enum DraftFill {
     },
     Picture {
         media: Option<String>,
-        data: Option<String>,
+        /// The picked picture's raw bytes: previewed directly and base64-encoded only when Apply
+        /// builds its params, so a pick doesn't also hold its base64 copy.
+        data: Option<Vec<u8>>,
         /// The cache key of `data`, hashed once when the picker hands the picture over: the pane
-        /// must not hash a large base64 string on every repaint.
+        /// must not hash a large picture on every repaint.
         data_key: Option<String>,
         /// The picture's placement, as `v:fill/@type` says: `frame`, `tile` or `center`. Kept as
         /// the document has it, so applying only a transparency doesn't move a centered picture;
@@ -179,7 +181,7 @@ impl Draft {
                 let mut p = json!({"fill": "picture", "type": fill_type, "transparency": transparency});
                 if let Some(o) = p.as_object_mut() {
                     if let Some(data) = data {
-                        o.insert("data".into(), json!(data));
+                        o.insert("data".into(), json!(wordcraft_engine::cmd::insert::base64_encode(data)));
                     } else if let Some(media) = media {
                         o.insert("media".into(), json!(media));
                     }
@@ -821,12 +823,12 @@ fn over_paper(stop: GradStop) -> Color32 {
     Color32::from_rgb(mix(stop.color.0), mix(stop.color.1), mix(stop.color.2))
 }
 
-/// The cache key of the chosen picture: a fingerprint of its `data` or its media key.
-/// The data fingerprint hashes the whole string: sampled windows can collide, and two pictures of
+/// The cache key of the chosen picture: a fingerprint of its `data` bytes or its media key.
+/// The data fingerprint hashes the whole bytes: sampled windows can collide, and two pictures of
 /// one length would then share a cached texture (or a cached failure). The media fallback is
 /// scoped to the open document and the media's byte length, so a key reused by another document
 /// (or replaced bytes under one key) can't serve the wrong cached texture.
-pub(crate) fn picture_cache_key(data: Option<&str>, media: &Option<String>, doc_id: u64, media_len: impl Fn(&str) -> usize) -> Option<String> {
+pub(crate) fn picture_cache_key(data: Option<&[u8]>, media: &Option<String>, doc_id: u64, media_len: impl Fn(&str) -> usize) -> Option<String> {
     if let Some(d) = data {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         d.hash(&mut h);
@@ -841,8 +843,8 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
     let DraftFill::Picture { media, data, data_key, fill_type, transparency } = &app.background.fill else {
         return;
     };
-    // `data_key` was hashed when the picture arrived; hashing the whole base64 string here would
-    // run on every repaint. The media fallback carries the document and the media's byte length,
+    // `data_key` was hashed when the picture arrived; hashing the whole picture here would run on
+    // every repaint. The media fallback carries the document and the media's byte length,
     // so a key reused by another document can't serve the wrong cached texture.
     let doc_id = app.session.document_id();
     let key =
@@ -869,10 +871,9 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
         Some(cached) => cached,
         None => {
             let loaded = (|| {
-                // Past the thumbnail limit the pane shows a dashed frame, not the picture:
-                // a 2 GiB selection is refused after a 64 MiB capped read, not held whole.
-                // Document media is borrowed: the limit checks it where it lies, and only a
-                // picture small enough to decode is ever copied.
+                // Past the thumbnail limit the pane shows a dashed frame, not the picture.
+                // Document media and the draft's picked bytes are borrowed: the limit checks
+                // them where they lie, and only a picture small enough to decode is decoded.
                 let bytes: std::borrow::Cow<'_, [u8]> = if let Some(media) = media {
                     app.session
                         .doc
@@ -881,9 +882,7 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
                         .filter(|b| b.len() as u64 <= MAX_PREVIEW_BYTES)
                         .map(|bytes| std::borrow::Cow::Borrowed(bytes.as_slice()))
                 } else {
-                    data.as_deref()
-                        .and_then(|d| wordcraft_engine::cmd::insert::base64_decode_bounded(d, MAX_PREVIEW_BYTES as usize)?.or(Some(Vec::new())))
-                        .map(std::borrow::Cow::Owned)
+                    data.as_ref().filter(|b| b.len() as u64 <= MAX_PREVIEW_BYTES).map(|bytes| std::borrow::Cow::Borrowed(bytes.as_slice()))
                 }?;
                 let img = thumbnail(&bytes)?;
                 Some(ui.ctx().load_texture(format!("formatBackground.picture::{key}"), img, egui::TextureOptions::LINEAR))
@@ -1023,13 +1022,13 @@ mod tests {
     }
 
     /// A data picture's key is hashed once, when the picker hands it over: the preview uses the
-    /// stored key, not a fresh hash of the whole base64 string on every repaint.
+    /// stored key, not a fresh hash of the whole picture on every repaint.
     #[test]
     fn picture_data_uses_its_stored_key() {
         let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("x")), Default::default());
         a.background.fill = DraftFill::Picture {
             media: None,
-            data: Some("bm90IGFuIGltYWdl".into()), // "not an image": the load fails and caches that
+            data: Some(b"not an image".to_vec()), // the load fails and caches that
             data_key: Some("data:12:sentinel".into()),
             fill_type: "frame".into(),
             transparency: 0.0,

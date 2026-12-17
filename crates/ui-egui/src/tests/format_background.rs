@@ -85,25 +85,25 @@ fn a_new_picture_pick_lands_in_the_draft() {
     );
 }
 
-/// Two pictures of the same encoded length get different thumbnail cache keys: the head of a PNG
-/// is its signature and header, so sampling only the head would show the first one's thumbnail.
+/// Two pictures of the same length get different thumbnail cache keys: the head of a PNG is its
+/// signature and header, so sampling only the head would show the first one's thumbnail.
 #[test]
 fn same_length_picture_data_gets_a_different_cache_key() {
-    let key = |data: Option<&str>, media: &Option<String>| crate::format_background::picture_cache_key(data, media, 7, |_| 11);
-    let no_data: Option<String> = None;
+    let key = |data: Option<&[u8]>, media: &Option<String>| crate::format_background::picture_cache_key(data, media, 7, |_| 11);
     let no_media: Option<String> = None;
-    let a = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==".to_string();
-    let b = a.replace("hKmMIQAAAABJRU5ErkJggg", "hKmMIQAAAABJRU5ErkJggH");
+    let a = b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==".to_vec();
+    let mut b = a.clone();
+    let last = b.len() - 1;
+    b[last] ^= 1;
     assert_eq!(a.len(), b.len());
-    assert_ne!(key(Some(a.as_str()), &no_media), key(Some(b.as_str()), &no_media), "the tails differ");
-    assert_eq!(key(Some(a.as_str()), &no_media), key(Some(a.as_str()), &no_media), "the same data keeps its cache");
+    assert_ne!(key(Some(&a), &no_media), key(Some(&b), &no_media), "the tails differ");
+    assert_eq!(key(Some(&a), &no_media), key(Some(&a), &no_media), "the same data keeps its cache");
     // A byte outside the sampled head, middle and tail still changes the key: the whole data is
     // hashed, not three windows that two different pictures can share.
-    let mut bytes = a.clone().into_bytes();
-    bytes[30] = if bytes[30] == b'Z' { b'Y' } else { b'Z' };
-    let interior = String::from_utf8(bytes).expect("base64 is ASCII");
+    let mut interior = a.clone();
+    interior[30] ^= 1;
     assert_eq!(interior.len(), a.len());
-    assert_ne!(key(Some(interior.as_str()), &no_media), key(Some(a.as_str()), &no_media), "an interior byte differs");
+    assert_ne!(key(Some(&interior), &no_media), key(Some(&a), &no_media), "an interior byte differs");
     assert_eq!(key(None, &Some("m.png".to_string())), Some("media:7:m.png:11".to_string()));
     // The media fallback is scoped: another document, or replaced bytes under one key, can't
     // serve the first document's cached texture.

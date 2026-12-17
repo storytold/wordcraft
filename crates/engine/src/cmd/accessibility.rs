@@ -12,29 +12,40 @@ use wordcraft_doc::para::{InlineObject, OBJ};
 use wordcraft_doc::props::{Rgb, TextColor, VMerge};
 use wordcraft_doc::table::Table;
 use wordcraft_doc::{Block, Document, Paragraph, Path, Pos, StoryRef};
+use wordcraft_layout::{DocLayout, LayoutCache, LayoutOptions, Placed};
 
 /// Most issues reported (a hostile document can't make the report huge).
 const MAX_ISSUES: usize = 500;
 /// This many empty paragraphs in a row look like spacing made with Enter.
 const BLANK_RUN: usize = 3;
 
-/// The checker's findings for `doc`, errors first, then warnings, then tips (each in document order).
+/// The checker's findings for `doc`, errors first, then warnings, then tips (each in document
+/// order). The document is laid out with the default print layout.
 pub fn check(doc: &Document) -> Vec<Value> {
-    let mut c = Checker { doc, issues: Vec::new() };
+    let layout = wordcraft_layout::layout(doc, &mut LayoutCache::new(), &LayoutOptions::default());
+    check_with_layout(doc, &layout)
+}
+
+/// [`check`] with the document's layout: the page fill behind a paragraph's text is sampled from
+/// the lines the layout places for it, so only the colours the reader sees behind the text
+/// count. Each kind is collected up to [`MAX_ISSUES`], so contrast warnings cannot crowd out an
+/// error later in the document.
+pub fn check_with_layout(doc: &Document, layout: &DocLayout) -> Vec<Value> {
+    let mut c = Checker { doc, layout, errors: Vec::new(), warnings: Vec::new(), tips: Vec::new() };
     c.run();
-    let rank = |v: &Value| match v["kind"].as_str() {
-        Some("error") => 0,
-        Some("warning") => 1,
-        _ => 2,
-    };
-    c.issues.sort_by_key(rank);
-    c.issues.truncate(MAX_ISSUES);
-    c.issues
+    let Checker { mut errors, warnings, tips, .. } = c;
+    errors.extend(warnings);
+    errors.extend(tips);
+    errors.truncate(MAX_ISSUES);
+    errors
 }
 
 struct Checker<'a> {
     doc: &'a Document,
-    issues: Vec<Value>,
+    layout: &'a DocLayout,
+    errors: Vec<Value>,
+    warnings: Vec<Value>,
+    tips: Vec<Value>,
 }
 
 fn at(path: &Path, off: usize) -> Pos {
@@ -43,8 +54,13 @@ fn at(path: &Path, off: usize) -> Pos {
 
 impl Checker<'_> {
     fn push(&mut self, v: Value) {
-        if self.issues.len() < MAX_ISSUES * 2 {
-            self.issues.push(v);
+        let bucket = match v["kind"].as_str() {
+            Some("error") => &mut self.errors,
+            Some("warning") => &mut self.warnings,
+            _ => &mut self.tips,
+        };
+        if bucket.len() < MAX_ISSUES {
+            bucket.push(v);
         }
     }
 
@@ -160,11 +176,11 @@ impl Checker<'_> {
             let t = doc.table(StoryRef::Body, &tp)?;
             t.rows.get(r).and_then(|row| row.cells.get(c)).and_then(|c| c.props.shading).or(t.props.shading)
         });
-        // Every colour a reader can see behind the text, not the fill's mean: black text at the
-        // dark end of a gradient, or under an opaque pattern's marks, is unreadable where the
-        // mean of the fill is light enough. `page_color` alone is the fill's full-strength
+        // The page fill behind this paragraph's laid-out lines, not the fill's mean: black text
+        // at the dark end of a gradient, or under an opaque pattern's marks, is unreadable where
+        // the mean of the fill is light enough. `page_color` alone is the fill's full-strength
         // fallback, not what a translucent fill leaves visible, and it is not in this list.
-        let fills = wordcraft_render::RenderOptions::default().visible_fills(doc);
+        let mut fills: Option<Vec<Rgb>> = None;
         let mut start = 0usize;
         for r in &p.runs {
             let text = p.text.get(start..start.saturating_add(r.len)).unwrap_or("");
@@ -175,10 +191,13 @@ impl Checker<'_> {
             let rc = doc.styles.resolve_char(p.props.style.as_deref(), &r.props);
             let TextColor::Rgb(fg) = rc.color else { continue };
             // A highlight, a shading or a cell colour is what the text sits on; otherwise the
-            // page's fill decides, and the worst colour it shows is the one that counts.
+            // page's fill decides, and the worst colour it shows behind the text counts.
             let ratio = match rc.highlight.or(rc.shading).or(para_shading).or(cell) {
                 Some(bg) => contrast_ratio(fg, bg),
-                None => fills.iter().map(|bg| contrast_ratio(fg, *bg)).fold(f64::INFINITY, f64::min),
+                None => {
+                    let fills = fills.get_or_insert_with(|| self.page_fills(path));
+                    fills.iter().map(|bg| contrast_ratio(fg, *bg)).fold(f64::INFINITY, f64::min)
+                }
             };
             let large = rc.size >= 18.0 || (rc.bold && rc.size >= 14.0);
             let need = if large { 3.0 } else { 4.5 };
@@ -188,6 +207,46 @@ impl Checker<'_> {
                 return;
             }
         }
+    }
+
+    /// The page fill colours behind paragraph `path`: the gradient sampled over the lines the
+    /// layout places for it on each page, a pattern's ink and gaps composited over them, and
+    /// the stops of the whole page when the paragraph is not placed.
+    fn page_fills(&self, path: &Path) -> Vec<Rgb> {
+        let opts = wordcraft_render::RenderOptions::default();
+        let Some(placed) = self.layout.index.get(&(StoryRef::Body, path.clone())) else {
+            return opts.visible_fills(self.doc);
+        };
+        let mut by_page: std::collections::BTreeMap<usize, Vec<wordcraft_geom::Rect>> = std::collections::BTreeMap::new();
+        for &(page, item) in placed {
+            let Some(page_layout) = self.layout.pages.get(page) else { continue };
+            let Some(Placed::Lines { para, l0, l1, x, y, turn, .. }) = page_layout.items.get(item) else { continue };
+            let Some(first) = para.lines.get(*l0) else { continue };
+            for li in *l0..*l1 {
+                let Some(line) = para.lines.get(li) else { continue };
+                let mut lo = f32::INFINITY;
+                let mut hi = f32::NEG_INFINITY;
+                for k in line.c0..line.c1 {
+                    if let (Some(a), Some(b)) = (line.cl_left(k), line.cl_right(k)) {
+                        lo = lo.min(a);
+                        hi = hi.max(b);
+                    }
+                }
+                let (left, width) =
+                    if lo.is_finite() && hi.is_finite() && hi > lo { (lo, hi - lo) } else { (line.left, (line.right - line.left).max(0.0)) };
+                let rect = wordcraft_layout::turn_rect(*turn, *x, *y, wordcraft_geom::Rect::new(left, line.top - first.top, width, line.height));
+                by_page.entry(page).or_default().push(rect);
+            }
+        }
+        if by_page.is_empty() {
+            return opts.visible_fills(self.doc);
+        }
+        let mut fills = Vec::new();
+        for (page, rects) in by_page {
+            let Some(page_layout) = self.layout.pages.get(page) else { continue };
+            fills.extend(opts.visible_fills_in(self.doc, page_layout, &rects));
+        }
+        if fills.is_empty() { opts.visible_fills(self.doc) } else { fills }
     }
 
     fn table(&mut self, tp: &Path, t: &Table) {
@@ -316,6 +375,56 @@ mod tests {
         // Opaque, the same fill is black and black text on it is hard to read.
         s.run("design.pageFill", &json!({"fill": "gradient", "start": "000000", "end": "000000"})).unwrap();
         assert!(rules(&mut s).iter().any(|(_, r)| r == "contrast"));
+    }
+
+    #[test]
+    fn contrast_checks_colours_between_gradient_stops() {
+        let mut s = Session::new(Document::from_text("Intro"));
+        s.doc.core.title = "T".into();
+        s.run("select.all", &json!({})).unwrap();
+        s.run("format.color", &json!({"color": "767676"})).unwrap();
+        // #767676 passes against black (4.62:1) and white (4.54:1) alone, but the gradient
+        // blends between them and a mid-grey is ~1.15:1: the stops alone must not pass the text.
+        assert!(super::contrast_ratio(Rgb(0x76, 0x76, 0x76), Rgb::BLACK) >= 4.5);
+        assert!(super::contrast_ratio(Rgb(0x76, 0x76, 0x76), Rgb::WHITE) >= 4.5);
+        s.run("design.pageFill", &json!({"fill": "gradient", "start": "000000", "end": "FFFFFF", "angle": 90})).unwrap();
+        assert!(rules(&mut s).iter().any(|(_, r)| r == "contrast"), "{:?}", rules(&mut s));
+    }
+
+    #[test]
+    fn contrast_counts_only_the_gradient_behind_the_paragraph() {
+        let mut s = Session::new(Document::from_text("Intro"));
+        s.doc.core.title = "T".into();
+        s.run("select.all", &json!({})).unwrap();
+        s.run("format.color", &json!({"color": "000000"})).unwrap();
+        // The page runs white at the top to black at the bottom; the one paragraph sits at the
+        // top, so black text is legible there and the black stop far below does not flag it.
+        s.run(
+            "design.pageFill",
+            &json!({"fill": "gradient", "stops": [{"pos": 0, "color": "FFFFFF"}, {"pos": 100, "color": "000000"}], "angle": 90}),
+        )
+        .unwrap();
+        assert!(!rules(&mut s).iter().any(|(_, r)| r == "contrast"), "{:?}", rules(&mut s));
+    }
+
+    #[test]
+    fn later_errors_survive_many_contrast_warnings() {
+        use std::sync::Arc;
+        use wordcraft_doc::para::InlineObject;
+        let mut s = Session::new(Document::from_text("x"));
+        s.doc.core.title = "T".into();
+        s.run("select.all", &json!({})).unwrap();
+        s.run("format.color", &json!({"color": "CCCCCC"})).unwrap();
+        let para = s.doc.body[0].clone();
+        for _ in 0..1000 {
+            s.doc.body.push(para.clone());
+        }
+        let last = s.doc.body.len() - 1;
+        let chart = InlineObject::Graphic { w: 200.0, h: 100.0, alt: " ".into(), float: Default::default(), graphic: Arc::new(Default::default()) };
+        s.doc.insert_object(&wordcraft_doc::Pos::body(last, 0), chart, &Default::default()).unwrap();
+        let r = rules(&mut s);
+        assert!(r.iter().any(|(k, rule)| k == "error" && rule == "altText"), "the last error survives the warnings: {r:?}");
+        assert!(r.len() <= super::MAX_ISSUES, "the report stays bounded: {}", r.len());
     }
 
     #[test]

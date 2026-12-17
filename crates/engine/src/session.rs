@@ -302,7 +302,8 @@ impl Session {
     pub fn accessibility_findings(&mut self) -> &[Value] {
         let stamp = (self.document_id, self.rev);
         if self.findings.as_ref().is_none_or(|(made_for, _)| *made_for != stamp) {
-            self.findings = Some((stamp, crate::cmd::accessibility::check(&self.doc)));
+            let layout = self.layout();
+            self.findings = Some((stamp, crate::cmd::accessibility::check_with_layout(&self.doc, &layout)));
         }
         self.findings.as_ref().map_or(&[], |(_, findings)| findings.as_slice())
     }
