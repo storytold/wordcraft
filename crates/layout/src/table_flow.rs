@@ -596,8 +596,19 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 && (obstructed || (!pb.at_top() && !fresh))
                 && rest.is_none()
                 && kept_next_cannot_start(ri, bottom - pb.y, pb.bottom - body_top - repeated_height, obstructed);
-            // A row another row follows needs room for the border below it too (measured in Word).
-            if pb.y + cur.height + cur.edge <= bottom + 0.01 && !(defer_kept || defer_merge) {
+            // A row another row follows needs room for the border below it too (measured in Word). Where the next
+            // row can't start below it, the row ends the page and the border closing the table there needs its room
+            // instead: a row whose bottom and that border run past the page moves on (measured in Word).
+            let below = bottom - pb.y - cur.height;
+            let closing = table::page_closing_room(cur);
+            let ends_page = closing > cur.edge + 0.01
+                && closing > below + 0.01
+                && tl
+                    .rows
+                    .get(ri + 1)
+                    .zip(t.rows.get(ri + 1))
+                    .is_some_and(|(laid, next)| !row_can_start(ctx.doc, next, laid, below, pb.bottom - body_top - repeated_height, obstructed));
+            if pb.y + cur.height + cur.edge <= bottom + 0.01 && !(defer_kept || defer_merge || ends_page) {
                 break;
             }
             // An at-least row with less room than its minimum moves on whole, unless nothing
@@ -639,6 +650,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 pb.y = start.top;
                 fragment_bottom = start.bottom;
                 fresh = false;
+                opened = None;
                 continue;
             }
             close_merges(pb);
@@ -653,8 +665,15 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 }
             }
             fresh = true;
+            opened = None;
         }
-        let last = opened.as_ref().or(rest.as_ref()).or(aligned.as_ref()).unwrap_or(row);
+        // `opened` is the row as the last pass opened it where it stays. Past the passes allowed, open what is left
+        // where it goes now.
+        let base = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
+        if opened.is_none() && last_region.get() != Some((pb.number, pb.col)) && !under_header.get() {
+            opened = table::at_page_top(base);
+        }
+        let last = opened.as_ref().unwrap_or(base);
         let kept_to_page = if pb.web { None } else { table::kept_to_page(last, pb.bottom.min(fragment_bottom) - pb.y) };
         let last = kept_to_page.as_ref().unwrap_or(last);
         place(pb, last, (x, fragment_bottom), true);

@@ -311,7 +311,18 @@ fn under_a_repeated_header_a_merge_running_on_keeps_the_border_between_rows() {
     let first = rules[0].0;
     let red: Vec<f32> = rules.iter().filter(|r| r.1.color == top.color).map(|r| r.0).collect();
     assert!(red.iter().all(|y| (y - first).abs() < 0.01), "only the repeated header opens with the table's top border: {rules:?}");
-    assert!(rules.iter().any(|r| r.1.color == between.color && r.0 > first + 1.0), "{rules:?}");
+    // The merge's own border between rows, across the first column where the body starts under the header.
+    let column = layout.pages[1]
+        .items
+        .iter()
+        .find_map(|it| if let Placed::Cell { rect, covered: true, .. } = it { Some(*rect) } else { None })
+        .expect("the merge running on");
+    let spans = layout.pages[1].items.iter().any(|it| {
+        matches!(it, Placed::Rule { x0, x1, y0, y1, border }
+            if border.color == between.color && (y0 - y1).abs() < 0.01 && (y0 - column.y).abs() < 0.01
+                && *x0 <= column.x + 0.01 && *x1 >= column.right() - 0.01)
+    });
+    assert!(spans, "the merge in {column:?} keeps the border between rows: {rules:?}");
 }
 
 #[test]
@@ -492,4 +503,102 @@ fn a_picture_left_on_the_page_stays_inside_the_part_of_the_row() {
     assert!(part(Wrap::Square) >= rect.bottom() - 0.01, "{}", part(Wrap::Square));
     // One behind the text doesn't hold the part open, as it doesn't the cell.
     assert!(part(Wrap::BehindText) < rect.bottom() - 1.0, "{}", part(Wrap::BehindText));
+}
+
+#[test]
+fn a_row_ends_a_page_only_where_the_border_closing_the_table_fits_below_it() {
+    // Measured in Word for Windows: rows of 300, 339 to 347 and 100 pt that can't split, a 6 pt bottom border and
+    // thin borders between rows, on a 648 pt page. The second row stays on page 1 while its bottom and the 6 pt
+    // border fit there (339, 341 pt), and moves to page 2 when only its bottom and the thin border do (343 pt on).
+    use wordcraft_doc::props::Borders;
+    for (second, page) in [(339.0, 0), (343.0, 1), (345.0, 1)] {
+        let mut d = Document::from_text("");
+        let mut t = tall_rows(3, 1);
+        t.props.cell_margins = Some([0.0; 4]);
+        let thin = coloured(0, 160, 0, 0.5);
+        t.props.borders = Some(Borders { top: Some(thin), bottom: Some(coloured(0, 0, 255, 6.0)), between: Some(thin), ..Default::default() });
+        t.rows[1].props.height = Some(second);
+        t.rows[2].props.height = Some(100.0);
+        d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let on = l.pages.iter().position(|p| p.items.iter().any(|it| matches!(it, Placed::Cell { row: 1, covered: false, .. })));
+        assert_eq!(on, Some(page), "a {second} pt second row");
+    }
+}
+
+#[test]
+fn a_cell_opened_at_a_page_top_ends_its_items_with_its_area_and_moves_a_nested_table_whole() {
+    // The table's top border added to a cell goes before the cell's area, which the cell's items end with
+    // (`merged_content_span` reads them so). A nested table's shading at the cell's top moves down with the text;
+    // the cell's own shading still starts at the row's top.
+    use crate::table::{CellPart, MergeEdges, PageEdge, RowLayout, at_page_top};
+    let colour = |c| wordcraft_doc::Rgb(c, c, c);
+    let row = RowLayout {
+        edge: 0.0,
+        height: 100.0,
+        items: vec![
+            Placed::Fill { rect: Rect::new(0.0, 0.0, 200.0, 100.0), color: colour(200) },
+            Placed::Fill { rect: Rect::new(0.0, 0.0, 200.0, 40.0), color: colour(100) },
+            Placed::Cell {
+                rect: Rect::new(0.0, 0.0, 200.0, 100.0),
+                covered: false,
+                table: Path::top(0),
+                row: 0,
+                cell: 0,
+                story: StoryRef::Body,
+                clip: false,
+            },
+        ],
+        bottom: 0.0,
+        cells: vec![CellPart { top: 0.0, items: 0..3, content: 1..2, end: Some(40.0), align: None }],
+        merge: MergeEdges { page: vec![PageEdge::opening(0.0, 200.0, Some(coloured(255, 0, 0, 6.0)))], ..Default::default() },
+    };
+    let opened = at_page_top(&row).expect("opens");
+    let cell = &opened.cells[0];
+    assert!(
+        matches!(opened.items[cell.items.end - 1], Placed::Cell { .. }),
+        "{:?}",
+        opened.items.iter().map(std::mem::discriminant).collect::<Vec<_>>()
+    );
+    assert!(opened.items[cell.items.clone()].iter().any(|it| matches!(it, Placed::Rule { .. })), "the added border is the cell's");
+    let fill =
+        |c| opened.items.iter().find_map(|it| if let Placed::Fill { rect, color } = it { (*color == colour(c)).then_some(*rect) } else { None });
+    assert_eq!(fill(200), Some(Rect::new(0.0, 0.0, 200.0, 106.0)), "the cell's own shading");
+    assert_eq!(fill(100), Some(Rect::new(0.0, 6.0, 200.0, 40.0)), "the nested table's");
+}
+
+#[test]
+fn a_cells_picture_shown_once_or_tiled_is_laid_out_again_where_the_row_grows() {
+    // A thick table top border opens page 2 and makes the row taller. A picture shown once stays one picture at its
+    // size; tiles cover the taller cell, or (more than are drawn) one picture stretched over it.
+    use wordcraft_doc::props::{Borders, CellPicture, PictureRepeat};
+    let clip = |repeat, size: [f32; 2]| {
+        let mut d = Document::from_text("");
+        let media = d.add_media(vec![0u8; 8], "png");
+        let mut t = tall_rows(3, 1);
+        t.props.borders = Some(Borders { top: Some(coloured(255, 0, 0, 6.0)), ..Default::default() });
+        t.rows[2].cells[0].props.picture = Some(Box::new(CellPicture { media, size, repeat, align: [0.0; 2] }));
+        d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+        lay(&d).pages[1]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Clip { rect, items, .. } => Some((
+                    *rect,
+                    items.iter().filter_map(|i| if let Placed::Image { rect, .. } = i { Some(*rect) } else { None }).collect::<Vec<_>>(),
+                )),
+                _ => None,
+            })
+            .expect("the picture")
+    };
+    let (_, once) = clip(PictureRepeat::None, [30.0, 20.0]);
+    assert_eq!(once.len(), 1, "{once:?}");
+    assert!((once[0].w - 30.0).abs() < 0.01 && (once[0].h - 20.0).abs() < 0.01, "{once:?}");
+    // Tiles 20 pt wide, about as many as are drawn at most.
+    for tenth in 140..=160 {
+        let (cell, tiles) = clip(PictureRepeat::Tile, [20.0, tenth as f32 / 10.0]);
+        assert!(tiles.len() <= 400, "{} tiles", tiles.len());
+        let low = tiles.iter().map(|r| r.bottom()).fold(f32::MIN, f32::max);
+        assert!(low >= cell.bottom() - 0.01, "tiles {tenth}: down to {low} in {cell:?}");
+    }
 }
