@@ -5542,6 +5542,8 @@ fn a_note_link_is_read_at_its_mark() {
         at: (1, usize::MAX),
         links: Vec::new(),
         last_link: None,
+        picture_link_at: HashMap::new(),
+        figure_links: Vec::new(),
         bookmarks: std::cell::OnceCell::new(),
     };
     ex.note_links(0);
@@ -5592,6 +5594,8 @@ fn note_link_boxes(d: &Document, lay: &wordcraft_layout::DocLayout) -> Vec<(f32,
         at: (1, usize::MAX),
         links: Vec::new(),
         last_link: None,
+        picture_link_at: HashMap::new(),
+        figure_links: Vec::new(),
         bookmarks: std::cell::OnceCell::new(),
     };
     ex.note_links(0);
