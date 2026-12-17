@@ -1,6 +1,6 @@
 //! Workspace tooling: `cargo xtask <command>`.
 //!
-//! Pure Rust (std + serde_json). External tools (`cargo`, `curl`, `tar`) are
+//! Pure Rust (std + serde_json + sha2). External tools (`cargo`, `curl`, `tar`) are
 //! invoked through `std::process::Command`.
 
 mod assets;
@@ -12,6 +12,8 @@ mod stats;
 mod version;
 mod visual_diff;
 
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -311,7 +313,51 @@ fn cmd_ci() -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses archive members that could write outside the extraction directory:
+/// absolute paths, `..` components, backslashes and empty names.
+fn check_member_names(listing: &str) -> Result<(), String> {
+    for name in listing.lines() {
+        let unsafe_name = name.is_empty() || name.starts_with('/') || name.contains('\\') || name.split('/').any(|part| part == "..");
+        if unsafe_name {
+            return Err(format!("refusing to extract: unsafe archive member `{name}`"));
+        }
+    }
+    Ok(())
+}
+
+/// Accepts only regular files and directories (the first character of `tar -tv` mode).
+fn check_member_types(verbose_listing: &str) -> Result<(), String> {
+    for line in verbose_listing.lines() {
+        if !matches!(line.chars().next(), Some('-' | 'd')) {
+            return Err(format!("refusing to extract: archive member is not a regular file or directory: `{line}`"));
+        }
+    }
+    Ok(())
+}
+
+fn tar_listing(tgz: &Path, flags: &str) -> Result<String, String> {
+    let out = Command::new("tar").arg(flags).arg(tgz).output().map_err(|e| format!("tar {flags}: failed to spawn: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("tar {flags}: exited with {}", out.status));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn check_archive_members(tgz: &Path) -> Result<(), String> {
+    check_member_names(&tar_listing(tgz, "-tzf")?)?;
+    check_member_types(&tar_listing(tgz, "-tvzf")?)
+}
+
 const PNGSUITE_URL: &str = "http://www.schaik.com/pngsuite/PngSuite-2017jul19.tgz";
+/// SHA-256 of the PngSuite-2017jul19.tgz published at `PNGSUITE_URL` (the host does not serve https).
+const PNGSUITE_SHA256: &str = "0294b244c95a8342c01b00010cf34abdcabc7c6a34fd0fe1bd963917537bfdc8";
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).as_slice().iter().fold(String::new(), |mut hex, b| {
+        let _ = write!(hex, "{b:02x}");
+        hex
+    })
+}
 
 fn cmd_corpus(download: bool) -> Result<(), String> {
     let corpus = root().join("corpus");
@@ -338,6 +384,12 @@ Tests that use a corpus skip cleanly when it is absent.
     let mut curl = Command::new("curl");
     curl.args(["-fsSL", "-o"]).arg(&tgz).arg(PNGSUITE_URL);
     run(curl, &format!("curl {PNGSUITE_URL}"))?;
+    let bytes = std::fs::read(&tgz).map_err(|e| format!("read {}: {e}", tgz.display()))?;
+    let sha = sha256_hex(&bytes);
+    if sha != PNGSUITE_SHA256 {
+        return Err(format!("refusing to extract {}: SHA-256 is {sha}, expected {PNGSUITE_SHA256}", tgz.display()));
+    }
+    check_archive_members(&tgz)?;
     let mut tar = Command::new("tar");
     tar.arg("-xzf").arg(&tgz).arg("-C").arg(&dest);
     run(tar, "tar -xzf PngSuite-2017jul19.tgz")?;
@@ -350,6 +402,18 @@ Tests that use a corpus skip cleanly when it is absent.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_member_check_rejects_escaping_names_and_links() {
+        assert!(check_member_names("basn0g01.png\nsub/x.png\n./y.png\n").is_ok());
+        assert!(check_member_names("a.png\n../evil\n").is_err());
+        assert!(check_member_names("a/../../evil\n").is_err());
+        assert!(check_member_names("/etc/passwd\n").is_err());
+        assert!(check_member_names("a\\..\\b\n").is_err());
+        assert!(check_member_types("-rw-r--r-- 0/0 10 2017-07-19 a.png\ndrwxr-xr-x 0/0 0 2017-07-19 d/\n").is_ok());
+        assert!(check_member_types("lrwxrwxrwx 0/0 0 2017-07-19 l -> /etc\n").is_err());
+        assert!(check_member_types("hrw-r--r-- 0/0 0 2017-07-19 h link to a.png\n").is_err());
+    }
 
     #[test]
     fn wasm_summary_lists_only_crates_with_checked_test_targets() {
