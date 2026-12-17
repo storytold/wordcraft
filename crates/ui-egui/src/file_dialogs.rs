@@ -368,11 +368,12 @@ impl WordApp {
         }))
     }
 
-    /// Do what the dialog was for with the picked paths (none: the user cancelled). Only Add Font
-    /// takes more than one; the others use the first.
+    /// Do what the dialog was for with the picked paths (none: the user cancelled). Add Font and an
+    /// add-in take every one (an add-in's `OpenMany`); the others use the first.
     fn finish_picks(&mut self, after: AfterPick, picked: Vec<String>) -> Result<Value, String> {
         match after {
             AfterPick::Font if !picked.is_empty() => self.add_fonts(picked.into_iter().map(|p| (p.clone(), json!({"path": p}))).collect()),
+            AfterPick::AddIn { id, tag } => self.addin_file_picked(&id, tag, (!picked.is_empty()).then_some(picked)),
             after => self.finish_pick(after, picked.into_iter().next()),
         }
     }
@@ -501,7 +502,7 @@ impl WordApp {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 self.load_recipients(json!({"path": path}))
             }
-            AfterPick::AddIn { id, tag } => self.addin_file_picked(&id, tag, picked),
+            AfterPick::AddIn { id, tag } => self.addin_file_picked(&id, tag, picked.map(|p| vec![p])),
             AfterPick::Export { ext } => {
                 let Some(mut path) = picked else {
                     // Cancelled: an earlier refusal is not news any more.

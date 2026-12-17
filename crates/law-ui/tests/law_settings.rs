@@ -91,41 +91,25 @@ fn last_kind(shown: &Shown) -> Option<PickKind> {
     shown.requests().last().map(|r| r.kind)
 }
 
-/// Make a profile file unwritable, so the next `law.profiles.update` fails (a forced save error).
-/// A save writes a new file beside it and renames it over the old one, so on Unix the folder is
-/// made read-only too.
+/// Make the next save of the profile at `path` fail, whatever the process may do (a test run as
+/// root writes past permission bits): its folder is moved aside and a plain file takes its name,
+/// so the folder can't be made again. [`make_writable`] puts the folder back.
 fn make_read_only(path: &std::path::Path) {
-    let mut perms = std::fs::metadata(path).unwrap().permissions();
-    perms.set_readonly(true);
-    std::fs::set_permissions(path, perms).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = path.parent().unwrap();
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-    }
+    let dir = path.parent().unwrap();
+    std::fs::rename(dir, held_aside(dir)).unwrap();
+    std::fs::write(dir, b"not a folder").unwrap();
 }
 
-/// Restore write access on every platform: on Unix `set_readonly(true)` clears the mode's write
-/// bits, so clear `0o644` back; elsewhere `set_readonly(false)` is the matching inverse.
+/// Undo [`make_read_only`]: the plain file goes and the folder comes back with its profiles.
 fn make_writable(path: &std::path::Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = path.parent().unwrap();
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let mut perms = std::fs::metadata(path).unwrap().permissions();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        perms.set_mode(0o644);
-    }
-    #[cfg(not(unix))]
-    {
-        perms.set_readonly(false);
-    }
-    std::fs::set_permissions(path, perms).unwrap();
+    let dir = path.parent().unwrap();
+    std::fs::remove_file(dir).unwrap();
+    std::fs::rename(held_aside(dir), dir).unwrap();
+}
+
+/// Where [`make_read_only`] keeps a profiles folder while its name is taken.
+fn held_aside(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.with_extension("held")
 }
 
 fn open_law_options(a: &mut WordApp) {
@@ -253,12 +237,21 @@ fn law_profile_import_and_export_through_file_dialogs() {
     h.run_steps(4);
     assert!(path.is_file());
 
+    // Import a profile the store doesn't have yet, so a pick the import callback dropped can't pass.
+    let new_id = unique_id("ui-law-imported");
+    let mut exported: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    exported["id"] = json!(new_id);
+    exported["name"] = json!("Imported test court");
+    let import_path = dir.join("import.json");
+    std::fs::write(&import_path, serde_json::to_string(&exported).unwrap()).unwrap();
+    assert!(h.state_mut().run("law.profiles.get", json!({"id": new_id})).is_err(), "not in the store before the import");
     h.get_by_label("Import…").click();
     h.run_steps(2);
-    answer(&shown, Some(&path.to_string_lossy()));
+    answer(&shown, Some(&import_path.to_string_lossy()));
     h.run_steps(4);
-    let imported = h.state_mut().run("law.profiles.get", json!({"id": "missouri-appellate-brief"})).unwrap();
-    assert_eq!(imported["name"], json!("Missouri appellate brief"));
+    let imported = h.state_mut().run("law.profiles.get", json!({"id": new_id})).unwrap();
+    assert_eq!(imported["name"], json!("Imported test court"));
+    assert_eq!(h.state().law_ref().selected.as_deref(), Some(new_id.as_str()), "the import selects the imported profile");
     assert_eq!(h.state().law_ref().doc_type, "appendix", "import picks the profile's first document type");
     let section_count = imported["docs"]["appendix"]["sections"].as_array().map(|a| a.len()).unwrap_or(0);
     assert!(section_count > 0);
@@ -1313,7 +1306,7 @@ fn approve_profile_in_ui_and_block_automation() {
     assert_eq!(before["verified"], json!(false));
     h.get_by_label("Approve profile…").click();
     h.run_steps(4);
-    assert!(h.state().law_ref().confirm_approve, "Approve profile opens the confirmation step");
+    assert!(h.state().law_ref().confirm_approve.is_some(), "Approve profile opens the confirmation step");
     h.get_by_label("Approve").click();
     h.run_steps(4);
     let p = h.state_mut().run("law.profiles.get", json!({"id": id})).unwrap();

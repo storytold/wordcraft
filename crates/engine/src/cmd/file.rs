@@ -562,6 +562,11 @@ pub fn export_options(s: &Session, v: &Value) -> crate::io::ExportOptions {
         numeral: s.view.numeral.resolve(crate::session::system_locale()),
         revisions: s.prefs.markup.clone(),
         strict: p::bool(v, "strict").unwrap_or(false),
+        // An export check is told which pages the output holds (`pdfPages`, page indexes).
+        pdf_pages: v
+            .get("pdfPages")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_u64).filter_map(|n| usize::try_from(n).ok()).collect()),
     }
 }
 

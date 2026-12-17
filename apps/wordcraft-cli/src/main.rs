@@ -233,9 +233,9 @@ fn listed_text(doc: &wordcraft_doc::Document) -> Result<String, String> {
     Ok(text.replace(['\u{000C}', '\u{000E}'], "\n"))
 }
 
-/// Whether the LawCraft module (`law.*` commands) is on: the user's setting (`law.enabled` in the
-/// saved preferences, the same one the app writes), or `WORDCRAFT_LAW=1` for one headless run.
-/// Off by default; a run that saves no preferences (`WORDCRAFT_NO_PREFS`) only takes the flag.
+/// Whether the LawCraft module (`law.*` commands) is on: the user's setting (`editing.modules.law`
+/// in the saved preferences, the same one the app writes), or `WORDCRAFT_LAW=1` for one headless
+/// run. Off by default; a run that saves no preferences (`WORDCRAFT_NO_PREFS`) only takes the flag.
 fn law_enabled() -> bool {
     if std::env::var_os("WORDCRAFT_LAW").is_some_and(|v| !v.is_empty() && v != "0") {
         return true;
@@ -243,7 +243,16 @@ fn law_enabled() -> bool {
     if std::env::var_os("WORDCRAFT_NO_PREFS").is_some() {
         return false;
     }
-    let Some(dir) = wordcraft_control_key::settings_dir() else { return false };
+    wordcraft_control_key::settings_dir().is_some_and(|dir| law_setting_in(&dir))
+}
+
+/// The LawCraft switch saved in settings folder `dir`: the app's settings store (`config.toml`),
+/// or, before the app has moved the old file's settings there, `ui.json`.
+fn law_setting_in(dir: &Path) -> bool {
+    if let Ok(text) = std::fs::read_to_string(dir.join("config.toml")) {
+        let saved = toml::from_str::<toml::Table>(&text).ok();
+        return saved.as_ref().and_then(|t| t.get("editing")?.get("modules")?.get("law")?.as_bool()) == Some(true);
+    }
     let Ok(bytes) = std::fs::read(dir.join("ui.json")) else { return false };
     let Ok(saved) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
     saved.pointer("/editing/modules/law").and_then(serde_json::Value::as_bool) == Some(true)
@@ -255,25 +264,38 @@ fn with_law(mut s: Session) -> Session {
     s
 }
 
-/// [`with_law`] for a session that already exists (the MCP bridge's headless backend).
+/// [`with_law`] for a session that already exists (the MCP bridge's headless backend). Either
+/// way, `file.options` can turn LawCraft on or off later in the run ([`sync_law`]).
 fn enable_law(s: &mut Session) {
+    static SYNC: std::sync::Once = std::sync::Once::new();
+    SYNC.call_once(|| wordcraft_engine::hooks::register_on_modules_changed(sync_law));
     if law_enabled() {
-        // Runs without preferences (`WORDCRAFT_NO_PREFS`) keep profiles in memory only.
-        let dir = if std::env::var_os("WORDCRAFT_NO_PREFS").is_some() { None } else { wordcraft_law::settings_dir() };
-        wordcraft_law::set_profiles_dir(dir);
         // A headless session keeps no saved preferences, so the flag or the setting decides here.
         s.prefs.modules.insert(wordcraft_law::MODULE.into(), true);
-        wordcraft_law::install(s);
+        sync_law(s);
     }
 }
 
+/// Install LawCraft's commands and proofing in a headless session, or take them away, as its
+/// module setting now says: at start, and whenever `file.options` changes the setting.
+fn sync_law(s: &mut Session) {
+    if s.module_enabled(wordcraft_law::MODULE) {
+        // Runs without preferences (`WORDCRAFT_NO_PREFS`) keep profiles in memory only.
+        let dir = if std::env::var_os("WORDCRAFT_NO_PREFS").is_some() { None } else { wordcraft_law::settings_dir() };
+        wordcraft_law::set_profiles_dir(dir);
+    }
+    wordcraft_law::install(s);
+}
+
 /// Print an export's check findings (an applied court profile's, say) to standard error, one per
-/// line; the export itself still went through.
+/// line; the export itself still went through. A finding's text can come from an imported profile,
+/// so it is escaped as any text from outside is; a standard error that refuses the write changes
+/// nothing about the export, which has happened.
 fn report_findings(r: &serde_json::Value) {
     for f in r.get("findings").and_then(serde_json::Value::as_array).into_iter().flatten() {
-        let severity = f.get("severity").and_then(serde_json::Value::as_str).unwrap_or("note");
-        let message = f.get("message").and_then(serde_json::Value::as_str).unwrap_or("");
-        eprintln!("{severity}: {message}");
+        let severity = escape_peer(f.get("severity").and_then(serde_json::Value::as_str).unwrap_or("note"));
+        let message = escape_peer(f.get("message").and_then(serde_json::Value::as_str).unwrap_or(""));
+        let _ = writeln!(std::io::stderr().lock(), "{severity}: {message}");
     }
 }
 
@@ -949,7 +971,8 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                 } else {
                     s.run("file.save", &json!({"path": out, "copy": plain_copy(&out)}))
                 };
-                r.map_err(engine_error)?;
+                // A court profile's findings, as `convert` and `render` print them: the file is written.
+                report_findings(&r.map_err(engine_error)?);
                 // A reader that hung up only loses the confirmation; the remaining saves still run.
                 match write_stdout(|w| writeln!(w, "wrote {}", escape_output_path(&out))) {
                     Ok(()) | Err(Failure::StdoutClosed) => {}
@@ -1090,6 +1113,8 @@ fn run_mcp(rest: &[String]) -> Result<(), Failure> {
             config.when_closed = when_closed;
             config.author = author;
             config.system_region = Some(system_region());
+            // A headless fallback offers what `mcp --headless` does: LawCraft, when it is on.
+            config.prepare = Some(enable_law);
             config.launch = std::env::current_exe().ok().and_then(|exe| wordcraft_mcp::live::launcher(&exe));
             let while_on = if flag { "AI agents are on in ArtCraft Launcher" } else { "File › Options › Agents lets AI agents use it" };
             eprintln!(
@@ -1370,6 +1395,37 @@ fn main() -> ExitCode {
             eprintln!("{report}");
             ExitCode::from(3)
         }
+    }
+}
+
+#[cfg(test)]
+mod law_setting_tests {
+    /// The switch the app saves in its settings store turns LawCraft on for headless runs, as the
+    /// old `ui.json` did before the app moved it.
+    #[test]
+    fn the_law_switch_is_read_from_the_settings_store() {
+        let dir = std::env::temp_dir().join(format!("wordcraft-cli-law-setting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!super::law_setting_in(&dir), "off with nothing saved");
+        std::fs::write(dir.join("ui.json"), r#"{"editing": {"modules": {"law": true}}}"#).unwrap();
+        assert!(super::law_setting_in(&dir), "the old file, before the move");
+        std::fs::write(dir.join("config.toml"), "[editing.modules]\nlaw = true\n").unwrap();
+        assert!(super::law_setting_in(&dir));
+        std::fs::write(dir.join("config.toml"), "[editing.modules]\nlaw = false\n").unwrap();
+        assert!(!super::law_setting_in(&dir), "the settings store wins over the old file");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Turned on or off with `file.options` in a headless run, LawCraft's commands come and go
+    /// before the next command, as the setting says.
+    #[test]
+    fn file_options_turns_lawcraft_on_and_off_in_a_headless_run() {
+        let mut s = super::with_law(super::session(wordcraft_doc::Document::new()));
+        s.run("file.options", &serde_json::json!({"modules": {"law": true}})).unwrap();
+        assert!(s.run("law.profiles.list", &serde_json::json!({})).is_ok(), "on: the next command finds it");
+        s.run("file.options", &serde_json::json!({"modules": {"law": false}})).unwrap();
+        assert!(s.run("law.profiles.list", &serde_json::json!({})).is_err(), "off: it is gone");
     }
 }
 

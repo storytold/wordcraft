@@ -11621,6 +11621,59 @@ fn modify_style_can_change_based_on() {
 }
 
 #[test]
+fn a_style_cannot_be_based_on_a_style_based_on_it() {
+    let mut s = s();
+    run(&mut s, "styles.create", json!({"name": "A", "basedOn": "Normal", "fromSelection": false, "apply": false}));
+    run(&mut s, "styles.create", json!({"name": "B", "basedOn": "A", "fromSelection": false, "apply": false}));
+    assert!(s.run("styles.modify", &json!({"style": "A", "basedOn": "B"})).is_err());
+    assert!(s.run("styles.modify", &json!({"style": "A", "basedOn": "A"})).is_err());
+    assert_eq!(s.doc.styles.find("A").unwrap().based_on.as_deref(), Some("Normal"));
+}
+
+/// Space before in points, given with a new base, wins over line spacing the new base gives,
+/// as it does when the base is changed first and the points set after.
+#[test]
+fn points_given_with_a_new_base_cancel_the_new_bases_spacing_in_lines() {
+    let resolved = |s: &Session| s.doc.styles.para_style_props(&s.doc.styles.find("Mine").unwrap().id.clone()).0;
+    let mut one = s();
+    run(&mut one, "styles.create", json!({"name": "Mine", "basedOn": "Normal", "fromSelection": false, "apply": false}));
+    run(&mut one, "styles.create", json!({"name": "Base", "basedOn": "Normal", "fromSelection": false, "apply": false}));
+    let base = one.doc.styles.find("Base").unwrap().id.clone();
+    Arc::make_mut(&mut one.doc.styles).get_mut(&base).unwrap().para.space_before_lines = Some(2.0);
+    let mut two = Session::new(one.doc.clone());
+    run(&mut one, "styles.modify", json!({"style": "Mine", "basedOn": "Base", "para": {"spaceBefore": 12}}));
+    run(&mut two, "styles.modify", json!({"style": "Mine", "basedOn": "Base"}));
+    run(&mut two, "styles.modify", json!({"style": "Mine", "para": {"spaceBefore": 12}}));
+    let (a, b) = (resolved(&one), resolved(&two));
+    assert_eq!((a.space_before, a.space_before_lines.unwrap_or(0.0)), (b.space_before, b.space_before_lines.unwrap_or(0.0)));
+    assert_eq!(a.space_before_lines.unwrap_or(0.0), 0.0, "the points win: {a:?}");
+}
+
+/// A style that takes its list from its base takes the new base's list when its base changes.
+#[test]
+fn changing_a_styles_base_refreshes_the_list_it_inherits() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "item"}));
+    {
+        let sheet = Arc::make_mut(&mut s.doc.styles);
+        for (id, num) in [("Heading1", 1), ("Heading2", 2)] {
+            if let Some(h) = sheet.get_mut(id) {
+                h.para.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+                h.numbering_from_base = false;
+            }
+        }
+        if let Some(h3) = sheet.get_mut("Heading3") {
+            h3.based_on = Some("Heading1".into());
+            h3.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 0 });
+            h3.numbering_from_base = true;
+        }
+    }
+    run(&mut s, "styles.modify", json!({"style": "Heading3", "basedOn": "Heading 2"}));
+    let num = s.doc.styles.get("Heading3").and_then(|h| h.para.numbering.as_ref().map(|n| n.num));
+    assert_eq!(num, Some(2), "the cached list is the new base's");
+}
+
+#[test]
 fn deleting_a_style_falls_back_to_its_base_and_undoes() {
     let mut s = s();
     run(&mut s, "text.insert", json!({"text": "Styled"}));
@@ -16750,6 +16803,20 @@ fn rtf_list_round_trip_keeps_text() {
     }
 }
 
+/// A cell that sets only some of its margins (as a file can) keeps them when Cell Options sets
+/// another side: the sides it doesn't set come from the table.
+#[test]
+fn cell_margins_keep_a_cells_partial_overrides() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    let (tp, _, _) = s.sel.focus.path.cell().unwrap();
+    run(&mut s, "table.cellMargins", json!({"left": 7.0}));
+    s.doc.table_mut(StoryRef::Body, &tp).unwrap().rows[0].cells[0].props.partial_margins = Some([None, Some(0.0), None, None]);
+    run(&mut s, "table.cellMargins", json!({"cell": true, "bottom": 12.0}));
+    let cell = &s.doc.table(StoryRef::Body, &tp).unwrap().rows[0].cells[0];
+    assert_eq!(cell.props.resolved_margins([0.0, 7.0, 0.0, 5.4]), [0.0, 0.0, 12.0, 5.4], "the cell's own left stays 0");
+}
+
 /// #3490: `table.cellMargins` preserves existing margins for any sides not passed.
 #[test]
 fn table_cell_margins_preserves_unpassed_sides() {
@@ -18151,6 +18218,55 @@ fn page_number_prefix_replaces_its_own_generated_number() {
     assert_eq!(s.doc.sections().into_iter().next().and_then(|(_, sect)| sect.page_num_prefix.clone()), None);
 }
 
+#[test]
+fn a_page_number_prefix_is_refused_at_the_current_position() {
+    let mut s = s();
+    let e = s.run("insert.pageNumber", &json!({"position": "current", "prefix": "A"})).unwrap_err();
+    assert!(e.to_string().contains("prefix"), "{e}");
+    assert!(s.doc.sections().into_iter().all(|(_, sect)| sect.page_num_prefix.is_none()));
+    run(&mut s, "insert.pageNumber", json!({"position": "current"}));
+}
+
+#[test]
+fn a_page_number_request_without_a_prefix_keeps_the_sections_prefix() {
+    let mut s = s();
+    run(&mut s, "insert.pageNumber", json!({"position": "bottom", "prefix": "A"}));
+    run(&mut s, "insert.pageNumber", json!({"position": "bottom", "align": "right"}));
+    let (_, sect) = s.doc.sections().into_iter().next().expect("a section");
+    let footer = sect.footers.default.expect("footer");
+    assert_eq!(sect.page_num_prefix.as_deref(), Some("A"));
+    assert_eq!(s.doc.plain_text(StoryRef::Part(footer)), "A1", "the footer keeps showing the prefix it is recorded with");
+}
+
+#[test]
+fn a_prefix_for_a_footer_this_command_did_not_make_changes_nothing() {
+    let mut s = s();
+    run(&mut s, "insert.pageNumber", json!({"position": "bottom"}));
+    let footer = s.doc.sections().into_iter().next().and_then(|(_, sect)| sect.footers.default).expect("footer");
+    // The user's own words around the number: not a generated paragraph.
+    let p = s.doc.para_mut(StoryRef::Part(footer), &wordcraft_doc::Path::top(0)).unwrap();
+    p.insert_text(0, "Folio ", &Default::default()).unwrap();
+    let before = s.doc.plain_text(StoryRef::Part(footer));
+    let r = run(&mut s, "insert.pageNumber", json!({"position": "bottom", "prefix": "B"}));
+    assert_eq!(r["replaced"], false, "{r}");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(footer)), before);
+    assert!(s.doc.sections().into_iter().all(|(_, sect)| sect.page_num_prefix.is_none()), "the prefix goes with the number that shows it");
+}
+
+#[test]
+fn a_prefix_on_a_linked_footer_is_recorded_on_every_section_that_shows_it() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "First"}));
+    run(&mut s, "insert.pageNumber", json!({"position": "bottom"}));
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    run(&mut s, "text.insert", json!({"text": "Second"}));
+    assert_eq!(s.doc.sections().len(), 2);
+    // The caret's section inherits the first section's footer, which the request edits.
+    run(&mut s, "insert.pageNumber", json!({"position": "bottom", "prefix": "A"}));
+    let prefixes: Vec<Option<String>> = s.doc.sections().into_iter().map(|(_, sect)| sect.page_num_prefix.clone()).collect();
+    assert_eq!(prefixes, [Some("A".to_string()), Some("A".to_string())], "both sections show A1, A2…");
+}
+
 /// #5616: Copy Formatting's formatting stays for every Paste Formatting, as in Word; it doesn't
 /// arm the one-shot Format Painter brush.
 #[test]
@@ -18707,4 +18823,35 @@ fn a_copied_picture_pastes_into_another_session_from_the_copy_html() {
         _ => false,
     });
     assert!(found, "a paragraph shows the pasted picture");
+}
+
+/// A module's proofing turned on while another document is active lays a parked document out
+/// again when it comes back: its kept layout was made without the module's words.
+#[test]
+fn a_parked_layout_made_before_a_module_changed_is_not_reused() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "zzqx word"}));
+    let a = s.document_id();
+    let before = s.layout();
+    run(&mut s, "file.new", json!({}));
+    s.module_en = wordcraft_layout::module_proof::ModuleEn::with_spelling(Some(&["zzqx"]));
+    s.activate(a).unwrap();
+    let after = s.layout();
+    assert!(!Arc::ptr_eq(&before, &after), "laid out again with the module's proofing");
+    assert!(Arc::ptr_eq(&after, &s.layout()), "and kept while nothing changes");
+}
+
+/// A module turned off forgets its findings in every open document, parked ones too.
+#[test]
+fn clearing_a_modules_findings_reaches_parked_documents() {
+    let finding = || crate::lint::Finding::warning("check", "m");
+    let mut s = s();
+    s.set_lint_findings("law.check", vec![finding()]);
+    s.set_lint_findings("other", vec![finding()]);
+    let a = s.document_id();
+    run(&mut s, "file.new", json!({}));
+    s.clear_lint_findings("law.");
+    s.activate(a).unwrap();
+    assert!(s.lint_findings_of("law.check").is_empty(), "the parked document's module findings went");
+    assert!(!s.lint_findings_of("other").is_empty(), "other sources stay");
 }

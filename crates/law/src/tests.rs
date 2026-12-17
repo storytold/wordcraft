@@ -358,6 +358,7 @@ fn law_appendix_create_opens_a_numbered_appendix_with_toc() {
     let body = s.doc.plain_text(StoryRef::Body);
     assert!(body.contains("Appendix cover\tA1"), "the cover heading is in the created TOC: {body}");
     assert!(body.contains("Exhibits\tA1"), "the exhibits heading is in the created TOC: {body}");
+    assert_eq!(body.matches("Contents of the appendix").count(), 1, "one contents heading, the table's own title: {body}");
     run(&mut s, "caret.docEnd", json!({}));
     run(&mut s, "text.pageBreak", json!({}));
     run(&mut s, "text.insert", json!({"text": "Exhibit A"}));
@@ -918,5 +919,52 @@ fn a_profile_cannot_take_the_firm_or_courts_file_name() {
         let e = err(&mut s, "law.profiles.create", profile_json(id));
         assert!(e.to_string().contains(&format!("{id}.json")), "{id}: {e}");
         assert!(crate::cmd::store().get(id).is_none(), "{id} was not saved");
+    }
+}
+
+/// A whole profile, as `law.profiles.get` gives it (with `verified`), sent back with one change
+/// updates it, and the update leaves it unverified.
+#[test]
+fn a_whole_profile_sent_back_updates_it() {
+    let mut s = law();
+    let id = "test-update-whole";
+    run(&mut s, "law.profiles.create", profile_json(id));
+    let mut p = run(&mut s, "law.profiles.get", json!({"id": id}));
+    assert!(p.get("verified").is_some(), "{p}");
+    p["name"] = json!("Renamed court");
+    p["verified"] = json!(true);
+    let updated = run(&mut s, "law.profiles.update", p);
+    assert_eq!(updated["name"], json!("Renamed court"));
+    assert_eq!(updated["verified"], json!(false), "an update never grants approval");
+}
+
+/// A minimum-margin rule needs a minimum: its `pt`, or the page's margins.
+#[test]
+fn a_margin_rule_with_nothing_to_check_against_is_refused() {
+    let mut s = law();
+    let mut p = profile_json("test-min-margins-none");
+    p["docs"]["brief"]["page"] = json!({"size": "Letter"});
+    p["docs"]["brief"]["checks"] = json!([{"kind": "minMargins", "source": "Test Rule"}]);
+    let e = s.run("law.profiles.create", &p).expect_err("nothing to check against");
+    assert!(e.to_string().contains("minMargins"), "{e}");
+    p["docs"]["brief"]["checks"] = json!([{"kind": "minMargins", "pt": 72, "source": "Test Rule"}]);
+    run(&mut s, "law.profiles.create", p);
+}
+
+/// A profile's page size and margins are one setup: a small page with small margins, or a large
+/// page with margins only it can hold, both apply to a Letter page with 1" margins.
+#[test]
+fn a_profiles_page_size_and_margins_apply_together() {
+    for (id, page, want) in [
+        ("test-page-small", json!({"width": 100, "height": 100, "top": 10, "bottom": 10, "left": 10, "right": 10}), (100.0, 10.0)),
+        ("test-page-large", json!({"width": 1000, "height": 1000, "top": 400, "bottom": 400, "left": 400, "right": 400}), (1000.0, 400.0)),
+    ] {
+        let mut s = law();
+        let mut p = profile_json(id);
+        p["docs"]["brief"]["page"] = page;
+        run(&mut s, "law.profiles.create", p);
+        run(&mut s, "law.profiles.apply", json!({"id": id, "doc": "brief"}));
+        let sect = wordcraft_engine::cmd::page::sect(&s);
+        assert_eq!((sect.page_w, sect.margin_left), want, "{id}");
     }
 }

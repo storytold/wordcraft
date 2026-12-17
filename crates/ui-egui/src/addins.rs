@@ -47,6 +47,12 @@ pub trait AddIn {
     fn file_picked(&mut self, _app: &mut WordApp, _tag: &str, _picked: Option<String>) -> Result<Value, String> {
         Ok(json!({"cancelled": true}))
     }
+    /// Every file picked for a request (`None`: cancelled), all of them for
+    /// [`crate::file_dialogs::FileDialogRequest::OpenMany`]. An add-in that asks for one file at a
+    /// time keeps the default, which hands the one picked to [`AddIn::file_picked`].
+    fn files_picked(&mut self, app: &mut WordApp, tag: &str, picked: Option<Vec<String>>) -> Result<Value, String> {
+        self.file_picked(app, tag, picked.and_then(|p| p.into_iter().next()))
+    }
     /// The session asked it to open something (`{"addin": "<id>", "open": "<what>"}`).
     fn open(&mut self, _what: &str) {}
     /// A command of its own the person ran (ribbon, palette, shortcut) that needs input first:
@@ -55,6 +61,11 @@ pub trait AddIn {
     /// mark the document changed.
     fn input_dialog(&self, _id: &str, _params: &Value) -> Option<&'static str> {
         None
+    }
+    /// Whether command `id` of its own works with no document open: its settings (on its options
+    /// page, which the Start screen reaches) need none. Asked only while it is on.
+    fn works_without_document(&self, _id: &str) -> bool {
+        false
     }
     /// Called once a frame while it is on, so it can draw its own windows.
     fn dialog(&mut self, _app: &mut WordApp, _ctx: &egui::Context) {}
@@ -65,6 +76,13 @@ pub trait AddIn {
 }
 
 impl WordApp {
+    /// Whether command `id` works with no document open: one of the app's own that doesn't need
+    /// one ([`crate::works_without_document`]), or an add-in's that it says
+    /// doesn't, while that add-in is on.
+    pub(crate) fn command_works_without_document(&self, id: &str) -> bool {
+        crate::works_without_document(id) || self.addins.iter().any(|a| self.session.module_enabled(a.id()) && a.works_without_document(id))
+    }
+
     /// Give the app an add-in and apply the user's setting for it.
     pub fn add_addin(&mut self, mut addin: Box<dyn AddIn>) {
         addin.install(&mut self.session);
@@ -92,7 +110,7 @@ impl WordApp {
             let Some(i) = self.addins.iter().position(|a| a.id() == key) else { return };
             let mut addin = self.addins.remove(i);
             self.addins_out.push(key);
-            if let Err(e) = addin.file_picked(self, &tag, picked) {
+            if let Err(e) = addin.files_picked(self, &tag, picked) {
                 self.status(e);
             }
             self.addins_out.retain(|k| *k != key);
@@ -102,12 +120,12 @@ impl WordApp {
 
     /// A file picked for the add-in `id` ([`WordApp::addin_ask_file`]): hand it over now, or once
     /// the add-in is back when the pick came back during one of its own calls.
-    pub(crate) fn addin_file_picked(&mut self, id: &str, tag: String, picked: Option<String>) -> Result<Value, String> {
+    pub(crate) fn addin_file_picked(&mut self, id: &str, tag: String, picked: Option<Vec<String>>) -> Result<Value, String> {
         if let Some(key) = self.addins_out.iter().copied().find(|k| *k == id) {
             self.addin_picks.push((key, tag, picked));
             return Ok(json!({"pending": true}));
         }
-        self.with_addin(id, |a, app| a.file_picked(app, &tag, picked)).unwrap_or_else(|| Ok(json!({"cancelled": true})))
+        self.with_addin(id, |a, app| a.files_picked(app, &tag, picked)).unwrap_or_else(|| Ok(json!({"cancelled": true})))
     }
 
     /// The add-in `id` as its own type (tests, hosts).
@@ -339,6 +357,8 @@ mod tests {
         pages: usize,
         refuse_leave: bool,
         picked: Option<(String, Option<String>)>,
+        /// Every path of the last pick, as [`AddIn::files_picked`] had them.
+        many: Option<Vec<String>>,
         opened: Vec<String>,
         frames: usize,
     }
@@ -372,6 +392,10 @@ mod tests {
             }
             Ok(json!({"done": true}))
         }
+        fn files_picked(&mut self, app: &mut WordApp, tag: &str, picked: Option<Vec<String>>) -> Result<Value, String> {
+            self.many.clone_from(&picked);
+            self.file_picked(app, tag, picked.and_then(|p| p.into_iter().next()))
+        }
         fn open(&mut self, what: &str) {
             self.opened.push(what.to_string());
         }
@@ -401,6 +425,9 @@ mod tests {
         }
         fn description(&self) -> &str {
             "A test add-in with a command."
+        }
+        fn works_without_document(&self, id: &str) -> bool {
+            id == "cmds.go"
         }
         fn install(&mut self, session: &mut Session) {
             if session.module_enabled("cmds") {
@@ -523,6 +550,63 @@ mod tests {
         assert_eq!(a.status.take().map(|m| m.text).as_deref(), Some("that file isn't a profile"));
         a.with_addin("probe", |_, app| app.addin_ask_file("probe", req(), "bad"));
         assert_eq!(a.status.take().map(|m| m.text).as_deref(), Some("that file isn't a profile"));
+    }
+
+    /// Every file picked for a multiple-file request reaches it, not only the first.
+    #[test]
+    fn every_file_of_a_multiple_pick_comes_back_to_it() {
+        use craft::host::{Picked, ScriptedFiles};
+        let files = std::sync::Arc::new(ScriptedFiles::answering([Picked::Paths(vec!["/tmp/a.json".into(), "/tmp/b.json".into()])]));
+        let host = craft::host::Host::builder(craft::host::AppInfo { id: "wordcraft-test", name: "WordCraft", version: "0" }).files(files).build();
+        let mut a = WordApp::new(Session::new(Document::new()), Services::default()).with_host(std::sync::Arc::new(host));
+        a.add_addin(Box::new(Probe::default()));
+        a.addin_ask_file("probe", FileDialogRequest::OpenMany { purpose: "json".into() }, "many");
+        assert_eq!(probe(&mut a).many, Some(vec!["/tmp/a.json".to_string(), "/tmp/b.json".to_string()]));
+    }
+
+    /// Print, from its options page, lets it save first: when it can't, the page stays.
+    #[test]
+    fn print_waits_for_its_page() {
+        let mut a = app();
+        a.run("file.options", json!({"modules": {"probe": true}})).unwrap();
+        a.run("file.options", json!({"pane": "addin:probe"})).unwrap();
+        a.ui.backstage = true;
+        a.ui.backstage_page = "options".into();
+        probe(&mut a).refuse_leave = true;
+        a.run("file.print", json!({})).unwrap();
+        assert_eq!(a.ui.backstage_page, "options", "Print waits");
+        probe(&mut a).refuse_leave = false;
+        a.run("file.print", json!({})).unwrap();
+        assert_eq!(a.ui.backstage_page, "print");
+    }
+
+    /// Closing the document from its options page lets it save first: when it can't, the
+    /// document and its window stay.
+    #[test]
+    fn closing_the_document_waits_for_its_page() {
+        let mut a = app();
+        a.run("file.options", json!({"modules": {"probe": true}})).unwrap();
+        a.run("file.options", json!({"pane": "addin:probe"})).unwrap();
+        a.ui.backstage = true;
+        a.ui.backstage_page = "options".into();
+        probe(&mut a).refuse_leave = true;
+        let _ = a.run("file.close", json!({}));
+        assert!(a.has_document(), "the document stays while the page can't save");
+        probe(&mut a).refuse_leave = false;
+        a.run("file.close", json!({})).unwrap();
+        assert!(!a.has_document());
+    }
+
+    /// A command an add-in says needs no document (its settings) runs on the empty window.
+    #[test]
+    fn an_add_ins_settings_commands_work_without_a_document() {
+        let mut a = WordApp::new(Session::new(Document::new()), Services::default());
+        a.add_addin(Box::new(Cmds));
+        a.run("file.options", json!({"modules": {"cmds": true}})).unwrap();
+        a.run("file.close", json!({})).unwrap();
+        assert!(!a.has_document());
+        assert!(a.run("cmds.go", json!({})).is_ok(), "the add-in's settings command runs");
+        assert!(a.run("select.all", json!({})).is_err(), "a document command still needs one");
     }
 
     /// Picking another ribbon tab from its options page lets it save first, as closing File does.

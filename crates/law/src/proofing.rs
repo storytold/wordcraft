@@ -70,7 +70,14 @@ pub fn confusion_findings(doc: &Document) -> Vec<Finding> {
         if text.trim().is_empty() || text.len() > 100_000 {
             continue;
         }
+        // As layout proofing leaves them: text marked not to check, hidden text and links, and
+        // text in a language other than English (the confusions are English words).
+        let runs = wordcraft_layout::para::proof_runs(doc, para, None);
         for issue in confusion_issues(&text) {
+            let unchecked = runs.iter().any(|r| r.range.start < issue.end && issue.start < r.range.end && (r.skip || !is_english(r.lang)));
+            if unchecked {
+                continue;
+            }
             let start = Pos { story: StoryRef::Body, path: path.clone(), off: issue.start };
             let end = Pos { story: StoryRef::Body, path: path.clone(), off: issue.end };
             out.push(Finding::at("law.confusion", "suggestion", issue.message.clone(), start, end));
@@ -80,6 +87,12 @@ pub fn confusion_findings(doc: &Document) -> Vec<Finding> {
         }
     }
     out
+}
+
+/// Whether text in `lang` is English, in any of its spellings.
+fn is_english(lang: wordcraft_proof::ProofLang) -> bool {
+    use wordcraft_proof::ProofLang::{En, EnAu, EnCa, EnGb};
+    matches!(lang, En | EnGb | EnAu | EnCa)
 }
 
 /// Run confusion checks and optionally store them for Review › Proofing.

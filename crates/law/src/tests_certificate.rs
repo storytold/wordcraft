@@ -408,3 +408,62 @@ fn replacing_the_certificate_is_tracked_while_tracking() {
         let _ = (old_count, new_count);
     }
 }
+
+/// Redo that puts an applied profile back, after a switch to another document cleared the
+/// registration, exports with the profile's checks again.
+#[test]
+fn redo_brings_back_a_profiles_export_checks_after_a_document_switch() {
+    let mut s = law();
+    run(&mut s, "law.profiles.apply", json!({"id": MISSOURI, "doc": "brief"}));
+    let a = s.document_id();
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "file.new", json!({}));
+    s.activate(a).expect("back to the brief");
+    run(&mut s, "edit.redo", json!({}));
+    let dir = temp_dir("cert-redo-checks");
+    let r = run(&mut s, "file.exportPdf", json!({"path": dir.join("brief.pdf").to_string_lossy()}));
+    assert!(r["findings"].as_array().is_some_and(|f| !f.is_empty()), "the empty brief is checked on export: {r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The certificate's section found by its `matchStyle` is the one replaced, whatever its heading
+/// says; nothing after it goes and no second certificate is added.
+#[test]
+fn a_certificate_section_found_by_its_style_is_replaced_in_place() {
+    let mut p = serde_json::to_value(store().get(MISSOURI).expect("profile")).expect("json");
+    p["id"] = json!("test-cert-match-style");
+    p["docs"]["brief"]["certificateOfCompliance"] =
+        json!({"template": "I certify that this brief contains {wordCount} words.", "source": "Test Rule"});
+    if let Some(styles) = p["docs"]["brief"]["styles"].as_array_mut()
+        && !styles.iter().any(|st| st["name"] == json!("Heading 1"))
+    {
+        styles.push(json!({"name": "Heading 1"}));
+    }
+    let sections = p["docs"]["brief"]["sections"].as_array_mut().expect("sections");
+    for sec in sections.iter_mut() {
+        if sec["id"] == json!(checks::CERT_SECTION_ID) {
+            sec["matchStyle"] = json!("Heading 1");
+        }
+    }
+    let mut s = law();
+    run(&mut s, "law.profiles.create", p);
+    run(&mut s, "law.profiles.apply", json!({"id": "test-cert-match-style", "doc": "brief"}));
+    run(&mut s, "text.insert", json!({"text": "Compliance statement"}));
+    run(&mut s, "para.style", json!({"style": "Heading 1"}));
+    run(&mut s, "text.insert", json!({"text": "\rOld certificate text"}));
+    run(&mut s, "styles.apply", json!({"style": "Normal"}));
+    compliance(&mut s, "test-cert-match-style", "brief");
+    compliance(&mut s, "test-cert-match-style", "brief");
+    let t = s.doc.plain_text(StoryRef::Body);
+    assert_eq!(t.matches("Compliance statement").count(), 1, "{t}");
+    assert!(!t.contains("Old certificate text"), "the old text was replaced: {t}");
+    assert!(!t.contains("Certificate of Compliance"), "no second certificate section was added: {t}");
+}
+
+/// A template piece the paragraph can't hold as written (an object marker) doesn't shift where
+/// the rest goes: the count and the text after it are all there.
+#[test]
+fn certificate_text_after_a_dropped_character_is_kept() {
+    let p = crate::certificate::build_paragraph("x\u{FFFC}{wordCount} tail".into(), 42, None).expect("built");
+    assert_eq!(p.plain_text(), "x42 tail");
+}

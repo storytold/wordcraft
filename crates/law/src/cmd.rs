@@ -116,10 +116,16 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("law.profiles.approve", "Approve Court Profile", LOC, |_, v| {
             let id = p::req_str(v, "id")?;
+            // The rules the person reviewed: approval is refused if the stored profile no longer
+            // has them (something changed it while the confirmation was open).
+            let expect = match v.get("expect").filter(|e| !e.is_null()) {
+                Some(e) => Some(Profile::from_value(e.clone()).map_err(|bad| invalid(LawError::invalid(&bad)))?),
+                None => None,
+            };
             // A person's action: the only thing that verifies a profile.
-            Ok(store().approve(id).map_err(invalid)?.to_value())
+            Ok(store().approve_reviewed(id, expect.as_ref()).map_err(invalid)?.to_value())
         })
-        .params(r#"{"id": string} → the profile, verified"#)
+        .params(r#"{"id": string, "expect"?: the profile as the person reviewed it (law.profiles.get) → refused when the stored one differs} → the profile, verified"#)
         .pure(),
         CommandSpec::new("law.profiles.import", "Import Court Profile", LOC, |_, v| {
             let path = p::req_str(v, "path")?;
@@ -200,8 +206,12 @@ pub fn specs() -> Vec<CommandSpec> {
             let format = p::str(v, "format").unwrap_or("pdf").to_ascii_lowercase();
             let pdf_output = format == "pdf";
             let export_opts = if for_export { Some(wordcraft_engine::export_options(s, v)) } else { None };
-            let findings = checks::evaluate(&s.doc, &p, &doc_type, for_export, pdf_output, export_opts.as_ref())
+            let mut findings = checks::evaluate(&s.doc, &p, &doc_type, for_export, pdf_output, export_opts.as_ref())
                 .map_err(|e| CmdError::Failed(e.to_string()))?;
+            // The rules the document was formatted to aren't the ones checked any more: say so first.
+            if let Some(changed) = checks::profile_changed_finding(&s.doc, &p) {
+                findings.insert(0, changed);
+            }
             let json_findings = checks::findings_json(&findings);
             if p::bool(v, "store").unwrap_or(true) {
                 s.set_lint_findings(checks::FINDINGS_SOURCE, findings);

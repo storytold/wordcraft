@@ -23,10 +23,10 @@ pub(crate) use cross_refs::leading_breaks;
 pub use cross_refs::{caption_labels, ref_targets};
 pub use generated::ENTRY_STYLE;
 pub(crate) use generated::generated_list;
-pub use generated::ta_field;
 use generated::table_of_figures;
 pub use generated::{figures_instr, update_generated};
 pub(super) use generated::{is_list_entry, wrapped_list};
+pub use generated::{switch_value, ta_field};
 pub use render::{cite, entry};
 pub use sources::update_citations;
 use sources::{citation, sources};
@@ -75,11 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             if entry.is_empty() {
                 return Err(CmdError::Params("select a citation or give `entry`".into()));
             }
-            let category = match p::u64(v, "category") {
-                Some(c) if (1..=16).contains(&c) => Some(c as u8),
-                Some(_) => return Err(CmdError::Params("`category` is 1-16".into())),
-                None => None,
-            };
+            let category = category_param(v)?;
             let (_, b) = s.sel.ordered();
             s.doc.insert_object(&b, ta_field(&entry, category), &CharProps { hidden: Some(true), ..Default::default() })?;
             Ok(json!({"entry": entry}))
@@ -88,10 +84,8 @@ pub fn specs() -> Vec<CommandSpec> {
         .key(super::non_mac("Alt+Shift+I")),
         CommandSpec::new("references.tableOfAuthorities", "Insert Table of Authorities", "References › Table of Authorities", |s, v| {
             let mut instr = String::from("TOA");
-            match p::u64(v, "category") {
-                Some(c) if (1..=16).contains(&c) => instr.push_str(&format!(" \\c \"{c}\"")),
-                Some(_) => return Err(CmdError::Params("`category` is 1-16".into())),
-                None => {}
+            if let Some(c) = category_param(v)? {
+                instr.push_str(&format!(" \\c \"{c}\""));
             }
             if p::bool(v, "passim").unwrap_or(false) {
                 instr.push_str(" \\p");
@@ -120,3 +114,17 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests;
+
+/// A table-of-authorities category given as `category`: `None` when it is left out (or null),
+/// else 1-16. Any other value given, a negative one too, is an error, never taken as left out.
+fn category_param(v: &Value) -> Result<Option<u8>, CmdError> {
+    match v.get("category") {
+        None | Some(Value::Null) => Ok(None),
+        Some(c) => c
+            .as_u64()
+            .filter(|c| (1..=16).contains(c))
+            .and_then(|c| u8::try_from(c).ok())
+            .map(Some)
+            .ok_or_else(|| CmdError::Params("`category` is 1-16".into())),
+    }
+}

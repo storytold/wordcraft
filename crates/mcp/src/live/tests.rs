@@ -216,6 +216,23 @@ fn without_the_switch_calls_run_headless_and_never_unconfined() {
     assert!(folders["write_folder"].as_str().is_some_and(|f| f.ends_with("work")), "{folders}");
 }
 
+/// The host's preparation (an optional module turned on) reaches the headless session a call
+/// falls back to, as it does the host's own headless sessions.
+#[test]
+fn a_headless_fallback_is_prepared_as_the_hosts_headless_sessions_are() {
+    let dir = Folder::new("prepared");
+    let work = dir.sub("work");
+    let mut cfg = config(&dir, |_| false);
+    cfg.read_root = Some(work.clone());
+    cfg.write_root = Some(work);
+    cfg.prepare = Some(|s: &mut wordcraft_engine::Session| {
+        s.install_commands(vec![wordcraft_engine::CommandSpec::new("test.prepared", "Prepared", "Test", |_, _| Ok(json!({"prepared": true})))]);
+    });
+    let mut live = Live::new(cfg);
+    let r = live.call("engine.execute", json!({"command": "test.prepared", "params": {}})).unwrap();
+    assert!(r.to_string().contains("prepared"), "{r}");
+}
+
 /// With agents allowed and the app closed, "work without a window" uses the agent folder: files go
 /// there and nowhere else.
 #[test]

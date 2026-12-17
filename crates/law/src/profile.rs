@@ -290,6 +290,9 @@ pub struct Patch {
     pub jurisdiction: Option<String>,
     pub citation_pack: Option<String>,
     pub docs: Option<BTreeMap<String, DocSpec>>,
+    /// Taken so a whole profile, as `law.profiles.get` gives it, can be sent back with a change;
+    /// never applied: an update leaves the profile unverified, whatever this says.
+    pub verified: Option<bool>,
 }
 
 impl Patch {
@@ -354,6 +357,16 @@ impl Profile {
     /// The profile as a JSON value (for command results).
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+
+    /// A short fingerprint of the profile's rules (everything but its verified flag): what a
+    /// document records when the profile is applied, so a later change to the profile is noticed.
+    /// FNV-1a over the profile's compact JSON, stable across runs.
+    pub fn revision(&self) -> String {
+        let rules = Profile { verified: false, ..self.clone() };
+        let text = serde_json::to_string(&rules).unwrap_or_default();
+        let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        format!("{hash:016x}")
     }
 
     /// The document types this profile covers, in alphabetical order.
@@ -495,6 +508,12 @@ fn check_doc(out: &mut Vec<String>, at: &str, d: &DocSpec) {
     for (i, c) in d.checks.iter().enumerate() {
         let at = format!("{at}.checks[{i}]");
         check_check(out, &at, c, &ids);
+        // A minimum margin with no `pt` is the tightest of the page's margins: without either
+        // there is nothing to check against, and the check would pass every document.
+        let p = &d.page;
+        if c.kind == "minMargins" && c.pt.is_none() && [p.top, p.bottom, p.left, p.right].iter().all(Option::is_none) {
+            out.push(format!("{at}: a minMargins check needs `pt` when the page gives no margins"));
+        }
     }
     if let Some(cert) = &d.certificate_of_compliance {
         let cat = format!("{at}.certificateOfCompliance");

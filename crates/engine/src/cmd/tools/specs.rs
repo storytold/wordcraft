@@ -278,8 +278,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let table = s.doc.table(story, &tp).ok_or_else(|| CmdError::Failed("no table".into()))?;
                 let style = table.props.style.as_deref().and_then(|id| s.doc.styles.table_style(id));
                 let whole = table.props.cell_margins.or(style.and_then(|st| st.parts.cell_margins)).unwrap_or([0.0, 5.4, 0.0, 5.4]);
-                // The caret cell's own margins, where it has them, for Cell Options.
-                let own = if cell_only { table.rows.get(row).and_then(|r| r.cells.get(col)).and_then(|c| c.props.margins) } else { None };
+                // The caret cell's own margins for Cell Options: each side it sets (all four, or only
+                // some, as a file can give them), the table's for the others.
+                let own = if cell_only { table.rows.get(row).and_then(|r| r.cells.get(col)).map(|c| c.props.resolved_margins(whole)) } else { None };
                 own.unwrap_or(whole)
             };
             let m = [

@@ -301,6 +301,9 @@ impl RibbonLayout {
             Some(n) => clean_name(n).ok_or("a tab needs a name")?,
             None => "New Tab".to_string(),
         };
+        // An installed add-in's tab shows after the user's tabs: a tab added after it goes at the
+        // end of theirs, where it shows next to it. The add-in's tab isn't copied into them.
+        let after = after.filter(|a| !self.is_addin_tab(a));
         self.edit(|tabs| {
             if tabs.len() >= MAX_TABS {
                 return Err("too many tabs".into());
@@ -550,6 +553,18 @@ mod tests {
         assert_eq!(s.ribbon, RibbonLayout::default());
         s.run("tools.customizeRibbon", &json!({})).unwrap();
         assert_eq!(s.ui_requests.last(), Some(&json!({"open": "customizeRibbon"})));
+    }
+
+    /// New Tab with an add-in's tab selected adds the tab at the end of the user's tabs, right
+    /// before the add-in's, without copying the add-in's tab into the saved layout.
+    #[test]
+    fn a_new_tab_after_an_addin_tab_goes_at_the_end_of_the_users_tabs() {
+        let mut l = RibbonLayout::default();
+        l.set_addin_tab("Extra", vec![CustomGroup { name: "Tools".into(), commands: vec!["format.bold".into()] }]);
+        let name = l.new_tab(None, Some("Extra")).expect("a tab after the add-in's");
+        let names: Vec<String> = l.tabs().iter().map(|t| t.name.clone()).collect();
+        assert_eq!(names[names.len() - 2..], [name.as_str(), "Extra"]);
+        assert!(!serde_json::to_string(&l).unwrap().contains("Extra"), "the add-in's tab isn't saved");
     }
 
     /// An add-in's tab shows after the user's tabs, hides like any tab (and that is saved), isn't

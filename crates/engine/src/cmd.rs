@@ -329,8 +329,16 @@ pub fn replace_blocks(s: &mut Session, story: StoryRef, from: usize, to: usize, 
         }
         return Ok(());
     }
+    // A tracked deletion marks text, not a table's rows and cells: Accept All would leave the
+    // table behind, empty. Refused before anything changes.
+    if (from..to).any(|i| matches!(s.doc.block(story, &Path::top(i)), Some(Block::Table(_)))) {
+        return Err(CmdError::Failed(
+            "with Track Changes on, a table can't be replaced as a tracked change: turn Track Changes off, or remove the table first".into(),
+        ));
+    }
     let rid = new_revision(s, RevisionKind::Insert);
     let n = blocks.len();
+    let new_ends_in_para = matches!(blocks.last(), Some(Block::Para(_)));
     for (k, mut b) in blocks.into_iter().enumerate() {
         if let Block::Para(p) = &mut b {
             let len = p.len();
@@ -344,15 +352,33 @@ pub fn replace_blocks(s: &mut Session, story: StoryRef, from: usize, to: usize, 
         // runs to the start of the block after them when there is one.
         let (old_from, old_to) = (from + n, to + n);
         let a = Pos { story, path: Path::top(old_from), off: 0 };
-        let b = match s.doc.block(story, &Path::top(old_to)) {
-            Some(Block::Para(_)) => Pos { story, path: Path::top(old_to), off: 0 },
-            _ => {
-                let last = Path::top(old_to - 1);
-                let len = s.doc.para(story, &last).map_or(0, |p| p.len());
-                Pos { story, path: last, off: len }
-            }
+        let ends_story = !matches!(s.doc.block(story, &Path::top(old_to)), Some(Block::Para(_)));
+        let b = if ends_story {
+            let last = Path::top(old_to - 1);
+            let len = s.doc.para(story, &last).map_or(0, |p| p.len());
+            Pos { story, path: last, off: len }
+        } else {
+            Pos { story, path: Path::top(old_to), off: 0 }
         };
-        track_delete(s, &a, &b)?;
+        let text_changes = track_delete_would_change(s, &a, &b);
+        // At the end of the story the last old paragraph's mark has no next block to merge into,
+        // so it is deleted itself, as long as the new paragraphs end the story in its place:
+        // Accept All then leaves no empty paragraph, and Reject All brings the mark back.
+        let last = Path::top(old_to - 1);
+        let mark_goes = ends_story && new_ends_in_para && s.doc.para(story, &last).is_some_and(|p| p.mark.del.is_none());
+        if text_changes || mark_goes {
+            let del = new_revision(s, RevisionKind::Delete);
+            if text_changes {
+                track_delete_as(s, &a, &b, del)?;
+            }
+            // Still the old paragraph (a deletion of one's own insertion removes it outright).
+            if mark_goes
+                && let Ok(p) = s.doc.para_mut(story, &last)
+                && p.mark.ins != Some(rid)
+            {
+                p.mark.del = Some(del);
+            }
+        }
     }
     Ok(())
 }
@@ -961,6 +987,34 @@ mod tracked_edit_tests {
         replace_blocks(&mut s, StoryRef::Body, 1, 3, new()).unwrap();
         assert_eq!(body(&s), "Heading\nNew one\nNew two\nAfter");
         assert!(s.doc.revisions.is_empty());
+    }
+
+    /// Replacing through the end of the story leaves no empty paragraph after Accept All, and
+    /// Reject All still brings the old paragraphs back whole.
+    #[test]
+    fn a_tracked_replacement_at_the_end_of_the_story_leaves_no_empty_paragraph() {
+        let new = || vec![Block::Para(Paragraph::with_text("New", Default::default()))];
+        for (answer, want) in [("review.rejectAll", "Heading\nOld one\nOld two"), ("review.acceptAll", "Heading\nNew")] {
+            let mut s = Session::new(Document::from_text("Heading\nOld one\nOld two"));
+            s.run("review.trackChanges", &json!({"value": true})).unwrap();
+            replace_blocks(&mut s, StoryRef::Body, 1, 3, new()).unwrap();
+            s.run(answer, &json!({})).unwrap();
+            assert_eq!(body(&s), want, "{answer}");
+            assert_eq!(s.doc.body.len(), want.lines().count(), "{answer}: no paragraph left over");
+        }
+    }
+
+    /// A table in the range can't be marked deleted: the tracked replacement is refused before it
+    /// changes anything, rather than leave an empty table behind after Accept All.
+    #[test]
+    fn a_tracked_replacement_over_a_table_is_refused() {
+        let mut s = Session::new(Document::from_text("Heading\nOld one"));
+        s.doc.body.push(std::sync::Arc::new(Block::Table(wordcraft_doc::Table::new(1, 1, 100.0))));
+        s.doc.body.push(std::sync::Arc::new(Block::Para(Paragraph::with_text("After", Default::default()))));
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        let before = s.doc.clone();
+        assert!(replace_blocks(&mut s, StoryRef::Body, 1, 3, vec![Block::Para(Paragraph::with_text("New", Default::default()))]).is_err());
+        assert_eq!(s.doc.body, before.body, "nothing changed");
     }
 }
 

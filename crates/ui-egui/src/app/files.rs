@@ -635,6 +635,11 @@ impl WordApp {
         if let Some(result) = self.raise_closing() {
             return Ok(result);
         }
+        // An add-in's options page shown in this window saves what it has pending first; when it
+        // can't, the window and its document stay, and the page shows why.
+        if !self.leave_addin_page() {
+            return Ok(json!({"closed": false, "reason": "the options page has changes that could not be saved"}));
+        }
         if self.closes_only_its_window("file.close", params) {
             // `save: true` still writes the document, which stays open in the other windows.
             if params.get("save").and_then(Value::as_bool) == Some(true)

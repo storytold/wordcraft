@@ -701,10 +701,9 @@ impl WordApp {
                 "insertPicture" => self.pick_picture(),
                 "addFont" => self.pick_font(),
                 "loadSystemFonts" => self.load_system_fonts(),
-                "print" => {
-                    self.ui.backstage = true;
-                    self.ui.backstage_page = "print".into();
-                }
+                // Leaving an add-in's options page for Print saves what it has pending first;
+                // when it can't, the page stays open and shows why.
+                "print" => crate::addins::set_backstage(self, true, Some("print".into()), None),
                 "options" => {
                     self.ui.backstage = true;
                     self.ui.backstage_page = "options".into();
@@ -1286,7 +1285,7 @@ impl WordApp {
 
     fn document_required_error(&mut self, id: &str) -> Option<String> {
         // No document open (#1129): only the commands that open or create one, Help, and settings.
-        if self.has_document() || works_without_document(id) {
+        if self.has_document() || self.command_works_without_document(id) {
             return None;
         }
         let error = tl!("No document is open. Create a document or open one first.").to_string();

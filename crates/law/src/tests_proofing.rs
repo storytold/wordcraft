@@ -404,3 +404,21 @@ fn mixed_case_rsmo_spells_clean_only_with_lawcraft() {
     let off = check_spelling_with_module(text, &opts, ModuleEn::default());
     assert!(off.iter().any(|i| text.get(i.start..i.end) == Some("RSMo")), "without LawCraft, RSMo is flagged: {off:?}");
 }
+
+/// The manual scan leaves out what layout proofing does: text marked not to check, hidden text,
+/// and text in another language.
+#[test]
+fn the_confusion_scan_skips_text_proofing_leaves_out() {
+    let sentence = "The statue of limitations has run.";
+    let mut doc = Document::new();
+    doc.body = vec![para_block(Paragraph::with_text(sentence, CharProps::default()))];
+    assert!(!confusion_findings(&doc).is_empty(), "checked text is flagged");
+    for props in [
+        CharProps { no_proof: Some(true), ..Default::default() },
+        CharProps { hidden: Some(true), ..Default::default() },
+        CharProps { lang: Some("fr-FR".into()), ..Default::default() },
+    ] {
+        doc.body = vec![para_block(Paragraph::with_text(sentence, props.clone()))];
+        assert!(confusion_findings(&doc).is_empty(), "{props:?}");
+    }
+}

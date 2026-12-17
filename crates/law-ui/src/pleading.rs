@@ -352,8 +352,11 @@ fn submit(app: &mut Ctx<'_>, form: &mut PleadingForm) -> bool {
             return false;
         }
         form.firm_saved = true;
-        // The options page reads them again.
-        app.law.firm_draft = None;
+        // The options page reads them again, unless it has edits of its own not saved yet: those
+        // stay for the person to save or change there.
+        if !app.law.firm_dirty {
+            app.law.firm_draft = None;
+        }
     }
     let old = app.session.document_id();
     match app.run("law.pleadings.new", form.params()) {

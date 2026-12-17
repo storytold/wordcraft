@@ -18,6 +18,9 @@ use crate::store::LawError;
 /// Custom document properties written by [`crate::apply::apply`].
 pub const PROP_PROFILE: &str = "LAW_PROFILE_ID";
 pub const PROP_DOC_TYPE: &str = "LAW_DOC_TYPE";
+/// The applied profile's [`Profile::revision`] when it was applied: the rules the document was
+/// formatted to, so checks can say when the profile has changed since.
+pub const PROP_PROFILE_REVISION: &str = "LAW_PROFILE_REVISION";
 
 /// Section id for the certificate of compliance in a profile skeleton.
 pub const CERT_SECTION_ID: &str = "certificateOfCompliance";
@@ -100,26 +103,38 @@ pub fn section_body_index(doc: &Document, spec: &DocSpec, section_id: &str) -> O
 }
 
 /// Section headings found in document order (by matching profile section names, or the
-/// paragraph style for a section with `matchStyle`).
+/// paragraph style for a section with `matchStyle`). Each heading is one section's: of the
+/// sections not found yet that it matches, the first in the profile's order. Two sections
+/// matched by one style need two headings in that style.
 fn locate_sections(doc: &Document, spec: &DocSpec) -> Vec<LocatedSection> {
-    let mut found = Vec::new();
+    let mut found: Vec<LocatedSection> = Vec::new();
     for path in doc.para_paths(StoryRef::Body) {
         let Some(para) = doc.para(StoryRef::Body, &path) else { continue };
-        for sec in &spec.sections {
-            if section_heading_matches(doc, para, sec) && !found.iter().any(|f: &LocatedSection| f.id == sec.id) {
-                found.push(LocatedSection { id: sec.id.clone(), path: path.clone() });
-            }
+        if let Some(sec) = spec.sections.iter().find(|sec| !found.iter().any(|f| f.id == sec.id) && section_heading_matches(doc, para, sec)) {
+            found.push(LocatedSection { id: sec.id.clone(), path: path.clone() });
         }
     }
     found
 }
 
-/// Whether `para` is the heading of `sec`: by style when the section names one, else by text.
-fn section_heading_matches(doc: &Document, para: &Paragraph, sec: &SectionSpec) -> bool {
+/// Whether `para` is the heading of `sec`: by style when the section names one, else by text as
+/// it reads with tracked changes accepted (the filing's). A contents entry is never a heading,
+/// though it can read just like one.
+pub(crate) fn section_heading_matches(doc: &Document, para: &Paragraph, sec: &SectionSpec) -> bool {
     match &sec.match_style {
         Some(style) => para_style_name(doc, para).is_some_and(|n| n.eq_ignore_ascii_case(style)),
-        None => para.plain_text().trim().eq_ignore_ascii_case(sec.name.trim()),
+        None => !is_contents_entry(doc, para) && para.final_text().trim().eq_ignore_ascii_case(sec.name.trim()),
     }
+}
+
+/// Whether `para` is a table of contents entry (a `TOC1`…`TOC9` style, Word's "toc 1"…).
+fn is_contents_entry(doc: &Document, para: &Paragraph) -> bool {
+    let toc = |s: &str| {
+        let s = s.trim();
+        let level = s.get(..3).filter(|p| p.eq_ignore_ascii_case("toc")).and_then(|_| s.get(3..)).map(str::trim);
+        level.is_some_and(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_digit()))
+    };
+    para.props.style.as_deref().is_some_and(toc) || para_style_name(doc, para).is_some_and(|n| toc(&n))
 }
 
 /// The name of the paragraph's style.
@@ -287,9 +302,10 @@ fn section_ids_per_paragraph(body_paths: &[Path], sections: &[LocatedSection]) -
     out
 }
 
-/// The words in a paragraph.
+/// The words in a paragraph as it reads with tracked changes accepted: deleted text is no part
+/// of the filing, whose word count a court reads.
 fn para_words(p: &Paragraph) -> usize {
-    p.plain_text().split_whitespace().filter(|w| !w.is_empty()).count()
+    p.final_text().split_whitespace().filter(|w| !w.is_empty()).count()
 }
 
 /// Flag text smaller than the check's minimum size or set in another font.
@@ -477,14 +493,9 @@ fn effective_line_spacing_multiple(ls: LineSpacing, natural: f32) -> Option<f32>
 /// footers (which the word count leaves out but a hyperlink check must not). Comments are not
 /// part of the filing.
 fn printed_stories(doc: &Document) -> Vec<StoryRef> {
-    let mut stories = doc.counted_stories();
-    for (id, part) in &doc.parts {
-        let story = StoryRef::Part(*id);
-        if part.kind != PartKind::Comment && !stories.contains(&story) {
-            stories.push(story);
-        }
-    }
-    stories
+    // The headers and footers in use, as the pages show them: a first-page header kept while
+    // Different First Page is off is no part of the filing.
+    doc.shown_stories()
 }
 
 /// Flag every active hyperlink in the printed stories.
@@ -576,11 +587,44 @@ pub fn findings_json(findings: &[Finding]) -> Vec<Value> {
 /// Every LawCraft source starts with `law.`, so turning LawCraft off clears them together.
 pub const FINDINGS_SOURCE: &str = "law.checks";
 
-/// Store applied profile metadata on the document and register export checks on the session.
-pub fn remember_applied(session: &mut Session, profile_id: &str, doc_type: &str) {
+/// Store applied profile metadata on the document (with the revision of its rules) and register
+/// export checks on the session.
+pub fn remember_applied(session: &mut Session, profile: &Profile, doc_type: &str) {
+    session.doc.set_custom_prop(PROP_PROFILE, &profile.id);
+    session.doc.set_custom_prop(PROP_DOC_TYPE, doc_type);
+    session.doc.set_custom_prop(PROP_PROFILE_REVISION, &profile.revision());
+    restore_export_registration(session);
+}
+
+/// Bind the document to `profile_id` and `doc_type` without applying the profile's formatting (a
+/// certificate written for it): a revision recorded for the same profile stays, as the formatting
+/// it records is still the document's; one recorded for another profile goes.
+pub fn remember_bound(session: &mut Session, profile_id: &str, doc_type: &str) {
+    if session.doc.custom_prop(PROP_PROFILE) != Some(profile_id) {
+        session.doc.remove_custom_prop(PROP_PROFILE_REVISION);
+    }
     session.doc.set_custom_prop(PROP_PROFILE, profile_id);
     session.doc.set_custom_prop(PROP_DOC_TYPE, doc_type);
     restore_export_registration(session);
+}
+
+/// A warning when `doc`'s applied profile is `profile` but its rules changed after it was applied
+/// (it was edited, replaced or imported again): the document was formatted to rules the checks no
+/// longer use. A document with no recorded revision (applied before it was recorded) has none.
+pub fn profile_changed_finding(doc: &Document, profile: &Profile) -> Option<Finding> {
+    if doc.custom_prop(PROP_PROFILE) != Some(profile.id.as_str()) {
+        return None;
+    }
+    let applied = doc.custom_prop(PROP_PROFILE_REVISION)?;
+    (applied != profile.revision()).then(|| {
+        Finding::warning(
+            "profileChanged",
+            format!(
+                "Court profile `{}` changed after it was applied to this document; the checks use its current rules. Apply the profile again to bring the document up to date.",
+                profile.id
+            ),
+        )
+    })
 }
 
 /// Re-register export checks from document metadata (after open / `set_document`). The check

@@ -45,6 +45,24 @@ pub(crate) fn run_on_update_fields(session: &mut Session) -> Result<(), CmdError
     Ok(())
 }
 
+static ON_MODULES_CHANGED: Mutex<Vec<fn(&mut Session)>> = Mutex::new(Vec::new());
+
+/// Run when `file.options` turns a module on or off, before the next command: a host whose
+/// sessions take a module's commands at start (a headless run) installs or removes them here, so
+/// the next command finds the module as the setting says. A window's add-ins do this themselves.
+/// Register a hook once (a `std::sync::Once`).
+pub fn register_on_modules_changed(f: fn(&mut Session)) {
+    let mut hooks = ON_MODULES_CHANGED.lock().unwrap_or_else(|e| e.into_inner());
+    hooks.push(f);
+}
+
+/// Run every registered modules-changed hook on `session`.
+pub(crate) fn run_on_modules_changed(session: &mut Session) {
+    for f in registered(&ON_MODULES_CHANGED) {
+        f(session);
+    }
+}
+
 static ON_TEXT_AUTOFORMAT: Mutex<Vec<fn(&mut Session, &str) -> Result<bool, CmdError>>> = Mutex::new(Vec::new());
 
 /// Run from [`crate::cmd::text::insert`] after built-in AutoFormat on a single typed character.

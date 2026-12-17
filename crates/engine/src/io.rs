@@ -73,6 +73,10 @@ pub struct ExportOptions {
     /// face can draw, a picture that is missing or can't be decoded); else the save fails with
     /// `strict: …` (#6005). Ignored for other formats.
     pub strict: bool,
+    /// The pages a PDF holds, by index in the layout (a print job's page selection); `None`: every
+    /// page. A check that exports the document to look at it (court profile searchability) then
+    /// looks at the pages the job writes.
+    pub pdf_pages: Option<Vec<usize>>,
 }
 
 /// A document password: wiped from memory when dropped, never printed (`Debug` shows `***`).

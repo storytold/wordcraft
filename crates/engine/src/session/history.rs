@@ -297,6 +297,9 @@ impl Session {
         // Undo swaps the whole body back: a composition belongs to the text it showed.
         self.note_body_replaced();
         self.refresh_math_session();
+        // The step may put back or take away what a module registers export checks for (a court
+        // profile's metadata): register them again from the document as it is now.
+        self.reload_export_checks();
         self.touch();
         true
     }
@@ -333,6 +336,9 @@ impl Session {
         self.history.push(Arc::new(cur));
         self.note_body_replaced();
         self.refresh_math_session();
+        // The step may put back or take away what a module registers export checks for (a court
+        // profile's metadata): register them again from the document as it is now.
+        self.reload_export_checks();
         self.touch();
         true
     }

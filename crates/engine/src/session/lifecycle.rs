@@ -256,9 +256,13 @@ impl Session {
         }
     }
 
-    /// Forget every source whose name starts with `prefix` (a module turned off).
+    /// Forget every source whose name starts with `prefix` (a module turned off), in every open
+    /// document: one parked while the module goes must not bring its findings back.
     pub fn clear_lint_findings(&mut self, prefix: &str) {
         self.lint_findings.retain(|k, _| !k.starts_with(prefix));
+        for d in &mut self.others {
+            d.lint_findings.retain(|k, _| !k.starts_with(prefix));
+        }
     }
 
     /// Keep only the export checks whose command id passes `keep` (a module turned off drops its own).
@@ -309,6 +313,10 @@ impl Session {
             if let Some(obj) = params.as_object_mut() {
                 obj.insert("markup".into(), serde_json::json!(opts.markup));
                 obj.insert("format".into(), serde_json::json!(format));
+                // The pages the output holds (a print job's selection), as `export_options` reads them.
+                if let Some(pages) = &opts.pdf_pages {
+                    obj.insert("pdfPages".into(), serde_json::json!(pages));
+                }
             }
             // A check that may change the document (a word count kept current) and finds nothing
             // to change leaves no undo step and doesn't mark the document changed.

@@ -1703,3 +1703,18 @@ fn a_contents_table_and_a_caption_bring_the_styles_they_use() {
     let indent = |id: &str| s.doc.styles.get(id).and_then(|st| st.para.indent_left).unwrap_or(0.0);
     assert!(indent("TOC3") > indent("TOC2"), "a deeper level is indented further");
 }
+
+/// A page reference to a bookmark in a section whose page numbers carry a prefix (an appendix's
+/// "A") keeps the prefix when the fields are updated, as the contents table first showed it.
+#[test]
+fn a_page_reference_keeps_its_sections_page_number_prefix_on_update() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Bookmark target text here.\nSecond paragraph."));
+    s.doc.last_section.page_num_prefix = Some("A".into());
+    s.run("select.text", &json!({"text": "Bookmark target text"})).unwrap();
+    s.run("insert.bookmark", &json!({"name": "TargetMark"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.field", &json!({"instr": "PAGEREF TargetMark \\h", "result": "A1"})).unwrap();
+    update_fields(&mut s).unwrap();
+    let res: Vec<(String, String)> = fields(&s);
+    assert_eq!(res[0], ("PAGEREF TargetMark \\h".into(), "A1".into()));
+}

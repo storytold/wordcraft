@@ -173,3 +173,140 @@ fn section_prefix_survives_a_full_document_variable_list() {
     assert_eq!(sect(&back).page_num_prefix.as_deref(), Some("A"), "the section prefix must survive a full variable list");
     assert_eq!(back.settings.doc_vars.len(), MAX_DOC_VARS - 1, "the ordinary variables fill only what the section prefix leaves");
 }
+
+/// `bytes` with part `name` set to `content` (`None` removes it).
+fn with_part(bytes: &[u8], name: &str, content: Option<&[u8]>) -> Vec<u8> {
+    use std::io::Write;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("zip");
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).expect("entry");
+        let entry = f.name().to_string();
+        let mut data = Vec::new();
+        f.read_to_end(&mut data).expect("read");
+        if entry == name {
+            continue;
+        }
+        out.start_file(entry, opts).expect("start");
+        out.write_all(&data).expect("write");
+    }
+    if let Some(content) = content {
+        out.start_file(name, opts).expect("start");
+        out.write_all(content).expect("write");
+    }
+    out.finish().expect("finish").into_inner()
+}
+
+const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+
+#[test]
+fn document_variables_keep_their_entities_decoded() {
+    let mut doc = doc_with_prefix("A");
+    doc.settings.doc_vars.push(("MyVar".into(), "A & B".into()));
+    let bytes = save(&doc);
+    let settings = part(bytes.clone(), "word/settings.xml");
+    assert!(settings.contains("A &amp; B") && !settings.contains("&amp;amp;"), "{settings}");
+    let back = open(&bytes);
+    assert_eq!(back.settings.doc_vars, vec![("MyVar".to_string(), "A & B".to_string())]);
+    // Saved again, the value is escaped once, not again on top of the first time.
+    let again = part(save(&back), "word/settings.xml");
+    assert!(again.contains("A &amp; B") && !again.contains("&amp;amp;"), "{again}");
+}
+
+#[test]
+fn variables_the_file_holds_are_kept_as_written_and_an_unchanged_package_is_left_alone() {
+    // More variables than the model keeps, and one with an entity: none may change or go.
+    let mut vars: String = (0..MAX_DOC_VARS + 10).map(|i| format!(r#"<w:docVar w:name="V{i}" w:val="x &amp; y"/>"#)).collect();
+    vars.push_str(&format!(r#"<w:docVar w:name="{PAGE_NUM_PREFIX_DOCVAR}0" w:val="A"/>"#));
+    let settings = format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="{W}"><w:docVars>{vars}</w:docVars></w:settings>"#);
+    let base = with_part(&write(&doc_with_prefix("A")).expect("write"), "word/settings.xml", Some(settings.as_bytes()));
+    // The prefix is already there: nothing to change, so the package isn't rewritten.
+    let mut same = base.clone();
+    write_page_num_prefixes(&mut same, &open(&base)).expect("prefix write");
+    assert_eq!(same, base, "a save that changes no prefix leaves the variables untouched");
+    // A new prefix replaces only the reserved variable.
+    let mut changed = base.clone();
+    write_page_num_prefixes(&mut changed, &doc_with_prefix("B")).expect("prefix write");
+    let after = part(changed.clone(), "word/settings.xml");
+    for i in [0, MAX_DOC_VARS + 9] {
+        assert!(after.contains(&format!(r#"<w:docVar w:name="V{i}" w:val="x &amp; y"/>"#)), "V{i} kept as written");
+    }
+    assert!(after.contains(r#"w:val="B""#) && !after.contains(r#"w:val="A""#), "{}", &after[after.len().saturating_sub(300)..]);
+}
+
+#[test]
+fn a_commented_out_variables_block_is_not_the_one_rewritten() {
+    let settings = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="{W}"><!-- <w:docVars/> --><w:docVars><w:docVar w:name="Keep" w:val="1"/></w:docVars></w:settings>"#
+    );
+    let mut bytes = with_part(&write(&Document::new()).expect("write"), "word/settings.xml", Some(settings.as_bytes()));
+    write_page_num_prefixes(&mut bytes, &doc_with_prefix("A")).expect("prefix write");
+    let after = part(bytes.clone(), "word/settings.xml");
+    assert!(after.contains("<!-- <w:docVars/> -->"), "the comment is left as it was: {after}");
+    assert_eq!(sect(&open(&bytes)).page_num_prefix.as_deref(), Some("A"), "the real block holds the prefix: {after}");
+}
+
+#[test]
+fn a_new_variables_block_binds_its_namespace() {
+    // A default namespace and no `w:` prefix on the root.
+    let settings = format!(r#"<?xml version="1.0" encoding="UTF-8"?><settings xmlns="{W}"><zoom percent="100"/></settings>"#);
+    let mut bytes = with_part(&write(&Document::new()).expect("write"), "word/settings.xml", Some(settings.as_bytes()));
+    write_page_num_prefixes(&mut bytes, &doc_with_prefix("A")).expect("prefix write");
+    let after = part(bytes.clone(), "word/settings.xml");
+    let mut r = quick_xml::NsReader::from_str(&after);
+    let mut vars = 0;
+    loop {
+        match r.read_resolved_event() {
+            Ok((quick_xml::name::ResolveResult::Bound(ns), Event::Start(e) | Event::Empty(e))) if e.local_name().as_ref() == b"docVar" => {
+                assert_eq!(ns.as_ref(), W.as_bytes());
+                let e = e.into_owned();
+                for a in e.attributes().flatten() {
+                    let bound = matches!(r.resolver_mut().resolve_attribute(a.key).0, quick_xml::name::ResolveResult::Bound(_));
+                    assert!(bound, "{after}");
+                }
+                vars += 1;
+            }
+            Ok((quick_xml::name::ResolveResult::Unknown(p), _)) => panic!("unbound prefix {p:?}: {after}"),
+            Ok((_, Event::Eof)) => break,
+            Err(e) => panic!("{e}: {after}"),
+            _ => {}
+        }
+    }
+    assert_eq!(vars, 1, "{after}");
+    assert_eq!(sect(&open(&bytes)).page_num_prefix.as_deref(), Some("A"));
+}
+
+#[test]
+fn a_settings_part_the_hook_adds_is_related_and_typed() {
+    let bytes = with_part(&write(&Document::new()).expect("write"), "word/settings.xml", None);
+    let rels = part(bytes.clone(), "word/_rels/document.xml.rels");
+    let rels = rels.replace("relationships/settings\"", "relationships/removed\"");
+    let mut bytes = with_part(&bytes, "word/_rels/document.xml.rels", Some(rels.as_bytes()));
+    let types = part(bytes.clone(), "[Content_Types].xml").replace("/word/settings.xml", "/word/removed.xml");
+    bytes = with_part(&bytes, "[Content_Types].xml", Some(types.as_bytes()));
+    write_page_num_prefixes(&mut bytes, &doc_with_prefix("A")).expect("prefix write");
+    let rels = part(bytes.clone(), "word/_rels/document.xml.rels");
+    assert!(rels.contains("relationships/settings\"") && rels.contains("Target=\"settings.xml\""), "{rels}");
+    let types = part(bytes.clone(), "[Content_Types].xml");
+    assert!(types.contains("PartName=\"/word/settings.xml\""), "{types}");
+    assert_eq!(sect(&open(&bytes)).page_num_prefix.as_deref(), Some("A"));
+}
+
+#[test]
+fn a_utf16_settings_part_opens_and_stays_utf16() {
+    let settings = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?><w:settings xmlns:w="{W}"><w:docVars><w:docVar w:name="{PAGE_NUM_PREFIX_DOCVAR}0" w:val="A"/></w:docVars></w:settings>"#
+    );
+    let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(settings.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    let mut bytes = with_part(&save(&doc_with_prefix("A")), "word/settings.xml", Some(&utf16));
+    let mut doc = read(&bytes).expect("read");
+    apply_page_num_prefixes(&mut doc, &bytes).expect("a UTF-16 settings part opens");
+    assert_eq!(sect(&doc).page_num_prefix.as_deref(), Some("A"));
+    write_page_num_prefixes(&mut bytes, &doc_with_prefix("B")).expect("prefix write");
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.clone())).expect("zip");
+    let mut raw = Vec::new();
+    zip.by_name("word/settings.xml").expect("settings").read_to_end(&mut raw).expect("read");
+    assert!(raw.starts_with(&[0xFF, 0xFE]), "still UTF-16, as its declaration says");
+    assert_eq!(sect(&open(&bytes)).page_num_prefix.as_deref(), Some("B"));
+}

@@ -68,14 +68,27 @@ fn page_number_paragraph(style: &str, align: Align, x_of_y: bool, prefix: &str) 
     Ok(para)
 }
 
-/// Record an asked-for prefix on the selected section(s); an empty one clears it.
-fn set_page_num_prefix(s: &mut Session, prefix: Option<&str>) -> Result<(), CmdError> {
-    if let Some(pfx) = prefix {
-        crate::cmd::page::with_sect(s, |sect| {
-            sect.page_num_prefix = if pfx.is_empty() { None } else { Some(pfx.to_string()) };
-        })?;
+/// Record an asked-for prefix on every section that shows header or footer part `id`, its own
+/// or inherited from an earlier section: the number they all show changed, so the prefix their
+/// contents entries name changes with it. An empty prefix clears it.
+fn set_page_num_prefix(s: &mut Session, id: u32, header: bool, prefix: Option<&str>) {
+    let Some(pfx) = prefix else { return };
+    let mut shown = [None, None, None];
+    let mut ends = Vec::new();
+    for (end, sect) in s.doc.sections() {
+        let set = if header { &sect.headers } else { &sect.footers };
+        for (slot, own) in shown.iter_mut().zip([set.first, set.even, set.default]) {
+            if own.is_some() {
+                *slot = own;
+            }
+        }
+        if shown.contains(&Some(id)) {
+            ends.push(end);
+        }
     }
-    Ok(())
+    for end in ends {
+        s.doc.section_mut(end).page_num_prefix = if pfx.is_empty() { None } else { Some(pfx.to_string()) };
+    }
 }
 
 // Only cached display text is transferable; instructions, flags and formatting remain part of ownership.
@@ -100,12 +113,18 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
     };
     let x_of_y = p::str(v, "format").is_some_and(|f| f.contains("of"));
     let prefix_param = p::str(v, "prefix");
-    let prefix = prefix_param.unwrap_or("");
-    if prefix.chars().count() > 16 {
+    if prefix_param.is_some_and(|p| p.chars().count() > 16) {
         return Err(CmdError::Params("`prefix` is at most 16 characters".into()));
     }
     let field = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
     if position == "current" {
+        // A prefix belongs to a section's header or footer number, which its contents entries
+        // name too: a number at the caret has none to keep.
+        if prefix_param.is_some_and(|p| !p.is_empty()) {
+            return Err(CmdError::Params(
+                "`prefix` goes with a header or footer page number (`position` \"top\" or \"bottom\"), not the current position".into(),
+            ));
+        }
         let props = s.typing_props();
         let at = delete_selection(s)?;
         let end = s.doc.insert_object(&at, field, &props)?;
@@ -116,9 +135,11 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
     let id = shown_or_create_hf_part(s, header);
     let story = StoryRef::Part(id);
     let style = if header { "Header" } else { "Footer" };
-    let mut para = page_number_paragraph(style, align, x_of_y, prefix)?;
-    // A generated number may already carry the section's prefix (or the one asked for now).
+    // A generated number may already carry the section's prefix (or the one asked for now). Left
+    // out, the prefix stays the section's; an empty one clears it.
     let current_prefix = crate::cmd::page::sect(s).page_num_prefix.unwrap_or_default();
+    let prefix = prefix_param.unwrap_or(current_prefix.as_str());
+    let mut para = page_number_paragraph(style, align, x_of_y, prefix)?;
     let prefixes: BTreeSet<&str> = ["", current_prefix.as_str(), prefix].into_iter().collect();
     // Replace only a top-level paragraph matching our generated structure. User text,
     // field switches/metadata and paragraph/run formatting must not be mistaken for a gallery number.
@@ -146,18 +167,19 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
         });
         // More than one PAGE makes ownership ambiguous, including in tables or anchored text
         // boxes. The traversal visits each story once so cycles cannot hang insertion.
-        if let Some((i, existing)) = generated
-            && !story_has_page_field(&s.doc, story, Some(i))
-        {
-            para.mark = existing.mark.clone();
-            copy_page_number_results(&mut para, existing);
-            let replacement = para_block(para);
-            if s.doc.story(story).and_then(|blocks| blocks.get(i)) != Some(&replacement) {
-                let block = s.doc.story_mut(story)?.get_mut(i).ok_or_else(|| CmdError::Failed("page-number paragraph is missing".into()))?;
-                *block = replacement;
-            }
+        // The prefix changes only with the number that shows it: a header or footer whose number
+        // isn't one this command made keeps both.
+        let Some((i, existing)) = generated.filter(|(i, _)| !story_has_page_field(&s.doc, story, Some(*i))) else {
+            return Ok(json!({"story": id, "replaced": false}));
+        };
+        para.mark = existing.mark.clone();
+        copy_page_number_results(&mut para, existing);
+        let replacement = para_block(para);
+        if s.doc.story(story).and_then(|blocks| blocks.get(i)) != Some(&replacement) {
+            let block = s.doc.story_mut(story)?.get_mut(i).ok_or_else(|| CmdError::Failed("page-number paragraph is missing".into()))?;
+            *block = replacement;
         }
-        set_page_num_prefix(s, prefix_param)?;
+        set_page_num_prefix(s, id, header, prefix_param);
         return Ok(json!({"story": id}));
     }
     let blocks = s.doc.story_mut(story)?;
@@ -174,7 +196,7 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     blocks.push(para_block(para));
-    set_page_num_prefix(s, prefix_param)?;
+    set_page_num_prefix(s, id, header, prefix_param);
     Ok(json!({"story": id}))
 }
 

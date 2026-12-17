@@ -120,9 +120,13 @@ impl Store {
         if !bad.is_empty() {
             return Err(LawError::invalid(&bad));
         }
-        let text = p.to_json().map_err(|e| LawError::Io(e.join("; ")))?;
+        // One identity for the map and the file: on a case-insensitive disk `ExampleCourt.json`
+        // and `examplecourt.json` are one file, so ids that differ only in case are one profile.
+        if let Some(other) = self.user.keys().find(|k| k.eq_ignore_ascii_case(&p.id) && **k != p.id) {
+            return Err(LawError::invalid(&[format!("`id` `{}` differs only in case from the profile `{other}`: give it another id", p.id)]));
+        }
         if let Some(path) = self.file(&p.id) {
-            write_file(&path, &text)?;
+            write_file(&path, &serialized(&p)?)?;
         }
         self.user.insert(p.id.clone(), p);
         Ok(())
@@ -131,8 +135,22 @@ impl Store {
     /// Mark a profile verified (a person's action outside automation). A bundled profile is copied
     /// to the user's folder first, so the person's approval is theirs and survives an update.
     pub fn approve(&mut self, id: &str) -> Result<Profile, LawError> {
+        self.approve_reviewed(id, None)
+    }
+
+    /// [`Store::approve`] bound to what the person reviewed: when `reviewed` is given, the stored
+    /// profile must still have exactly its rules (its verified flag aside), or nothing is approved.
+    pub fn approve_reviewed(&mut self, id: &str, reviewed: Option<&Profile>) -> Result<Profile, LawError> {
         wordcraft_engine::file_access::require_human("approving a court profile").map_err(LawError::HumanOnly)?;
         let Some(existing) = self.get(id) else { return Err(LawError::NotFound(id.to_string())) };
+        if let Some(reviewed) = reviewed {
+            let unverified = |p: &Profile| Profile { verified: false, ..p.clone() };
+            if unverified(existing) != unverified(reviewed) {
+                return Err(LawError::Failed(format!(
+                    "court profile `{id}` changed after it was opened for approval: review it again before approving"
+                )));
+            }
+        }
         let mut approved = existing.clone();
         approved.verified = true;
         self.insert(approved.clone())?;
@@ -151,8 +169,7 @@ impl Store {
         if !problems.is_empty() {
             return Err(LawError::invalid(&problems));
         }
-        let text = p.to_json().map_err(|e| LawError::Io(e.join("; ")))?;
-        write_file(path, &text)
+        write_file(path, &serialized(p)?)
     }
 
     /// Read `<dir>/*.json` into the store. A file that isn't a valid profile is skipped, not an
@@ -231,6 +248,25 @@ pub fn bundled() -> Vec<Profile> {
     .collect()
 }
 
+/// A profile's file text, within what [`read_file`] reads back ([`MAX_PROFILE_BYTES`]): indented
+/// for people to read when that fits, compact when only that fits. A profile too large either way
+/// is refused before anything is written, so a saved or exported profile always opens again.
+fn serialized(p: &Profile) -> Result<String, LawError> {
+    let fits = |t: &String| u64::try_from(t.len()).is_ok_and(|n| n <= MAX_PROFILE_BYTES);
+    let pretty = p.to_json().map_err(|e| LawError::Io(e.join("; ")))?;
+    if fits(&pretty) {
+        return Ok(pretty);
+    }
+    let compact = serde_json::to_string(p).map_err(|e| LawError::Io(e.to_string()))?;
+    if fits(&compact) {
+        return Ok(compact);
+    }
+    Err(LawError::invalid(&[format!(
+        "the profile is {} bytes as a file, past the {MAX_PROFILE_BYTES}-byte limit a profile file may be",
+        compact.len()
+    )]))
+}
+
 /// `path` as a string, or an error when it isn't UTF-8.
 fn path_str(path: &Path) -> Result<String, LawError> {
     path.to_str().map(str::to_string).ok_or_else(|| LawError::Io(format!("path is not UTF-8: {}", path.display())))
@@ -298,6 +334,49 @@ mod tests {
             assert!(p.verified, "{} ships verified", p.id);
             assert!(crate::profile::problems(p).is_empty(), "{}: {:?}", p.id, crate::profile::problems(p));
         }
+    }
+
+    fn scratch(what: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wordcraft-law-store-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// On a case-insensitive disk `ExampleCourt.json` and `examplecourt.json` are one file: ids
+    /// that differ only in case can't both be saved.
+    #[test]
+    fn ids_that_differ_only_in_case_are_refused() {
+        let dir = scratch("case");
+        let mut store = Store::new(Some(dir.clone()));
+        store.save(&mut profile("ExampleCourt")).expect("save");
+        let e = store.save(&mut profile("examplecourt")).expect_err("a case-only twin");
+        assert!(e.to_string().contains("case"), "{e}");
+        assert!(store.get("examplecourt").is_none());
+        assert_eq!(Store::new(Some(dir.clone())).list().iter().filter(|p| p.id.eq_ignore_ascii_case("examplecourt")).count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A profile within every schema limit but large as a file is saved so it opens again, or not
+    /// saved at all: never written past what the store reads back.
+    #[test]
+    fn a_saved_profile_always_opens_again() {
+        let dir = scratch("size");
+        let mut store = Store::new(Some(dir.clone()));
+        let mut p = profile("large");
+        let name = "N".repeat(48);
+        p.docs = (0..64)
+            .map(|d| {
+                let sections =
+                    (0..400).map(|i| crate::profile::SectionSpec { id: format!("s{i}"), name: name.clone(), ..Default::default() }).collect();
+                (format!("doc{d}"), DocSpec { source: "Rule 1".into(), sections, ..Default::default() })
+            })
+            .collect();
+        assert!(crate::profile::problems(&p).is_empty(), "{:?}", crate::profile::problems(&p).first());
+        assert!(p.to_json().map(|t| t.len() as u64 > MAX_PROFILE_BYTES).unwrap_or(false), "the indented file is past the limit");
+        if store.save(&mut p).is_ok() {
+            assert!(Store::new(Some(dir.clone())).get("large").is_some(), "saved, it opens again");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

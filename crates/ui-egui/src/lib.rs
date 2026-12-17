@@ -583,7 +583,7 @@ pub struct WordApp {
     addins_out: Vec<&'static str>,
     /// Files picked for an add-in while it was out (a host that answers at once): (add-in, tag,
     /// path), handed to it once it is back.
-    addin_picks: Vec<(&'static str, String, Option<String>)>,
+    addin_picks: Vec<(&'static str, String, Option<Vec<String>>)>,
     /// Desktop hosts that parent native panels by window submit one pick at a time.
     file_panel_queue: Option<file_dialogs::FilePanelQueue>,
     /// Whether the in-app file chooser is forced in place of the system one.

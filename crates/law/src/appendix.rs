@@ -88,11 +88,15 @@ fn write_skeleton(s: &mut Session, profile: &Profile, doc_type: &str) -> Result<
         spec.styles.first().map(|st| st.name.as_str()).filter(|n| !n.is_empty()).unwrap_or("Normal")
     };
     for sec in &spec.sections {
-        run(s, "text.insert", json!({"text": sec.name}))?;
-        if let Some(st) = &sec.style {
-            run(s, "para.style", json!({"style": st}))?;
+        // The contents section's heading is the table's own title, which `references.toc` writes:
+        // writing it here as well would show it twice.
+        if sec.id != "contents" {
+            run(s, "text.insert", json!({"text": sec.name}))?;
+            if let Some(st) = &sec.style {
+                run(s, "para.style", json!({"style": st}))?;
+            }
+            run(s, "text.insert", json!({"text": "\r"}))?;
         }
-        run(s, "text.insert", json!({"text": "\r"}))?;
         if sec.id == "contents" {
             let mut levels = json!({});
             for st in &spec.styles {

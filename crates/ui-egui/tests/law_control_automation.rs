@@ -69,3 +69,35 @@ fn control_channel_cannot_verify_court_profiles() {
     assert_eq!(imported["verified"], json!(false), "control import cannot grant verification");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Addressed to a document that isn't active (`doc`), a command still runs as automation: no
+/// path through the control channel approves a profile, while a person still can.
+#[test]
+fn approval_is_refused_for_the_active_and_a_background_document_alike() {
+    let ctx = egui::Context::default();
+    let mut app = law_app();
+    let id = "control-law-background-test";
+    execute_ok(
+        &mut app,
+        &ctx,
+        "law.profiles.create",
+        json!({
+            "schema": 1,
+            "id": id,
+            "name": "Background test court",
+            "jurisdiction": "Test",
+            "docs": {"brief": {"styles": [{"name": "Normal"}], "sections": [{"id": "cover", "name": "Cover"}], "source": "Test"}}
+        }),
+    );
+    let background = app.session.document_id();
+    execute_ok(&mut app, &ctx, "file.new", json!({}));
+    assert_ne!(app.session.document_id(), background, "two documents are open");
+    let e = execute_err(&mut app, &ctx, "law.profiles.approve", json!({"id": id}));
+    assert!(e.contains("outside automation"), "{e}");
+    let (req, _rx) = ControlRequest::new("engine.execute", json!({"command": "law.profiles.approve", "params": {"id": id}, "doc": background}));
+    let Reply::Done(v) = handle(&mut app, &ctx, &req) else { panic!("screenshot") };
+    assert_eq!(v["ok"], false, "a background document's command is automation too: {v}");
+    assert!(v["error"].as_str().unwrap_or("").contains("outside automation"), "{v}");
+    // A person, outside the control channel, still approves it.
+    app.session.run("law.profiles.approve", &json!({"id": id})).unwrap();
+}

@@ -14,6 +14,9 @@ use wordcraft_ui_egui::theme::{Tokens, semibold};
 
 use crate::Ctx;
 
+/// The file-pick tag of an Export: the profile it exports follows, so each request carries its own.
+const EXPORT_TAG: &str = "export:";
+
 /// Check kinds the profile schema and checks engine know.
 const CHECK_KINDS: &[&str] = &["wordLimit", "minFontSize", "minMargins", "minLineSpacing", "noHyperlinks", "textSearchablePdf", "requiredSections"];
 
@@ -24,12 +27,11 @@ pub struct LawUi {
     pub selected: Option<String>,
     /// Document type being edited for the selected profile.
     pub doc_type: String,
-    /// Waiting for the person to confirm approval.
-    pub confirm_approve: bool,
+    /// Waiting for the person to confirm approval: the profile as it was when they asked to
+    /// approve it. Approval is of exactly these rules; a profile changed meanwhile isn't approved.
+    pub confirm_approve: Option<Value>,
     /// Last validation message from `law.profiles.validate` (every problem, one block).
     pub validation: Option<String>,
-    /// Profile id a save dialog is exporting (`None` during import).
-    pub export_id: Option<String>,
     /// Section display names being edited (`profile_id` + section `id`).
     pub section_name_drafts: BTreeMap<String, String>,
     /// Check source text being edited (`profile_id` + document type + check index). Kept between
@@ -200,7 +202,13 @@ fn flush_drafts(app: &mut Ctx<'_>, profile_id: &str) -> bool {
             return false;
         }
     };
+    let stored = profile.clone();
     apply_drafts(app.law, profile_id, &mut profile);
+    // Typed and typed back: nothing to save, and saving would take the profile's approval away.
+    if profile == stored {
+        clear_drafts_for(app.law, profile_id);
+        return true;
+    }
     match save_profile(app, profile_id, profile) {
         Ok(_) => {
             clear_drafts_for(app.law, profile_id);
@@ -262,7 +270,7 @@ pub fn page(app: &mut Ctx<'_>, ui: &mut Ui) {
                         if commit_pending_drafts(app) {
                             app.law.selected = Some(id.to_string());
                             app.law.validation = None;
-                            app.law.confirm_approve = false;
+                            app.law.confirm_approve = None;
                             if let Ok(p) = app.run("law.profiles.get", json!({"id": id})) {
                                 reconcile_doc_type(app.law, &p);
                             }
@@ -282,8 +290,8 @@ pub fn page(app: &mut Ctx<'_>, ui: &mut Ui) {
                     if ui.button("Export…").clicked() && commit_pending_drafts(app) {
                         let profile_id = id.as_deref().unwrap_or("");
                         let name = format!("{}.json", profile_id);
-                        app.law.export_id = id.clone();
-                        app.addin_ask_file(MODULE, FileDialogRequest::Save { name, dir: None }, "export");
+                        // The profile rides with its own request: two windows' exports each write theirs.
+                        app.addin_ask_file(MODULE, FileDialogRequest::Save { name, dir: None }, &format!("{EXPORT_TAG}{profile_id}"));
                     }
                 });
             });
@@ -335,6 +343,7 @@ fn profile_editor(app: &mut Ctx<'_>, ui: &mut Ui, id: &str, list: &[Value]) {
         ui.label("This profile has no document types.");
         return;
     }
+    let mut switched = false;
     ui.horizontal(|ui| {
         ui.label("Document type:");
         // Switching document type is a navigation: commit every pending page draft first, so an
@@ -342,9 +351,15 @@ fn profile_editor(app: &mut Ctx<'_>, ui: &mut Ui, id: &str, list: &[Value]) {
         for d in &docs {
             if ui.selectable_label(app.law.doc_type == *d, d.as_str()).clicked() && app.law.doc_type != *d && commit_pending_drafts(app) {
                 app.law.doc_type = d.clone();
+                switched = true;
             }
         }
     });
+    // The drafts just saved changed the stored profile: the editors below draw, and save, from
+    // that, not from the copy read before the switch.
+    if switched {
+        reload_profile(app, id, &mut profile);
+    }
 
     let doc_key = app.law.doc_type.clone();
     let doc = profile["docs"].get(&doc_key).cloned().unwrap_or(Value::Null);
@@ -360,13 +375,16 @@ fn profile_editor(app: &mut Ctx<'_>, ui: &mut Ui, id: &str, list: &[Value]) {
 
     ui.add_space(8.0);
     if !verified {
-        approve_ui(app, ui, id);
+        approve_ui(app, ui, id, &profile);
     }
 }
 
-/// The Approve button and its confirmation, which saves pending drafts before approving.
-fn approve_ui(app: &mut Ctx<'_>, ui: &mut Ui, id: &str) {
-    if app.law.confirm_approve {
+/// The Approve button and its confirmation, which saves pending drafts before approving. The
+/// confirmation keeps the profile as the person saw it (`profile`, re-read once the drafts are
+/// saved), and approval is of exactly that: if anything changed it meanwhile, nothing is approved
+/// and the person is asked to review it again.
+fn approve_ui(app: &mut Ctx<'_>, ui: &mut Ui, id: &str, profile: &Value) {
+    if let Some(reviewed) = app.law.confirm_approve.clone() {
         ui.label("Approve this court profile? You are confirming that its rules match the court's requirements.");
         ui.horizontal(|ui| {
             if ui.button("Approve").clicked() {
@@ -375,21 +393,28 @@ fn approve_ui(app: &mut Ctx<'_>, ui: &mut Ui, id: &str) {
                 if !commit_pending_drafts(app) {
                     return;
                 }
-                match app.run("law.profiles.approve", json!({"id": id})) {
+                match app.run("law.profiles.approve", json!({"id": id, "expect": reviewed})) {
                     Ok(_) => {
-                        app.law.confirm_approve = false;
+                        app.law.confirm_approve = None;
                         app.law.validation = None;
                         app.status("Court profile approved.");
                     }
-                    Err(e) => app.status(e),
+                    Err(e) => {
+                        // Changed meanwhile: the person reviews it again before approving.
+                        app.law.confirm_approve = None;
+                        app.law.validation = Some(e.clone());
+                        app.status(e);
+                    }
                 }
             }
             if ui.button("Cancel").clicked() {
-                app.law.confirm_approve = false;
+                app.law.confirm_approve = None;
             }
         });
     } else if ui.button("Approve profile…").clicked() && commit_pending_drafts(app) {
-        app.law.confirm_approve = true;
+        let mut shown = profile.clone();
+        reload_profile(app, id, &mut shown);
+        app.law.confirm_approve = Some(shown);
     }
 }
 
@@ -472,6 +497,11 @@ fn required_section_ids(doc: &Value) -> Vec<String> {
 /// Add `section_id` to, or take it from, the document type's `requiredSections` check, adding the check when needed.
 fn set_section_required_in_profile(profile: &mut Value, doc_key: &str, section_id: &str, required: bool) {
     let doc = profile["docs"].get(doc_key).cloned().unwrap_or(Value::Null);
+    let order: Vec<String> = doc
+        .get("sections")
+        .and_then(Value::as_array)
+        .map(|s| s.iter().filter_map(|s| s["id"].as_str().map(String::from)).collect())
+        .unwrap_or_default();
     let checks = doc.get("checks").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut checks = checks;
     let mut found = false;
@@ -479,18 +509,22 @@ fn set_section_required_in_profile(profile: &mut Value, doc_key: &str, section_i
         if c.get("kind").and_then(Value::as_str) == Some("requiredSections") {
             found = true;
             let ids = c.get("ids").and_then(Value::as_array).cloned().unwrap_or_default();
-            let mut ids: Vec<Value> = ids;
-            let present = ids.iter().any(|v| v.as_str() == Some(section_id));
+            let mut ids: Vec<String> = ids.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            let present = ids.iter().any(|v| v == section_id);
             if required && !present {
-                ids.push(json!(section_id));
+                ids.push(section_id.to_string());
             } else if !required && present {
-                ids.retain(|v| v.as_str() != Some(section_id));
+                ids.retain(|v| v != section_id);
             }
+            // Filing order is the section list's, never the order the boxes were clicked in.
+            let ids = in_choice_order(ids, &order);
             if let Some(o) = c.as_object_mut() {
                 o.insert("ids".into(), json!(ids));
             }
         }
     }
+    // A rule left requiring nothing goes: the schema has no empty `requiredSections`.
+    checks.retain(|c| !(c.get("kind").and_then(Value::as_str) == Some("requiredSections") && c["ids"].as_array().is_some_and(Vec::is_empty)));
     if required && !found {
         checks.push(json!({
             "kind": "requiredSections",
@@ -555,6 +589,7 @@ fn styles_editor(app: &mut Ctx<'_>, ui: &mut Ui, profile_id: &str, doc_key: &str
                 let draft_key = style_font_draft_key(profile_id, doc_key, i);
                 let stored_font = st.pointer("/chr/font").and_then(Value::as_str).unwrap_or("").to_string();
                 let mut font = app.law.style_font_drafts.get(&draft_key).cloned().unwrap_or_else(|| stored_font.clone());
+                // Unset (0) stays unset until the person sets it: the control shows it, never saves it.
                 let mut size = st.pointer("/chr/size").and_then(Value::as_f64).unwrap_or(0.0) as f32;
                 ui.horizontal(|ui| {
                     let font_label = ui.label("Font:");
@@ -565,7 +600,10 @@ fn styles_editor(app: &mut Ctx<'_>, ui: &mut Ui, profile_id: &str, doc_key: &str
                         app.law.style_font_drafts.insert(draft_key.clone(), font.clone());
                     }
                     let value_label = ui.label("Size (pt):");
-                    let size_changed = ui.add(egui::DragValue::new(&mut size).speed(0.5).range(1.0..=4096.0)).labelled_by(value_label.id).changed();
+                    let size_changed = ui
+                        .add(egui::DragValue::new(&mut size).speed(0.5).range(1.0..=4096.0).clamp_existing_to_range(false))
+                        .labelled_by(value_label.id)
+                        .changed();
                     let font_dirty = font.trim() != stored_font.trim();
                     if (size_changed || (font_resp.lost_focus() && font_dirty))
                         && patch_style(app, profile_id, doc_key, profile, i, |s| {
@@ -586,14 +624,23 @@ fn styles_editor(app: &mut Ctx<'_>, ui: &mut Ui, profile_id: &str, doc_key: &str
                         app.law.style_font_drafts.remove(&draft_key);
                     }
                 });
+                // Spacing in lines is a multiple; exactly and at-least spacing is in points, edited as
+                // points under its own rule. Unset stays unset until the person sets it.
+                let rule = st.pointer("/para/lineSpacing/rule").and_then(Value::as_str).unwrap_or("multiple").to_string();
                 let mut spacing = st.pointer("/para/lineSpacing/value").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                let (caption, range, speed) =
+                    if rule == "multiple" { ("Line spacing (multiple):", 0.5..=4.0, 0.05) } else { ("Line spacing (pt):", 1.0..=1584.0, 0.5) };
                 ui.horizontal(|ui| {
-                    let value_label = ui.label("Line spacing (multiple):");
-                    if ui.add(egui::DragValue::new(&mut spacing).speed(0.05).range(0.5..=4.0)).labelled_by(value_label.id).changed() {
+                    let value_label = ui.label(caption);
+                    if ui
+                        .add(egui::DragValue::new(&mut spacing).speed(speed).range(range).clamp_existing_to_range(false))
+                        .labelled_by(value_label.id)
+                        .changed()
+                    {
                         patch_style(app, profile_id, doc_key, profile, i, |s| {
                             let para = s.entry("para").or_insert(json!({}));
                             if let Some(p) = para.as_object_mut() {
-                                p.insert("lineSpacing".into(), json!({"rule": "multiple", "value": spacing}));
+                                p.insert("lineSpacing".into(), json!({"rule": rule, "value": spacing}));
                             }
                         });
                     }
@@ -633,13 +680,24 @@ fn checks_editor(app: &mut Ctx<'_>, ui: &mut Ui, profile_id: &str, doc_key: &str
         return;
     }
 
+    // After a Remove, the rows below have shifted: they draw again next frame from the saved
+    // profile, so a widget still showing the old row can't edit the one now at its index.
+    let mut removed = false;
     for (i, ch) in checks.iter().enumerate() {
+        if removed {
+            break;
+        }
         let kind = ch["kind"].as_str().unwrap_or("");
         ui.group(|ui| {
             ui.horizontal(|ui| {
                 crate::caption(ui, "Kind:");
                 let mut selected_kind = kind.to_string();
-                let entries: Vec<Entry<String>> = CHECK_KINDS.iter().map(|k| Entry::new((*k).to_string(), (*k).to_string())).collect();
+                // A section rule needs a section to name: with none, it isn't offered.
+                let entries: Vec<Entry<String>> = CHECK_KINDS
+                    .iter()
+                    .filter(|k| **k != "requiredSections" || !section_ids.is_empty() || kind == "requiredSections")
+                    .map(|k| Entry::new((*k).to_string(), (*k).to_string()))
+                    .collect();
                 let picked = ui
                     .push_id(("law_check_kind", profile_id, doc_key, i), |ui| {
                         Select::new("Kind:".to_string(), Bind::given(selected_kind.clone()), &entries).show(ui).events.committed().cloned()
@@ -652,7 +710,7 @@ fn checks_editor(app: &mut Ctx<'_>, ui: &mut Ui, profile_id: &str, doc_key: &str
                     reload_profile(app, profile_id, profile);
                     let mut checks = current_checks(profile, doc_key);
                     if let Some(c) = checks.get_mut(i) {
-                        *c = default_check(&selected_kind, c);
+                        *c = default_check(&selected_kind, c, &section_ids);
                     }
                     save_doc(app, profile_id, doc_key, profile, json!({"checks": checks}));
                     return;
@@ -664,8 +722,12 @@ fn checks_editor(app: &mut Ctx<'_>, ui: &mut Ui, profile_id: &str, doc_key: &str
                         checks.remove(i);
                     }
                     save_doc(app, profile_id, doc_key, profile, json!({"checks": checks}));
+                    removed = true;
                 }
             });
+            if removed {
+                return;
+            }
 
             let kind = ch["kind"].as_str().unwrap_or("");
             match kind {
@@ -673,7 +735,11 @@ fn checks_editor(app: &mut Ctx<'_>, ui: &mut Ui, profile_id: &str, doc_key: &str
                     let mut limit = ch["limit"].as_u64().unwrap_or(0) as u32;
                     ui.horizontal(|ui| {
                         let value_label = ui.label("Word limit:");
-                        if ui.add(egui::DragValue::new(&mut limit).speed(100.0).range(1..=1_000_000)).labelled_by(value_label.id).changed() {
+                        if ui
+                            .add(egui::DragValue::new(&mut limit).speed(100.0).range(1..=10_000_000).clamp_existing_to_range(false))
+                            .labelled_by(value_label.id)
+                            .changed()
+                        {
                             patch_check(app, profile_id, doc_key, profile, i, json!({"limit": limit}));
                         }
                     });
@@ -696,7 +762,10 @@ fn checks_editor(app: &mut Ctx<'_>, ui: &mut Ui, profile_id: &str, doc_key: &str
                     let mut font = app.law.check_font_drafts.get(&font_key).cloned().unwrap_or_else(|| stored_font.clone());
                     ui.horizontal(|ui| {
                         let value_label = ui.label("Minimum (pt):");
-                        let pt_changed = ui.add(egui::DragValue::new(&mut pt).speed(0.5).range(1.0..=4096.0)).labelled_by(value_label.id).changed();
+                        let pt_changed = ui
+                            .add(egui::DragValue::new(&mut pt).speed(0.5).range(1.0..=4096.0).clamp_existing_to_range(false))
+                            .labelled_by(value_label.id)
+                            .changed();
                         let font_label = ui.label("Font:");
                         let font_resp = ui.text_edit_singleline(&mut font).labelled_by(font_label.id);
                         // Untrimmed draft until commit: trimming each keystroke drops the spaces.
@@ -718,7 +787,12 @@ fn checks_editor(app: &mut Ctx<'_>, ui: &mut Ui, profile_id: &str, doc_key: &str
                     let mut pt = ch["pt"].as_f64().unwrap_or(72.0) as f32;
                     ui.horizontal(|ui| {
                         let value_label = ui.label("Minimum margin (pt):");
-                        if ui.add(egui::DragValue::new(&mut pt).speed(1.0).range(1.0..=4096.0)).labelled_by(value_label.id).changed() {
+                        // 0 pt is a valid minimum; the schema's bounds are 0 to 1584 pt.
+                        if ui
+                            .add(egui::DragValue::new(&mut pt).speed(1.0).range(0.0..=1584.0).clamp_existing_to_range(false))
+                            .labelled_by(value_label.id)
+                            .changed()
+                        {
                             patch_check(app, profile_id, doc_key, profile, i, json!({"pt": pt}));
                         }
                     });
@@ -727,7 +801,11 @@ fn checks_editor(app: &mut Ctx<'_>, ui: &mut Ui, profile_id: &str, doc_key: &str
                     let mut spacing = ch["spacing"].as_f64().unwrap_or(1.5) as f32;
                     ui.horizontal(|ui| {
                         let value_label = ui.label("Minimum line spacing (multiple):");
-                        if ui.add(egui::DragValue::new(&mut spacing).speed(0.05).range(0.5..=4.0)).labelled_by(value_label.id).changed() {
+                        if ui
+                            .add(egui::DragValue::new(&mut spacing).speed(0.05).range(0.05..=132.0).clamp_existing_to_range(false))
+                            .labelled_by(value_label.id)
+                            .changed()
+                        {
                             patch_check(app, profile_id, doc_key, profile, i, json!({"spacing": spacing}));
                         }
                     });
@@ -767,8 +845,9 @@ fn checks_editor(app: &mut Ctx<'_>, ui: &mut Ui, profile_id: &str, doc_key: &str
     }
 }
 
-/// A new check of `kind` with starting values, keeping the source and effective date of the check it replaces.
-fn default_check(kind: &str, previous: &Value) -> Value {
+/// A new check of `kind` with starting values, keeping the source and effective date of the check
+/// it replaces. A section rule starts with the first section, so it can be saved at once.
+fn default_check(kind: &str, previous: &Value, section_ids: &[String]) -> Value {
     let source = previous.get("source").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("Edited in LawCraft settings");
     let effective = previous.get("effective").and_then(Value::as_str).unwrap_or("");
     match kind {
@@ -776,7 +855,9 @@ fn default_check(kind: &str, previous: &Value) -> Value {
         "minFontSize" => json!({"kind": kind, "pt": 13.0, "font": "Times New Roman", "source": source, "effective": effective}),
         "minMargins" => json!({"kind": kind, "pt": 72.0, "source": source, "effective": effective}),
         "minLineSpacing" => json!({"kind": kind, "spacing": 1.5, "exceptStyles": [], "source": source, "effective": effective}),
-        "requiredSections" => json!({"kind": kind, "ids": [], "source": source, "effective": effective}),
+        "requiredSections" => {
+            json!({"kind": kind, "ids": section_ids.first().into_iter().collect::<Vec<_>>(), "source": source, "effective": effective})
+        }
         "noHyperlinks" | "textSearchablePdf" => json!({"kind": kind, "source": source, "effective": effective}),
         _ => json!({"kind": kind, "source": source, "effective": effective}),
     }
@@ -845,9 +926,28 @@ fn check_id_list_editor(
         }
     });
     if changed {
+        // The list keeps the order the choices show, never the order the boxes were clicked in.
+        let next = in_choice_order(next, choices);
+        let is_section_rule = current_checks(profile, doc_key).get(index).and_then(|c| c["kind"].as_str()) == Some("requiredSections");
+        if is_section_rule && field == "ids" && next.is_empty() {
+            // The last required section cleared: the rule goes, as the schema has no empty one.
+            let mut checks = current_checks(profile, doc_key);
+            if index < checks.len() {
+                checks.remove(index);
+            }
+            save_doc(app, profile_id, doc_key, profile, json!({"checks": checks}));
+            return;
+        }
         let ids: Vec<Value> = next.iter().map(|s| json!(s)).collect();
         patch_check(app, profile_id, doc_key, profile, index, json!({field: ids}));
     }
+}
+
+/// `ids` in the order `choices` lists them; any the choices don't name keep their place after.
+fn in_choice_order(ids: Vec<String>, choices: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = choices.iter().filter(|c| ids.contains(c)).cloned().collect();
+    out.extend(ids.into_iter().filter(|id| !choices.contains(id)));
+    out
 }
 
 /// Merge `patch` into one document type of `profile` and save the profile; `false` when the save fails.
@@ -928,6 +1028,8 @@ pub(crate) fn finish_pick(app: &mut Ctx<'_>, tag: &str, picked: Option<String>) 
                     clear_drafts_for(app.law, id);
                     app.law.selected = Some(id.to_string());
                     app.law.validation = None;
+                    // A confirmation was for the profile shown before; this one hasn't been reviewed.
+                    app.law.confirm_approve = None;
                     if let Ok(p) = app.run("law.profiles.get", json!({"id": id})) {
                         reconcile_doc_type(app.law, &p);
                     }
@@ -936,13 +1038,12 @@ pub(crate) fn finish_pick(app: &mut Ctx<'_>, tag: &str, picked: Option<String>) 
             }
             r
         }
-        "export" => {
-            let Some(path) = picked else {
-                app.law.export_id = None;
-                return Ok(json!({"cancelled": true}));
-            };
-            let id = app.law.export_id.clone().ok_or_else(|| "no profile selected for export".to_string())?;
-            app.law.export_id = None;
+        tag if tag.starts_with(EXPORT_TAG) => {
+            let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+            let id = tag.strip_prefix(EXPORT_TAG).unwrap_or_default().to_string();
+            if id.is_empty() {
+                return Err("no profile selected for export".into());
+            }
             // Export is a navigation too: commit every pending page draft first.
             if !commit_pending_drafts(app) {
                 return Ok(json!({"cancelled": true, "reason": "pending edits could not be saved"}));

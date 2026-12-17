@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use wordcraft_doc::para::InlineObject;
 use wordcraft_doc::props::CharProps;
 use wordcraft_doc::{Block, Paragraph, Path, Pos, StoryRef};
-use wordcraft_engine::cmd::citations::{ENTRY_STYLE, ta_field};
+use wordcraft_engine::cmd::citations::{ENTRY_STYLE, switch_value, ta_field};
 use wordcraft_engine::{CmdError, Selection, Session, p};
 
 use crate::checks;
@@ -65,14 +65,20 @@ pub fn build(s: &mut Session, v: &Value) -> Result<Value, CmdError> {
         // table after the last one; then every table is brought up to date.
         // A table without `\c` (Word's own, or an older WordCraft's) lists every category, so
         // nothing is missing from it.
-        let lists_all = existing.iter().any(|instr| field_category(instr).is_none());
-        let have: Vec<u8> = existing.iter().filter_map(|instr| field_category(instr)).collect();
+        // A `\c` the build can't read names some category: it is not taken for every one.
+        let lists_all = existing.iter().any(|instr| field_category(instr) == TableCategory::All);
+        let have: Vec<u8> =
+            existing.iter().filter_map(|instr| if let TableCategory::One(c) = field_category(instr) { Some(c) } else { None }).collect();
         let missing: Vec<u8> = if lists_all { Vec::new() } else { used.iter().copied().filter(|c| !have.contains(c)).collect() };
         if !missing.is_empty()
             && let Some(at) = after_last_table(s)
         {
             insert_tables(s, at, &missing, passim)?;
         }
+        // The tables already there take this build's passim setting too, either way.
+        set_passim(s, passim);
+        // Part of this Build's one undo step, as the marks and new tables are.
+        s.join_next_undo();
         s.run("references.updateAuthorities", &json!({}))?;
         missing
     };
@@ -109,33 +115,82 @@ fn is_ta(o: &InlineObject) -> bool {
     matches!(o, InlineObject::Field { instr, .. } if instr.trim_start().starts_with("TA "))
 }
 
+/// The instruction of a table of authorities' field: a simple field, or the start of one whose
+/// result spans paragraphs (Word's, as a file opens).
+fn toa_instr(o: &InlineObject) -> Option<&str> {
+    match o {
+        InlineObject::Field { instr, .. } | InlineObject::FieldStart { instr, .. } if instr.trim_start().starts_with("TOA") => Some(instr),
+        _ => None,
+    }
+}
+
 /// The categories of the tables of authorities already in the body (empty: none yet).
 fn table_categories(s: &Session) -> Vec<String> {
     let mut out = Vec::new();
     for b in &s.doc.body {
         let Some(p) = b.as_para() else { continue };
-        for o in &p.objects {
-            if let InlineObject::Field { instr, .. } = o
-                && instr.trim_start().starts_with("TOA")
-            {
-                out.push(instr.trim().to_string());
-            }
-        }
+        out.extend(p.objects.iter().filter_map(toa_instr).map(|instr| instr.trim().to_string()));
     }
     out
 }
 
-/// The category a `TOA` field lists (`\c "2"` → 2).
-fn field_category(instr: &str) -> Option<u8> {
-    let rest = instr.split("\\c").nth(1)?;
-    rest.trim_start().trim_start_matches('"').chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
+/// What a `TOA` field lists, by its `\c` switch.
+#[derive(Debug, PartialEq, Eq)]
+enum TableCategory {
+    /// No `\c`: every category.
+    All,
+    /// `\c "2"` (or `\C 2`, as the engine reads it): one category.
+    One(u8),
+    /// A `\c` whose value isn't a category number: some category, not every one.
+    Unreadable,
+}
+
+/// The category a `TOA` field lists, read with the engine's switch rules (a switch's letter in
+/// either case, its value quoted or not).
+fn field_category(instr: &str) -> TableCategory {
+    match switch_value(instr, 'c') {
+        None => TableCategory::All,
+        Some(v) => v.trim().parse().map_or(TableCategory::Unreadable, TableCategory::One),
+    }
+}
+
+/// Give every table of authorities in the body the `\p` (passim) switch, or take it away.
+fn set_passim(s: &mut Session, passim: bool) {
+    let changed = |instr: &str| -> Option<String> {
+        if !instr.trim_start().starts_with("TOA") {
+            return None;
+        }
+        let has = instr.split_whitespace().any(|t| t.eq_ignore_ascii_case("\\p"));
+        match (passim, has) {
+            (true, false) => Some(format!("{} \\p", instr.trim_end())),
+            (false, true) => Some(instr.split_whitespace().filter(|t| !t.eq_ignore_ascii_case("\\p")).collect::<Vec<_>>().join(" ")),
+            _ => None,
+        }
+    };
+    for i in 0..s.doc.body.len() {
+        let wants = s.doc.body.get(i).and_then(|b| b.as_para()).is_some_and(|p| {
+            p.objects
+                .iter()
+                .any(|o| matches!(o, InlineObject::Field { instr, .. } | InlineObject::FieldStart { instr, .. } if changed(instr).is_some()))
+        });
+        if !wants {
+            continue;
+        }
+        let Ok(p) = s.doc.para_mut(StoryRef::Body, &Path::top(i)) else { continue };
+        for o in &mut p.objects {
+            if let InlineObject::Field { instr, .. } | InlineObject::FieldStart { instr, .. } = o
+                && let Some(next) = changed(instr)
+            {
+                *instr = next;
+            }
+        }
+        p.touch();
+    }
 }
 
 /// The top-level block just after the last table of authorities' entries.
 fn after_last_table(s: &Session) -> Option<usize> {
-    let last = s.doc.body.iter().rposition(|b| {
-        b.as_para().is_some_and(|p| p.objects.iter().any(|o| matches!(o, InlineObject::Field { instr, .. } if instr.trim_start().starts_with("TOA"))))
-    })?;
+    let last = s.doc.body.iter().rposition(|b| b.as_para().is_some_and(|p| p.objects.iter().any(|o| toa_instr(o).is_some())))?;
     let mut at = last + 1;
     while s.doc.body.get(at).and_then(|b| b.as_para()).is_some_and(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)) {
         at += 1;
@@ -152,6 +207,8 @@ fn insert_tables(s: &mut Session, at: usize, categories: &[u8], passim: bool) ->
     for c in categories {
         let title = CATEGORIES.iter().find(|(k, _)| k == c).map_or("Other Authorities", |(_, t)| t);
         s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(blank), off: 0 });
+        // Part of this Build's one undo step.
+        s.join_next_undo();
         s.run("references.tableOfAuthorities", &json!({"category": c, "passim": passim, "title": title}))?;
         // The list's heading took the blank's place; its entries follow it.
         blank += 1;

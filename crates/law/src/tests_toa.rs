@@ -209,3 +209,85 @@ fn a_named_profile_that_does_not_exist_is_refused() {
     assert!(e.to_string().contains("no-such-court-profile"), "{e}");
     assert!(fields(&s).is_empty(), "nothing was marked or inserted");
 }
+
+/// A Cases table whose category switch is written `\C` (as `fields.setCode` keeps it) lists only
+/// cases: Build still adds the Statutes table.
+#[test]
+fn an_uppercase_category_switch_still_names_its_category() {
+    let mut s = brief();
+    run(&mut s, "law.toa.build", json!({"pack": "missouri"}));
+    // Rewrite the Cases table's switch, and take the Statutes table away.
+    edit_fields(&mut s, |o| {
+        if let InlineObject::Field { instr, .. } = o
+            && instr.starts_with("TOA \\c \"1\"")
+        {
+            *instr = "TOA \\C 1 \\p".into();
+        }
+    });
+    let statutes = s
+        .doc
+        .body
+        .iter()
+        .position(|b| {
+            b.as_para()
+                .is_some_and(|p| p.objects.iter().any(|o| matches!(o, InlineObject::Field { instr, .. } if instr.starts_with("TOA \\c \"2\""))))
+        })
+        .expect("statutes table");
+    s.doc.remove_block(StoryRef::Body, &wordcraft_doc::Path::top(statutes)).expect("remove");
+    let r = run(&mut s, "law.toa.build", json!({"pack": "missouri"}));
+    assert_eq!(r["inserted"], json!([2]), "the Statutes table is missing, not covered: {r}");
+}
+
+#[test]
+fn rebuilding_applies_the_passim_setting_to_the_tables_already_there() {
+    let mut s = brief();
+    run(&mut s, "law.toa.build", json!({"pack": "missouri", "passim": true}));
+    assert!(fields(&s).iter().filter(|f| f.starts_with("TOA")).all(|f| f.contains("\\p")));
+    run(&mut s, "law.toa.build", json!({"pack": "missouri", "passim": false}));
+    assert!(fields(&s).iter().filter(|f| f.starts_with("TOA")).all(|f| !f.contains("\\p")), "{:?}", fields(&s));
+    run(&mut s, "law.toa.build", json!({"pack": "missouri", "passim": true}));
+    assert!(fields(&s).iter().filter(|f| f.starts_with("TOA")).all(|f| f.contains("\\p")), "{:?}", fields(&s));
+}
+
+#[test]
+fn one_undo_takes_back_a_whole_build() {
+    let mut s = brief();
+    let before = s.doc.plain_text(StoryRef::Body);
+    let marks_before = fields(&s).len();
+    run(&mut s, "law.toa.build", json!({"pack": "missouri"}));
+    assert!(fields(&s).len() > marks_before);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), before);
+    assert_eq!(fields(&s).len(), marks_before, "{:?}", fields(&s));
+}
+
+/// A table of authorities whose result spans paragraphs (a field start, as Word's opens) counts
+/// as the table for its category: Build doesn't add a second one.
+#[test]
+fn a_multi_paragraph_table_counts_as_its_category() {
+    let mut s = brief();
+    run(&mut s, "law.toa.build", json!({"pack": "missouri"}));
+    edit_fields(&mut s, |o| {
+        if let InlineObject::Field { instr, .. } = o
+            && instr.starts_with("TOA")
+        {
+            *o = InlineObject::FieldStart { instr: instr.clone(), locked: false, dirty: false };
+        }
+    });
+    let r = run(&mut s, "law.toa.build", json!({"pack": "missouri"}));
+    assert_eq!(r["inserted"], json!([]), "{r}");
+}
+
+/// Change the body's inline objects in place.
+fn edit_fields(s: &mut Session, mut f: impl FnMut(&mut InlineObject)) {
+    for i in 0..s.doc.body.len() {
+        if s.doc.body[i].as_para().is_none() {
+            continue;
+        }
+        let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).expect("paragraph");
+        for o in &mut p.objects {
+            f(o);
+        }
+        p.touch();
+    }
+}

@@ -13,7 +13,7 @@ use super::tests::{FEDERAL, MISSOURI, apply_session, err, law, run};
 
 fn findings(s: &mut Session, id: &str, doc_type: &str, for_export: bool) -> Vec<Value> {
     let r = run(s, "law.checks.run", json!({"id": id, "doc": doc_type, "forExport": for_export, "store": false}));
-    r["findings"].as_array().cloned().unwrap_or_default()
+    r["findings"].as_array().cloned().expect("`findings` is an array")
 }
 
 fn has_check(findings: &[Value], check_id: &str) -> bool {
@@ -831,7 +831,7 @@ fn export_checks_follow_the_active_document() {
     let export = |s: &mut Session, name: &str| -> Vec<Value> {
         let path = dir.join(name);
         let r = run(s, "file.exportPdf", json!({"path": path.to_string_lossy()}));
-        r["findings"].as_array().cloned().unwrap_or_default()
+        r["findings"].as_array().cloned().expect("`findings` is an array")
     };
     assert!(has_check(&export(&mut s, "first.pdf"), "noHyperlinks"), "the pleading exports with its checks");
 
@@ -867,4 +867,137 @@ fn export_checks_follow_the_active_document() {
     assert_eq!(other.documents().len(), 2, "opened beside the document in use");
     assert!(has_check(&export(&mut other, "opened.pdf"), "noHyperlinks"), "a pleading opened beside another exports with its checks");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A profile of two sections and the checks given, for the section-finding tests.
+fn two_section_profile(id: &str, sections: Value, checks: Value) -> Value {
+    let mut p = super::tests::profile_json(id);
+    p["docs"]["brief"]["sections"] = sections;
+    p["docs"]["brief"]["checks"] = checks;
+    p
+}
+
+/// Tracked deletions are no part of the filing: its word count leaves them out.
+#[test]
+fn the_word_count_leaves_out_tracked_deletions() {
+    let mut s = law();
+    let id = "test-checks-final-text";
+    let checks = json!([{"kind": "wordLimit", "limit": 2, "excludeSections": [], "source": "Test Rule"}]);
+    run(&mut s, "law.profiles.create", two_section_profile(id, json!([{"id": "cover", "name": "Cover"}]), checks));
+    let mut p = Paragraph::with_text("one two three", CharProps::default());
+    p.format(4, 8, &|c| c.del = Some(0)).expect("mark the deletion");
+    s.doc.body = vec![para_block(p)];
+    let f = findings(&mut s, id, "brief", false);
+    assert!(!has_check(&f, "wordLimit"), "two words remain: {f:?}");
+}
+
+/// Two sections found by one style need two headings in it: one heading can't be both.
+#[test]
+fn one_heading_does_not_satisfy_two_required_sections() {
+    let mut s = law();
+    let id = "test-checks-distinct";
+    let sections =
+        json!([{"id": "first", "name": "First", "matchStyle": "Heading 1"}, {"id": "second", "name": "Second", "matchStyle": "Heading 1"}]);
+    let checks = json!([{"kind": "requiredSections", "ids": ["first", "second"], "source": "Test Rule"}]);
+    let mut p = two_section_profile(id, sections, checks);
+    p["docs"]["brief"]["styles"] = json!([{"name": "Normal"}, {"name": "Heading 1"}]);
+    run(&mut s, "law.profiles.create", p);
+    run(&mut s, "text.insert", json!({"text": "Only heading"}));
+    run(&mut s, "para.style", json!({"style": "Heading 1"}));
+    assert!(has_check(&findings(&mut s, id, "brief", false), "requiredSections"), "the second section is missing");
+    run(&mut s, "text.insert", json!({"text": "\rSecond heading"}));
+    run(&mut s, "para.style", json!({"style": "Heading 1"}));
+    assert!(!has_check(&findings(&mut s, id, "brief", false), "requiredSections"));
+}
+
+/// A contents entry reading like a heading is not the heading.
+#[test]
+fn a_contents_entry_is_not_taken_for_a_section_heading() {
+    let mut s = law();
+    let id = "test-checks-toc-entry";
+    let sections = json!([{"id": "statement", "name": "Statement"}, {"id": "argument", "name": "Argument"}]);
+    let checks = json!([{"kind": "requiredSections", "ids": ["statement", "argument"], "source": "Test Rule"}]);
+    run(&mut s, "law.profiles.create", two_section_profile(id, sections, checks));
+    let entry = Paragraph::with_text("Argument", CharProps::default()).styled("TOC1");
+    s.doc.body = vec![
+        para_block(entry),
+        para_block(Paragraph::with_text("Statement", CharProps::default())),
+        para_block(Paragraph::with_text("Argument", CharProps::default())),
+    ];
+    let f = findings(&mut s, id, "brief", false);
+    assert!(!has_check(&f, "requiredSections"), "the real headings are in order: {f:?}");
+}
+
+/// Printing only the text page of a document whose second page is a scan checks the pages the
+/// job writes: no warning about a page that isn't in the PDF.
+#[test]
+fn print_to_pdf_checks_searchability_of_the_pages_it_writes() {
+    let mut s = law();
+    let id = "test-print-searchable";
+    let checks = json!([{"kind": "textSearchablePdf", "source": "Test Rule"}]);
+    run(&mut s, "law.profiles.create", two_section_profile(id, json!([{"id": "cover", "name": "Cover"}]), checks));
+    run(&mut s, "law.profiles.apply", json!({"id": id, "doc": "brief"}));
+    let media = s.doc.add_media(test_png(), "png");
+    let mut scan = Paragraph::with_text("", CharProps::default());
+    scan.props.page_break_before = Some(true);
+    scan.insert_object(
+        0,
+        InlineObject::Image {
+            media,
+            w: 300.0,
+            h: 400.0,
+            alt: String::new(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            ole: None,
+            fx: Default::default(),
+        },
+        &CharProps::default(),
+    )
+    .unwrap();
+    s.doc.body = vec![para_block(Paragraph::with_text("A page of real text.", CharProps::default())), para_block(scan)];
+    s.touch();
+    let dir = super::tests::temp_dir("print-searchable-pages");
+    let both = run(&mut s, "file.printPdf", json!({"path": dir.join("both.pdf").to_string_lossy()}));
+    assert!(
+        both["findings"].as_array().is_some_and(|f| f.iter().any(|x| x["checkId"] == "textSearchablePdf")),
+        "the scan page is in this job: {both}"
+    );
+    let first = run(&mut s, "file.printPdf", json!({"path": dir.join("first.pdf").to_string_lossy(), "pages": "1"}));
+    assert!(!first["findings"].as_array().is_some_and(|f| f.iter().any(|x| x["checkId"] == "textSearchablePdf")), "page 2 isn't printed: {first}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A document records the rules its profile had when applied: a later change to the profile is
+/// named in the checks, until the profile is applied again.
+#[test]
+fn checks_say_when_the_applied_profile_changed_since() {
+    let mut s = law();
+    let id = "test-profile-revision";
+    let checks = json!([{"kind": "noHyperlinks", "source": "Test Rule"}]);
+    run(&mut s, "law.profiles.create", two_section_profile(id, json!([{"id": "cover", "name": "Cover"}]), checks));
+    run(&mut s, "law.profiles.apply", json!({"id": id, "doc": "brief"}));
+    let run_checks = |s: &mut Session| run(s, "law.checks.run", json!({"store": false}))["findings"].as_array().cloned().expect("findings");
+    assert!(!has_check(&run_checks(&mut s), "profileChanged"));
+    run(&mut s, "law.profiles.update", json!({"id": id, "name": "Renamed rules"}));
+    assert!(has_check(&run_checks(&mut s), "profileChanged"), "the profile changed after it was applied");
+    run(&mut s, "law.profiles.apply", json!({"id": id, "doc": "brief"}));
+    assert!(!has_check(&run_checks(&mut s), "profileChanged"), "applied again, the document is up to date");
+}
+
+/// A first-page header kept while Different First Page is off isn't printed: its link is no
+/// part of the filing. With the option on, it is.
+#[test]
+fn links_count_only_in_headers_the_pages_show() {
+    let mut s = law();
+    let id = "test-links-shown";
+    let checks = json!([{"kind": "noHyperlinks", "source": "Test Rule"}]);
+    run(&mut s, "law.profiles.create", two_section_profile(id, json!([{"id": "cover", "name": "Cover"}]), checks));
+    let link = CharProps { link: Some("https://example.com/".into()), ..Default::default() };
+    let header = s.doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Linked", link))]);
+    s.doc.last_section.headers.first = Some(header);
+    s.doc.last_section.title_page = false;
+    assert!(!has_check(&findings(&mut s, id, "brief", false), "noHyperlinks"), "the header isn't shown");
+    s.doc.last_section.title_page = true;
+    assert!(has_check(&findings(&mut s, id, "brief", false), "noHyperlinks"), "the header is shown on page 1");
 }

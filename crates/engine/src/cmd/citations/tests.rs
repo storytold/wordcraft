@@ -1062,3 +1062,56 @@ fn update_fields_keeps_a_table_of_figures_pages_beside_a_table_of_contents() {
     s.run("references.updateFields", &json!({"all": true})).unwrap();
     assert_eq!(list_entries(&s), inserted);
 }
+
+/// A category given but not 1-16, a negative one too, is an error: it is never taken as left out
+/// (a default-category mark, a table of every category).
+#[test]
+fn a_negative_category_is_refused_not_ignored() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("text.insert", &json!({"text": "Roe v. Wade"})).unwrap();
+    let before = s.doc.clone();
+    for id in ["references.markCitation", "references.tableOfAuthorities"] {
+        let e = s.run(id, &json!({"entry": "Roe v. Wade", "category": -1})).unwrap_err();
+        assert!(e.to_string().contains("1-16"), "{id}: {e}");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), before.plain_text(StoryRef::Body), "{id} changed nothing");
+    }
+    s.run("references.markCitation", &json!({"entry": "Roe v. Wade"})).unwrap();
+}
+
+/// A table of authorities names the page a citation is on with the table in place: its entries
+/// can push a citation that ended page 1 onto page 2.
+#[test]
+fn a_table_of_authorities_names_the_page_its_own_entries_push_a_citation_onto() {
+    use crate::cmd::references::{page_at, page_formats, page_text};
+    for fillers in 20..50 {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("text.newParagraph", &json!({})).unwrap();
+        for _ in 0..fillers {
+            s.run("text.insert", &json!({"text": "Filler line."})).unwrap();
+            s.run("text.newParagraph", &json!({})).unwrap();
+        }
+        s.run("text.insert", &json!({"text": "Roe v. Wade"})).unwrap();
+        s.run("references.markCitation", &json!({"entry": "Roe v. Wade", "category": 1})).unwrap();
+        s.run("caret.docStart", &json!({})).unwrap();
+        s.run("references.tableOfAuthorities", &json!({"category": 1})).unwrap();
+        let text = s.doc.plain_text(StoryRef::Body);
+        let listed = text.lines().find_map(|l| l.strip_prefix("Roe v. Wade\t")).unwrap_or_else(|| panic!("{fillers}: no entry: {text}")).to_string();
+        let mark = s
+            .doc
+            .para_paths(StoryRef::Body)
+            .into_iter()
+            .find_map(|path| {
+                let p = s.doc.para(StoryRef::Body, &path)?;
+                let off = p
+                    .object_offsets()
+                    .into_iter()
+                    .find(|off| matches!(p.object_at(*off), Some(InlineObject::Field { instr, .. }) if instr.starts_with("TA ")))?;
+                Some(Pos { story: StoryRef::Body, path, off })
+            })
+            .expect("the mark");
+        let formats = page_formats(&s);
+        let layout = s.page_layout();
+        let (_, n, fmt) = page_at(&layout, &formats, &mark).expect("the mark's page");
+        assert_eq!(listed, page_text(n, fmt), "{fillers} filler paragraphs");
+    }
+}

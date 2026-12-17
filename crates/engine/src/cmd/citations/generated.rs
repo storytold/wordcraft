@@ -49,7 +49,7 @@ pub fn ta_field(entry: &str, category: Option<u8>) -> InlineObject {
 }
 
 /// The value of a field switch (`\c "4"` or `\c 4` → `4`), if the instruction has it.
-pub(super) fn switch_value(instr: &str, switch: char) -> Option<String> {
+pub fn switch_value(instr: &str, switch: char) -> Option<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
@@ -369,23 +369,46 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
         // The pages are read from the layout: one kept from before the entries went (a contents
         // table updated just before leaves one) has every caption that many blocks further on.
         s.touch();
-        let lines = entries_for(s, &kind);
+        let mut lines = entries_for(s, &kind);
         let width = crate::cmd::page::sect(s).text_width();
-        for (k, (text, hanging)) in lines.into_iter().enumerate() {
-            let mut para = Paragraph::with_text(&text, CharProps::default()).styled(ENTRY_STYLE);
-            if hanging {
-                para.props.indent_left = Some(36.0);
-                para.props.indent_first = Some(-36.0);
+        insert_entries(s, i, &lines, leader, width)?;
+        // The entries themselves move what follows them: a citation they push onto the next page
+        // is read again with them in place, until the pages they name stay put.
+        for _ in 0..MAX_PAGE_PASSES {
+            s.touch();
+            let measured = entries_for(s, &kind);
+            if measured == lines {
+                break;
             }
-            if text.contains('\t') {
-                para.props.tabs = Some(vec![TabStop { pos: width - 0.5, align: TabAlign::Right, leader }]);
+            while s.doc.body.get(i + 1).and_then(|b| b.as_para()).is_some_and(is_list_entry) {
+                s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
             }
-            s.doc.insert_block(StoryRef::Body, &Path::top(i + 1 + k), Block::Para(para))?;
+            insert_entries(s, i, &measured, leader, width)?;
+            lines = measured;
         }
         s.touch();
         i += 1;
     }
     s.touch();
+    Ok(())
+}
+
+/// How many times a list's pages are read again with its entries in place.
+const MAX_PAGE_PASSES: usize = 3;
+
+/// Insert a generated list's entry paragraphs after its heading at top-level block `i`.
+fn insert_entries(s: &mut Session, i: usize, lines: &[(String, bool)], leader: TabLeader, width: f32) -> Result<(), CmdError> {
+    for (k, (text, hanging)) in lines.iter().enumerate() {
+        let mut para = Paragraph::with_text(text, CharProps::default()).styled(ENTRY_STYLE);
+        if *hanging {
+            para.props.indent_left = Some(36.0);
+            para.props.indent_first = Some(-36.0);
+        }
+        if text.contains('\t') {
+            para.props.tabs = Some(vec![TabStop { pos: width - 0.5, align: TabAlign::Right, leader }]);
+        }
+        s.doc.insert_block(StoryRef::Body, &Path::top(i + 1 + k), Block::Para(para))?;
+    }
     Ok(())
 }
 

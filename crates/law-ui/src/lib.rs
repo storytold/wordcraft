@@ -100,9 +100,16 @@ impl AddIn for LawAddIn {
         pleading::open(&mut self.state, what);
     }
 
-    /// New Pleading run without parameters opens its window instead.
+    /// New Pleading run without parameters (none, or `{}`) opens its window instead. Anything
+    /// else given, an array or a number too, goes to the command, which says what is wrong with it.
     fn input_dialog(&self, id: &str, params: &Value) -> Option<&'static str> {
-        (id == "law.pleadings.new" && params.as_object().is_none_or(|p| p.is_empty())).then_some("newPleading")
+        (id == "law.pleadings.new" && (params.is_null() || params.as_object().is_some_and(serde_json::Map::is_empty))).then_some("newPleading")
+    }
+
+    /// The court profile and firm settings its options page reads and writes work with no
+    /// document open (the Start screen reaches File › Options); applying a profile doesn't.
+    fn works_without_document(&self, id: &str) -> bool {
+        (id.starts_with("law.profiles.") && id != "law.profiles.apply") || matches!(id, "law.firm.get" | "law.firm.set")
     }
 
     /// Draw the New Pleading window while it is open.

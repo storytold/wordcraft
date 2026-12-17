@@ -1,7 +1,7 @@
 //! Certificate of compliance: profile-driven text with a live word-count field.
 
 use serde_json::{Value, json};
-use wordcraft_doc::para::{InlineObject, OBJ};
+use wordcraft_doc::para::InlineObject;
 use wordcraft_doc::props::CharProps;
 use wordcraft_doc::{Block, Document, Paragraph, Path, StoryRef};
 use wordcraft_engine::{CmdError, Session};
@@ -47,7 +47,7 @@ pub fn insert_or_refresh(session: &mut Session, profile: &Profile, doc_type: &st
     // was given explicit `id`/`doc` on a document that had no profile applied. Field rebuilds and
     // the pre-export refresh read this document metadata, so the count can never go stale; this
     // also (re-)registers the pre-export refresh hook. Nothing is mutated before this point.
-    crate::checks::remember_applied(session, &profile.id, doc_type);
+    crate::checks::remember_bound(session, &profile.id, doc_type);
     refresh_wordcount_fields_for(session, Some(&profile.id), Some(doc_type)).map_err(|e| LawError::Failed(e.to_string()))?;
     // Count again now the certificate is in: a profile that counts its words reports the number
     // the document shows, not the one from before it was written.
@@ -243,12 +243,24 @@ fn write_certificate(
 ) -> Result<(), LawError> {
     let heading = sec.name.trim();
     let body_paths = session.doc.para_paths(StoryRef::Body);
-    let heading_i = find_heading_index(&session.doc, &body_paths, heading);
+    let heading_i = find_heading_index(&session.doc, &body_paths, sec);
     let cert_style = sec.style.as_deref().or(Some("Certificate"));
     let style_id = cert_style.and_then(|name| session.doc.styles.find(name).map(|s| s.id.clone()));
 
     let Some(hi) = heading_i else {
-        append_certificate(session, heading, style_id.as_deref(), template, values)?;
+        // A heading the section's rules find again: in its `matchStyle` when it has one.
+        let heading_style = match sec.match_style.as_deref() {
+            Some(name) => Some(
+                session
+                    .doc
+                    .styles
+                    .find(name)
+                    .map(|s| s.id.clone())
+                    .ok_or_else(|| LawError::Failed(format!("the `{name}` style the `{heading}` section is found by isn't in the document")))?,
+            ),
+            None => style_id.clone(),
+        };
+        append_certificate(session, heading, heading_style.as_deref(), style_id.as_deref(), template, values)?;
         return Ok(());
     };
     // A section heading inside a table cell has no top-level place to put the certificate: taking
@@ -265,7 +277,7 @@ fn write_certificate(
         if next_para_i < body_paths.len() { top_level_block_index(&body_paths[next_para_i]) } else { top_level_block_count(&session.doc) };
     // One replacement of the certificate's paragraphs: a tracked change while Track Changes is on,
     // so Reject All brings the old certificate back.
-    let blocks: Vec<Block> = paragraphs_from_template(template, values, style_id.as_deref()).into_iter().map(Block::Para).collect();
+    let blocks: Vec<Block> = paragraphs_from_template(template, values, style_id.as_deref())?.into_iter().map(Block::Para).collect();
     wordcraft_engine::cmd::replace_blocks(session, StoryRef::Body, heading_block + 1, next_block, blocks)
         .map_err(|e| LawError::Failed(e.to_string()))?;
     session.touch();
@@ -282,23 +294,31 @@ fn ensure_top_level_heading(paths: &[Path], index: usize, heading: &str) -> Resu
     )))
 }
 
-/// Add the certificate's heading and text at the end of the body.
-fn append_certificate(session: &mut Session, heading: &str, style_id: Option<&str>, template: &str, values: &TemplateValues) -> Result<(), LawError> {
+/// Add the certificate's heading (in `heading_style`) and text (in `style_id`) at the end of the body.
+fn append_certificate(
+    session: &mut Session,
+    heading: &str,
+    heading_style: Option<&str>,
+    style_id: Option<&str>,
+    template: &str,
+    values: &TemplateValues,
+) -> Result<(), LawError> {
     let at = top_level_block_count(&session.doc);
     let mut head = Paragraph::with_text(heading, CharProps::default());
-    if let Some(id) = style_id {
+    if let Some(id) = heading_style {
         head.props.style = Some(id.to_string());
     }
     // Added as a tracked insertion while Track Changes is on.
-    let blocks: Vec<Block> = std::iter::once(head).chain(paragraphs_from_template(template, values, style_id)).map(Block::Para).collect();
+    let blocks: Vec<Block> = std::iter::once(head).chain(paragraphs_from_template(template, values, style_id)?).map(Block::Para).collect();
     wordcraft_engine::cmd::replace_blocks(session, StoryRef::Body, at, at, blocks).map_err(|e| LawError::Failed(e.to_string()))?;
     session.touch();
     Ok(())
 }
 
-/// Where the paragraph whose text is `heading` sits among `paths`.
-fn find_heading_index(doc: &Document, paths: &[Path], heading: &str) -> Option<usize> {
-    paths.iter().position(|path| doc.para(StoryRef::Body, path).is_some_and(|p| p.plain_text().trim().eq_ignore_ascii_case(heading)))
+/// Where `sec`'s heading sits among `paths`, found by the profile's rules for it (its name, or its
+/// `matchStyle`), as the checks find it.
+fn find_heading_index(doc: &Document, paths: &[Path], sec: &crate::profile::SectionSpec) -> Option<usize> {
+    paths.iter().position(|path| doc.para(StoryRef::Body, path).is_some_and(|p| crate::checks::section_heading_matches(doc, p, sec)))
 }
 
 /// Where the certificate's text ends: the next profile section heading after it, else the end of the body.
@@ -310,9 +330,7 @@ fn next_section_index(doc: &Document, spec: &DocSpec, paths: &[Path], heading_i:
     // certificate: any profile section heading ends the certificate's block range.
     for (offset, path) in paths.iter().enumerate().skip(hi + 1) {
         let Some(para) = doc.para(StoryRef::Body, path) else { continue };
-        let text = para.plain_text();
-        let text = text.trim();
-        if spec.sections.iter().any(|s| text.eq_ignore_ascii_case(s.name.trim())) {
+        if spec.sections.iter().any(|s| crate::checks::section_heading_matches(doc, para, s)) {
             return offset;
         }
     }
@@ -320,7 +338,7 @@ fn next_section_index(doc: &Document, spec: &DocSpec, paths: &[Path], heading_i:
 }
 
 /// One paragraph per template line, placeholders filled in.
-fn paragraphs_from_template(template: &str, values: &TemplateValues, style_id: Option<&str>) -> Vec<Paragraph> {
+fn paragraphs_from_template(template: &str, values: &TemplateValues, style_id: Option<&str>) -> Result<Vec<Paragraph>, LawError> {
     template.split('\n').map(|line| build_paragraph(substitute_line(line, values), values.word_count, style_id)).collect()
 }
 
@@ -344,33 +362,35 @@ fn substitute_line(line: &str, values: &TemplateValues) -> String {
     s
 }
 
-/// A certificate paragraph whose `{wordCount}` placeholders become LAWWORDCOUNT fields.
-fn build_paragraph(text: String, word_count: u32, style_id: Option<&str>) -> Paragraph {
+/// A certificate paragraph whose `{wordCount}` placeholders become LAWWORDCOUNT fields. Each
+/// piece goes at the paragraph's end as it is after the last: text the paragraph can't hold (an
+/// object marker in the template) is left out by the insert, not counted toward where the next
+/// piece goes. A piece that can't go in fails the certificate rather than leave it cut short.
+pub(crate) fn build_paragraph(text: String, word_count: u32, style_id: Option<&str>) -> Result<Paragraph, LawError> {
+    let failed = |e: wordcraft_doc::DocError| LawError::Failed(format!("certificate text: {e}"));
     let mut para = Paragraph::new();
     if let Some(id) = style_id {
         para.props.style = Some(id.to_string());
     }
     let props = CharProps::default();
     let marker = "{wordCount}";
-    let mut off = 0usize;
     let mut rest = text.as_str();
     while let Some(i) = rest.find(marker) {
         let before = &rest[..i];
         if !before.is_empty() {
-            let _ = para.insert_text(off, before, &props);
-            off = off.saturating_add(before.len());
+            para.insert_text(para.len(), before, &props).map_err(failed)?;
         }
         let result = word_count.to_string();
-        let _ = para.insert_object(
-            off,
+        para.insert_object(
+            para.len(),
             InlineObject::Field { instr: FIELD_WORDCOUNT.into(), result, locked: false, dirty: false, code: false, form: String::new() },
             &props,
-        );
-        off = off.saturating_add(OBJ.len_utf8());
+        )
+        .map_err(failed)?;
         rest = &rest[i + marker.len()..];
     }
     if !rest.is_empty() {
-        let _ = para.insert_text(off, rest, &props);
+        para.insert_text(para.len(), rest, &props).map_err(failed)?;
     }
-    para
+    Ok(para)
 }

@@ -32,7 +32,7 @@ pub fn apply(s: &mut Session, p: &Profile, doc_type: &str) -> Result<Value, LawE
         page_numbers(s, pn, &mut applied)?;
     }
     let styles = styles(s, &spec.styles, &mut applied)?;
-    crate::checks::remember_applied(s, &p.id, doc_type);
+    crate::checks::remember_applied(s, &p, doc_type);
     Ok(json!({"profile": p.id, "doc": doc_type, "applied": applied, "styles": styles}))
 }
 
@@ -45,17 +45,40 @@ fn page(s: &mut Session, page: &PageSpec, applied: &mut Vec<String>) -> Result<(
         size["width"] = json!(w);
         size["height"] = json!(h);
     }
-    if !size.as_object().is_some_and(|o| o.is_empty()) {
-        run(s, "layout.size", size)?;
-        applied.push("layout.size".into());
-    }
     let mut margins = json!({});
     for (key, v) in [("top", page.top), ("bottom", page.bottom), ("left", page.left), ("right", page.right), ("gutter", page.gutter)] {
         if let Some(v) = v {
             margins[key] = json!(v);
         }
     }
-    if !margins.as_object().is_some_and(|o| o.is_empty()) {
+    let new_size = !size.as_object().is_some_and(|o| o.is_empty());
+    let new_margins = !margins.as_object().is_some_and(|o| o.is_empty());
+    // The size and margins are one page setup: each command checks itself against the page as it
+    // stands, so neither may meet the other's old value. With both, the margins first shrink to the
+    // smaller of old and new on each side (they fit the old page, being no larger than what it has,
+    // and the new page, being no larger than what the profile gives it); the size changes; then
+    // the profile's margins go in.
+    if new_size && new_margins {
+        let old = wordcraft_engine::cmd::page::sect(s);
+        let mut smaller = json!({});
+        for (key, old_v) in [
+            ("top", old.margin_top.abs()),
+            ("bottom", old.margin_bottom.abs()),
+            ("left", old.margin_left),
+            ("right", old.margin_right),
+            ("gutter", old.gutter),
+        ] {
+            if let Some(v) = margins.get(key).and_then(Value::as_f64) {
+                smaller[key] = json!((v as f32).min(old_v));
+            }
+        }
+        run(s, "layout.margins", smaller)?;
+    }
+    if new_size {
+        run(s, "layout.size", size)?;
+        applied.push("layout.size".into());
+    }
+    if new_margins {
         run(s, "layout.margins", margins)?;
         applied.push("layout.margins".into());
     }

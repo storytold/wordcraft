@@ -49,7 +49,9 @@ pub struct FieldCtx {
 }
 
 /// Bookmark name → the number and number format of the page it starts on.
-pub type BookmarkPages = HashMap<String, (u32, NumFormat)>;
+/// Each bookmark's page: its number, its number format and its section's page-number prefix
+/// (`"A"` for an appendix's "A1"; empty for none), which a `PAGEREF` shows as part of the number.
+pub type BookmarkPages = HashMap<String, (u32, NumFormat, String)>;
 
 /// A footnote's or endnote's number, as its section's options give it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -305,7 +307,7 @@ pub fn field_text_on(instr: &str, result: &str, ctx: &FieldCtx, page: u32) -> (S
         "SECTIONPAGES" => (field_number(instr, fmt.unwrap_or(NumFormat::Decimal), ctx.section_pages), true),
         "SECTION" => (field_number(instr, fmt.unwrap_or(NumFormat::Decimal), ctx.section), true),
         "PAGEREF" => match pageref_page(instr, ctx) {
-            Some((n, page_format)) => (field_number(instr, fmt.unwrap_or(page_format), n), true),
+            Some((n, page_format, prefix)) => (format!("{prefix}{}", field_number(instr, fmt.unwrap_or(page_format), n)), true),
             // Printed or exported, a reference to a bookmark the document lacks shows Word's
             // error (measured in Word for Windows).
             None if ctx.output
@@ -365,12 +367,12 @@ fn pageref_target(instr: &str) -> Option<&str> {
 
 /// The page a `PAGEREF` field's bookmark starts on, when known (see
 /// [`FieldCtx::bookmark_pages`]) and the field shows its number (`\p` shows "above" or "below").
-fn pageref_page(instr: &str, ctx: &FieldCtx) -> Option<(u32, NumFormat)> {
+fn pageref_page(instr: &str, ctx: &FieldCtx) -> Option<(u32, NumFormat, String)> {
     let target = pageref_target(instr)?;
     if has_switch(instr, 'p') {
         return None;
     }
-    ctx.bookmark_pages.get(target).copied()
+    ctx.bookmark_pages.get(target).cloned()
 }
 
 /// Whether `instr` has the one-letter switch `\sw`, also run together with another (`\p\h`).
@@ -519,9 +521,10 @@ mod tests {
     fn page_references_show_their_bookmarks_page() {
         crate::test_fonts();
         let pages = HashMap::from([
-            ("End_1".to_string(), (3, NumFormat::Decimal)),
-            ("Intro".to_string(), (4, NumFormat::LowerRoman)),
-            ("Chapter One".to_string(), (7, NumFormat::Decimal)),
+            ("End_1".to_string(), (3, NumFormat::Decimal, String::new())),
+            ("Intro".to_string(), (4, NumFormat::LowerRoman, String::new())),
+            ("Chapter One".to_string(), (7, NumFormat::Decimal, String::new())),
+            ("Appendix".to_string(), (2, NumFormat::Decimal, "A".to_string())),
         ]);
         let ctx = FieldCtx { bookmark_pages: Arc::new(pages), bookmarks_key: 1, ..Default::default() };
         assert_eq!(field_text("PAGEREF End_1 \\* Arabic \\* MERGEFORMAT", "9", &ctx), ("3".into(), true));
@@ -530,6 +533,8 @@ mod tests {
         // The page's own format, unless a switch says otherwise.
         assert_eq!(field_text("PAGEREF Intro", "9", &ctx).0, "iv");
         assert_eq!(field_text("PAGEREF Intro \\* Arabic", "9", &ctx).0, "4");
+        // A section's page-number prefix is part of the number the reference shows.
+        assert_eq!(field_text("PAGEREF Appendix \\h", "A9", &ctx).0, "A2");
         assert_eq!(field_text("PAGEREF \"End_1\"", "9", &ctx).0, "3");
         assert_eq!(field_text("PAGEREF \"Chapter One\" \\h", "9", &ctx).0, "7");
         assert_eq!(field_text("PAGEREF \"Chapter One\"\\h", "9", &ctx).0, "7");

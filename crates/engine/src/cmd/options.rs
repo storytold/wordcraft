@@ -261,12 +261,17 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
     if !add.is_empty() || !remove.is_empty() {
         s.persist_user_dictionary(&remove);
     }
+    let modules_before = s.prefs.modules.clone();
     for (id, on) in module_values {
         if on {
             s.prefs.modules.insert(id, true);
         } else {
             s.prefs.modules.remove(&id);
         }
+    }
+    // The setting changed: the host installs or removes the modules' commands and proofing now.
+    if s.prefs.modules != modules_before {
+        crate::hooks::run_on_modules_changed(s);
     }
     if setting {
         // Marks, hidden text and proofing change what is laid out.

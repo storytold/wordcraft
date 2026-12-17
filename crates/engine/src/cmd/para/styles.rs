@@ -443,6 +443,13 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     let para: Option<ParaProps> = v.get("para").map(|c| deserialize_strict("para", c)).transpose()?;
     let next = p::str(v, "next").map(str::to_string);
     let based_on = p::str(v, "basedOn").map(|b| style_id(s, b)).transpose()?;
+    // A style can't be based on itself or on a style based on it (as in `table.modifyStyle`):
+    // the loop would cut off what it inherits.
+    if let Some(b) = &based_on
+        && s.doc.styles.chain(b).iter().any(|x| x.id == id)
+    {
+        return Err(CmdError::Params("a style can't be based on itself or on a style based on it".into()));
+    }
     let name = p::str(v, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     // A new name can't be another style's, nor, for a table style, Normal Table's (as in
     // `table.modifyStyle`).
@@ -456,8 +463,18 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     }
     // The space before/after given in points wins over the style's spacing in lines, its own or
     // inherited, unless the lines are given too: as for a paragraph, `w:beforeLines="0"`.
+    // Read against the base the style is getting, when this call changes it.
     let cancel = para.as_ref().map(|pp| {
-        let inherited = s.doc.styles.para_style_props(&id).0;
+        let inherited = match &based_on {
+            Some(b) => {
+                let mut proposed = (*s.doc.styles).clone();
+                if let Some(st) = proposed.get_mut(&id) {
+                    st.based_on = Some(b.clone());
+                }
+                proposed.para_style_props(&id).0
+            }
+            None => s.doc.styles.para_style_props(&id).0,
+        };
         let points_only = |pt: Option<f32>, lines: Option<f32>, have: Option<f32>| pt.is_some() && lines.is_none() && have.is_some_and(|l| l != 0.0);
         (
             points_only(pp.space_before, pp.space_before_lines, inherited.space_before_lines),
@@ -493,6 +510,8 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
         );
     }
     if let Some(b) = based_on {
+        // A style that takes its list from its base takes the new base's.
+        numbering_changed |= st.based_on.as_deref() != Some(b.as_str());
         st.based_on = Some(b);
     }
     if let Some((before, after)) = cancel {
