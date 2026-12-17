@@ -52,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("caret.pageUp", "Page Up", "Navigation", |s, v| page(s, v, -1)).key("PageUp").params(EXTEND).pure(),
         CommandSpec::new("caret.pageDown", "Page Down", "Navigation", |s, v| page(s, v, 1)).key("PageDown").params(EXTEND).pure(),
         CommandSpec::new("caret.set", "Set Caret", "Navigation", set)
-            .params(r#"{"pos": Pos, "extend"?: bool} | {"page": n, "x": pt, "y": pt}"#)
+            .params(r#"{"pos": Pos, "extend"?: bool, "dragAnchor"?: Pos, "wholeWords"?: bool} | {"page": n, "x": pt, "y": pt}. When extending, dragAnchor restores the original press and wholeWords expands partial words at both ends."#)
             .pure(),
         CommandSpec::new("select.all", "Select All", "Home › Editing › Select", select_all)
             .key("Mod+A")
@@ -506,6 +506,16 @@ fn page_step(s: &Session, at: &Pos) -> f32 {
     if body.is_finite() { body.max(72.0) } else { 72.0 }
 }
 
+/// Expand only a cut through a word. Leave punctuation, whitespace and an exact edge where
+/// the pointer put them, including the spaces a double-click would normally take.
+fn word_edge(s: &Session, pos: &Pos, start: bool) -> usize {
+    let Some(p) = s.doc.para_at(pos) else { return pos.off };
+    let (a, b) = p.word_at(pos.off);
+    let Some(word) = p.text.get(a..b) else { return pos.off };
+    let end = a + word.trim_end().len();
+    if a < pos.off && pos.off < end { if start { a } else { end } } else { pos.off }
+}
+
 fn set(s: &mut Session, v: &Value) -> CmdResult {
     let ext = extend(v);
     let to = if let Some(pv) = v.get("pos") {
@@ -519,7 +529,25 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
     } else {
         return Err(CmdError::Params("`pos` or `page`/`x`/`y` required".into()));
     };
-    let to = s.doc.clamp(&to);
+    let mut to = s.doc.clamp(&to);
+    if ext {
+        let mut anchor = match v.get("dragAnchor") {
+            Some(raw) => s.doc.clamp(&parse_pos(raw).ok_or_else(|| CmdError::Params("bad `dragAnchor`".into()))?),
+            None => s.sel.anchor.clone(),
+        };
+        if anchor.story != to.story && v.get("dragAnchor").is_some() {
+            return Err(CmdError::Params("drag endpoints must be in the same story".into()));
+        }
+        if anchor != to && anchor.story == to.story && p::bool(v, "wholeWords") == Some(true) {
+            let forward = anchor < to;
+            anchor.off = word_edge(s, &anchor, forward);
+            to.off = word_edge(s, &to, !forward);
+        }
+        if anchor != s.sel.anchor {
+            s.sel.anchor = anchor;
+            s.pending = None;
+        }
+    }
     s.goal_x = None;
     apply(s, to, ext);
     sel_result(s)

@@ -14,6 +14,35 @@ use super::story::{double_click_leaves, enters_header_footer, in_text_box, part_
 use super::{CanvasState, DocLayout, PartKind, Pos, Pos2, StoryRef, WordApp, json};
 use crate::objects::ObjectGesture;
 
+/// Keep the unsnapped endpoints so slowing down or reversing a drag always starts from the press.
+pub(super) struct MouseDrag {
+    anchor: Pos,
+    hit: Pos,
+    point: Pos2,
+    time: f64,
+    words: bool,
+}
+
+impl MouseDrag {
+    fn update(&mut self, pointer: &ToolPointer, hit: &Pos) -> bool {
+        // Screen points per second. Separate thresholds avoid flicker near the switch.
+        // Edge scrolling under a stationary mouse should keep the last mode.
+        let distance = pointer.pos.distance(self.point);
+        let dt = pointer.time - self.time;
+        if distance > 0.0 && dt > 0.0 {
+            let speed = f64::from(distance) / dt;
+            self.words = speed >= if self.words { 300.0 } else { 600.0 };
+        }
+        self.point = pointer.pos;
+        self.time = pointer.time;
+        if self.hit == *hit {
+            return false;
+        }
+        self.hit = hit.clone();
+        true
+    }
+}
+
 /// See [`CanvasState::unit_drag`].
 pub(super) struct UnitDrag {
     pub(super) unit: &'static str,
@@ -125,7 +154,7 @@ impl<'a> PageTextTool<'a> {
     }
 
     /// Grows the selection to where the dragging pointer is.
-    fn drag_select(&mut self, p: Pos2) {
+    fn drag_select(&mut self, p: Pos2, pointer: &ToolPointer) {
         let layout = self.layout.clone();
         let Some((page, x, y)) = page_of(self.body.pages, p) else { return };
         let story = self.app.session.sel.focus.story;
@@ -154,13 +183,20 @@ impl<'a> PageTextTool<'a> {
                 app.session.set_page_hint(page);
                 app.canvas.glide.restart(craft::platform::clock::monotonic_ms());
             }
-        } else if let Some(pos) = layout.hit(page, x, y, story)
-            && pos != app.session.sel_ends().focus
-        {
+        } else if let Some(pos) = layout.hit(page, x, y, story) {
             // Through the command, so from one table cell into another the drag takes whole cells
             // (Word); straight to the session, as the app's `run` would scroll on every frame.
-            let pj = serde_json::to_value(&pos).unwrap_or_default();
-            let _ = app.session.run("caret.set", &json!({"pos": pj, "extend": true}));
+            let params = if let Some(d) = app.canvas.mouse_drag.as_mut() {
+                if !d.update(pointer, &pos) {
+                    return;
+                }
+                json!({"pos": pos, "extend": true, "dragAnchor": d.anchor, "wholeWords": d.words})
+            } else if pos != app.session.sel_ends().focus {
+                json!({"pos": pos, "extend": true})
+            } else {
+                return;
+            };
+            let _ = app.session.run("caret.set", &params);
             app.session.set_page_hint(page);
             app.canvas.glide.restart(craft::platform::clock::monotonic_ms());
         }
@@ -223,6 +259,16 @@ impl CanvasTool for PageTextTool<'_> {
         let hf_zone = self.hf_zone(page, y);
         let hf_enter = enters_header_footer(self.app, story, hf_zone);
         handle_primary_press(self.app, &pp, mods, hf_zone, hf_enter);
+        if self.app.canvas.dragging
+            && self.app.canvas.unit_drag.is_none()
+            && clicks == 1
+            && mods.is_none()
+            && pointer.kind == craft::behavior::PointerKind::Mouse
+            && self.app.session.painter.is_none()
+        {
+            let anchor = self.app.session.sel.anchor.clone();
+            self.app.canvas.mouse_drag = Some(MouseDrag { hit: anchor.clone(), anchor, point: pointer.pos, time: pointer.time, words: false });
+        }
         // A press in the header or footer band keeps the gesture: its release decides a double-click there
         // (`handle_completed_click` enters the header or footer), and a tool that is done gets no release.
         if over_text || self.app.canvas.dragging || hf_zone.is_some() { ToolAction::Claimed } else { ToolAction::Done }
@@ -241,7 +287,7 @@ impl CanvasTool for PageTextTool<'_> {
         // Past the viewport's edge the pointer hits where it would be inside the view, so the host's
         // edge autoscroll keeps growing the selection under a stationary pointer (#688).
         let p = cx.rect.clamp(pointer.pos);
-        self.drag_select(p);
+        self.drag_select(p, pointer);
     }
 
     fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
@@ -249,26 +295,19 @@ impl CanvasTool for PageTextTool<'_> {
         if let Some(g) = self.app.canvas.object_gesture.take() {
             // `false`: a click on the text under a Behind Text object, finished as a text click below.
             if g.release(self.app, &layout, self.body, pointer, cx) {
-                self.app.canvas.dragging = false;
-                self.app.canvas.column_drag = None;
-                self.app.canvas.unit_drag = None;
+                self.app.canvas.cancel_text_drag();
                 return;
             }
         }
         if let Some((page, x, y, clicks)) = self.pointer_at(pointer.pos, pointer.clicks) {
             let story = self.app.session.sel.focus.story;
             let pp = PagePointer { layout: &layout, page, x, y, story, clicks };
-            let completed = handle_completed_click(self.app, &pp);
-            self.app.canvas.dragging = false;
-            self.app.canvas.column_drag = None;
-            self.app.canvas.unit_drag = None;
-            if completed {
+            if handle_completed_click(self.app, &pp) {
+                self.app.canvas.cancel_text_drag();
                 return;
             }
         }
-        self.app.canvas.dragging = false;
-        self.app.canvas.column_drag = None;
-        self.app.canvas.unit_drag = None;
+        self.app.canvas.cancel_text_drag();
         apply_format_painter(self.app);
     }
 
@@ -284,9 +323,7 @@ impl CanvasTool for PageTextTool<'_> {
         if let Some(g) = self.app.canvas.object_gesture.take() {
             g.cancel(self.app);
         }
-        self.app.canvas.dragging = false;
-        self.app.canvas.column_drag = None;
-        self.app.canvas.unit_drag = None;
+        self.app.canvas.cancel_text_drag();
     }
 
     fn paint(&self, draw: &Draw<'_>, _cx: &ToolContext<'_>) {
