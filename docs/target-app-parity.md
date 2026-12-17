@@ -264,6 +264,7 @@ can be used without committing Word output.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-05 | trivial | Pictures, shapes, text boxes: Picture Format › Border takes a colour and offers No Outline: the palette (theme colours, Standard Colors, Recent Colors, More Colors…) sets the border's colour, No Outline takes the border away, a colour keeps the border's width and a width keeps its colour (#9231); the border is still drawn into the picture's bitmap, so it is not written as a DOCX outline and, once a saved document is reopened, No Outline cannot take it away and a new colour cannot replace it |
 | 2026-11-12 | trivial | Equations: the Space that finishes any `\name` only replaces it, not only for n-ary operators, so `\sqrt x` builds √x and `16\sqrt(13)/13` a fraction with a radical (#4255); no percentage change |
 | 2026-11-11 | trivial | Stability row: merged security hardening bounds hostile input and per-item scans across importers, exporters, fonts, pictures and layout (Read Aloud citations, proofing runs and the decimal-tab look-ahead use binary search or one pass instead of a scan per item (#5335, #5344, #5343); see gaps.md); the open crash and freeze reports are unchanged; percentages unchanged |
 | 2026-10-15 | trivial | Complex scripts and right-to-left: Latin text with digits, hyphens, spaces and punctuation after a Persian or Arabic word reads as typed ("2-naphthol" no longer shows as "naphthol-2"), as in Word (#2150); no percentage change |
