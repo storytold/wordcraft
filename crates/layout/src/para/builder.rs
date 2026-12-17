@@ -645,16 +645,7 @@ impl<'a> Builder<'a> {
                 let g1 = self.glyphs.len() as u32;
                 let s = shape_text.get(gs..ge).unwrap_or("");
                 let ch = s.chars().next().unwrap_or(' ');
-                let kind = kind_override.unwrap_or(if ch == ' ' || ch == '\u{3000}' {
-                    ClKind::Space
-                } else if ch == SOFT_HYPHEN || matches!(ch, '\u{200B}' | '\u{2060}' | '\u{FEFF}') {
-                    // The zero-width space, word joiner and no-break mark are invisible and take no
-                    // room, whatever the font draws for them (Khmer OS Battambang has no glyph for
-                    // U+200B at all).
-                    ClKind::Marker
-                } else {
-                    ClKind::Text
-                });
+                let kind = kind_override.unwrap_or_else(|| cluster_kind(ch));
                 let adv = if kind == ClKind::Marker { 0.0 } else { adv + rc.spacing };
                 // What kerning added to a single-glyph text cluster's advance: its pair with the next glyph.
                 let kern = if kerned_ltr
@@ -912,6 +903,19 @@ impl<'a> Builder<'a> {
             kern: 0.0,
         });
         Some(k)
+    }
+}
+
+/// The kind of a shaped cluster whose first character is `ch`. The soft hyphen, zero-width space,
+/// word joiner and no-break mark are invisible and take no room, whatever the font draws for them
+/// (Khmer OS Battambang has no glyph for U+200B at all).
+fn cluster_kind(ch: char) -> ClKind {
+    if ch == ' ' || ch == '\u{3000}' {
+        ClKind::Space
+    } else if ch == SOFT_HYPHEN || matches!(ch, '\u{200B}' | '\u{2060}' | '\u{FEFF}') {
+        ClKind::Marker
+    } else {
+        ClKind::Text
     }
 }
 
