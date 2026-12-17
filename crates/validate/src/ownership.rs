@@ -1,6 +1,6 @@
 //! Explicit document scopes and the bounded part graph used by owner-local joins.
 use crate::{Package, Resolution, package};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// A normalized package identity; original entry names remain available for diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -49,7 +49,7 @@ pub(crate) enum Membership {
 pub(crate) fn owner_scopes(pkg: &Package) -> Vec<OwnerContext> {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.entries*1,type.BTreeSet*1,type.Vec*2";
+        collections: "field.content_types*1,field.entries*1,type.BTreeSet*1,type.HashSet*1,type.Vec*2";
         scope: "explicit nearest-story-root graph; each glossary-typed part is its own root; shared membership retained; Unowned and Unknown distinct";
         loss: "missing/truncated manifest or relationships; unavailable entry identity; graph traversal/fanout budget";
         fallback: "never substitute main for unreached references; incomplete discovery yields Unknown; only named package-registry consumers may admit unowned declarations";
@@ -61,7 +61,7 @@ pub(crate) fn owner_scopes(pkg: &Package) -> Vec<OwnerContext> {
         scopes.push(OwnerContext::Main(main.clone()));
     }
     if let Resolution::One(glossary) = &pkg.glossary
-        && !scopes.iter().any(|o| o.root().is_some_and(|r| r.eq_ignore_ascii_case(glossary)))
+        && !matches!(&pkg.main, Resolution::One(main) if main.eq_ignore_ascii_case(glossary))
     {
         scopes.push(OwnerContext::Glossary(glossary.clone()));
     }
@@ -69,11 +69,16 @@ pub(crate) fn owner_scopes(pkg: &Package) -> Vec<OwnerContext> {
         .entries
         .iter()
         .filter(|e| !e.is_dir && pkg.content_types.of(&e.name) == Some(package::GLOSSARY_CONTENT_TYPE))
-        .map(|e| e.name.clone())
+        .map(|e| e.name.as_str())
         .collect();
-    for root in roots {
-        if !scopes.iter().any(|o| o.root().is_some_and(|r| r.eq_ignore_ascii_case(&root))) {
-            scopes.push(OwnerContext::Glossary(root));
+    if !roots.is_empty() {
+        // Keep the selected spellings first, then the original sorted order. Use the
+        // folded names only for membership, never to assign owner IDs.
+        let mut seen: HashSet<_> = scopes.iter().filter_map(OwnerContext::root).map(str::to_ascii_lowercase).collect();
+        for root in roots {
+            if seen.insert(root.to_ascii_lowercase()) {
+                scopes.push(OwnerContext::Glossary(root.to_owned()));
+            }
         }
     }
     if scopes.is_empty() {
@@ -283,6 +288,42 @@ mod tests {
     use super::*;
     use crate::resolution_tests::common;
     use crate::{Acc, package};
+
+    #[test]
+    fn many_glossary_roots_keep_their_owner_ids_in_both_entry_orders() {
+        for count in [64, 128, 256] {
+            let mut doc = common::Doc::minimal();
+            let mut expected = vec![OwnerContext::Main("word/document.xml".into())];
+            for index in 0..count {
+                let name = format!("word/glossary/item{index:04}.xml");
+                doc.add_with_override(&name, common::CT_GLOSSARY, format!(r#"<w:glossaryDocument {}/>"#, common::NS));
+                expected.push(OwnerContext::Glossary(name));
+            }
+            let mut pkg = package::load(&doc.build(), &mut Acc::default()).unwrap();
+            assert_eq!(owner_scopes(&pkg), expected);
+            pkg.entries.reverse();
+            assert_eq!(owner_scopes(&pkg), expected);
+        }
+    }
+
+    #[test]
+    fn selected_glossary_precedes_other_roots_in_stable_order() {
+        let mut doc = common::Doc::minimal();
+        for name in ["word/z.xml", "word/p.xml", "word/Zebra.xml", "word/a.xml"] {
+            doc.add_with_override(name, common::CT_GLOSSARY, format!(r#"<w:glossaryDocument {}/>"#, common::NS));
+        }
+        let mut pkg = package::load(&doc.build(), &mut Acc::default()).unwrap();
+        // Preserve the selected spelling. Other roots follow in their original case-sensitive sort order.
+        pkg.glossary = Resolution::One("WORD/P.xml".into());
+        for _ in 0..2 {
+            let scopes = owner_scopes(&pkg);
+            let names: Vec<_> = scopes.iter().filter_map(OwnerContext::root).collect();
+            assert_eq!(names, ["word/document.xml", "WORD/P.xml", "word/Zebra.xml", "word/a.xml", "word/z.xml"]);
+            pkg.entries.reverse();
+        }
+        pkg.glossary = Resolution::One("WORD/DOCUMENT.XML".into());
+        assert_eq!(owner_scopes(&pkg).len(), 5, "a glossary alias must not duplicate the main root");
+    }
 
     #[test]
     fn package_registry_exception_never_grants_story_ownership() {
