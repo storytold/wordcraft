@@ -46,6 +46,12 @@ pub(super) fn toggle_unicode(s: &mut Session, _: &Value) -> CmdResult {
     sel_result(s)
 }
 
+/// Insert exactly the character requested, even when it would normally trigger AutoFormat.
+pub(super) fn insert_unicode(s: &mut Session, v: &Value) -> CmdResult {
+    let c = hex_char(p::req_str(v, "code")?).ok_or_else(|| CmdError::Failed("Enter a hexadecimal character code such as 03C0.".into()))?;
+    ins_char(s, c)
+}
+
 /// Alt+numpad entry: type the character a decimal code names at the caret, as typed text (one
 /// undo step, AutoFormat as for a typed character). `ansi` and `oem` are the system's code pages
 /// (Windows-1252 and the locale's OEM page by default). The result's `char` is the character.

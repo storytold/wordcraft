@@ -1,4 +1,4 @@
-//! The one-field dialogs: Rename Document, Insert Table, Watermark, Field Code / Edit Field Code and Cell Margins.
+//! The small dialogs: Rename Document, hex entry, Insert Table, Watermark, Field Code / Edit Field Code and Cell Margins.
 //! Each is a hosted parameter dialog with a held OK: OK files the values, `settle` runs the command and answers the
 //! refusal (shown under the rows) or acceptance.
 
@@ -21,6 +21,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
     let ctx = app.ctx.clone().unwrap_or_default();
     match name {
         "renameDocument" => Some(open_rename(app, &ctx, parent)),
+        "unicodeHex" => Some(open_unicode_hex(app, &ctx, parent)),
         "insertTable" => Some(open_insert_table(app, &ctx, parent)),
         "watermark" => Some(open_watermark(app, &ctx, parent)),
         "fieldCode" => Some(open_field_code(app, &ctx, parent, None)),
@@ -78,6 +79,34 @@ fn settle_rename(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
             return Ok(());
         }
         app.run("file.rename", json!({"name": name})).map(|_| ())
+    })
+}
+
+fn open_unicode_hex(app: &mut WordApp, ctx: &Context, parent: Option<DialogId>) -> DialogId {
+    let dialog = HostedParamDialog::new(ctx, "unicodeHex", DialogFields::default(), |fields| {
+        // Leave room for Space and an extra digit so an overlong code cannot become a valid one.
+        let params = vec![Param::new("code", tl!("Character code (hex)").to_string(), ParamKind::text("")).max_chars(8)];
+        ParamDialog::command("unicodeHex", tl!("Type Character Code (Hex)").to_string(), params)
+            .values(Bind::bound(fields))
+            .opens_on_field(true)
+            .alt_resets(false)
+    });
+    open_hosted(app, parent, dialog, settle_unicode_hex)
+}
+
+fn settle_unicode_hex(app: &mut WordApp, ctx: &Context, id: DialogId) -> Settle {
+    // Space in the code field acts like OK. Leave only the code for the user to correct on
+    // refusal. Enter and the buttons use the usual path.
+    if let Some(dialog) = app.dialog_host.get_mut_by_id::<HostedParamDialog>(id)
+        && !dialog.take_edited().is_empty()
+        && let Some(code) = dialog.fields().text("code").and_then(|s| s.strip_suffix(' '))
+    {
+        dialog.set_field("code", code.to_owned().into());
+        app.dialog_host.confirm_by_id(ctx, id);
+    }
+    settle_with(app, id, |app, result| {
+        let code = result.fields.text("code").unwrap_or_default();
+        app.run("text.insertUnicode", json!({"code": code})).map(|_| ())
     })
 }
 

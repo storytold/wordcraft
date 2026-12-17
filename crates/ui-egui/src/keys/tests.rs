@@ -623,6 +623,35 @@ fn alt_shortcuts_work_without_the_canvas_focused() {
     assert!(h.query_by_role(egui::accesskit::Role::Dialog).is_some(), "Alt+Q opens Search/commands with canvas unfocused");
 }
 
+/// #6982: Linux hex entry keeps the digits outside the document, including on cancellation.
+#[cfg(target_os = "linux")]
+#[test]
+fn unicode_hex_entry_accepts_space_and_cancels_with_escape() {
+    let mut h = alt_frame_app();
+    run(&mut h, "text.insert", json!({"text": "x target"}));
+    run(&mut h, "select.text", json!({"text": "target"}));
+    let chord = Modifiers { shift: true, ..mod_held() };
+    for (code, finish) in [("03bc", Key::Escape), ("03c0", Key::Space)] {
+        mods_frame(&mut h, chord, vec![key_event(Key::U, true, chord), key_event(Key::U, false, chord)]);
+        mods_frame(&mut h, Modifiers::NONE, vec![]);
+        for digit in code.chars() {
+            alt_frame(&mut h, vec![egui::Event::Text(digit.to_string())]);
+        }
+        assert_eq!(body(h.state()), "x target");
+        let mut events = vec![key_event(finish, true, Modifiers::NONE)];
+        if finish == Key::Space {
+            events.push(egui::Event::Text(" ".into()));
+        }
+        events.push(key_event(finish, false, Modifiers::NONE));
+        batch_frame(&mut h, events);
+        crate::test_harness::frame(&mut h);
+        assert!(h.state().dialog_host.open_dialogs().is_empty());
+    }
+    assert_eq!(body(h.state()), "x π");
+    alt_frame(&mut h, vec![egui::Event::Text("!".into())]);
+    assert_eq!(body(h.state()), "x π!", "typing returns to the page");
+}
+
 /// Alt held, keypad 0 2 3 3, Alt released: é (й on a Russian system) is typed, the digits
 /// aren't, and keytips stay off (#961). Linux sends each digit's text too; Windows may send the
 /// composed character.

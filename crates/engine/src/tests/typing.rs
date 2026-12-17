@@ -2415,6 +2415,24 @@ fn alt_x_toggles_between_a_character_and_its_code() {
 }
 
 #[test]
+fn unicode_hex_entry_replaces_the_selection_only_for_a_valid_character() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "a target!"}));
+    run(&mut s, "select.text", json!({"text": "target"}));
+    let selection = s.sel.clone();
+    for code in ["", "+41", "03xz", "0000041", "D800", "110000", "000a", "fffc"] {
+        assert!(s.run("text.insertUnicode", &json!({"code": code})).is_err(), "{code:?}");
+        assert_eq!(s.sel, selection);
+        assert_eq!(texts(&s), ["a target!"]);
+    }
+    run(&mut s, "text.insertUnicode", json!({"code": "01F600"}));
+    assert_eq!(texts(&s), ["a 😀!"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(texts(&s), ["a target!"]);
+    assert_eq!(s.sel, selection);
+}
+
+#[test]
 fn alt_numpad_codes_map_like_word_on_windows() {
     use crate::cmd::text::oem_code_page;
     assert_eq!(oem_code_page(None), 437);
