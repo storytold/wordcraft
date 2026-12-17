@@ -1088,8 +1088,8 @@ mod tests {
                 let tl = table::layout_table(ctx, StoryRef::Body, t, &[1], 468.0, 1, false);
                 let laid = tl.rows.first().expect("a first row");
                 assert!(need < laid.height, "{words} words: the row should split, need {need} of {}", laid.height);
-                starts_at = row_can_start(ctx.doc, &t.rows[0], laid, need - 0.01, f32::MAX);
-                starts_below = row_can_start(ctx.doc, &t.rows[0], laid, need - 0.015, f32::MAX);
+                starts_at = row_can_start(ctx.doc, &t.rows[0], laid, need - 0.01, f32::MAX, false);
+                starts_below = row_can_start(ctx.doc, &t.rows[0], laid, need - 0.015, f32::MAX, false);
             });
             assert!(starts_at, "{words} words: the row can't start in the room a kept paragraph leaves it, {need}");
             assert!(!starts_below, "{words} words: the row starts in less room than its need, {need}");
