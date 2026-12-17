@@ -1,9 +1,17 @@
-use super::boxes::{BoxInput, layout_box};
+use super::boxes::{BoxInput, Joint, box_rules, layout_box};
 use super::ctx::{Ctx, with_pin};
-use super::floats::{EarlyFloats, WrapArea};
+use super::floats::{EarlyFloats, FrontObject, WrapArea};
 use super::notes::{NOTE_SEP, NOTE_SEP_W, NoteBox, NoteSeps, v_span};
 use super::placed::Placed;
 use super::{Block, Border, FloatAlign, Page, ParaLayout, Rect, SectionProps, StoryRef};
+
+/// Where the body paragraph being placed goes across when its text frame keeps it in the flow:
+/// its left edge on an odd and on an even page, and its width (`None`: the column's).
+#[derive(Clone, Copy)]
+pub(crate) struct FrameColumn {
+    pub(crate) x: Option<[f32; 2]>,
+    pub(crate) w: Option<f32>,
+}
 
 #[derive(Clone)]
 pub(crate) struct PageBuilder<'a> {
@@ -35,6 +43,8 @@ pub(crate) struct PageBuilder<'a> {
     /// The previous paragraph ended with a page break (its mark stayed with the break): the next
     /// paragraph, first on the new page, gets no space before (Word).
     pub(crate) after_break_mark: bool,
+    /// Where the last paragraph, whose mark is hidden, ended: the next one goes on from there.
+    pub(crate) joint: Option<Joint>,
     /// The next section starts on a new page: this section's closing mark, when empty, needs no
     /// room (Word leaves it on a full page rather than starting a page for it).
     pub(crate) next_starts_page: bool,
@@ -63,10 +73,10 @@ pub(crate) struct PageBuilder<'a> {
     /// Per page: how many items were inserted at the front of its list (behind the text), so a
     /// [`Snap`] can take them out again.
     pub(crate) behind: Vec<usize>,
-    /// Per page: non-behind floating objects (#1993), each with where its block's items start
-    /// (counted like `block_marks`) and its resolved `relativeHeight` (`z`). They join the page's
-    /// items in `z` order when the page is left, after vertical alignment moves them with their block.
-    pub(crate) on_top: Vec<Vec<(usize, u32, Placed)>>,
+    /// Per page: the items of its floating objects that are not behind the text (indices counted
+    /// after the items behind it), drawn over all of its text once it is laid out
+    /// ([`PageBuilder::raise_front`]).
+    pub(crate) front: Vec<Vec<FrontObject>>,
     /// The bottom of the tallest column on the current page before the current one.
     pub(crate) max_y: f32,
     /// The bottom of the lowest line or table row placed on the current page (without the space
@@ -75,6 +85,9 @@ pub(crate) struct PageBuilder<'a> {
     /// Balancing columns: (page index, column height) — that page's columns end `height` below
     /// the top of the section on it.
     pub(crate) balance: Option<(usize, f32)>,
+    /// Balancing without the strict widow/orphan and keep rules of Word 2013's layout (#6821): the
+    /// last try when even the full column height does not hold the text with them.
+    pub(crate) relaxed: bool,
     /// The page with the last explicit column break.
     pub(crate) col_break_page: Option<usize>,
     /// The section's footnotes go right below its text, not at the page bottom ...
@@ -84,16 +97,24 @@ pub(crate) struct PageBuilder<'a> {
     /// Top of the footer of the pages being started: a footer reaching above the bottom margin
     /// pushes the body up (`f32::MAX`: no footer).
     pub(crate) foot_top: f32,
+    /// How low the last line's leading may reach on the current page: the bottom margin, or the
+    /// top of a footer reaching above it (set as the page starts, from that page's footer).
+    pub(crate) leading_floor: f32,
     /// The wrap areas pages start with ([`EarlyFloats`]) ...
     pub(crate) early: &'a EarlyFloats,
     /// ... and how many of the current page's `excl` they are (its first ones).
     pub(crate) seeded: usize,
+    /// The wrap areas of the page-anchored body text frames on the current page. Text at the top
+    /// of a column that one of them reaches into gains room by moving on.
+    pub(crate) framed: Vec<Rect>,
     /// No layout pass follows for floats found above their anchors: each is kept clear of the
     /// text laid out before it ([`settle_early`]).
     pub(crate) settle: bool,
     /// The lines between the columns of the section on the current page, drawn once its text
     /// there is laid out ([`PageBuilder::close_column_lines`]).
     pub(crate) column_lines: Option<ColumnLines>,
+    /// Set while a framed paragraph is placed in the flow: it takes the column's place across.
+    pub(crate) frame_column: Option<FrameColumn>,
 }
 
 /// Where the lines between a section's columns go on a page: the page, the top of the section's
@@ -116,11 +137,7 @@ pub(crate) fn page_border_rules(s: &SectionProps) -> Vec<Placed> {
     if let Some(b) = &s.page_borders {
         let sp = |e: &Option<Border>| e.map(|x| x.space).unwrap_or(24.0);
         let (x0, x1, y0, y1) = (sp(&b.left), s.page_w - sp(&b.right), sp(&b.top), s.page_h - sp(&b.bottom));
-        for (e, a, bb) in [(b.top, (x0, y0), (x1, y0)), (b.bottom, (x0, y1), (x1, y1)), (b.left, (x0, y0), (x0, y1)), (b.right, (x1, y0), (x1, y1))] {
-            if let Some(e) = e.filter(Border::is_visible) {
-                v.push(Placed::Rule { x0: a.0, y0: a.1, x1: bb.0, y1: bb.1, border: e });
-            }
-        }
+        box_rules(&mut v, (x0, y0, x1, y1), [b.top, b.bottom, b.left, b.right], [false; 2]);
     }
     v
 }
@@ -159,7 +176,7 @@ impl PageBuilder<'_> {
         // The note area starts below the text (a page of continued notes alone: at its top).
         let area = self.bottom.max(self.body_floor());
         let fits = total <= self.orig_bottom - area + 0.01;
-        let top = match (fits, self.beneath) {
+        let mut top = match (fits, self.beneath) {
             (false, _) => area,
             // Below the page's last line of text.
             (true, true) => self.body_floor().min(self.orig_bottom - total),
@@ -172,12 +189,15 @@ impl PageBuilder<'_> {
         let mut placed = Vec::new();
         // Where the continuation notice goes, below a note that continues on the next page.
         let mut notice_y = None;
+        // The bottom of what is placed (with the notice).
+        let mut end = y;
         let mut rest = notes.into_iter();
         while let Some(n) = rest.next() {
             let room = self.orig_bottom - y;
             if fits || n.h <= room + 0.01 {
                 let ny = y;
                 y += n.h;
+                end = y;
                 placed.push((n, ny));
                 continue;
             }
@@ -185,22 +205,38 @@ impl PageBuilder<'_> {
             // always leaves something here (its first line, or all of it if it can't be split),
             // so continuing ends.
             let first = placed.is_empty();
-            let cuts = n.cuts();
+            // Widow/orphan control in the note keeps two of a paragraph's lines on either side;
+            // the page's first note gives that up before it gives up the page's room.
             let room = room - self.seps.notice_h();
-            match cuts.iter().rev().find(|&&c| c <= room + 0.01).or(cuts.first().filter(|_| first)).copied() {
+            let fit = |cuts: Vec<f32>| cuts.into_iter().rev().find(|&c| c <= room + 0.01);
+            let cut = fit(n.kept_cuts()).or_else(|| if first { fit(n.cuts()).or(n.cuts().first().copied()) } else { None });
+            match cut {
                 Some(c) => {
                     let (head, tail) = n.split(c);
                     notice_y = Some(y + head.h);
+                    end = y + head.h + self.seps.notice_h();
                     placed.push((head, y));
                     self.carry.push(tail);
                 }
-                None if first => placed.push((n, y)),
+                None if first => {
+                    end = y + n.h;
+                    placed.push((n, y));
+                }
                 None => self.carry.push(n),
             }
             self.carry.extend(rest.by_ref());
             break;
         }
-        let mut on_top = Vec::new();
+        // Notes that continue on the next page still end on the bottom margin, the room left
+        // going above the separator (Word for Mac 16.114.4), unless they go beneath the text.
+        if !fits && !self.beneath {
+            let shift = (self.orig_bottom - end).max(0.0);
+            top += shift;
+            notice_y = notice_y.map(|ny| ny + shift);
+            for (_, ny) in &mut placed {
+                *ny += shift;
+            }
+        }
         if let Some(pg) = self.pages.last_mut() {
             match if cont { &self.seps.cont } else { &self.seps.sep } {
                 Some((items, _)) => pg.items.extend(items.iter().cloned().map(|mut it| {
@@ -214,15 +250,14 @@ impl PageBuilder<'_> {
                 }
             }
             for (n, ny) in placed {
+                if let Some(front) = self.front.last_mut() {
+                    let at = pg.items.len().saturating_sub(self.behind.last().copied().unwrap_or(0));
+                    front.extend(n.front.iter().map(|f| f.shifted(at)));
+                }
                 for mut it in n.items {
                     it.translate(x, ny);
                     pg.items.push(it);
                 }
-                // Non-behind floating objects go over notes after them too, keeping `z` order (#1993).
-                on_top.extend(n.on_top.into_iter().map(|(z, mut it)| {
-                    it.translate(x, ny);
-                    (z, it)
-                }));
             }
             if let (Some(ny), Some((items, _))) = (notice_y, &self.seps.notice) {
                 pg.items.extend(items.iter().cloned().map(|mut it| {
@@ -231,16 +266,22 @@ impl PageBuilder<'_> {
                 }));
             }
         }
-        // The page is aligned before its notes are placed: where they go in its items doesn't
-        // move them.
-        let at = self.pages.last().map_or(0, |pg| pg.items.len());
-        self.push_on_top(at, on_top);
     }
     /// A top-level block starts here (see `block_marks`).
     pub(crate) fn mark_block(&mut self) {
         if let Some(pg) = self.pages.last() {
             let behind = self.behind.last().copied().unwrap_or(0);
             self.block_marks.push(pg.items.len().saturating_sub(behind));
+        }
+    }
+    /// Takes back the mark of a block that has placed nothing yet: it goes on from the line of
+    /// the block before (#3986), and justified vertical alignment keeps the two together.
+    pub(crate) fn unmark_block(&mut self) {
+        if let Some(pg) = self.pages.last() {
+            let behind = self.behind.last().copied().unwrap_or(0);
+            if self.block_marks.last() == Some(&pg.items.len().saturating_sub(behind)) {
+                self.block_marks.pop();
+            }
         }
     }
     /// Justified vertical alignment: share the room left below the page's text out equally
@@ -271,12 +312,6 @@ impl PageBuilder<'_> {
                 it.translate(0.0, gap * k as f32);
             }
         }
-        for (at, _, it) in self.on_top.last_mut().into_iter().flatten() {
-            let k = cuts.partition_point(|&c| c <= *at);
-            if k > 0 {
-                it.translate(0.0, gap * k as f32);
-            }
-        }
     }
     /// Section vertical alignment: move the page's body down (centre/bottom), or spread its
     /// blocks out (justified).
@@ -297,29 +332,6 @@ impl PageBuilder<'_> {
                 it.translate(0.0, space);
             }
         }
-        for (_, _, it) in self.on_top.last_mut().into_iter().flatten() {
-            it.translate(0.0, space);
-        }
-    }
-    /// Items for the current page's over-text layer, going with the block whose items start at
-    /// `pg.items[at]` (behind-text items counted out, as in `block_marks`). Objects without an
-    /// explicit `relativeHeight` (`None`) stack above those already pushed on the page.
-    pub(crate) fn push_on_top(&mut self, at: usize, items: impl IntoIterator<Item = (Option<u32>, Placed)>) {
-        if let Some(t) = self.on_top.last_mut() {
-            let mut floor = t.iter().map(|(_, z, _)| *z).max().unwrap_or(0);
-            for (explicit_z, it) in items {
-                let z = crate::floats::resolve_top_z(&mut floor, explicit_z);
-                t.push((at, z, it));
-            }
-        }
-    }
-    /// The page's non-behind floating objects go over its text in `relativeHeight` (`z`) order.
-    pub(crate) fn lift_on_top(&mut self) {
-        let mut top = self.on_top.last_mut().map(std::mem::take).unwrap_or_default();
-        top.sort_by_key(|(_, z, _)| *z);
-        if let Some(pg) = self.pages.last_mut() {
-            pg.items.extend(top.into_iter().map(|(_, _, it)| it));
-        }
     }
     /// Takes back the page a page break has just started while nothing is on it, so a page start
     /// that follows (a next-page section) doesn't leave it blank: Word keeps the break's mark on
@@ -329,19 +341,64 @@ impl PageBuilder<'_> {
             && self.at_top()
             && self.notes.is_empty()
             && self.pages.len() > 1
-            && self.pages.last().is_some_and(|p| p.items.len() == self.page_items_start)
-            && self.on_top.last().is_none_or(Vec::is_empty);
+            && self.pages.last().is_some_and(|p| p.items.len() == self.page_items_start);
         if !empty {
             return false;
         }
         self.pages.pop();
         self.behind.pop();
-        self.on_top.pop();
+        self.front.pop();
         self.number = self.number.saturating_sub(1);
         self.after_break_mark = false;
         // The page before was aligned when it was left: nothing on it moves again.
         self.page_items_start = self.pages.last().map_or(0, |p| p.items.len());
         true
+    }
+    /// Register the floats of a paragraph or row just before appending its items.
+    /// Later insertions behind the text don't change these offsets.
+    pub(crate) fn record_front(&mut self, objects: &[FrontObject], offset: usize) {
+        if !objects.is_empty()
+            && let (Some(page), Some(front), Some(behind)) = (self.pages.last(), self.front.last_mut(), self.behind.last())
+        {
+            let at = page.items.len().saturating_sub(*behind) + offset;
+            front.extend(objects.iter().map(|f| f.shifted(at)));
+        }
+    }
+
+    /// Draw each page's floating objects that are not behind the text over all of its text, in
+    /// relativeHeight order: Word draws them on top, and the shading, borders and lines of the
+    /// paragraphs and tables after their anchor would otherwise cover them (#5534). Once all
+    /// pages are laid out, so going back to a [`Snap`] still finds the items where they went.
+    /// Their place in reading order stays in [`Page::reading`].
+    pub(crate) fn raise_front(&mut self) {
+        for ((pg, ranges), behind) in self.pages.iter_mut().zip(&mut self.front).zip(&self.behind) {
+            if ranges.is_empty() {
+                continue;
+            }
+            // An object without an explicit order follows every float seen so far on
+            // this page. Stable sorting keeps equal orders (and the items of each object).
+            let mut floor = 0;
+            for object in ranges.iter_mut() {
+                floor = floor.max(object.z);
+                if object.z == 0 {
+                    object.z = floor;
+                }
+            }
+            ranges.sort_by_key(|f| f.z);
+            // Take each group once. Keep the original index for tagged PDF reading order.
+            let mut items: Vec<_> = std::mem::take(&mut pg.items).into_iter().map(Some).collect();
+            let mut top = Vec::new();
+            for object in ranges.drain(..) {
+                for i in object.items {
+                    let at = i + *behind;
+                    if let Some(item) = items.get_mut(at).and_then(Option::take) {
+                        top.push((at, item));
+                    }
+                }
+            }
+            let under = items.into_iter().enumerate().filter_map(|(i, item)| item.map(|it| (i, it)));
+            (pg.reading, pg.items) = under.chain(top).unzip();
+        }
     }
     /// Finish the current page: the lines between its columns, its vertical alignment and its
     /// footnotes, placed with the section state in effect (margins, gutter, separators).
@@ -351,9 +408,7 @@ impl PageBuilder<'_> {
         self.apply_valign();
         // The page is aligned once: finishing it again before it is left moves nothing twice.
         self.page_valign = wordcraft_doc::section::PageVAlign::Top;
-        // Footnotes are text too: In Front of Text objects go over them.
         self.flush_notes();
-        self.lift_on_top();
     }
     pub(crate) fn new_page(&mut self, first_block: usize, body_top: f32) {
         self.finish_page();
@@ -363,6 +418,7 @@ impl PageBuilder<'_> {
         let early = self.early;
         self.excl.extend(early.get(&self.pages.len()).into_iter().flatten().map(|(_, _, a)| a.clone()));
         self.seeded = self.excl.len();
+        self.framed.clear();
         self.float_tables.clear();
         if self.sect.line_numbers.as_ref().is_some_and(|l| l.restart == wordcraft_doc::section::LineNumberRestart::Page) {
             self.line_no = 0;
@@ -371,6 +427,7 @@ impl PageBuilder<'_> {
         self.number = self.restart_at.take().unwrap_or_else(|| self.number.saturating_add(1));
         let (w, h) = if self.web { (s.page_w, f32::MAX / 4.0) } else { (s.page_w, s.page_h) };
         let bottom = self.body_bottom(body_top);
+        self.leading_floor = (s.page_h - s.margin_bottom.abs()).min(self.foot_top);
         let body = Rect::new(s.margin_left + s.gutter, body_top, s.text_width(), (bottom - body_top).max(36.0));
         let mut decor = Vec::new();
         if !self.web {
@@ -379,9 +436,19 @@ impl PageBuilder<'_> {
         self.page_items_start = decor.len();
         self.block_marks.clear();
         self.page_valign = s.valign;
-        self.pages.push(Page { w, h, section: self.sect_idx, number: self.number, body, first_block, items: decor, ..Default::default() });
+        self.pages.push(Page {
+            w,
+            h,
+            section: self.sect_idx,
+            number: self.number,
+            body,
+            first_block,
+            items: decor,
+            sect_frames: vec![(self.sect_idx, std::sync::Arc::new(s.clone()))],
+            ..Default::default()
+        });
         self.behind.push(0);
-        self.on_top.push(Vec::new());
+        self.front.push(Vec::new());
         self.col = 0;
         self.cols = s.column_boxes();
         self.top = body_top;
@@ -449,9 +516,20 @@ impl PageBuilder<'_> {
             self.bottom = self.bottom.min(self.top + h);
         }
     }
+    /// Whether the body ends at the bottom margin, or at the top of a footer that reaches above
+    /// it: the page's last multiple-spaced line may leave its leading there (see `fit_height`).
+    /// Word lets it run past the footer's top as into the margin, whatever the footer holds (a
+    /// page number, several lines of text, an empty paragraph): only the text has to end above it.
+    pub(crate) fn at_margin(&self) -> bool {
+        self.bottom >= self.leading_floor - 0.01
+    }
     /// The bottom of the body on a page started with its body at `body_top`: a footer taller than
-    /// the bottom margin pushes it up (Word: no gap), leaving it at least a little room.
+    /// the bottom margin pushes it up (Word: no gap), leaving it at least a little room. A
+    /// negative bottom margin is exact: the body ends at its size and the footer overlaps it.
     fn body_bottom(&self, body_top: f32) -> f32 {
+        if self.sect.margin_bottom < 0.0 {
+            return self.sect.page_h + self.sect.margin_bottom;
+        }
         // ODF keeps the footer's spacing above a footer too tall for the bottom margin.
         let gap = if self.sect.footer_gap.is_finite() { self.sect.footer_gap.clamp(0.0, 1584.0) } else { 0.0 };
         (self.sect.page_h - self.sect.margin_bottom).min((self.foot_top - gap).max(body_top + 36.0))
@@ -476,10 +554,26 @@ impl PageBuilder<'_> {
     pub(crate) fn text_bottom(&self) -> f32 {
         self.max_y.max(self.y)
     }
+    /// The left edge of the text being placed: the column's, or a flowing text frame's.
     pub(crate) fn col_x(&self) -> f32 {
+        match self.frame_column.and_then(|f| f.x) {
+            Some([odd, even]) => {
+                if self.number.is_multiple_of(2) {
+                    even
+                } else {
+                    odd
+                }
+            }
+            None => self.column_x(),
+        }
+    }
+    pub(crate) fn column_x(&self) -> f32 {
         self.sect.margin_left + self.sect.gutter + self.cols.get(self.col).map(|c| c.0).unwrap_or(0.0)
     }
     pub(crate) fn col_w(&self) -> f32 {
+        if let Some(w) = self.frame_column.and_then(|f| f.w) {
+            return w;
+        }
         self.cols.get(self.col).map(|c| c.1).unwrap_or_else(|| self.sect.text_width())
     }
     pub(crate) fn at_top(&self) -> bool {
@@ -488,8 +582,21 @@ impl PageBuilder<'_> {
     /// At the top with nothing above on this page, so moving on gains no room. A continuous
     /// section starting mid-page is at its top but not fresh: what doesn't fit there goes to the
     /// next page (#3907).
-    pub(crate) fn fresh(&self) -> bool {
+    /// `reach` is how far the text reaches past the column's left and right edges (a paragraph's
+    /// negative indents).
+    pub(crate) fn fresh(&self, reach: (f32, f32)) -> bool {
+        self.at_page_top() && !self.framed_here(reach)
+    }
+    /// At the top of the page's text with nothing placed above it. A page-anchored frame is not
+    /// content above it: a paragraph with a page break before needs no new page for one.
+    pub(crate) fn at_page_top(&self) -> bool {
         self.at_top() && self.top <= self.page_top + 0.01
+    }
+    /// A page-anchored body text frame's wrap area reaches into the current column's text,
+    /// widened by `reach` on the left and right.
+    fn framed_here(&self, (left, right): (f32, f32)) -> bool {
+        let (x0, x1) = (self.col_x() - left, self.col_x() + self.col_w() + right);
+        self.framed.iter().any(|r| r.x < x1 && r.right() > x0 && r.y < self.bottom && r.bottom() > self.y)
     }
     /// Move to the next column or page.
     pub(crate) fn advance(&mut self, block: usize, body_top: f32) {
@@ -533,13 +640,17 @@ pub(crate) fn item_bottom(y: f32, para: &ParaLayout, l0: usize, l1: usize) -> Op
     Some(y + l.top + l.height - f.top)
 }
 
-/// Where body text starts: the top margin, or below the header if it's taller.
+/// Where body text starts: the top margin, or below the header if it's taller. A negative top
+/// margin is exact (ECMA-376 §17.6.11): the text starts at its size and the header overlaps it.
 pub(crate) fn body_top_for(ctx: &mut Ctx, sect: &SectionProps, header: Option<u32>) -> f32 {
+    if sect.margin_top < 0.0 {
+        return -sect.margin_top;
+    }
     let Some(id) = header else { return sect.margin_top };
     let Some(part) = ctx.doc.parts.get(&id) else { return sect.margin_top };
     let blocks = part.blocks.clone();
     // Placed as `headers_footers` draws it, so page-relative floats wrap the same way.
-    let frame = PageFrame { sect, margin_top: None, origin: (sect.margin_left + sect.gutter, sect.header), number: 1, mirror: ctx.mirror };
+    let frame = PageFrame { sect, margin_area: None, origin: (sect.margin_left + sect.gutter, sect.header), number: 1, mirror: ctx.mirror };
     let track = std::mem::replace(&mut ctx.track_totals, false);
     let (h, ..) = with_pin(ctx, id, sect, 1, None, |ctx| {
         layout_box(ctx, BoxInput::other(StoryRef::Part(id), &blocks, sect.text_width(), 0, Some(frame))).height
@@ -601,8 +712,10 @@ pub(crate) fn foot_top_for(ctx: &mut Ctx, sect: &SectionProps, footer: Option<u3
 #[derive(Clone, Copy)]
 pub(crate) struct PageFrame<'a> {
     pub(crate) sect: &'a SectionProps,
-    /// Override the Margin anchor area without changing the declared margin bands.
-    pub(crate) margin_top: Option<f32>,
+    /// Override the Margin anchor area (its top and bottom) with the rendered body's, without
+    /// changing the declared margin bands: a header or footer that reaches past its margin moves
+    /// the area Word measures from (#2485).
+    pub(crate) margin_area: Option<(f32, f32)>,
     /// Page position of the box's (0, 0); (0, 0) for body text.
     pub(crate) origin: (f32, f32),
     /// The page's number: inside and outside are left and right on odd pages, the other way
@@ -635,7 +748,19 @@ impl PageFrame<'_> {
     }
 }
 
+/// The Margin anchor area down the page, start and extent: the rendered body when `f` has one
+/// (both edges: Word centres a header picture between the body's top and the footer's top, not
+/// down to the declared bottom margin), else the declared margins; at least 18 pt, as
+/// [`SectionProps::text_height`].
+pub(crate) fn margin_y(f: &PageFrame) -> (f32, f32) {
+    let s = f.sect;
+    match f.margin_area {
+        Some((top, bottom)) => (top, (bottom - top).max(18.0)),
+        None => (s.margin_top.abs(), s.text_height()),
+    }
+}
+
 /// The page `pb` is filling, for placing floating objects on it (`mirror`: [`Ctx::mirror`]).
 pub(crate) fn page_frame<'a>(pb: &PageBuilder<'a>, mirror: bool) -> PageFrame<'a> {
-    PageFrame { sect: pb.sect, margin_top: None, origin: (0.0, 0.0), number: pb.number, mirror }
+    PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror }
 }

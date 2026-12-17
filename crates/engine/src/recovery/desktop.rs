@@ -2,7 +2,7 @@ use super::RecoveryInfo;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -12,9 +12,12 @@ const INTERVAL: Duration = Duration::from_secs(10);
 const MAX_BYTES: u64 = 256 << 20;
 const MAX_RECORDS: usize = 128;
 const MAX_FILES: usize = 16;
-const DISK_BUDGET: u64 = 2 << 30;
+const DISK_BUDGET: u64 = 2u64 << 30;
 /// Times a record lock held for a moment (by a process being started) is tried again.
 const LOCK_RETRIES: u32 = 10;
+/// How many times, 10 ms apart, a record's emptied folder is removed again while it isn't empty
+/// yet ([`remove_record_dir`]).
+const REMOVE_RETRIES: u32 = 100;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,11 +112,12 @@ fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
     if !meta.is_file() || meta.len() > MAX_BYTES {
         return Err("not a regular recovery file, or it exceeds 256 MiB".into());
     }
-    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("not a regular recovery file".into());
     }
-    let s: Snapshot = serde_json::from_reader(BufReader::new(file.take(MAX_BYTES + 1))).map_err(|e| e.to_string())?;
+    // Snapshot wraps Document one JSON level deeper than a native `.json` file.
+    let s: Snapshot = crate::io::read_json_file_bounded(&mut file, MAX_BYTES, crate::io::NATIVE_MAX_DEPTH + 1)?;
     if s.version != 1 || !id_ok(&s.info.id) {
         return Err("unsupported recovery file".into());
     }
@@ -347,10 +351,24 @@ impl Store {
         self.entries.remove(id);
         self.locks.remove(id);
         fs::remove_file(dir.join("owner.lock")).map_err(|e| e.to_string())?;
-        fs::remove_dir(&dir).map_err(|e| e.to_string())?;
+        remove_record_dir(&dir, |d| fs::remove_dir(d)).map_err(|e| e.to_string())?;
         sync_dir(&self.root).map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+/// Removes a record's emptied folder `dir` with `remove`. On Windows a file just deleted stays in
+/// its folder, pending deletion, while another process still has it open (an antivirus scanner
+/// or a search indexer looking at a file just written), so the folder isn't empty yet and
+/// removing it fails ("The directory is not empty", os error 145): wait that out, retrying
+/// [`REMOVE_RETRIES`] times 10 ms apart, as [`Store::lock`] waits out a lock held for a moment.
+fn remove_record_dir(dir: &Path, mut remove: impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
+    for _ in 0..REMOVE_RETRIES {
+        match remove(dir) {
+            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => std::thread::sleep(Duration::from_millis(10)),
+            done => return done,
+        }
+    }
+    remove(dir)
 }
 struct Limited<W> {
     inner: W,
