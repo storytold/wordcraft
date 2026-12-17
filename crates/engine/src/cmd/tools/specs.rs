@@ -243,18 +243,24 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"csv"?: string, "values"?: [[cell, …], …] (rows of equal length, at most 1000 rows × 63 columns; wins over csv), "header"?: bool (first row repeats on each page), "style"?: table style name (GridTable1Light if present, otherwise the standard insert-table style)}"#),
         CommandSpec::new("layout.linkToPrevious", "Link to Previous", "Header & Footer › Navigation", |s, v| {
-            let header = p::bool(v, "footer").map(|f| !f).unwrap_or(true);
-            let block = crate::cmd::page::section_end_of_focus(s);
-            let sect = s.doc.section_mut(block);
-            if header {
-                sect.headers = Default::default();
+            crate::cmd::insert::link_to_previous(s, v)
+        })
+        .when(|s| {
+            let in_hf = matches!(
+                s.sel.focus.story,
+                wordcraft_doc::StoryRef::Part(id)
+                    if s.doc.parts.get(&id).is_some_and(|p| matches!(p.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
+            );
+            if !in_hf {
+                Some("not in a header or footer")
+            } else if crate::cmd::page::section_index_for_hf(s) == 0 {
+                Some("first section")
             } else {
-                sect.footers = Default::default();
+                None
             }
-            Ok(json!({"linked": true}))
         })
         .key(crate::cmd::non_mac("Alt+Shift+R"))
-        .params(r#"{"footer"?: bool}"#),
+        .params(r#"{"linked"?: bool, "footer"?: bool}"#),
         CommandSpec::new("hf.next", "Next Section", "Header & Footer › Navigation", |s, _| hf_nav(s, 1)).pure(),
         CommandSpec::new("hf.previous", "Previous Section", "Header & Footer › Navigation", |s, _| hf_nav(s, -1)).pure(),
         CommandSpec::new("hf.position", "Header/Footer Position", "Header & Footer › Position", |s, v| {

@@ -293,6 +293,41 @@ pub fn section_index_of_focus(s: &Session) -> usize {
     }
 }
 
+/// The section index for header/footer operations, taking into account the page being edited.
+pub fn section_index_for_hf(s: &Session) -> usize {
+    let wordcraft_doc::StoryRef::Part(id) = s.sel.focus.story else { return section_index_of_focus(s) };
+    s.current_layout()
+        .and_then(|l| l.pages.get(s.page_hint).filter(|pg| pg.header_story == Some(id) || pg.footer_story == Some(id)).map(|pg| pg.section))
+        .unwrap_or_else(|| section_of_part(s, id))
+}
+
+/// Whether the current section's header or footer is linked to previous.
+pub fn is_hf_linked(s: &Session) -> bool {
+    let si = section_index_for_hf(s);
+    if si == 0 {
+        return false;
+    }
+    let header = match s.sel.focus.story {
+        wordcraft_doc::StoryRef::Part(id) => s.doc.parts.get(&id).map(|p| !matches!(p.kind, wordcraft_doc::PartKind::Footer)).unwrap_or(true),
+        _ => true,
+    };
+    let sections = s.doc.sections();
+    let Some((_, sp)) = sections.get(si) else { return false };
+    let slot = s
+        .current_layout()
+        .and_then(|l| {
+            let page = if s.sel.focus.story == wordcraft_doc::StoryRef::Body { l.page_of(&s.sel.focus).unwrap_or(s.page_hint) } else { s.page_hint };
+            l.pages.get(page).map(|pg| pg.hf_slot)
+        })
+        .unwrap_or(if sp.title_page { wordcraft_layout::HfSlot::First } else { wordcraft_layout::HfSlot::Default });
+    let set = if header { &sp.headers } else { &sp.footers };
+    match slot {
+        wordcraft_layout::HfSlot::First => set.first.is_none(),
+        wordcraft_layout::HfSlot::Even => set.even.is_none(),
+        wordcraft_layout::HfSlot::Default => set.default.is_none(),
+    }
+}
+
 /// The caret's section, for the header and footer commands. In a header or footer it is the
 /// section of the caret's page when that page shows it: a section linked to the previous one
 /// shows that section's header, so the header alone names the earlier section (#3639).
@@ -312,7 +347,6 @@ pub fn section_end_of_focus(s: &mut Session) -> usize {
     let i = hf_section_of_focus(s);
     s.doc.sections().get(i).map(|(end, _)| *end).unwrap_or(0)
 }
-
 pub fn sect(s: &Session) -> SectionProps {
     let i = section_index_of_focus(s);
     s.doc.sections().get(i).map(|(_, x)| (*x).clone()).unwrap_or_default()
@@ -820,6 +854,8 @@ fn breaks(s: &mut Session, v: &Value) -> CmdResult {
     let next_block = new.path.last();
     para.section = Some(Box::new(props.clone()));
     props.start = start;
+    props.headers = Default::default();
+    props.footers = Default::default();
     *s.doc.section_mut(next_block) = props;
     // The selection keeps its text, which now starts the new section.
     let first = Pos { off: 0, ..new };

@@ -2185,6 +2185,17 @@ impl Document {
         }
     }
 
+    /// A clone of `blocks` with every text box given a new story of its own in this document
+    /// (as a copy and paste does), so the clone does not share text box stories with the source.
+    pub fn clone_blocks_with_text_boxes(&mut self, blocks: &[Arc<Block>]) -> Blocks {
+        let block_clones: Vec<Block> = blocks.iter().map(|b| (**b).clone()).collect();
+        let parts = self.text_box_parts(&block_clones);
+        let mut adopted = block_clones;
+        let mut budget = BoxBudget { local: false, ..BoxBudget::new() };
+        self.adopt_text_boxes_with(&mut adopted, &parts, 0, &mut budget, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks));
+        adopted.into_iter().map(Arc::new).collect()
+    }
+
     /// Copies `media` into `self.media`, returning a remap for keys whose bytes differ from an
     /// existing entry under the same key.
     fn adopt_media(&mut self, media: &BTreeMap<String, Arc<Vec<u8>>>) -> BTreeMap<String, String> {
