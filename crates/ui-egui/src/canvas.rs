@@ -1131,7 +1131,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     {
         app.canvas.mini_dismissed = None;
     }
-    balloons::balloons(app, ui, &out, layout);
+    balloons::balloons(app, ui, &out, layout, view_rect);
     if show_rulers {
         rulers::page_rulers(app, ui, &out, layout);
     } else if app.canvas.table_resize.as_ref().is_some_and(crate::table_resize::ResizeDrag::on_ruler) {
