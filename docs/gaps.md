@@ -18,6 +18,8 @@
 
 > **Validation status:** 2026-12-11 · trivial · WebP coverage notes distinguish allocation, frame header and decode failures (#8187). Independent endpoint review remains open.
 
+> **Tagged PDF update** · 2026-12-16 · A floating text box now has its own section at its anchor in the reading order. Reading order within the anchor paragraph remains at paragraph granularity. (#7440)
+
 > **Tagged PDF update:** 2026-12-11 · Margin line numbers are artifacts in tagged PDFs. Footnote continuation notices stay in the reading order (#7439).
 
 > **2026-12-06 tracked changes update:** Pasting keeps tracked cell merge authors in earlier formatting (#9867).
@@ -358,6 +360,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-04 | trivial | Field argument import and page-format-aware layout/cache follow-ups; no ranked gap changed |
 | 2026-11-04 | trivial | CLI input paths keep their native filename when a value-taking option comes first; regression coverage includes conversion to Flat OPC and rejection of non-Unicode option values. |
 | 2026-10-29 | trivial | PDF figure tagging reuses requested paragraph prefixes within each export (#3614); alternative text, decorative roles and drawing/page order stay unchanged; synthetic controls, readiness estimates unchanged. |
+| 2026-12-16 | trivial | Grouped text box contents without changing PDF drawing order. (#7440) |
 | 2026-12-11 | trivial | Margin line numbers are artifacts in tagged PDFs. Footnote continuation notices stay in the reading order (#7439). |
 | 2026-11-04 | trivial | #19: ODT settings for what the standard leaves open removed: one choice for each case |
 | 2026-11-04 | trivial | #19: ODT element audit; files from other applications checked |

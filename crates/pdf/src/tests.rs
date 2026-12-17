@@ -1496,7 +1496,11 @@ mod turned_cell_link_bounds {
         let children: Vec<_> = group.get::<Array>(b"K").unwrap().iter::<Object>().collect();
         assert!(children.iter().any(|k| matches!(k, Object::Number(_))), "the link must contain the text's marked content");
         assert!(children.iter().any(|k| matches!(k, Object::Dict(obj) if obj.get::<Dict>(b"Obj").and_then(|o| o.obj_id()) == link.obj_id())));
-        assert_eq!(group.get::<Dict>(b"P").unwrap().get::<Name>(b"S").unwrap().as_ref(), b"P");
+        let mut ancestor = group.clone();
+        for role in ["P", "TD", "TR", "Table", "Sect"] {
+            ancestor = ancestor.get::<Dict>(b"P").unwrap();
+            assert_eq!(ancestor.get::<Name>(b"S").unwrap().as_str(), role);
+        }
     }
 
     #[test]
@@ -1837,7 +1841,7 @@ fn continued_footnote_notice_stays_in_tagged_text() {
 
 /// #5534 review: a floating picture or text box in front of the text is drawn after the shaded
 /// paragraph below its anchor, so the shading doesn't cover it, but a tagged PDF still reads it
-/// (the picture's Figure, the box's paragraph) right after its anchor paragraph, not after the
+/// (the picture's Figure, the box's section) right after its anchor paragraph, not after the
 /// rest of the page.
 #[test]
 fn a_floating_object_is_read_after_its_anchor_though_drawn_over_the_text_below() {
@@ -1861,10 +1865,23 @@ fn a_floating_object_is_read_after_its_anchor_though_drawn_over_the_text_below()
         p
     };
     let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 100.0, y: 4.0, ..Default::default() };
-    for (name, text_box, expected) in [("picture", false, ["P", "Div", "P"]), ("text box", true, ["P", "P", "P"])] {
+    for (name, text_box, expected) in [("picture", false, ["P", "Div", "P"]), ("text box", true, ["P", "Sect", "P"])] {
         let mut d = Document::new();
         let object = if text_box {
-            let story = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Inside the box", CharProps::default()))]);
+            let mut inside = Paragraph::with_text("Inside", CharProps::default());
+            let picture = InlineObject::Image {
+                media: d.add_media(png(), "png"),
+                w: 8.0,
+                h: 4.0,
+                alt: "Swatch".into(),
+                float: Float::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            };
+            inside.insert_object(inside.len(), picture, &CharProps::default()).unwrap();
+            let blocks = vec![para_block(inside), para_block(Paragraph::with_text("Second line", CharProps::default()))];
+            let story = d.add_part(wordcraft_doc::PartKind::TextBox, blocks);
             InlineObject::Shape {
                 kind: ShapeKind::TextBox,
                 w: 120.0,
@@ -1924,6 +1941,11 @@ fn a_floating_object_is_read_after_its_anchor_though_drawn_over_the_text_below()
             .collect();
         let names: Vec<&str> = read.iter().map(|(s, _)| s.as_str()).collect();
         assert_eq!(names, expected, "{name}: three elements: {read:?}");
+        if text_box {
+            let children = tops[1].get::<hayro_syntax::object::Array>(b"K").unwrap();
+            let roles: Vec<_> = children.iter::<Dict>().map(|d| d.get::<Name>(b"S").unwrap().as_str().to_owned()).collect();
+            assert_eq!(roles, ["P", "Div", "P"], "the paragraphs and picture belong to the same box");
+        }
         // The second element read is the object's: it is drawn after the third, the paragraph below.
         let (object, after) = (&read[1].1, &read[2].1);
         assert!(
@@ -3828,6 +3850,7 @@ fn described_shapes_are_figures_with_their_description() {
         );
         let text_box = tagged_shape_pdf(Float { alt: described.clone(), ..float }, true);
         assert!(!text_box.contains("/Alt("), "{name}: a text box is not a Figure");
+        assert_eq!(text_box.matches("/S/Sect").count(), 1, "{name}: one section for the text box");
         assert_eq!(text_box.matches("/S/P").count(), 2, "{name}: the text box's text is read as a paragraph");
     }
 }
