@@ -8,6 +8,8 @@
 
 > **Pointer update:** 2026-12-11 · Off the paper, a held Format Painter drag keeps the copy pointer and a selection-bar drag keeps the arrow (#8434).
 
+> **Page defaults** · 2026-12-17 · Apply a preset or finish Custom Margins, then choose Layout › Margins › Set As Default… and confirm. New blank documents use the current section’s margins, paper size, orientation, vertical alignment and header and footer settings. Header and footer text stays in the source document (#7888).
+
 ## Select Similar safety (#4834)
 
 Select Similar selects only the first matching run and returns every matching range, preventing formatting or deletion of intervening text (#4834). Full noncontiguous selection remains separate; readiness estimates are unchanged. The CLI/MCP result keeps `runs` and adds ordered `ranges` with `anchor` and `focus` positions. Ranges refer to the original document. Apply destructive edits in reverse document order so edits do not move the remaining ranges. Matching still compares direct character properties in the current story; it does not resolve inherited style equivalence. Original regressions and command/save/reopen checks cover this bounded behavior. Native Word and desktop interaction are untested.
@@ -502,6 +504,7 @@ labels unambiguous. Those extra-number assignments have not been compared with W
 | 2026-10-29 | trivial | Table Properties: the Row, Column and Cell settings apply to every selected row, column and cell, as in Word, not to the caret's alone, so selecting the whole table and unticking Allow row to break across pages keeps every row whole; Allow row to break and Repeat as header row show as mixed when the selected rows differ and change nothing until clicked; the row-height rule box has an accessible name (#4857) |
 | 2026-10-27 | trivial | File › Options › Proofing › AutoCorrect Options opens its dialog with no document open (Start screen); it did nothing there (#4585) |
 | 2026-10-19 | trivial | Empty window (#3126): with no document open (Esc on the Start screen, File › Close), the page area says no document is open and offers Blank document, Browse… and Home; Home goes back to the Start screen without making a document |
+| 2026-12-17 | trivial | Layout › Margins asks before saving the current page setup for new blank documents (#7888). |
 | 2026-11-15 | trivial | Set As Default in the Font dialog asks "This document only?" / "All documents based on the Normal template?"; Modify Style offers New documents based on this template; Design › Set as Default saves for real; File › Options › Advanced › Reset… (#4237). Paragraph and Page Setup have no Set As Default button yet (framework widgets) |
 | 2026-10-28 | trivial | Web build: a Ctrl/Cmd-clicked document link opens in a new tab with `noopener,noreferrer`, so the linked page can't navigate WordCraft's tab (#3733) |
 

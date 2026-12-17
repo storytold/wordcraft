@@ -3718,6 +3718,41 @@ fn closing_set_as_default_returns_to_the_dialog() {
     assert!(store.get().is_none());
 }
 
+/// #7888: saving custom margins from Layout requires confirmation and leaves the
+/// current document's undo history alone. A restart picks up all four sides.
+#[test]
+fn margins_menu_saves_the_current_page_setup_only_after_confirmation() {
+    use crate::test_harness::frames;
+    use egui::accesskit::Role;
+
+    let (mut app, store) = app_with_template();
+    app.run("layout.margins", json!({"left": 52, "right": 60, "top": 78, "bottom": 66})).unwrap();
+    app.run("ui.tab", json!({"tab": "Layout"})).unwrap();
+    let undo = app.session.undo_labels();
+    let mut h = app_harness(app);
+    frames(&mut h, 3);
+    for answer in ["Cancel", "OK"] {
+        h.get_by_role_and_label(Role::Button, "Margins").click();
+        frames(&mut h, 3);
+        h.get_by_role_and_label(Role::MenuItem, "Set As Default…").click();
+        frames(&mut h, 3);
+        assert!(is_open(h.state(), "layoutSetDefault"));
+        assert!(store.get().is_none(), "opening or cancelling the question must not write");
+        press(&mut h, answer);
+        assert!(h.state().dialog_host.is_empty());
+        assert_eq!(h.state().session.undo_labels(), undo);
+    }
+    let saved = restarted(&store).last_section;
+    assert_eq!((saved.margin_left, saved.margin_right, saved.margin_top, saved.margin_bottom), (52.0, 60.0, 78.0, 66.0));
+
+    // Without preferences, the section can still be edited but no default can be saved.
+    h.state_mut().session.normal_store = None;
+    h.get_by_role_and_label(Role::Button, "Margins").click();
+    frames(&mut h, 3);
+    assert!(h.get_by_role_and_label(Role::MenuItem, "Set As Default…").accesskit_node().is_disabled());
+    assert!(!h.get_by_role_and_label(Role::MenuItem, "Custom Margins…").accesskit_node().is_disabled());
+}
+
 /// The Design ribbon's Set as Default opens the question; nothing is saved until its OK.
 #[test]
 fn design_ribbon_set_as_default_asks_first() {
