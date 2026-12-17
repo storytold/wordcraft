@@ -20,6 +20,8 @@
 
 > **Validation status:** 2026-12-11 · trivial · WebP coverage notes distinguish allocation, frame header and decode failures (#8187). Independent endpoint review remains open.
 
+> **Validator tooling** · 2026-12-16 · The validator source audit restricts macro and capture names to ASCII so that two spellings of the same name cannot pass as distinct definitions (#10788).
+
 > **Tagged PDF update** · 2026-12-16 · A floating text box now has its own section at its anchor in the reading order. Reading order within the anchor paragraph remains at paragraph granularity. (#7440)
 
 > **Tagged PDF update:** 2026-12-11 · Margin line numbers are artifacts in tagged PDFs. Footnote continuation notices stay in the reading order (#7439).
@@ -313,6 +315,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-14 | trivial | Pagination gap #4: Word 2003's indent rules beside floating objects (`w:doNotSuppressIndentation`, a `.doc`'s `Copts.fWW11IndentRules`) followed below compatibility mode 15 for unnumbered paragraphs (#5939); files turn them on only once craft-libs reads the setting |
 | 2026-11-12 | minor | #5875 round 18: package entry and availability lookups carry explicit absence/unknown states; the observation gate resolves bounded helper/accessor aliases and pins completeness predicates and reader derives. Qualified standard macros and four inert attributes are supported; named-field bindings and trait bodies remain closed grammar. Synthetic controls only; independent endpoint review remains required and readiness estimates are unchanged. |
 | 2026-11-12 | minor | #5875 round 15: gate every owner root, report unresolved custom-property checks, suppress unused-comment absence on incomplete memberships, count unowned exclusions as out of scope, and harden the lexical contract gate; synthetic controls only, readiness estimates unchanged |
+| 2026-12-16 | trivial | The audit checks macro identity before expanding templates, including unused definitions (#10788). |
 | 2026-11-12 | minor | #5875 W6: generated observation contracts and access gate, per-part auxiliary completeness, explicit package-registry exception; independent endpoint review required, estimates unchanged |
 | 2026-11-12 | minor | #5875 W5: symmetric extension activation and one duplicate-ID binding policy; estimates unchanged |
 | 2026-11-12 | minor | #5875 W3/W4: per-part observations, distinct glossary memberships and established-unowned declarations scoped only to the named package registry; estimates unchanged |
