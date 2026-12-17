@@ -6,6 +6,8 @@
 
 > **Page Setup update:** 2026-11-07 · Page Setup number boxes keep long input inside the field, including accepted margin values after focus leaves (#5650); accepted ranges and readiness estimates are unchanged.
 
+> **Draw update** · 2026-12-17 · A sharpened pencil marks the Pencil tool. Its stroke has a repeatable grain. Pen and Highlighter still draw smooth lines (#6676).
+
 > **Pointer update:** 2026-12-11 · Off the paper, a held Format Painter drag keeps the copy pointer and a selection-bar drag keeps the arrow (#8434).
 
 ## Select Similar safety (#4834)
@@ -165,6 +167,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 |---|---|---|
 | 2026-12-12 | minor | Hovering Increase Font Size keeps the page and its selection toolbar in place when larger text would spill onto a second sheet (#10591). |
 | 2026-12-12 | trivial | The Read Aloud player accepts a dragged or typed reading speed. Normal speed resets it to 1× (#10635). |
+| 2026-12-17 | minor | Draw › Pencil uses the same grain during a drag, on the page, in Ink Replay and in PDF. A tap remains a dot (#6676). |
 | 2026-11-23 | trivial | Selection: a double-click in a footnote or endnote selects the word and a triple-click the paragraph, as in the body; they were taken for leaving a header or footer, so nothing was selected and the caret went back to the body (#6290) |
 | 2026-11-17 | trivial | Review › Compare: the paragraphs taken from the revised document name the result's lists, the original's where the definitions match, instead of the ids they had in the revised document's own numbering, which named another list or none (#6900; `cmd::tools::tests::compare_stage0::a_revised_paragraph_keeps_its_list_in_the_result`) |
 | 2026-11-03 | trivial | Single replacement preserves selection-limited and cleared Navigation results (#4891); replacement movement and whole-story counts unchanged |

@@ -5,6 +5,56 @@ use wordcraft_layout::{LayoutCache, LayoutOptions, layout};
 
 mod color_glyphs;
 
+/// #6676: even a straight two-point pencil stroke has grain. Check the interior so
+/// neither the round ends nor the antialiasing of the outer edge count as texture.
+#[test]
+fn pencil_has_repeatable_grain_along_a_straight_stroke() {
+    use wordcraft_doc::freeform::{Freeform, InkTool};
+    use wordcraft_doc::para::InlineObject;
+    use wordcraft_geom::Rect;
+    use wordcraft_layout::display::object_display;
+
+    let doc = Document::new();
+    let pages = layout(&doc, &mut LayoutCache::new(), &LayoutOptions::default());
+    let area = Rect::new(0.0, 0.0, 80.0, 16.0);
+    let render = |tool, width, hide_ink, points| {
+        let line = InlineObject::Shape {
+            kind: ShapeKind::Freeform,
+            w: area.w,
+            h: area.h,
+            fill: None,
+            stroke: Some(Rgb::BLACK),
+            stroke_width: width,
+            float: Default::default(),
+            story: None,
+            freeform: Some(Arc::new(Freeform::ink(tool, area.w, area.h, points))),
+            effects: Default::default(),
+            extra: Default::default(),
+        };
+        let opts = DisplayOptions { hide_ink, ..Default::default() };
+        let items = object_display(&doc, &pages.pages[0], &line, area, None, &opts);
+        render_items(&doc, &items, area, 4.0, &RenderOptions::default())
+    };
+    let stroke = |tool, width, hide| render(tool, width, hide, vec![[4.0, 8.0], [76.0, 8.0]]);
+    for width in [InkTool::Pencil.default_width(), 6.0] {
+        for tool in [InkTool::Pen, InkTool::Highlighter, InkTool::Pencil] {
+            let image = stroke(tool, width, false);
+            let row: Vec<_> = (32..288).map(|x| image.pixel(x, 32)[3]).collect();
+            assert!(row.iter().all(|&a| a > 0), "continuous stroke");
+            let varied = row.iter().any(|a| a.abs_diff(row[0]) > 8);
+            assert_eq!(varied, tool == InkTool::Pencil, "{tool:?} at {width} pt");
+        }
+    }
+    let pencil = || stroke(InkTool::Pencil, 3.0, false).pixels;
+    assert!(pencil() == pencil(), "grain must not move between frames");
+    assert!(stroke(InkTool::Pencil, 3.0, true).pixels.iter().all(|&channel| channel == 0));
+    for tap in [vec![[8.0, 8.0]], vec![[8.0, 8.0]; 2]] {
+        let dot = render(InkTool::Pencil, 4.0, false, tap);
+        assert!(dot.pixel(32, 32)[3] > 0);
+        assert_eq!(dot.pixel(32, 44)[3], 0, "dot stays inside the tip");
+    }
+}
+
 /// The first and last pixel rows with ink in a black-on-white [`render_text_line`] raster.
 fn ink_rows(img: &Rendered) -> Option<(usize, usize)> {
     let w = img.width as usize * 4;
