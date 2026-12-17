@@ -178,3 +178,45 @@ fn a_joined_paragraphs_later_lines_start_below_a_taller_shared_line() {
         }
     }
 }
+
+#[test]
+fn a_joined_first_line_aligns_when_its_word_moves_below_the_shared_line() {
+    use wordcraft_doc::props::Align;
+
+    // Neither word is wider than the text area, but the two do not fit together.
+    let word = "W".repeat(27);
+    for cell in [false, true] {
+        let position = |paragraph| {
+            let path = if cell { Path(vec![0, 0, 0, paragraph]) } else { Path::top(paragraph as usize) };
+            Pos::new(StoryRef::Body, path, 0)
+        };
+        let make = |align, hidden, long| {
+            let (before, after) = if long { (word.as_str(), word.as_str()) } else { ("Alpha", "Beta") };
+            let mut d = Document::from_text(&format!("{before}\n{after}"));
+            super::in_wrap_test_font(&mut d);
+            d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.hidden = Some(hidden);
+            d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.align = Some(align);
+            if cell {
+                in_cell(&mut d);
+            }
+            lay(&d)
+        };
+        for align in [Align::Center, Align::Right] {
+            let moved = make(align, true, true);
+            let separate = make(align, false, true);
+            let before = moved.caret(&position(0)).unwrap();
+            let after = moved.caret(&position(1)).unwrap();
+            let reference = separate.caret(&position(1)).unwrap();
+            assert!(after.top > before.top + 1.0, "setup: first word moved below (cell {cell})");
+            assert!((after.x - reference.x).abs() < 0.5, "{align:?}, cell {cell}: moved {} vs separate {}", after.x, reference.x);
+
+            let shared = make(align, true, false);
+            let left = make(Align::Left, true, false);
+            let shared_before = shared.caret(&position(0)).unwrap();
+            let shared_after = shared.caret(&position(1)).unwrap();
+            let left_after = left.caret(&position(1)).unwrap();
+            assert!((shared_after.top - shared_before.top).abs() < 1.0, "setup: short word shares the line");
+            assert!((shared_after.x - left_after.x).abs() < 0.5, "{align:?}, cell {cell}: shared text follows the preceding text");
+        }
+    }
+}
