@@ -658,6 +658,10 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let repeat = ri >= header_rows.len() && ctx.header_repeats.saturating_add(header_cost) <= header_cap;
             let headers = if repeat { repeated_height } else { 0.0 };
             (x, fragment_bottom) = advance_fragment(ctx, pb, (ri, next), height, headers);
+            // A new fragment without repeated header rows opens with the table's top border, whatever was placed last.
+            if !repeat {
+                under_header.set(false);
+            }
             if repeat {
                 ctx.header_repeats = ctx.header_repeats.saturating_add(header_cost);
                 for h in header_rows.iter().filter_map(|hr| tl.rows.get(*hr)) {

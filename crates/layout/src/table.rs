@@ -234,7 +234,8 @@ pub(crate) fn at_page_top(row: &RowLayout) -> Option<RowLayout> {
                 items: at[c.items.start]..at[c.items.end],
                 content: at[c.content.start.min(n)]..at[c.content.end.min(n)],
                 end: c.end.map(|e| e + down),
-                align: c.align.clone(),
+                // Aligned over the taller row: the content moved down with it, so the offset stays.
+                align: c.align.as_ref().map(|a| CellAlign { valign: a.valign, dy: a.dy, height: a.height + down }),
             })
             .collect()
     } else {
