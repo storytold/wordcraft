@@ -18,6 +18,19 @@ fn session(text: &str) -> Session {
     s
 }
 
+/// A session whose text is laid out at `size` pt: a one-character cluster is then wider than the
+/// gesture threshold, so a strike confined to one wrapped cluster is the stroke the gesture reads.
+fn session_at_size(text: &str, size: f32) -> Session {
+    let mut doc = Document::from_text(text);
+    let end = doc.para_at(&Pos::body(0, 0)).expect("the paragraph").len();
+    doc.format_range(&Pos::body(0, 0), &Pos::body(0, end), &|c| {
+        c.size = Some(size);
+        c.size_cs = Some(size);
+    })
+    .unwrap();
+    Session::new(doc)
+}
+
 /// The characters of page 0 as they are laid out.
 fn text_map(s: &mut Session) -> PageText {
     let layout = s.layout();
@@ -102,15 +115,8 @@ fn circle_select_is_a_normal_selection_formatting_uses() {
     s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
     s.run("format.bold", &json!({})).unwrap();
     let reopened = round_trip(&mut s, "circle", "alpha beta gamma");
-    let bold: usize = reopened
-        .doc
-        .para(StoryRef::Body, &Path::top(0))
-        .unwrap()
-        .runs
-        .iter()
-        .filter(|r| r.props.bold == Some(true))
-        .map(|r| r.len)
-        .sum();
+    let bold: usize =
+        reopened.doc.para(StoryRef::Body, &Path::top(0)).unwrap().runs.iter().filter(|r| r.props.bold == Some(true)).map(|r| r.len).sum();
     assert_eq!(bold, 5, "the saved selection's formatting is still there");
 }
 
@@ -458,10 +464,11 @@ fn last_cluster_of_first_line(s: &mut Session) -> (usize, usize, wordcraft_geom:
 #[test]
 fn a_strike_through_the_last_visible_character_of_a_wrapped_line_deletes_it() {
     let text = "a".repeat(240);
-    let mut s = session(&text);
+    // 16 pt: the one-character cluster is wider than the 8 pt gesture threshold.
+    let mut s = session_at_size(&text, 16.0);
     let (from, to, r) = last_cluster_of_first_line(&mut s);
     assert_eq!(to - from, 1, "the first line ends in one character: {from}..{to}");
-    assert!(r.w > 0.0, "the cluster has a box of its own: {r:?}");
+    assert!(r.w >= 8.0, "the cluster's box meets the gesture threshold: {r:?}");
     let pts = across(r.x, r.right(), r.y + r.h / 2.0);
     let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
     assert_eq!(out["gesture"], json!("delete"), "{out}");
@@ -475,10 +482,11 @@ fn a_strike_through_the_last_visible_character_of_a_wrapped_line_deletes_it() {
 #[test]
 fn a_strike_through_the_last_visible_character_of_a_wrapped_right_to_left_line_deletes_it() {
     let text = "א".repeat(240);
-    let mut s = session(&text);
+    // 16 pt: the one-character cluster is wider than the 8 pt gesture threshold.
+    let mut s = session_at_size(&text, 16.0);
     let (from, to, r) = last_cluster_of_first_line(&mut s);
     assert_eq!(to - from, "א".len(), "the first line ends in one Hebrew letter: {from}..{to}");
-    assert!(r.w > 0.0, "the cluster has a box of its own: {r:?}");
+    assert!(r.w >= 8.0, "the cluster's box meets the gesture threshold: {r:?}");
     let pts = across(r.x, r.right(), r.y + r.h / 2.0);
     let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
     assert_eq!(out["gesture"], json!("delete"), "{out}");
@@ -585,9 +593,8 @@ fn a_cross_out_over_an_embedded_right_to_left_run_takes_only_that_run() {
 #[test]
 fn an_unrecognised_stroke_longer_than_the_ink_limit_keeps_its_end() {
     let mut s = session("alpha beta gamma");
-    let mut pts: Vec<[f32; 2]> = (0..wordcraft_doc::freeform::MAX_POINTS)
-        .map(|i| [100.0 + (i % 200) as f32 * 0.5, 500.0 + (i / 200) as f32 * 0.02])
-        .collect();
+    let mut pts: Vec<[f32; 2]> =
+        (0..wordcraft_doc::freeform::MAX_POINTS).map(|i| [100.0 + (i % 200) as f32 * 0.5, 500.0 + (i / 200) as f32 * 0.02]).collect();
     pts.push([380.0, 560.0]);
     let last = *pts.last().expect("a stroke");
     let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
@@ -623,6 +630,43 @@ fn a_backwards_l_inside_a_one_line_control_breaks_no_paragraph() {
     assert_eq!(s.doc.para_paths(StoryRef::Body).len(), 1, "still one paragraph");
 }
 
+/// A backwards L inside an empty rich-text content control consumes the placeholder before the
+/// split, as Enter does: the placeholder text is not left behind as ordinary document content.
+#[test]
+fn a_backwards_l_in_an_empty_rich_text_control_consumes_its_placeholder() {
+    let setup = || {
+        let mut s = session("alpha beta gamma");
+        s.sel = crate::Selection::caret(Pos::body(0, 5));
+        s.run("developer.richText", &json!({"tag": "notes"})).unwrap();
+        s
+    };
+    let mut enter = setup();
+    let range = enter.doc.control_at(&enter.sel.focus).expect("the rich-text control");
+    assert!(range.control.showing_placeholder, "the empty control shows its placeholder");
+    let (content_start, content_end) = (range.content_start().off, range.end.off);
+    let placeholder = enter.doc.para_at(&Pos::body(0, 0)).expect("the paragraph").text[content_start..content_end].to_owned();
+    assert!(!placeholder.is_empty(), "the placeholder has text");
+    enter.run("text.newParagraph", &json!({})).unwrap();
+
+    let mut s = setup();
+    let map = text_map(&mut s);
+    let cell = map.rows[0]
+        .cells
+        .iter()
+        .find(|c| c.pos.off > content_start && c.end < content_end && c.ch.is_alphanumeric())
+        .expect("the placeholder's text is mapped");
+    let r = cell.rect;
+    let x = r.x + r.w / 2.0;
+    let mut pts = down(x, r.y - 6.0, r.bottom() + 10.0);
+    pts.extend(across(x, x - 26.0, r.bottom() + 10.0).into_iter().skip(1));
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("newLine"), "{out}");
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(!text.contains(&placeholder), "the placeholder is consumed, not left as content: {text:?}");
+    assert_eq!(text, enter.doc.plain_text(StoryRef::Body), "the split leaves the text Enter leaves");
+    assert_eq!(s.doc.para_paths(StoryRef::Body).len(), enter.doc.para_paths(StoryRef::Body).len(), "the paragraph splits as Enter splits it");
+}
+
 /// Ink to Shape converts an ordinary pen's straight stroke, but the Action Pen's fallback for a
 /// stroke that made no gesture is ink, as its result reports.
 #[test]
@@ -640,4 +684,3 @@ fn an_unrecognised_action_pen_stroke_stays_ink_even_with_ink_to_shape_on() {
     assert_eq!(out["gesture"], json!("ink"), "{out}");
     assert_eq!(super::ink(&s).len(), 1, "the stroke is ink, not a converted shape");
 }
-

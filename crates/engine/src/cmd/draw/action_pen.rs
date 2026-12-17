@@ -241,7 +241,13 @@ impl PageText {
     pub fn hit(&self, x: f32, y: f32) -> Option<Pos> {
         let reach = |r: &RowBox| {
             let v = band_distance(y, r);
-            let h = if x < r.left { r.left - x } else if x > r.right { x - r.right } else { 0.0 };
+            let h = if x < r.left {
+                r.left - x
+            } else if x > r.right {
+                x - r.right
+            } else {
+                0.0
+            };
             (v, h)
         };
         let row = self
@@ -1068,7 +1074,9 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
                 return Ok(out);
             }
             crate::cmd::controls::prepare_edit(s)?;
-            let at = s.sel.focus.clone();
+            // A control that showed its placeholder has it selected: consume that selection before
+            // the split, as Enter does, so the placeholder text does not stay as ordinary content.
+            let at = delete_selection(s)?;
             let new = split_para(s, &at)?;
             s.sel = Selection::caret(new.clone());
             let mut out = sel_result(s)?;
@@ -1221,15 +1229,7 @@ mod tests {
             end_x: 100.0,
             ch: 'א',
         };
-        let row = RowBox {
-            story: StoryRef::Body,
-            path,
-            top: 100.0,
-            bottom: 112.0,
-            left: 100.0,
-            right: 110.0,
-            cells: vec![cell],
-        };
+        let row = RowBox { story: StoryRef::Body, path, top: 100.0, bottom: 112.0, left: 100.0, right: 110.0, cells: vec![cell] };
         assert_eq!(row.pos_at(110.0).map(|p| p.off), Some(0), "the right edge is where the letter starts");
         assert_eq!(row.pos_at(100.0).map(|p| p.off), Some(2), "the left edge is where it ends");
     }
