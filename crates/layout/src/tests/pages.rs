@@ -187,6 +187,59 @@ fn a_tall_footer_pushes_the_body_up() {
 }
 
 #[test]
+fn an_oversized_header_or_gap_leaves_body_lines_on_the_page() {
+    crate::test_fonts();
+    let mut d = Document::from_text("First\nSecond");
+    let id = d.add_part(PartKind::Header, paras("Header", 1));
+    d.last_section.headers.default = Some(id);
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+    let height = d.last_section.page_h;
+    for (distance, gap) in [(height, 0.0), (height / 2.0, height)] {
+        d.last_section.header = distance;
+        d.last_section.header_gap = gap;
+        let l = lay(&d);
+        assert_eq!(l.pages.len(), 2);
+        for page in &l.pages {
+            let (top, bottom) = extent(&page.items, StoryRef::Body).unwrap();
+            assert!(top >= d.last_section.margin_top && bottom <= page.h - d.last_section.margin_bottom, "{distance} + {gap}: {top}..{bottom}");
+        }
+    }
+}
+
+#[test]
+fn a_tall_first_line_stays_on_the_page_when_the_header_takes_its_room() {
+    crate::test_fonts();
+    let mut d = Document::from_text("Title");
+    d.last_section.headers.default = Some(d.add_part(PartKind::Header, paras("Header", 1)));
+    d.last_section.header_gap = d.last_section.page_h;
+    d.last_section.margin_bottom = 0.0;
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(60.0));
+    let l = lay(&d);
+    let page = &l.pages[0];
+    let (top, bottom) = extent(&page.items, StoryRef::Body).unwrap();
+    assert!(top >= 0.0 && bottom <= page.h && bottom - top >= 60.0, "{top}..{bottom} on a {} pt page", page.h);
+}
+
+#[test]
+fn a_float_moves_up_with_a_tall_first_line_the_clamp_lifts() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    let mut d = Document::from_text("Title");
+    d.last_section.headers.default = Some(d.add_part(PartKind::Header, paras("Header", 1)));
+    d.last_section.header_gap = d.last_section.page_h;
+    d.last_section.margin_bottom = 0.0;
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(60.0));
+    let f = Float { wrap: Wrap::Square, h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, ..Default::default() };
+    d.insert_object(&Pos::body(0, 0), super::rect_shape(50.0, 20.0, f), &Default::default()).unwrap();
+    let l = lay(&d);
+    let page = &l.pages[0];
+    let (top, _) = extent(&page.items, StoryRef::Body).unwrap();
+    let shape = super::shapes(&page.items);
+    assert_eq!(shape.len(), 1);
+    assert!((shape[0].y - top).abs() < 0.01, "the float is at {}, the text at {top}", shape[0].y);
+}
+
+#[test]
 fn a_linked_tall_header_pushes_the_next_sections_body_down() {
     crate::test_fonts();
     // #454: section 2 has no header of its own and shows section 1's (link to previous).

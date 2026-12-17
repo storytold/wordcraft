@@ -878,7 +878,31 @@ impl<'a> Flow<'a> {
         // Mirror indents: on an even (left-hand) page the inside indent is on the right, so the
         // paragraph's lines (broken for the same width) move over by the indents' difference.
         let x = pb.col_x() + mirror_shift(&self.pl.rp, pb.number, pb.web);
-        let y = pb.y + lead;
+        let mut y = pb.y + lead;
+        // A fresh column must take a line even when it is taller than the room left
+        // by the header. Use the margins of the section that started the page, even
+        // if a continuous section has since changed them.
+        if !pb.web
+            && pb.at_page_top()
+            && let Some(page) = pb.pages.last()
+            && let Some((_, frame)) = page.sect_frames.first()
+            && pb.page_top > frame.margin_top.abs()
+            && let Some(first) = self.pl.lines.get(l0)
+        {
+            let clamped = y.min((page.h - first.height).max(frame.margin_top.abs()));
+            // Floats and late floats are placed from the paragraph's top: move it up with the text,
+            // and so the floats already placed from it (a paragraph's first piece) and their wrap
+            // areas, which `rel` and the lines were laid out relative to.
+            let lift = y - clamped;
+            self.anchor_y -= lift;
+            if l0 == 0 && lift > 0.0 {
+                self.float_rects.values_mut().for_each(|f| f.lift(lift));
+                for area in pb.excl.iter_mut().skip(self.excl_mark.max(pb.seeded)) {
+                    area.0.y -= lift;
+                }
+            }
+            y = clamped;
+        }
         // Notes that no longer fit below the text (a long one, or the rest of one continued from
         // the page before) get what's left under it and continue on the next page.
         if !pb.notes.is_empty()
