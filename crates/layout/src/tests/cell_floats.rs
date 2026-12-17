@@ -493,3 +493,130 @@ fn a_picture_shown_once_stays_one_where_the_row_opens_without_growing() {
         .collect();
     assert_eq!(images.len(), 1, "{images:?}");
 }
+
+#[test]
+fn a_row_ends_a_page_only_where_the_border_closing_a_merge_running_on_fits_below_it() {
+    // As without a merge (`a_row_ends_a_page_only_where_the_border_closing_the_table_fits_below_it`), with the second
+    // row continuing a merge that runs on into the third: the 6 pt border closing the merge on page 1 needs its room.
+    use wordcraft_doc::props::{Borders, VMerge};
+    for (second, page) in [(339.0, 0), (345.0, 1)] {
+        let mut d = Document::from_text("");
+        let mut t = tall_rows(3, 1);
+        t.props.cell_margins = Some([0.0; 4]);
+        let thin = coloured(0, 160, 0, 0.5);
+        t.props.borders = Some(Borders { top: Some(thin), bottom: Some(coloured(0, 0, 255, 6.0)), between: Some(thin), ..Default::default() });
+        t.rows[1].props.height = Some(second);
+        t.rows[2].props.height = Some(100.0);
+        t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+        t.rows[1].cells[0].props.vmerge = VMerge::Continue;
+        t.rows[2].cells[0].props.vmerge = VMerge::Continue;
+        d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let on = l.pages.iter().position(|p| p.items.iter().any(|it| matches!(it, Placed::Cell { row: 1, .. })));
+        assert_eq!(on, Some(page), "a {second} pt second row");
+    }
+}
+
+#[test]
+fn the_border_opening_a_cell_at_a_page_top_stays_at_its_top_when_the_row_splits() {
+    // A centred cell without a top border of its own opens the page with the table's. Split where its content doesn't
+    // all fit, the cell runs from its top again: its content moves up, the border opening it stays at the row's top.
+    use crate::table::{CellAlign, CellPart, MergeEdges, PageEdge, RowLayout, at_page_top, split_row};
+    let mut d = Document::from_text("");
+    let media = d.add_media(vec![0u8; 8], "png");
+    let image = |y: f32, h: f32| Placed::Image {
+        rect: Rect::new(10.0, y, 50.0, h),
+        media: media.clone(),
+        crop: [0.0; 4],
+        story: StoryRef::Body,
+        path: Path::top(0),
+        off: usize::MAX,
+        spin: Default::default(),
+        fx: Default::default(),
+    };
+    let row = RowLayout {
+        edge: 0.0,
+        height: 100.0,
+        items: vec![
+            image(30.0, 10.0),
+            image(45.0, 25.0),
+            Placed::Cell {
+                rect: Rect::new(0.0, 0.0, 200.0, 100.0),
+                covered: false,
+                table: Path::top(0),
+                row: 0,
+                cell: 0,
+                story: StoryRef::Body,
+                clip: false,
+            },
+        ],
+        bottom: 0.0,
+        cells: vec![CellPart {
+            top: 0.0,
+            items: 0..3,
+            content: 0..2,
+            end: Some(70.0),
+            align: Some(CellAlign { valign: VAlign::Center, dy: 30.0, height: 40.0 }),
+        }],
+        merge: MergeEdges { page: vec![PageEdge::opening(0.0, 200.0, Some(coloured(255, 0, 0, 6.0)))], ..Default::default() },
+    };
+    let opened = at_page_top(&row).expect("opens");
+    let cell = &opened.cells[0];
+    assert!(!opened.items[cell.content.clone()].iter().any(|it| matches!(it, Placed::Rule { .. })), "the border isn't content");
+    let (part, _) = split_row(&opened, 40.0).expect("splits");
+    let rules: Vec<f32> = part.items.iter().filter_map(|it| if let Placed::Rule { y0, .. } = it { Some(*y0) } else { None }).collect();
+    assert_eq!(rules, vec![0.0], "the opening border in the part left on the page");
+}
+
+/// The background picture's clip and images on page 2 of a table whose second row, of 50 lines, has a `repeat` picture
+/// and goes on there, opened with a `top` border (0.5 pt between the rows).
+fn split_picture(repeat: wordcraft_doc::props::PictureRepeat, top: f32) -> (Rect, Vec<Rect>) {
+    use wordcraft_doc::props::{Borders, CellPicture, LineSpacing};
+    let mut d = Document::from_text("");
+    let media = d.add_media(vec![0u8; 8], "png");
+    let mut t = Table::new(2, 1, 400.0);
+    t.props.style = None;
+    t.props.borders = Some(Borders { top: Some(coloured(255, 0, 0, top)), between: Some(coloured(0, 160, 0, 0.5)), ..Default::default() });
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("row one", Default::default()))];
+    t.rows[1].cells[0].props.picture = Some(Box::new(CellPicture { media, size: [30.0, 20.0], repeat, align: [0.0; 2] }));
+    t.rows[1].cells[0].blocks = (0..50)
+        .map(|i| {
+            let mut p = Paragraph::with_text(&format!("line {i}"), Default::default());
+            p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+            p.props.space_after = Some(0.0);
+            wordcraft_doc::para_block(p)
+        })
+        .collect();
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2);
+    l.pages[1]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Clip { rect, items, .. } => {
+                Some((*rect, items.iter().filter_map(|i| if let Placed::Image { rect, .. } = i { Some(*rect) } else { None }).collect()))
+            }
+            _ => None,
+        })
+        .expect("the picture's clip")
+}
+
+#[test]
+fn a_cells_picture_split_over_pages_shows_the_rest_of_it_where_the_row_opens_a_page() {
+    // The row splits from page 1 to page 2, which it opens with the table's top border: 0.5 pt adds nothing to the
+    // row (the border between rows is as wide), 6 pt makes it taller. A stretched picture goes on with its lower part
+    // and reaches down as far as the row grows; a picture shown once at the cell's top was shown on page 1 and isn't
+    // shown again.
+    use wordcraft_doc::props::PictureRepeat;
+    for top in [0.5, 6.0] {
+        let (clip, images) = split_picture(PictureRepeat::Stretch, top);
+        assert_eq!(images.len(), 1, "{top} pt: {images:?}");
+        assert!(images[0].y < clip.y - 100.0, "{top} pt: the rest of the picture, not all of it: {images:?} in {clip:?}");
+        // The whole picture as the row laid it out (its 1,000 pt of lines and 0.5 pt band), reaching down as far as
+        // the border opening the page makes the row grow.
+        assert!((images[0].h - (1000.0 + top)).abs() < 0.01, "{top} pt: {images:?}");
+        let (clip, images) = split_picture(PictureRepeat::None, top);
+        assert!(images.iter().all(|r| r.bottom() <= clip.y + 0.01), "{top} pt: shown again: {images:?} in {clip:?}");
+    }
+}

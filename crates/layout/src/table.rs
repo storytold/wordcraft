@@ -80,9 +80,11 @@ pub(crate) fn closing_room(border: Border) -> f32 {
 }
 
 /// The room the borders closing `row` need below it where it ends a page between rows ([`PageEdge`]): what replaces
-/// the cells' own bottom borders there, or those.
+/// the cells' own bottom borders there, or those, and the borders closing the merges that run on past it
+/// ([`MergeEdges::end`]).
 pub(crate) fn page_closing_room(row: &RowLayout) -> f32 {
-    row.merge.page.iter().filter_map(|e| e.bottom.unwrap_or(e.own.1)).map(closing_room).fold(0.0, f32::max)
+    let merges = row.merge.end.iter().filter_map(|it| if let Placed::Rule { border, .. } = it { Some(*border) } else { None });
+    row.merge.page.iter().filter_map(|e| e.bottom.unwrap_or(e.own.1)).chain(merges).map(closing_room).fold(0.0, f32::max)
 }
 
 /// A cell's top and bottom edges where a page ends between rows. Word closes the table there with its own bottom
@@ -178,10 +180,11 @@ pub(crate) fn at_page_top(row: &RowLayout) -> Option<RowLayout> {
         let content = if tiled { row.cells[g].content.clone() } else { 0..0 };
         for i in range.clone() {
             let it = &row.items[i];
+            // The cell's content ends before the added border, which only its items hold.
+            at[i] = items.len();
             if i + 1 == range.end && matches!(it, Placed::Cell { .. }) {
                 items.append(&mut added);
             }
-            at[i] = items.len();
             if let Some(k) = own.iter().position(|o| *o == Some(i)) {
                 match edges[k].top {
                     Some(top) => items.extend(edges[k].rule(top, 0.0, 0.0)),
@@ -291,14 +294,49 @@ fn opened(it: &Placed, down: f32, areas: &[Rect], pictures: &[CellBackground]) -
     it
 }
 
-/// The pictures of a cell's background clipped to `from`, for the clip grown to `to` at its bottom: laid out again
-/// from the cell's `picture` (stretched, tiled or once, as it says). Without it a stretched picture covers `to`, and
-/// tiles keep their grid and gain the rows that cover the rest, or stretch over it past the tiles drawn at most.
+/// The pictures of a cell's background clipped to `from`, for the clip grown to `to` at its bottom. A clip that doesn't
+/// grow keeps them as they are. A background laid out over the whole of `from` is laid out again over `to` from the
+/// cell's `picture` (stretched, tiled or once, as it says). One split over pages keeps showing the rest of it: a
+/// stretched picture reaches down as far as the clip grows, tiles gain the rows that cover the rest, and a picture
+/// shown once stays. Without `picture` a stretched picture covers `to`, and tiles keep their grid and gain the rows
+/// that cover the rest, or stretch over it past the tiles drawn at most.
 fn regrown(items: &[Placed], from: Rect, to: Rect, picture: Option<&wordcraft_doc::props::CellPicture>) -> Vec<Placed> {
+    use wordcraft_doc::props::PictureRepeat;
+    let grows = to.h - from.h;
+    if grows.abs() < 0.01 {
+        return items.to_vec();
+    }
     if let Some(picture) = picture
         && let Some(Placed::Image { story, path, .. }) = items.iter().find(|it| matches!(it, Placed::Image { .. }))
     {
-        return cell_picture(picture, to, *story, &path.0);
+        let whole = cell_picture(picture, from, *story, &path.0);
+        let rects = |items: &[Placed]| -> Vec<Rect> {
+            items.iter().filter_map(|it| if let Placed::Image { rect, .. } = it { Some(*rect) } else { None }).collect()
+        };
+        let (laid, here) = (rects(&whole), rects(items));
+        let same = laid.len() == here.len()
+            && laid
+                .iter()
+                .zip(&here)
+                .all(|(a, b)| (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01 && (a.w - b.w).abs() < 0.01 && (a.h - b.h).abs() < 0.01);
+        if same {
+            return cell_picture(picture, to, *story, &path.0);
+        }
+        // Split over pages. One picture not at the picture's size is stretched (tiles past those drawn at most too).
+        let stretched = matches!(picture.repeat, PictureRepeat::Stretch)
+            || matches!(here.as_slice(), [r] if (r.w - picture.size[0]).abs() > 0.01 || (r.h - picture.size[1]).abs() > 0.01);
+        if stretched {
+            let mut out = items.to_vec();
+            for it in &mut out {
+                if let Placed::Image { rect, .. } = it {
+                    rect.h += grows;
+                }
+            }
+            return out;
+        }
+        if !matches!(picture.repeat, PictureRepeat::Tile) {
+            return items.to_vec();
+        }
     }
     if let [Placed::Image { rect, .. }] = items
         && *rect == from
