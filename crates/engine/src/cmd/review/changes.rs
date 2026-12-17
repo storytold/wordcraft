@@ -493,7 +493,11 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     }
     // Reclaim newly unreferenced headers and footers before collecting revision IDs, so discarded
     // parts cannot keep revisions alive.
-    s.doc.reclaim_header_footer_parts(&hf_before);
+    let session_blocks = s.building_blocks.values().flat_map(|fragment| &fragment.blocks);
+    if s.doc.reclaim_header_footer_parts(&hf_before, session_blocks) > 0 {
+        // A freed ID can be reused for a permanent part. Undo restores the original draft list.
+        s.new_header_parts.retain(|id| s.doc.parts.contains_key(id));
+    }
     // Keep revision entries still referenced by surviving stories or metadata (e.g., Ruby or
     // content-control run properties) and compact/remap the table; clear it directly when none
     // survive.

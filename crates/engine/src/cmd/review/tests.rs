@@ -2896,6 +2896,64 @@ fn resolve_all_keeps_a_header_referenced_by_a_document_quick_part() {
 }
 
 #[test]
+fn accept_all_keeps_a_header_referenced_by_a_session_quick_part() {
+    use wordcraft_doc::{Pos, StoryRef};
+
+    let (doc, [_, _, saved_header, _], _) = deleted_final_break_doc();
+    let mut s = Session::new(doc);
+    s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(2, "three".len()) };
+    s.run("insert.quickParts", &json!({"save": "Saved section"})).unwrap();
+
+    assert!(s.doc.glossary.is_empty());
+    assert!(
+        s.building_blocks["Saved section"]
+            .blocks
+            .iter()
+            .any(|block| { block.as_para().and_then(|p| p.section.as_deref()).and_then(|section| section.headers.default) == Some(saved_header) })
+    );
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(!s.doc.header_footer_refs().contains(&saved_header), "the body reference was removed");
+    assert!(s.doc.parts.contains_key(&saved_header), "the session Quick Part still references the header");
+
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    s.run("insert.quickParts", &json!({"insert": "Saved section"})).unwrap();
+    assert!(s.doc.header_footer_refs().contains(&saved_header));
+    assert_eq!(s.doc.plain_text(StoryRef::Part(saved_header)), "H1");
+}
+
+#[test]
+fn accept_all_reclaiming_a_draft_does_not_make_its_replacement_disposable() {
+    use wordcraft_doc::{Pos, StoryRef};
+
+    let (mut doc, _, _) = deleted_final_break_doc();
+    doc.para_mut(StoryRef::Body, &Pos::body(1, 0).path).unwrap().section.as_mut().unwrap().headers.default = None;
+    let mut s = Session::new(doc);
+    s.sel = crate::Selection::caret(Pos::body(1, 0));
+    let draft = s.run("insert.createHeader", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+    assert!(s.new_header_parts.contains(&draft));
+    assert_eq!(s.doc.sections()[1].1.headers.default, Some(draft));
+    let snapshot = s.edit_snapshot();
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(!s.doc.parts.contains_key(&draft), "bulk review reclaimed the original draft");
+    s.restore(snapshot);
+    assert!(s.doc.parts.contains_key(&draft), "rolling back restores the draft");
+    assert!(!crate::cmd::insert::saved_copy(&s).unwrap().parts.contains_key(&draft), "the restored draft is still disposable");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.doc.parts.contains_key(&draft), "undo restores the draft");
+    assert!(!crate::cmd::insert::saved_copy(&s).unwrap().parts.contains_key(&draft), "the undone draft is still disposable");
+    s.run("edit.redo", &json!({})).unwrap();
+
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    let replacement = s.run("insert.footer", &json!({"text": ""})).unwrap()["story"].as_u64().unwrap() as u32;
+    assert_eq!(replacement, draft, "the permanent empty footer reuses the freed ID");
+    let saved = crate::cmd::insert::saved_copy(&s);
+    let kept_in_save = saved.as_ref().unwrap_or(&s.doc).parts.contains_key(&replacement);
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!((kept_in_save, s.doc.parts.contains_key(&replacement)), (true, true), "save and close must keep the replacement");
+}
+
+#[test]
 fn accept_all_reclaims_a_header_referenced_only_by_discarded_glossary_history() {
     use std::sync::Arc;
     use wordcraft_doc::props::PropChange;

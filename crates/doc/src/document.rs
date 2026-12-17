@@ -5,7 +5,7 @@ use super::parts::{MAX_LINKED_BOXES, NoteSeparators, Part, PartKind, PermRange, 
 use super::position::{Path, Pos, StoryRef};
 use super::settings::{CoreProps, CustomProp, Settings};
 use super::text_walk::{TextMode, notes_and_boxes, story_word_count_of, text_of, walk};
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use super::{BTreeMap, CharProps, Document, InlineObject, Paragraph, SectionProps, StyleSheet, Table, edit, numbering, para, section};
 
@@ -579,12 +579,23 @@ impl Document {
     /// The header and footer part ids referenced by the last section and by section breaks in
     /// the body or saved building blocks (including in tables). Includes the earlier properties
     /// kept by pending section changes.
-    pub fn header_footer_refs(&self) -> std::collections::HashSet<u32> {
+    pub fn header_footer_refs(&self) -> HashSet<u32> {
         self.header_footer_refs_with_history(|_| true)
     }
 
-    fn header_footer_refs_with_history(&self, mut keep_change: impl FnMut(u32) -> bool) -> std::collections::HashSet<u32> {
-        let mut out = std::collections::HashSet::new();
+    fn header_footer_refs_with_history(&self, keep_change: impl FnMut(u32) -> bool) -> HashSet<u32> {
+        let mut out = HashSet::new();
+        let blocks = self.body.iter().chain(self.glossary.iter().flat_map(|entry| &entry.blocks)).map(Arc::as_ref);
+        Self::collect_header_footer_refs(blocks, Some(&self.last_section), keep_change, &mut out);
+        out
+    }
+
+    fn collect_header_footer_refs<'a>(
+        blocks: impl IntoIterator<Item = &'a Block>,
+        last_section: Option<&SectionProps>,
+        mut keep_change: impl FnMut(u32) -> bool,
+        out: &mut HashSet<u32>,
+    ) {
         let mut add = |mut sec: &SectionProps| {
             loop {
                 for set in [&sec.headers, &sec.footers] {
@@ -596,9 +607,10 @@ impl Document {
                 }
             }
         };
-        add(&self.last_section);
-        let glossary_blocks = self.glossary.iter().flat_map(|entry| &entry.blocks);
-        let mut stack: Vec<&Block> = self.body.iter().chain(glossary_blocks).map(Arc::as_ref).collect();
+        if let Some(section) = last_section {
+            add(section);
+        }
+        let mut stack: Vec<_> = blocks.into_iter().collect();
         while let Some(b) = stack.pop() {
             match b {
                 Block::Para(p) => {
@@ -609,18 +621,19 @@ impl Document {
                 Block::Table(t) => stack.extend(t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| c.blocks.iter().map(|b| &**b))),
             }
         }
-        out
     }
 
     /// Drop the header and footer parts among `was_referenced` (an earlier
-    /// [`Self::header_footer_refs`]) that no surviving section version refers to. Parts nothing
-    /// referred to before stay. Returns how many went.
-    pub fn reclaim_header_footer_parts(&mut self, was_referenced: &std::collections::HashSet<u32>) -> usize {
+    /// [`Self::header_footer_refs`]) that no surviving section version refers to. `session_blocks`
+    /// are live building blocks outside the document whose sections and history are not resolved
+    /// or cleaned up by the operation. Parts nothing referred to before stay. Returns how many went.
+    pub fn reclaim_header_footer_parts<'a>(&mut self, was_referenced: &HashSet<u32>, session_blocks: impl IntoIterator<Item = &'a Block>) -> usize {
         if was_referenced.is_empty() {
             return 0;
         }
         // Revision cleanup discards an out-of-bounds change and all history beneath it.
-        let live = self.header_footer_refs_with_history(|rev| (rev as usize) < self.revisions.len());
+        let mut live = self.header_footer_refs_with_history(|rev| (rev as usize) < self.revisions.len());
+        Self::collect_header_footer_refs(session_blocks, None, |_| true, &mut live);
         let before = self.parts.len();
         self.parts.retain(|id, p| !(matches!(p.kind, PartKind::Header | PartKind::Footer) && was_referenced.contains(id) && !live.contains(id)));
         before - self.parts.len()

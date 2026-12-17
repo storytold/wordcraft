@@ -695,14 +695,14 @@ impl Session {
 
     /// Take the undo step `run` made for a command back out of the document it started in, when
     /// the command ended up in another document (it opened or made one) and left the first
-    /// document's text as it was: opening a document is no edit to undo there.
+    /// document as it was: opening a document is no edit to undo there.
     pub(super) fn put_back_parked(&mut self, id: u64, before: Option<super::RunSnapshot>) {
-        let Some((doc, sel, history, redo, typing_open, evicted, column)) = before else { return };
+        let Some((doc, sel, history, redo, typing_open, evicted, column, drafts)) = before else { return };
         if !self.is_open(id) {
             return;
         }
         let _ = self.with_document(id, |s| {
-            if s.doc != doc {
+            if s.doc != doc || s.new_header_parts != drafts {
                 return;
             }
             s.sel = sel;

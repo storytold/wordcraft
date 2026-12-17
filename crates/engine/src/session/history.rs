@@ -14,6 +14,7 @@ impl Session {
         self.history.push(Arc::new(Undo {
             label: label.to_string(),
             doc: self.doc.clone(),
+            new_header_parts: self.new_header_parts.clone(),
             sel: self.sel.clone(),
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
@@ -72,6 +73,7 @@ impl Session {
         self.history.push(Arc::new(Undo {
             label: label.to_string(),
             doc,
+            new_header_parts: self.new_header_parts.clone(),
             edit_before: Some(sel.clone()),
             edit_after: Some(self.sel.clone()),
             replaces_body: false,
@@ -279,6 +281,7 @@ impl Session {
         let cur = Undo {
             label: u.label.clone(),
             doc: std::mem::replace(&mut self.doc, u.doc),
+            new_header_parts: std::mem::replace(&mut self.new_header_parts, u.new_header_parts),
             sel: std::mem::replace(&mut self.sel, u.sel),
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
@@ -316,6 +319,7 @@ impl Session {
         let cur = Undo {
             label: u.label.clone(),
             doc: std::mem::replace(&mut self.doc, u.doc),
+            new_header_parts: std::mem::replace(&mut self.new_header_parts, u.new_header_parts),
             sel: std::mem::replace(&mut self.sel, u.sel),
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
