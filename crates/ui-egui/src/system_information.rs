@@ -3,8 +3,10 @@
 use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 
 use craft::platform::diagnostics::{self, RuntimeDiagnostics, SystemDiagnostics};
-use craft::ui::contract::ShowContainer as _;
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Show as _, ShowContainer as _};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
+use craft::ui::display::Text;
 use craft::ui::runtime::access::{Politeness, announce};
 use craft::ui::runtime::commands::ClipItem;
 use craft::ui::runtime::windows::WindowHost;
@@ -83,25 +85,26 @@ impl StackDialog for PreviewDialog {
         let shown = Dialog::new(tl!("Copy System Information").to_string())
             .buttons([FooterButton::new(tl!("Close").to_string(), DialogRole::Cancel)])
             .show(ui, |ui, _| {
-                ui.label(tl!("Review this information before copying it. No documents or logs are included."));
+                Text::new(tl!("Review this information before copying it. No documents or logs are included.").to_string()).show(ui);
                 match &*state {
                     Phase::Ready(text) => {
-                        ui.add(egui::Label::new(text.as_str()).selectable(false));
-                        if ui.button(tl!("Copy")).clicked() && !WindowHost::of(ui.ctx()).injected_pass() {
+                        Text::new(text.clone()).show(ui);
+                        if Button::new(tl!("Copy").to_string()).id_salt("copy_system_information").show(ui).clicked()
+                            && !WindowHost::of(ui.ctx()).injected_pass()
+                        {
                             let result = offer_with_text_fallback(ui.ctx(), &[ClipItem::Text(text.as_str().into())], text, |_| {});
                             self.copied = Some(result);
                             announce(ui.ctx(), feedback(result), Politeness::Polite);
                         }
                         if let Some(result) = self.copied {
-                            ui.label(feedback(result));
+                            Text::new(feedback(result)).show(ui);
                         }
                     }
                     Phase::Unavailable => {
-                        ui.label(tl!("System information is unavailable on this device."));
+                        Text::new(tl!("System information is unavailable on this device.").to_string()).show(ui);
                     }
                     _ => {
-                        ui.spinner();
-                        ui.label(tl!("Collecting system information…"));
+                        Text::new(tl!("Collecting system information…").to_string()).show(ui);
                     }
                 }
             });
