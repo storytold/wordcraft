@@ -95,6 +95,33 @@ impl WordForm for DesignDefaultForm {
     }
 }
 
+/// Layout › Margins saves the current section's page setup, including custom margins.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LayoutDefaultForm {}
+
+impl WordForm for LayoutDefaultForm {
+    fn key(&self) -> &'static str {
+        "layoutSetDefault"
+    }
+
+    fn title(&self) -> Label {
+        Label::from(tl!("Set As Default (Page Setup)").to_string())
+    }
+
+    fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
+        Text::new(Label::from(
+            tl!("Use this section’s margins and page setup for new blank documents? This also saves paper size, orientation, vertical alignment and header and footer settings.")
+                .to_string(),
+        ))
+        .show(ui);
+        true
+    }
+
+    fn commands(&self) -> Vec<(String, Value)> {
+        vec![("layout.setDefault".into(), json!({"scope": "new"}))]
+    }
+}
+
 /// File › Options › Advanced › Reset: deletes the Normal template once the user confirms.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ResetDefaultsForm {}
@@ -125,11 +152,11 @@ impl WordForm for ResetDefaultsForm {
     }
 }
 
-/// Opens `designSetDefault` or `resetDefaults` by name; `None` for any other. (`setDefault` is opened by the dialog
-/// that asks.)
+/// Opens the standalone questions by name. Font opens its own `setDefault` question.
 pub(super) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     match name {
         "designSetDefault" => Some(open_form(app, parent, DesignDefaultForm::default())),
+        "layoutSetDefault" => Some(open_form(app, parent, LayoutDefaultForm::default())),
         "resetDefaults" => Some(open_form(app, parent, ResetDefaultsForm::default())),
         _ => None,
     }

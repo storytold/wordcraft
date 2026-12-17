@@ -56,6 +56,10 @@ pub(super) fn margins_items(ui: &mut Ui, app: &mut WordApp) {
             .show(ui);
     }
     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "pageSetup"}))).label(tl!("Custom Margins…")).show(ui);
+    MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "layoutSetDefault"})))
+        .label(tl!("Set As Default…"))
+        .enabled(app.session.normal_store.is_some())
+        .show(ui);
 }
 
 pub(super) fn orientation_items(ui: &mut Ui, app: &mut WordApp) {
