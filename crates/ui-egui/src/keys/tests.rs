@@ -1656,3 +1656,15 @@ fn ctrl_v_with_text_beside_an_image_pastes_the_picture() {
     assert_eq!(pictures(h.state_mut()), 1, "the bitmap is pasted");
     assert!(!body(h.state()).contains(url), "the URL is not inserted as text");
 }
+
+/// #10991: pasting inside an equation uses the paste event's text when present, ignoring a stale
+/// live clipboard (e.g., after an external tool restores the clipboard).
+#[test]
+fn equation_paste_uses_event_text_over_stale_clipboard() {
+    let mut h = app_harness(new_app());
+    run(&mut h, "insert.equation", json!({"linear": "a+"}));
+    offer(&h, vec![ClipItem::Html("<p><b>stale</b></p>".into()), ClipItem::Text("stale".into())]);
+    batch_frame(&mut h, vec![egui::Event::Paste("x".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(linear(&mut h), "a+x");
+}
