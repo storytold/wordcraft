@@ -867,6 +867,35 @@ fn backstage_save_browse_write_failure_shows_on_the_save_as_page() {
     h.get_by_label(msg.as_str());
 }
 
+/// #3397: the two dates are the document's own saved properties, even without a path on disk.
+#[test]
+fn info_shows_read_only_document_dates() {
+    use egui::accesskit::Role;
+    let mut a = new_app();
+    a.session.doc.core.created = "2024-02-29T23:45:12-05:00".into();
+    a.session.doc.core.modified = "2025-01-02T03:04:05Z".into();
+    let mut h = file_page(a, "info");
+    for label in ["Created: 2024-02-29 23:45:12 -05:00", "Last Modified: 2025-01-02 03:04:05 +00:00"] {
+        assert!(h.query_by_role_and_label(Role::Label, label).is_some(), "{label}");
+    }
+    assert!(!h.state().session.dirty && !h.state().session.can_undo());
+
+    // Imported metadata can have less precision. Keep the date and offset as recorded.
+    h.state_mut().session.doc.core.created = "1969-12-31".into();
+    h.state_mut().session.doc.core.modified = "2025-01-02T00:15+05:30".into();
+    h.run_steps(2);
+    h.get_by_label("Created: 1969-12-31");
+    h.get_by_label("Last Modified: 2025-01-02 00:15 +05:30");
+
+    // A missing or unreadable value must never pick up a previous date or today's clock.
+    h.state_mut().session.doc.core.created.clear();
+    h.state_mut().session.doc.core.modified = "2023-02-29".into();
+    h.run_steps(2);
+    h.get_by_label("Created: Not available");
+    h.get_by_label("Last Modified: Not available");
+    assert_eq!(h.state().session.doc.core.modified, "2023-02-29");
+}
+
 /// Info shows each property's name beside its field, the names in one column at the fields' start, as production's
 /// table did; the port once named the fields for assistive technology only, so the page showed five bare boxes.
 #[test]
