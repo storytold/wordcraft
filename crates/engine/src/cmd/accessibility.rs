@@ -323,14 +323,20 @@ impl Checker<'_> {
         for r in &p.runs {
             let text = p.text.get(start..start.saturating_add(r.len)).unwrap_or("");
             start = start.saturating_add(r.len);
-            if text.trim().is_empty() || r.props.hidden == Some(true) {
+            if text.trim().is_empty() {
                 continue;
             }
             let rc = doc.styles.resolve_char_in(p.props.style.as_deref(), table_chr, &r.props);
+            // Hidden text isn't drawn, whether hidden directly or by a style (the layout's `left_out`).
+            if rc.hidden {
+                continue;
+            }
             let TextColor::Rgb(fg) = rc.color else { continue };
             let bg = rc.highlight.or(rc.shading).or(para_shading).or(cell).unwrap_or(background);
             let ratio = contrast_ratio(fg, bg);
-            let large = rc.size >= 18.0 || (rc.bold && rc.size >= 14.0);
+            // Large text is judged by the size it is drawn at: superscript and subscript are smaller.
+            let size = rc.draw_size();
+            let large = size >= 18.0 || (rc.bold && size >= 14.0);
             let need = if large { 3.0 } else { 4.5 };
             if ratio < need {
                 let kind = if ratio < 3.0 { "warning" } else { "tip" };
@@ -1193,6 +1199,66 @@ mod tests {
         // The style's own light text on white, except where the paragraph sets a dark colour.
         let light = ink(Rgb(0xCC, 0xCC, 0xCC));
         assert_eq!(flagged(TableStyleParts::default(), light, None, [None, black, None, black], [None; 4]), [(0, 0), (1, 0)]);
+    }
+
+    /// The cells of a 2×2 table in a style whose text formatting is `style_chr`, each holding text
+    /// with the direct formatting given, that the contrast rule reports, as (row, column).
+    fn contrast_cells(style_chr: CharProps, runs: [CharProps; 4]) -> Vec<(u64, u64)> {
+        let mut d = Document::from_text("Intro");
+        d.core.title = "T".into();
+        std::sync::Arc::make_mut(&mut d.styles).upsert(wordcraft_doc::Style {
+            id: "Probe".into(),
+            name: "Probe".into(),
+            kind: wordcraft_doc::StyleKind::Table,
+            chr: style_chr,
+            table: Some(Default::default()),
+            ..Default::default()
+        });
+        let mut t = Table::new(2, 2, 300.0);
+        t.props.style = Some("Probe".into());
+        for (i, run) in runs.into_iter().enumerate() {
+            t.rows[i / 2].cells[i % 2].blocks = vec![para_block(Paragraph::with_text("Some text", run))];
+        }
+        d.body.push(std::sync::Arc::new(wordcraft_doc::Block::Table(t)));
+        let v = Session::new(d).run("file.accessibility", &json!({})).unwrap();
+        let mut at: Vec<(u64, u64)> = v["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["rule"] == "contrast")
+            .map(|i| (i["where"][1].as_u64().unwrap(), i["where"][2].as_u64().unwrap()))
+            .collect();
+        at.sort_unstable();
+        at
+    }
+
+    /// Large text (3:1) is judged at the size the text is drawn: a table style's 20 pt superscript
+    /// is drawn at 13 pt and needs 4.5:1, while 20 pt on the baseline stays large.
+    #[test]
+    fn contrast_uses_the_drawn_size_of_superscript_text() {
+        use wordcraft_doc::props::VertAlign;
+        // #888888 on white is about 3.5:1: enough for large text, not for normal text.
+        let grey = |c: CharProps| CharProps { color: Some(TextColor::Rgb(Rgb(0x88, 0x88, 0x88))), ..c };
+        let style = CharProps { size: Some(20.0), vert_align: Some(VertAlign::Superscript), ..Default::default() };
+        let runs = [
+            grey(CharProps::default()),
+            grey(CharProps { vert_align: Some(VertAlign::Baseline), ..Default::default() }),
+            // 28 pt superscript is drawn at 18 pt: still large.
+            grey(CharProps { size: Some(28.0), ..Default::default() }),
+            grey(CharProps { vert_align: Some(VertAlign::Subscript), ..Default::default() }),
+        ];
+        assert_eq!(contrast_cells(style, runs), [(0, 0), (1, 1)]);
+    }
+
+    /// Text hidden by its table style isn't drawn, so its contrast isn't checked; text the
+    /// paragraph sets visible again is.
+    #[test]
+    fn contrast_skips_text_hidden_by_a_table_style() {
+        let pale = |hidden: Option<bool>| CharProps { color: Some(TextColor::Rgb(Rgb(0xCC, 0xCC, 0xCC))), hidden, ..Default::default() };
+        let style = CharProps { hidden: Some(true), ..Default::default() };
+        assert_eq!(contrast_cells(style, [pale(None), pale(Some(false)), pale(None), pale(Some(true))]), [(0, 1)]);
+        // Without the style hiding it, the same pale text is reported wherever it isn't hidden.
+        assert_eq!(contrast_cells(CharProps::default(), [pale(None), pale(Some(false)), pale(None), pale(Some(true))]), [(0, 0), (0, 1), (1, 0)]);
     }
 
     /// The table style is worked out once per table: each table still gets its own style's
