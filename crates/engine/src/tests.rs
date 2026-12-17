@@ -8294,11 +8294,14 @@ fn copied_drawing_with_oversized_rtf_and_usable_html_succeeds() {
 
     let r = run(&mut s, "edit.cut", json!({}));
     assert!(s.clipboard.is_some(), "session clipboard should be updated");
-    let html = r["html"].as_str().unwrap();
-    let rtf = r["rtf"].as_str().unwrap();
+    let html = r["html"].as_str().unwrap().to_string();
     assert!(html.len() <= crate::cmd::paste::MAX_PASTE_BYTES, "HTML fits: {}", html.len());
-    assert!(rtf.len() > crate::cmd::paste::MAX_PASTE_BYTES, "RTF alone exceeds cap: {}", rtf.len());
+    assert!(r.get("rtf").is_none(), "RTF over the cap is left out of the result");
     assert_eq!(html.matches("data:image/png;base64,").count(), 2, "both image and rendered drawing appear in HTML");
+    // The returned bundle goes straight into an explicit Paste Special as HTML.
+    let mut other = Session::new(wordcraft_doc::Document::new());
+    let pasted = other.run("edit.pasteSpecial", &json!({"text": r["text"], "html": html, "as": "html"}));
+    assert!(pasted.is_ok(), "Paste Special accepts the copy's own bundle: {pasted:?}");
 }
 
 /// Cut and Copy with a bare caret beside an object (collapsed selection) change nothing (#5859).

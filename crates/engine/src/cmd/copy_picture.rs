@@ -45,6 +45,28 @@ struct Budget {
     remaining_drawings: usize,
     remaining_pixels: f32,
     remaining_png_bytes: usize,
+    /// PNG bytes the HTML headroom still allows, used once a drawing no longer fits the RTF room.
+    html_png_bytes: usize,
+}
+
+impl Budget {
+    /// Take `len` PNG bytes from the RTF budget when they fit there, else from the HTML headroom
+    /// (which then becomes the budget for the rest of the copy). False when neither fits.
+    fn take_png(&mut self, len: usize) -> bool {
+        if len > self.remaining_png_bytes {
+            if len > self.html_png_bytes {
+                return false;
+            }
+            self.remaining_png_bytes = self.html_png_bytes;
+        }
+        self.remaining_png_bytes -= len;
+        self.html_png_bytes = self.html_png_bytes.saturating_sub(len);
+        true
+    }
+
+    fn exhausted(&self) -> bool {
+        self.remaining_drawings == 0 || self.remaining_png_bytes.max(self.html_png_bytes) == 0 || self.remaining_pixels < 1.0
+    }
 }
 
 /// Replace renderable shapes, text boxes and groups in `d`'s body (also in table cells) with
@@ -55,8 +77,8 @@ pub(crate) fn pictures_for_drawings(s: &mut Session, d: &mut Document) -> usize 
     if summary.count == 0 {
         return 0;
     }
-    let png_budget = transfer_png_budget(summary.media_bytes, summary.text_bytes);
-    if png_budget == 0 {
+    let (rtf_png_budget, html_png_budget) = transfer_png_budgets(summary.media_bytes, summary.text_bytes);
+    if rtf_png_budget.max(html_png_budget) == 0 {
         return 0;
     }
     let resolved_sizes = if summary.has_rel_size { resolve_selection_sizes(s, d) } else { Vec::new() };
@@ -77,13 +99,17 @@ pub(crate) fn pictures_for_drawings(s: &mut Session, d: &mut Document) -> usize 
         chain_boxes,
     };
 
-    let mut budget =
-        Budget { remaining_drawings: summary.count.min(MAX_DRAWINGS), remaining_pixels: MAX_TOTAL_PIXELS, remaining_png_bytes: png_budget };
+    let mut budget = Budget {
+        remaining_drawings: summary.count.min(MAX_DRAWINGS),
+        remaining_pixels: MAX_TOTAL_PIXELS,
+        remaining_png_bytes: rtf_png_budget,
+        html_png_bytes: html_png_budget,
+    };
     let mut added = Media::new();
     let mut size_iter = resolved_sizes.into_iter();
     let mut todo: Vec<(&mut Block, usize)> = d.body.iter_mut().rev().map(|b| (Arc::make_mut(b), 0)).collect();
     while let Some((b, depth)) = todo.pop() {
-        if budget.remaining_drawings == 0 || budget.remaining_png_bytes == 0 || budget.remaining_pixels < 1.0 {
+        if budget.exhausted() {
             break;
         }
         match b {
@@ -163,19 +189,16 @@ fn scan_drawings(d: &Document) -> Summary {
     Summary { count, has_rel_size, text_bytes, media_bytes, text_boxes }
 }
 
-fn transfer_png_budget(existing_media_bytes: usize, text_bytes: usize) -> usize {
-    // RTF hex-encodes every PNG byte (2x) and expands markup around text. Prefer keeping both
-    // RTF and HTML within MAX_PASTE_BYTES; when RTF already exceeds it, budget against HTML's
-    // base64 headroom (4/3x) so an HTML-only paste in another window still keeps the drawings.
+/// PNG bytes the drawings may add: first keeping RTF (hex, 2x) within
+/// [`crate::cmd::paste::MAX_PASTE_BYTES`], then keeping HTML (base64, 4/3x) within it, so a drawing
+/// too big for RTF's room still reaches an HTML-only paste in another window.
+fn transfer_png_budgets(existing_media_bytes: usize, text_bytes: usize) -> (usize, usize) {
     let estimated_base_rtf = existing_media_bytes.saturating_mul(2).saturating_add(text_bytes.saturating_mul(4)).saturating_add(65_536);
     let rtf_room = crate::cmd::paste::MAX_PASTE_BYTES.saturating_sub(estimated_base_rtf);
-    if rtf_room > 0 {
-        return MAX_TOTAL_PNG_BYTES.min(rtf_room / 2);
-    }
     let base64_media = (existing_media_bytes / 3).saturating_mul(4).saturating_add(4);
     let estimated_base_html = base64_media.saturating_add(text_bytes.saturating_mul(2)).saturating_add(65_536);
     let html_room = crate::cmd::paste::MAX_PASTE_BYTES.saturating_sub(estimated_base_html);
-    MAX_TOTAL_PNG_BYTES.min((html_room / 4).saturating_mul(3))
+    (MAX_TOTAL_PNG_BYTES.min(rtf_room / 2), MAX_TOTAL_PNG_BYTES.min((html_room / 4).saturating_mul(3)))
 }
 
 /// Resolve layout frame sizes for drawings in `d` whose stored size uses `rel_w` or `rel_h`,
@@ -390,7 +413,7 @@ fn replace_drawings(
             continue;
         }
         let (w, h) = resolved_sizes.next().flatten().unwrap_or((stored_w, stored_h));
-        if budget.remaining_drawings == 0 || budget.remaining_png_bytes == 0 || budget.remaining_pixels < 1.0 {
+        if budget.exhausted() {
             break;
         }
         let pixel_cap = MAX_PICTURE_PIXELS.min((budget.remaining_pixels / budget.remaining_drawings as f32).max(1.0));
@@ -399,10 +422,9 @@ fn replace_drawings(
         };
         budget.remaining_drawings -= 1;
         budget.remaining_pixels = (budget.remaining_pixels - used_pixels).max(0.0);
-        if png.len() > budget.remaining_png_bytes {
+        if !budget.take_png(png.len()) {
             break;
         }
-        budget.remaining_png_bytes -= png.len();
         let mut n = added.len() + 1;
         let key = loop {
             let key = format!("drawing{n}.png");
