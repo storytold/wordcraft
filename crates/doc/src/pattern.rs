@@ -184,13 +184,54 @@ mod tests {
 
     #[test]
     fn every_preset_has_marks_and_unknown_names_fall_back() {
-        for p in PATTERN_PRESETS {
+        // The marks each preset is made of, not just that it draws something: a wrong geometry
+        // (or a name that fell through to the default) cannot pass.
+        let expected = [
+            ("ltHorz", (0, 1, 0)),
+            ("dkHorz", (0, 2, 0)),
+            ("ltVert", (0, 1, 0)),
+            ("dkVert", (0, 2, 0)),
+            ("ltDnDiag", (0, 1, 0)),
+            ("dkDnDiag", (0, 2, 0)),
+            ("ltUpDiag", (0, 1, 0)),
+            ("dkUpDiag", (0, 2, 0)),
+            ("smGrid", (0, 4, 0)),
+            ("lgGrid", (0, 2, 0)),
+            ("dotGrid", (0, 4, 4)),
+            ("smCheck", (8, 0, 0)),
+            ("lgCheck", (2, 0, 0)),
+        ];
+        for p in PATTERN_PRESETS.iter().filter(|p| !p.name.starts_with("pct")) {
             let t = PagePattern { preset: p.name.into(), ..Default::default() }.tile();
-            assert!(!(t.rects.is_empty() && t.strokes.is_empty() && t.dots.is_empty()), "{} draws nothing", p.name);
+            let want = expected.iter().find(|(name, _)| *name == p.name).map(|(_, m)| *m).unwrap_or_else(|| panic!("{} has no expected marks", p.name));
+            assert_eq!((t.rects.len(), t.strokes.len(), t.dots.len()), want, "{} draws the marks it names", p.name);
+            // Marks are fractions of the tile, and a dot or stroke has a positive width.
+            for [x, y, w, h] in &t.rects {
+                assert!(*w > 0.0 && *h > 0.0 && *x >= 0.0 && *y >= 0.0 && x + w <= 1.0 + 1e-6 && y + h <= 1.0 + 1e-6, "{}: rect [{x}, {y}, {w}, {h}]", p.name);
+            }
+            for [_, _, _, _, width] in &t.strokes {
+                assert!(*width > 0.0, "{}: a stroke with no width", p.name);
+            }
+            for [_, _, r] in &t.dots {
+                assert!(*r > 0.0, "{}: a dot with no radius", p.name);
+            }
         }
+        // The percentage presets mark that share of the tile: whole cells of a twentieth, each
+        // a quarter by a fifth of the tile, so the marked area is the percentage named.
+        for p in PATTERN_PRESETS.iter().filter(|p| p.name.starts_with("pct")) {
+            let pct: f32 = p.name[3..].parse().unwrap();
+            let t = PagePattern { preset: p.name.into(), ..Default::default() }.tile();
+            assert_eq!(t.strokes.len() + t.dots.len(), 0, "{} uses filled cells only", p.name);
+            let area: f32 = t.rects.iter().map(|[_, _, w, h]| w * h).sum();
+            assert!((area * 100.0 - pct).abs() <= 5.0, "{} marks about {pct}% of the tile: {}%", p.name, area * 100.0);
+            let cells: std::collections::BTreeSet<(i32, i32)> =
+                t.rects.iter().map(|[x, y, _, _]| ((x * 4.0).round() as i32, (y * 5.0).round() as i32)).collect();
+            assert_eq!(cells.len(), t.rects.len(), "{} marks each cell once", p.name);
+        }
+        // A name from a file we don't know draws the default preset's marks, not something else.
         let unknown = PagePattern { preset: "hostile\"name".into(), ..Default::default() };
         assert_eq!(unknown.safe_preset(), "ltDnDiag");
-        assert!(!unknown.tile().strokes.is_empty());
+        assert_eq!(unknown.tile(), PagePattern { preset: "ltDnDiag".into(), ..Default::default() }.tile());
         assert_eq!(PagePattern { transparency: 250.0, ..Default::default() }.sanitized().transparency, 100.0);
         assert_eq!(PagePattern { transparency: f32::NAN, ..Default::default() }.sanitized().transparency, 0.0);
     }

@@ -782,4 +782,39 @@ mod tests {
         assert!(doc.body.first().and_then(|b| b.as_para()).is_some_and(|p| k.comments_as_read(&doc, p, xml)));
         assert_eq!(REPLY_BUILDS.with(std::cell::Cell::get) - before, 2);
     }
+
+    /// The page-setup fingerprint covers the Fill Effects backgrounds: changing a gradient or a
+    /// pattern reloads a view cached on it, and a change to neither leaves it alone.
+    #[test]
+    fn changing_a_page_gradient_or_pattern_changes_the_fingerprint() {
+        use crate::fill::{Gradient, GradientFlip, GradientKind};
+        use crate::wordart::GradStop;
+        let mut doc = crate::Document::new();
+        let plain = pages_fingerprint(&doc);
+        doc.settings.page_gradient = Some(Gradient {
+            stops: vec![
+                GradStop { pos: 0.0, color: crate::Rgb::BLACK, transparency: 0.0 },
+                GradStop { pos: 100.0, color: crate::Rgb::WHITE, transparency: 0.0 },
+            ],
+            kind: GradientKind::Linear { angle: 90.0, scaled: false },
+            tile: None,
+            rot_with_shape: false,
+            flip: GradientFlip::None,
+        });
+        let gradient = pages_fingerprint(&doc);
+        assert_ne!(plain, gradient, "a gradient changes the fingerprint");
+        // Another stop or colour is another fingerprint too.
+        if let Some(g) = doc.settings.page_gradient.as_mut() {
+            g.stops[0].color = crate::Rgb(255, 0, 0);
+        }
+        assert_ne!(gradient, pages_fingerprint(&doc), "an edited gradient changes it");
+        doc.settings.page_gradient = None;
+        doc.settings.page_pattern = Some(crate::PagePattern { preset: "pct50".into(), ..Default::default() });
+        let pattern = pages_fingerprint(&doc);
+        assert_ne!(plain, pattern, "a pattern changes the fingerprint");
+        doc.settings.page_pattern = Some(crate::PagePattern { preset: "dkDnDiag".into(), ..Default::default() });
+        assert_ne!(pattern, pages_fingerprint(&doc), "another preset changes it");
+        // Unchanged, it is the same fingerprint.
+        assert_eq!(pages_fingerprint(&doc), pages_fingerprint(&doc));
+    }
 }
