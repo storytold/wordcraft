@@ -51,11 +51,7 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     let focus = app.nav_search_focus;
     let picked = focus.then(|| app.session.selected_text()).filter(|t| !t.is_empty() && !t.contains(['\n', '\r']) && t.chars().count() <= 255);
     let shown = picked.clone().unwrap_or_else(|| stored.clone());
-    let mut text_field = TextField::search(tl!("Search document").to_owned(), Bind::given(shown.clone())).id(field);
-    if focus {
-        text_field = text_field.select_on_focus();
-    }
-    let out = text_field.show(ui);
+    let out = TextField::search(tl!("Search document").to_owned(), Bind::given(shown.clone())).id(field).select_all(focus).show(ui);
     if focus && focus::request(ctx, FocusTarget::Id(field)) {
         app.nav_search_focus = false;
     }
@@ -73,8 +69,10 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         ui.data_mut(|d| d.insert_temp(qid, q.clone()));
         if !q.is_empty() {
             let _ = app.session.run("edit.find", &json!({"text": q}));
+            app.nav_results_gen = Some(app.session.find.results_gen);
         } else {
-            app.session.find.results.clear();
+            app.session.find.clear_results();
+            app.nav_results_gen = None;
         }
     }
 }
@@ -131,13 +129,13 @@ struct Hit {
     spans: Vec<Span<'static>>,
 }
 
-/// Whether `app.session.find.results` comes from the Navigation pane's current search (#9684).
+/// Whether `app.session.find.results` comes from the Navigation pane's current search (#9684, #9698).
 pub(crate) fn results_match(app: &WordApp) -> bool {
-    !app.nav_query.is_empty() && app.nav_query == app.session.find.query
+    !app.nav_query.is_empty() && app.nav_query == app.session.find.query && app.nav_results_gen == Some(app.session.find.results_gen)
 }
 
 fn results(app: &mut WordApp, ui: &mut Ui) {
-    let results = if results_match(app) { app.session.find.results.clone() } else { Vec::new() };
+    let results = if results_match(app) { app.session.find_results().to_vec() } else { Vec::new() };
     Text::new(format!("{} results", results.len())).show(ui);
     // Each hit with its surrounding text, the hit itself marked.
     let mut hits: Vec<Hit> = Vec::new();

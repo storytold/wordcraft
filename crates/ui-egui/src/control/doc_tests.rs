@@ -117,6 +117,57 @@ fn resolving_an_addressed_comment_saves_its_parked_drafts() {
     assert!(!a.document_has_comment_drafts(first));
 }
 
+/// Both hosts retire an unchanged edit and a blank reply without adding undo steps (#9400).
+#[test]
+fn resolving_discards_no_op_drafts_in_shown_and_parked_documents() {
+    for parked in [false, true] {
+        let mut a = app();
+        let (first, second) = two_documents(&mut a);
+        let created = exec(&mut a, "review.newComment", json!({"text": "Original"}));
+        let id = created["result"]["id"].as_u64().unwrap();
+        let before = a.session.undo_depth();
+        crate::panes::set_comment_draft(&mut a, id.try_into().unwrap(), "Original".into());
+        a.canvas.comments.selected = Selection::single(ThreadId(id));
+        a.canvas.comments.reply = " \t ".into();
+        if parked {
+            assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": first}))["ok"], true);
+        }
+        assert!(a.document_has_comment_drafts(second));
+        let r = send(&mut a, "engine.execute", json!({"command": "review.resolveComment", "params": {"id": id}, "doc": second}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(!a.document_has_comment_drafts(second));
+        if parked {
+            assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": second}))["ok"], true);
+        }
+        assert_eq!(a.session.doc.comments.len(), 1);
+        assert_eq!(a.session.undo_depth(), before + 1, "only Resolve adds an undo step");
+    }
+}
+
+/// A control command resolving one parked thread leaves that document's drafts in another thread alone (#9390).
+#[test]
+fn resolving_an_addressed_comment_leaves_another_threads_parked_drafts() {
+    let mut a = app();
+    let (first, second) = two_documents(&mut a);
+    assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": first}))["ok"], true);
+    let resolved = exec(&mut a, "review.newComment", json!({"text": "Resolved comment"}))["result"]["id"].as_u64().expect("a comment was added");
+    let other = exec(&mut a, "review.newComment", json!({"text": "Other comment"}))["result"]["id"].as_u64().expect("a comment was added");
+    crate::panes::set_comment_draft(&mut a, other.try_into().unwrap(), "Edited comment".into());
+    a.canvas.comments.selected = Selection::single(ThreadId(other));
+    a.canvas.comments.reply = "Half a reply".into();
+    assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": second}))["ok"], true);
+
+    let r = send(&mut a, "engine.execute", json!({"command": "review.resolveComment", "params": {"id": resolved}, "doc": first}));
+    assert_eq!(r["ok"], true, "{r}");
+    let r = send(&mut a, "engine.execute", json!({"command": "review.comments", "doc": first}));
+    let comments = r["result"].as_array().expect("the parked document's comments");
+    assert_eq!(comments.len(), 2, "no reply was posted: {r}");
+    let other = comments.iter().find(|c| c["id"] == other).expect("the other comment");
+    assert_eq!(other["text"], "Other comment");
+    assert_ne!(other["resolved"], true);
+    assert!(a.document_has_comment_drafts(first));
+}
+
 /// The existing parked Resolve preflight saves new edits on open comments. A draft whose
 /// comment became resolved through parked Undo waits for Reopen, without touching the window's document.
 #[test]
