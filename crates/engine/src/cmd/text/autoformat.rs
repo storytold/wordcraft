@@ -4,6 +4,7 @@ use super::{
     p, sel_result, split_para, type_text_effect,
 };
 use crate::cmd::InsertEffect;
+use crate::doc_state::AutoFormatKind;
 use std::sync::Arc;
 use wordcraft_doc::cluster::{cluster_starts, is_cluster_boundary, next_cluster, prev_cluster};
 
@@ -144,7 +145,8 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     let f = s.sel.focus.clone();
     let typed = s.doc.para_at(&f).cloned().map(|p| (p, s.sel.clone()));
     // A list label ("a. ") becomes a list before AutoCorrect could capitalise it.
-    let listed = text == " " && s.prefs.autocorrect.enabled && list_autoformat(s)?;
+    let list_kind = if text == " " && s.prefs.autocorrect.enabled { list_autoformat(s)? } else { None };
+    let listed = list_kind.is_some();
     if !listed {
         crate::cmd::tools::autocorrect(s).inspect_err(|_| s.autocap = None)?;
     }
@@ -173,6 +175,10 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
             *p = para;
             p.touch();
             s.push_undo("AutoFormat", doc, sel);
+            let noted = list_kind.or(dashed.then_some(AutoFormatKind::Dashes));
+            if let Some(kind) = noted {
+                s.note_autoformat(kind);
+            }
             // Undo right after it makes the capitalised word an exception.
             let depth = s.undo_steps_so_far();
             if let Some(c) = s.autocap.as_mut() {
@@ -188,16 +194,16 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
 /// "* " / "- " / "> " → bullets, "1. " / "a) " → numbering, typed at the start of a paragraph
 /// (Word triggers on the paragraph's first characters, whatever text already follows the caret,
 /// not only when the trigger is the paragraph's entire content — #3352).
-fn list_autoformat(s: &mut Session) -> Result<bool, CmdError> {
+fn list_autoformat(s: &mut Session) -> Result<Option<AutoFormatKind>, CmdError> {
     let f = s.sel.focus.clone();
-    let Some(para) = s.doc.para_at(&f) else { return Ok(false) };
+    let Some(para) = s.doc.para_at(&f) else { return Ok(None) };
     // A style-linked list (a heading-linked Multilevel List preset, #1793) numbers the paragraph
     // without `props.numbering` itself being set: resolve it, so autoformat doesn't paper over an
     // already-numbered heading with a fresh bullet.
     if s.doc.styles.resolve_para(&para.props).numbering.is_some_and(|n| n.num != 0) {
-        return Ok(false);
+        return Ok(None);
     }
-    let Some(prefix) = para.text.get(..f.off) else { return Ok(false) };
+    let Some(prefix) = para.text.get(..f.off) else { return Ok(None) };
     let kind = match prefix {
         "* " => ListKind::Bullet,
         "- " => ListKind::BulletChar('-'),
@@ -212,11 +218,11 @@ fn list_autoformat(s: &mut Session) -> Result<bool, CmdError> {
         "A. " => ListKind::UpperLetter,
         "i. " => ListKind::LowerRoman,
         "I. " => ListKind::Outline,
-        _ => return Ok(false),
+        _ => return Ok(None),
     };
     let ac = &s.prefs.autocorrect;
     if !(if kind.is_bullet() { ac.bullets } else { ac.numbering }) {
-        return Ok(false);
+        return Ok(None);
     }
     // Bullets join an existing bullet list; typing "1. " always starts numbering again at 1,
     // as in Word.
@@ -233,7 +239,7 @@ fn list_autoformat(s: &mut Session) -> Result<bool, CmdError> {
         para.props.style = Some("ListParagraph".into());
     }
     s.sel = Selection::caret(Pos { off: 0, ..f });
-    Ok(true)
+    Ok(Some(if kind.is_bullet() { AutoFormatKind::Bullets } else { AutoFormatKind::Numbering }))
 }
 
 /// "word" + two spaces → "word. ": the second Space turns the first into a period, after a

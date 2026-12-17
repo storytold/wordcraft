@@ -6019,3 +6019,48 @@ fn a_tracked_page_break_is_one_undo_step() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(texts(&s), ["onetwo"]);
 }
+
+/// The AutoCorrect Options button's source: an automatic list or line records what it did while
+/// Undo still reverts only that; anything the user does next ends it, and Undo leaves the typed
+/// characters as text.
+#[test]
+fn an_autoformat_is_noted_until_the_next_edit_or_caret_move() {
+    use crate::AutoFormatKind::{Bullets, Numbering};
+    for (keys, kind) in [("- ", Bullets), ("1. ", Numbering)] {
+        let s = typed(keys);
+        let note = s.autoformat_note().unwrap_or_else(|| panic!("no note after {keys:?}"));
+        assert_eq!(note.kind, kind, "{keys:?}");
+        assert_eq!(note.anchor, s.sel.focus, "{keys:?}");
+        assert_eq!(kind.option(), Some(kind.name()));
+        let mut s = typed(keys);
+        typ(&mut s, "x");
+        assert_eq!(s.autoformat_note(), None, "typing ends it");
+        let mut s = typed(&format!("Hi\n{keys}"));
+        assert!(s.autoformat_note().is_some());
+        run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 0}}));
+        assert_eq!(s.autoformat_note(), None, "moving the caret ends it");
+    }
+    assert_eq!(typed("word ").autoformat_note(), None, "plain typing is not an AutoFormat");
+    let mut s = typed("- ");
+    assert!(paras(&s)[0].1.is_some());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.autoformat_note(), None, "undone");
+    assert_eq!(paras(&s)[0], ("- ".to_string(), None, false), "the characters stay text");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.autoformat_note(), None, "redo does not bring it back");
+}
+
+/// Border lines and tables made by Enter note themselves too, with the option that stops them.
+#[test]
+fn an_enter_autoformat_is_noted_with_its_option() {
+    let s = typed("---\n");
+    let note = s.autoformat_note().expect("border line noted");
+    assert_eq!(note.kind, crate::AutoFormatKind::BorderLines);
+    assert_eq!(note.kind.option(), Some("borderLines"));
+    let s = typed("+--+--+\n");
+    assert_eq!(s.autoformat_note().map(|n| n.kind), Some(crate::AutoFormatKind::Table));
+    assert_eq!(crate::AutoFormatKind::Table.option(), None);
+    let mut s = typed("---\n");
+    run(&mut s, "text.insert", json!({"text": "a"}));
+    assert_eq!(s.autoformat_note(), None);
+}

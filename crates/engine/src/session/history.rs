@@ -22,6 +22,7 @@ impl Session {
             edit_before: Some(self.sel.clone()),
             edit_after: None,
             replaces_body: false,
+            auto: None,
         }));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
@@ -75,6 +76,7 @@ impl Session {
             edit_before: Some(sel.clone()),
             edit_after: Some(self.sel.clone()),
             replaces_body: false,
+            auto: None,
             sel,
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
@@ -87,6 +89,22 @@ impl Session {
         }
         self.typing_open = false;
         self.join_anchor = true;
+    }
+
+    /// Mark the newest undo step, the one [`Self::push_undo`] just recorded, as the AutoFormat `kind`.
+    pub(crate) fn note_autoformat(&mut self, kind: crate::doc_state::AutoFormatKind) {
+        if let Some(last) = self.history.last_mut() {
+            Arc::make_mut(last).auto = Some(kind);
+        }
+    }
+
+    /// The AutoFormat that Undo reverts right now, while it is the newest step and the caret is
+    /// still where it left it. Any other edit, caret move or Undo ends it, and Redo does not bring it
+    /// back.
+    pub fn autoformat_note(&self) -> Option<crate::doc_state::AutoFormatNote> {
+        let last = self.history.last()?;
+        let anchor = last.edit_after.as_ref().filter(|a| a.is_collapsed() && *a == &self.sel)?.focus.clone();
+        Some(crate::doc_state::AutoFormatNote { kind: last.auto?, anchor })
     }
 
     /// Make the next mutating command part of the previous undo step instead of a new one, so a
@@ -287,6 +305,7 @@ impl Session {
             edit_before: u.edit_after,
             edit_after: u.edit_before,
             replaces_body: u.replaces_body,
+            auto: None,
         };
         if cur.replaces_body && self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
             self.find.clear_results();
@@ -324,6 +343,7 @@ impl Session {
             edit_before: u.edit_after,
             edit_after: u.edit_before,
             replaces_body: u.replaces_body,
+            auto: None,
         };
         if cur.replaces_body && self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
             self.find.clear_results();
