@@ -119,8 +119,10 @@ struct Scan {
     pending_tab: Option<(usize, TabStop, f32)>,
     /// The text after a pending decimal tab looked at so far for its '.'.
     decimal: Option<DecimalScan>,
-    /// The width of the spaces so far on this line, after its last tab.
+    /// The width of the spaces so far on this line, after its last tab ...
     space_w: f32,
+    /// ... and how many there are.
+    space_n: u32,
     /// A tab at the first line's hanging-indent stop.
     hanging_tab: Option<usize>,
     /// Whether spaces after the last tab so far may shrink (true initially and after left/default
@@ -386,6 +388,7 @@ impl<'e> Breaker<'e> {
             pending_tab: None,
             decimal: None,
             space_w: 0.0,
+            space_n: 0,
             hanging_tab: None,
             shrink_tab: true,
             non_left_tabs: Vec::new(),
@@ -549,33 +552,42 @@ impl<'e> Breaker<'e> {
             let holds_text = object.is_some_and(|o| pl.text_objects.contains(&o));
             // A picture sits on the baseline of its run (raised or lowered by its position):
             // the line keeps that font's ascent and descent, and grows to fit it.
-            let (a, d) = if check_box {
+            let (a, d, single_h) = if check_box {
                 // Word sizes a line by a legacy check box as by text of the box's size (measured
                 // with Arial at 10 and 20 pt: a 20 pt box's line is 23 pt, times the spacing).
+                // The box is drawn on the unshifted baseline, so the line still holds all of it.
                 let (a, d) = st.line_extent();
                 let k = if st.ascent > 0.0 { c.obj_h / st.ascent } else { 1.0 };
-                (a * k, d * k)
+                let (ca, cd) = ((a * k).max(c.obj_h), (d * k).max(c.obj_d));
+                (ca, cd, ca + cd)
             } else if object.is_some() && c.obj_h + c.obj_d > 0.0 {
                 if math {
                     // Exact spacing keeps the run's baseline; tall math may overflow the
                     // fixed line box without moving adjacent text up by its denominator.
-                    if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { (st.ascent, st.descent) } else { (c.obj_h, c.obj_d) }
+                    let (a, d) = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { (st.ascent, st.descent) } else { (c.obj_h, c.obj_d) };
+                    (a, d, a + d)
                 } else {
                     ex.obj_asc = ex.obj_asc.max(c.obj_h);
                     // A lowered picture reaches below the baseline, with exact spacing no further
                     // than its height (the line's box is fixed; its baseline stays where it was).
                     let reach = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { c.obj_d.min(c.obj_h + c.obj_d) } else { c.obj_d };
                     ex.obj_desc = ex.obj_desc.max(reach);
-                    (st.ascent, st.descent)
+                    (st.ascent, st.descent, st.ascent + st.descent)
                 }
             } else {
-                // `obj_h` is set on text clusters only under ruby text, which the line grows to fit.
+                // `obj_h` / `obj_d` are set on text clusters only under ruby text or merged atomic
+                // clusters whose components vary in height, which the line grows to fit; `run_h`
+                // keeps the tallest individual component height so multiple spacing does not sum
+                // independently maximised ascent and descent extents.
                 let (a, d) = st.line_extent();
-                (a.max(c.obj_h + st.shift), d)
+                let a = a.max(c.obj_h + st.shift);
+                let d = d.max(c.obj_d);
+                let h = if c.run_h > 0.0 { c.run_h } else { a + d };
+                (a, d, h)
             };
             ex.asc = ex.asc.max(a);
             ex.desc = ex.desc.max(d);
-            ex.single = ex.single.max(a + d);
+            ex.single = ex.single.max(single_h);
             any = true;
             // Text needs its descent below the line; so do inline math (an object with its own
             // descent) and a check box. A line break ending the line is no text.
@@ -585,8 +597,8 @@ impl<'e> Breaker<'e> {
         if (!any || (ex.asc == 0.0 && ex.desc == 0.0))
             && let Some(st) = pl.styles.get(self.mark_style as usize)
         {
-            ex.asc = st.ascent;
-            ex.desc = st.descent;
+            // A raised or lowered mark moves its line's box like raised text.
+            (ex.asc, ex.desc) = st.shifted(st.ascent, st.descent);
         }
         ex
     }
@@ -762,7 +774,7 @@ impl<'e> Breaker<'e> {
     fn empty_last_line(&mut self, pl: &ParaLayout) {
         let rp = &self.rp;
         let grid = self.grid.as_ref();
-        let (asc, desc) = pl.styles.get(self.mark_style as usize).map(|s| (s.ascent, s.descent)).unwrap_or((10.0, 3.0));
+        let (asc, desc) = pl.styles.get(self.mark_style as usize).map(|s| s.shifted(s.ascent, s.descent)).unwrap_or((10.0, 3.0));
         let natural = asc + desc;
         let h = match (rp.line_spacing, grid) {
             (LineSpacing::Multiple(m), Some(g)) => g.snap_height(natural) * m,
@@ -969,6 +981,7 @@ impl Scan {
         let j = self.j;
         // Only the spaces after a line's last tab shrink (measured in Word for Mac).
         self.space_w = 0.0;
+        self.space_n = 0;
         resolve_tab(pl, &mut self.pending_tab, &mut self.xs, self.c0, self.x, &mut self.x);
         let rp = &bk.rp;
         let ptab = ptab_at(bk, pl, j);
@@ -1104,7 +1117,7 @@ impl Scan {
         let advance = pl.atomic_advance(j);
         let absorbs = self.absorbs(pl, advance);
         let shrink = if bk.shrink_spaces && self.shrink_tab {
-            space_room(self.space_w, self.x + advance - pl.auto_space_after(j) - self.word_from)
+            space_room(self.space_w, self.space_n, self.x + advance - pl.auto_space_after(j) - self.word_from)
         } else {
             0.0
         };
@@ -1124,6 +1137,7 @@ impl Scan {
         self.x += c.adv;
         if c.kind == ClKind::Space {
             self.space_w += c.adv;
+            self.space_n = self.space_n.saturating_add(1);
         }
         self.shift_pending_tab(pl);
         if is_display {
@@ -1379,6 +1393,21 @@ fn row_spans(
     current: bool,
 ) -> Result<VecDeque<(f32, f32)>, f32> {
     let lo = if tight_indent { tight_row_start(exclusions, (top, h, table_h), lo) } else { lo };
+    wrap_spans(exclusions, (top, h, table_h), (lo, hi), Some(current))
+}
+
+/// Spans clear for the whole height of a block. The block supplies its own required width.
+pub(crate) fn block_spans(exclusions: &[Exclusion], height: f32, bounds: (f32, f32)) -> Result<VecDeque<(f32, f32)>, f32> {
+    // Unlike a text line, a table fragment can end where another table starts.
+    wrap_spans(exclusions, (0.0, height, height.next_down()), bounds, None)
+}
+
+fn wrap_spans(
+    exclusions: &[Exclusion],
+    (top, h, table_h): (f32, f32, f32),
+    (lo, hi): (f32, f32),
+    layout_2013: Option<bool>,
+) -> Result<VecDeque<(f32, f32)>, f32> {
     let here: Vec<&Exclusion> = exclusions.iter().filter(|e| e.intersects_row(top, h, table_h, lo, hi)).collect();
     if let Some(below) = here.iter().filter(|e| e.top_bottom).map(|e| e.bottom).reduce(f32::max) {
         return Err(below);
@@ -1388,7 +1417,7 @@ fn row_spans(
     let mut taken: Vec<(f32, f32, f32, f32)> = Vec::new();
     for e in &here {
         let first = taken.len();
-        let min = min_span(e, current);
+        let min = layout_2013.map_or(0.0, |current| min_span(e, current));
         match &e.contour {
             None => taken.push((e.left, e.right, e.bottom, min)),
             Some(c) => taken.extend(c.occupied(top - e.top, top + h - e.top).into_iter().map(|(a, b)| (a + e.left, b + e.left, e.bottom, min))),

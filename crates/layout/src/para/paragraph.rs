@@ -61,10 +61,10 @@ impl Slot {
             break_after: false,
             obj_h,
             obj_d,
+            run_h: 0.0,
             dot: false,
             kern: 0.0,
-            metric_notice: 0,
-            substituted_mask: 0,
+            font_notice: 0,
         }
     }
 }
@@ -116,6 +116,10 @@ fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
     // Indents in characters are measured in the paragraph mark's font size.
     if rp.indent_chars.iter().any(|c| *c != 0.0) {
         rp.set_char_unit(doc.styles.resolve_char_in(p.props.style.as_deref(), env.table.map(|t| &t.chr), &p.mark).size);
+    }
+    // Spacing in lines: a line is the section's line pitch when it has a line grid.
+    if rp.space_lines.iter().any(|l| *l != 0.0) {
+        rp.set_line_unit(env.grid.line.unwrap_or(wordcraft_doc::resolve::LINE_UNIT));
     }
     list_indents(&mut rp, p, env);
     // An empty paragraph that ends a section shows no shading and no borders, whether the next
@@ -238,7 +242,7 @@ impl<'a> Shaped<'a> {
             Some(last) if last.end == range.start => last.end = range.end,
             _ => self.left.push(range.clone()),
         }
-        let si = self.b.style(rc, None, false);
+        let si = self.b.style(rc, None, false, false);
         let g = self.b.glyphs.len() as u32;
         // Word still prints the note of a hidden reference mark (and numbers it); a deleted
         // reference is gone from the final text, note and all.
@@ -283,7 +287,7 @@ impl<'a> Shaped<'a> {
             }
             before = "";
             seg = i + c.len_utf8();
-            let style = self.b.style(rc, None, false);
+            let style = self.b.style(rc, None, false, false);
             let slot = Slot { start: range.start + i, end: range.start + i + c.len_utf8(), style, g: self.b.glyphs.len() as u32 };
             self.special(cx, c, slot, (rc, props));
         }
@@ -410,11 +414,10 @@ impl<'a> Shaped<'a> {
                 },
                 _ => w,
             };
-            // Word keeps the height in whole twips and drops the rest of the EMUs: 2007874 EMU
-            // (3161.99tw) is drawn 158.05pt high, and only that has to fit above the bottom margin
-            // (Word for Mac and Windows). Back to whole EMUs first: f32 points keep them to the EMU
-            // for pictures up to a page high.
-            let h = (((h as f64 * 12_700.0).round() / 635.0).floor() / 20.0) as f32;
+            // ODF uses the drawing's full height. Word drops the EMUs past a whole twip
+            // (2,661,310 EMU becomes 4,191 twips, or 209.55 pt). Recover whole EMUs first
+            // so a rounding error in the stored points cannot cost a whole twip.
+            let h = if env.doc.settings.odf.is_some() { h } else { (((h as f64 * 12_700.0).round() / 635.0).floor() / 20.0) as f32 };
             let (w, h) = (w.clamp(1.0, 4000.0), h.clamp(1.0, 4000.0));
             let s = if env.fit_objects && w > maxw { maxw / w } else { 1.0 };
             // The line makes room for effects (shadows) around the picture too, and
@@ -564,8 +567,35 @@ fn mark_break_opportunities(clusters: &mut [Cluster], bt: &BreakText, rp: &Resol
         .collect();
     let cs_slash = |i: usize| !cs_slashes.is_empty() && bt.to_para(i + 1).is_some_and(|end| cs_slashes.contains(&(end - 1)));
     let opps: std::collections::HashSet<usize> = break_positions(&bt.text, rp, &cs_slash).into_iter().filter_map(|i| bt.to_para(i)).collect();
-    for c in clusters {
+    for c in clusters.iter_mut() {
         c.break_after = opps.contains(&c.end) || matches!(c.kind, ClKind::Object(_) | ClKind::Tab);
+    }
+    glue_objects(clusters);
+}
+
+/// An inline object that takes room on the line (an inline picture, equation, legacy form check
+/// box or inline shape) is a character of the word it touches: Word keeps it and the text right
+/// after it (no space between) on one line. Zero-size objects (float anchors, empty separators)
+/// keep their break.
+///
+/// Touching sized objects (only markers between them) go with that word as one unit, as in Word:
+/// `glue` is where the run of sized objects starts while only objects and markers follow it;
+/// markers between them and the text keep no break either.
+pub(crate) fn glue_objects(clusters: &mut [Cluster]) {
+    let mut glue: Option<usize> = None;
+    for i in 0..clusters.len() {
+        let Some(kind) = clusters.get(i).map(|c| (c.kind, c.adv > 0.0 || c.obj_h > 0.0)) else { break };
+        match kind {
+            (ClKind::Marker, _) => {}
+            (ClKind::Text, _) => {
+                for c in glue.and_then(|g| clusters.get_mut(g..i)).into_iter().flatten() {
+                    c.break_after = false;
+                }
+                glue = None;
+            }
+            (ClKind::Object(_), true) => glue = glue.or(Some(i)),
+            _ => glue = None,
+        }
     }
 }
 
@@ -618,9 +648,8 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
         }
         x += c.adv;
     }
-    let metric_notice = b.merge_metric_notices(cl.clusters.iter().map(|cluster| cluster.metric_notice));
-    let substituted_mask = cl.clusters.iter().fold(0u64, |acc, cluster| acc | cluster.substituted_mask);
-    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, metric_notice, substituted_mask })
+    let font_notice = b.merge_font_notices(cl.clusters.iter().map(|cluster| cluster.font_notice));
+    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, font_notice })
 }
 
 /// A label's clusters (in visual order) and the glyphs they index, shaped and taken back out of
@@ -723,14 +752,14 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         levels,
         shown: Vec::new(),
         substituted: Vec::new(),
-        metric_notices: Default::default(),
+        font_notices: Default::default(),
     };
     let mut cx =
         Cx { p, env, rp: &rp, res, math_props: doc.settings.math.clone().unwrap_or_default(), drop_first: drop_cap_char(p, &rp), shown: None };
     cx.shown = shown_text(&cx);
     let mut sh = Shaped::new(b, env.eq_number);
     let mark_rc = cx.res.char(&p.mark);
-    let mark_style = sh.b.style(&mark_rc, None, false);
+    let mark_style = sh.b.style(&mark_rc, None, false, false);
     for (range, props) in p.run_ranges() {
         sh.run(&cx, range, props);
     }
@@ -775,7 +804,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     let mut pl = ParaLayout {
         rp,
         substituted: b.substituted,
-        metric_notices: b.metric_notices.sets,
+        font_notices: b.font_notices.sets,
         styles: b.styles,
         glyphs: b.glyphs,
         clusters: b.clusters,
@@ -880,7 +909,7 @@ fn collapse(pl: &mut ParaLayout) {
     pl.label = None;
     // It draws nothing, so no font it asks for is shown in another (its label was shaped).
     pl.substituted.clear();
-    pl.metric_notices.clear();
+    pl.font_notices.clear();
     // Its shading and borders would be drawn across the page at no height.
     pl.rp.shading = None;
     pl.rp.borders = None;
@@ -983,7 +1012,9 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_sla
     // slash: add those positions back. Word keeps "fitness-/1589" whole, so a slash before a digit
     // gains no break. Word also breaks between two hyphens in a row ("--------" is a ruled line
     // that wraps at any hyphen), where UAX #14 keeps them together (LB21): without it a row of
-    // hyphens after a gap moves to the next line whole instead of filling the line first. Only
+    // hyphens after a gap moves to the next line whole instead of filling the line first. Word
+    // breaks before an opening guillemet too ("«North Ural»-" / "«Branch»", "Ural-" / "«Branch»"),
+    // where UAX #14 keeps a hyphen with a quotation mark after it (LB19). Only
     // U+002D is added here; a non-breaking hyphen (U+2011) and a minus sign (U+2212) stay
     // unbreakable, and the other dashes keep their ordinary UAX #14 breaks.
     let hyphen_breaks: Vec<usize> = text
@@ -995,6 +1026,9 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_sla
                 Some(n) if n.is_ascii_digit() => Some(i),
                 Some('/') => next.next().is_some_and(char::is_alphabetic).then_some(i),
                 Some('-') => Some(i),
+                // Only an opening «: a letter or digit follows it. In German and Danish quotes
+                // (»Haupt-« und) the « closes, and a break would strand it on the next line.
+                Some('«') => next.next().is_some_and(char::is_alphanumeric).then_some(i),
                 _ => None,
             }
         })

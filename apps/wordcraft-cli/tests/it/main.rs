@@ -10,9 +10,11 @@ mod help;
 mod inspect_language;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod malloc_tuning;
+mod man_and_completions;
 mod mcp_roots;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod non_utf8_args;
+mod password_env;
 mod picture_then_typing;
 mod reproducible_pdf;
 mod strict;
