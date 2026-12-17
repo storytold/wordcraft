@@ -1756,12 +1756,14 @@ fn text_from_file_finish_pick_restores_the_captured_selection() {
     let document = a.session.document_id();
     let captured = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 5));
     a.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 11));
-    let r = a.finish_pick(AfterPick::TextFromFile { document, sel: captured.clone(), column: None, column_mode: false, member: None }, None).unwrap();
+    let r = a
+        .finish_pick(AfterPick::TextFromFile { document, sel: captured.clone(), column: None, column_mode: false, member: None, math: None }, None)
+        .unwrap();
     assert_eq!(r, json!({"cancelled": true}));
     assert_eq!(a.session.sel, captured, "cancel restores the selection");
     a.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 11));
     a.finish_pick(
-        AfterPick::TextFromFile { document, sel: captured.clone(), column: None, column_mode: false, member: None },
+        AfterPick::TextFromFile { document, sel: captured.clone(), column: None, column_mode: false, member: None, math: None },
         Some(src.to_string_lossy().into_owned()),
     )
     .unwrap();
@@ -1770,7 +1772,7 @@ fn text_from_file_finish_pick_restores_the_captured_selection() {
     a.run("file.new", json!({})).unwrap();
     let r = a
         .finish_pick(
-            AfterPick::TextFromFile { document, sel: captured, column: None, column_mode: false, member: None },
+            AfterPick::TextFromFile { document, sel: captured, column: None, column_mode: false, member: None, math: None },
             Some(src.to_string_lossy().into_owned()),
         )
         .unwrap();
@@ -1806,7 +1808,7 @@ fn text_from_file_pick_returns_focus_to_the_page() {
     let document = a.session.document_id();
     let captured = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 5));
     a.finish_pick(
-        AfterPick::TextFromFile { document, sel: captured.clone(), column: None, column_mode: false, member: None },
+        AfterPick::TextFromFile { document, sel: captured.clone(), column: None, column_mode: false, member: None, math: None },
         Some(src.to_string_lossy().into_owned()),
     )
     .unwrap();
@@ -1816,7 +1818,7 @@ fn text_from_file_pick_returns_focus_to_the_page() {
     assert!(a.canvas.focus_pending, "the pick asks for the page's focus");
     // Cancelling asks for it too, as the Object pick does.
     a.canvas.focus_pending = false;
-    a.finish_pick(AfterPick::TextFromFile { document, sel: captured, column: None, column_mode: false, member: None }, None).unwrap();
+    a.finish_pick(AfterPick::TextFromFile { document, sel: captured, column: None, column_mode: false, member: None, math: None }, None).unwrap();
     a.canvas.take_focus_after_pass(&egui::Context::default());
     assert!(a.canvas.focus_pending, "a cancelled pick asks for the page's focus too");
     let _ = std::fs::remove_dir_all(&dir);
@@ -1942,6 +1944,46 @@ fn text_from_file_drops_an_equation_session_started_while_it_was_open() {
         }
         a.run("text.insert", json!({"text": "X"})).unwrap();
         let want = if pick { "HelloINSERTEDX world" } else { "HelloX world" };
+        assert!(body_text(&a).starts_with(want), "typing goes to the restored caret, not the equation: {}", body_text(&a));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An equation inserted at the very caret the picker captured, while it
+/// waits, is still an interim session the pick never captured: its position
+/// matching the restored caret does not make it the pick's session, so
+/// cancelling (or inserting) drops it and typing goes to the body (#8843
+/// review).
+#[test]
+fn text_from_file_drops_an_equation_session_started_at_the_captured_caret() {
+    let dir = scratch("text-from-file-math-same-caret");
+    let src = dir.join("inserted.docx");
+    std::fs::write(&src, wordcraft_engine::io::save_bytes("inserted.docx", &wordcraft_doc::Document::from_text("INSERTED")).unwrap()).unwrap();
+    for pick in [false, true] {
+        let (mut a, shown) = async_app();
+        a.run("document.setText", json!({"text": "Hello world"})).unwrap();
+        let captured = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 5));
+        a.session.sel = captured.clone();
+        assert!(a.session.math.is_none(), "the pick captures a body caret, no equation session");
+        a.pick_text_from_file();
+        // An equation is inserted at the captured caret itself and opened for
+        // editing while the picker waits, so its position is the caret's.
+        a.run("insert.equation", json!({"linear": "x"})).unwrap();
+        assert_eq!(
+            a.session.math.as_ref().map(|m| m.at.clone()),
+            Some(wordcraft_doc::Pos::body(0, 5)),
+            "the interim equation sits at the captured caret"
+        );
+        answer(&shown, pick.then_some(src.to_string_lossy()).as_deref());
+        a.poll_file_dialog().unwrap().unwrap();
+        assert!(a.session.math.is_none(), "the interim equation session does not survive the restore (pick: {pick})");
+        if pick {
+            assert!(body_text(&a).starts_with("HelloINSERTED"), "inserted at the captured caret: {}", body_text(&a));
+        } else {
+            assert_eq!(a.session.sel, captured, "cancel restores the selection");
+        }
+        a.run("text.insert", json!({"text": "X"})).unwrap();
+        let want = if pick { "HelloINSERTEDX" } else { "HelloX" };
         assert!(body_text(&a).starts_with(want), "typing goes to the restored caret, not the equation: {}", body_text(&a));
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -2122,6 +2164,28 @@ fn text_from_file_keeps_a_canvas_member_when_a_later_member_is_removed() {
     answer(&shown, None);
     assert_eq!(a.poll_file_dialog().unwrap().unwrap(), json!({"cancelled": true}));
     assert_eq!(a.session.member.as_ref().map(|m| m.index), Some(1), "cancel restores the member it opened with");
+}
+
+/// Resizing the captured canvas member while the picker waits is a
+/// property-only edit: its index and membership never changed, so cancelling
+/// still restores it and Delete targets that member, not the whole canvas
+/// (#8843 review).
+#[test]
+fn text_from_file_keeps_a_canvas_member_resized_while_it_was_open() {
+    let (mut a, shown) = async_app();
+    a.run("insert.canvas", json!({"width": 400, "height": 300})).unwrap();
+    a.run("insert.shape", json!({"kind": "rectangle", "width": 100, "height": 40})).unwrap();
+    a.run("insert.shape", json!({"kind": "ellipse", "width": 50, "height": 50})).unwrap();
+    a.run("insert.shape", json!({"kind": "rectangle", "width": 30, "height": 30})).unwrap();
+    a.run("select.member", json!({"index": 1})).unwrap();
+    a.pick_text_from_file();
+    a.run("canvas.member", json!({"index": 1, "width": 80})).unwrap();
+    answer(&shown, None);
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap(), json!({"cancelled": true}));
+    assert_eq!(a.session.member.as_ref().map(|m| m.index), Some(1), "cancel restores the resized member it opened with");
+    a.run("text.delete", json!({})).unwrap();
+    let members = a.run("canvas.member", json!({})).unwrap();
+    assert_eq!(members["members"].as_array().map(|m| m.len()), Some(2), "Delete took the resized member, not the whole canvas");
 }
 
 /// Browse in WordCraft… continues a pending Text from File insertion in the
