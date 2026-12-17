@@ -897,16 +897,9 @@ impl<'a> Flow<'a> {
         let (Some(first), Some(last)) = (self.pl.lines.get(l0), self.pl.lines.last()) else { return fit.l1 };
         let tail = last.top + last.height - first.top + rooms.bottom;
         let prev = PrevGap::of(rp, self.label.is_some());
-        let need = tail
-            + next_first_line(
-                ctx,
-                self.block,
-                self.laid_width,
-                prev,
-                pb.next_starts_page,
-                &mut ctx.counters.clone(),
-                PageRoom { column_height: column, available: None },
-            );
+        // The room left below the tail and the paragraph's space after, as `keep_together` passes it.
+        let room = PageRoom { column_height: column, available: Some((pb.bottom + 0.01 - (pb.y + tail + prev.after)).max(0.0)) };
+        let need = tail + next_first_line(ctx, self.block, self.laid_width, prev, pb.next_starts_page, &mut ctx.counters.clone(), room);
         // A need no column can hold is left alone, as `keep_together` leaves it.
         if pb.y + need <= pb.bottom + 0.01 || need > column + 0.01 {
             return fit.l1;
