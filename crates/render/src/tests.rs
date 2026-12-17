@@ -179,10 +179,7 @@ fn a_pattern_composites_over_a_gradient_in_the_sampled_fill() {
     let page = l.pages[0].clone();
     let opts = RenderOptions::default();
     d.settings.page_gradient = Some(Gradient {
-        stops: vec![
-            GradStop { pos: 0.0, color: Rgb(0, 0, 0), transparency: 0.0 },
-            GradStop { pos: 100.0, color: Rgb(0, 0, 0), transparency: 0.0 },
-        ],
+        stops: vec![GradStop { pos: 0.0, color: Rgb(0, 0, 0), transparency: 0.0 }, GradStop { pos: 100.0, color: Rgb(0, 0, 0), transparency: 0.0 }],
         kind: GradientKind::Linear { angle: 90.0, scaled: false },
         tile: None,
         rot_with_shape: false,

@@ -203,11 +203,16 @@ mod tests {
         ];
         for p in PATTERN_PRESETS.iter().filter(|p| !p.name.starts_with("pct")) {
             let t = PagePattern { preset: p.name.into(), ..Default::default() }.tile();
-            let want = expected.iter().find(|(name, _)| *name == p.name).map(|(_, m)| *m).unwrap_or_else(|| panic!("{} has no expected marks", p.name));
+            let want =
+                expected.iter().find(|(name, _)| *name == p.name).map(|(_, m)| *m).unwrap_or_else(|| panic!("{} has no expected marks", p.name));
             assert_eq!((t.rects.len(), t.strokes.len(), t.dots.len()), want, "{} draws the marks it names", p.name);
             // Marks are fractions of the tile, and a dot or stroke has a positive width.
             for [x, y, w, h] in &t.rects {
-                assert!(*w > 0.0 && *h > 0.0 && *x >= 0.0 && *y >= 0.0 && x + w <= 1.0 + 1e-6 && y + h <= 1.0 + 1e-6, "{}: rect [{x}, {y}, {w}, {h}]", p.name);
+                assert!(
+                    *w > 0.0 && *h > 0.0 && *x >= 0.0 && *y >= 0.0 && x + w <= 1.0 + 1e-6 && y + h <= 1.0 + 1e-6,
+                    "{}: rect [{x}, {y}, {w}, {h}]",
+                    p.name
+                );
             }
             for [_, _, _, _, width] in &t.strokes {
                 assert!(*width > 0.0, "{}: a stroke with no width", p.name);

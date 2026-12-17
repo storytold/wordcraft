@@ -340,9 +340,7 @@ impl RenderOptions {
         }
         let paper = self.ink(self.paper);
         let mix = |over: u8, under: u8, alpha: f32| (f32::from(over) * alpha + f32::from(under) * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
-        let combine = |over: Rgb, under: Rgb, alpha: f32| {
-            Rgb(mix(over.0, under.0, alpha), mix(over.1, under.1, alpha), mix(over.2, under.2, alpha))
-        };
+        let combine = |over: Rgb, under: Rgb, alpha: f32| Rgb(mix(over.0, under.0, alpha), mix(over.1, under.1, alpha), mix(over.2, under.2, alpha));
         // The raster draws the gradient, then the pattern, over the paper: the colour at the
         // point is what the pattern leaves of the gradient (or the paper) under it.
         let under = match doc.settings.page_gradient.as_ref().and_then(|g| media::page_gradient_paint(page, g, |c| self.ink(c))) {

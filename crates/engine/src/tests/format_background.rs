@@ -350,8 +350,7 @@ fn page_fills_publishes_the_page_fill_contract() {
 #[test]
 fn a_gradient_of_more_than_eight_stops_is_kept() {
     let mut s = s();
-    let stops: Vec<serde_json::Value> =
-        (0..9).map(|i| json!({"pos": i as f32 * 12.5, "color": format!("{i:02X}0000")})).collect();
+    let stops: Vec<serde_json::Value> = (0..9).map(|i| json!({"pos": i as f32 * 12.5, "color": format!("{i:02X}0000")})).collect();
     run(&mut s, "design.pageFill", json!({"fill": "gradient", "stops": stops}));
     let g = s.doc.settings.page_gradient.as_ref().expect("gradient");
     assert_eq!(g.stops.len(), 9, "all nine stops are kept: {g:?}");

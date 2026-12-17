@@ -1112,10 +1112,7 @@ mod tests {
         assert!(at_middle.contains(&Color32::WHITE), "the colour after it is kept too: {at_middle:?}");
         // Between distinct stop positions nothing changes: a plain two-stop gradient has one row
         // a position.
-        let plain = vec![
-            GradStop { pos: 0.0, color: Rgb::BLACK, transparency: 0.0 },
-            GradStop { pos: 100.0, color: Rgb::WHITE, transparency: 0.0 },
-        ];
+        let plain = vec![GradStop { pos: 0.0, color: Rgb::BLACK, transparency: 0.0 }, GradStop { pos: 100.0, color: Rgb::WHITE, transparency: 0.0 }];
         let mesh = gradient_mesh(rect, &plain, (1.0, 0.0)).expect("drawn");
         let xs: Vec<f32> = mesh.vertices.chunks(2).map(|row| row[0].pos.x).collect();
         let mut distinct = xs.clone();
