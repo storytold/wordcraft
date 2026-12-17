@@ -602,3 +602,64 @@ fn a_cells_picture_shown_once_or_tiled_is_laid_out_again_where_the_row_grows() {
         assert!(low >= cell.bottom() - 0.01, "tiles {tenth}: down to {low} in {cell:?}");
     }
 }
+
+#[test]
+fn a_last_row_kept_to_the_page_ends_as_low_as_its_closing_border_still_paints_there() {
+    // The table's last row: its room below holds its 5 pt bottom border. Its text ends at 645 pt of 648; the border's
+    // line can be at 645.5 pt, its stroke ending on the page, so the row is cut to the page there.
+    use crate::table::{CellPart, MergeEdges, RowLayout, kept_to_page};
+    let row = RowLayout {
+        edge: 0.0,
+        height: 700.0,
+        items: Vec::new(),
+        bottom: 5.0,
+        cells: vec![CellPart { top: 0.0, items: 0..0, content: 0..0, end: Some(640.0), align: None }],
+        merge: MergeEdges { least: 700.0, close: 5.0, reach: 2.5, last: true, ..Default::default() },
+    };
+    let kept = kept_to_page(&row, 648.0).expect("cut to the page");
+    assert!((kept.height - 645.5).abs() < 0.01, "{}", kept.height);
+}
+
+#[test]
+fn a_row_with_a_minimum_height_opening_a_page_is_still_cut_to_it() {
+    // A last row of at least 900 pt with one line, on a page of 648 pt, opening page 2 with a 6 pt table top border
+    // in place of none between rows: the row ends with page 2, not 6 pt below where the minimum alone would.
+    use wordcraft_doc::props::{Borders, HeightRule};
+    let mut d = Document::from_text("");
+    let mut t = tall_rows(2, 1);
+    t.props.borders = Some(Borders { top: Some(coloured(255, 0, 0, 6.0)), bottom: Some(coloured(0, 0, 255, 1.0)), ..Default::default() });
+    t.rows[1].props.cant_split = false;
+    t.rows[1].props.height = Some(900.0);
+    t.rows[1].props.height_rule = HeightRule::AtLeast;
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    let bottom = d.last_section.page_h - d.last_section.margin_bottom;
+    let layout = lay(&d);
+    for (n, page) in layout.pages.iter().enumerate() {
+        for it in &page.items {
+            if let Placed::Cell { rect, .. } = it {
+                assert!(rect.bottom() <= bottom + 0.01, "page {}: {rect:?} below {bottom}", n + 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_triple_border_closing_a_split_row_keeps_clear_of_its_last_line() {
+    // A triple border paints well beyond its width; where it closes the part of a row left on a page, its upper line
+    // still stays below the last line there.
+    use wordcraft_doc::props::{BorderStyle, Borders};
+    let triple = Border { color: Some(wordcraft_doc::Rgb(0, 0, 255)), width: 4.0, style: BorderStyle::Triple, ..Default::default() };
+    let mut d = Document::from_text("");
+    let mut t = Table::new(3, 1, 400.0);
+    t.props.style = None;
+    t.props.borders = Some(Borders { bottom: Some(triple), between: Some(coloured(0, 160, 0, 0.5)), ..Default::default() });
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(exact_line("row one"))];
+    t.rows[1].cells[0].blocks = (0..45).map(|i| wordcraft_doc::para_block(exact_line(&format!("line {i}")))).collect();
+    t.rows[2].cells[0].blocks = vec![wordcraft_doc::para_block(exact_line("row three"))];
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let blue = page_rules(&l, 0).iter().rev().find(|r| r.1.color == triple.color).map(|r| r.0).expect("the closing border");
+    let reach = crate::table::border_axis_outset(&triple, 1.0);
+    let gap = blue - lowest_line(&l, 0, blue);
+    assert!(gap >= reach - 0.01, "the border's line is {gap} below the text, its upper line reaches {reach} above it");
+}

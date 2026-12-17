@@ -7687,8 +7687,9 @@ fn a_split_at_least_row_keeps_its_height() {
         .filter_map(|it| if let Placed::Cell { rect, table, .. } = it { (table.0.len() == 1).then_some(rect.h) } else { None })
         .collect();
     assert_eq!(parts.len(), 2, "{parts:?}");
-    // Both fill the page's 648 pt of text but for the border that closes them.
-    assert!(parts.iter().all(|h| (h - 647.5).abs() < 0.1), "{parts:?}");
+    // Both fill the page's 648 pt of text but for the half of the 0.5 pt border closing them that paints below its
+    // line, which stays on the page.
+    assert!(parts.iter().all(|h| (h - 647.75).abs() < 0.1), "{parts:?}");
 }
 
 /// A cut that is NaN or infinite, or a row of a NaN height, splits nothing (`clamp` used to panic

@@ -57,6 +57,8 @@ pub struct MergeEdges {
     pub(crate) close: f32,
     /// The table's last row: its room below ([`RowLayout::bottom`]) holds the border that closes it already.
     pub(crate) last: bool,
+    /// How far the border that closes the row paints below its line, which stays on the page.
+    pub(crate) reach: f32,
     /// The cells' background pictures, to lay them out again over a cell that grows where the row opens a page.
     pub(crate) pictures: Vec<CellBackground>,
 }
@@ -267,10 +269,12 @@ pub(crate) fn at_page_top(row: &RowLayout) -> Option<RowLayout> {
             spans: row.merge.spans.clone(),
             ends: row.merge.ends.clone(),
             page,
-            least: row.merge.least,
+            // The border's band counts in the minimum, as it does in the row's own.
+            least: if row.merge.least > 0.0 { row.merge.least + down } else { 0.0 },
             close: row.merge.close,
             exact: row.merge.exact,
             last: row.merge.last,
+            reach: row.merge.reach,
             pictures: row.merge.pictures.clone(),
         },
     })
@@ -1825,7 +1829,8 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     merge.top.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
                 }
             }
-            merge.close = merge.close.max(page_bottom.unwrap_or(b.bottom).map_or(0.0, closing_width));
+            merge.close = merge.close.max(page_bottom.unwrap_or(b.bottom).map_or(0.0, closing_room));
+            merge.reach = merge.reach.max(border_outset(page_bottom.unwrap_or(b.bottom)));
             merge.least = leasts.get(ri).copied().unwrap_or(0.0);
             merge.page.push(PageEdge {
                 x0: hx0,
@@ -1915,11 +1920,6 @@ fn rest_height(row: &RowLayout, cut: f32, ends: &[Option<f32>], moved: &[f32], s
     need.clamp(4.0, if merged { full } else { full.max(least) })
 }
 
-/// The room `border` takes where it closes a row at the bottom of a page; 0 for one not drawn.
-fn closing_width(border: Border) -> f32 {
-    if border.is_visible() { border.width.clamp(0.0, 12.0) } else { 0.0 }
-}
-
 /// Moves what ends at `from` in a row's `items` (its cells, shading and borders) up to `to`.
 fn end_at(items: &mut [Placed], from: f32, to: f32) {
     if to >= from {
@@ -1945,11 +1945,14 @@ fn end_at(items: &mut [Placed], from: f32, to: f32) {
 
 /// `row`, the last of a table's rows on a page or a whole one, cut down to the `room` there when only its minimum
 /// height runs past it: Word ends such a row with the page. `None` for a row that fits or whose content needs more.
+/// It ends as low as the border closing it still paints on the page, and that border's room stays below the text (the
+/// last row's room below holds it already).
 pub(crate) fn kept_to_page(row: &RowLayout, room: f32) -> Option<RowLayout> {
     let content = row.cells.iter().map(|c| c.end.map_or(f32::MAX, |e| e + row.bottom)).fold(0.0, f32::max);
-    let to = room - row.merge.close;
+    let to = room - row.merge.reach;
+    let below = if row.merge.last { 0.0 } else { row.merge.close };
     let plain = row.merge.spans.is_empty() && row.merge.ends.is_empty() && row.cells.iter().all(|c| c.align.is_none());
-    if row.merge.least < row.height - 0.01 || row.height <= room + 0.01 || content > to || !plain || row.cells.is_empty() {
+    if row.merge.least < row.height - 0.01 || row.height <= room + 0.01 || content + below > to + 0.01 || !plain || row.cells.is_empty() {
         return None;
     }
     let mut items = row.items.clone();
@@ -1966,6 +1969,7 @@ pub(crate) fn kept_to_page(row: &RowLayout, room: f32) -> Option<RowLayout> {
             close: row.merge.close,
             exact: row.merge.exact,
             last: row.merge.last,
+            reach: row.merge.reach,
             ..Default::default()
         },
     })
@@ -2030,7 +2034,7 @@ fn part_height(
         }
     }
     // Room for the border that closes it stays on the page, below the text as at the table's end.
-    if low > 0.0 { (low + row.bottom + below).max(row.merge.least.min(cut - row.merge.close)).min(cut) } else { cut }
+    if low > 0.0 { (low + row.bottom + below).max(row.merge.least.min(cut - row.merge.reach)).min(cut) } else { cut }
 }
 
 fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLayout, RowLayout)> {
@@ -2317,6 +2321,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 close: row.merge.close,
                 exact: row.merge.exact,
                 last: row.merge.last,
+                reach: row.merge.reach,
                 pictures: row.merge.pictures.clone(),
             },
         },
@@ -2336,6 +2341,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 close: row.merge.close,
                 exact: row.merge.exact,
                 last: row.merge.last,
+                reach: row.merge.reach,
                 pictures: row.merge.pictures.clone(),
             },
         },
