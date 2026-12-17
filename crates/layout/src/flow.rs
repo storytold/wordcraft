@@ -1435,7 +1435,7 @@ fn gap_after(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::ResolvedPara,
     }
     let Some(Block::Para(next)) = ctx.doc.body.get(block + 1).map(|b| &**b) else { return after };
     // Its space before in lines is of the section's grid, as it will be placed, padding included.
-    let nrp = ctx.resolve_spaced_with_odf_padding(&next.props);
+    let nrp = ctx.resolve_spaced_with_odf_padding(next);
     // The next paragraph's contextual spacing, and automatic spacing between two list items,
     // drop its own space before.
     let dropped = (nrp.style == rp.style && nrp.contextual_spacing) || (listed && nrp.before_auto && ctx.has_label(next));
@@ -1597,6 +1597,26 @@ mod tests {
             let rp = ctx.resolve_spaced(&doc.body[0].as_para().unwrap().props);
             let gap = gap_after(ctx, 0, &rp, false);
             assert!(gap.abs() < 0.01, "the next paragraph's 10 pt before plus 20 pt top padding covers the 20 pt after: {gap}");
+        });
+    }
+
+    #[test]
+    fn the_gap_after_ignores_collapsed_hidden_padding() {
+        crate::test_fonts();
+        use wordcraft_doc::props::{Border, BorderStyle, Borders};
+        let mut doc = Document::from_text("Kept\nNext");
+        doc.settings.odf = Some(wordcraft_doc::OdfLayout::default());
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.space_after = Some(20.0);
+        let next = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        next.text.clear();
+        next.runs.clear();
+        next.mark.hidden = Some(true);
+        let pad = Border { style: BorderStyle::None, width: 0.0, color: None, space: 20.0 };
+        next.props.borders = Some(Borders::box_(pad));
+        crate::pass::with_flow_page(&doc, |ctx, _| {
+            let rp = ctx.resolve_spaced(&doc.body[0].as_para().unwrap().props);
+            let gap = gap_after(ctx, 0, &rp, false);
+            assert!((gap - 20.0).abs() < 0.01, "hidden collapsed padding is not subtracted from the previous after: {gap}");
         });
     }
 

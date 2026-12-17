@@ -233,12 +233,30 @@ impl Ctx<'_> {
         rp
     }
 
+    /// Whether `p` lays out as nothing: its mark is hidden or deleted and its text is empty or all
+    /// hidden or deleted, so paragraph layout collapses its spacing and lines (#3982).
+    pub(crate) fn paragraph_collapses(&self, p: &Paragraph, table_chr: Option<&CharProps>) -> bool {
+        let hide = self.opts.hides_deleted(StoryRef::Body);
+        let mark = self.doc.styles.resolve_char_in(p.props.style.as_deref(), table_chr, &p.mark);
+        let mark_left_out = hide.hides(self.doc, mark.del) || (mark.hidden && !self.opts.show_hidden);
+        mark_left_out
+            && (p.text.is_empty()
+                || p.run_ranges().all(|(_, props)| {
+                    let rc = self.doc.styles.resolve_char_in(p.props.style.as_deref(), table_chr, props);
+                    crate::para::left_out(self.doc, &rc, self.opts.show_hidden, hide)
+                }))
+    }
+
     /// [`Self::resolve_spaced`] with ODF paragraph padding included in spacing, as paragraph
-    /// layout places it.
-    pub(crate) fn resolve_spaced_with_odf_padding(&self, props: &wordcraft_doc::props::ParaProps) -> wordcraft_doc::resolve::ResolvedPara {
-        let mut rp = self.resolve_spaced(props);
+    /// layout places it; a paragraph laid out as nothing has no spacing.
+    pub(crate) fn resolve_spaced_with_odf_padding(&self, p: &Paragraph) -> wordcraft_doc::resolve::ResolvedPara {
+        let mut rp = self.resolve_spaced(&p.props);
         if self.doc.settings.odf.is_some() {
             crate::para::odf_padding(&mut rp);
+        }
+        if self.paragraph_collapses(p, None) {
+            rp.space_before = 0.0;
+            rp.space_after = 0.0;
         }
         rp
     }
