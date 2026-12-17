@@ -51,7 +51,9 @@ pub fn fit_on_screen(outer: egui::Rect, monitor: egui::Rect) -> Option<egui::Rec
     let size = outer.size().min(work.size());
     // Rounding can put `work.max - size` just below `work.min`; clamp panics on reversed bounds.
     let min = outer.min.clamp(work.min, (work.max - size).max(work.min));
-    Some(egui::Rect::from_min_size(min, size))
+    // Rounding `min + size` can also collapse a tiny side or reach past the work area.
+    let fitted = egui::Rect::from_min_max(min, (min + size).min(work.max));
+    (finite(fitted) && work.contains_rect(fitted)).then_some(fitted)
 }
 
 #[cfg(test)]
@@ -86,6 +88,12 @@ mod tests {
         let outside = egui::Rect::from_min_max(egui::pos2(2.0, 0.0), egui::pos2(3.0, 1.0));
         if let Some(r) = fit_on_screen(outside, tiny) {
             assert!(r.width() > 0.0 && r.height() > 0.0, "{r:?}");
+        }
+        // A side too thin to survive `min + size` at the work area's coordinates: no zero width.
+        let thin = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(0.000_001, 1.0));
+        let right = egui::Rect::from_min_max(egui::pos2(100.0, 0.0), egui::pos2(2020.0, 1080.0));
+        if let Some(r) = fit_on_screen(thin, right) {
+            assert!(r.width() > 0.0 && r.height() > 0.0 && right.contains_rect(r), "{r:?}");
         }
         let offset = egui::Rect::from_min_max(egui::pos2(-0.1, 0.0), egui::pos2(2559.9, 1080.0));
         let wide = egui::Rect::from_min_max(egui::pos2(-5000.0, 0.0), egui::pos2(1000.0, 600.0));
