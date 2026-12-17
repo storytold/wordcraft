@@ -109,3 +109,10 @@ languages, screen-reader access, ecosystem decisions (VBA, add-ins, cloud), an i
 | 2026-10-10 | major | Created: milestones moved from ROADMAP.md with remaining hours; Current focus from gaps.md; M15–M16 added |
 | 2026-10-10 | trivial | M11: ink pens and eraser landed (#307) |
 | 2026-10-11 | trivial | M11: lasso, Add Pen, Ink to Shape and Ink Replay landed (#395) |
+
+
+### Thai dictionary wrapping (#1548) — 2026-11-06
+
+Dictionary word opportunities and safe emergency boundaries are isolated from alignment. See [Thai segmentation](thai-segmentation.md).
+
+Validation is recorded in the pull request; no change to readiness estimates.
