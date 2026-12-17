@@ -22,7 +22,8 @@
 //! # Adding a language
 //! 1. craft-i18n gets `locales/<code>/wordcraft.tsv` and the language's `@id language.name` row.
 //! 2. Add one row to [`LANGUAGES`]. Set its `editing_lang` only when `wordcraft-proof` can proof
-//!    the language (Polish: `pl-PL`): new documents are then written in it.
+//!    the language, built in (Polish: `pl-PL`) or from a Language pack (Norwegian Bokmål:
+//!    `nb-NO`): new documents are then written in it.
 //!
 //! The Options dropdown and the system-language match pick it up from there.
 //!
@@ -77,7 +78,7 @@ pub struct LangInfo {
 
 /// The languages WordCraft offers, when their catalogs are embedded. English first: it is the
 /// fallback and the source language.
-pub static LANGUAGES: [LangInfo; 30] = [
+pub static LANGUAGES: [LangInfo; 31] = [
     LangInfo { code: "en", prefer_hans: false, editing_lang: None },
     // Simplified Chinese; `zh`, `zh-CN`, `zh-SG` and `zh-Hans-*` resolve here (the crate's matching).
     LangInfo { code: "zh-hans", prefer_hans: true, editing_lang: None },
@@ -129,6 +130,8 @@ pub static LANGUAGES: [LangInfo; 30] = [
     LangInfo { code: "nl", prefer_hans: false, editing_lang: None },
     // Danish; `da`, `da-DK` and `da_DK.UTF-8` resolve here.
     LangInfo { code: "da", prefer_hans: false, editing_lang: None },
+    // Norwegian Bokmål; `nb`, `nb-NO` and `nb_NO.UTF-8` resolve here. Plain `no` and `nn` do not: the crate's locale matching has no Norwegian folding, so a POSIX `no_NO.UTF-8` stays English until craft-i18n adds it. New documents are Norwegian (Bokmål): spelling and hyphenation from the `nb` Language pack, which the missing-pack bar offers to install; no grammar rules.
+    LangInfo { code: "nb", prefer_hans: false, editing_lang: Some("nb-NO") },
     // Romanian; `ro`, `ro-RO`, `ro_RO.UTF-8` and `ro-MD` resolve here.
     LangInfo { code: "ro", prefer_hans: false, editing_lang: None },
     // Arabic (Modern Standard); `ar` and every `ar-*` locale (`ar-MA`, `ar-EG`, `ar-SA` …) resolve
