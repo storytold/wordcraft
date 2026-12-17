@@ -1393,6 +1393,21 @@ fn row_spans(
     current: bool,
 ) -> Result<VecDeque<(f32, f32)>, f32> {
     let lo = if tight_indent { tight_row_start(exclusions, (top, h, table_h), lo) } else { lo };
+    wrap_spans(exclusions, (top, h, table_h), (lo, hi), Some(current))
+}
+
+/// Spans clear for the whole height of a block. The block supplies its own required width.
+pub(crate) fn block_spans(exclusions: &[Exclusion], height: f32, bounds: (f32, f32)) -> Result<VecDeque<(f32, f32)>, f32> {
+    // Unlike a text line, a table fragment can end where another table starts.
+    wrap_spans(exclusions, (0.0, height, height.next_down()), bounds, None)
+}
+
+fn wrap_spans(
+    exclusions: &[Exclusion],
+    (top, h, table_h): (f32, f32, f32),
+    (lo, hi): (f32, f32),
+    layout_2013: Option<bool>,
+) -> Result<VecDeque<(f32, f32)>, f32> {
     let here: Vec<&Exclusion> = exclusions.iter().filter(|e| e.intersects_row(top, h, table_h, lo, hi)).collect();
     if let Some(below) = here.iter().filter(|e| e.top_bottom).map(|e| e.bottom).reduce(f32::max) {
         return Err(below);
@@ -1402,7 +1417,7 @@ fn row_spans(
     let mut taken: Vec<(f32, f32, f32, f32)> = Vec::new();
     for e in &here {
         let first = taken.len();
-        let min = min_span(e, current);
+        let min = layout_2013.map_or(0.0, |current| min_span(e, current));
         match &e.contour {
             None => taken.push((e.left, e.right, e.bottom, min)),
             Some(c) => taken.extend(c.occupied(top - e.top, top + h - e.top).into_iter().map(|(a, b)| (a + e.left, b + e.left, e.bottom, min))),
