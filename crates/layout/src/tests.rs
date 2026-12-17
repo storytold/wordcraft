@@ -8058,6 +8058,75 @@ fn drop_cap_indents_its_lines() {
     assert!(g < -20.0, "dy {g}");
 }
 
+/// #7934: when the opening paragraph is only one line, the next paragraphs can still
+/// start beside its initial. Once below the letter they have the whole column again.
+#[test]
+fn short_drop_cap_wraps_following_paragraphs() {
+    for (rtl, text) in [(false, "Hello\nNext\nMore\nLast"), (true, "שלום\nאחת\nשתיים\nשלוש")] {
+        let mut d = pagination_fixture_document(text);
+        for i in 0..4 {
+            let p = para_props(&mut d, i);
+            p.space_after = Some(0.0);
+            p.bidi = Some(rtl);
+        }
+        let first = para_props(&mut d, 0);
+        first.drop_cap = Some(3);
+        first.drop_cap_distance = Some(6.0);
+        let layout = lay(&d);
+        let lines: Vec<_> = layout.pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Placed::Lines { story: StoryRef::Body, para, y, .. } => Some((para, *y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 4);
+        let (cap, top) = lines[0];
+        let width = cap.drop_cap_w + 6.0;
+        assert!(width > 6.0);
+        for (i, (para, y)) in lines.iter().enumerate().skip(1) {
+            assert!((y - top - i as f32 * 14.0).abs() < 0.01, "no extra blank lines");
+            let line = &para.lines[0];
+            let inset = if rtl { layout.pages[0].body.w - line.right } else { line.left };
+            let want = if i < 3 { width } else { 0.0 };
+            assert!((inset - want).abs() < 0.01, "rtl={rtl} line {i} inset {inset}, expected {want}");
+        }
+    }
+}
+
+/// A paragraph gap uses up one of the two remaining rows. Only the next line wraps,
+/// and a letter in the margin takes no room at all.
+#[test]
+fn short_drop_cap_wrap_accounts_for_spacing_and_position() {
+    let mut d = pagination_fixture_document(&format!("Here\n{}", "The next paragraph fills several lines. ".repeat(10)));
+    let first = para_props(&mut d, 0);
+    first.drop_cap = Some(3);
+    first.space_after = Some(14.0);
+    for view in [ViewMode::Print, ViewMode::Web] {
+        let opts = LayoutOptions { view, web_width: 360.0, ..Default::default() };
+        let mut cache = LayoutCache::new();
+        for margin in [false, true] {
+            // Use an edit so the paragraph gets a new revision in the warm layout cache.
+            let start = Pos::body(0, 0);
+            d.format_paragraphs(&start, &start, &|p: &mut ParaProps| p.drop_cap_margin = Some(margin)).unwrap();
+            let l = layout(&d, &mut cache, &opts);
+            let next = l.pages[0]
+                .items
+                .iter()
+                .find_map(|it| match it {
+                    Placed::Lines { path, para, .. } if *path == Path::top(1) => Some(para),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(next.lines.len() >= 2);
+            for (i, line) in next.lines.iter().enumerate() {
+                assert_eq!(line.left > 0.01, !margin && i == 0, "{view:?}, margin={margin}, line {i}");
+            }
+        }
+    }
+}
+
 /// The first laid-out paragraph of a one-paragraph document with a drop cap set by `set`.
 fn drop_cap_layout(set: impl Fn(&mut wordcraft_doc::props::ParaProps)) -> std::sync::Arc<crate::para::ParaLayout> {
     let mut p =

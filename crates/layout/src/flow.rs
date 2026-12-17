@@ -2,16 +2,16 @@ use super::boxes::{BoxInput, BoxLayout, Edges, Joint, frame_float, joined, layou
 use super::cache::has_page_number_fields;
 use super::ctx::{Ctx, Joining};
 use super::floats::{
-    AnchoredFloat, FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, WrapArea, anchor_floats, body_wraps, continued_exclusions, drawn_size,
-    fitting, float_rect, floating, late_floats, left_out_objects, place_late, place_objects, rel_exclusions, wrap_area,
+    AnchoredFloat, AreaKind, FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, WrapArea, anchor_floats, body_wraps, continued_exclusions,
+    drawn_size, fitting, float_rect, floating, late_floats, left_out_objects, place_late, place_objects, rel_exclusions, wrap_area,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
 use super::page::{FrameColumn, PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
 use super::table_flow::table_start_need;
 use super::{
-    Arc, Block, Counters, Document, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, StoryRef, TextDirection, ViewMode,
-    outline, para,
+    Arc, Block, Counters, Document, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, Rect, StoryRef, TextDirection,
+    ViewMode, WrapText, outline, para,
 };
 #[cfg(test)]
 use crate::WRAP_RELAYS;
@@ -946,8 +946,32 @@ impl<'a> Flow<'a> {
         if let (Some(f), Some(l)) = (self.pl.lines.get(l0), self.pl.lines.get(l1 - 1)) {
             pb.y = y + (l.top + l.height - f.top);
             pb.content_bottom = pb.content_bottom.max(pb.y);
+            if l0 == 0 && l1 == n {
+                self.wrap_drop_cap(pb, f, x, y);
+            }
         }
         self.l0 = l1;
+    }
+
+    /// A short paragraph ends before its dropped initial does (#7934). Keep the remaining
+    /// height from `hang_drop_cap` clear without pushing the following paragraph below it.
+    fn wrap_drop_cap(&self, pb: &mut PageBuilder, first: &para::Line, x: f32, y: f32) {
+        let Some((_, lines, width)) = self.pl.drop_cap else { return };
+        let bottom = y + (self.pl.height - first.top);
+        if width <= 0.0 || self.n() >= usize::from(lines) || bottom <= pb.y {
+            return;
+        }
+        // The zero-advance cluster marks the text edge, including the requested gap. The
+        // letter hangs to its left in LTR paragraphs and to its right in RTL paragraphs.
+        let Some(edge) = first.cl_left(0) else { return };
+        let left = x + edge - if first.rtl { 0.0 } else { width };
+        let area = Rect::new(left, pb.y, width, bottom - pb.y);
+        // Web view has one continuous page, so page breaks never clear expired areas there.
+        if pb.web {
+            pb.excl.retain(|(rect, ..)| rect.bottom() > pb.y);
+        }
+        pb.excl.push((area, false, None, WrapText::BothSides, AreaKind::Object));
+        pb.content_bottom = pb.content_bottom.max(bottom);
     }
 
     /// Start the next page or column if the lines just placed end one, or are not the last.
