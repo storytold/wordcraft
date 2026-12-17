@@ -1007,3 +1007,57 @@ fn interface_size_steps_from_auto_percent() {
     let stepped = h.state().ui.interface_size.percent().expect("stepping from Auto should set a manual percent");
     assert!(stepped > 51, "stepping up from Auto should start from Auto size, got {stepped}%");
 }
+
+/// #3813: Browse… on File › Options › General picks the template for new documents. After a
+/// restart without the Start screen the window starts on an untitled document made from it, and
+/// one whose template has gone starts on a plain blank document with the reason in the status bar.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_chosen_template_is_what_the_next_start_opens() {
+    use craft::host::{AppInfo, Host, Picked, ScriptedFiles};
+    use egui_kittest::kittest::Queryable;
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("wc-ui-new-document-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Letterhead.dotx");
+    wordcraft_engine::io::save_path(&path, &wordcraft_doc::Document::from_text("Our letterhead")).unwrap();
+
+    let files = Arc::new(ScriptedFiles::answering([Picked::Paths(vec![path.clone()])]));
+    let host = Host::builder(AppInfo { id: "wordcraft-test", name: "WordCraft", version: "0" }).files(files).build();
+    let mut a = app().with_host(Arc::new(host));
+    a.ui.start_screen = false;
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 1400.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 4);
+    h.get_by_label("Browse…").click();
+    options_frames(&mut h, 4);
+    assert_eq!(h.state().session.prefs.new_document_template.as_deref(), path.to_str());
+    let saved = serde_json::to_value(h.state().prefs()).unwrap();
+
+    let start = || {
+        let mut a = app();
+        a.apply_prefs(serde_json::from_value(saved.clone()).unwrap());
+        assert!(!a.start_screen());
+        a.start_from_template();
+        a
+    };
+    let body = |a: &WordApp| a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).trim().to_string();
+    let a = start();
+    assert_eq!(body(&a), "Our letterhead");
+    assert!(a.window_title().starts_with("Document1"), "{}", a.window_title());
+    assert!(a.status_message().is_none());
+
+    std::fs::remove_file(&path).unwrap();
+    let a = start();
+    assert_eq!(body(&a), "");
+    assert!(a.status_message().is_some(), "says why the document is blank");
+    let _ = std::fs::remove_dir_all(&dir);
+}

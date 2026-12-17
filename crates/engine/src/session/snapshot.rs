@@ -49,6 +49,7 @@ impl Session {
         self.touch();
         self.dirty = false;
         self.made_rev = self.rev;
+        self.from_new_template = false;
         self.relayout();
     }
 
@@ -147,6 +148,7 @@ impl Session {
             // The untitled name and when the document was made: not edits.
             untitled: _,
             made_rev: _,
+            from_new_template: _,
             // The other open documents: a snapshot covers the active one.
             others: _,
             order: _,

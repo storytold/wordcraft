@@ -68,6 +68,7 @@ pub struct DocState {
     pub(super) document_id: u64,
     pub(super) untitled: u32,
     pub(super) made_rev: u64,
+    pub(super) from_new_template: bool,
     pub(super) password_rev: u64,
     pub(super) ime_body_epoch: u64,
     pub(super) cache: LayoutCache,
@@ -128,6 +129,7 @@ impl DocState {
             document_id: next_document_id(),
             untitled,
             made_rev: 1,
+            from_new_template: false,
             password_rev: 0,
             ime_body_epoch: 0,
             cache: LayoutCache::new(),
@@ -235,6 +237,7 @@ impl Session {
             document_id: _,
             untitled: _,
             made_rev: _,
+            from_new_template: _,
             password_rev: _,
             ime_body_epoch: _,
             cache: _,
@@ -348,6 +351,7 @@ impl Session {
             document_id,
             untitled,
             made_rev,
+            from_new_template,
             password_rev,
             ime_body_epoch,
             cache,
@@ -401,6 +405,7 @@ impl Session {
         swap(&mut self.document_id, document_id);
         swap(&mut self.untitled, untitled);
         swap(&mut self.made_rev, made_rev);
+        swap(&mut self.from_new_template, from_new_template);
         swap(&mut self.password_rev, password_rev);
         swap(&mut self.ime_body_epoch, ime_body_epoch);
         swap(&mut self.cache, cache);
@@ -619,8 +624,8 @@ impl Session {
     }
 
     /// Whether the active document is a blank one nobody has used: no file and no name, never
-    /// changed, nothing to undo or redo and no text. Opening a file replaces such a document
-    /// rather than opening beside it.
+    /// changed, nothing to undo or redo and no text but what the template for new documents put
+    /// there (#3813). Opening a file replaces such a document rather than opening beside it.
     pub fn is_untouched_blank(&self) -> bool {
         self.used_because().is_none()
     }
@@ -637,7 +642,7 @@ impl Session {
             Some("it has undo or redo steps")
         } else if self.rev != self.made_rev {
             Some("it changed since it was made")
-        } else if self.doc.paragraph_count() > 1 || !self.doc.plain_text(StoryRef::Body).trim().is_empty() {
+        } else if !self.from_new_template && (self.doc.paragraph_count() > 1 || !self.doc.plain_text(StoryRef::Body).trim().is_empty()) {
             Some("it has text")
         } else {
             None

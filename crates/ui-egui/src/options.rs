@@ -257,6 +257,7 @@ impl<'a> OptionsModel<'a> {
                 ("general.showCommunity", Bool(ui.show_discord)),
                 ("general.fontDownloadNotice", Bool(ui.font_download_notice)),
                 ("general.startScreen", Bool(ui.start_screen)),
+                ("general.newDocumentTemplate", Text(String::new())),
                 ("general.initials", Text(String::new())),
             ],
             "display" => vec![
@@ -370,6 +371,16 @@ impl PreferencesModel for OptionsModel<'_> {
                     vec![b("general.startScreen", tl!("Show the Start screen when WordCraft starts"), app.ui.start_screen).help(tl!(
                         "On: WordCraft opens on File › Home, with a blank document, the templates and your recent documents. Off: it opens a blank document."
                     ))],
+                ),
+                GroupSpec::new(
+                    Some(tl!("New documents")),
+                    vec![
+                        custom("general.newDocumentTemplate", tl!("Template for new documents:"))
+                            .help(tl!(
+                                "File › New › Blank document starts from a copy of this Word template (.dotx or .dotm), and so does WordCraft when its Start screen is off. The template itself never changes."
+                            ))
+                            .visible(!cfg!(target_arch = "wasm32")),
+                    ],
                 ),
                 GroupSpec::new(
                     Some(tl!("Personalize")),
@@ -709,6 +720,7 @@ impl PreferencesModel for OptionsModel<'_> {
             ("save.removePersonalInfo", Bool(v)) => self.run("file.privacyOptions", json!({"removePersonalInfo": v})),
             ("save.removeDateTime", Bool(v)) => self.run("file.privacyOptions", json!({"removeDateTime": v})),
             ("save.defaultFileLocation", Text(t)) => self.options(json!({"defaultFileLocation": t.trim()})),
+            ("general.newDocumentTemplate", Text(t)) => self.options(json!({"newDocumentTemplate": t.trim()})),
             ("language.interface", Choice(c)) => self.run("ui.language", json!({"value": c})),
             ("proofing.customDictionaryFile", Text(t)) => {
                 let t = t.trim();
@@ -748,7 +760,22 @@ impl PreferencesModel for OptionsModel<'_> {
             "general.defaultApp" => default_app_row(self.app, ui),
             "proofing.autoCorrect" => self.command_button(ui, tl!("AutoCorrect Options"), "tools.autocorrect"),
             "proofing.customDictionaryFile" => self.custom_dictionary_file(ui),
-            "save.defaultFileLocation" => self.default_file_location(ui),
+            "save.defaultFileLocation" => {
+                let saved = self.app.session.prefs.default_file_location.clone().unwrap_or_default();
+                self.path_row(ui, "defaultFileLocation", tl!("Default local file location:"), saved, tl!("Not set: the system's choice"), None)
+            }
+            "general.newDocumentTemplate" => {
+                let saved = self.app.session.prefs.new_document_template.clone().unwrap_or_default();
+                let browse: fn(&mut WordApp) = WordApp::pick_new_document_template;
+                self.path_row(
+                    ui,
+                    "newDocumentTemplate",
+                    tl!("Template for new documents:"),
+                    saved,
+                    tl!("Not set: a plain blank document"),
+                    Some(browse),
+                )
+            }
             "language.dictionariesFolder" => {
                 let saved = self.app.session.prefs.dictionaries_folder.clone().unwrap_or_default();
                 self.folder_row(ui, key, tl!("Dictionaries folder:"), saved, tl!("Not set: the system's usual places").to_string())
@@ -818,8 +845,9 @@ const CUSTOM_WORDS_SHOWN: u16 = 8;
 #[derive(Clone, Default)]
 struct NewWord(String);
 
+/// What [`OptionsModel::path_row`] keeps between passes.
 #[derive(Clone, Default)]
-struct DefaultFileLocation {
+struct PathDraft {
     saved: String,
     draft: String,
     /// The rejected draft and its validation message, shown while that draft is unchanged.
@@ -827,25 +855,35 @@ struct DefaultFileLocation {
 }
 
 impl OptionsModel<'_> {
-    /// The default local file location field; whether the setting changed.
-    fn default_file_location(&mut self, ui: &mut Ui) -> bool {
+    /// The field of a path `file.options` saves as `param`: Apply (or Enter) and Clear change it, a
+    /// refused path says why under the field, and `browse`, if any, picks one in the file dialog.
+    /// `saved` is the path in use. Whether the setting changed.
+    fn path_row(
+        &mut self,
+        ui: &mut Ui,
+        param: &'static str,
+        label: &'static str,
+        saved: String,
+        placeholder: &'static str,
+        browse: Option<fn(&mut WordApp)>,
+    ) -> bool {
         let mut applied = false;
         Stack::new().show(ui, |ui, cx| {
-            let location = &mut *cx.keep::<DefaultFileLocation>();
-            let saved = self.app.session.prefs.default_file_location.clone().unwrap_or_default();
+            let location = &mut *cx.keep::<PathDraft>();
             if location.saved != saved {
                 location.draft.clone_from(&saved);
-                location.saved = saved;
+                location.saved.clone_from(&saved);
                 location.rejected = None;
             }
             Row::new().show(ui, |ui, _| {
-                let field = TextField::new(tl!("Default local file location:"), Bind::bound(&mut location.draft))
-                    .limit(None)
-                    .placeholder(tl!("Not set: the system's choice"))
-                    .submits()
-                    .show(ui);
+                let field = TextField::new(label, Bind::bound(&mut location.draft)).limit(None).placeholder(placeholder).submits().show(ui);
                 if location.rejected.as_ref().is_some_and(|(draft, _)| *draft != location.draft) {
                     location.rejected = None;
+                }
+                if let Some(browse) = browse
+                    && Button::new(tl!("Browse…")).show(ui).clicked()
+                {
+                    browse(self.app);
                 }
                 let changed = location.draft.trim() != location.saved;
                 let apply = Button::new(tl!("Apply")).enabled(changed).show(ui).clicked();
@@ -858,9 +896,9 @@ impl OptionsModel<'_> {
                     None
                 };
                 if let Some(value) = value {
-                    match self.app.run("file.options", json!({"defaultFileLocation": value})) {
-                        Ok(_) => {
-                            location.saved = self.app.session.prefs.default_file_location.clone().unwrap_or_default();
+                    match self.app.run("file.options", json!({param: value})) {
+                        Ok(now) => {
+                            location.saved = now.get(param).and_then(Value::as_str).unwrap_or_default().to_string();
                             location.draft.clone_from(&location.saved);
                             location.rejected = None;
                             applied = true;

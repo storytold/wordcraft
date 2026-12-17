@@ -88,7 +88,9 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("file.rename", "Rename Document", "File › Info", rename).params(r#"{"name": string (document name; its extension is kept, so the name may be given with or without it)}"#).pure(),
-        CommandSpec::new("file.new", "New", "File", new).key("Mod+N").params(r#"{"template"?: "blank|sample|letter|resume|report"}"#).pure(),
+        CommandSpec::new("file.new", "New", "File", new).key("Mod+N")
+            .params(r#"{"template"?: "blank|sample|letter|resume|report"} (blank, the default: made from the template for new documents chosen in File › Options, `newDocumentTemplate` of file.options, when there is one; if it can't be read, a plain blank document and a status message)"#)
+            .pure(),
         CommandSpec::new("file.open", "Open", "File", open)
             .key("Mod+O / Mod+F12 / Mod+Alt+F2")
             .params(r#"{"path": string, "data"?: base64 (the file's bytes; `path` then only names it), "password"?: string (for a password-protected Word or OpenDocument text file)}"#)
@@ -220,15 +222,18 @@ fn privacy(s: &Session) -> Value {
     json!({"removePersonalInfo": s.doc.settings.remove_personal_info, "removeDateTime": s.doc.settings.remove_date_time})
 }
 
-/// Open a new document beside the open ones and make it active: a blank one in the saved
-/// proofing language, or the requested template.
+/// Open a new document beside the open ones and make it active: the one new documents start from
+/// ([`Session::open_new_document`]), or the requested built-in template.
 fn new(s: &mut Session, v: &Value) -> CmdResult {
     let doc = match p::str(v, "template").unwrap_or("blank") {
         "sample" => crate::sample::sample_document(),
         "letter" => crate::sample::letter(),
         "resume" => crate::sample::resume(),
         "report" => crate::sample::report(),
-        _ => s.normal_document(),
+        _ => {
+            s.open_new_document(false);
+            return sel_result(s);
+        }
     };
     s.add_document(doc);
     sel_result(s)
@@ -312,7 +317,7 @@ fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
 /// `file.newFromTemplate` read. An empty file (File Explorer's New › Microsoft Word Document makes
 /// one) is a new blank document (#1384). Plain text and Markdown carry no language, so they are
 /// in the editing language.
-fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bool), CmdError> {
+pub(super) fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bool), CmdError> {
     let password = p::str(v, "password");
     let (mut doc, encrypted) = if let Some(data) = p::str(v, "data") {
         let bytes = super::insert::base64_decode(data).ok_or_else(|| CmdError::Params("bad base64".into()))?;
@@ -343,9 +348,7 @@ fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bo
 pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
     let path = p::req_str(v, "path")?;
     let (mut doc, _) = read_document(s, path, v)?;
-    doc.settings.attached_template = Some(path.to_string());
-    // A new document: not created when the template was. Saving stamps its creation date.
-    doc.core.created.clear();
+    based_on(&mut doc, path);
     if p::bool(v, "replaceBlank") == Some(true) && s.used_because().is_none() {
         s.set_document(doc);
     } else {
@@ -353,6 +356,13 @@ pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
     }
     s.dirty = true;
     sel_result(s)
+}
+
+/// Make `doc`, read from the template at `path`, a new document based on it.
+pub(super) fn based_on(doc: &mut Document, path: &str) {
+    doc.settings.attached_template = Some(path.to_string());
+    // A new document: not created when the template was. Saving stamps its creation date.
+    doc.core.created.clear();
 }
 
 /// Close a document with no window to ask about it (agents, headless sessions).

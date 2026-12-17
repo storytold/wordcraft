@@ -41,6 +41,22 @@ impl WordApp {
         self.sync_document();
     }
 
+    /// Start-up with no document to open and no Start screen: the window starts on a document made
+    /// from the template for new documents (#3813), in place of the plain blank one it opened with.
+    /// Does nothing when no template is chosen. One that can't be read leaves a plain blank
+    /// document and says so in the status bar.
+    pub fn start_from_template(&mut self) {
+        if self.session.prefs.new_document_template.is_none() {
+            return;
+        }
+        self.session.open_new_document(true);
+        self.sync_document();
+        let message = std::mem::take(&mut self.session.status);
+        if !message.is_empty() {
+            self.status_long(tl!(&message).to_string());
+        }
+    }
+
     /// Follow the session's active document. When it isn't the one the window last showed, the
     /// shown document's own state is put aside (or dropped, if it was closed or replaced), the
     /// new one's comes back, and the window's state about the page that was shown starts afresh

@@ -1037,10 +1037,11 @@ fn main() -> eframe::Result {
             app = app.with_agents(wordcraft_ui_egui::agents::Agents::new(link, switch));
         }
         // Nothing to open (no files, no sample, no control channel driving the editor): start
-        // on File › Home, as Word does (#766), unless the Start screen option is off. Files
+        // on File › Home, as Word does (#766), unless the Start screen option is off: then on a
+        // new document, from the user's own template when they chose one (#3813). Files
         // the OS hands over later open on top of it and close it.
-        if files.is_empty() && other_files.is_empty() && !sample && control.port.is_none() {
-            app.start_screen();
+        if files.is_empty() && other_files.is_empty() && !sample && control.port.is_none() && !app.start_screen() {
+            app.start_from_template();
         }
         // A Word template named here starts a new document based on it (#3433).
         for f in files {

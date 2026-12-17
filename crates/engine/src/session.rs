@@ -170,6 +170,9 @@ pub struct Session {
     untitled: u32,
     /// `rev` when the document was made, for [`Session::is_untouched_blank`].
     made_rev: u64,
+    /// Made from the template for new documents (#3813), so the text it holds is the template's and
+    /// doesn't mean somebody used it ([`Session::is_untouched_blank`]).
+    pub(crate) from_new_template: bool,
     /// Bumped by every password change ([`Session::password_rev`]); not a revision of the text.
     password_rev: u64,
     /// What Restrict Editing's outright refusals depend on, for greying out commands

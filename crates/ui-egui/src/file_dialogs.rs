@@ -118,6 +118,8 @@ pub(crate) enum AfterPick {
     /// document through Manage Sources (#2640).
     #[cfg(not(target_arch = "wasm32"))]
     Sources,
+    /// Make new documents from the picked template (File › Options › General, #3813).
+    NewDocumentTemplate,
 }
 
 /// What to do once Save As has written the document.
@@ -459,6 +461,10 @@ impl WordApp {
                 }
                 r
             }
+            AfterPick::NewDocumentTemplate => {
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                self.run("file.options", json!({"newDocumentTemplate": path})).inspect_err(|e| self.status(e.clone()))
+            }
             AfterPick::Recipients => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 self.load_recipients(json!({"path": path}))
@@ -730,6 +736,15 @@ impl WordApp {
     pub(crate) fn open_dialog(&mut self) {
         let req = with_open_filters(PickRequest::open("document"), "document");
         let _ = self.ask_file(req, AfterPick::OpenDocument { document: self.session.document_id() });
+    }
+
+    /// File › Options › General › Template for new documents › Browse…, from the user templates folder.
+    pub(crate) fn pick_new_document_template(&mut self) {
+        let mut req = PickRequest::open("template").filter(tl!("Word template"), &["dotx", "dotm"]);
+        if let Some(dir) = self.user_templates_dir().filter(|d| d.is_dir()) {
+            req = req.default_directory(dir);
+        }
+        let _ = self.ask_file(req, AfterPick::NewDocumentTemplate);
     }
 
     pub(crate) fn pick_picture(&mut self) {
