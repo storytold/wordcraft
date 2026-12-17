@@ -603,20 +603,26 @@ fn split_picture(repeat: wordcraft_doc::props::PictureRepeat, top: f32) -> (Rect
 }
 
 #[test]
-fn a_cells_picture_split_over_pages_shows_the_rest_of_it_where_the_row_opens_a_page() {
+fn a_cells_picture_split_over_pages_is_laid_out_in_its_part_where_the_row_opens_a_page() {
     // The row splits from page 1 to page 2, which it opens with the table's top border: 0.5 pt adds nothing to the
-    // row (the border between rows is as wide), 6 pt makes it taller. A stretched picture goes on with its lower part
-    // and reaches down as far as the row grows; a picture shown once at the cell's top was shown on page 1 and isn't
-    // shown again.
+    // row (the border between rows is as wide), 6 pt makes it taller. As LibreOffice Writer 26.8 draws a cell split
+    // over pages, the part on page 2 has the whole background on its own: a stretched picture is stretched over the
+    // part, and a picture shown once at the cell's top is shown again at the part's top. Neither gains copies.
     use wordcraft_doc::props::PictureRepeat;
     for top in [0.5, 6.0] {
         let (clip, images) = split_picture(PictureRepeat::Stretch, top);
         assert_eq!(images.len(), 1, "{top} pt: {images:?}");
-        assert!(images[0].y < clip.y - 100.0, "{top} pt: the rest of the picture, not all of it: {images:?} in {clip:?}");
-        // The whole picture as the row laid it out (its 1,000 pt of lines and 0.5 pt band), reaching down as far as
-        // the border opening the page makes the row grow.
-        assert!((images[0].h - (1000.0 + top)).abs() < 0.01, "{top} pt: {images:?}");
+        let image = images[0];
+        assert!(
+            (image.y - clip.y).abs() < 0.01 && (image.h - clip.h).abs() < 0.01,
+            "{top} pt: the whole picture over the part: {image:?} in {clip:?}"
+        );
         let (clip, images) = split_picture(PictureRepeat::None, top);
-        assert!(images.iter().all(|r| r.bottom() <= clip.y + 0.01), "{top} pt: shown again: {images:?} in {clip:?}");
+        assert_eq!(images.len(), 1, "{top} pt: {images:?}");
+        let image = images[0];
+        assert!(
+            (image.y - clip.y).abs() < 0.01 && (image.w - 30.0).abs() < 0.01 && (image.h - 20.0).abs() < 0.01,
+            "{top} pt: shown again at the part's top: {image:?} in {clip:?}"
+        );
     }
 }
