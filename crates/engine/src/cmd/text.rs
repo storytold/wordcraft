@@ -19,7 +19,7 @@ use delete::{backspace, delete, delete_sentence_back, delete_word_back, delete_w
 pub use enter_tab::MAX_TYPED_PARAGRAPHS;
 use enter_tab::{back_tab, line_break, new_paragraph, tab};
 pub(super) use unicode::page_break;
-use unicode::{ins_char, insert_break, insert_code, toggle_unicode};
+use unicode::{ins_char, insert_break, insert_code, insert_unicode, toggle_unicode};
 pub use unicode::{oem_code_page, system_code_pages, system_oem_code_page};
 
 /// The text-entry commands: typing, Enter, breaks, Tab, deleting and typed symbols.
@@ -49,6 +49,9 @@ pub fn specs() -> Vec<CommandSpec> {
         } else {
             "Alt+X"
         }),
+        CommandSpec::new("text.insertUnicode", "Type Character Code (Hex)", "Editing", insert_unicode)
+            .params(r#"{"code": string (one to six hexadecimal digits, e.g. "03c0")}"#)
+            .key(if cfg!(target_os = "linux") { "Mod+Shift+U" } else { "" }),
         // Alt+numpad codes: the shell collects the keypad digits while Alt is held (#961).
         CommandSpec::new("text.typeCode", "Type Character Code", "Editing", insert_code)
             .params(r#"{"code": string (decimal digits as typed on the keypad, e.g. "0233"), "ansi"?: 874 | 1250–1258 (the leading-0 code page, default 1252), "oem"?: 437 | 737 | 850 | 852 | 857 | 866 (default from the locale)}"#),

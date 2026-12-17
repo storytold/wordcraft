@@ -1390,6 +1390,7 @@ fn input_dialog_references(id: &str, params: &Value) -> Option<&'static str> {
 fn input_dialog_other(id: &str, params: &Value) -> Option<&'static str> {
     match id {
         "file.rename" if !has_value(params, "name") => Some("renameDocument"),
+        "text.insertUnicode" if !has_value(params, "code") => Some("unicodeHex"),
         "file.encrypt" if params.get("password").is_none() => Some("encryptPassword"),
         "file.protect" | "review.restrict" if no_settings(params) => Some("restrictEditing"),
         "fields.setCode" if !has_value(params, "code") => Some("editFieldCode"),
