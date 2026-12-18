@@ -94,6 +94,13 @@ pub(crate) struct ShownPages {
     pub canvas: Option<egui::Id>,
 }
 
+pub(crate) struct PendingSavedView {
+    pub(crate) document: u64,
+    pub(crate) saved: crate::prefs::SavedDocumentView,
+    pub(crate) selection: wordcraft_engine::Selection,
+    pub(crate) offset: [f64; 2],
+}
+
 impl Default for ShownPages {
     fn default() -> Self {
         ShownPages { rect: Rect::NOTHING, pages: Vec::new(), laid: Vec::new(), view: Rect::NOTHING, canvas: None }
@@ -104,6 +111,10 @@ pub struct CanvasState {
     /// The page view's state: zoom, fit, offset and current page. The session's view settings are copied in at the
     /// start of each pass and the zoom the framework changed is written back after it.
     pub(crate) view: PageViewState,
+    /// A checked local-file position to apply on its first page pass after a successful open.
+    pub(crate) pending_saved_view: Option<PendingSavedView>,
+    /// Outer canvas size used to validate a saved raw page offset before reusing it.
+    pub(crate) viewport_size: [f32; 2],
     /// Read Mode's column state.
     pub(crate) reading: ReadingState,
     /// What the last pass showed.
@@ -454,6 +465,8 @@ impl Default for CanvasState {
     fn default() -> Self {
         CanvasState {
             view: PageViewState::default(),
+            pending_saved_view: None,
+            viewport_size: [0.0, 0.0],
             reading: ReadingState::default(),
             shown: ShownPages::default(),
             focus_pending: true,
@@ -860,6 +873,7 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
 /// Render the document canvas for the current frame: the pages (or Read Mode's columns) and everything over them.
 pub fn show(app: &mut WordApp, ui: &mut Ui) {
     let full = ui.available_rect_before_wrap();
+    app.canvas.viewport_size = [full.width(), full.height()];
     let Some(metrics) = reading_metrics::read(ui) else { return };
     let side = app.canvas.page_side.unwrap_or(0.0);
     let layout = prepare_layout(app, full, &metrics, side, ui);
@@ -877,6 +891,29 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let laid_before = app.session.layout();
     let mut state = std::mem::take(&mut app.canvas.view);
     sync_view_state(app, &mut state);
+    if let Some(pending) = app.canvas.pending_saved_view.take()
+        && pending.document == app.session.document_id()
+        && matches!(pending.saved.caret.story, StoryRef::Body)
+        && app.session.doc.clamp(&pending.saved.caret) == pending.saved.caret
+        && app.session.sel == pending.selection
+    {
+        app.session.sel = wordcraft_engine::Selection::caret(pending.saved.caret);
+        app.session.page_hint = None;
+        let same_geometry = (state.zoom - pending.saved.zoom).abs() < 0.005
+            && app.session.view.fit == pending.saved.fit
+            && (full.width() - pending.saved.viewport[0]).abs() < 2.0
+            && (full.height() - pending.saved.viewport[1]).abs() < 2.0;
+        let view_unchanged = state.offset == (pending.offset[0], pending.offset[1]);
+        if view_unchanged && same_geometry {
+            state.offset = (pending.saved.offset[0], pending.saved.offset[1]);
+            app.canvas.scroll_to_caret = false;
+            app.canvas.nav_to_caret = false;
+        } else if !view_unchanged {
+            app.canvas.scroll_to_caret = false;
+        } else {
+            app.canvas.scroll_to_caret = true;
+        }
+    }
     let before = (state.zoom, state.fit);
     if app.canvas.nav_to_caret {
         app.canvas.nav_to_caret = false;
@@ -1127,6 +1164,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     }
     app.canvas.resident_pictures = out.resident_pictures();
     app.canvas.view = state;
+    app.capture_document_view();
     if out.toggle_white_space {
         let _ = app.run("view.hideWhiteSpace", json!({"value": !app.session.view.hide_white_space}));
     }
