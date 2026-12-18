@@ -38,7 +38,7 @@ pub struct ZoteroLink {
     pub options: wordcraft_zotero::client::Options,
     bridge: Bridge,
     calls: Option<Receiver<Pending>>,
-    done: Option<Receiver<Result<wordcraft_zotero::Outcome, String>>>,
+    done: Option<Receiver<Result<wordcraft_zotero::Outcome, wordcraft_zotero::ZoteroError>>>,
     alert: Option<Alert>,
     /// The command in flight.
     pub busy: Option<Command>,
@@ -120,7 +120,7 @@ fn start(app: &mut WordApp, cmd: Command, ctx: Option<egui::Context>) -> Result<
                 }
                 rx.recv().unwrap_or_else(|_| Err("WordCraft closed the document".into()))
             });
-            let _ = done_tx.send(r.map_err(|e| e.to_string()));
+            let _ = done_tx.send(r);
             if let Some(c) = &wake {
                 c.request_repaint();
             }
@@ -218,14 +218,20 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
                 } else {
                     app.status(if o.completed { tl!("Zotero: done") } else { tl!("Zotero: cancelled") });
                 }
+                // PLAN: assumed `CanvasState::focus_page(&mut self, &Context)` (cv.A10, canvas-w9).
+                app.canvas.focus_page(ctx);
             }
             Err(e) => {
-                app.zotero.last = Some(json!({"command": name, "error": e}));
-                app.status(e);
+                let detail = e.to_string();
+                app.zotero.last = Some(json!({"command": name, "error": detail}));
+                app.status(detail.clone());
+                let dialog_msg = match e {
+                    wordcraft_zotero::ZoteroError::NotRunning(_) => tl!("Could not connect to Zotero. Please start Zotero and try again.").to_owned(),
+                    _ => detail,
+                };
+                show_error(app, &dialog_msg);
             }
         }
-        // PLAN: assumed `CanvasState::focus_page(&mut self, &Context)` (cv.A10, canvas-w9).
-        app.canvas.focus_page(ctx);
     }
 }
 
@@ -269,6 +275,20 @@ pub(crate) fn show_question(app: &mut WordApp) {
 
 /// The key of Zotero's question on the dialog host.
 const QUESTION_KEY: &str = "zotero";
+/// The key of Zotero's error prompt on the dialog host.
+const ERROR_KEY: &str = "zoteroError";
+
+fn show_error(app: &mut WordApp, message: &str) {
+    if app.dialog_host.stack().contains(dialog_id(ERROR_KEY)) {
+        return;
+    }
+    let prompt = StandardPrompt::custom(message.to_owned()).title("Zotero").button(PromptChoice::Proceed, tl!("OK"));
+    open_with(app, None, Keyed::new(ERROR_KEY, prompt), DialogHooks { prepare: None, settle: settle_error });
+}
+
+fn settle_error(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+    if app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id).is_some() { Settle::Done } else { Settle::Keep }
+}
 
 fn settle_question(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
     let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
@@ -390,6 +410,18 @@ mod tests {
         assert!(status["busy"].is_null(), "the refused connection ends the command");
         let last = status["last"].clone();
         assert!(last["error"].as_str().is_some_and(|e| !e.is_empty()), "{last}");
+    }
+
+    #[test]
+    fn not_running_opens_error_dialog() {
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut app = WordApp::new(Session::new(Document::new()), Services::default());
+        app.zotero.options.addr = free;
+        let ctx = egui::Context::default();
+        app.run("ui.zotero.addEditCitation", json!({})).unwrap();
+        pump(&mut app, &ctx, |a| a.zotero.busy.is_none());
+        let open = app.dialog_host.open_dialogs();
+        assert!(open.iter().any(|d| d.key.as_deref() == Some("zoteroError")), "expected Zotero error dialog, got {open:?}");
     }
 
     #[test]
