@@ -1941,12 +1941,11 @@ fn rest_height(row: &RowLayout, cut: f32, ends: &[Option<f32>], moved: &[f32], s
 /// picture is laid out again in what is left of the cell from its picture in `pictures`, as LibreOffice Writer draws
 /// the part of a cell on a page.
 fn end_at(items: &mut [Placed], from: f32, to: f32, pictures: &[CellBackground]) {
-    if to >= from {
-        return;
-    }
+    let to = to.min(from);
     let ends = |y: f32| (y - from).abs() < 0.01;
     for it in items {
         match it {
+            // Laid out again where the part ends at `from` too.
             Placed::Clip { rect, items: images, .. } if ends(rect.bottom()) => {
                 rect.h = (to - rect.y).max(0.0);
                 let source =
@@ -2061,8 +2060,9 @@ fn part_height(
             }
         }
     }
-    // Room for the border that closes it stays on the page, below the text as at the table's end.
-    if low > 0.0 { (low + row.bottom + below).max(row.merge.least.min(cut - row.merge.reach)).min(cut) } else { cut }
+    // Room for the border that closes it stays on the page, below the text as at the table's end. The cut leaves room
+    // for how far that border paints below the part already (`table_flow` splits the row that far above the page's end).
+    if low > 0.0 { (low + row.bottom + below).max(row.merge.least.min(cut)).min(cut) } else { cut }
 }
 
 fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLayout, RowLayout)> {

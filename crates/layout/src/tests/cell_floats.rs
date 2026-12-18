@@ -913,3 +913,46 @@ fn a_split_cells_picture_is_laid_out_in_the_part_left_on_the_page() {
         );
     }
 }
+
+#[test]
+fn the_border_closing_a_split_last_row_paints_on_the_page() {
+    // A table's only row, with an 18 pt top margin, no bottom one, 22 pt lines and a 4 pt triple bottom border, splits
+    // over two pages. The border closing the part on page 1 is centred on the part's bottom and paints 8.4 pt below
+    // it: the lines the part keeps leave room for that on the page as well as above it.
+    use crate::table::border_outset;
+    use wordcraft_doc::props::{Border, BorderStyle, Borders, LineSpacing};
+    let mut d = Document::from_text("");
+    let mut t = Table::new(1, 1, 300.0);
+    t.props.style = None;
+    let triple = Border { style: BorderStyle::Triple, width: 4.0, color: None, space: 0.0 };
+    t.props.borders = Some(Borders { bottom: Some(triple), ..Default::default() });
+    let cell = &mut t.rows[0].cells[0];
+    cell.props.margins = Some([18.0, 5.0, 0.0, 5.0]);
+    cell.blocks = (0..40)
+        .map(|i| {
+            let mut p = Paragraph::with_text(&format!("line {i}"), Default::default());
+            p.props.line_spacing = Some(LineSpacing::Exactly(22.0));
+            p.props.space_before = Some(0.0);
+            p.props.space_after = Some(0.0);
+            wordcraft_doc::para_block(p)
+        })
+        .collect();
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the row splits");
+    let bottom = l.pages[0].h - d.last_section.margin_bottom;
+    let (line, lowest) = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Rule { y0, y1, border, .. } if (y0 - y1).abs() < 0.01 && border.style == BorderStyle::Triple => {
+                Some((*y0, *y0 + border_outset(Some(*border))))
+            }
+            _ => None,
+        })
+        .fold((f32::MIN, f32::MIN), |a, b| if b.1 > a.1 { b } else { a });
+    assert!(lowest > f32::MIN, "the closing border");
+    assert!(lowest <= bottom + 0.01, "the closing border at {line} paints down to {lowest}, past the page's text area at {bottom}");
+    let text = l.pages[0].items.iter().filter_map(|it| if let Placed::Lines { y, .. } = it { Some(*y) } else { None }).fold(f32::MIN, f32::max);
+    assert!(text < line, "the text stays above the border");
+}

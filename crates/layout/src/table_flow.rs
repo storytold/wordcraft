@@ -620,11 +620,14 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let moves_on = first_part && short_of_min(ri, room);
             // A row that fits the room but for the border below it is still placed whole.
             let too_tall_to_keep = splits_when_too_tall && !first_part && cur.height > room + 0.01;
+            // The part left on the page ends where the border closing it, centred on its bottom, still paints on the
+            // page: it is cut that far above the page's end.
+            let cut = room - cur.merge.reach;
             let split = match ((splittable || too_tall_to_keep) && !(moves_on || defer_kept || defer_merge), first_part) {
                 (false, _) => None,
-                (true, true) => split_keeping_nested(ctx.doc, cur, room),
+                (true, true) => split_keeping_nested(ctx.doc, cur, cut),
                 // On a fresh page, a nested row taller than the room splits rather than overflowing.
-                (true, false) => table::split_row(cur, nested_keep_cut(ctx.doc, cur, room)).or_else(|| table::split_row(cur, room)),
+                (true, false) => table::split_row(cur, nested_keep_cut(ctx.doc, cur, cut)).or_else(|| table::split_row(cur, cut)),
             };
             match split {
                 Some((a, b)) => {
