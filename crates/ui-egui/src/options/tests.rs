@@ -154,7 +154,7 @@ fn a_unit_chosen_before_regions_survives_the_rename() {
 #[test]
 fn options_panes_open_and_change_settings() {
     type Read = fn(&WordApp) -> bool;
-    let table: [(&str, Read); 15] = [
+    let table: [(&str, Read); 16] = [
         ("display.spaces", |a| a.session.prefs.marks.spaces),
         ("display.tabs", |a| a.session.prefs.marks.tabs),
         ("display.allMarks", |a| a.session.view.marks),

@@ -207,7 +207,7 @@ pub fn update(app: &mut WordApp, ctx: &Context) {
         return;
     }
     let Some(view) = app.canvas.view_rect() else { return };
-    let preview = crate::canvas::table_preview_active(app);
+    let preview = crate::canvas::layout_preview_active(app);
     let preview_thumbs = refresh_thumbs(app, view.min.y, preview);
     let Some((layer, idx, ribbon)) = slot else { return };
     let t = if app.ui_is_dark() { crate::theme::Tokens::dark() } else { crate::theme::Tokens::light() };

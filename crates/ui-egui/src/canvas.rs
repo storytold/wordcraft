@@ -69,7 +69,7 @@ use links::{field_link, is_followable_link, is_generated_bookmark_link};
 pub use navigation::page_to_screen;
 use navigation::viewed_page;
 pub(crate) use pages::{
-    PageKeys, dark_page, page_doc, page_screen_scale, preview_sel, screen_render_options, table_preview_active, thumbnail_render_options,
+    PageKeys, dark_page, page_doc, page_screen_scale, preview_sel, screen_render_options, layout_preview_active, thumbnail_render_options,
     visible_layout,
 };
 use pages::{page_render_options, shown_layout};
