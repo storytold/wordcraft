@@ -1,9 +1,10 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 
 use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Selection, SelectionChange, keyed};
 use craft::ui::contract::{Bind, CollectionEvent, Props, SelectMode, Show, ShowCollection};
 use craft::ui::display::Text;
-use craft::ui::list::{List, ListRow, RowEvent};
+use craft::ui::list::{List, ListRow, RowEvent, ThumbAspect, ThumbSize};
 use craft::ui::primitives::Span;
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
@@ -15,6 +16,7 @@ use wordcraft_doc::section::NumFormat;
 use wordcraft_doc::{Document, Path, Pos, StoryRef};
 
 use super::WordApp;
+use crate::canvas::page_thumbs;
 
 /// The Navigation pane's tabs: the `nav_tab` value and the label's catalog key, in order.
 const TABS: [(&str, &str); 3] = [("headings", "Headings"), ("pages", "Pages"), ("results", "Results")];
@@ -105,19 +107,38 @@ fn picked_row(event: &CollectionEvent<usize, RowEvent>) -> Option<usize> {
 }
 
 fn pages(app: &mut WordApp, ui: &mut Ui) {
-    let labels: Vec<Place> = app
-        .session
-        .layout()
-        .pages
-        .iter()
-        .enumerate()
-        .map(|(at, p)| (at, crate::i18n::fmt(tl!("Page {page}"), &[("page", &p.number.to_string())])))
-        .collect();
+    let ctx = ui.ctx().clone();
+    let layout = app.session.layout();
+    let labels: Vec<Place> =
+        layout.pages.iter().enumerate().map(|(at, p)| (at, crate::i18n::fmt(tl!("Page {page}"), &[("page", &p.number.to_string())]))).collect();
+    let current = app.session.page_hint;
+    let store = page_thumbs::store(&ctx);
+    let source = page_thumbs::PageThumbs::new(app, layout.clone());
+    let seen = Cell::new(None::<(usize, usize)>);
     let out = List::<usize>::new(tl!("Pages").to_owned())
         .natural_height(true)
         .select(SelectMode::Single)
-        .selection(Bind::given(Selection::single(app.session.page_hint)))
-        .show_items(ui, &places(&labels), &mut |key, _| ListRow::new(labels.get(*key).map(|label| label.1.clone()).unwrap_or_default()));
+        .selection(Bind::given(Selection::single(current)))
+        .show_items(ui, &places(&labels), &mut |key, _| {
+            let Some(page) = layout.pages.get(*key) else { return ListRow::new(String::new()) };
+            let (page_no, store, source, seen) = (*key, &store, &source, &seen);
+            ListRow::new(labels.get(*key).map(|label| label.1.clone()).unwrap_or_default()).thumb_aspect(
+                ThumbSize::Large,
+                ThumbAspect::of_size(page.w, page.h),
+                move |cx, rect| {
+                    // Rows scrolled out of the pane's view ask for nothing.
+                    if !cx.painter.clip_rect().intersects(rect) {
+                        return;
+                    }
+                    seen.set(Some(seen.get().map_or((page_no, page_no), |(first, last)| (first.min(page_no), last.max(page_no)))));
+                    page_thumbs::paint(cx, rect, store, source, page_no);
+                },
+            )
+        });
+    app.canvas.thumb_keys = source.finish();
+    app.canvas.page_thumbs_shown = true;
+    // Only the pictures near the tab's view stay: scrolling a long document would otherwise keep one of every page.
+    page_thumbs::retain_near(&ctx, seen.get(), layout.pages.len());
     for page in out.events.iter().filter_map(picked_row) {
         let _ = app.run("edit.goto", json!({"page": page + 1}));
     }

@@ -20,7 +20,7 @@ impl std::fmt::Write for HashFmt<'_> {
 /// Taken once per pass.
 // lean: a hash of the view inputs stands in for the page-raster revision; the upgrade is an engine render-inputs
 // revision that the pages' pictures key on directly.
-pub(super) fn view_key(app: &WordApp, dim_body: bool, hidden: Option<&Pos>) -> u64 {
+pub(crate) fn view_key(app: &WordApp, dim_body: bool, hidden: Option<&Pos>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     // A page drawn under the system's earlier text settings, or the user's earlier smoothing choice, must not pass
     // for one drawn under these.
@@ -100,7 +100,7 @@ pub(crate) struct PageKeys {
 }
 
 impl PageKeys {
-    pub(super) fn content(&mut self, layout: &std::sync::Arc<DocLayout>, i: usize) -> u64 {
+    pub(crate) fn content(&mut self, layout: &std::sync::Arc<DocLayout>, i: usize) -> u64 {
         if !self.layout.as_ref().is_some_and(|l| std::sync::Arc::ptr_eq(l, layout)) {
             self.layout = Some(layout.clone());
             self.keys = vec![None; layout.pages.len()];
@@ -176,7 +176,7 @@ pub(crate) fn dark_page(app: &WordApp) -> bool {
 }
 
 /// Render options for this view's page rasters: marks, markup, dark page, header/body dimming.
-pub(super) fn page_render_options(app: &WordApp, dim_body: bool) -> wordcraft_render::RenderOptions {
+pub(crate) fn page_render_options(app: &WordApp, dim_body: bool) -> wordcraft_render::RenderOptions {
     let mut opts = screen_render_options();
     // Pages, and only pages, follow the system's own text settings once they are known ([`crate::screen_text`]);
     // `view_key` has them, so a change redraws the pages.
