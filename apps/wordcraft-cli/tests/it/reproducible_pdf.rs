@@ -96,7 +96,16 @@ fn a_pinned_epoch_dates_the_file_and_not_the_edits_in_it() {
     let xml = std::fs::read_to_string(&out).unwrap();
     assert!(xml.contains(r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-10-05T14:03:00Z</dcterms:modified>"#), "the file's date is pinned");
 
-    let dates: Vec<&str> = xml.split(r#"w:date=""#).skip(1).filter_map(|rest| rest.split('"').next()).collect();
+    // When each was made, in UTC as the clock read above is: a tracked change's `w:date` is local time, and its UTC
+    // time is in `w16du:dateUtc` beside it (#6851); where there is none, `w:date` is UTC.
+    let dates: Vec<&str> = xml
+        .split(r#"w:date=""#)
+        .skip(1)
+        .filter_map(|rest| {
+            let tag = rest.split('>').next()?;
+            tag.split(r#"w16du:dateUtc=""#).nth(1).unwrap_or(tag).split('"').next()
+        })
+        .collect();
     assert!(xml.contains("<w:ins ") && xml.contains("<w:comment "), "a tracked insertion and a comment were saved");
     assert!(dates.len() >= 2, "both carry a date: {dates:?}");
     for date in dates {

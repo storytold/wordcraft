@@ -106,6 +106,19 @@ pub fn metadata() -> Result<serde_json::Value, String> {
     serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata: bad JSON: {e}"))
 }
 
+/// Resolve each lower-layer consumer separately. Resolving the whole workspace would
+/// also enable the UI features requested by the app and the egui shell.
+fn craft_tree(package: &str) -> Result<String, String> {
+    let out = cargo()
+        .args(["tree", "-p", package, "--all-features", "--target", "all", "--prefix", "depth", "--format", " {p} [{f}]", "--color", "never"])
+        .output()
+        .map_err(|e| format!("cargo tree for {package}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("cargo tree for {package} failed:\n{}", String::from_utf8_lossy(&out.stderr)));
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("cargo tree for {package}: {e}"))
+}
+
 fn cmd_layers() -> Result<(), String> {
     let crates = layers::from_metadata(&metadata()?)?;
     println!("Dependency layering (docs/architecture.md, Layers)\n");
@@ -126,7 +139,10 @@ fn cmd_layers() -> Result<(), String> {
             .collect();
         println!("{:<28} {:<14} {}", c.name, layers::describe(layers::classify(&c.name)), ws.join(", "));
     }
-    let violations = layers::check(&crates);
+    let mut violations = layers::check(&crates);
+    if violations.is_empty() {
+        violations = layers::check_craft_trees(&crates, craft_tree)?;
+    }
     println!();
     if violations.is_empty() {
         println!("OK: {} crates, no layering violations.", crates.len());
@@ -163,6 +179,10 @@ fn wasm_test_set(set: &[String]) -> Vec<String> {
     set.iter().filter(|pkg| !WASM_TEST_EXCLUDED.contains(&layers::short_name(pkg))).cloned().collect()
 }
 
+fn wasm_summary(set: &[String], test_set: &[String]) -> String {
+    format!("wasm32-unknown-unknown check: ok ({} crates, {} test crates: {})", set.len(), test_set.len(), test_set.join(", "))
+}
+
 /// Checks the wasm-safe crates for `wasm32-unknown-unknown` (first all library
 /// targets together so features unify across the set, then `--tests` for the
 /// subset whose test targets compile on wasm32). `--keep-going` still reports
@@ -187,7 +207,7 @@ fn cmd_wasm() -> Result<(), String> {
         }
         run(t, &format!("cargo check --target wasm32-unknown-unknown --tests --keep-going -p {}", test_set.join(" -p ")))?;
     }
-    println!("\nwasm32-unknown-unknown check: ok ({} crates, {} test crates: {})", set.len(), test_set.len(), test_set.join(", "));
+    println!("\n{}", wasm_summary(&set, &test_set));
     Ok(())
 }
 
@@ -325,4 +345,31 @@ Tests that use a corpus skip cleanly when it is absent.
     let n = std::fs::read_dir(&dest).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "png")).count()).unwrap_or(0);
     println!("PngSuite: {n} PNG files in {}", dest.display());
     if n == 0 { Err("no PNG files extracted".into()) } else { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_summary_lists_only_crates_with_checked_test_targets() {
+        let included = "wordcraft-geom".to_string();
+        let excluded: Vec<String> = WASM_TEST_EXCLUDED.iter().map(|s| format!("wordcraft-{s}")).collect();
+        let mut set = vec![included.clone()];
+        set.extend(excluded.iter().cloned());
+
+        let test_set = wasm_test_set(&set);
+        assert!(test_set.contains(&included));
+        for pkg in &excluded {
+            assert!(!test_set.contains(pkg), "{pkg} should be excluded from wasm_test_set");
+        }
+
+        let summary = wasm_summary(&set, &test_set);
+        for pkg in &test_set {
+            assert!(summary.contains(pkg), "summary should include {pkg}: {summary}");
+        }
+        for pkg in &excluded {
+            assert!(!summary.contains(pkg), "summary should omit excluded {pkg}: {summary}");
+        }
+    }
 }
