@@ -1145,3 +1145,83 @@ fn a_cells_picture_split_over_three_pages_is_laid_out_in_each_part() {
         assert!(tiles.iter().all(|r| r.intersects(&clip)), "part {}: only the tiles in the part", n + 2);
     }
 }
+
+#[test]
+fn a_canvas_over_a_cells_whole_area_keeps_its_picture_where_the_row_splits() {
+    // A zero-margin cell 200 pt wide and 1000 pt tall with background picture A, laid out by part, 50 lines of 20 pt
+    // and, in front of them, a drawing canvas over the cell's whole area holding picture B: the canvas's clip has the
+    // same rectangle as the cell's background. The canvas is the cell's content, not its background: where the row
+    // splits it isn't cut with the cell's area and keeps its picture.
+    use crate::table::{CellBackground, CellPart, MergeEdges, RowLayout, split_row};
+    use wordcraft_doc::props::{CellPicture, LineSpacing, PictureRepeat};
+    let mut d = Document::from_text("");
+    let a = d.add_media(vec![1u8; 8], "png");
+    let b = d.add_media(vec![2u8; 8], "png");
+    // The lines, laid out on a page tall enough for all of them.
+    let mut text = Document::from_text("");
+    text.last_section.page_h = 3000.0;
+    text.body = (0..50)
+        .map(|i| {
+            let mut p = Paragraph::with_text(&format!("line {i}"), Default::default());
+            p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+            p.props.space_before = Some(0.0);
+            p.props.space_after = Some(0.0);
+            wordcraft_doc::para_block(p)
+        })
+        .collect();
+    let laid = lay(&text);
+    let lines: Vec<Placed> = laid.pages[0].items.iter().filter(|it| matches!(it, Placed::Lines { .. })).cloned().collect();
+    let first = lines.iter().find_map(|it| if let Placed::Lines { y, .. } = it { Some(*y) } else { None }).expect("lines");
+    let image = |media: &str, rect: Rect| Placed::Image {
+        rect,
+        media: media.to_string(),
+        crop: [0.0; 4],
+        story: StoryRef::Body,
+        path: Path::top(0),
+        off: usize::MAX,
+        spin: Default::default(),
+        fx: Default::default(),
+    };
+    let area = Rect::new(0.0, 0.0, 200.0, 1000.0);
+    let mut items = vec![Placed::Clip { rect: area, spin: Default::default(), items: vec![image(&a, area)] }];
+    items.extend(lines.iter().map(|it| {
+        let mut it = it.clone();
+        it.translate(0.0, -first);
+        it
+    }));
+    items.push(Placed::Clip { rect: area, spin: Default::default(), items: vec![image(&b, area)] });
+    let content = 1..items.len();
+    items.push(Placed::Cell { rect: area, covered: false, table: Path::top(0), row: 0, cell: 0, story: StoryRef::Body, clip: false });
+    let picture = CellPicture { media: a.clone(), size: [30.0, 20.0], repeat: PictureRepeat::Stretch, align: [0.0; 2] };
+    let row = RowLayout {
+        edge: 0.0,
+        height: 1000.0,
+        bottom: 0.0,
+        cells: vec![CellPart { top: 0.0, items: 0..items.len(), content, end: Some(1000.0), align: None }],
+        items,
+        merge: MergeEdges { pictures: vec![CellBackground::new(0.0, 200.0, picture)], by_part: true, ..Default::default() },
+    };
+    // Each clip of `items` showing `media`: its area and its images' areas.
+    let showing = |items: &[Placed], media: &str| -> Vec<(Rect, Vec<Rect>)> {
+        items
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Clip { rect, items, .. } => {
+                    let images: Vec<Rect> = items
+                        .iter()
+                        .filter_map(|i| if let Placed::Image { rect, media: m, .. } = i { (m.as_str() == media).then_some(*rect) } else { None })
+                        .collect();
+                    (!images.is_empty()).then_some((*rect, images))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let (part, rest) = split_row(&row, 648.0).expect("splits");
+    // The canvas runs below the cut: it moves on whole, with its picture.
+    assert_eq!(showing(&part.items, &b), vec![], "the canvas doesn't stay cut off on the page");
+    assert_eq!(showing(&rest.items, &b), vec![(area, vec![area])], "the canvas with its picture");
+    // The cell's background is split with its area and laid out over the part.
+    let kept = Rect::new(0.0, 0.0, 200.0, part.height);
+    assert_eq!(showing(&part.items, &a), vec![(kept, vec![kept])], "the cell's background over the part");
+}
