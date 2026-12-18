@@ -417,6 +417,7 @@ fn xml_doctype_main_part_distinguishes_measured_forms() {
     for (declaration, text, verdict, severity, evidence) in [
         (internal, "&greeting;", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
         (internal, "hello", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
+        (r#"<!DOCTYPE w:document [<!ENTITY ok "x">]>"#, "hello", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
         (r#"<!DOCTYPE w:document [<!ATTLIST w:document probe CDATA #IMPLIED>]>"#, "hello", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
         (r#"<!DOCTYPE w:document SYSTEM 'wordcraft-test.dtd'>"#, "hello", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
         ("<!DOCTYPE\tw:document>", "hello", Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
@@ -427,6 +428,40 @@ fn xml_doctype_main_part_distinguishes_measured_forms() {
         assert_eq!(report.verdict, verdict, "{report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/document.xml"));
         assert_eq!((finding.severity, finding.evidence), (severity, evidence));
+    }
+}
+
+fn assert_main_doctype_with_invalid_entity_name_fails(name: &str) {
+    let declaration = format!(r#"<!DOCTYPE w:document [<!ENTITY {name} "x">]>"#);
+    let mut doc = Doc::minimal();
+    doc.set("word/document.xml", with_doctype(document_xml(""), &declaration));
+    let report = validate(&doc);
+    let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/document.xml"));
+    assert_eq!((finding.severity, report.verdict), (Severity::Error, Verdict::Fail), "{report:?}");
+}
+
+#[test]
+fn xml_doctype_main_part_entity_name_starting_with_digit_is_error() {
+    assert_main_doctype_with_invalid_entity_name_fails("1bad");
+}
+
+#[test]
+fn xml_doctype_main_part_entity_name_opening_bracket_is_error() {
+    assert_main_doctype_with_invalid_entity_name_fails("[");
+}
+
+#[test]
+fn xml_doctype_main_part_entity_with_unicode_whitespace_around_literal_is_error() {
+    for declaration in [
+        "<!DOCTYPE w:document [<!ENTITY ok \"x\"\u{a0}>]>",
+        "<!DOCTYPE w:document [<!ENTITY ok \u{a0}\"x\">]>",
+        "<!DOCTYPE w:document [<!ENTITY ok \u{3000}\"x\">]>",
+    ] {
+        let mut doc = Doc::minimal();
+        doc.set("word/document.xml", with_doctype(document_xml(""), declaration));
+        let report = validate(&doc);
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/document.xml"));
+        assert_eq!((finding.severity, report.verdict), (Severity::Error, Verdict::Fail), "{declaration:?}: {report:?}");
     }
 }
 
@@ -9299,7 +9334,7 @@ fn unresolved_non_mc_alternate_content_note_uses_treated_as_wording() {
         d.set(
             "word/document.xml",
             format!(
-                r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY ns "urn:other">]><w:document xmlns:w="{W_NS}" xmlns:x="{x_binding}"><w:body><w:p><x:AlternateContent><w:r><w:t>a</w:t></w:r></x:AlternateContent></w:p></w:body></w:document>"#
+                r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY inner "urn:other"><!ENTITY ns "&inner;">]><w:document xmlns:w="{W_NS}" xmlns:x="{x_binding}"><w:body><w:p><x:AlternateContent><w:r><w:t>a</w:t></w:r></x:AlternateContent></w:p></w:body></w:document>"#
             ),
         );
         d
@@ -9314,7 +9349,8 @@ fn unresolved_non_mc_alternate_content_note_uses_treated_as_wording() {
         literal_report.coverage_notes
     );
 
-    // Entity-valued xmlns:x="&ns;" leaves the namespace unresolved even though &ns; expands to
+    // Entity-valued xmlns:x="&ns;" leaves the namespace unresolved even though &ns; expands (through
+    // a chained entity, which is not a definite plain-text expansion) to
     // non-MC "urn:other". The main scan conservatively treats x:AlternateContent as MC and emits
     // the note with the "an element treated as mc:AlternateContent" wording.
     let entity_report = validate(&build_doc("&ns;"));
