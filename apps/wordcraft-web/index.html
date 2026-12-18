@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+  <meta name="apple-mobile-web-app-capable" content="yes">
   <title>WordCraft</title>
   <link data-trunk rel="icon" href="../../assets/app-icon/wordcraft.ico" />
   <link data-trunk rel="rust" data-bin="wordcraft-web" data-wasm-opt="z" data-weak-refs />
@@ -11,10 +12,23 @@
     #wordcraft_canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
     #wordcraft_loading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
       color: #555; font: 14px system-ui, sans-serif; pointer-events: none; }
+    /* On iPadOS a Home Screen app with only a canvas gets a shadow over the title bar.
+       WebKit needs a painted fixed header distinct from the body. The reporter tested
+       this height and tint on device (#5998). Leave the canvas and its hit area intact. */
+    #wordcraft_status_backdrop { display: none; }
+    @media (display-mode: standalone) {
+      @supports (-webkit-touch-callout: none) {
+        #wordcraft_status_backdrop {
+          display: block; position: fixed; top: 0; left: 0; right: 0; height: 40px;
+          background: rgba(41, 41, 41, 0.02); pointer-events: none; z-index: 1;
+        }
+      }
+    }
   </style>
 </head>
 <body>
   <canvas id="wordcraft_canvas"></canvas>
+  <div id="wordcraft_status_backdrop" aria-hidden="true"></div>
   <div id="wordcraft_loading">Loading WordCraft&hellip;</div>
 </body>
 </html>
