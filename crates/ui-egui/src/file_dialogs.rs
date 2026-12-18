@@ -95,6 +95,25 @@ fn interface_path(path: &str) -> String {
     craft::i18n::path(path, dir)
 }
 
+/// The name an embedded file is downloaded under in the browser (#8823 review). A host page takes
+/// a copy (`saveAs` false) under the document's own name as a Save of the document, so a file
+/// named like the document (`Report.docx` inside `Report.docx`) goes out as
+/// `Report (embedded).docx` rather than over it.
+fn embedded_download_name(name: &str, document: Option<&std::path::Path>) -> String {
+    let own = document.and_then(|p| p.file_name()).and_then(|n| n.to_str());
+    if !own.is_some_and(|own| own.to_lowercase() == name.to_lowercase()) {
+        return name.to_string();
+    }
+    let path = std::path::Path::new(name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    // A file name, not display text: no bidi isolate marks around a right-to-left stem.
+    let renamed = crate::i18n::fmt_plain(tl!("{name} (embedded)"), &[("name", stem)]);
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) => format!("{renamed}.{ext}"),
+        None => renamed,
+    }
+}
+
 /// What to do with the path picked in a dialog.
 pub(crate) enum AfterPick {
     /// Open the picked document from the window showing `document` ([`WordApp::open_file`]).
@@ -110,6 +129,9 @@ pub(crate) enum AfterPick {
     Export { ext: String },
     /// Write the PDF of these print settings there (File › Print › Save these pages as PDF).
     PrintPdf { settings: Value },
+    /// Save this embedded object's file there (#8823), if the window still shows `document`. The
+    /// bytes are taken when the dialog opens, so a selection change meanwhile can't swap the file.
+    Embedded { document: u64, bytes: std::sync::Arc<Vec<u8>> },
     /// Load the picked CSV/TSV/text file or spreadsheet as the mail-merge recipients (#240, #334).
     Recipients,
     /// Add every picked font file (#582, #1789).
@@ -463,6 +485,27 @@ impl WordApp {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 self.load_recipients(json!({"path": path}))
             }
+            AfterPick::Embedded { document, bytes } => {
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                if document != self.session.document_id() {
+                    let error = tl!("The document changed while the file dialog was open.").to_string();
+                    self.status(error.clone());
+                    return Err(error);
+                }
+                // The embedded file never replaces an open document, in this window or another:
+                // that window would go on showing the document while its file held something else.
+                if let Err(error) = wordcraft_engine::io::write_file_beside_open(&path, &bytes, &self.session.open_paths()) {
+                    let error = if error == wordcraft_engine::io::OPEN_DOCUMENT_FILE {
+                        tl!("That is an open document. Choose another name for the embedded file.").to_string()
+                    } else {
+                        error
+                    };
+                    self.status(error.clone());
+                    return Err(error);
+                }
+                self.status(crate::i18n::fmt(tl!("Saved {path}"), &[("path", &interface_path(&path))]));
+                Ok(json!({"saved": true, "path": path, "bytes": bytes.len()}))
+            }
             AfterPick::Export { ext } => {
                 let Some(mut path) = picked else {
                     // Cancelled: an earlier refusal is not news any more.
@@ -489,6 +532,12 @@ impl WordApp {
                     // An export is a copy: the document keeps its own file and changes (#6131).
                     self.run("file.saveAs", json!({"path": path, "format": format, "copy": true}))
                 } else {
+                    let suffix = std::path::Path::new(&path).extension().and_then(|ext| ext.to_str()).unwrap_or("");
+                    if wordcraft_engine::io::is_word_package(&suffix.to_ascii_lowercase()) && self.session.doc.has_radio_controls() {
+                        self.clear_export_error();
+                        crate::dialogs::prompts::open_radio_export(self, path);
+                        return Ok(json!({"pending": "exportRadioChoices"}));
+                    }
                     // An export is a copy: the document keeps its own file and changes (#6131).
                     self.run("file.saveAs", json!({"path": path, "copy": true}))
                 };
@@ -580,6 +629,25 @@ impl WordApp {
     fn fail_save_as(&mut self, error: &str) {
         self.status(error.to_string());
         self.backstage_state.save_as_error = Some(error.to_string());
+    }
+
+    /// Finish a radio export only for the document and revision shown in the confirmation.
+    pub(crate) fn finish_radio_export(&mut self, document: u64, revision: u64, path: String) {
+        if (self.session.document_id(), self.session.rev()) != (document, revision) {
+            self.fail_export(tl!("The document changed. Choose Export again to confirm the current document.").to_string());
+            return;
+        }
+        match self.run("file.saveAs", json!({"path": path, "copy": true, "flattenRadioControls": true})) {
+            Ok(result) => {
+                self.clear_export_error();
+                if let Some(warning) = result.get("warning").and_then(Value::as_str) {
+                    self.status_long(tl!(warning));
+                }
+            }
+            Err(error) => {
+                self.fail_export(error);
+            }
+        }
     }
 
     /// An export failed or was refused: say so on the status bar and, for the Export page,
@@ -710,6 +778,57 @@ impl WordApp {
             req = req.filter(tl!(label), &[file_ext.as_str()]);
         }
         self.in_document_folder(req)
+    }
+
+    /// Save Embedded File As (#8823): ask where to save the file the selected embedded object
+    /// holds, offering its own name (`oleObject1.xlsx`). `part` is the file the request was made
+    /// for: when the selection has moved to another object since (a request a window handles
+    /// when it next draws), nothing is offered rather than a different file.
+    pub(crate) fn save_embedded_dialog(&mut self, part: Option<&str>) {
+        match wordcraft_engine::cmd::objects::embedded_file(&self.session) {
+            Ok(file) if part.is_some_and(|p| p != file.part) => {
+                self.status(tl!("The selection changed before the embedded file could be saved. Select the object and try again."));
+            }
+            Ok(file) => self.save_embedded_file_dialog(file),
+            // Engine messages are English; the catalog translates the ones it knows.
+            Err(why) => self.status(tl!(why).to_string()),
+        }
+    }
+
+    /// Ask where to save `file`, an embedded object's file taken earlier (the Open With / Save As
+    /// question took it when it opened).
+    pub(crate) fn save_embedded_file_dialog(&mut self, file: wordcraft_engine::cmd::objects::EmbeddedFile) {
+        if self.browser_saves() {
+            // The browser saves by downloading: the file goes out as a download under its own
+            // name, and the document keeps its file and its saved state (`save_as` false).
+            // `settle_saves` reports a download the page refuses.
+            let name = embedded_download_name(&file.name, self.session.path.as_deref());
+            let request = PickRequest::save("export").file_name(name.clone()).save_as(false);
+            let ticket = self.host.files().save(request, file.bytes.to_vec());
+            // A copy: it marks nothing saved and stamps nothing, so a refused download changes
+            // nothing about the document.
+            self.saves_in_flight.push(crate::SaveInFlight {
+                ticket,
+                name: name.clone(),
+                document: self.session.document_id(),
+                marked_saved: false,
+                export_copy: false,
+                rev: crate::save_state(&self.session),
+                dirty_before: self.session.dirty,
+                after_failed: false,
+                written_rev: None,
+                undo_stamp: None,
+                embedded_file: true,
+            });
+            self.status(crate::i18n::fmt(tl!("Downloading {name}"), &[("name", &name)]));
+            return;
+        }
+        let name = file.name.as_str();
+        let mut req = PickRequest::save("export").file_name(name.to_string());
+        if let Some(ext) = std::path::Path::new(name).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()) {
+            req = req.suggested_extension(ext.to_string()).filter(tl!("Embedded file"), &[ext]);
+        }
+        let _ = self.ask_file(req, AfterPick::Embedded { document: self.session.document_id(), bytes: file.bytes });
     }
 
     /// File › Print › Save these pages as PDF: ask where, then write the pages the print
