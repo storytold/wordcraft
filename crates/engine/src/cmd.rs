@@ -157,6 +157,38 @@ pub fn selected_paths(s: &Session) -> Vec<wordcraft_doc::Path> {
     s.doc.para_paths_in(&a, &b)
 }
 
+/// Capture anchored boxes before an ordinary physical deletion. Links can keep a removed
+/// anchor's story alive, so pruning alone cannot identify the removed follower.
+pub(crate) fn anchored_text_boxes_before_delete(s: &Session) -> Option<std::collections::BTreeSet<u32>> {
+    if s.doc.settings.track_changes || !s.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox && p.body.next.is_some()) {
+        return None;
+    }
+    Some(s.doc.shown_text_boxes())
+}
+
+/// Reconnect surviving anchors across newly removed followers. Existing hidden links
+/// and aliases of still-anchored boxes remain untouched.
+pub(crate) fn repair_deleted_text_boxes(s: &mut Session, before: &std::collections::BTreeSet<u32>) {
+    let after = s.doc.shown_text_boxes();
+    for id in before.intersection(&after) {
+        let next = s.doc.parts.get(id).and_then(|p| p.body.next);
+        if let Some(next) = next.filter(|n| before.contains(n) && !after.contains(n)) {
+            let mut cursor = Some(next);
+            let mut visited = std::collections::BTreeSet::new();
+            while let Some(n) = cursor {
+                if !before.contains(&n) || after.contains(&n) || !visited.insert(n) {
+                    break;
+                }
+                cursor = s.doc.parts.get(&n).and_then(|p| p.body.next);
+            }
+            let successor = cursor.filter(|n| n != id && !visited.contains(n));
+            if let Some(part) = s.doc.parts.get_mut(id) {
+                part.body.next = successor;
+            }
+        }
+    }
+}
+
 /// What one selection deletion actually did, for IME outcome classification.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SelectionDelete {
@@ -174,9 +206,7 @@ pub(crate) fn delete_selection_effect(s: &mut Session) -> Result<SelectionDelete
     if a == b {
         return Ok(SelectionDelete { at: a, content_changed: false, state_changed: false });
     }
-    if canvas::selected_member(s).is_some() {
-        return Err(CmdError::Disabled("a shape inside a drawing canvas is selected".into()));
-    }
+    canvas::check_member_replacement(s)?;
     controls::check_delete(s, &a, &b)?;
     let effect = if s.doc.settings.track_changes {
         if !track_delete_would_change(s, &a, &b) {
@@ -238,15 +268,14 @@ pub fn has_next_para(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -
 /// mark (and that mark's revisions). Returns `false`, changing nothing, when no paragraph follows
 /// in the container (a story's or cell's last mark can't be removed).
 pub fn join_next_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<bool, CmdError> {
-    if !has_next_para(s, story, path) {
-        return Ok(false);
-    }
     let next = path.with_last(path.last().saturating_add(1));
+    // The first mark goes away, including its formatting change. The surviving mark's current
+    // formatting and its revision snapshot belong together, even when both marks had one.
+    let Some(mark) = s.doc.para(story, &next).map(|p| p.mark.clone()) else { return Ok(false) };
     let len = s.doc.para(story, path).map(|p| p.len()).unwrap_or(0);
-    let revs = s.doc.para(story, &next).map(|p| (p.mark.ins, p.mark.del)).unwrap_or_default();
     s.doc.delete_range(&Pos { story, path: path.clone(), off: len }, &Pos { story, path: next, off: 0 })?;
     let p = s.doc.para_mut(story, path)?;
-    (p.mark.ins, p.mark.del) = revs;
+    p.mark = mark;
     p.touch();
     Ok(true)
 }
@@ -362,6 +391,18 @@ pub fn type_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
     insert_text(s, text, true, None, Pasting::default()).map(|_| ())
 }
 
+/// Type a page break. In the main text it gets a paragraph of its own, as in Word: the paragraph
+/// is split before and after it, and the caret goes on at the top of the next page. At the start
+/// of a paragraph there is nothing to split off before it. In a table cell, where a break starts
+/// no page, and in a one-line control, which refuses Enter, it stays inside the paragraph.
+pub fn type_page_break(s: &mut Session) -> Result<(), CmdError> {
+    let (at, _) = s.sel.ordered();
+    if at.story != StoryRef::Body || at.path.depth() != 0 || controls::refuses_paragraph(s) {
+        return type_text(s, "\u{000C}");
+    }
+    type_text(s, if at.off == 0 { "\u{000C}\r" } else { "\r\u{000C}\r" })
+}
+
 /// [`type_text`] with the effect the insertion had.
 pub(crate) fn type_text_effect(s: &mut Session, text: &str) -> Result<InsertEffect, CmdError> {
     insert_text(s, text, true, None, Pasting::default())
@@ -434,7 +475,7 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>,
     // The space is judged with the placeholder gone from the text before the caret and the
     // selection still there to read, and goes in once it is deleted.
     let space = pasting.smart_space && paste::wants_space(s, text.chars().next());
-    let deletion = delete_selection_effect(s)?;
+    let deletion = text::delete_text_selection_effect(s)?;
     // Typed text is new: never deleted, and not a formatting change of the text around it.
     props.fmt_change = None;
     // Its direction comes from its own letters, as on screen, not from the run it's typed into:

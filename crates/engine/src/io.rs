@@ -607,7 +607,6 @@ pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wor
 }
 
 /// Largest document file opened by path.
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_DOCUMENT: u64 = 2u64 << 30;
 
 /// The bytes of the document at `path`, read as `file.open` reads a path: inside the automation
@@ -787,7 +786,7 @@ fn read_bounded(file: std::fs::File, meta: &std::fs::Metadata, limit: u64) -> st
 
 /// Largest file [`read_file`] reads whole — the same 2 GB ceiling [`open_path_with`] gives a
 /// document.
-pub const MAX_READ_FILE: u64 = 2 << 30;
+pub const MAX_READ_FILE: u64 = MAX_DOCUMENT;
 
 /// The bytes of the file at `path`, for commands that take a path (pictures, mail-merge data).
 /// Every such read goes through here so the automation read root applies ([`crate::file_access`]).
@@ -1118,6 +1117,53 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
 #[cfg(target_arch = "wasm32")]
 pub fn write_file(path: &str, _bytes: &[u8]) -> Result<(), String> {
     Err(format!("{path}: files are saved through the browser on the web"))
+}
+
+/// What [`write_file_beside_open`] refuses with when `path` is an open document's file.
+pub const OPEN_DOCUMENT_FILE: &str = "that is an open document's file; choose another name";
+
+/// [`write_file`], refused when `path` is the file of an open document (`open`, their paths):
+/// that document would go on showing text its file no longer holds (#8823). The files are
+/// compared by the file system's identity for them, whatever the spelling, and whatever the
+/// automation roots allow reading. When the identity of a file that exists can't be read, the
+/// write is refused rather than risked. A path where no file exists yet replaces nothing.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_file_beside_open(path: &str, bytes: &[u8], open: &[std::path::PathBuf]) -> Result<(), String> {
+    crate::file_access::check_write(path)?;
+    if is_an_open_file(std::path::Path::new(path), open)? {
+        return Err(OPEN_DOCUMENT_FILE.into());
+    }
+    safe_save::write(std::path::Path::new(path), bytes).map_err(|e| format!("{path}: {e}"))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn write_file_beside_open(path: &str, bytes: &[u8], _open: &[std::path::PathBuf]) -> Result<(), String> {
+    write_file(path, bytes)
+}
+
+/// Whether `path` names one of the files `open`, by identity; an error when that can't be told.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_an_open_file(path: &std::path::Path, open: &[std::path::PathBuf]) -> Result<bool, String> {
+    use std::io::ErrorKind::NotFound;
+    let unknown = |p: &std::path::Path, e: std::io::Error| format!("{}: can't tell whether this is an open document's file: {e}", p.display());
+    if open.iter().any(|p| p == path) {
+        return Ok(true);
+    }
+    let wanted = match crate::file_access::file_identity(path) {
+        Ok(id) => id,
+        Err(e) if e.kind() == NotFound => return Ok(false),
+        Err(e) => return Err(unknown(path, e)),
+    };
+    for p in open {
+        match crate::file_access::file_identity(p) {
+            Ok(id) if id == wanted => return Ok(true),
+            Ok(_) => {}
+            // An open document whose file is gone can't be the file at `path`, which exists.
+            Err(e) if e.kind() == NotFound => {}
+            Err(e) => return Err(unknown(p, e)),
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(target_arch = "wasm32")]

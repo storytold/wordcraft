@@ -54,6 +54,7 @@ fn keep_latin_text_together(text: &str, base: u8, levels: &mut [u8]) {
     let chars: Vec<(usize, char, unicode_bidi::BidiClass)> = text.char_indices().map(|(i, c)| (i, c, unicode_bidi::bidi_class(c))).collect();
     let stop = |c: &unicode_bidi::BidiClass| matches!(c, R | AL | B | S | LRE | RLE | LRO | RLO | PDF | LRI | RLI | FSI | PDI);
     let sentence_end = |c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '…' | '،' | '؛' | '؟');
+    let prefix_sep = |c: char| matches!(c, '-' | '/' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}');
     // Whether each byte is inside an explicit embedding, override or isolate: the paragraph's
     // level isn't the neutrals' one there. The marks split the segments, so a segment is all in
     // or all out.
@@ -70,14 +71,29 @@ fn keep_latin_text_together(text: &str, base: u8, levels: &mut [u8]) {
             e.fill(depth > 0);
         }
     }
-    for seg in chars.split(|(_, _, c)| stop(c)) {
+    let mut seg_start = 0usize;
+    while let Some(rest) = chars.get(seg_start..) {
+        let seg_len = rest.iter().position(|(_, _, c)| stop(c)).unwrap_or(rest.len());
+        let seg = rest.get(..seg_len).unwrap_or_default();
+        let after_rtl = seg_start.checked_sub(1).and_then(|i| chars.get(i)).is_some_and(|(_, _, c)| matches!(c, R | AL));
+        seg_start += seg_len + 1;
         let Some(first) = seg.iter().position(|(_, _, c)| *c == L) else { continue };
         let Some(last) = seg.iter().rposition(|(_, _, c)| matches!(c, L | EN | AN)) else { continue };
         let word_start = seg.get(..first).and_then(|s| s.iter().rposition(|(_, _, c)| *c == WS)).map_or(0, |k| k + 1);
-        let start = seg.get(word_start..first).and_then(|s| s.iter().position(|&(_, c, _)| !sentence_end(c))).map_or(first, |k| word_start + k);
+        // A hyphen or dash directly after a right-to-left letter (such as a Hebrew prefix
+        // "שה-timing2" or "שה-2-naphthol") belongs to the boundary, not the Latin word.
+        let skip_leading = |&(_, c, class): &(usize, char, unicode_bidi::BidiClass)| {
+            sentence_end(c) || (after_rtl && word_start == 0 && (matches!(class, NSM | BN) || prefix_sep(c)))
+        };
+        let start = seg.get(word_start..first).and_then(|s| s.iter().position(|ch| !skip_leading(ch))).map_or(first, |k| word_start + k);
         let word_end = seg.get(last..).and_then(|s| s.iter().position(|(_, _, c)| *c == WS)).map_or(seg.len(), |k| last + k);
         let end = seg.get(..word_end).and_then(|s| s.iter().rposition(|&(_, c, _)| !sentence_end(c))).map_or(0, |k| k + 1).max(last + 1);
         let Some(span) = seg.get(start..end) else { continue };
+        // Keep the Unicode-resolved neutrals around plain Latin text in an RTL paragraph.
+        // Only the mixed letter/number case needs the Word-compatible adjustment there.
+        if base == 1 && !span.iter().any(|(_, _, class)| matches!(class, EN | AN)) {
+            continue;
+        }
         let mut letter_levels = span.iter().filter(|(_, _, c)| *c == L).filter_map(|&(i, _, _)| levels.get(i).copied());
         let Some(lv) = letter_levels.next() else { continue };
         if !letter_levels.all(|l| l == lv) {
@@ -96,9 +112,11 @@ fn keep_latin_text_together(text: &str, base: u8, levels: &mut [u8]) {
             continue;
         }
         // A combining mark at the edge belongs to the right-to-left letter before it (rule W1):
-        // it keeps that letter's level, so the word is shaped as one run.
+        // it keeps that letter's level, so the word is shaped as one run. Any skipped separators
+        // and combining marks after them reset to the paragraph's level together.
         let neutral = |ch: &&(usize, char, unicode_bidi::BidiClass)| matches!(ch.2, WS | ON | CS | ES | ET | BN);
-        let before = seg.get(..start).unwrap_or_default().iter().rev().take_while(neutral);
+        let leading_marks = if after_rtl { seg.get(..start).unwrap_or_default().iter().take_while(|ch| ch.2 == NSM).count() } else { 0 };
+        let before = seg.get(leading_marks..start).unwrap_or_default().iter().rev().take_while(|ch| neutral(ch) || (word_start == 0 && ch.2 == NSM));
         let after = seg.get(end..).unwrap_or_default().iter().take_while(neutral);
         before.chain(after).for_each(|ch| set(ch, base));
     }
