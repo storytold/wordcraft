@@ -157,6 +157,38 @@ pub fn selected_paths(s: &Session) -> Vec<wordcraft_doc::Path> {
     s.doc.para_paths_in(&a, &b)
 }
 
+/// Capture anchored boxes before an ordinary physical deletion. Links can keep a removed
+/// anchor's story alive, so pruning alone cannot identify the removed follower.
+pub(crate) fn anchored_text_boxes_before_delete(s: &Session) -> Option<std::collections::BTreeSet<u32>> {
+    if s.doc.settings.track_changes || !s.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox && p.body.next.is_some()) {
+        return None;
+    }
+    Some(s.doc.shown_text_boxes())
+}
+
+/// Reconnect surviving anchors across newly removed followers. Existing hidden links
+/// and aliases of still-anchored boxes remain untouched.
+pub(crate) fn repair_deleted_text_boxes(s: &mut Session, before: &std::collections::BTreeSet<u32>) {
+    let after = s.doc.shown_text_boxes();
+    for id in before.intersection(&after) {
+        let next = s.doc.parts.get(id).and_then(|p| p.body.next);
+        if let Some(next) = next.filter(|n| before.contains(n) && !after.contains(n)) {
+            let mut cursor = Some(next);
+            let mut visited = std::collections::BTreeSet::new();
+            while let Some(n) = cursor {
+                if !before.contains(&n) || after.contains(&n) || !visited.insert(n) {
+                    break;
+                }
+                cursor = s.doc.parts.get(&n).and_then(|p| p.body.next);
+            }
+            let successor = cursor.filter(|n| n != id && !visited.contains(n));
+            if let Some(part) = s.doc.parts.get_mut(id) {
+                part.body.next = successor;
+            }
+        }
+    }
+}
+
 /// What one selection deletion actually did, for IME outcome classification.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SelectionDelete {
@@ -174,9 +206,7 @@ pub(crate) fn delete_selection_effect(s: &mut Session) -> Result<SelectionDelete
     if a == b {
         return Ok(SelectionDelete { at: a, content_changed: false, state_changed: false });
     }
-    if canvas::selected_member(s).is_some() {
-        return Err(CmdError::Disabled("a shape inside a drawing canvas is selected".into()));
-    }
+    canvas::check_member_replacement(s)?;
     controls::check_delete(s, &a, &b)?;
     let effect = if s.doc.settings.track_changes {
         if !track_delete_would_change(s, &a, &b) {
@@ -238,15 +268,14 @@ pub fn has_next_para(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -
 /// mark (and that mark's revisions). Returns `false`, changing nothing, when no paragraph follows
 /// in the container (a story's or cell's last mark can't be removed).
 pub fn join_next_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<bool, CmdError> {
-    if !has_next_para(s, story, path) {
-        return Ok(false);
-    }
     let next = path.with_last(path.last().saturating_add(1));
+    // The first mark goes away, including its formatting change. The surviving mark's current
+    // formatting and its revision snapshot belong together, even when both marks had one.
+    let Some(mark) = s.doc.para(story, &next).map(|p| p.mark.clone()) else { return Ok(false) };
     let len = s.doc.para(story, path).map(|p| p.len()).unwrap_or(0);
-    let revs = s.doc.para(story, &next).map(|p| (p.mark.ins, p.mark.del)).unwrap_or_default();
     s.doc.delete_range(&Pos { story, path: path.clone(), off: len }, &Pos { story, path: next, off: 0 })?;
     let p = s.doc.para_mut(story, path)?;
-    (p.mark.ins, p.mark.del) = revs;
+    p.mark = mark;
     p.touch();
     Ok(true)
 }
@@ -359,24 +388,58 @@ pub(crate) struct InsertEffect {
 
 /// Insert typed text at the caret (replacing the selection), with pending formatting and track changes.
 pub fn type_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
-    insert_text(s, text, true, None).map(|_| ())
+    insert_text(s, text, true, None, Pasting::default()).map(|_| ())
+}
+
+/// Type a page break. In the main text it gets a paragraph of its own, as in Word: the paragraph
+/// is split before and after it, and the caret goes on at the top of the next page. At the start
+/// of a paragraph there is nothing to split off before it. In a table cell, where a break starts
+/// no page, and in a one-line control, which refuses Enter, it stays inside the paragraph.
+pub fn type_page_break(s: &mut Session) -> Result<(), CmdError> {
+    let (at, _) = s.sel.ordered();
+    if at.story != StoryRef::Body || at.path.depth() != 0 || controls::refuses_paragraph(s) {
+        return type_text(s, "\u{000C}");
+    }
+    type_text(s, if at.off == 0 { "\u{000C}\r" } else { "\r\u{000C}\r" })
 }
 
 /// [`type_text`] with the effect the insertion had.
 pub(crate) fn type_text_effect(s: &mut Session, text: &str) -> Result<InsertEffect, CmdError> {
-    insert_text(s, text, true, None)
+    insert_text(s, text, true, None, Pasting::default())
 }
 
 /// Insert pasted plain text like [`type_text`], except that its paragraph separators are text
 /// being transferred, not Enter key presses: an empty list item between them stays (Enter on
 /// one would end the list).
 pub fn paste_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
-    insert_text(s, text, false, None).map(|_| ())
+    insert_text(s, text, false, None, Pasting::default()).map(|_| ())
+}
+
+/// [`paste_text`] for a paste that may need the space after sentence punctuation: once a control's
+/// placeholder is gone and the selection deleted, the text gets the same space a pasted fragment
+/// does (see `paste::wants_space`), in the same revision and undo step.
+pub(crate) fn paste_text_spaced(s: &mut Session, text: &str) -> Result<(), CmdError> {
+    insert_text(s, text, false, None, Pasting { smart_space: true, rev: None }).map(|_| ())
+}
+
+/// [`paste_text`] in the given insertion revision (tracked changes on), for text that belongs to
+/// another paste, such as the space in front of a tracked move.
+pub(crate) fn paste_text_in(s: &mut Session, text: &str, rev: Option<u32>) -> Result<(), CmdError> {
+    insert_text(s, text, false, None, Pasting { smart_space: false, rev }).map(|_| ())
+}
+
+/// How [`insert_text`] treats pasted text.
+#[derive(Clone, Copy, Default)]
+struct Pasting {
+    /// Put a space first when the text lands right after sentence punctuation.
+    smart_space: bool,
+    /// The revision of the insertion, instead of a new one.
+    rev: Option<u32>,
 }
 
 /// Insert typed text in a chosen language without losing caret formatting or tracked changes.
 pub fn type_text_with_lang(s: &mut Session, text: &str, language: Option<&str>) -> Result<(), CmdError> {
-    insert_text(s, text, true, language).map(|_| ())
+    insert_text(s, text, true, language, Pasting::default()).map(|_| ())
 }
 
 /// Inserts typed or pasted text at the caret: resolves field ends and content-control placeholders,
@@ -385,7 +448,7 @@ pub fn type_text_with_lang(s: &mut Session, text: &str, language: Option<&str>) 
 /// text; a one-line control suppresses typed breaks only. It gives an otherwise undirected paragraph
 /// right-to-left direction when its first strong letter is RTL, and returns whether content or state
 /// changed.
-fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>) -> Result<InsertEffect, CmdError> {
+fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>, pasting: Pasting) -> Result<InsertEffect, CmdError> {
     // Formatting Backspace carried over is for typing at the place it was deleted (#6518).
     if enter {
         s.drop_stale_carried();
@@ -409,7 +472,10 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>)
     if let Some(language) = language {
         props.lang = Some(language.to_string());
     }
-    let deletion = delete_selection_effect(s)?;
+    // The space is judged with the placeholder gone from the text before the caret and the
+    // selection still there to read, and goes in once it is deleted.
+    let space = pasting.smart_space && paste::wants_space(s, text.chars().next());
+    let deletion = text::delete_text_selection_effect(s)?;
     // Typed text is new: never deleted, and not a formatting change of the text around it.
     props.fmt_change = None;
     // Its direction comes from its own letters, as on screen, not from the run it's typed into:
@@ -420,12 +486,19 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>)
     // apart, beside the letter.
     props.rtl = if !text.is_empty() && text.chars().all(wordcraft_doc::bidi::attaches_to_previous) { s.caret_props().rtl } else { None };
     if s.doc.settings.track_changes && !text.is_empty() {
-        props.ins = Some(new_revision(s, RevisionKind::Insert));
+        props.ins = Some(pasting.rev.unwrap_or_else(|| new_revision(s, RevisionKind::Insert)));
         props.del = None;
     } else {
         props.ins = None;
         props.del = None;
     }
+    let spaced;
+    let text = if space {
+        spaced = format!(" {text}");
+        &spaced
+    } else {
+        text
+    };
     let mut at = s.sel.focus.clone();
     let mut first = true;
     let mut inserted = false;

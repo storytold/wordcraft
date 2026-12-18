@@ -456,6 +456,7 @@ impl WordApp {
             }
         }
         self.canvas.paste_event_consumed_same_frame = false;
+        self.canvas.mod_shift_v_pressed = false;
     }
 
     /// Paste Formatting from its key. Mod+Shift+V pastes the formatting Mod+Shift+C (or the Format
@@ -466,7 +467,9 @@ impl WordApp {
     fn paste_format_command(&mut self, ctx: &egui::Context, fired_mods: craft::keymap::Mods, params: Value) -> (&'static str, Value) {
         let formatting = self.session.painter.is_some() || self.session.copied_format.is_some();
         // `fired.mods` carries the chord's modifiers across every OS window, even after a quick
-        // tap releases the physical keys before `run_fired` runs.
+        // tap releases the physical keys before `run_fired` runs; `mod_shift_v_pressed` tracks the
+        // `V` key press itself so another `Mod+Shift+*` chord bound alongside `Mod+Shift+V` does
+        // not match (#8547).
         let platform = if craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac {
             craft::keymap::Platform::Mac
         } else {
@@ -478,7 +481,8 @@ impl WordApp {
         let chord = mod_shift
             && craft::ui::runtime::commands::bindings(ctx, &CommandRef::new("edit.pasteFormat"))
                 .iter()
-                .any(|binding| Some(binding.trigger.chord.effective(platform)) == default);
+                .any(|binding| Some(binding.trigger.chord.effective(platform)) == default)
+            && std::mem::take(&mut self.canvas.mod_shift_v_pressed);
         if formatting && chord && self.canvas.paste_event_follows_chord && !std::mem::take(&mut self.canvas.paste_event_consumed_same_frame) {
             self.canvas.ignore_next_paste = true;
             self.canvas.paste_wait_since = Some(ctx.input(|i| i.time));
@@ -495,6 +499,18 @@ mod tests {
     use wordcraft_engine::Session;
 
     use super::{WordApp, json};
+
+    #[test]
+    fn linked_tabs_follow_the_builtin_registry() {
+        use craft::ui::runtime::commands::CommandSet as _;
+        let registry = wordcraft_engine::cmd::registry();
+        for command in super::LINKED_EDIT {
+            let id = command.id();
+            assert!(registry.get(id).is_some(), "missing linked command {id}");
+            assert_eq!(super::linked_command_tab(id), super::linked_command_tab_in(id, &registry), "{id}");
+        }
+        assert_eq!(super::linked_command_tab("format.bold"), None);
+    }
 
     /// A size-field gesture is live through `apply_edits`; a fired Undo takes the gesture back first
     /// (`GestureHost::before_undo`), then undoes the step from before it. The gesture's later

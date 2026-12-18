@@ -115,8 +115,11 @@ impl Exporter<'_> {
                             y0,
                             x1,
                             y1,
+                            quad: None,
                             target: target.clone(),
                             object: true,
+                            merge_horizontal: false,
+                            merge_turned: false,
                             tag: None,
                             at: self.at,
                             source: source.clone(),
@@ -151,7 +154,16 @@ impl Exporter<'_> {
                 Some((para, child)) => LinkTag::Group { para, child, at: link.at },
                 None => LinkTag::Standalone { at: link.at, source: link.source.clone() },
             };
-            v.push((Annotation::new_link(LinkAnnotation::new(rect, t), Some(link.target.clone())), tag));
+            let annotation = if let Some(quad) = link.quad {
+                let quad = krilla::geom::Quadrilateral(quad.0.map(|point| {
+                    let (x, y) = fit.point(point.x, point.y);
+                    krilla::geom::Point::from_xy(x, y)
+                }));
+                LinkAnnotation::new_with_quad_points(vec![quad], t)
+            } else {
+                LinkAnnotation::new(rect, t)
+            };
+            v.push((Annotation::new_link(annotation, Some(link.target.clone())), tag));
         }
         v
     }
