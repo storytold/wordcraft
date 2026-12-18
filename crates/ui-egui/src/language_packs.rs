@@ -2262,25 +2262,24 @@ mod tests {
     #[test]
     fn an_accepted_refresh_clears_the_old_acknowledgement_and_shows_a_later_failure() {
         let _guard = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                packs::set_background(None);
-                packs::set_backend(None);
-            }
-        }
         struct DrainRefresh(u64);
-        impl Drop for DrainRefresh {
-            fn drop(&mut self) {
+        impl DrainRefresh {
+            fn wait(&self) -> bool {
                 for _ in 0..500 {
                     if packs::finished() != self.0 {
-                        return;
+                        return true;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
+                packs::finished() != self.0
             }
         }
-        let _reset = Reset;
+        impl Drop for DrainRefresh {
+            fn drop(&mut self) {
+                self.wait();
+            }
+        }
+        let _reset = ResetBackend;
         let inner = FixedBackend::sample();
         inner.network.store(true, Ordering::Relaxed);
         let backend = std::sync::Arc::new(Hostile { inner, message: "catalog failure".into() });
@@ -2295,17 +2294,10 @@ mod tests {
         assert_eq!(super::unlisted_offer_error(&app).as_deref(), None);
 
         packs::set_background(Some(std::sync::Arc::new(|| {})));
-        let before = packs::finished();
-        let _drain = DrainRefresh(before);
+        let drain = DrainRefresh(packs::finished());
         assert!(app.execute("proof.packs", json!({"refresh": true})).is_ok(), "the accepted background request returns status");
         assert!(!app.packs_rt.acknowledged_errors.contains(&(String::new(), old_notice.clone())));
-        for _ in 0..500 {
-            if packs::finished() != before {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_ne!(packs::finished(), before, "the background refresh finished");
+        assert!(drain.wait(), "the background refresh finished");
         let status = app.execute("proof.packs", json!({})).unwrap();
         assert_eq!(status["errors"][""], "catalog failure", "the later failure remains in command status");
         assert_eq!(super::unlisted_offer_error(&app).as_deref(), Some(old_notice.as_str()), "the same failure is visible in the bar again");
