@@ -17,6 +17,8 @@ use crate::objects::ObjectGesture;
 /// See [`CanvasState::unit_drag`].
 pub(super) struct UnitDrag {
     pub(super) unit: &'static str,
+    /// A paragraph drag can start in the selection bar or in the text. Only the bar uses the arrow.
+    from_bar: bool,
     /// Clicks in a row that made it (2 or 3; 1 for Ctrl/⌘+click).
     clicks: u8,
     start: Pos,
@@ -28,7 +30,7 @@ pub(super) struct UnitDrag {
 /// so its release isn't a caret click.
 pub(crate) fn hold_document_selection(app: &mut WordApp, clicks: u8) {
     let (start, end) = app.session.sel.ordered();
-    app.canvas.unit_drag = Some(UnitDrag { unit: "document", clicks, start, last: end.clone(), end });
+    app.canvas.unit_drag = Some(UnitDrag { unit: "document", from_bar: true, clicks, start, last: end.clone(), end });
     app.canvas.dragging = true;
 }
 
@@ -299,13 +301,14 @@ impl CanvasTool for PageTextTool<'_> {
         if let Some(c) = ObjectGesture::cursor(&*self.app, &self.layout, self.body, pointer.pos, pointer.mods) {
             return c;
         }
-        // Off the paper the arrow shows, except while a drag that began on the page is still held.
-        let Some((page, x, y)) = page_of(self.body.pages, pointer.pos) else {
-            let held = self.app.canvas.dragging || self.app.canvas.unit_drag.is_some();
-            return if held { text() } else { Cursor::System(CursorIcon::Default) };
+        // Off the paper a held drag keeps its pointer. The selection bar takes precedence
+        // over the Format Painter there too (#8434).
+        let arrow = if let Some((page, x, y)) = page_of(self.body.pages, pointer.pos) {
+            self.app.session.sel.focus.story == StoryRef::Body && !pointer.mods.alt && self.layout.selection_bar_at(page, x, y).is_some()
+        } else {
+            self.app.canvas.unit_drag.as_ref().map_or(!self.app.canvas.dragging, |drag| drag.from_bar)
         };
-        // The selection bar keeps its arrow.
-        if self.app.session.sel.focus.story == StoryRef::Body && !pointer.mods.alt && self.layout.selection_bar_at(page, x, y).is_some() {
+        if arrow {
             return Cursor::System(CursorIcon::Default);
         }
         if self.app.session.painter.is_some() {
@@ -466,7 +469,7 @@ fn handle_primary_press(
             let (start, end) = app.session.sel.ordered();
             (unit, start, end)
         };
-        app.canvas.unit_drag = Some(UnitDrag { unit, clicks, start, end, last: line });
+        app.canvas.unit_drag = Some(UnitDrag { unit, from_bar: true, clicks, start, end, last: line });
         app.canvas.dragging = true;
         return true;
     }
@@ -511,7 +514,7 @@ fn handle_primary_press(
     if let Some(unit) = unit {
         let _ = app.run(&format!("select.{unit}"), json!({}));
         let (start, end) = app.session.sel.ordered();
-        app.canvas.unit_drag = Some(UnitDrag { unit, clicks, start, end, last: pos });
+        app.canvas.unit_drag = Some(UnitDrag { unit, from_bar: false, clicks, start, end, last: pos });
     }
     app.session.set_page_hint(page);
     app.canvas.dragging = true;

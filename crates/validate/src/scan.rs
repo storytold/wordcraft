@@ -752,10 +752,13 @@ struct State {
     unresolved_families: u8,
     /// An unresolved `fldChar` was seen: a `w:fldChar` end that follows it may close a begin the scan never saw.
     fld_unresolved_seen: bool,
-
+    /// `w:fldChar` begins (or ones of unreadable type) left open when their skipped `mc:AlternateContent` branch
+    /// closed, counted across all branches together and not yet matched by a withheld end: each lets one later
+    /// depth-0 end be withheld. A begin whose end is in the same branch is not counted.
+    fld_alt_begins: u32,
     /// An unresolved `contentPart` was seen (see `PartScan::content_part_unresolved`).
     content_part_unresolved: bool,
-    /// A `w:fldChar` end at depth 0 was not counted because an unresolved `fldChar` precedes it.
+    /// A `w:fldChar` end at depth 0 was not counted because an unresolved `fldChar` or a skipped `mc:AlternateContent` precedes it.
     fld_end_withheld: bool,
     frames: Vec<Frame>,
     del_depth: i64,
@@ -1211,6 +1214,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                         &mut out.content_part_exemptions_capped,
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
+                    note_skipped_fld_char(&mut state, &id, &attrs, reader.resolver());
                 }
                 let frame = Frame {
                     alt: is_alt,
@@ -1267,12 +1271,14 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                         &mut out.content_part_exemptions_capped,
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
+                    note_skipped_fld_char(&mut state, &id, &attrs, reader.resolver());
                 }
                 if is_alt {
                     exit_alt(&mut state, part, &mut out, acc);
                 }
                 // An empty branch element opens and closes at once:
                 // restore the block's previous branch value.
+                close_fld_branch(&mut state, branch_prev);
                 restore_branch(&mut state, branch_prev);
             }
             Ok(Event::End(_)) => {
@@ -1284,6 +1290,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     // A closing branch element restores the block's
                     // previous branch value (branch membership is
                     // scoped to the branch element's subtree).
+                    close_fld_branch(&mut state, f.alt_branch_prev);
                     restore_branch(&mut state, f.alt_branch_prev);
                     if !f.suppressed {
                         if f.is_del {
@@ -1325,9 +1332,13 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 }
             }
-            Ok(Event::CData(_)) if state.frames.is_empty() => {
-                out.malformed = Some("CDATA outside the document element".to_string());
-                break;
+            // CDATA outside the document element, or a declaration that is not the part's first event
+            // (like in the OPC walk, `parse_opc_children`), or one that is not well-formed.
+            Ok(ev @ (Event::CData(_) | Event::Decl(_))) => {
+                if let Some(msg) = misplaced_markup_problem(&ev, events, state.frames.is_empty()) {
+                    out.malformed = Some(msg.to_string());
+                    break;
+                }
             }
             Ok(_) => {}
         }
@@ -1590,7 +1601,7 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
 fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.alt_stack*1,field.frames*1,type.Vec*1";
+        collections: "field.alt_stack*2,field.frames*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1604,6 +1615,7 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
     if is_alt {
         state.alt_depth += 1;
         state.alt_seq += 1;
+        let fld_in = state.alt_stack.last().filter(|outer| outer.branch != 0).map_or(state.fld_alt_begins, |outer| outer.fld_open);
         state.alt_stack.push(AltCtx {
             seq: state.alt_seq,
             branch: 0,
@@ -1615,9 +1627,14 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
             in_selected_branch: false,
             in_pending_fallback: false,
             pending_dml_findings: Vec::new(),
+            fld_open: 0,
+            fld_in,
+            fld_max_open: None,
         });
         if !state.alt_noted {
-            acc.note(format!("{part} contains mc:AlternateContent; its contents were skipped"));
+            acc.note(format!(
+                "{part} contains an element treated as mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing"
+            ));
             state.alt_noted = true;
         }
         if let Some(f) = state.frames.last_mut()
@@ -1653,6 +1670,14 @@ fn exit_alt(state: &mut State, part: &str, out: &mut PartScan, acc: &mut Acc) {
     let Some(closed) = state.alt_stack.pop() else {
         return;
     };
+    // A block with no `mc:Fallback` may render nothing (no `Choice` supported), so the count it started from is
+    // still possible and its branches' ends cannot lower it.
+    let open = match closed.fld_max_open {
+        Some(max) if closed.fallback_seen => max,
+        Some(max) => max.max(closed.fld_in),
+        None => closed.fld_in,
+    };
+    hand_out_fld_begins(state, open);
     if closed.pending_dml_findings.is_empty() {
         return;
     }
@@ -2883,6 +2908,17 @@ struct AltCtx {
     /// `mc:Fallback`, deferred until this block closes (or handed to the nearest pending outer
     /// block when nested) so `Error` requires selection proven at block close.
     pending_dml_findings: Vec<String>,
+    /// `w:fldChar` begins (or ones of unreadable type) open in the current branch: those it inherits from
+    /// `fld_in`, plus its own, minus the ends that close one.
+    fld_open: u32,
+    /// The open count this block starts with: the enclosing branch's `fld_open` when nested inside one, else
+    /// `State::fld_alt_begins` (a top-level block stores its result back there). Every branch starts from it, and
+    /// a block with no branch leaves it unchanged.
+    fld_in: u32,
+    /// The largest `fld_open` any closed branch of this block left (`None` before the first closes): only one
+    /// branch is ever used, so this is the open count the block leaves, handed outward when the block closes. It
+    /// can be lower than `fld_in` when every branch holds an end.
+    fld_max_open: Option<u32>,
 }
 
 /// The `w14:paraId` / `w14:textId` family (MS-DOCX §2.6.2.3 and
@@ -2993,6 +3029,7 @@ fn assign_alt_branch(
     }
     let ctx = state.alt_stack.last_mut()?;
     let prev = (ctx.branch, ctx.in_selected_branch, ctx.in_pending_fallback);
+    ctx.fld_open = ctx.fld_in;
     state.alt_branch_seq += 1;
     ctx.branch = state.alt_branch_seq | if unresolved { BRANCH_UNKNOWN } else { 0 };
     if id.local == "Choice" {
@@ -3455,6 +3492,91 @@ fn push_capped<T>(into: &mut Observed<Vec<(T, String)>>, cap: usize, capped: &mu
     }
 }
 
+/// Note a `w:fldChar` in skipped `mc:AlternateContent` content. A possible begin (a `begin`, or a type that cannot
+/// be read as `end` or `separate`) is counted as open in the innermost block's current branch; an `end` closes one
+/// begin opened earlier in that same branch. A begin outside any branch element cannot be paired, so it counts
+/// at once toward `State::fld_alt_begins`.
+fn note_skipped_fld_char(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.alt_stack*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if !id.w() || id.local != "fldChar" {
+        return;
+    }
+    let Some(attr) = select_fld_char_type(attrs, res) else {
+        return;
+    };
+    let kind = crate::xml::attr_value_legacy(attr);
+    let Some(ctx) = state.alt_stack.last_mut() else {
+        // No block at all: count the begin toward `State::fld_alt_begins` at once.
+        if !matches!(kind.as_deref(), Some("separate" | "end")) {
+            state.fld_alt_begins = state.fld_alt_begins.saturating_add(1);
+        }
+        return;
+    };
+    let in_branch = ctx.branch != 0;
+    match (kind.as_deref(), in_branch) {
+        (Some("separate"), _) | (Some("end"), false) => {}
+        (Some("end"), true) => ctx.fld_open = ctx.fld_open.saturating_sub(1),
+        (_, true) => ctx.fld_open = ctx.fld_open.saturating_add(1),
+        // A begin in a block but outside its branches is open in every outcome: count it in the block's result,
+        // which replaces `fld_alt_begins` when the block closes.
+        (_, false) => {
+            ctx.fld_in = ctx.fld_in.saturating_add(1);
+            ctx.fld_max_open = ctx.fld_max_open.map(|max| max.saturating_add(1));
+        }
+    }
+}
+
+/// When a direct `mc:Choice` / `mc:Fallback` branch closes (`prev` is the value `assign_alt_branch` returned),
+/// keep the field begins it left open if no other branch of the block left more: only one branch is ever used,
+/// so the block can leave at most the largest branch count open.
+fn close_fld_branch(state: &mut State, prev: Option<(u32, bool, bool)>) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.alt_stack*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if prev.is_none() {
+        return;
+    }
+    let Some(ctx) = state.alt_stack.last_mut() else {
+        return;
+    };
+    let open = std::mem::take(&mut ctx.fld_open);
+    ctx.fld_max_open = Some(ctx.fld_max_open.map_or(open, |max| max.max(open)));
+}
+
+/// Hand the open count a closed `mc:AlternateContent` block leaves outward: to the enclosing block's branch when
+/// the block is nested inside another skipped branch, otherwise to `State::fld_alt_begins`, where each may excuse
+/// one later depth-0 end. Either way the count replaces the one the block started from (and may have lowered), so
+/// an end in a later top-level block closes a begin an earlier block left.
+fn hand_out_fld_begins(state: &mut State, open: u32) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.alt_stack*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    match state.alt_stack.last_mut().filter(|outer| outer.branch != 0) {
+        Some(outer) => outer.fld_open = open,
+        None => state.fld_alt_begins = open,
+    }
+}
+
 /// Examine structural constraints such as fields, moves, deleted text, and custom XML elements.
 fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, part: &str, acc: &mut Acc, empty: bool) {
     observation_contract! {
@@ -3478,6 +3600,9 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
                         if state.fld_depth == 0 {
                             if state.fld_state_unknown {
                             } else if state.fld_unresolved_seen {
+                                state.fld_end_withheld = true;
+                            } else if state.fld_alt_begins > 0 {
+                                state.fld_alt_begins -= 1;
                                 state.fld_end_withheld = true;
                             } else {
                                 state.fld_extra_end += 1;
@@ -3885,7 +4010,7 @@ fn completion_dependent_pending(state: &State) -> bool {
         package_loss: "independent";
     }
 
-    (state.fld_depth > 0 && !state.fld_noncanonical)
+    ((state.fld_depth > 0 || state.fld_end_withheld) && !state.fld_noncanonical)
         || state.move_from_start != state.move_from_end
         || state.move_to_start != state.move_to_end
         || state.move_from_names != state.move_to_names
@@ -4504,6 +4629,17 @@ fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Why a CDATA section or XML declaration, seen as event number `event` (1-based) of a part, makes the part
+/// malformed, if it does. `outside_root` is whether the event is outside the document element.
+fn misplaced_markup_problem(ev: &Event<'_>, event: usize, outside_root: bool) -> Option<&'static str> {
+    match ev {
+        Event::CData(_) if outside_root => Some("CDATA outside the document element"),
+        Event::Decl(_) if event != 1 => Some("XML declaration not at the start of the part"),
+        Event::Decl(decl) if !crate::package::opc_xml_decl_valid(decl) => Some("malformed XML declaration"),
+        _ => None,
+    }
+}
+
 /// Check whether the text event consists entirely of XML whitespace characters.
 pub(crate) fn is_whitespace(e: &quick_xml::events::BytesText) -> bool {
     e.as_ref().iter().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
@@ -4592,7 +4728,10 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
         i += 1;
     }
     let header = open_bracket.and_then(|idx| text.get(..idx)).unwrap_or(text.as_ref());
-    if quote.is_some() || has_unquoted_keyword(header, "SYSTEM") || has_unquoted_keyword(header, "PUBLIC") {
+    // The first name is the root element. A lone SYSTEM or PUBLIC is legal there.
+    // Keep checking the full header when anything follows, including a second keyword.
+    let root_only = matches!(header.trim_matches(xml_space), "SYSTEM" | "PUBLIC");
+    if quote.is_some() || (!root_only && (has_unquoted_keyword(header, "SYSTEM") || has_unquoted_keyword(header, "PUBLIC"))) {
         let mut obs = Observed::complete(HashSet::new());
         obs.invalidate("external DOCTYPE subset");
         return (obs, BTreeMap::new());
@@ -6082,6 +6221,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn malformed_xml_declaration_marks_part_malformed() {
+        let malformed = [
+            r#"<?xml version="1.0" wrong="yes"?><r/>"#,
+            r#"<?xml version="1.0" standalone="maybe"?><r/>"#,
+            r#" <?xml version="1.0"?><r/>"#,
+            r#"<r/><?xml version="1.0"?>"#,
+        ];
+        for xml in malformed {
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            let scan = scan_part("word/extra.xml", xml, PartRole::Main, &mut acc);
+            assert!(scan.malformed.is_some(), "{xml}");
+        }
+        for decl in ["", r#"<?xml version="1.0" standalone="yes"?>"#, r#"<?xml version="1.0" encoding="UTF-8"?>"#] {
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            let xml = format!("{decl}<r/>");
+            let scan = scan_part("word/extra.xml", &xml, PartRole::Main, &mut acc);
+            assert!(scan.malformed.is_none(), "{decl}");
+        }
+    }
+
+    #[test]
     fn paths_conflict_deep_paths_compare_linearly_and_branch_zero_conflicts() {
         let len = 100_000u32;
         let a: ParaPath = (0..len).map(|i| (i * 2 + 1, if i + 1 == len { 0 } else { 1 })).collect();
@@ -6095,6 +6255,23 @@ mod tests {
         branch_zero_pair[len as usize - 1].1 = 1;
         assert!(paths_conflict(&a, &branch_zero_pair), "branch 0 in either occurrence does not excuse a collision");
         assert!(start.elapsed() < std::time::Duration::from_secs(1), "deep path comparison took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn external_id_keywords_as_root_names_keep_internal_entities() {
+        for root in ["SYSTEM", "PUBLIC", "ordinary"] {
+            let xml = |tail: &str| format!(r#"<!DOCTYPE {root}{tail}[<!ENTITY ns "urn:example">]><{root}>&ns;</{root}>"#);
+            for gap in ["", " ", "\t\r\n"] {
+                let part = xml(gap);
+                assert_eq!(expand_content_entities(&part), Some(format!("<{root}>urn:example</{root}>")));
+                let mut acc = Acc::with_limits(crate::Limits::default());
+                let scan = scan_part("word/document.xml", &part, PartRole::Main, &mut acc);
+                assert!(scan.syntax_complete && scan.malformed.is_none(), "{root}: {:?}", acc.finish());
+            }
+            for external in [r#" SYSTEM "other.dtd" "#, r#" PUBLIC "label" "other.dtd" "#] {
+                assert!(expand_content_entities(&xml(external)).is_none(), "{root}{external}");
+            }
+        }
     }
 
     #[test]

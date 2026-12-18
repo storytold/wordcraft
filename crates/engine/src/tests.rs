@@ -14,6 +14,7 @@ use crate::{Session, cmd};
 mod bidi;
 mod documents;
 mod find_apostrophes;
+mod find_paragraphs;
 mod find_refresh;
 mod fit_one_page;
 mod font_sizes;
@@ -1526,6 +1527,51 @@ fn find_replace() {
 }
 
 #[test]
+fn replace_all_refuses_unknown_parameters_before_editing() {
+    let original = "cedar Cedar maple";
+    let mut fresh = Session::new(wordcraft_doc::Document::from_text(original));
+    let selection = fresh.sel.clone();
+    let undo = fresh.undo_mark();
+    let err = fresh.run("edit.replaceAll", &json!({"text": "cedar", "with": "birch", "matchcase": true})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(msg) if msg == "unknown parameter `matchcase`"));
+    assert_eq!(text(&fresh), original);
+    assert_eq!(fresh.sel, selection);
+    assert_eq!(fresh.undo_mark(), undo);
+    assert!(!fresh.dirty);
+    assert!(fresh.find.query.is_empty() && fresh.find.replace.is_empty());
+
+    let default = run(&mut fresh, "edit.replaceAll", json!({"text": "cedar", "with": "birch"}));
+    assert_eq!(default["replaced"], 2);
+    assert_eq!(text(&fresh), "birch birch maple");
+
+    let mut exact = Session::new(wordcraft_doc::Document::from_text(original));
+    let case_sensitive = run(&mut exact, "edit.replaceAll", json!({"text": "cedar", "with": "birch", "matchCase": true}));
+    assert_eq!(case_sensitive["replaced"], 1);
+    assert_eq!(text(&exact), "birch Cedar maple");
+}
+
+#[test]
+fn replace_all_keeps_the_retained_search_after_refusing_a_typo() {
+    let original = "cedar Cedar maple";
+    let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "cedar", "matchCase": true}))["count"], 1);
+    let selection = s.sel.clone();
+    let undo = s.undo_mark();
+    let err = s.run("edit.replaceAll", &json!({"text": "maple", "with": "oak", "matchCase": false, "matchcase": true})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(msg) if msg == "unknown parameter `matchcase`"));
+    assert_eq!(text(&s), original);
+    assert_eq!(s.sel, selection);
+    assert_eq!(s.undo_mark(), undo);
+    assert!(!s.dirty);
+    assert_eq!(s.find.query, "cedar");
+    assert!(s.find.match_case && s.find.replace.is_empty());
+
+    let retained = run(&mut s, "edit.replaceAll", json!({"with": "birch"}));
+    assert_eq!(retained["replaced"], 1);
+    assert_eq!(text(&s), "birch Cedar maple");
+}
+
+#[test]
 fn find_replace_special_codes() {
     // ^p finds paragraph marks across paragraphs; Replace All with ^p splits paragraphs and is one undo step.
     let mut s = s();
@@ -2500,6 +2546,78 @@ fn paste_merge_keeps_emphasis_on_stored_field_results() {
         assert_eq!(s.undo_depth(), depth + 1, "{label}");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc.body, before, "{label}");
+    }
+}
+
+#[test]
+fn paste_merge_keeps_emphasis_on_note_marks_and_generated_fields() {
+    // #10000: a note reference's mark and the numbers or equations layout generates draw in the
+    // run's font, so a run made only of one keeps its bold and italic. ASK and SET draw nothing.
+    use wordcraft_doc::Path;
+
+    for (label, command, params, expected) in [
+        ("footnote", "references.footnote", json!({"text": "Note"}), true),
+        ("endnote", "references.endnote", json!({"text": "Note"}), true),
+        ("PAGE", "insert.field", json!({"instr": "PAGE"}), true),
+        ("NUMPAGES", "insert.field", json!({"instr": "NUMPAGES"}), true),
+        ("EQ", "insert.field", json!({"instr": r"EQ \f(1,2)"}), true),
+        ("ASK", "insert.field", json!({"instr": r#"ASK Name "Who?""#, "result": "Ada"}), false),
+        ("SET", "insert.field", json!({"instr": r#"SET Code "X""#, "result": "X"}), false),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Source \nTarget Z"));
+        let start = "Source ".len();
+        s.set_selection(crate::Selection::caret(Pos::body(0, start)));
+        run(&mut s, command, params);
+        let end = start + wordcraft_doc::para::OBJ.len_utf8();
+        let selection = json!({"anchor": Pos::body(0, start), "focus": Pos::body(0, end)});
+        run(&mut s, "select.range", selection.clone());
+        run(&mut s, "format.set", json!({"props": {"bold": true, "italic": true}}));
+        run(&mut s, "select.range", selection);
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.pasteMerge", json!({}));
+
+        let target = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap();
+        assert_eq!(target.text, format!("Target Z{}", wordcraft_doc::para::OBJ), "{label}");
+        let pasted = target.props_of_char("Target Z".len());
+        assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), (expected, expected), "{label}");
+    }
+
+    // STYLEREF uses its stored result when non-empty (so complex-script results keep their own
+    // emphasis channel) and falls back to "1" when empty.
+    for (label, result, props, expected) in [
+        ("empty STYLEREF", "", json!({"bold": true, "italic": true}), (true, true)),
+        ("Latin STYLEREF", "Heading", json!({"bold": true, "italic": false}), (true, false)),
+        ("Arabic STYLEREF", "عنوان", json!({"bold": true, "boldCs": false, "italic": false, "italicCs": true}), (false, true)),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Source \nTarget Z"));
+        let start = "Source ".len();
+        s.doc
+            .insert_object(
+                &Pos::body(0, start),
+                wordcraft_doc::InlineObject::Field {
+                    instr: r#"STYLEREF "Heading 1""#.into(),
+                    result: result.into(),
+                    locked: false,
+                    dirty: false,
+                    code: false,
+                    form: String::new(),
+                },
+                &wordcraft_doc::CharProps::default(),
+            )
+            .unwrap();
+        let end = start + wordcraft_doc::para::OBJ.len_utf8();
+        let selection = json!({"anchor": Pos::body(0, start), "focus": Pos::body(0, end)});
+        run(&mut s, "select.range", selection.clone());
+        run(&mut s, "format.set", json!({"props": props}));
+        run(&mut s, "select.range", selection);
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.pasteMerge", json!({}));
+
+        let target = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap();
+        let pasted = target.props_of_char("Target Z".len());
+        assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), expected, "{label}");
     }
 }
 
@@ -5482,6 +5600,90 @@ fn tracked_forward_delete_advances_only_over_the_part_of_a_cluster_that_stays() 
         assert_eq!(text(&s), stored);
         assert_eq!(run(&mut s, "document.text", json!({}))["text"], visible);
     }
+}
+
+#[test]
+fn tracked_forward_word_delete_advances_past_retained_words() {
+    let original = "café beta gamma";
+    for markup in ["allMarkup", "noMarkup"] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "review.markup", json!({"value": markup}));
+
+        // Ana already deleted the first word and its trailing space. Ben's first Ctrl+Delete
+        // must step over that all-deleted range; his next one must reach and delete "beta".
+        s.author = "Ana".into();
+        let first_word_end = "café ".len();
+        s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, first_word_end) };
+        run(&mut s, "text.delete", json!({}));
+        s.author = "Ben".into();
+        s.sel = crate::Selection::caret(Pos::body(0, 0));
+
+        run(&mut s, "text.deleteWordForward", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, first_word_end)), "{markup}");
+        assert_eq!(text(&s), original, "{markup}");
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], "beta gamma", "{markup}");
+
+        let second_word_end = "café beta ".len();
+        run(&mut s, "text.deleteWordForward", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, second_word_end)), "{markup}");
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], "gamma", "{markup}");
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, first_word_end)), "{markup}");
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], "beta gamma", "{markup}");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, second_word_end)), "{markup}");
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], "gamma", "{markup}");
+    }
+}
+
+#[test]
+fn tracked_forward_word_delete_counts_retained_unicode_but_not_own_insertions() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("café next"));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    s.author = "Ana".into();
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 3}}));
+    run(&mut s, "text.insert", json!({"text": "x"}));
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+
+    // The inserted x is removed, while the original Unicode word and its space remain marked.
+    run(&mut s, "text.deleteWordForward", json!({}));
+    assert_eq!(text(&s), "café next");
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "café ".len())));
+    assert_eq!(run(&mut s, "document.text", json!({}))["text"], "next");
+    let para = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(para.text, "café next");
+    assert!(para.run_ranges().any(|(range, props)| props.del.is_some() && para.text[range].contains("café")));
+
+    run(&mut s, "text.deleteWordForward", json!({}));
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "café next".len())));
+    assert_eq!(run(&mut s, "document.text", json!({}))["text"], "");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "café ".len())));
+    assert_eq!(run(&mut s, "document.text", json!({}))["text"], "next");
+}
+
+#[test]
+fn forward_word_delete_keeps_untracked_and_explicit_selection_behavior() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("alpha beta gamma"));
+    run(&mut s, "text.deleteWordForward", json!({}));
+    assert_eq!(text(&s), "beta gamma");
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 0)));
+    run(&mut s, "text.deleteWordForward", json!({}));
+    assert_eq!(text(&s), "gamma");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text(&s), "beta gamma");
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 0)));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(text(&s), "gamma");
+
+    let mut selected = Session::new(wordcraft_doc::Document::from_text("alpha beta"));
+    run(&mut selected, "review.trackChanges", json!({"value": true}));
+    selected.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, "alpha".len()) };
+    run(&mut selected, "text.deleteWordForward", json!({}));
+    assert_eq!(selected.sel, crate::Selection::caret(Pos::body(0, 0)));
+    assert_eq!(text(&selected), "alpha beta");
 }
 
 #[test]
@@ -10449,6 +10651,26 @@ fn zoom_after_one_page_keeps_single_column() {
     run(&mut s, "view.pageWidth", json!({}));
     run(&mut s, "view.sideToSide", json!({}));
     assert!(!s.view.single_column);
+    run(&mut s, "view.vertical", json!({}));
+    assert!(s.view.single_column);
+    run(&mut s, "view.zoom", json!({"value": 50}));
+    assert!(s.view.fit.is_empty() && s.view.single_column);
+}
+
+#[test]
+fn opening_text_resets_percentage_zoom_regardless_of_page_layout() {
+    for layout in [None, Some("view.onePage"), Some("view.pageWidth")] {
+        let mut s = s();
+        if let Some(command) = layout {
+            run(&mut s, command, json!({}));
+        }
+        run(&mut s, "view.zoom", json!({"value": 40}));
+        assert_eq!(s.view.single_column, layout.is_some());
+
+        run(&mut s, "file.open", json!({"path": "note.txt", "data": "aGk="}));
+        assert!((s.view.zoom - 1.0).abs() < 1e-6, "previous layout: {layout:?}");
+        assert!(s.view.fit.is_empty() && !s.view.single_column);
+    }
 }
 
 /// Issue #995: One Page is saved with the document (`w:zoom`, like Word) and restored when it is
@@ -10481,6 +10703,21 @@ fn one_page_is_restored_when_the_document_is_reopened() {
     run(&mut s, "file.open", json!({"path": path}));
     assert!(s.view.fit.is_empty() && !s.view.single_column);
     assert!((s.view.zoom - 0.8).abs() < 1e-6);
+
+    // At 100% the file has no zoom entry. Vertical still belongs only to the current view.
+    run(&mut s, "view.vertical", json!({}));
+    run(&mut s, "view.zoom100", json!({}));
+    assert!(s.view.single_column);
+    run(&mut s, "file.save", json!({}));
+    run(&mut s, "file.closeDocument", json!({}));
+    // The view we open from must not supply the missing zoom.
+    run(&mut s, "view.vertical", json!({}));
+    run(&mut s, "view.zoom", json!({"value": 40}));
+    assert!(s.view.single_column && (s.view.zoom - 0.4).abs() < 1e-6);
+    run(&mut s, "file.open", json!({"path": path}));
+    assert!(s.doc.settings.zoom.is_none());
+    assert!((s.view.zoom - 1.0).abs() < 1e-6);
+    assert!(!s.view.single_column);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -18357,12 +18594,75 @@ fn a_checked_save_writes_only_over_the_file_it_expects() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_table_style_cant_take_normal_tables_names() {
+    // Word reads a table style named Normal Table or Table Normal, in any case, as Normal Table,
+    // which gives a table nothing; Word refuses those names for other styles.
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    let normal = s.doc.styles.styles.iter().find(|x| x.is_normal_table()).map(|x| x.name.clone()).expect("Normal Table");
+    for name in ["Normal Table", "Table Normal", "normal table", "TABLE NORMAL"] {
+        assert!(s.run("table.newStyle", &json!({"name": name})).is_err(), "table.newStyle `{name}`");
+    }
+    run(&mut s, "table.newStyle", json!({"name": "Mine", "basedOn": "Table Grid"}));
+    for name in ["Normal Table", "table normal"] {
+        assert!(s.run("table.modifyStyle", &json!({"style": "Mine", "name": name})).is_err(), "table.modifyStyle `{name}`");
+        assert!(s.run("styles.modify", &json!({"style": "Mine", "name": name})).is_err(), "styles.modify `{name}`");
+    }
+    assert!(s.run("styles.modify", &json!({"style": "Mine", "name": "Table Grid"})).is_err(), "another style's name");
+    // The Organizer's rename refuses them too, padded or not.
+    for name in ["Normal Table", "Table Normal", "table normal", " table normal "] {
+        assert!(s.run("styles.rename", &json!({"style": "Mine", "name": name})).is_err(), "styles.rename `{name}`");
+    }
+    assert!(s.doc.styles.find("Mine").is_some_and(|x| !x.is_normal_table()), "Mine keeps its name");
+    // Normal Table itself may still take either of its names, and other names stay free.
+    run(&mut s, "table.modifyStyle", json!({"style": normal, "name": "table normal"}));
+    assert!(s.doc.styles.styles.iter().any(|x| x.is_normal_table()));
+    run(&mut s, "styles.modify", json!({"style": "Mine", "name": "Mine Two"}));
+    assert!(s.doc.styles.find("Mine Two").is_some_and(|x| x.kind == wordcraft_doc::styles::StyleKind::Table));
+    // Blanks around a name don't count: the name stored is the one checked, so a padded one is
+    // refused alike, leaves Normal Table what it is, and can't be given twice.
+    assert!(s.run("styles.modify", &json!({"style": "Mine Two", "name": " Table Normal "})).is_err(), "a padded reserved name");
+    run(&mut s, "styles.modify", json!({"style": "table normal", "name": " normal table "}));
+    assert_eq!(s.doc.styles.styles.iter().find(|x| x.is_normal_table()).map(|x| x.name.as_str()), Some("normal table"));
+    run(&mut s, "styles.modify", json!({"style": "normal table", "name": "Normal Table"}));
+    run(&mut s, "styles.modify", json!({"style": "Mine Two", "name": " Padded "}));
+    assert_eq!(s.doc.styles.find("Padded").map(|x| x.name.as_str()), Some("Padded"));
+    assert!(s.run("styles.modify", &json!({"style": "Table Grid", "name": " Padded "})).is_err(), "a padded name already taken");
+    // A blank name still changes nothing.
+    run(&mut s, "styles.modify", json!({"style": "Padded", "name": "  "}));
+    assert!(s.doc.styles.find("Padded").is_some());
+}
+
+/// A style keeps its id when it is renamed, so a later one can have that id as its name, in
+/// another case. Renaming the first back must still see the other's name.
+#[test]
+fn a_renamed_style_cant_take_back_a_name_now_anothers() {
+    for command in ["styles.modify", "table.modifyStyle"] {
+        let mut s = s();
+        run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+        run(&mut s, "table.newStyle", json!({"name": "Mine", "apply": false}));
+        run(&mut s, command, json!({"style": "Mine", "name": "Other"}));
+        assert_eq!(s.doc.styles.get("Mine").map(|x| x.name.as_str()), Some("Other"), "{command}: the id stays");
+        // Its old name is free until another style has it.
+        run(&mut s, command, json!({"style": "Other", "name": "Mine"}));
+        run(&mut s, command, json!({"style": "Mine", "name": "Other"}));
+        run(&mut s, "table.newStyle", json!({"name": "mine", "apply": false}));
+        assert!(s.run(command, &json!({"style": "Other", "name": "Mine"})).is_err(), "{command}: another style's name");
+        let named = s.doc.styles.styles.iter().filter(|x| x.name.eq_ignore_ascii_case("mine")).count();
+        assert_eq!(named, 1, "{command}");
+        // A style may be given its own name, in another case too.
+        run(&mut s, command, json!({"style": "Other", "name": "OTHER"}));
+        assert_eq!(s.doc.styles.get("Mine").map(|x| x.name.as_str()), Some("OTHER"), "{command}");
+    }
+}
 /// #5345: a picture copied in one session and pasted into another (so its internal clipboard is
 /// out of reach) comes through the HTML Copy returns, with its bytes, not as a dropped image.
 #[test]
 fn a_copied_picture_pastes_into_another_session_from_the_copy_html() {
+    let original = tiny_png();
     let mut a = Session::new(wordcraft_doc::Document::new());
-    run(&mut a, "insert.picture", json!({"data": cmd::insert::base64_encode(&tiny_png())}));
+    run(&mut a, "insert.picture", json!({"data": cmd::insert::base64_encode(&original)}));
     run(&mut a, "select.all", json!({}));
     let copied = run(&mut a, "edit.copy", json!({}));
     let html = copied["html"].as_str().unwrap_or_default().to_string();
@@ -18371,6 +18671,7 @@ fn a_copied_picture_pastes_into_another_session_from_the_copy_html() {
     run(&mut b, "edit.paste", json!({"html": html, "text": ""}));
     assert_eq!(b.doc.media.len(), 1, "the picture came over with its bytes");
     let key = b.doc.media.keys().next().unwrap().clone();
+    assert_eq!(b.doc.media[&key].as_slice(), original.as_slice(), "pasted picture keeps the original bytes");
     let found = b.doc.body.iter().any(|blk| match &**blk {
         wordcraft_doc::Block::Para(p) => p.objects.iter().any(|o| matches!(o, wordcraft_doc::InlineObject::Image { media, .. } if *media == key)),
         _ => false,

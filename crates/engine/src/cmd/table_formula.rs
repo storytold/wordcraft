@@ -11,6 +11,7 @@
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::ops::Range;
 
 use wordcraft_doc::table::{MAX_COLS, MAX_ROWS};
 use wordcraft_doc::{Cell, Document, InlineObject, Path, Pos, StoryRef, Table};
@@ -179,14 +180,81 @@ pub fn split_switch(instr: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// The picture of the `\#` switch in a field's switch text: a quoted one (`"#,##0.00"`) or a
-/// single word.
+/// A table formula's picture is literal text, including backslashes inside quotes.
 fn picture_of(switch: &str) -> Option<String> {
     let rest = switch[switch.find("\\#")? + 2..].trim_start();
     let picture = match rest.strip_prefix('"') {
         Some(quoted) => quoted.split('"').next().unwrap_or_default(),
         None => rest.split_whitespace().next().unwrap_or_default(),
     };
+    bounded_picture(picture)
+}
+
+/// A merge field's picture follows an unquoted `\#` switch, with or without a space before or
+/// after the switch.
+/// Also return the bare argument's byte span so case scanning can skip its literal text.
+pub(super) fn merge_field_picture(instr: &str) -> Option<(String, Option<Range<usize>>)> {
+    if !instr.contains("\\#") {
+        return None;
+    }
+    let mut words = super::references::field_words_with_offsets(instr);
+    let (mut switch, at) = words.find_map(|word| {
+        let at = if word.quoted { None } else { picture_switch_at(&word.text) };
+        at.map(|at| (word, at + 2))
+    })?;
+    let argument = if switch.text.len() > at {
+        switch.text = switch.text.split_off(at);
+        switch.start += at;
+        switch
+    } else {
+        let argument = words.next()?;
+        if !argument.quoted && argument.text.starts_with('\\') {
+            return None;
+        }
+        argument
+    };
+    let picture = if argument.quoted { argument.text.as_str() } else { before_merge_format_switch(&argument.text) };
+    let span = (!argument.quoted).then_some(argument.start..argument.start + picture.len());
+    Some((bounded_picture(picture)?, span))
+}
+
+/// Where the `\#` switch starts in an unquoted word, which may join it to the switch before it
+/// (`\*Upper\#0.00`). Doubled backslashes don't start a switch.
+fn picture_switch_at(word: &str) -> Option<usize> {
+    let mut chars = word.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some((_, '#')) => return Some(at),
+                _ => continue,
+            }
+        }
+    }
+    None
+}
+
+/// A joined general formatting switch ends an unquoted picture. Picture literals in
+/// single quotes and doubled backslashes keep their original text.
+fn before_merge_format_switch(picture: &str) -> &str {
+    let mut chars = picture.char_indices().peekable();
+    let mut quoted = false;
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\'' => quoted = !quoted,
+            '\\' => match chars.peek().map(|&(_, next)| next) {
+                Some('\\') => {
+                    chars.next();
+                }
+                Some('*') if !quoted => return &picture[..at],
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    picture
+}
+
+fn bounded_picture(picture: &str) -> Option<String> {
     let picture: String = picture.chars().take(MAX_PICTURE).collect();
     (!picture.is_empty()).then_some(picture)
 }
@@ -980,7 +1048,11 @@ fn call(name: &str, args: &[Expr], here: &Here) -> Result<f64, CmdError> {
         },
         // DEFINED is 1 when the operand evaluates and 0 when it fails.
         "DEFINED" => match args {
-            [a] => Ok(truth(eval(a, here).is_ok())),
+            [a] => Ok(truth(match eval(a, here) {
+                Ok(Val::Num(value)) => value.is_finite(),
+                Ok(Val::List(_)) => true,
+                Err(_) => false,
+            })),
             _ => Err(CmdError::Failed("DEFINED takes one argument".into())),
         },
         "SUM" => Ok(gather(args, here)?.iter().sum()),
@@ -1027,7 +1099,16 @@ fn call(name: &str, args: &[Expr], here: &Here) -> Result<f64, CmdError> {
                 if y == 0.0 {
                     return Err(CmdError::Failed("division by zero".into()));
                 }
-                Ok(x - y * (x / y).floor())
+                // Computing the quotient first can round away the entire remainder.
+                // The % operator follows the dividend's sign, MOD follows the divisor's.
+                let remainder = x % y;
+                Ok(if remainder == 0.0 {
+                    0.0
+                } else if remainder.is_sign_negative() != y.is_sign_negative() {
+                    remainder + y
+                } else {
+                    remainder
+                })
             }
             _ => Err(CmdError::Failed("MOD takes two arguments".into())),
         },
@@ -1123,6 +1204,17 @@ mod tests {
         assert_eq!(ev(&t, 2, 0, "=MAX(A1:B2)"), Ok(4.0));
         assert_eq!(ev(&t, 2, 0, "=ROUND(2.5, 0)"), Ok(3.0));
         assert_eq!(ev(&t, 2, 0, "=MOD(7, 3)"), Ok(1.0));
+    }
+
+    #[test]
+    fn mod_keeps_the_remainder_when_the_quotient_loses_precision() {
+        let t = table(&[&[""]]);
+        // 2^60 is exactly representable and is one more than a multiple of three.
+        assert_eq!(ev(&t, 0, 0, "=MOD(2^60,3)"), Ok(1.0));
+        assert_eq!(ev(&t, 0, 0, "=MOD(-(2^60),3)"), Ok(2.0));
+        assert_eq!(ev(&t, 0, 0, "=MOD(2^60,-3)"), Ok(-2.0));
+        assert_eq!(ev(&t, 0, 0, "=MOD(-6,3)"), Ok(0.0));
+        assert!(ev(&t, 0, 0, "=MOD(2,0)").is_err());
     }
 
     #[test]
@@ -1232,6 +1324,14 @@ mod tests {
         assert!(ev(&t, 1, 0, "=TRUE(1)").is_err());
         assert!(ev(&t, 1, 0, "=IF(A1>A2, 1)").is_err(), "IF takes its three arguments");
         assert!(ev(&t, 1, 0, "=AND()").is_err());
+    }
+
+    #[test]
+    fn defined_rejects_overflow_before_choosing_an_if_branch() {
+        let t = table(&[&[""]]);
+        assert_eq!(ev(&t, 0, 0, "=DEFINED(10^200 * 10^200)"), Ok(0.0));
+        assert_eq!(ev(&t, 0, 0, "=IF(DEFINED(PRODUCT(10^200,10^200)),1,7)"), Ok(7.0));
+        assert_eq!(ev(&t, 0, 0, "=DEFINED(10^100 * 10^100)"), Ok(1.0));
     }
 
     #[test]
@@ -1507,6 +1607,8 @@ mod tests {
         assert_eq!(shown("=A1 \\# \"#,##0.00\""), "1,234.50");
         assert_eq!(shown("=A1"), "1234.50");
         assert_eq!(shown("=A1 \\# 0"), "1235", "a bare picture word");
+        assert_eq!(shown(r"=A1 \#0.0"), "1234.5", "a bare picture attached to its switch");
+        assert_eq!(shown(r#"=A1 \#"0.0""#), "1234.5", "a quoted picture attached to its switch");
         assert_eq!(shown("=A1 \\# \"\""), "1234.50", "an empty picture is none");
     }
 
