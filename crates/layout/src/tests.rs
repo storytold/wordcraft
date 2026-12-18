@@ -23420,6 +23420,71 @@ fn a_merge_cut_at_a_page_end_keeps_its_own_picture_after_another_in_its_column()
     assert!(clips.iter().any(|(_, images)| images.iter().any(|(_, m)| *m == first)), "the first merge keeps its picture: {clips:?}");
 }
 
+/// A merge of rows almost no height tall, then one cut where its fragment ends, in the same column: their clips start
+/// less than 0.01 pt apart, and the cut merge still keeps its own picture, not the one of the merge above it.
+#[test]
+fn a_merge_cut_at_a_page_end_keeps_its_own_picture_below_a_merge_of_almost_no_height() {
+    use wordcraft_doc::props::{HeightRule, VMerge};
+    let mut d = Document::new();
+    d.last_section.page_h = d.last_section.margin_top + d.last_section.margin_bottom + 600.0;
+    let first = d.add_media(vec![1u8; 8], "png");
+    let second = d.add_media(vec![2u8; 8], "png");
+    let mut t = wordcraft_doc::Table::new(5, 2, 300.0);
+    t.props.style = None;
+    let merges = [None, Some(VMerge::Restart), Some(VMerge::Continue), Some(VMerge::Restart), Some(VMerge::Continue)];
+    for (r, (h, merge)) in [40.0, 0.004, 0.004, 40.0, 550.0].into_iter().zip(merges).enumerate() {
+        t.rows[r].props.height = Some(h);
+        t.rows[r].props.height_rule = HeightRule::Exact;
+        if let Some(merge) = merge {
+            t.rows[r].cells[0].props.vmerge = merge;
+        }
+        // The merge of almost no height has no text to make room for.
+        if h < 1.0 {
+            for cell in &mut t.rows[r].cells {
+                cell.blocks.clear();
+            }
+        }
+    }
+    t.rows[1].cells[0].props.picture = stretched_picture(&first);
+    t.rows[3].cells[0].props.picture = stretched_picture(&second);
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t)), wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())];
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the last row moves on");
+    let clips = background_media(&l.pages[0]);
+    let (first_clip, _) = clip_of(&clips, &first).unwrap_or_else(|| panic!("the first merge's picture: {clips:?}"));
+    let (clip, images) = clip_of(&clips, &second).unwrap_or_else(|| panic!("the second merge's picture: {clips:?}"));
+    assert!((clip.y - first_clip.y).abs() < 0.01, "the clips start together: {first_clip:?}, {clip:?}");
+    assert_eq!(images.len(), 1, "{images:?}");
+    let (image, _) = images[0];
+    assert!(near(image.y, clip.y) && near(image.h, clip.h), "{image:?} in {clip:?}");
+}
+
+/// A tiled background picture cut by less than 0.01 pt where its part ends is laid out again in the part when that
+/// changes whether it is tiled: 401 tiles of 1 pt over the whole area are too many (one stretched picture), the 400 of
+/// the part are not.
+#[test]
+fn a_part_a_little_shorter_than_its_area_lays_its_tiles_out_again() {
+    use wordcraft_doc::props::{CellPicture, PictureRepeat};
+    let picture = CellPicture { media: "tile.png".to_string(), size: [30.0, 1.0], repeat: PictureRepeat::Tile, align: [0.0, 0.0] };
+    let area_picture =
+        table::AreaPicture { table: wordcraft_doc::Path(vec![0]), row: 0, cell: 0, picture: std::sync::Arc::new(picture), turns: Vec::new() };
+    let area = Rect::new(0.0, 0.0, 30.0, 400.005);
+    let part = Rect::new(0.0, 0.0, 30.0, 400.0);
+    let stretched = Placed::Image {
+        rect: area,
+        media: "tile.png".into(),
+        crop: [0.0; 4],
+        story: StoryRef::Body,
+        path: wordcraft_doc::Path(vec![0]),
+        off: usize::MAX,
+        spin: wordcraft_geom::Spin::default(),
+        fx: Default::default(),
+    };
+    let laid = table::fragment_background(Some(&area_picture), &[stretched], area, part);
+    assert_eq!(laid.len(), 400, "the part's 400 tiles: {:?}", laid.first());
+    assert!(laid.iter().all(|p| matches!(p, Placed::Image { rect, .. } if near(rect.h, 1.0))), "{:?}", laid.first());
+}
+
 /// A merged cell over a row that runs over three pages: on the middle page, where the row's part is split again, the
 /// merged cell's stretched picture still fills its part.
 #[test]

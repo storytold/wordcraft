@@ -2208,10 +2208,11 @@ fn split_rect(r: Rect, cut: f32, shift: f32) -> (Option<Rect>, Option<Rect>) {
 /// has the whole background on its own: `picture` laid out in the part, stretched over it, tiled
 /// from its top left or placed by its alignment, in the frame it was laid out in (a turned cell's
 /// for a table nested in one) and turned from there onto the page. Without the picture, or with a
-/// part as big as the area, the pictures move with the part's top.
+/// part exactly as big as the area, the pictures move with the part's top (however little the
+/// size changes, it can change whether the picture is tiled).
 pub(crate) fn fragment_background(picture: Option<&AreaPicture>, pictures: &[Placed], area: Rect, part: Rect) -> Vec<Placed> {
     let source = pictures.iter().find_map(|p| if let Placed::Image { story, path, .. } = p { Some((*story, &path.0)) } else { None });
-    let resized = (part.w - area.w).abs() > 0.01 || (part.h - area.h).abs() > 0.01;
+    let resized = (part.w, part.h) != (area.w, area.h);
     if resized && let (Some(pic), Some((story, path))) = (picture, source) {
         let local = pic.turns.iter().rev().fold(part, |r, &turn| crate::placed::unturn_rect(turn, 0.0, 0.0, r));
         let mut laid = cell_picture(&pic.picture, local, story, path);
