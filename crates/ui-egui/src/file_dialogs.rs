@@ -110,6 +110,9 @@ pub(crate) enum AfterPick {
     Export { ext: String },
     /// Write the PDF of these print settings there (File › Print › Save these pages as PDF).
     PrintPdf { settings: Value },
+    /// Save this embedded object's file there (#8823), if the window still shows `document`. The
+    /// bytes are taken when the dialog opens, so a selection change meanwhile can't swap the file.
+    Embedded { document: u64, bytes: std::sync::Arc<Vec<u8>> },
     /// Load the picked CSV/TSV/text file or spreadsheet as the mail-merge recipients (#240, #334).
     Recipients,
     /// Add every picked font file (#582, #1789).
@@ -463,6 +466,27 @@ impl WordApp {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 self.load_recipients(json!({"path": path}))
             }
+            AfterPick::Embedded { document, bytes } => {
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                if document != self.session.document_id() {
+                    let error = tl!("The document changed while the file dialog was open.").to_string();
+                    self.status(error.clone());
+                    return Err(error);
+                }
+                // The embedded file never replaces an open document, in this window or another:
+                // that window would go on showing the document while its file held something else.
+                if let Err(error) = wordcraft_engine::io::write_file_beside_open(&path, &bytes, &self.session.open_paths()) {
+                    let error = if error == wordcraft_engine::io::OPEN_DOCUMENT_FILE {
+                        tl!("That is an open document. Choose another name for the embedded file.").to_string()
+                    } else {
+                        error
+                    };
+                    self.status(error.clone());
+                    return Err(error);
+                }
+                self.status(crate::i18n::fmt(tl!("Saved {path}"), &[("path", &interface_path(&path))]));
+                Ok(json!({"saved": true, "path": path, "bytes": bytes.len()}))
+            }
             AfterPick::Export { ext } => {
                 let Some(mut path) = picked else {
                     // Cancelled: an earlier refusal is not news any more.
@@ -710,6 +734,31 @@ impl WordApp {
             req = req.filter(tl!(label), &[file_ext.as_str()]);
         }
         self.in_document_folder(req)
+    }
+
+    /// Save Embedded File As (#8823): ask where to save the file the selected embedded object
+    /// holds, offering its own name (`oleObject1.xlsx`). `part` is the file the request was made
+    /// for: when the selection has moved to another object since (a request a window handles
+    /// when it next draws), nothing is offered rather than a different file.
+    pub(crate) fn save_embedded_dialog(&mut self, part: Option<&str>) {
+        if self.browser_saves() {
+            self.status(tl!("Embedded files can't be saved from the browser version yet."));
+            return;
+        }
+        let file = match wordcraft_engine::cmd::objects::embedded_file(&self.session) {
+            Ok(file) if part.is_some_and(|p| p != file.part) => {
+                return self.status(tl!("The selection changed before the embedded file could be saved. Select the object and try again."));
+            }
+            Ok(file) => file,
+            // Engine messages are English; the catalog translates the ones it knows.
+            Err(why) => return self.status(tl!(why).to_string()),
+        };
+        let name = file.name.as_str();
+        let mut req = PickRequest::save("export").file_name(name.to_string());
+        if let Some(ext) = std::path::Path::new(name).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()) {
+            req = req.suggested_extension(ext.to_string()).filter(tl!("Embedded file"), &[ext]);
+        }
+        let _ = self.ask_file(req, AfterPick::Embedded { document: self.session.document_id(), bytes: file.bytes });
     }
 
     /// File › Print › Save these pages as PDF: ask where, then write the pages the print
