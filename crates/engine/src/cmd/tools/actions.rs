@@ -90,6 +90,102 @@ pub(super) fn language(s: &mut Session, v: &Value) -> CmdResult {
     Ok(result)
 }
 
+/// Replace direct proofing-language tags outside an explicit allowlist across the document.
+/// Marker-only runs are not user text and are left untouched. Protection is checked before writes.
+pub(super) fn cleanup_languages(s: &mut Session, v: &Value) -> CmdResult {
+    let keep = p::str(v, "keep").ok_or_else(|| CmdError::Params("`keep` is required".into()))?;
+    let keep = wordcraft_proof::lang::normalize_tag(keep).ok_or_else(|| CmdError::Params(format!("`keep` must be a language tag, not {keep:?}")))?;
+    let allowed = v.get("allowed").and_then(Value::as_array).ok_or_else(|| CmdError::Params("`allowed` must be a list of language tags".into()))?;
+    let mut allowed = allowed
+        .iter()
+        .map(|x| {
+            let tag = x.as_str().ok_or_else(|| CmdError::Params("each allowed language must be a tag".into()))?;
+            wordcraft_proof::lang::normalize_tag(tag).ok_or_else(|| CmdError::Params(format!("invalid allowed language {tag:?}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    allowed.push(keep.clone());
+    if let Some(mode) = s.doc.settings.protection.as_deref() {
+        return Err(CmdError::Disabled(format!("review.cleanupLanguages: stop protection ({mode}) before changing the document")));
+    }
+    let tracking = s.doc.settings.track_changes && s.prefs.markup.track_formatting;
+    if tracking
+        && s.doc
+            .styles
+            .default_chr
+            .lang
+            .as_deref()
+            .is_some_and(|tag| !tag.eq_ignore_ascii_case(&keep) && !allowed.iter().any(|a| a.eq_ignore_ascii_case(tag)))
+    {
+        return Err(CmdError::Disabled("review.cleanupLanguages: set Track Formatting off before changing the document default language".into()));
+    }
+    if tracking
+        && s.doc.styles.styles.iter().any(|style| {
+            style.table.as_ref().is_some_and(|table| {
+                wordcraft_doc::styles::TablePart::ALL.into_iter().filter(|part| *part != wordcraft_doc::styles::TablePart::WholeTable).any(|part| {
+                    let chr = table.part(part).chr;
+                    [chr.lang, chr.lang_bidi, chr.lang_ea]
+                        .into_iter()
+                        .flatten()
+                        .any(|tag| !tag.eq_ignore_ascii_case(&keep) && !allowed.iter().any(|a| a.eq_ignore_ascii_case(&tag)))
+                })
+            })
+        })
+    {
+        return Err(CmdError::Disabled("review.cleanupLanguages: set Track Formatting off before changing conditional table-style languages".into()));
+    }
+    let allowed = allowed;
+    let mut changed = 0usize;
+    let mut languages = std::collections::BTreeSet::new();
+    let mut change = |c: &mut CharProps, has_text: bool| {
+        let mut run_changed = false;
+        for slot in [&mut c.lang, &mut c.lang_bidi, &mut c.lang_ea] {
+            if let Some(tag) = slot.as_deref()
+                && !allowed.iter().any(|a| a.eq_ignore_ascii_case(tag))
+            {
+                languages.insert(tag.to_string());
+                *slot = Some(keep.clone());
+                run_changed = true;
+            }
+        }
+        if has_text && run_changed {
+            changed += 1;
+        }
+    };
+    let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
+    for story in stories {
+        for path in s.doc.para_paths(story) {
+            let para = s.doc.para_mut(story, &path)?;
+            let mut start = 0usize;
+            for run in &mut para.runs {
+                let end = start + run.len;
+                let has_text = para.text.get(start..end).is_some_and(|t| t.chars().any(|c| c != '\u{fffc}'));
+                if has_text {
+                    change(&mut run.props, true);
+                }
+                start = end;
+            }
+            change(&mut para.mark, false);
+            para.touch();
+        }
+    }
+    let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+    for style in &mut styles.styles {
+        change(&mut style.chr, false);
+        if let Some(table) = &mut style.table {
+            for part in wordcraft_doc::styles::TablePart::ALL.into_iter().filter(|part| *part != wordcraft_doc::styles::TablePart::WholeTable) {
+                let mut format = table.part(part);
+                let before = format.chr.clone();
+                change(&mut format.chr, false);
+                if format.chr != before {
+                    table.set_part(part, format);
+                }
+            }
+        }
+    }
+    change(&mut styles.default_chr, false);
+    Ok(json!({"changedRuns": changed, "replacedLanguages": languages, "keptLanguage": keep}))
+}
+
 /// Apply `f` to the character formatting of every story of the document (Language dialog, "Apply
 /// to the whole document"): text and paragraph marks of the body, headers, footers, notes,
 /// comments, text boxes (all `Document::parts`), table cells, and the glossary's building blocks.

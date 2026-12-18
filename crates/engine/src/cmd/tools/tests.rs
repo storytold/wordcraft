@@ -3661,6 +3661,49 @@ fn language_scope_document_sets_every_story() {
 }
 
 #[test]
+fn cleanup_languages_preserves_allowed_tags_and_text_and_refuses_protection() {
+    let mut s = Session::new(Document::from_text("Keep replace"));
+    s.run("select.text", &json!({"text": "Keep"})).unwrap();
+    s.run("review.language", &json!({"lang": "fr-FR"})).unwrap();
+    s.run("select.text", &json!({"text": "replace"})).unwrap();
+    s.run("review.language", &json!({"lang": "de-DE"})).unwrap();
+    let text = s.doc.plain_text(StoryRef::Body);
+    let result = s.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":["fr-FR"]})).unwrap();
+    assert_eq!(result["changedRuns"], 1);
+    assert_eq!(result["replacedLanguages"][0], "de-DE");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), text);
+    let para = s.doc.para_at(&s.sel.focus).unwrap();
+    let start = para.text.find("Keep").unwrap();
+    let end = para.text.find("replace").unwrap();
+    assert_eq!(para.props_of_char(start).lang.as_deref(), Some("fr-FR"));
+    assert_eq!(para.props_of_char(end).lang.as_deref(), Some("en-US"));
+    s.run("edit.undo", &json!({})).unwrap();
+    let para = s.doc.para_at(&s.sel.focus).unwrap();
+    assert_eq!(para.props_of_char(end).lang.as_deref(), Some("de-DE"));
+    s.doc.settings.protection = Some("readOnly".into());
+    assert!(s.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":[]})).is_err());
+}
+
+#[test]
+fn cleanup_languages_cleans_parts_channels_and_style_tags() {
+    let mut s = multi_story_doc();
+    let part = *s.doc.parts.keys().next().unwrap();
+    let p = s.doc.para_mut(StoryRef::Part(part), &vec![0]).unwrap();
+    p.runs[0].props.lang_bidi = Some("ar-SA".into());
+    p.runs[0].props.lang_ea = Some("ja-JP".into());
+    let styles = Arc::make_mut(&mut s.doc.styles);
+    styles.styles[0].chr.lang = Some("it-IT".into());
+    let marker_before = s.doc.parts[&part].blocks[0].as_para().unwrap().runs[0].props.clone();
+    let result = s.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":[]})).unwrap();
+    assert_eq!(result["replacedLanguages"].as_array().unwrap().len(), 4);
+    let run = &s.doc.parts[&part].blocks[0].as_para().unwrap().runs[0].props;
+    assert_eq!(run.lang_bidi.as_deref(), Some("en-US"));
+    assert_eq!(run.lang_ea.as_deref(), Some("en-US"));
+    assert_ne!(run, &marker_before);
+    assert_eq!(s.doc.styles.styles[0].chr.lang.as_deref(), Some("en-US"));
+}
+
+#[test]
 fn language_scope_document_no_proof_and_pending() {
     let mut s = multi_story_doc();
     s.run("review.language", &json!({"noProof": true, "scope": "document"})).unwrap();
