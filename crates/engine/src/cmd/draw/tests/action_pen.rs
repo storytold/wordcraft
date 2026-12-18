@@ -272,29 +272,141 @@ fn a_stroke_drawn_out_and_back_over_text_deletes_what_it_crosses() {
     gesture_deletes(pts, " beta gamma", "out-and-back");
 }
 
+/// One paragraph typed with a manual line break (not separate paragraphs).
+fn one_paragraph(text: &str) -> Session {
+    let mut s = Session::new(Document::new());
+    s.run("text.insert", &json!({"text": text})).unwrap();
+    s
+}
+
+/// A noncrossing curve from the last character of the first row to the first character of the
+/// second row, through the blank strip between the rows' glyphs: it touches both words without
+/// crossing any glyph.
+fn curve_between_rows(map: &PageText, second_ch: char) -> Vec<[f32; 2]> {
+    let (row0, row1) = (&map.rows[0], &map.rows[1]);
+    let a = row0.cells.iter().rev().find(|c| c.ch.is_alphanumeric()).expect("the first row's last character");
+    let b = row1.cells.iter().find(|c| c.ch == second_ch).expect("the second row's target character");
+    let h0 = (row0.bottom - row0.top).max(1.0);
+    let h1 = (row1.bottom - row1.top).max(1.0);
+    // Just inside each row's band (so `hit` picks that row) and in the outer quarter the
+    // cross-out inset ignores (so the curve touches the words without crossing their glyphs).
+    let start = [a.rect.right() - 0.5, row0.bottom - 0.1 * h0];
+    let end = [b.rect.x + 0.5, row1.top + 0.1 * h1];
+    (0..=20)
+        .map(|i| {
+            let t = i as f32 / 20.0;
+            let bulge = (t * std::f32::consts::PI).sin();
+            [start[0] + (end[0] - start[0]) * t - bulge * 24.0, start[1] + (end[1] - start[1]) * t]
+        })
+        .collect()
+}
+
 /// A join curve from a word on one row of a paragraph to a word on a later row must not delete
 /// the non-whitespace text between them.
 #[test]
 fn a_join_across_rows_keeps_the_text_between_the_words() {
-    let mut s = session("alpha \nxy gamma");
+    let mut s = one_paragraph("alpha \nxy gamma");
     let map = text_map(&mut s);
     assert_eq!(map.rows.len(), 2, "one paragraph on two rows");
-    let (row0, row1) = (&map.rows[0], &map.rows[1]);
-    let a = row0.cells.iter().rev().find(|c| c.ch.is_alphanumeric()).expect("alpha's last character");
-    let g = row1.cells.iter().find(|c| c.ch == 'g').expect("gamma's first character");
-    let start = [a.rect.right() - 1.0, row0.bottom];
-    let end = [g.rect.x + 5.0, row1.top - 1.0];
-    let pts: Vec<[f32; 2]> = (0..=20)
-        .map(|i| {
-            let t = i as f32 / 20.0;
-            let bulge = (t * std::f32::consts::PI).sin();
-            [start[0] + (end[0] - start[0]) * t - bulge * 24.0, start[1] + (end[1] - start[1]) * t + bulge * 3.0]
-        })
-        .collect();
+    assert_eq!(map.rows[0].path, map.rows[1].path, "both rows belong to the same paragraph");
+    let pts = curve_between_rows(&map, 'g');
     let before = s.doc.plain_text(StoryRef::Body);
     let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
     assert_eq!(out["gesture"], json!("ink"), "an ambiguous join stays ink: {out}");
     assert_eq!(s.doc.plain_text(StoryRef::Body), before, "xy is not deleted");
+}
+
+/// A join curve across a manual line break within one paragraph still joins the two words: the
+/// break itself is mapped as whitespace so the gap is covered.
+#[test]
+fn a_join_across_a_manual_line_break_joins_the_words() {
+    let mut s = one_paragraph("alpha \ngamma");
+    let map = text_map(&mut s);
+    assert_eq!(map.rows.len(), 2, "one paragraph on two rows");
+    assert_eq!(map.rows[0].path, map.rows[1].path, "both rows belong to the same paragraph");
+    let pts = curve_between_rows(&map, 'g');
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("join"), "{out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "alphagamma", "the space and the manual break between the words go");
+}
+
+/// A cross-out spanning visible characters around hidden text stays ink: the hidden characters
+/// are zero-width non-space markers in the map, so an untouched one must refuse the deletion.
+#[test]
+fn a_cross_out_over_hidden_text_stays_ink() {
+    let mut s = one_paragraph("AXYB");
+    s.sel = crate::Selection { anchor: Pos::body(0, 1), focus: Pos::body(0, 3) };
+    s.run("format.hidden", &json!({"value": true})).unwrap();
+    let map = text_map(&mut s);
+    let row = map.rows.first().expect("the line");
+    let a = row.cells.iter().find(|c| c.ch == 'A').expect("the visible A is mapped");
+    let b = row.cells.iter().find(|c| c.ch == 'B').expect("the visible B is mapped");
+    assert!(row.cells.iter().any(|c| c.ch == 'X' && c.rect.w == 0.0), "hidden text is a zero-width marker in the map");
+    let y = a.rect.y + a.rect.h / 2.0;
+    let pts = across(a.rect.x - 1.0, b.rect.right() + 1.0, y);
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("ink"), "hidden text between crossed characters is not deleted: {out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "AXYB");
+}
+
+/// A cross-out confined to an RTL run uses glyph extents, not logical carets, so it does not
+/// reach the Latin character whose caret sits at the direction boundary.
+#[test]
+fn a_cross_out_over_a_hebrew_run_keeps_the_latin_text_before_it() {
+    let mut s = one_paragraph("abגד");
+    let map = text_map(&mut s);
+    let row = map.rows.first().expect("the line");
+    let hebrew: Vec<_> = row.cells.iter().filter(|c| c.ch == 'ג' || c.ch == 'ד').collect();
+    assert_eq!(hebrew.len(), 2, "the two Hebrew characters are mapped");
+    let left = hebrew.iter().map(|c| c.rect.x).fold(f32::INFINITY, f32::min);
+    let right = hebrew.iter().map(|c| c.rect.right()).fold(f32::NEG_INFINITY, f32::max);
+    let y = hebrew[0].rect.y + hebrew[0].rect.h / 2.0;
+    let pts = across(left, right, y);
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("delete"), "{out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "ab", "only the Hebrew run goes: {out}");
+}
+
+/// A long unrecognised stroke is stored as ink with its endpoint kept: the command accepts
+/// more points than an ink stroke stores, so the fallback resamples rather than dropping the tail.
+#[test]
+fn a_long_ink_stroke_keeps_its_last_point() {
+    let mut s = session("alpha beta");
+    let mut pts: Vec<[f32; 2]> = (0..5000).map(|i| [100.0 + i as f32 * 0.002, 400.0]).collect();
+    pts.push([400.0, 500.0]);
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("ink"), "{out}");
+    let objs = super::ink(&s);
+    let [InlineObject::Shape { w, h, .. }] = objs.as_slice() else { panic!("one ink stroke: {objs:?}") };
+    assert!(*w > 200.0 && *h > 70.0, "the stored stroke reaches its endpoint: {w}x{h}");
+}
+
+/// An Action Pen stroke is not queued for Repeat/F4 or recorded into a macro, and a macro never
+/// replays a raw stroke: its page points belong to the layout it was drawn on.
+#[test]
+fn an_action_pen_stroke_is_not_repeated_or_replayed_by_macros() {
+    let mut s = Session::new(Document::from_text("alpha beta gamma"));
+    let c = cells(&text_map(&mut s));
+    let y = c[0].y + c[0].h / 2.0;
+    let pts = across(c[0].x - 2.0, c[4].right() + 2.0, y);
+    s.run("tools.recordMacro", &json!({"name": "m"})).unwrap();
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("delete"), "{out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), " beta gamma");
+    assert!(s.last_command.is_none(), "the stroke is not queued for Repeat/F4");
+    s.run("tools.recordMacro", &json!({})).unwrap();
+    let macros = s.run("tools.macros", &json!({})).unwrap();
+    assert!(macros["m"].as_array().is_some_and(|steps| steps.is_empty()), "the stroke is not recorded: {macros}");
+    assert!(s.run("edit.repeat", &json!({})).is_err(), "nothing to repeat after the stroke");
+    let mut t = Session::new(Document::from_text("alpha beta gamma"));
+    let c = cells(&text_map(&mut t));
+    let y = c[0].y + c[0].h / 2.0;
+    let pts = across(c[0].x - 2.0, c[4].right() + 2.0, y);
+    t.run("tools.macros", &json!({"define": {"name": "raw", "steps": [{"command": "draw.actionPenStroke", "params": {"page": 0, "points": pts}}]}}))
+        .unwrap();
+    t.run("tools.macros", &json!({"run": "raw"})).unwrap();
+    assert_eq!(t.doc.plain_text(StoryRef::Body), "alpha beta gamma", "a macro does not replay a raw stroke");
+    assert!(super::ink(&t).is_empty(), "and the skipped stroke leaves no ink");
 }
 
 /// A backwards L over a content control follows Enter's rules: a one-line text control takes

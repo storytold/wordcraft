@@ -15,6 +15,7 @@
 //! `text` parameter), which is what the app's keyboard and IME already use.
 
 use serde_json::{Value, json};
+use wordcraft_doc::freeform::MAX_POINTS;
 use wordcraft_doc::{Path, Pos, StoryRef};
 use wordcraft_geom::Rect;
 use wordcraft_layout::DocLayout;
@@ -235,17 +236,20 @@ impl PageText {
         row.pos_at(x)
     }
 
-    /// The line holding `pos` (the last line of its paragraph at or past its end).
+    /// The line holding `pos` (the last line of its paragraph at or past its end). A position at
+    /// a row boundary belongs to the later row, as at a wrap point (a manual break's cell ends
+    /// at the next row's first offset).
     fn row_at(&self, pos: &Pos) -> Option<&RowBox> {
+        let mut found: Option<&RowBox> = None;
         let mut last: Option<&RowBox> = None;
         for row in self.rows.iter().filter(|r| r.story == pos.story && r.path == pos.path) {
             let (Some(a), Some(b)) = (row.start_off(), row.end_off()) else { continue };
-            if pos.off >= a && pos.off <= b {
-                return Some(row);
+            if pos.off >= a && pos.off <= b && found.is_none_or(|f| f.start_off().is_some_and(|fa| a > fa)) {
+                found = Some(row);
             }
             last = Some(row);
         }
-        last
+        found.or(last)
     }
 
     /// Whether `pos` sits between words: at, before or after a space or a line's edge.
@@ -707,8 +711,18 @@ fn join_gap(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
     Some((a, b))
 }
 
+/// What the stroke crosses: no character at all, a rejected hit range, or a safe range to delete.
+enum Crossed {
+    /// The stroke crosses no character: it may be a join.
+    None,
+    /// The stroke hit characters but the range cannot be deleted safely: the stroke stays ink.
+    Rejected,
+    /// The contiguous range the stroke crosses.
+    Range(Pos, Pos),
+}
+
 /// The range of characters the stroke crosses: from the first crossed character to the last.
-fn crossed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
+fn crossed(p: &[[f32; 2]], text: &PageText) -> Crossed {
     let mut hits: Vec<(Pos, usize)> = Vec::new();
     for row in &text.rows {
         for c in &row.cells {
@@ -724,14 +738,14 @@ fn crossed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
         }
     }
     hits.sort_by(|a, b| a.0.cmp(&b.0));
-    let first = hits.first()?.0.clone();
-    let last = hits.last()?;
+    let Some(first) = hits.first().map(|(p, _)| p.clone()) else { return Crossed::None };
+    let Some(last) = hits.last() else { return Crossed::None };
     // The returned range deletes every character between the first and last crossed ones, so
     // all of it must come from the map. The map can be band-limited, capped or leave out turned
     // lines; a range spanning omitted text would delete characters the stroke never crossed.
     // Require one paragraph whose mapped cells contiguously cover the whole range.
     if first.story != last.0.story || first.path != last.0.path {
-        return None;
+        return Crossed::Rejected;
     }
     let (from, to) = (first.off, last.1);
     let mut covered: Vec<(usize, usize)> = Vec::new();
@@ -744,7 +758,7 @@ fn crossed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
                 continue;
             }
             if c.pos.off < from || c.end > to {
-                return None;
+                return Crossed::Rejected;
             }
             covered.push((c.pos.off, c.end));
         }
@@ -753,26 +767,28 @@ fn crossed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
     let mut cursor = from;
     for (start, end) in covered {
         if start > cursor {
-            return None;
+            return Crossed::Rejected;
         }
         cursor = cursor.max(end);
     }
     if cursor != to {
-        return None;
+        return Crossed::Rejected;
     }
-    // Don't turn separated marks into one deletion spanning untouched characters.
+    // Don't turn separated marks into one deletion spanning untouched characters. Whitespace
+    // stays deletable between crossed characters, but an untouched hidden character (mapped as
+    // a zero-width non-space) or any other zero-width object is not.
     for row in &text.rows {
         for c in &row.cells {
-            if c.ch.is_whitespace() || c.rect.w <= 0.0 {
+            if c.ch.is_whitespace() {
                 continue;
             }
             if c.pos >= first && c.pos < last.0 && !hits.iter().any(|(p, end)| *p == c.pos && *end == c.end) {
-                return None;
+                return Crossed::Rejected;
             }
         }
     }
     let (a, b) = (first, Pos { off: last.1, ..last.0.clone() });
-    (a < b).then_some((a, b))
+    if a < b { Crossed::Range(a, b) } else { Crossed::Rejected }
 }
 
 /// The gesture `points` makes on the page's text, if it makes one.
@@ -808,16 +824,21 @@ pub fn classify(points: &[[f32; 2]], text: &PageText) -> Option<Gesture> {
         return Some(Gesture::Split { at });
     }
     // Characters the stroke crosses: a join's curve passes between its words, over none of them.
-    let cross = crossed(&p, text);
-    // A curve touching two words joins them.
-    if cross.is_none()
-        && curved(&p)
-        && let Some((a, b)) = join_gap(&p, text)
-    {
-        return Some(Gesture::Join { a, b });
+    // A hit range that was rejected for an unsafe deletion is not zero hits: the stroke stays
+    // ink instead of falling through to a join that would delete the space between words.
+    match crossed(&p, text) {
+        Crossed::Rejected => None,
+        Crossed::Range(a, b) => Some(Gesture::Delete { a, b }),
+        Crossed::None => {
+            if curved(&p)
+                && let Some((a, b)) = join_gap(&p, text)
+            {
+                Some(Gesture::Join { a, b })
+            } else {
+                None
+            }
+        }
     }
-    // Anything else through text crosses the characters out.
-    cross.map(|(a, b)| Gesture::Delete { a, b })
 }
 
 /// The text map of `page` as it is laid out: every body line's characters, their boxes and their
@@ -861,8 +882,18 @@ fn page_text_in(s: &Session, layout: &DocLayout, page: usize, band: Option<(f32,
             }
             let Some(seg) = para.text.get(*off..*next) else { continue };
             let Some(ch) = seg.chars().next() else { continue };
-            let (left, right) = (x.min(*nx), x.max(*nx));
-            let rect = Rect::new(line.x + left, line.top, right - left, (line.bottom - line.top).max(1.0));
+            // The hit box is the visual extent of the character's clusters, not the two caret
+            // positions: at a direction change the next logical caret can sit at the far edge of
+            // the facing run and make this character overlap it. Caret coordinates stay separate
+            // for point gestures.
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for (a, b) in line.para.x_spans(line.li, *off, *next) {
+                lo = lo.min(a.min(b));
+                hi = hi.max(a.max(b));
+            }
+            let (left, right) = if lo <= hi { (lo, hi) } else { (x.min(*nx), x.max(*nx)) };
+            let rect = Rect::new(line.x + left, line.top, (right - left).max(0.0), (line.bottom - line.top).max(1.0));
             row.cells.push(CharBox {
                 pos: Pos { story: line.story, path: line.path.clone(), off: *off },
                 end: *next,
@@ -906,6 +937,37 @@ fn page_text_in(s: &Session, layout: &DocLayout, page: usize, band: Option<(f32,
                 });
                 cells += 1;
             }
+        }
+        // A line ending in a manual line, page or column break also has no caret stop after the
+        // break character (`line_offsets` leaves the line end off), so map the break itself as a
+        // cell: a join or deletion gap spanning two rows of the paragraph is then covered.
+        if row.cells.len() < MAX_ROW_CELLS
+            && cells < MAX_CELLS
+            && let Some(placed_line) = line.para.lines.get(line.li)
+            && matches!(
+                placed_line.end,
+                wordcraft_layout::LineEnd::LineBreak | wordcraft_layout::LineEnd::PageBreak | wordcraft_layout::LineEnd::ColumnBreak
+            )
+            && placed_line.c1 > placed_line.c0
+            && let Some(last_idx) = placed_line.c1.checked_sub(1)
+            && let Some(last_cluster) = line.para.clusters.get(last_idx)
+            && let Some(gstart) = carets.last().map(|(off, _)| *off)
+            && last_cluster.end > gstart
+            && let Some(seg) = para.text.get(gstart..last_cluster.end)
+            && let Some(ch) = seg.chars().next()
+            && !row.cells.iter().any(|c| c.pos.off == gstart)
+        {
+            let x = line.para.x_of(line.li, gstart).map(|x| x + line.x).unwrap_or(line.right);
+            let right = line.para.x_of(line.li, last_cluster.end).map(|x| x + line.x).unwrap_or(x);
+            row.cells.push(CharBox {
+                pos: Pos { story: line.story, path: line.path.clone(), off: gstart },
+                end: last_cluster.end,
+                rect: Rect::new(x.min(right), line.top, (right - x).abs(), (line.bottom - line.top).max(1.0)),
+                start_x: x,
+                end_x: right,
+                ch,
+            });
+            cells += 1;
         }
         if !row.cells.is_empty() {
             text.rows.push(row);
@@ -962,7 +1024,16 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
     let text = text_for_stroke(s, &layout, page, &pts);
     let Some(gesture) = classify(&pts, &text) else {
         // Unrecognised (or too small): it stays ink. One undo step with the rest of the stroke.
-        let mut out = super::stroke_ink_only(s, v)?;
+        // The command accepts more points than an ink stroke stores, so resample a long stroke
+        // down to the ink limit with its endpoint kept; a stroke within the limit passes as is.
+        let mut ink = v.clone();
+        if pts.len() > MAX_POINTS
+            && let Some(o) = ink.as_object_mut()
+        {
+            let stored: Vec<Value> = sample(&pts, MAX_POINTS).into_iter().map(|[x, y]| json!([x, y])).collect();
+            o.insert("points".into(), Value::Array(stored));
+        }
+        let mut out = super::stroke_ink_only(s, &ink)?;
         if let Some(o) = out.as_object_mut() {
             o.insert("gesture".into(), Value::from("ink"));
         }
@@ -1235,12 +1306,22 @@ mod tests {
         }
         let mut stroke = across(100.0, 150.0, 106.0);
         stroke.extend(across(150.0, 100.0, 126.0));
-        assert!(crossed(&stroke, &text).is_none(), "text 5..12 is not in the map and must not be deleted");
+        assert!(matches!(crossed(&stroke, &text), Crossed::Rejected), "text 5..12 is not in the map and must not be deleted");
         // The same two rows with contiguous offsets cover the range: the cross-out deletes it.
         for c in &mut text.rows[1].cells {
             c.pos.off -= 7;
             c.end -= 7;
         }
-        assert!(matches!(crossed(&stroke, &text), Some((a, b)) if a.off == 0 && b.off == 9));
+        assert!(matches!(crossed(&stroke, &text), Crossed::Range(a, b) if a.off == 0 && b.off == 9));
+    }
+
+    #[test]
+    fn a_rejected_cross_out_does_not_fall_through_to_a_join() {
+        // A curve crossing the first "a" and the "b" of "alpha beta" hits two separated
+        // letters. The deletion range is rejected (the letters between are untouched), and
+        // the rejected stroke must stay ink rather than be re-read as a join deleting the gap.
+        let text = page(&["alpha beta"]);
+        let stroke = vec![[105.0, 106.0], [135.0, 135.0], [165.0, 106.0]];
+        assert_eq!(classify(&stroke, &text).map(|g| g.name()), None, "the ambiguous stroke stays ink");
     }
 }
