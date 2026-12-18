@@ -37,6 +37,9 @@ pub(crate) struct Ctx<'a> {
     pub(crate) chains: textbox::Chains,
     /// The current section's document grid (body text only: none for headers and footers).
     pub(crate) grid: para::Grid,
+    /// Body text only: the room from the text column's right edge to the paper's edge
+    /// ([`para::ParaEnv::page_room`]); `None` in tables, headers and footers.
+    pub(crate) page_room: Option<f32>,
     /// Whether tracked deletions are left out in the story being laid out
     /// ([`LayoutOptions::hides_deleted`]): the body's, or the story of the [`layout_box`] at work.
     pub(crate) hide_deleted: HideDeleted,
@@ -225,6 +228,7 @@ impl Ctx<'_> {
             eq_number: 0,
             read_line_spacing: None,
             grid: para::Grid::default(),
+            page_room: None,
             fit_objects: false,
             fitted: &[],
         };
@@ -410,6 +414,7 @@ impl Ctx<'_> {
             eq: if eq_here > 0 { eq_number } else { 0 },
             read_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing.map(f32::to_bits) } else { None },
             grid: self.grid.key(),
+            page_room: self.page_room.map(f32::to_bits),
             fit: self.boxes.inside(),
             fitted: if fitted.is_empty() { 0 } else { hash_of(&format!("{fitted:?}")) },
             hide_deleted: self.hide_deleted,
@@ -452,6 +457,7 @@ impl Ctx<'_> {
             eq_number,
             read_line_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing } else { None },
             grid: self.grid,
+            page_room: self.page_room,
             fit_objects: self.boxes.inside(),
             fitted,
         }
@@ -520,6 +526,7 @@ mod tests {
             boxes: Default::default(),
             chains: Default::default(),
             grid: Default::default(),
+            page_room: None,
             hide_deleted: opts.hides_deleted(StoryRef::Body),
             uses_totals: false,
             track_totals: false,

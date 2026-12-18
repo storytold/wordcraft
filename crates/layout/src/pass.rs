@@ -106,6 +106,7 @@ fn new_ctx<'a>(
         boxes: wordcraft_doc::BoxBudget::default(),
         chains: Default::default(),
         grid: para::Grid::default(),
+        page_room: None,
         uses_totals: false,
         track_totals: true,
         pct_base: None,
@@ -291,6 +292,7 @@ fn begin_section_state<'p>(
 ) {
     let doc = ctx.doc;
     ctx.grid = para::Grid::default();
+    ctx.page_room = None;
     pb.sect = sect;
     pb.page_format = page_format;
     ctx.fields.page_format = page_format;
@@ -306,6 +308,9 @@ fn begin_section_state<'p>(
 /// The section's own grid and line numbering, once its header and footer room is known.
 fn apply_section_grid(ctx: &mut Ctx, pb: &mut PageBuilder<'_>, sect: &SectionProps) {
     ctx.grid = para::Grid::of(ctx.doc, sect);
+    // The smaller side margin: with mirrored margins the right one changes from page to page.
+    let side = if ctx.doc.settings.mirror_margins { sect.margin_left.min(sect.margin_right) } else { sect.margin_right };
+    ctx.page_room = Some(side);
     if sect.line_numbers.as_ref().is_some_and(|l| l.restart == wordcraft_doc::section::LineNumberRestart::Section) {
         pb.line_no = 0;
     }
@@ -608,6 +613,7 @@ pub(crate) fn layout_pass(
         fit_web_page(&mut pages);
     }
     ctx.grid = para::Grid::default();
+    ctx.page_room = None;
     if !mode.reflow
         && may_rewrap
         && let Some(found) = uncovered_floats(&mut ctx, early)

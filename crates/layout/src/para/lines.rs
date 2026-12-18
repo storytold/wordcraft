@@ -27,6 +27,12 @@ struct Breaker<'e> {
     /// Word 2013+ (compatibility mode 15) fits more text on a justified line by shrinking its
     /// spaces (`space_room`); never on lines with tabs.
     shrink_spaces: bool,
+    /// Word 2013+ ends the text after a right or centre stop past the right margin at the right
+    /// indent ([`Scan::tab`]).
+    clamp_far_tabs: bool,
+    /// The paper's right edge, from the column's left edge, for body text: no right or decimal
+    /// stop goes past it ([`Scan::tab`]). `None` in tables, frames, headers and footers.
+    page_edge: Option<f32>,
     /// Word 2003's indent rules (`w:doNotSuppressIndentation`) before Word 2013's layout, for an
     /// unnumbered paragraph: a row starts right after a floating object before the indent.
     tight_indent: bool,
@@ -193,6 +199,8 @@ impl<'e> Breaker<'e> {
             hanging_at: if rp.indent_first < 0.0 { Some(rp.indent_left) } else { None },
             tab_origin: if settings.odf.is_some_and(|o| o.tabs_from_indent) { rp.indent_left } else { 0.0 },
             shrink_spaces: rp.align == Align::Justify && settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT,
+            clamp_far_tabs: settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT,
+            page_edge: env.page_room.map(|r| width + r.max(0.0)),
             tight_indent: settings.do_not_suppress_indentation
                 && settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT
                 && level.is_none()
@@ -823,12 +831,22 @@ impl Scan {
         let rp = &bk.rp;
         let ptab = pl.ptabs.iter().find(|t| t.0 == j).map(|&(_, a, b, l)| ptab_stop(a, b, l, bk.width, (rp.indent_left, rp.indent_right)));
         let mut stop = ptab.unwrap_or_else(|| next_tab(self.x, &rp.tabs, bk.default_tab, bk.hanging_at, bk.tab_origin));
-        // A right or decimal stop past the right margin ends its text at the margin instead of
-        // past it: a template's 8.5-inch stop on a narrower page ran off the page (#6447). Not the
-        // right indent: Word ends a TOC number at a stop between the indent and the margin (#4613).
-        // Not a centre stop: centred on the margin, half its text would still be past it.
-        if ptab.is_none() && matches!(stop.align, TabAlign::Right | TabAlign::Decimal) {
-            stop.pos = stop.pos.min(bk.width);
+        // A stop between the right indent and the margin stays where it is (#4613).
+        if ptab.is_none() && stop.pos > bk.width + 0.01 {
+            if bk.clamp_far_tabs && matches!(stop.align, TabAlign::Right | TabAlign::Center) {
+                // Past the margin, Word 2013+ ends the text at the right indent, as a right tab,
+                // with the leader.
+                stop = TabStop { pos: self.right_edge, align: TabAlign::Right, leader: stop.leader };
+            } else if let Some(edge) = bk.page_edge.map(|e| e.max(bk.base_right))
+                && stop.pos > edge
+                && matches!(stop.align, TabAlign::Right | TabAlign::Decimal)
+            {
+                // Word 2010 keeps such a stop in the margin. Past the paper's edge (a template's
+                // 8.5-inch stop on A4, #6447) the text ends at the edge, or at a right indent
+                // further out, as a right tab so a decimal's fraction stays on the page too. Our
+                // choice: not checked against Word.
+                stop = TabStop { pos: edge, align: TabAlign::Right, leader: stop.leader };
+            }
         }
         // A positional tab whose place the text has passed goes there on the next line
         // (ECMA-376 §17.3.3.23); a line with nothing but markers on it is empty.
