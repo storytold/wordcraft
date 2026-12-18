@@ -1,4 +1,6 @@
 use super::doc_state::{CellRange, EDIT_MARKS, Selection};
+use wordcraft_doc::edit::Fragment;
+
 use super::{CharProps, Document, PartKind, Path, Pos, Session, StoryRef, ViewMode, untitled_name};
 
 impl Session {
@@ -389,24 +391,24 @@ impl Session {
 
     /// Selected plain text.
     pub fn selected_text(&self) -> String {
+        self.selected_as(Fragment::plain_text)
+    }
+
+    /// The selection as a copy puts it on the clipboard ([`Fragment::clipboard_text`]): a manual line
+    /// break is a vertical tab, and symbol-font characters (Wingdings…) become their Unicode
+    /// equivalents, as `edit.copy` writes it (#3383).
+    pub fn selected_clipboard_text(&self) -> String {
+        self.selected_as(Fragment::clipboard_text)
+    }
+
+    fn selected_as(&self, text: fn(&Fragment) -> String) -> String {
         // A column block or whole cells that aren't one run of the text: each piece's own text,
         // a line each, so the status bar and Word Count count those cells only.
         if let Some(segs) = self.column_segments() {
-            return segs.iter().map(|(a, b)| self.doc.copy_range(a.min(b), a.max(b)).plain_text()).collect::<Vec<_>>().join("\n");
+            return segs.iter().map(|(a, b)| text(&self.doc.copy_range(a.min(b), a.max(b)))).collect::<Vec<_>>().join("\n");
         }
         let (a, b) = self.sel.ordered();
-        self.doc.copy_range(&a, &b).plain_text()
-    }
-
-    /// The selected text as a copy puts it on the clipboard: [`Session::selected_text`]'s pieces
-    /// with symbol-font characters (Wingdings…) as their Unicode equivalents
-    /// ([`wordcraft_doc::Fragment::clipboard_text`]).
-    pub fn selected_clipboard_text(&self) -> String {
-        if let Some(segs) = self.column_segments() {
-            return segs.iter().map(|(a, b)| self.doc.copy_range(a.min(b), a.max(b)).clipboard_text()).collect::<Vec<_>>().join("\n");
-        }
-        let (a, b) = self.sel.ordered();
-        self.doc.copy_range(&a, &b).clipboard_text()
+        text(&self.doc.copy_range(&a, &b))
     }
 }
 

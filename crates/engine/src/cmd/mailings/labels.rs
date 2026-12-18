@@ -37,7 +37,8 @@ const MAX_LABEL_TEXT: usize = 2_000;
 fn label_text(v: &Value, key: &str) -> Result<Option<String>, CmdError> {
     match p::str(v, key) {
         Some(t) if t.chars().count() > MAX_LABEL_TEXT => Err(CmdError::Params(format!("`{key}` is longer than {MAX_LABEL_TEXT} characters"))),
-        t => Ok(t.map(str::to_string)),
+        // A copied manual line break is a line of the address (#3383).
+        t => Ok(t.map(p::line_feeds)),
     }
 }
 

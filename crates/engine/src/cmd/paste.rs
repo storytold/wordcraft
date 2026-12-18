@@ -44,11 +44,14 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// Clipboard text from the params (system clipboard), else WordCraft's own copy.
-fn clip_text(s: &Session, v: &Value) -> Option<String> {
+/// Clipboard text from the params (system clipboard), else WordCraft's own copy. The browser's text
+/// of this window's own copy has a line feed for a manual line break; it is the copy's own text
+/// then, so Keep Text Only keeps the line breaks (#3383).
+pub(super) fn clip_text(s: &Session, v: &Value) -> Option<String> {
     match p::str(v, "text") {
+        Some(_) if matches_session_clipboard(s, v) => s.clipboard.as_ref().map(Fragment::clipboard_text),
         Some(t) => Some(t.replace("\r\n", "\n")),
-        None => s.clipboard.as_ref().map(Fragment::plain_text),
+        None => s.clipboard.as_ref().map(Fragment::clipboard_text),
     }
 }
 
@@ -105,8 +108,12 @@ pub(crate) fn matches_session_clipboard(s: &Session, v: &Value) -> bool {
 
     owns_clipboard(v)
         && s.clipboard.as_ref().is_some_and(|f| {
-            text.as_ref().is_none_or(|t| f.clipboard_text() == *t || (t.is_empty() && has_rich))
-                && html_matches
+            text.as_ref().is_none_or(|t| {
+                let own = f.clipboard_text();
+                // The web app's clipboard holds a line feed for the vertical tab of a manual line break, and
+                // Paste Special and Keep Text Only hand the engine the browser's text as it is (#3383).
+                own == *t || own.replace('\u{B}', "\n") == *t || (t.is_empty() && has_rich)
+            }) && html_matches
                 && rtf_matches
                 && (text.is_some() || has_rich || (html.is_none() && rtf.is_none()))
         })

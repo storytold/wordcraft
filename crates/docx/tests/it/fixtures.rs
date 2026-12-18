@@ -456,7 +456,7 @@ fn symbol_font_text_reads_as_unicode_and_round_trips_unchanged() {
     assert_eq!(p[0].plain_text(), "Done \u{F0FC}J\u{F061}\u{F061}");
     // …read (copied, exported as text) as the symbols shown.
     assert_eq!(p[0].shown_text(), "Done \u{2713}\u{263A}\u{3B1}\u{2714}");
-    assert_eq!(d.shown_text(wordcraft_doc::StoryRef::Body), "Done \u{2713}\u{263A}\u{3B1}\u{2714}");
+    assert_eq!(d.clipboard_text(wordcraft_doc::StoryRef::Body), "Done \u{2713}\u{263A}\u{3B1}\u{2714}");
     // A round trip keeps the original characters and fonts.
     let again = wordcraft_docx::read(&wordcraft_docx::write(&d).unwrap()).unwrap();
     let q = paras(&again);
@@ -483,7 +483,7 @@ fn a_sym_character_keeps_its_symbol_font_when_the_text_font_changes() {
     assert_eq!(p.plain_text(), "a\u{F0FC}b", "the stored character is unchanged");
     assert_eq!(p.props_of_char(1).font.as_deref(), Some("Times New Roman"), "the run font did change");
     assert_eq!(p.shown_text(), "a\u{2713}b");
-    assert_eq!(d.shown_text(wordcraft_doc::StoryRef::Body), "a\u{2713}b");
+    assert_eq!(d.clipboard_text(wordcraft_doc::StoryRef::Body), "a\u{2713}b");
     // Written back as a `w:sym` in its symbol font, so Word shows the symbol too.
     let bytes = wordcraft_docx::write(&d).unwrap();
     assert_eq!(sym_elements(&bytes), vec![r#"<w:sym w:font="Wingdings" w:char="F0FC"/>"#.to_string()]);
@@ -517,7 +517,7 @@ fn hostile_sym_fonts_never_panic() {
         let len = paras(&d)[0].text.len();
         let f = font.to_string();
         d.format_range(&wordcraft_doc::Pos::body(0, 0), &wordcraft_doc::Pos::body(0, len), &|c| c.sym_font = Some(f.clone())).unwrap();
-        let _ = d.shown_text(wordcraft_doc::StoryRef::Body);
+        let _ = d.clipboard_text(wordcraft_doc::StoryRef::Body);
         let bytes = wordcraft_docx::write(&d).unwrap();
         let _ = wordcraft_docx::read(&bytes).unwrap();
     }
