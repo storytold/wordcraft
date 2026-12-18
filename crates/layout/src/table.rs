@@ -61,6 +61,9 @@ pub struct MergeEdges {
     pub(crate) reach: f32,
     /// The cells' background pictures, to lay them out again over a cell that grows where the row opens a page.
     pub(crate) pictures: Vec<CellBackground>,
+    /// The cells' background pictures are laid out over the row's own area, as where it opens a page
+    /// ([`at_page_top`]): split again, each part has them laid out over its own area ([`split_row`]).
+    pub(crate) by_part: bool,
 }
 
 /// A cell's background picture ([`MergeEdges::pictures`]).
@@ -292,6 +295,7 @@ pub(crate) fn at_page_top(row: &RowLayout) -> Option<RowLayout> {
             exact: row.merge.exact,
             reach: row.merge.reach,
             pictures: row.merge.pictures.clone(),
+            by_part: true,
         },
     })
 }
@@ -2238,20 +2242,25 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
         for (index, (it, &split)) in (c.items.start..).zip(items.iter().zip(splits)) {
             record_split_content_boundary(&c.content, &mut content, index, b.len());
             // A background picture: the part above the cut stays, and the continuation's area
-            // shows the rest of it, from the cut down.
+            // shows the rest of it, from the cut down. Where the row lays its pictures out by part,
+            // each part has the cell's picture laid out over it again.
             if let Placed::Clip { rect, spin, items: pictures } = it
                 && background(it)
             {
                 let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
-                if let Some(rect) = above {
+                let in_part = |r: Rect| picture_in_part(row, rect, pictures, r);
+                if let Some(r) = above {
                     backgrounds.push(a.len());
-                    a.push(Placed::Clip { rect, spin: *spin, items: pictures.clone() });
+                    a.push(Placed::Clip { rect: r, spin: *spin, items: in_part(r).unwrap_or_else(|| pictures.clone()) });
                 }
                 b.extend(below.map(|r| {
-                    let mut pictures = pictures.clone();
-                    for p in &mut pictures {
-                        p.translate(0.0, r.y - rect.y.max(cut));
-                    }
+                    let pictures = in_part(r).unwrap_or_else(|| {
+                        let mut pictures = pictures.clone();
+                        for p in &mut pictures {
+                            p.translate(0.0, r.y - rect.y.max(cut));
+                        }
+                        pictures
+                    });
                     Placed::Clip { rect: r, spin: *spin, items: pictures }
                 }));
                 continue;
@@ -2374,6 +2383,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 exact: row.merge.exact,
                 reach: row.merge.reach,
                 pictures: row.merge.pictures.clone(),
+                by_part: row.merge.by_part,
             },
         },
         RowLayout {
@@ -2393,9 +2403,24 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 exact: row.merge.exact,
                 reach: row.merge.reach,
                 pictures: row.merge.pictures.clone(),
+                by_part: row.merge.by_part,
             },
         },
     ))
+}
+
+/// The background picture of the cell whose clip `from` holds `images`, laid out again over `to`, the clip's part
+/// where the row is split: as LibreOffice Writer draws a cell split over pages, each part has the whole background
+/// on its own (stretched over the part, tiled from its top, or once where its alignment puts it in the part).
+/// `None` where `row` doesn't lay its pictures out by part ([`MergeEdges::by_part`]) or the cell has no picture
+/// recorded: the part shows its piece of the picture as laid out.
+fn picture_in_part(row: &RowLayout, from: &Rect, images: &[Placed], to: Rect) -> Option<Vec<Placed>> {
+    if !row.merge.by_part {
+        return None;
+    }
+    let background = CellBackground::of(&row.merge.pictures, from, false)?;
+    let (story, path) = images.iter().find_map(|p| if let Placed::Image { story, path, .. } = p { Some((*story, &path.0)) } else { None })?;
+    Some(cell_picture(&background.picture, to, story, path))
 }
 
 /// Horizontal rules of a merge's edge moved to `y`.
