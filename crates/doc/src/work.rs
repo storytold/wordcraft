@@ -8,6 +8,21 @@
 thread_local! {
     /// The steps counted on this thread.
     static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The paragraphs inspected by text box anchor lookups on this thread.
+    static TEXT_BOX_ANCHOR_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn text_box_anchor_visit() {
+    TEXT_BOX_ANCHOR_VISITS.with(|steps| steps.set(steps.get().saturating_add(1)));
+}
+
+/// The number of paragraphs inspected by text box anchor lookups during the action.
+#[cfg(any(test, feature = "test-support"))]
+pub fn count_text_box_anchor_visits(f: impl FnOnce()) -> usize {
+    let before = TEXT_BOX_ANCHOR_VISITS.with(std::cell::Cell::get);
+    f();
+    TEXT_BOX_ANCHOR_VISITS.with(std::cell::Cell::get).saturating_sub(before)
 }
 
 /// Count steps in a walk. Shared by document traversal and callers that measure related work.

@@ -58,6 +58,22 @@ impl WordApp {
         if matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
             crate::dialogs_smart_art::close_typing_run(self);
         }
+        // A refused Word conversion must also leave a pending edit in the comment pane untouched.
+        if matches!(id, "file.save" | "file.saveAs") && self.session.doc.has_radio_controls() {
+            let target = params.get("path").and_then(Value::as_str).map(str::to_owned).or_else(|| {
+                if self.browser_saves() {
+                    Some(self.web_save_name(id))
+                } else {
+                    self.session.path.as_ref().filter(|_| id == "file.save").map(|path| path.to_string_lossy().into_owned())
+                }
+            });
+            if let Some(target) = target
+                && let Err(error) = wordcraft_engine::cmd::file::radio_export_warning(&self.session.doc, &target, &params)
+            {
+                self.status(error.clone());
+                return Err(error);
+            }
+        }
         // Comment text still being typed is written first, so a save or export has it and a
         // close, New or Open counts it as a change (#1348). A draft the document refuses is not
         // part of it: saving and exporting go on without it (the refusal stays on the status
@@ -292,6 +308,7 @@ impl WordApp {
             // `copy` (File › Export, #6131) writes a copy: the document keeps its unsaved changes,
             // its name and its save stamps, as for a PDF.
             let as_copy = self.copy_save(id, &name, &params)?;
+            let radio_warning = wordcraft_engine::cmd::file::radio_export_warning(&self.session.doc, &name, &params)?;
             // A save with a password encrypts this and later saves (`file.save`'s `password`).
             if matches!(id, "file.save" | "file.saveAs")
                 && let Some(pw) = params.get("password").filter(|v| !v.is_null())
@@ -395,8 +412,13 @@ impl WordApp {
                 after_failed: false,
                 written_rev: None,
                 undo_stamp,
+                embedded_file: false,
             });
-            return Ok(json!({"downloaded": name, "bytes": len, "pendingSave": pending}));
+            let mut result = json!({"downloaded": name, "bytes": len, "pendingSave": pending});
+            if let Some(warning) = radio_warning {
+                result["warning"] = json!(warning);
+            }
+            return Ok(result);
         }
         let document = self.session.document_id();
         let body_epoch = self.session.ime_body_epoch();
@@ -975,6 +997,67 @@ impl WordApp {
                 }
                 let lang = i18n::Lang::from_pref(&self.ui.language);
                 json!({"language": self.ui.language, "effective": lang.code(), "available": i18n::Lang::all().map(|l| json!({"code": l.code(), "name": l.name()})).collect::<Vec<_>>()})
+            }
+            // #8823: what a double-click on an embedded object asks. No `answer` opens the question
+            // for the selected object; `answer` (`openWith`, `saveAs` or `cancel`) answers it.
+            "ui.embeddedFile" => {
+                let Some(answer) = s("answer") else {
+                    return Some(match wordcraft_engine::cmd::objects::embedded_file(&self.session) {
+                        Ok(file) => {
+                            let name = file.name.clone();
+                            let open_with = crate::open_with::open_with_refusal(&file).is_none();
+                            dialogs::prompts::open_embedded_file(self, file);
+                            Ok(json!({"pending": "embeddedFile", "name": name, "openWith": open_with}))
+                        }
+                        Err(why) => Err(why.into()),
+                    });
+                };
+                let choice = match answer {
+                    "openWith" => craft::ui::dialog::PromptChoice::Proceed,
+                    "saveAs" => craft::ui::dialog::PromptChoice::Alternate,
+                    "cancel" => craft::ui::dialog::PromptChoice::Cancel,
+                    _ => return Some(Err("`answer` must be openWith, saveAs or cancel".into())),
+                };
+                let Some(id) = dialogs::prompts::pending_embedded_file(self) else {
+                    return Some(Err("no embedded file question is open".into()));
+                };
+                let Some(ctx) = self.ctx.clone() else {
+                    return Some(Err("no window to answer in".into()));
+                };
+                if choice == craft::ui::dialog::PromptChoice::Cancel {
+                    self.dialog_host.cancel_by_id(&ctx, id);
+                } else {
+                    let Some(prompt) = self.dialog_host.get_mut_by_id::<dialogs::host::Keyed<craft::ui::dialog::StandardPrompt>>(id) else {
+                        return Some(Err("no embedded file question is open".into()));
+                    };
+                    let prompt = prompt.inner_mut();
+                    // Open With is refused here, in this request's result, rather than later in the
+                    // status bar: the checks (including an agent's write folders) run while the
+                    // request is still confined to them. The question stays open for saveAs or cancel.
+                    if choice == craft::ui::dialog::PromptChoice::Proceed {
+                        let Some(file) = prompt.tag_as::<wordcraft_engine::cmd::objects::EmbeddedFile>() else {
+                            return Some(Err("no embedded file question is open".into()));
+                        };
+                        if let Some(why) = crate::open_with::open_with_refusal(file) {
+                            return Some(Err(why));
+                        }
+                    }
+                    prompt.set_choice(choice);
+                    self.dialog_host.confirm_by_id(&ctx, id);
+                }
+                json!({"answered": answer})
+            }
+            // #8823: Open With… for the selected embedded object's file, in the system's app chooser.
+            "ui.openEmbeddedWith" => {
+                let file = match wordcraft_engine::cmd::objects::embedded_file(&self.session) {
+                    Ok(file) => file,
+                    Err(why) => return Some(Err(why.into())),
+                };
+                let name = file.name.clone();
+                if let Err(e) = self.open_embedded_with(file) {
+                    return Some(Err(e));
+                }
+                json!({"choosing": true, "name": name})
             }
             "ui.recoveryDiscard" => {
                 if let Some(answer) = s("answer") {

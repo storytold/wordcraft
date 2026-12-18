@@ -139,6 +139,9 @@ pub(crate) struct ConvertArgs {
     /// For pdf or png output: write nothing and fail if a character can't be drawn or a picture is missing
     #[arg(long)]
     pub(crate) strict: bool,
+    /// Write locked radio labels in a Word copy when editable radio groups cannot be preserved.
+    #[arg(long)]
+    pub(crate) flatten_radio_controls: bool,
     /// The kind of .xml file to write
     #[arg(long, value_enum, value_name = "KIND")]
     pub(crate) format: Option<XmlFormat>,
@@ -221,6 +224,9 @@ pub(crate) struct RunArgs {
     /// Print each command's result
     #[arg(long)]
     pub(crate) print: bool,
+    /// For a Word save (.docx, .docm, .dotx, .dotm): write locked radio labels instead of radio groups, which Word files cannot keep editable
+    #[arg(long = "flatten-radio-controls")]
+    pub(crate) flatten_radio_controls: bool,
     /// Who tracked changes and comments are by
     #[arg(long, value_name = "NAME")]
     pub(crate) author: Option<String>,
