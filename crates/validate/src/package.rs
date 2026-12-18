@@ -680,8 +680,8 @@ fn competing_targets(rp: Option<&RelsPart>, matches: impl Fn(&str) -> bool) -> b
 }
 
 /// Select the main document's official glossary target, else the unique glossary-content-typed
-/// part. Multiple fallback candidates or case-colliding targets are ambiguous selection, never a
-/// ZIP-order tie-break.
+/// part. Multiple fallback candidates are ambiguous selection and case-colliding targets are an
+/// unknown selection (`Resolution::Unknown`), never a ZIP-order tie-break.
 fn glossary_part(
     entries: &[Entry],
     ct: &ContentTypes,
@@ -2843,8 +2843,10 @@ fn load_collided_content_types(entries: &[Entry], content_types: &mut ContentTyp
     }
 
     let mut can_merge = entries_complete;
+    let mut twin_incomplete = false;
     let mut parsed: Vec<ContentTypes> = Vec::new();
     let mut remaining_cap = acc.limits.entries;
+    let declaration_cap = remaining_cap;
     let mut guard = ParseGuard::new(acc.limits.events, acc.limits.depth);
     for e in collided_manifest_entries(entries) {
         let Some(text) = e.decoded.as_deref().filter(|_| !e.content_unavailable) else {
@@ -2863,11 +2865,14 @@ fn load_collided_content_types(entries: &[Entry], content_types: &mut ContentTyp
             return;
         }
         if capped {
+            acc.note(format!("a competing [Content_Types].xml declares more than {declaration_cap} entries; later ones were not recorded"));
+            acc.set_incomplete();
             return;
         }
         remaining_cap = remaining_cap.saturating_sub(consumed);
         if twin.incomplete {
             can_merge = false;
+            twin_incomplete = true;
             continue;
         }
         content_types.dup_defaults.extend(std::mem::take(&mut twin.dup_defaults));
@@ -2875,6 +2880,10 @@ fn load_collided_content_types(entries: &[Entry], content_types: &mut ContentTyp
         if can_merge {
             parsed.push(twin);
         }
+    }
+    if twin_incomplete {
+        acc.note("a competing [Content_Types].xml is malformed or incomplete; its declarations were not recorded".to_string());
+        acc.set_incomplete();
     }
     if can_merge && parsed.len() >= 2 {
         merge_collided_content_types(&parsed, content_types);

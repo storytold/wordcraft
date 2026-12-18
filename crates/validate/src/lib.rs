@@ -1352,8 +1352,11 @@ fn collect_single_source_dups(rule: &'static RuleSpec, items: &[(DecimalId, Stri
 /// Retain one `PartFacts` per case-folded `PartId` in deterministic `(name, leading_slashes)`
 /// order for case-colliding parts (independent of ZIP entry order), and base last-wins order for
 /// non-colliding parts. Case-colliding parts have all collections invalidated so no absence
-/// conclusion is ever drawn from one colliding twin; any discarded collided source still runs
-/// per-source definition-duplicate extraction so within-body duplicates are never dropped.
+/// conclusion is ever drawn from one colliding twin. A discarded collided source keeps only its
+/// comment, footnote and endnote definition duplicates (see `collect_source_definition_dups`);
+/// its other within-body duplicates (drawing ids, bookmarks, revisions, paragraph ids) are not
+/// extracted, and the retained definition duplicates are reported by `check_story`, which does
+/// not run when the package roots are ambiguous.
 fn record_part_facts(
     parts: &mut std::collections::BTreeMap<PartId, PartFacts>,
     extra_definition_dups: &mut Vec<DefinitionDup>,
@@ -2783,7 +2786,7 @@ fn owner_document_unreadable(pkg: &Package, owner: &OwnerContext) -> bool {
         rules: "-";
         collections: "lookup.entry_by_name*1";
         scope: "the selected main or glossary document root for one owner";
-        loss: "present document root excluded from scanning by unreadable bytes or text";
+        loss: "present document root excluded from scanning by unreadable bytes or text, or case-colliding with a competing document root";
         fallback: "mark its reference joins skipped; supporting parts retain their existing policy";
         package_loss: "independent";
     }
@@ -3791,7 +3794,7 @@ fn report_dups_values(acc: &mut Acc, values: &[DecimalId], part: &str, what: &st
 fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "COMMENTEX-LINK";
-        collections: "access.into_complete_set*3,access.missing*4,access.prefix*1,field.comment_para_ids*2,field.content_types*1,field.entries*4,type.HashSet*3,type.Observed*3";
+        collections: "access.into_complete_set*3,access.missing*4,access.prefix*1,field.comment_para_ids*2,field.content_types*1,field.entries*3,type.HashSet*3,type.Observed*3";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
         fallback: "suppress only dependent absence directions and report Incomplete; independent owner and prefix findings survive";
@@ -3831,7 +3834,7 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         let mut comments_complete = matches!(comments_source, Resolution::One(_) | Resolution::Absent)
             && !discovery_unavailable(pkg, owner.root())
             && (selected || !descendant_discovery_incomplete(pkg, owner_map, i));
-        for entry in pkg.entries.iter().filter(|e| {
+        for entry in package::diagnostic_entries(pkg).filter(|e| {
             !e.is_dir
                 && if selected {
                     contributes(&e.name)

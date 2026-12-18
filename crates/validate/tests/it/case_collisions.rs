@@ -3,7 +3,6 @@
 //! For fixed package content, reversing or permuting the archive order of ASCII case-colliding
 //! twins (e.g. `word/footnotes.xml` vs `word/Footnotes.xml`) must produce the exact same
 //! verdict, finding multiset `(rule, part, message)`, `checks_run`, and coverage-note outcome.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::common::*;
 use crate::raw_zip::{self, Record};
@@ -18,12 +17,6 @@ fn rel(id: &str, kind: &str, target: &str) -> String {
     format!(r#"<Relationship Id="{id}" Type="{ns}/{kind}" Target="{target}"/>"#)
 }
 
-fn sorted_notes(report: &Report) -> Vec<String> {
-    let mut notes = report.coverage_notes.clone();
-    notes.sort();
-    notes
-}
-
 fn assert_reports_identical(a: &Report, b: &Report, label: &str) {
     assert_eq!(a.verdict, b.verdict, "{label}: verdict depends on ZIP entry order\n  a: {a:?}\n  b: {b:?}");
     assert_eq!(
@@ -32,7 +25,7 @@ fn assert_reports_identical(a: &Report, b: &Report, label: &str) {
         a.findings, b.findings
     );
     assert_eq!(a.checks_run, b.checks_run, "{label}: checks_run depends on ZIP entry order");
-    assert_eq!(sorted_notes(a), sorted_notes(b), "{label}: coverage notes depend on ZIP entry order");
+    assert_eq!(a.coverage_notes, b.coverage_notes, "{label}: coverage notes (content or emission order) depend on ZIP entry order");
 }
 
 fn assert_order_invariant(forward: &Report, reverse: &Report, label: &str) {
@@ -186,6 +179,7 @@ fn issue_8184_footnotes_case_collision_is_entry_order_independent() {
     assert_order_invariant(&forward, &reverse, "footnotes populated vs empty");
     assert!(!forward.findings.iter().any(|f| f.rule == "REF-NOTE"), "REF-NOTE must be skipped for case-colliding footnotes: {forward:?}");
     assert!(!forward.checks_run.contains(&"REF-NOTE"), "REF-NOTE must not be marked fully run when footnotes collide: {:?}", forward.checks_run);
+    assert!(forward.findings.iter().all(|f| f.rule == "PKG-CASE-COLLISION"), "PKG-CASE-COLLISION must be the only finding: {:?}", forward.findings);
 }
 
 /// Sibling `check_owned_ids` kinds: endnotes (`REF-NOTE`) and comments (`ID-COMMENT-REF`) with
@@ -212,6 +206,30 @@ fn endnotes_and_comments_case_collisions_are_entry_order_independent() {
         assert!(!forward.findings.iter().any(|f| f.rule == rule), "{kind}: {rule} must be skipped: {forward:?}");
         assert!(!forward.checks_run.contains(&rule), "{kind}: {rule} must not be in checks_run: {:?}", forward.checks_run);
     }
+}
+
+/// With no selected package root, colliding comments twins each fail the comment-threading
+/// paragraph check. The per-twin coverage notes must be emitted in the same order whatever the
+/// archive order, not merely contain the same set of messages.
+#[test]
+fn colliding_comments_threading_notes_without_root_are_emitted_in_stable_order() {
+    let mut base = Doc::minimal();
+    base.set("_rels/.rels", rels_xml(""));
+    base.set(
+        "[Content_Types].xml",
+        content_types_xml(
+            &[],
+            &[("/word/comments.xml", CT_COMMENTS), ("/word/Comments.xml", CT_COMMENTS), ("/word/commentsExtended.xml", CT_COMMENTS_EXT)],
+        ),
+    );
+    base.set("word/commentsExtended.xml", r#"<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"/>"#);
+    let comments = format!(r#"<w:comments {NS}/>"#).into_bytes();
+    let reports = validate_cd_permutations(&base, &[("word/comments.xml", comments.clone()), ("word/Comments.xml", comments)]);
+
+    assert_all_permutations_invariant(&reports, "comments threading notes without a root");
+    let source_notes: Vec<&String> =
+        reports[0].coverage_notes.iter().filter(|n| n.contains("comment-threading") && n.contains("contributing source")).collect();
+    assert!(source_notes.len() >= 2, "each colliding twin must be named in a per-source note: {:?}", reports[0].coverage_notes);
 }
 
 /// Other dependent findings reachable from a colliding footnotes part:
@@ -899,8 +917,10 @@ fn major7b_ownership_graph_budget_is_order_independent() {
 #[test]
 fn major7c_finding_cap_is_order_independent() {
     let base = Doc::minimal();
-    let mut children = String::with_capacity(2_501 * 120);
-    for i in 0..=2_500u32 {
+    // Each twin alone fits under the per-rule finding cap; together they exceed it.
+    const PER_TWIN: usize = 2_501;
+    let mut children = String::with_capacity(PER_TWIN * 120);
+    for i in 0..PER_TWIN {
         use std::fmt::Write as _;
         let _ = write!(
             children,
@@ -912,9 +932,13 @@ fn major7c_finding_cap_is_order_independent() {
 
     assert_all_permutations_invariant(&reports, "Major 7c REL-DANGLING finding cap");
     let dangling: Vec<_> = reports[0].findings.iter().filter(|f| f.rule == "REL-DANGLING").collect();
+    let from_upper = dangling.iter().filter(|f| f.part.as_deref() == Some("word/_rels/A.xml.rels")).count();
+    let from_lower = dangling.iter().filter(|f| f.part.as_deref() == Some("word/_rels/a.xml.rels")).count();
+    assert_eq!(from_upper + from_lower, dangling.len(), "every REL-DANGLING finding names one of the twins");
+    assert!(dangling.len() < 2 * PER_TWIN, "the per-rule finding cap must drop some of the twins' findings: {}", dangling.len());
     assert_eq!(dangling.len(), 5_000, "expected capped 5,000 REL-DANGLING findings");
-    assert_eq!(dangling.iter().filter(|f| f.part.as_deref() == Some("word/_rels/A.xml.rels")).count(), 2_501);
-    assert_eq!(dangling.iter().filter(|f| f.part.as_deref() == Some("word/_rels/a.xml.rels")).count(), 2_499);
+    assert_eq!(from_upper, 2_501);
+    assert_eq!(from_lower, 2_499);
 }
 
 /// Minor 1: an unreadable named case-colliding record (e.g., unsupported compression method) must
@@ -1911,6 +1935,22 @@ fn fix2_collided_manifest_duplicates_survive_document_gates() {
     assert!(!reports[0].checks_run.contains(&"CT-UNDECLARED"));
 }
 
+/// A competing manifest twin that cannot be fully parsed is dropped from the merge, and the report
+/// says so in both archive orders instead of leaving only the generic examination note.
+#[test]
+fn malformed_collided_manifest_twin_is_named_in_a_coverage_note() {
+    let mut base = Doc::minimal();
+    base.remove("[Content_Types].xml");
+    let good = content_types_xml(&[], &[]);
+    let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", good), ("[content_types].xml", b"<Types".to_vec())]);
+    assert_all_permutations_invariant(&reports, "malformed collided manifest twin");
+    assert!(
+        reports[0].coverage_notes.iter().any(|n| n.contains("competing [Content_Types].xml is malformed or incomplete")),
+        "expected a note naming the dropped twin: {:?}",
+        reports[0].coverage_notes
+    );
+}
+
 #[test]
 fn fix2_collided_manifest_duplicates_credit_each_rule_once() {
     let base = Doc::minimal();
@@ -1927,7 +1967,8 @@ fn fix2_collided_manifest_duplicate_overflow_keeps_independent_coverage() {
     let mut base = Doc::minimal();
     let empty = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#;
     let mut repeated = empty.replace("/>", ">");
-    for i in 0..10_000 {
+    const DUPLICATED_EXTENSIONS: usize = 10_000;
+    for i in 0..DUPLICATED_EXTENSIONS {
         let decl = format!(r#"<Default Extension="e{i}" ContentType="application/xml"/>"#);
         repeated.push_str(&decl);
         repeated.push_str(&decl);
@@ -1940,7 +1981,9 @@ fn fix2_collided_manifest_duplicate_overflow_keeps_independent_coverage() {
         let unreadable: Vec<_> = (0..unreadable_count).map(|i| format!("unreadable{i}.dat")).collect();
         records.extend(unreadable.iter().map(|name| (name.as_str(), 12, &b"x"[..])));
         let report = validate_bytes(&build_with_cd_order_and_methods(&records, &(0..records.len()).collect::<Vec<_>>()));
-        assert_eq!(report.findings.iter().filter(|f| f.rule == "CT-DUP-DEFAULT").count(), 5_000);
+        let reported = report.findings.iter().filter(|f| f.rule == "CT-DUP-DEFAULT").count();
+        assert!(reported < DUPLICATED_EXTENSIONS, "the per-rule finding cap must truncate the duplicates: {reported}");
+        assert_eq!(reported, 5_000);
         let overflow = report.coverage_notes.iter().filter(|n| n.contains("CT-DUP-DEFAULT findings were found")).count();
         assert_eq!(overflow, 1, "repeated overflow notes crowd out other coverage");
         if unreadable_count > 0 {
@@ -2462,8 +2505,9 @@ fn fix6_finding2_check_custom_xml_uses_diagnostic_entry_order() {
 
     let mut base = Doc::minimal();
     base.set("[Content_Types].xml", content_types_xml(&[], &[("/customXml/X.xml", ct_custom_props)]));
-    // 5,001 distinct declarations per twin exceed the default 10,000-note cap so archive-order
-    // iteration changes both the order and the retained set of coverage notes.
+    // 5,001 distinct declarations per twin: the two twins together exceed the default 10,000-note
+    // cap (neither does alone), so archive-order iteration would change both the order and the
+    // retained set of coverage notes.
     let upper = make_props("upper", 5_001);
     let lower = make_props("lower", 5_001);
     let reports = validate_cd_permutations(&base, &[("customXml/X.xml", upper), ("customXml/x.xml", lower)]);

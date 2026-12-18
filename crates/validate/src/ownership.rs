@@ -101,7 +101,7 @@ impl PartGraph {
             rules: "-";
             collections: "field.collapsed_names*1,field.entries*1,field.first*1,field.incomplete*1,field.rels*1,type.BTreeMap*4,type.BTreeSet*3,type.Vec*1";
             scope: "explicit nearest-story-root graph; each glossary-typed part is its own root; shared membership retained; Unowned and Unknown distinct";
-            loss: "missing/truncated manifest or relationships; unavailable entry identity; graph traversal/fanout budget";
+            loss: "missing/truncated manifest or relationships; case-colliding .rels twins that are collapsed, incomplete or disagree; unavailable entry identity; graph traversal/fanout budget";
             fallback: "never substitute main for unreached references; incomplete discovery yields Unknown; only named package-registry consumers may admit unowned declarations";
             package_loss: "independent";
         }
