@@ -451,6 +451,21 @@ fn xml_doctype_main_part_entity_name_opening_bracket_is_error() {
 }
 
 #[test]
+fn xml_doctype_main_part_entity_with_unicode_whitespace_around_literal_is_error() {
+    for declaration in [
+        "<!DOCTYPE w:document [<!ENTITY ok \"x\"\u{a0}>]>",
+        "<!DOCTYPE w:document [<!ENTITY ok \u{a0}\"x\">]>",
+        "<!DOCTYPE w:document [<!ENTITY ok \u{3000}\"x\">]>",
+    ] {
+        let mut doc = Doc::minimal();
+        doc.set("word/document.xml", with_doctype(document_xml(""), declaration));
+        let report = validate(&doc);
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/document.xml"));
+        assert_eq!((finding.severity, report.verdict), (Severity::Error, Verdict::Fail), "{declaration:?}: {report:?}");
+    }
+}
+
+#[test]
 fn xml_doctype_relationships_and_other_xml_parts_distinguish_evidence() {
     let mut doc = Doc::minimal();
     let rel =

@@ -1076,7 +1076,7 @@ fn internal_subset_form(mut subset: &str) -> DoctypeForm {
             let Some(end) = find_decl_end(rest.as_bytes(), 0) else { return DoctypeForm::Other };
             let Some((keyword, tail)) = rest[..end].split_once(xml_space) else { return DoctypeForm::Other };
             let declaration = match keyword {
-                "ENTITY" if literal_general_entity_parts(tail).is_some() => DoctypeForm::InternalEntity,
+                "ENTITY" if is_literal_general_entity_form(tail) => DoctypeForm::InternalEntity,
                 "ATTLIST" if !tail.trim_matches(xml_space).is_empty() => DoctypeForm::InternalAttlist,
                 _ => return DoctypeForm::Other,
             };
@@ -5083,7 +5083,21 @@ fn internal_general_entity(tail: &str) -> Option<(&str, &str)> {
     craft_xml::is_name(name).then_some((name, literal))
 }
 
-/// Split a literal internal general entity declaration for form grading, regardless of name validity.
+/// Whether a declaration is a literal internal general entity, for form grading only: the lenient
+/// whitespace handling (any Unicode whitespace around the quoted literal) and name-agnostic parse the
+/// classifier has always used, so a DOCTYPE the measured (MainDocument, InternalEntity) cell covers
+/// does not fall to the unmeasured form because of which whitespace or name it spells.
+fn is_literal_general_entity_form(tail: &str) -> bool {
+    let tail = tail.trim_start();
+    if tail.starts_with('%') {
+        return false;
+    }
+    let Some((name, value)) = tail.split_once(|c: char| c.is_ascii_whitespace()) else { return false };
+    let Some((_, trailing)) = split_quoted_literal(value.trim_start()) else { return false };
+    !name.is_empty() && trailing.trim().is_empty()
+}
+
+/// Split a literal internal general entity declaration for entity extraction, regardless of name validity.
 fn literal_general_entity_parts(tail: &str) -> Option<(&str, &str)> {
     // Separators in a declaration are XML whitespace only: Unicode trimming would also
     // strip legal name-start characters such as U+1680, merging two distinct entity
