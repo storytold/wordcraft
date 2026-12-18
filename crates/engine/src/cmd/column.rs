@@ -192,11 +192,7 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             Ok(r)
         }
         "text.delete" | "text.backspace" | "text.deleteWordBack" | "text.deleteWordForward" => {
-            let before = super::anchored_text_boxes_before_delete(s);
-            delete(s, &segs)?;
-            if let Some(before) = before {
-                super::repair_deleted_text_boxes(s, &before);
-            }
+            delete_and_repair(s, &segs)?;
             super::sel_result(s)
         }
         "format.changeCase" | "format.clear" | "format.resetChar" => per_row(s, run, v, &segs),
@@ -206,7 +202,7 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             // A paste that replaces a block of words keeps what is around them, as it does for
             // an ordinary selection (#6931): the text is gone once deleted, so decide first.
             let replaces_word = id.starts_with("edit.paste") && super::paste::block_starts_with_word(s, &segs);
-            delete(s, &segs)?;
+            delete_and_repair(s, &segs)?;
             let adjusts = s.prefs.paste_adjusts_spacing;
             s.prefs.paste_adjusts_spacing = adjusts && !replaces_word;
             let r = run(s, v);
@@ -261,6 +257,17 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     // fragment and keeps its formatting and links.
     let text = f.clipboard_text();
     super::edit::copy_result(s, f, text)
+}
+
+/// Delete each row's piece (bottom up, so earlier positions stay valid), leave the caret at
+/// the block's top-left corner, and splice surviving linked text boxes past any removed followers.
+fn delete_and_repair(s: &mut Session, segs: &[(Pos, Pos)]) -> Result<(), CmdError> {
+    let before = super::anchored_text_boxes_before_delete(s);
+    delete(s, segs)?;
+    if let Some(before) = before {
+        super::repair_deleted_text_boxes(s, &before);
+    }
+    Ok(())
 }
 
 /// Delete each row's piece (bottom up, so earlier positions stay valid) and leave the caret at

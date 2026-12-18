@@ -3240,3 +3240,31 @@ fn word_delete_and_typing_over_follower_reconnect_chain() {
         assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]], "{command}");
     }
 }
+
+/// Typing, deleting a sentence back, or pasting over a column selection splices a removed
+/// follower out of its chain (#11354).
+#[test]
+fn column_replacement_reconnects_linked_text_box() {
+    let obj = wordcraft_doc::para::OBJ.len_utf8();
+    for (command, args) in [("text.insert", json!({"text": "x"})), ("text.deleteSentenceBack", json!({})), ("edit.paste", json!({"text": "x"}))] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("caret.set", &json!({"pos": Pos::body(0, obj)})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("shape.link", &json!({"target": 1})).unwrap();
+        let start = Pos::body(1, 0);
+        let end = Pos::body(1, obj);
+        let sel = crate::Selection { anchor: start.clone(), focus: end.clone() };
+        s.sel = sel.clone();
+        s.column = Some(crate::ColumnBlock { sel, anchor_x: 0.0, focus_x: 1.0, segments: vec![(start, end)], cells: None });
+        s.run(command, &args).unwrap();
+        assert!(!s.doc.parts.contains_key(&b), "{command}");
+        assert!(s.doc.parts.contains_key(&a), "{command}");
+        assert!(s.doc.parts[&a].body.next.is_none(), "{command}");
+        assert!(s.doc.text_box_chains().is_empty(), "{command}");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]], "{command}");
+    }
+}
