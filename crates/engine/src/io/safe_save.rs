@@ -103,7 +103,7 @@ fn write_checked_with_ops(
         |file| {
             file.write_all(bytes)?;
             if let Some(permissions) = permissions {
-                keep_permissions(file.set_permissions(permissions))?;
+                preserve_permissions(file, permissions)?;
             }
             // Synchronize the prepared file before replacing the destination. Directory durability
             // and network-filesystem/power-loss guarantees are outside this operation's contract.
@@ -146,6 +146,16 @@ fn check_writable_destination(windows: bool, permissions: Option<&fs::Permission
     Ok(())
 }
 
+fn preserve_permissions(file: &File, permissions: fs::Permissions) -> io::Result<()> {
+    // macOS SMB can reject even a no-op chmod when the server lets the user write and
+    // rename files but bars ACL changes (#10086). Skip it if the modes already match.
+    #[cfg(unix)]
+    if file.metadata().is_ok_and(|meta| meta.permissions() == permissions) {
+        return Ok(());
+    }
+    keep_permissions(file.set_permissions(permissions))
+}
+
 /// Flushes `file` to stable storage (`sync_all`). On Apple platforms that is a full flush
 /// (`F_FULLFSYNC`); where the file system can't do one (SMB shares and virtual file systems
 /// refuse it with `ENOTSUP` #6155, `EINVAL`, or `ENOTTY`), this falls back to a plain `fsync`,
@@ -178,6 +188,9 @@ fn full_flush_unsupported(e: &io::Error) -> bool {
 
 /// A folder that keeps no Unix modes refuses to set one with "Operation not supported": a NAS
 /// share mounted by GVFS (`smb://` in the Linux file manager) refuses every mode change (#3003).
+/// So does KDE's kio-fuse (WebDAV/SMB, e.g. behind the Flatpak document portal), which maps
+/// KIO's unsupported-action error to ENOTTY on chmod (#6924).
+/// There is no mode to keep there, so the save goes on.
 /// On Windows, some SMB/NAS shares refuse `SetFileInformationByHandle` on the fresh temp file
 /// with `PermissionDenied` even though the destination is writable (#10034); read-only files
 /// were already rejected by [`check_writable_destination`]. Any other failure still stops the save.
@@ -193,9 +206,10 @@ fn keep_permissions_on(windows: bool, set: io::Result<()>) -> io::Result<()> {
 }
 
 /// ENOTSUP and EOPNOTSUPP, which std doesn't count as `Unsupported` (only ENOSYS), plus that kind.
+/// On Linux also ENOTTY, which kio-fuse returns for a mode change its worker can't do (#6924).
 fn not_supported(e: &io::Error) -> bool {
     const CODES: &[i32] = if cfg!(any(target_os = "linux", target_os = "android")) {
-        &[95]
+        &[95, 25]
     } else if cfg!(any(target_os = "macos", target_os = "ios")) {
         &[45, 102]
     } else if cfg!(target_os = "openbsd") {
@@ -1376,6 +1390,16 @@ mod tests {
         assert!(keep_permissions(Err(io::Error::from_raw_os_error(enotsup))).is_ok());
         let eacces = 13;
         assert!(keep_permissions(Err(io::Error::from_raw_os_error(eacces))).is_err());
+    }
+
+    /// #6924: kio-fuse answers a chmod its WebDAV/SMB worker can't do with ENOTTY.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enotty_from_kio_fuse_is_an_unsupported_mode_change() {
+        assert!(keep_permissions(Err(io::Error::from_raw_os_error(25))).is_ok());
+        for other in [13, 5] {
+            assert!(keep_permissions(Err(io::Error::from_raw_os_error(other))).is_err());
+        }
     }
 
     /// Makes `dir` read-only while `f` runs. `None` when running as root, where the folder isn't
