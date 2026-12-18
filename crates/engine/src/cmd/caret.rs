@@ -760,19 +760,12 @@ mod heading_tests {
         });
         assert!(s.doc.styles.get("Heading2").is_some_and(|style| style.kind == wordcraft_doc::styles::StyleKind::Paragraph));
         assert!(s.doc.styles.get("CustomSection").is_some_and(|style| style.kind == wordcraft_doc::styles::StyleKind::Paragraph));
-        if let Some(para) = s.doc.para_mut(StoryRef::Body, &Path::top(1)) {
-            para.props.style = Some("CustomSection".into());
-        }
-        if let Some(para) = s.doc.para_mut(StoryRef::Body, &Path::top(2)) {
-            para.props.outline_level = Some(2);
-            para.props.style = Some("TOC1".into());
-        }
-        if let Some(para) = s.doc.para_mut(StoryRef::Body, &Path::top(3)) {
-            para.props.outline_level = Some(8);
-        }
-        if let Some(para) = s.doc.para_mut(StoryRef::Body, &Path::top(4)) {
-            para.props.outline_level = Some(9);
-        }
+        s.doc.para_mut(StoryRef::Body, &Path::top(1)).expect("custom heading fixture paragraph").props.style = Some("CustomSection".into());
+        let toc = s.doc.para_mut(StoryRef::Body, &Path::top(2)).expect("TOC fixture paragraph");
+        toc.props.outline_level = Some(2);
+        toc.props.style = Some("TOC1".into());
+        s.doc.para_mut(StoryRef::Body, &Path::top(3)).expect("direct-outline fixture paragraph").props.outline_level = Some(8);
+        s.doc.para_mut(StoryRef::Body, &Path::top(4)).expect("body-text fixture paragraph").props.outline_level = Some(9);
         let rev = s.rev();
         s.sel = Selection::caret(Pos::body(0, 0));
         assert!(s.run("caret.nextHeading", &Value::Null).is_ok());
