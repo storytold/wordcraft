@@ -14,6 +14,8 @@ Select Similar selects only the first matching run and returns every matching ra
 
 Recovery discovery no longer interrupts an explicitly created or opened document. Older copies remain in File › Recover, whose buttons use the interface palette. See [local recovery](recovery.md).
 
+> **File properties** · 2026-12-18 · The Comments box in File › Info accepts multiple lines. The count in Statistics still refers to review comments (#8296).
+
 > **Opening local files** · 2026-12-17 · In the browser, use File › Open › Browse to reopen a local document. The desktop app still offers Recent (#7338).
 
 > **Window placement update** · 2026-12-11 · New windows keep the previous window’s client size and include its frame when checking whether the next step fits on the monitor (#8943).
@@ -266,6 +268,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-22 | trivial | Several open documents in one window (one window per document comes next): View › Window › Switch Windows lists the open documents, the shown one marked and unsaved ones dotted, and shows the one chosen, with its own scroll position, zoom, comment drafts and AutoSave file; File › New, Open, Envelopes, Labels, Finish & Merge and personal templates open beside the open documents without asking about unsaved changes; File › Close shows the next open document; the window's close button asks Save / Don't Save / Cancel about each document with unsaved changes, showing it, and Cancel keeps the app open. Untitled documents are numbered (Document2) in the interface language |
 | 2026-10-25 | trivial | Read Mode: the Page color is kept from one entry to the next; ink, object drag previews and table drag arrows follow it instead of Switch Modes |
 | 2026-10-26 | trivial | Lines on the page: a selected floating line shows and takes handles at its ends only (dragging one moves that end; lines don't glue), pressing elsewhere on it moves it, and moving keeps a level line 0 high |
+| 2026-12-18 | trivial | Document comments survive a browser save and reopen, and undo separately from the author field (#8296). |
 | 2026-10-25 | trivial | Custom Document Properties dialog: File › Info › Properties › Advanced Properties… opens it; the document's custom properties listed with Add, Modify and Delete over a name/value form (text properties only; Word's number/date/yes-no types not offered), OK one undoable `file.properties` step, Cancel discards; modal dialogs 62 → 63 (#2982) |
 | 2026-10-25 | trivial | Text Highlight Color shows the remembered colour on the ribbon and mini-toolbar buttons; No Color leaves the pen without a misleading yellow bar (#4087) |
 | 2026-10-24 | trivial | Read Mode: a Page color menu (None, Sepia, Inverse) beside Line spacing; the columns are drawn on white, sepia or a dark page, in place of the document's page color (`view.readPageColor`) |
