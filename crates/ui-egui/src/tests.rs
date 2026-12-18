@@ -6005,6 +6005,21 @@ fn dialog_name(a: &WordApp) -> Option<&'static str> {
     a.dialog.as_ref().map(dialogs::Dialog::name)
 }
 
+/// The Recipient List dialog's OK refuses an edit that would lose records (the list stays as it
+/// was), and an import cut by the cap says how many records it left out.
+#[test]
+fn recipient_list_dialog_refuses_an_edit_over_the_cap_and_imports_report_what_was_left_out() {
+    let mut a = app();
+    let fields = |n: usize| (1..=n).map(|i| format!("F{i}")).collect::<Vec<_>>();
+    let rows = || (0..50_000).map(|_| json!({})).collect::<Vec<_>>();
+    a.load_recipients(json!({"rows": rows(), "fields": fields(80)})).unwrap();
+    assert!(a.save_recipient_list(json!({"rows": rows(), "fields": fields(81)})).is_err());
+    assert_eq!((a.session.merge.headers.len(), a.session.merge.rows.len()), (80, 50_000));
+    a.load_recipients(json!({"rows": rows(), "fields": fields(81)})).unwrap();
+    let status = a.status_msg.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+    assert!(status.contains("49382") && status.contains("618"), "{status}");
+}
+
 /// #778: Edit Recipient List shows every record with the list's filter and sort, and its
 /// Filter and Sort section maps to `mailings.filterRecipients`.
 #[test]

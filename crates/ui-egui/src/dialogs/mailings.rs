@@ -397,9 +397,9 @@ pub(crate) fn recipient_list(
     if !ok {
         return cancel;
     }
-    let r = recipient_table(fields, rows).map_err(|e| tl!(e).to_string()).and_then(|params| app.load_recipients(params));
-    // A new list starts unfiltered; the dialog's filter and sort apply to it.
-    let r = r.and_then(|_| if filter.is_empty() { Ok(Value::Null) } else { app.run("mailings.filterRecipients", filter.params(fields)) });
+    let r = recipient_table(fields, rows).map_err(|e| tl!(e).to_string()).and_then(|params| app.save_recipient_list(params));
+    // The dialog's filter and sort replace the list's (none clears them).
+    let r = r.and_then(|_| app.run("mailings.filterRecipients", filter.params(fields)));
     match r {
         Ok(_) => true,
         Err(e) => {

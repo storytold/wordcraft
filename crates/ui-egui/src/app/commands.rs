@@ -854,10 +854,33 @@ impl WordApp {
                 .unwrap_or_default();
             self.dialog = Some(dialogs::Dialog::SelectTable { sheets, selected: 0, headers: true, message: String::new(), params });
         } else if let Ok(v) = &r {
-            let records = v.get("records").and_then(Value::as_u64).unwrap_or(0).to_string();
-            self.status(i18n::fmt(tl!("Recipients: {count}"), &[("count", &records)]));
+            self.recipients_status(v);
         }
         r
+    }
+
+    /// The Recipient List dialog's table as the list. An edit of the current list goes through
+    /// `mailings.editRecipients`, which refuses a table that would lose records instead of cutting it.
+    pub(crate) fn save_recipient_list(&mut self, params: Value) -> Result<Value, String> {
+        if self.session.merge.headers.is_empty() && self.session.merge.rows.is_empty() {
+            return self.load_recipients(params);
+        }
+        let r = self.run("mailings.editRecipients", params)?;
+        self.recipients_status(&json!({"records": r.get("of").or_else(|| r.get("records"))}));
+        Ok(r)
+    }
+
+    /// "Recipients: N" in the status bar, and how many records were left out when the list was cut.
+    fn recipients_status(&mut self, v: &Value) {
+        let records = v.get("records").and_then(Value::as_u64).unwrap_or(0).to_string();
+        let text = match v.get("dropped").and_then(Value::as_u64).filter(|&n| n > 0) {
+            Some(dropped) => i18n::fmt(
+                tl!("Recipients: {count} ({dropped} records left out: the list is too large)"),
+                &[("count", &records), ("dropped", &dropped.to_string())],
+            ),
+            None => i18n::fmt(tl!("Recipients: {count}"), &[("count", &records)]),
+        };
+        self.status(text);
     }
 
     fn clear_command_targets(&mut self, id: &str) {

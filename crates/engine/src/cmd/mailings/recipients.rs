@@ -63,7 +63,9 @@ pub fn parse_csv_streaming(text: &str, cap: Option<CsvCap>) -> (Vec<Vec<String>>
         // A header row is not a record: it takes no part of the cell budget (the rows path keeps
         // `max_records(fields)` records beside its header too).
         let free = cap.width_from_first_row && rows.is_empty();
-        if rows.len() > MAX_RECORDS || (!free && kept_cells.saturating_add(row.len()) > cap.max_cells) {
+        // The records already kept (a header row, when there is one, is not a record).
+        let records = rows.len().saturating_sub(usize::from(cap.width_from_first_row));
+        if !free && (records >= MAX_RECORDS || kept_cells.saturating_add(row.len()) > cap.max_cells) {
             omitted += 1;
             row.clear();
         } else {
@@ -185,6 +187,9 @@ fn table_from_rows(fields: Option<&Vec<Value>>, arr: &[Value]) -> Result<(Vec<St
         })
         .collect();
     let dropped = arr.iter().filter(valid).count().saturating_sub(keep);
+    if dropped > 0 {
+        log::warn!("the recipient list keeps at most {keep} records with {} fields; the rest are left out", headers.len());
+    }
     Ok((headers, rows, dropped))
 }
 
