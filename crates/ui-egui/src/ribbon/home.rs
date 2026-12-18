@@ -108,7 +108,11 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
         key,
         current,
         |ui, family| {
-            let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), family);
+            let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), Bind::bound(&mut *family));
+            // A pick names the face it picked (#8340); the box goes on showing it.
+            if let Some(picked) = &out.picked {
+                family.clone_from(picked);
+            }
             (out.edit, out.picked)
         },
         |picked: &Option<String>| picked.clone(),
