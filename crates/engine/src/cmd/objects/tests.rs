@@ -3241,7 +3241,6 @@ fn word_delete_and_typing_over_follower_reconnect_chain() {
     }
 }
 
-
 /// Ribbon table deletion must splice the same linked stories as keyboard deletion.
 #[test]
 fn ribbon_table_deletion_reconnects_linked_text_box() {
@@ -3266,7 +3265,6 @@ fn ribbon_table_deletion_reconnects_linked_text_box() {
         assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]], "{command}");
     }
 }
-
 
 #[test]
 fn ribbon_table_delete_splices_middle_linked_story() {
@@ -3295,7 +3293,6 @@ fn ribbon_table_delete_splices_middle_linked_story() {
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]]);
 }
-
 
 #[test]
 fn tracked_ribbon_table_delete_preserves_link_for_rejection() {
