@@ -34,11 +34,14 @@ fn locale_param(v: &Value) -> Result<String, CmdError> {
 }
 
 fn list(s: &mut Session, v: &Value) -> CmdResult {
+    list_with_refresh(s, v, packs::start_refresh)
+}
+
+// The app may finish a background fetch before this status is assembled. After the start accepts
+// it, report any failure in `errors` instead of changing the refresh command into a refusal.
+fn list_with_refresh(s: &mut Session, v: &Value, start_refresh: impl FnOnce() -> Result<bool, String>) -> CmdResult {
     if p::bool(v, "refresh") == Some(true) {
-        packs::start_refresh().map_err(CmdError::Failed)?;
-        if let Some(e) = packs::error("") {
-            return Err(CmdError::Failed(e));
-        }
+        start_refresh().map_err(CmdError::Failed)?;
     }
     let index = packs::available();
     let installed = packs::installed();
@@ -108,6 +111,35 @@ mod tests {
         fn drop(&mut self) {
             packs::set_background(None);
             packs::set_backend(None);
+        }
+    }
+
+    struct FailedRefresh(FixedBackend);
+
+    impl Backend for FailedRefresh {
+        fn index(&self) -> Result<Vec<packs::Pack>, String> {
+            self.0.index()
+        }
+        fn fetch_index(&self, _: &packs::Cancel) -> Result<Vec<packs::Pack>, String> {
+            Err("catalog failure".into())
+        }
+        fn network_on(&self) -> bool {
+            self.0.network_on()
+        }
+        fn enable_network(&self) -> Result<(), String> {
+            self.0.enable_network()
+        }
+        fn install(&self, pack: &packs::Pack, cancel: &packs::Cancel, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
+            self.0.install(pack, cancel, progress)
+        }
+        fn remove(&self, locale: &str) -> Result<(), String> {
+            self.0.remove(locale)
+        }
+        fn packs_dir(&self) -> Option<std::path::PathBuf> {
+            self.0.packs_dir()
+        }
+        fn installed(&self) -> Vec<packs::Installed> {
+            self.0.installed()
         }
     }
 
@@ -356,6 +388,22 @@ mod tests {
         assert_eq!(r["available"], false);
         assert!(s.run("proof.installPack", &json!({"locale": "nl"})).is_err());
         assert!(s.run("proof.packs", &json!({"refresh": true})).is_err());
+    }
+
+    #[test]
+    fn an_accepted_refresh_reports_a_recorded_failure_in_status() {
+        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = Reset;
+        let backend = FixedBackend { network: std::sync::atomic::AtomicBool::new(true), ..FixedBackend::sample() };
+        packs::set_backend(Some(Arc::new(FailedRefresh(backend)) as Arc<dyn Backend>));
+        packs::set_background(None);
+        let mut s = Session::new(crate::sample::sample_document());
+        assert!(packs::start_refresh().is_err(), "the synthetic backend records an ordinary failure");
+
+        let accepted = list_with_refresh(&mut s, &json!({"refresh": true}), || Ok(true)).unwrap();
+        assert_eq!(accepted["errors"][""], "catalog failure", "accepted background work reports a later failure in status");
+        let refused = list_with_refresh(&mut s, &json!({"refresh": true}), || Err("request refused".into())).unwrap_err();
+        assert!(refused.to_string().contains("request refused"), "refused starts remain errors");
     }
 
     #[test]

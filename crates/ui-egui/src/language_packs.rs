@@ -2259,6 +2259,58 @@ mod tests {
         assert!(!packs::backend().unwrap().network_on(), "the picker retry still refuses to turn downloading on for an agent");
     }
 
+    #[test]
+    fn an_accepted_refresh_clears_the_old_acknowledgement_and_shows_a_later_failure() {
+        let _guard = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                packs::set_background(None);
+                packs::set_backend(None);
+            }
+        }
+        struct DrainRefresh(u64);
+        impl Drop for DrainRefresh {
+            fn drop(&mut self) {
+                for _ in 0..500 {
+                    if packs::finished() != self.0 {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        let _reset = Reset;
+        let mut inner = FixedBackend::sample();
+        inner.network.store(true, Ordering::Relaxed);
+        let backend = std::sync::Arc::new(Hostile { inner, message: "catalog failure".into() });
+        packs::set_background(None);
+        packs::set_backend(Some(backend as std::sync::Arc<dyn Backend>));
+        assert!(packs::start_refresh().is_err(), "the synchronous attempt records its failure");
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.packs_rt.asked = true;
+        let old_notice = super::error_of(&app, "").unwrap();
+        app.packs_rt.acknowledged_errors.insert((String::new(), old_notice.clone()));
+        assert_eq!(super::unlisted_offer_error(&app).as_deref(), None);
+
+        packs::set_background(Some(std::sync::Arc::new(|| {})));
+        let before = packs::finished();
+        let _drain = DrainRefresh(before);
+        assert!(app.execute("proof.packs", json!({"refresh": true})).is_ok(), "the accepted background request returns status");
+        assert!(!app.packs_rt.acknowledged_errors.contains(&(String::new(), old_notice.clone())));
+        for _ in 0..500 {
+            if packs::finished() != before {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_ne!(packs::finished(), before, "the background refresh finished");
+        let status = app.execute("proof.packs", json!({})).unwrap();
+        assert_eq!(status["errors"][""], "catalog failure", "the later failure remains in command status");
+        assert_eq!(super::unlisted_offer_error(&app).as_deref(), Some(old_notice.as_str()), "the same failure is visible in the bar again");
+    }
+
     /// Martin's test: a spelling issue's context menu heading is in the interface language, not
     /// the text's (craft-proof's message for French text is "Faute d'orthographe possible").
     #[test]
