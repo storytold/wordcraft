@@ -1,8 +1,9 @@
-use super::cells::{cell, selected_cells, with_cells, with_table};
+use super::cells::{cell, grid_cols, selected_cells, with_cells, with_table};
 use super::{
     Align, Border, BorderStyle, Borders, CmdError, CmdResult, HeightRule, Path, Pos, Rgb, Selection, Session, Table, TextDirection, VAlign, Value,
     json, p, sel_result,
 };
+use wordcraft_doc::props::VMerge;
 
 /// Table Layout › AutoFit: Contents sizes the columns to their text, Window spreads them across
 /// the text column, Fixed keeps the widths as they are.
@@ -72,6 +73,137 @@ pub(super) fn set_column_widths(t: &mut Table, cells: &[(usize, usize)], w: f32)
         t.props.width_pct = None;
         sync_cell_widths(t);
     }
+}
+
+/// Table Layout › Distribute Columns, as in Word: "Distribute the width of the selected columns
+/// evenly between them". With cells selected (#11402), each selected row's selected cells share
+/// the width they had and the other cells and rows keep theirs; with the caret alone (or text in
+/// one cell) every column gets an equal share of the table's width.
+pub(super) fn distribute_columns(s: &mut Session, _: &Value) -> CmdResult {
+    let cells = selected_cells(s);
+    if cells.len() < 2 {
+        return with_table(s, |t| {
+            let total: f32 = t.grid.iter().sum();
+            let n = t.grid.len().max(1) as f32;
+            t.grid.iter_mut().for_each(|g| *g = total / n);
+            sync_cell_widths(t);
+        });
+    }
+    let (tp, _, _) = cell(s)?;
+    let mut t = s.doc.table(s.sel.focus.story, &tp).cloned().ok_or_else(|| CmdError::Disabled("the cursor isn't in a table".into()))?;
+    let rows = distributed_rows(&t, &cells);
+    if rows.is_empty() {
+        return sel_result(s);
+    }
+    if merges_stay_whole(&t, &rows) {
+        // The cells' own widths change, so the grid gets a line wherever a row has a border; the
+        // table's width is the same, so a preferred width (or percentage) it has still holds.
+        let (width, pct) = (t.props.width, t.props.width_pct);
+        let cols: Vec<f32> = std::iter::once(0.0)
+            .chain(t.grid.iter().scan(0.0, |x, w| {
+                *x += w;
+                Some(*x)
+            }))
+            .collect();
+        crate::cmd::table_resize::regrid(&mut t, &cols, &rows)?;
+        (t.props.width, t.props.width_pct) = (width, pct);
+    } else {
+        // A cell merged down across rows that would get different borders: even the selected
+        // grid columns in every row instead, so the merged cell keeps one width.
+        let g0 = cells.iter().map(|&(r, c)| t.grid_col(r, c)).min().unwrap_or(0);
+        let g1 = cells.iter().map(|&(r, c)| grid_cols(&t, r, c).1).max().unwrap_or(0).min(t.grid.len().saturating_sub(1));
+        if let Some(cols) = t.grid.get_mut(g0..=g1) {
+            let w = cols.iter().sum::<f32>() / cols.len().max(1) as f32;
+            cols.iter_mut().for_each(|g| *g = w);
+        }
+        sync_cell_widths(&mut t);
+    }
+    with_table(s, |x| *x = t.clone())
+}
+
+/// The cell widths (points, in cell order) of every row with more than one selected cell, its
+/// selected cells sharing the width they had evenly and the others keeping theirs.
+fn distributed_rows(t: &Table, cells: &[(usize, usize)]) -> Vec<(usize, Vec<f32>)> {
+    let mut rows: Vec<usize> = cells.iter().map(|&(r, _)| r).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    rows.into_iter()
+        .filter_map(|r| {
+            let row = t.rows.get(r)?;
+            let mut w: Vec<f32> = (0..row.cells.len())
+                .map(|c| {
+                    let (g0, g1) = grid_cols(t, r, c);
+                    t.grid.get(g0..=g1.min(t.grid.len().saturating_sub(1))).map_or(0.0, |x| x.iter().sum())
+                })
+                .collect();
+            let mut sel: Vec<usize> = cells.iter().filter(|&&(rr, c)| rr == r && c < w.len()).map(|&(_, c)| c).collect();
+            sel.sort_unstable();
+            sel.dedup();
+            if sel.len() < 2 {
+                return None;
+            }
+            let share = sel.iter().map(|&c| w[c]).sum::<f32>() / sel.len() as f32;
+            sel.iter().for_each(|&c| w[c] = share);
+            Some((r, w))
+        })
+        .collect()
+}
+
+/// Whether every vertically merged cell keeps one left and right border once `rows` (new cell
+/// widths of some rows) are applied: each continuing cell lines up with the cell above it.
+fn merges_stay_whole(t: &Table, rows: &[(usize, Vec<f32>)]) -> bool {
+    // Each row's cells' (left, right) edges from the table's left edge, new or as the grid has them.
+    let edges = |r: usize| -> Vec<(f32, f32)> {
+        let Some(row) = t.rows.get(r) else { return Vec::new() };
+        let start: f32 = t.grid.iter().take(row.first_grid()).sum();
+        let widths: Vec<f32> = match rows.iter().find(|(i, _)| *i == r) {
+            Some((_, w)) => w.clone(),
+            None => (0..row.cells.len())
+                .map(|c| {
+                    let (g0, g1) = grid_cols(t, r, c);
+                    t.grid.get(g0..=g1.min(t.grid.len().saturating_sub(1))).map_or(0.0, |x| x.iter().sum())
+                })
+                .collect(),
+        };
+        widths
+            .iter()
+            .scan(start, |x, w| {
+                let left = *x;
+                *x += w;
+                Some((left, *x))
+            })
+            .collect()
+    };
+    (1..t.rows.len()).all(|r| {
+        let (above, here) = (edges(r - 1), edges(r));
+        t.rows[r].cells.iter().enumerate().filter(|(_, c)| c.props.vmerge == VMerge::Continue).all(|(c, _)| {
+            let Some(up) = t.cell_at_grid(r - 1, t.grid_col(r, c)) else { return true };
+            match (above.get(up), here.get(c)) {
+                (Some(a), Some(b)) => (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01,
+                _ => true,
+            }
+        })
+    })
+}
+
+/// Table Layout › Distribute Rows: the selected rows (#11402), or with the caret alone every row,
+/// get the same height, the tallest set among them (at least 18 points).
+pub(super) fn distribute_rows(s: &mut Session, _: &Value) -> CmdResult {
+    let cells = selected_cells(s);
+    let mut rows: Vec<usize> = cells.iter().map(|&(r, _)| r).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    let whole = cells.len() < 2;
+    if !whole && rows.len() < 2 {
+        return sel_result(s);
+    }
+    with_table(s, |t| {
+        let picked = |r: &usize| whole || rows.binary_search(r).is_ok();
+        let h = t.rows.iter().enumerate().filter(|(r, _)| picked(r)).filter_map(|(_, x)| x.props.height).fold(0.0f32, f32::max).max(18.0);
+        for (_, row) in t.rows.iter_mut().enumerate().filter(|(r, _)| picked(r)) {
+            row.props.height = Some(h);
+        }
+    })
 }
 
 /// Horizontal float alignment corresponding to table alignment and direction.
