@@ -700,3 +700,23 @@ fn a_row_with_empty_last_columns_keeps_them_when_a_selected_border_moves() {
     let a1 = cell_rect(&mut s, 0, 1);
     assert!((a1.x - a.x).abs() < 0.5 && (a1.w - a.w).abs() < 0.5, "{a:?} → {a1:?}");
 }
+
+/// A selected last cell's right border dragged in moves the table's end in with it: the grid
+/// gets no empty column past the cells, so the table's borders can still be dragged after.
+#[test]
+fn a_selected_last_cells_border_dragged_in_moves_the_tables_end() {
+    let mut s = table_session(1, 3);
+    select_one_cell(&mut s, "cell", 0, 2);
+    let b = cell_rect(&mut s, 0, 2);
+    let y = b.y + b.h / 2.0;
+    s.run("table.resizeDrag", &json!({"page": 0, "x": b.right(), "y": y, "toX": b.right() - 20.0, "toY": y})).unwrap();
+    let t = first_table(&s);
+    assert_eq!(t.grid.len(), 3, "{:?}", t.grid);
+    assert_eq!(t.cols(), 3);
+    let b1 = cell_rect(&mut s, 0, 2);
+    assert!((b1.w - (b.w - 20.0)).abs() < 0.5, "{b:?} → {b1:?}");
+    // The table is still a resize target: its right border moves again.
+    s.run("table.resizeDrag", &json!({"page": 0, "x": b1.right(), "y": y, "toX": b1.right() - 10.0, "toY": y})).unwrap();
+    let b2 = cell_rect(&mut s, 0, 2);
+    assert!((b2.w - (b1.w - 10.0)).abs() < 0.5, "{b1:?} → {b2:?}");
+}

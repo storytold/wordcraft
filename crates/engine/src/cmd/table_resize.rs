@@ -749,10 +749,14 @@ pub(super) fn regrid(t: &mut Table, cols: &[f32], rows: &[(usize, Vec<f32>)]) ->
         })
         .collect();
     let mut lines: Vec<f32> = borders.iter().flatten().copied().collect();
-    // The grid starts at the table's start edge, even when every row skips its first column,
-    // and ends at its end edge, even when every row leaves its last column empty (`gridAfter`).
+    // The grid starts at the table's start edge, even when every row skips its first column.
+    // It ends where the farthest row now ends (a drag can move the table's end in), unless no
+    // row's cells reached the end before either: every row leaves its last columns empty
+    // (`gridAfter`), and those empty columns stay.
     lines.push(0.0);
-    lines.push(cols.last().copied().unwrap_or(left) - left);
+    if !t.rows.is_empty() && t.rows.iter().all(|r| r.props.grid_after > 0) {
+        lines.push(cols.last().copied().unwrap_or(left) - left);
+    }
     lines.sort_by(f32::total_cmp);
     lines.dedup_by(|a, b| (*a - *b).abs() < 0.01);
     if lines.len() > MAX_COLS + 1 {

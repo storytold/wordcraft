@@ -216,3 +216,28 @@ fn the_selection_keeps_every_cell_when_no_columns_pick_just_them() {
     let got = s.cell_range().expect("still whole cells").cells(table(&s));
     assert!(picked.iter().all(|c| got.contains(c)), "{got:?}");
 }
+
+/// A row whose last selected cell is its last cell (the rest of the row empty, `w:gridAfter`)
+/// doesn't hold the selection's right side in: the grid columns that pick just the selected
+/// cells are found, and no neighbour is added to the selection.
+#[test]
+fn a_row_ending_at_its_selected_cell_lets_the_selection_keep_just_its_cells() {
+    let mut t = Table::new(2, 3, 80.0);
+    t.grid = vec![20.0, 20.0, 40.0];
+    // The first row: one cell over the first two columns, the last column empty.
+    t.rows[0].cells.truncate(1);
+    t.rows[0].cells[0].props.span = 2;
+    t.rows[0].props.grid_after = 1;
+    crate::cmd::table::sync_cell_widths(&mut t);
+    let mut d = Document::new();
+    d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+    let mut s = Session::new(d);
+    s.sel = Selection::caret(cell_pos(0, 0));
+    select(&mut s, (0, 1), (1, 2));
+    let picked = s.cell_range().unwrap().cells(table(&s));
+    assert_eq!(picked, vec![(0, 0), (1, 1), (1, 2)]);
+    run(&mut s, "table.distributeColumns");
+    assert_eq!(table(&s).grid, vec![20.0, 20.0, 10.0, 30.0]);
+    let range = s.cell_range().expect("still whole cells").clone();
+    assert_eq!(range.cells(table(&s)), picked, "{range:?}");
+}

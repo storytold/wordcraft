@@ -125,27 +125,38 @@ pub(crate) fn keep_selected_cells(s: &mut Session, story: StoryRef, tp: &Path, p
     if want.is_empty() || picks(range.cols) {
         return Ok(());
     }
-    // Each row's picked cells: the grid column the first starts in and the last ends in.
-    // (`want` is sorted, so a row's cells come in order.)
-    let rows: Vec<(usize, usize)> = want
-        .chunk_by(|a, b| a.0 == b.0)
-        .filter_map(|cs| {
-            let (&(r, first), &(_, last)) = (cs.first()?, cs.last()?);
-            Some((grid_cols(t, r, first).0, grid_cols(t, r, last).1))
-        })
-        .collect();
-    // The narrowest band that still reaches each row's picked cells: the only one that can leave
-    // their neighbours out.
-    let exact = (rows.iter().map(|x| x.0).max().unwrap_or(0), rows.iter().map(|x| x.1).min().unwrap_or(0));
-    if exact.0 <= exact.1 && picks(exact) {
-        // The same cells: the selection's text and its corners stay as they are.
+    // Each row's picked cells bound the band of grid columns that picks just them: it has to start
+    // no later than the first ends and end no earlier than the last starts, and stay off their
+    // neighbours: start where the first starts when a cell comes before it, end where the last
+    // ends when a cell comes after it. A row with no cell past its last picked one (the rest of it
+    // empty, `gridAfter`) leaves the band free to run on, and one with none before, to start
+    // earlier. (`want` is sorted, so a row's cells come in order.)
+    let last_col = t.cols().saturating_sub(1);
+    let (mut lo, mut start_max, mut end_min, mut hi) = (0, last_col, 0, last_col);
+    let (mut left, mut right) = (last_col, 0);
+    for cs in want.chunk_by(|a, b| a.0 == b.0) {
+        let (Some(&(r, first)), Some(&(_, last))) = (cs.first(), cs.last()) else { continue };
+        let ((fs, fe), (ls, le)) = (grid_cols(t, r, first), grid_cols(t, r, last));
+        if first > 0 {
+            lo = lo.max(fs);
+        }
+        if t.rows.get(r).is_some_and(|row| last + 1 < row.cells.len()) {
+            hi = hi.min(le);
+        }
+        (start_max, end_min) = (start_max.min(fe), end_min.max(ls));
+        (left, right) = (left.min(fs), right.max(le));
+    }
+    // The bands within those bounds, leftmost and narrowest first; one that picks the same cells keeps the
+    // selection's text and its corners as they are.
+    let exact = (lo..=start_max).flat_map(|a| (end_min.max(a)..=hi).map(move |b| (a, b))).find(|&cols| picks(cols));
+    if let Some(exact) = exact {
         if let Some(c) = s.column.as_mut().and_then(|b| b.cells.as_mut()) {
             c.cols = exact;
         }
         return Ok(());
     }
-    let cover = (rows.iter().map(|x| x.0).min().unwrap_or(0), rows.iter().map(|x| x.1).max().unwrap_or(0));
-    select_range(s, story, tp, range.rows, cover).map(|_| ())
+    // Otherwise the columns from the leftmost of the cells to the rightmost, so none drops out.
+    select_range(s, story, tp, range.rows, (left.min(right), right)).map(|_| ())
 }
 
 /// Extend the selection from its anchor to `to` the way Word does around tables: from one cell
