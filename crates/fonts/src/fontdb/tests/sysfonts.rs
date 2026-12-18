@@ -888,6 +888,7 @@ fn a_check_box_draws_every_state_in_one_face() {
     db.set_system_fallback(false);
     let primary = db.face("Inter", "Regular");
     assert!(!primary.covers('☐'), "the requested face lacks the boxes");
+    let mixed = db.fallback_for_diagram(&['☐', 'A'], primary.id(), false).unwrap();
     // A listed symbol face with ☐ and ☑ only, then a later one with all three.
     db.add_document_fonts(vec![
         (named_face("SourceSerif4-Regular.ttf", "Apple Symbols"), "Apple Symbols".to_string()),
@@ -897,6 +898,14 @@ fn a_check_box_draws_every_state_in_one_face() {
     assert!(faces.iter().all(|f| *f == faces[0]), "one face for every state: {faces:?}");
     let run = db.fallback_for_run(&['☐', '☑'], primary.id(), false, false).expect("a face has them");
     assert_eq!(run.id(), faces[0], "a run of them takes the same face");
+    for missing in [&['☐'][..], &['☑'], &['☒'], &['☐', '☑', '☐']] {
+        for prefer_serif in [false, true] {
+            let diagram = db.fallback_for_diagram(missing, primary.id(), prefer_serif).unwrap();
+            assert_eq!(diagram.id(), run.id(), "diagram labels and body text agree for {missing:?}");
+        }
+    }
+    assert_eq!(db.fallback_for_diagram(&['☐', 'A'], primary.id(), false).unwrap().id(), mixed.id(), "mixed labels keep normal ranking");
+    assert_ne!(db.fallback_for_diagram(&['☐'], run.id(), false).unwrap().id(), run.id(), "the excluded face stays excluded");
 }
 
 #[test]
@@ -914,6 +923,11 @@ fn a_bold_check_box_draws_every_state_in_one_face() {
     assert!(faces.iter().all(|f| *f == faces[0]), "one face for every state: {faces:?}");
     let run = db.fallback_for_run(&['☐', '☑'], primary.id(), true, false).expect("a face has them");
     assert_eq!(run.id(), faces[0], "a bold run of them takes the same face");
+    let diagram = db.fallback_for_diagram(&['☐'], primary.id(), false).unwrap();
+    let bold = db.face(&diagram.family, "Bold");
+    assert!(bold.covers('☐') && !bold.covers('☒'));
+    assert!(!bold.can_style_fallback(&diagram, &['☐']), "ticking a bold label must not change faces");
+    assert!(bold.can_style_fallback(&diagram, &['A']), "ordinary labels can still use bold");
 }
 
 #[test]
@@ -1049,6 +1063,29 @@ fn cataloged_family_without_glyph_is_not_loaded_by_fallback_and_rescan_clears_mi
     assert!(db.sys.lock().unwrap().tried.is_empty(), "rescan clears sys.tried");
     let resolved = db.fallback_for('●', primary.id()).expect("rescan drops cached miss and reloads replaced Arial.ttf");
     assert_eq!(resolved.family, "Arial");
+}
+
+/// A search that has exhausted the old catalog can finish after a rescan (#8934).
+/// Neither the system miss nor the character fallback may poison the new catalog.
+#[test]
+fn rescan_between_system_search_and_cache_publication_retries_the_missing_glyph() {
+    let dir = font_dir("rescan-before-miss");
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    db.load_system_fonts();
+    let primary = db.face(FALLBACK_FAMILY, "Regular");
+    let missing = '\u{F0070}';
+    let file = dir.join("new.ttf");
+    let count = db.read_faces().len();
+    *db.system_miss_hook.lock().unwrap() = Some(Box::new(move |db| {
+        std::fs::write(file, mapping("SourceSans3-Regular.ttf", "New Sysfont 1", missing as u32, missing as u32)).unwrap();
+        db.load_system_fonts();
+        assert_eq!(db.read_faces().len(), count, "cataloging a file hasn't loaded its face");
+    }));
+    assert!(db.fallback_for(missing, primary.id()).is_none());
+    assert!(!db.sys.lock().unwrap().misses.contains(&missing));
+    let face = db.fallback_for(missing, primary.id()).expect("the next lookup loads the newly cataloged file");
+    assert_eq!(face.family, "New Sysfont 1");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Diagram fallback matches the primary font's serif/sans classification while body-text

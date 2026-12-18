@@ -96,7 +96,13 @@ pub fn load_all(ctx: egui::Context) {
             let (keys, values) = (js_sys::Array::from(&keys), js_sys::Array::from(&values));
             for i in 0..keys.length().min(values.length()) {
                 let Some(name) = keys.get(i).as_string() else { continue };
-                let Ok(bytes) = values.get(i).dyn_into::<js_sys::Uint8Array>() else { continue };
+                let bytes = match values.get(i).dyn_into::<js_sys::Uint8Array>() {
+                    Ok(b) => b,
+                    Err(_) => {
+                        log::warn!("stored font entry {i} is not a byte array");
+                        continue;
+                    }
+                };
                 if bytes.length() as usize > wordcraft_fonts::MAX_FONT_FILE_BYTES {
                     log::warn!("stored font {name} is too large; skipped");
                     continue;
