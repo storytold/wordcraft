@@ -2256,6 +2256,143 @@ fn num_dangling_definition_side() {
     assert_finding(&report, "NUM-DANGLING", Some("word/numbering.xml"));
 }
 
+/// No-root fallback: with no officeDocument relationship the package has no
+/// established root, so supporting parts are discovered by content type.
+/// The numbering part carries two disagreeing Overrides, one of them the
+/// numbering type. A conflicted declaration may still select the part, so
+/// type-based discovery must not conclude the part is absent and report the
+/// styles part's retained reference as missing the definition the part
+/// actually holds. (Declaration order matters on this surface: the recorded
+/// effective type is the last declaration, so the numbering type is
+/// declared first.)
+#[test]
+fn num_dangling_conflicting_numbering_type_is_not_absent_in_fallback() {
+    let mut d = Doc::minimal();
+    d.set("_rels/.rels", rels_xml(""));
+    d.set("[Content_Types].xml", content_types_xml(&[], &[("/word/numbering.xml", CT_NUMBERING), ("/word/numbering.xml", "application/xml")]));
+    d.set(
+        "word/numbering.xml",
+        format!(
+            r#"<?xml version="1.0"?><w:numbering xmlns:w="{W_NS}"><w:abstractNum w:abstractNumId="0"/><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+        ),
+    );
+    d.add_with_override(
+        "word/styles.xml",
+        CT_STYLES,
+        format!(
+            r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:styleId="ListPara"><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style></w:styles>"#
+        ),
+    );
+    let report = validate(&d);
+    assert!(!has(&report, "NUM-DANGLING"), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("unknown numbering selection")), "notes: {:?}", report.coverage_notes);
+}
+
+/// No-root fallback with TWO numbering parts whose Overrides each carry
+/// both the numbering type and application/xml, in opposite orders. A
+/// conflicted declaration establishes no source: selection is unknown in
+/// both orders, so the styles reference is never reported dangling against
+/// a part picked by last-wins order. (In one order the pre-fix discovery
+/// picks the part that lacks the referenced definition and reports it.)
+#[test]
+fn num_dangling_conflicted_singletons_are_unknown_in_both_orders() {
+    let numbering = |id: u32| {
+        format!(
+            r#"<?xml version="1.0"?><w:numbering xmlns:w="{W_NS}"><w:abstractNum w:abstractNumId="0"/><w:num w:numId="{id}"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+        )
+    };
+    for (a_types, b_types) in [
+        (("application/xml", CT_NUMBERING), (CT_NUMBERING, "application/xml")),
+        ((CT_NUMBERING, "application/xml"), ("application/xml", CT_NUMBERING)),
+    ] {
+        let mut d = Doc::minimal();
+        d.set("_rels/.rels", rels_xml(""));
+        d.set(
+            "[Content_Types].xml",
+            content_types_xml(
+                &[],
+                &[
+                    ("/word/a.xml", a_types.0),
+                    ("/word/a.xml", a_types.1),
+                    ("/word/b.xml", b_types.0),
+                    ("/word/b.xml", b_types.1),
+                    ("/word/styles.xml", CT_STYLES),
+                ],
+            ),
+        );
+        // a.xml defines only numId 2; b.xml defines the referenced numId 1.
+        d.set("word/a.xml", numbering(2));
+        d.set("word/b.xml", numbering(1));
+        d.set(
+            "word/styles.xml",
+            format!(
+                r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:styleId="ListPara"><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style></w:styles>"#
+            ),
+        );
+        let report = validate(&d);
+        assert!(!has(&report, "NUM-DANGLING"), "{a_types:?}/{b_types:?}: {:?}", report.findings);
+        assert!(report.coverage_notes.iter().any(|n| n.contains("unknown numbering selection")), "notes: {:?}", report.coverage_notes);
+    }
+}
+
+/// No-root fallback on an INCOMPLETE manifest: [Content_Types].xml omits
+/// its closing </Types>, and the only numbering candidate is selected by
+/// a Default for its extension. of() withholds Defaults on an incomplete
+/// manifest, and could_be must not consult them either: the unknown is
+/// unexamined discovery ("source discovery was not fully examined"), not
+/// a conflicting declaration that does not exist.
+#[test]
+fn num_dangling_incomplete_manifest_default_is_unexamined_not_conflicted() {
+    let mut d = Doc::minimal();
+    d.set("_rels/.rels", rels_xml(""));
+    let mut types = content_types_xml(&[("abc", CT_NUMBERING)], &[("/word/styles.xml", CT_STYLES)]);
+    let full = types.len();
+    types.truncate(full - "</Types>".len());
+    d.set("[Content_Types].xml", types);
+    d.set(
+        "word/a.abc",
+        format!(
+            r#"<?xml version="1.0"?><w:numbering xmlns:w="{W_NS}"><w:abstractNum w:abstractNumId="0"/><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+        ),
+    );
+    d.set(
+        "word/styles.xml",
+        format!(
+            r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:styleId="ListPara"><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style></w:styles>"#
+        ),
+    );
+    let report = validate(&d);
+    assert!(!has(&report, "NUM-DANGLING"), "{:?}", report.findings);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("unknown numbering selection") && n.contains("source discovery was not fully examined")),
+        "notes: {:?}",
+        report.coverage_notes
+    );
+    assert!(!report.coverage_notes.iter().any(|n| n.contains("conflicting content-type declaration")), "notes: {:?}", report.coverage_notes);
+}
+
+/// A conflicted Override pair for docProps/custom.xml establishes no
+/// selection: the duplicate-name check is withheld (with the unknown
+/// note) in both declaration orders, instead of running whenever the
+/// last declaration happens to name the custom-properties type.
+#[test]
+fn prop_dup_name_conflicted_singleton_is_withheld() {
+    for overrides in [
+        [("/docProps/custom.xml", "application/xml"), ("/docProps/custom.xml", CT_CUSTOM_PROPS)],
+        [("/docProps/custom.xml", CT_CUSTOM_PROPS), ("/docProps/custom.xml", "application/xml")],
+    ] {
+        let mut d = Doc::minimal();
+        d.set("[Content_Types].xml", content_types_xml(&[], &overrides));
+        d.set(
+            "docProps/custom.xml",
+            r#"<?xml version="1.0"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="Reviewer"><vt:lpwstr>A</vt:lpwstr></property><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="REVIEWER"><vt:lpwstr>B</vt:lpwstr></property></Properties>"#.to_string(),
+        );
+        let report = validate(&d);
+        assert!(!has(&report, "PROP-DUP-NAME"), "{overrides:?}: {:?}", report.findings);
+        assert!(report.coverage_notes.iter().any(|n| n.contains("custom-properties selection is unknown")), "notes: {:?}", report.coverage_notes);
+    }
+}
+
 #[test]
 fn num_matched_does_not_fire() {
     let mut d = Doc::minimal();
@@ -2690,6 +2827,102 @@ fn struct_end_p_other_block_kinds() {
     let mut d = Doc::minimal();
     d.set_document("<w:tbl><w:tr><w:tc><w:tbl/></w:tc></w:tr></w:tbl>");
     assert_finding(&validate(&d), "STRUCT-END-P", Some("word/document.xml"));
+}
+
+/// Two prefixes bound to the SAME unresolved entity are one declaration
+/// scenario, not two: the cell ends in a table in every scenario
+/// (the known nested table, or the candidate that ends the cell under that
+/// binding), so STRUCT-END-P fires. Independent declarations keep the
+/// candidates apart and the ending stays unestablished.
+#[test]
+fn struct_end_p_shared_unresolved_binding_ends_in_table() {
+    let document_with = |q_val: &str, r_val: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:document SYSTEM "ext.dtd"><w:document xmlns:w="{W_NS}" xmlns:q="{q_val}" xmlns:r="{r_val}"><w:body><w:tbl><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><q:p/><r:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></r:tbl></w:tc></w:tr></w:tbl></w:body></w:document>"#
+            ),
+        );
+        d
+    };
+    let report = validate(&document_with("&e;", "&e;"));
+    assert!(has(&report, "STRUCT-END-P"), "shared binding: {:?}", report.findings);
+    let report = validate(&document_with("&e1;", "&e2;"));
+    assert!(!has(&report, "STRUCT-END-P"), "independent bindings: {:?}", report.findings);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided")),
+        "independent bindings must record the withholding, not silently omit the check: {:?}",
+        report.coverage_notes
+    );
+}
+
+/// Two unprefixed elements whose DEFAULT namespaces are spelled through
+/// different unresolved entities are independent declarations, exactly as
+/// two prefixes bound to different entities are. The cell first holds a
+/// known table; under one interpretation the paragraph candidate is the
+/// terminal block, under another the table candidate is, so the ending is
+/// unestablished and STRUCT-END-P is withheld (with its note). Keying both
+/// candidates by the empty prefix would merge them, let the table
+/// overwrite the paragraph, and manufacture the error.
+#[test]
+fn struct_end_p_independent_default_namespaces_withhold() {
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY e "{W_NS}"><!ENTITY f "urn:foreign">]><w:document xmlns:w="{W_NS}"><w:body><w:tbl><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><p xmlns="&e;"/><tbl xmlns="&f;"><w:tr><w:tc><w:p/></w:tc></w:tr></tbl></w:tc></w:tr></w:tbl></w:body></w:document>"#
+        ),
+    );
+    let report = validate(&d);
+    assert!(!has(&report, "STRUCT-END-P"), "independent defaults: {:?}", report.findings);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided")),
+        "withholding note: {:?}",
+        report.coverage_notes
+    );
+}
+
+/// The same independence with the entities declared by an external subset
+/// the scan does not read: the spellings stay unresolved and distinct.
+#[test]
+fn struct_end_p_independent_default_namespaces_external_subset_withhold() {
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document SYSTEM "ext.dtd"><w:document xmlns:w="{W_NS}"><w:body><w:tbl><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><p xmlns="&e;"/><tbl xmlns="&f;"><w:tr><w:tc><w:p/></w:tc></w:tr></tbl></w:tc></w:tr></w:tbl></w:body></w:document>"#
+        ),
+    );
+    let report = validate(&d);
+    assert!(!has(&report, "STRUCT-END-P"), "external-subset defaults: {:?}", report.findings);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided")),
+        "withholding note: {:?}",
+        report.coverage_notes
+    );
+}
+
+/// A default namespace inherited from an ancestor and a divergent local
+/// redeclaration are different declarations: the inherited paragraph
+/// candidate keys by the inherited value, the redeclaring table starts a
+/// candidate of its own, and the ending stays unestablished.
+#[test]
+fn struct_end_p_redeclared_default_namespace_withholds() {
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY e "{W_NS}"><!ENTITY f "urn:foreign">]><w:document xmlns:w="{W_NS}"><w:body><w:tbl xmlns="&e;"><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><p/><tbl xmlns="&f;"><w:tr><w:tc><w:p/></w:tc></w:tr></tbl></w:tc></w:tr></w:tbl></w:body></w:document>"#
+        ),
+    );
+    let report = validate(&d);
+    assert!(!has(&report, "STRUCT-END-P"), "redeclared default: {:?}", report.findings);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided")),
+        "withholding note: {:?}",
+        report.coverage_notes
+    );
 }
 
 /// Wrapper endings are unknown, not violations: an sdt, customXml or altChunk can hold a
@@ -3557,6 +3790,33 @@ fn note_pr_listing_missing() {
     let report = validate(&d);
     assert_eq!(report.findings.iter().filter(|f| f.rule == "NOTE-PR-LISTING").count(), 2, "{:?}", report.findings);
     assert_finding(&report, "NOTE-PR-LISTING", Some("word/footnotes.xml"));
+}
+
+/// The only footnotePr listing sits inside an AlternateContent wrapper of
+/// unresolved namespace in settings, so it is never examined: the settings
+/// listing is unestablished and the absence direction must be withheld
+/// (the join reports Incomplete) instead of flagging the special note.
+#[test]
+fn note_pr_listing_inside_unresolved_wrapper_is_withheld() {
+    let mut d = Doc::minimal();
+    d.add_with_override(
+        "word/footnotes.xml",
+        CT_FOOTNOTES,
+        format!(r#"<?xml version="1.0"?><w:footnotes xmlns:w="{W_NS}"><w:footnote w:type="separator" w:id="0"><w:p/></w:footnote></w:footnotes>"#),
+    );
+    d.add_with_override(
+        "word/settings.xml",
+        CT_SETTINGS,
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:settings SYSTEM "ext.dtd"><w:settings xmlns:w="{W_NS}"><x:AlternateContent xmlns:x="&ext;"><w:footnotePr><w:footnote w:id="0"/></w:footnotePr></x:AlternateContent></w:settings>"#
+        ),
+    );
+    d.set_doc_rels(
+        r#"<Relationship Id="rfootnotes" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/><Relationship Id="rsettings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>"#,
+    );
+    let report = validate(&d);
+    assert!(!has(&report, "NOTE-PR-LISTING"), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("could not be fully joined")), "notes: {:?}", report.coverage_notes);
 }
 
 /// A listing inside a section's sectPr does NOT count: the listing

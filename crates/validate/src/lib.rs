@@ -3387,22 +3387,51 @@ fn check_name_dups(entry: &package::Entry, cap: usize, acc: &mut Acc, fonts: boo
     true
 }
 
-/// The part whose effective content type is `ct`, if any. Supporting parts are found by type, not
-/// by their conventional file name or folder.
+/// The part whose content-type declarations all agree on `ct`, if any. Supporting parts are found
+/// by type, not by their conventional file name or folder. A part whose declarations conflict, one
+/// of them being `ct`, is not counted; it makes the result `Unknown` instead, even when another
+/// part is established. Two or more established parts are `Ambiguous`.
 fn find_by_type<'a>(pkg: &'a Package, ct: &str) -> Resolution<&'a package::Entry> {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.entries*1";
+        collections: "field.content_types*2,field.entries*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    let mut candidates = pkg.entries.iter().filter(|e| !e.is_dir && pkg.content_types.of(&e.name) == Some(ct));
-    let first = candidates.next();
-    if candidates.next().is_some() {
-        return Resolution::Ambiguous("multiple content-type candidates compete");
+    let mut first = None;
+    let mut conflicted = false;
+    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+        // Only an established match counts as a candidate: a part whose
+        // selecting declaration conflicts may carry this type, but the
+        // manifest does not establish that it does, so it cannot win the
+        // singleton itself.
+        if pkg.content_types.established(&e.name, ct) {
+            if first.is_some() {
+                return Resolution::Ambiguous("multiple content-type candidates compete");
+            }
+            first = Some(e);
+        } else if pkg.content_types.could_be(&e.name, ct) {
+            // A part whose selecting declaration conflicts may still carry
+            // this type (the requested type is one of its declared values).
+            conflicted = true;
+        }
+    }
+    if conflicted {
+        // A conflicted candidate may carry this type, so neither absence
+        // (no established candidate) nor uniqueness (one established
+        // candidate) is established: a package relationship may select
+        // the conflicted part, and the reader follows the relationship,
+        // so the established part must not be checked as if it were the
+        // document's source.
+        let reason = if first.is_some() {
+            "a conflicting content-type declaration may also select this type, so the established candidate is not established as the singleton"
+        } else {
+            "a conflicting content-type declaration may select this type"
+        };
+        return Resolution::Unknown(reason);
     }
     Resolution::discovered(first, !discovery_unavailable(pkg, None))
 }

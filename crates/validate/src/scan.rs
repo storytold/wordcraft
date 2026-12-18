@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::xml::{AttrValue, XmlReader};
 use quick_xml::events::attributes::Attribute;
@@ -654,13 +655,27 @@ fn is_alternate_content(id: &ElemId) -> bool {
     id.ns == Some(NS_MC.as_bytes()) && id.local == "AlternateContent"
 }
 
-/// The last observed direct block child of a table cell.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Possible terminal-block outcomes for a table cell, across the interpretations
+/// its unresolved namespace bindings permit.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum TcEnd {
-    /// A paragraph satisfies the cell's terminal-block requirement.
-    Paragraph,
-    /// A nested table: the one non-paragraph ending calibration shows Word rejecting.
-    Other,
+    /// Every interpretation leaves no known terminal table: a paragraph, a wrapper
+    /// that may hold one, or no block yet.
+    #[default]
+    NoKnownTable,
+    /// Every interpretation leaves a terminal table: the one non-paragraph ending
+    /// calibration shows Word rejecting.
+    Table,
+    /// Whether the cell ends in a table depends on an unresolved element.
+    PossibleTable,
+}
+
+impl TcEnd {
+    /// Combine the outcome so far with a candidate that is terminal only under one
+    /// interpretation: agreement keeps the outcome, disagreement leaves it possible.
+    fn with_unresolved_block(self, candidate: Self) -> Self {
+        if self == candidate { self } else { Self::PossibleTable }
+    }
 }
 
 struct Frame {
@@ -711,8 +726,14 @@ struct Frame {
     tc_known_block: bool,
     /// A direct child of unresolved namespace named like a block element was seen in this cell.
     tc_unresolved_candidate: bool,
-    /// None also represents an unknown last block in skipped AlternateContent.
-    tc_last_block: Option<TcEnd>,
+    /// The cell's terminal outcome if none of the inherited unresolved bindings is
+    /// WordprocessingML, folded with any locally declared candidates.
+    tc_end: TcEnd,
+    /// The last direct block each inherited unresolved binding could supply, keyed by
+    /// the binding's raw value: prefixes declared with the same value share one
+    /// binding (their namespace names come from the same replacement text), while a
+    /// tag declaring a different value starts a separate candidate.
+    tc_binding_ends: TcBindingEnds,
     is_del: bool,
     is_wrapper: bool,
     /// This frame is an `mc:AlternateContent` element.
@@ -724,6 +745,74 @@ struct Frame {
     /// The element was opened inside a skipped `mc:AlternateContent` subtree, so its closing event
     /// must not touch the frame counters or report structural findings.
     suppressed: bool,
+}
+
+type OpenBindings = HashMap<u64, Vec<(Rc<[u8]>, usize)>>;
+
+/// A namespace binding's raw value with its fingerprint, computed once when the
+/// binding is declared.
+#[derive(Clone)]
+struct BindingKey {
+    value: Rc<[u8]>,
+    fingerprint: u64,
+}
+
+/// The last direct block each unresolved binding of a cell could supply, indexed
+/// by the binding's fingerprint.
+#[derive(Default)]
+struct TcBindingEnds {
+    by_hash: HashMap<u64, Vec<(Rc<[u8]>, TcEnd)>>,
+}
+
+impl TcBindingEnds {
+    fn record(&mut self, key: BindingKey, end: TcEnd) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.by_hash*1";
+            scope: "one cell's unresolved binding candidates";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+            package_loss: "independent";
+        }
+
+        let bucket = self.by_hash.entry(key.fingerprint).or_default();
+        if let Some(slot) = bucket.iter_mut().find(|(k, _)| Rc::ptr_eq(k, &key.value) || k[..] == key.value[..]) {
+            slot.1 = end;
+        } else {
+            bucket.push((key.value, end));
+        }
+    }
+
+    fn clear(&mut self) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.by_hash*3,type.HashMap*1";
+            scope: "one cell's unresolved binding candidates";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+            package_loss: "independent";
+        }
+
+        // `HashMap::clear` scans the whole table; drop a grown one instead.
+        if self.by_hash.capacity() > 64 {
+            self.by_hash = HashMap::new();
+        } else {
+            self.by_hash.clear();
+        }
+    }
+
+    fn ends(&self) -> impl Iterator<Item = TcEnd> + '_ {
+        observation_contract! {
+            rules: "-";
+            collections: "field.by_hash*1";
+            scope: "one cell's unresolved binding candidates";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+            package_loss: "independent";
+        }
+
+        self.by_hash.values().flatten().map(|(_, end)| *end)
+    }
 }
 
 #[derive(Default)]
@@ -744,9 +833,22 @@ struct State {
     note_capped: bool,
     /// A `footnote` / `endnote` element of unresolved namespace was met (folded by role into `note_loss`).
     unresolved_note: (bool, bool),
+    /// Content was skipped under an `AlternateContent` wrapper whose namespace stayed unresolved and no
+    /// markup-compatibility wrapper was open: what the wrapper held was never examined.
+    unresolved_alt_content: bool,
     /// The `NOTE_*` collections an attribute or parent of unresolved namespace left unestablished.
     note_loss: u8,
     declared: Vec<Vec<String>>,
+    /// Raw `xmlns:prefix` values per open element scope, parallel to `declared`:
+    /// cell-ending candidates are keyed by the binding value in effect, which the
+    /// prefix-only `declared` stack does not retain.
+    ns_values: Vec<Vec<(String, BindingKey)>>,
+    /// Seeds the binding fingerprints of this part's scan, so they cannot be
+    /// precomputed offline.
+    hash_state: std::collections::hash_map::RandomState,
+    /// The canonical allocation of each raw value declared in a currently open
+    /// scope, by fingerprint, with the number of open declarations sharing it.
+    open_bindings: OpenBindings,
     /// The pairing families (`FAMILY_*`) an element of unresolved namespace could belong to, by its local name: a
     /// counterpart of that family may hide in it, so that family's completion reports cannot run (`ElemId::unresolved`).
     unresolved_families: u8,
@@ -1188,8 +1290,10 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 };
                 let was_suppressed = state.alt_depth > 0;
+                state.unresolved_alt_content |= in_unresolved_alt(&state);
                 let decls = declarations(&attrs);
                 state.declared.push(decls);
+                push_ns_scope(&mut state, &attrs);
                 note_unresolved_element(&mut state, &mut id, &[]);
                 record_root_profile(&mut state, is_root, &id);
                 let is_alt = enter_alt(&mut state, &id, part, acc);
@@ -1247,6 +1351,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 };
                 let was_suppressed = state.alt_depth > 0;
+                state.unresolved_alt_content |= in_unresolved_alt(&state);
                 let decls = declarations(&attrs);
                 note_unresolved_element(&mut state, &mut id, &decls);
                 record_root_profile(&mut state, is_root, &id);
@@ -1283,6 +1388,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             }
             Ok(Event::End(_)) => {
                 state.declared.pop();
+                pop_ns_scope(&mut state);
                 if let Some(f) = state.frames.pop() {
                     if f.alt {
                         exit_alt(&mut state, part, &mut out, acc);
@@ -1595,6 +1701,21 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
     Some(attrs)
 }
 
+/// Whether an `AlternateContent` wrapper whose namespace stayed unresolved is open and no
+/// markup-compatibility wrapper is: content under it is skipped without being examined.
+fn in_unresolved_alt(state: &State) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.alt_stack*2";
+        scope: "the open AlternateContent wrappers of one part scan";
+        loss: "none; the open wrappers are fully held";
+        fallback: "not applicable";
+        package_loss: "independent";
+    }
+
+    state.alt_stack.iter().any(|c| !c.is_mc) && !state.alt_stack.iter().any(|c| c.is_mc)
+}
+
 /// Handle an `mc:AlternateContent` opening tag: bump the suppression depth, note it once per part,
 /// and stop the immediately enclosing `w:tc` from being reported empty (its block content is in a
 /// branch we deliberately do not read).
@@ -1643,7 +1764,8 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
             f.tc_has_block = true;
             f.tc_known_block = true;
             // The skipped branch may end in a paragraph; do not infer its terminal kind.
-            f.tc_last_block = None;
+            f.tc_end = TcEnd::NoKnownTable;
+            f.tc_binding_ends.clear();
         }
     }
     is_alt
@@ -1735,6 +1857,15 @@ fn flush_unclosed_pending_dml(state: &mut State, out: &mut PartScan, cap: usize)
 
 /// Construct a stack frame for the element indicating whether it is a table cell, deletion, or revision wrapper.
 fn frame_for(id: &ElemId) -> Frame {
+    observation_contract! {
+        rules: "-";
+        collections: "-";
+        scope: "one element's frame";
+        loss: "none; the frame starts empty";
+        fallback: "not applicable";
+        package_loss: "independent";
+    }
+
     let w = id.w();
     let local = id.local.as_str();
     Frame {
@@ -1774,7 +1905,8 @@ fn frame_for(id: &ElemId) -> Frame {
         tc_has_block: false,
         tc_known_block: false,
         tc_unresolved_candidate: false,
-        tc_last_block: None,
+        tc_end: TcEnd::NoKnownTable,
+        tc_binding_ends: TcBindingEnds::default(),
         is_del: w && local == "del",
         is_wrapper: w && matches!(local, "ins" | "del" | "moveFrom" | "moveTo"),
         alt: false,
@@ -1790,7 +1922,7 @@ fn frame_for(id: &ElemId) -> Frame {
 fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-END-P,STRUCT-TC-NO-P";
-        collections: "field.withheld*1";
+        collections: "field.ends*1,field.withheld*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1800,8 +1932,19 @@ fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mu
     if !f.is_tc || !role.is_main() {
         return;
     }
-    if f.tc_has_block && f.tc_last_block == Some(TcEnd::Other) {
-        acc.add(&crate::STRUCT_END_P, Some(part.to_string()), format!("w:tc in {part} does not end with a paragraph"));
+    // Each retained candidate can be the last block, with its binding read as
+    // WordprocessingML and the competing bindings read as foreign: the ending is
+    // decided only when every interpretation agrees.
+    let mut outcome = f.tc_end;
+    for end in f.tc_binding_ends.ends() {
+        outcome = outcome.with_unresolved_block(end);
+    }
+    match outcome {
+        TcEnd::Table => acc.add(&crate::STRUCT_END_P, Some(part.to_string()), format!("w:tc in {part} does not end with a paragraph")),
+        TcEnd::PossibleTable => {
+            state.withheld.insert("STRUCT-END-P");
+        }
+        TcEnd::NoKnownTable => {}
     }
     if !f.tc_has_block {
         acc.add(&crate::STRUCT_TC_NO_P, Some(part.to_string()), format!("w:tc in {part} has no block-level content"));
@@ -1836,28 +1979,40 @@ fn note_withheld(state: &State, part: &str, acc: &mut Acc) {
 /// A block-level child satisfies its enclosing `w:tc` (ECMA-376 Part 1 §17.4.65: a cell with no
 /// block content is corrupt). Only the immediately enclosing frame is checked, so a run-level
 /// `w:sdt` inside a `w:p` does not satisfy the cell. Also record the terminal block kind.
-fn mark_block_content(state: &mut State, id: &ElemId) {
+fn mark_block_content(state: &mut State, id: &ElemId, attrs: &[Attribute], own_on_stack: bool) {
     observation_contract! {
         rules: "-";
-        collections: "field.frames*2";
+        collections: "field.frames*2,field.ns_values*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    if id.unresolved {
-        // It may be a paragraph or a table (by its local name): the cell has block content, of unknown last kind.
-        if matches!(id.local.as_str(), "p" | "tbl" | "sdt" | "customXml" | "altChunk")
-            && let Some(f) = state.frames.last_mut().filter(|f| f.is_tc)
-        {
-            f.tc_has_block = true;
-            f.tc_unresolved_candidate = true;
-            f.tc_last_block = None;
-        }
+    if !(id.w() || id.unresolved) || !matches!(id.local.as_str(), "p" | "tbl" | "sdt" | "customXml" | "altChunk") {
         return;
     }
-    if !id.w() || !matches!(id.local.as_str(), "p" | "tbl" | "sdt" | "customXml" | "altChunk") {
+    // A nested table is the only calibrated non-paragraph ending. A wrapper can
+    // contain a terminal paragraph that this check does not inspect, so every
+    // other block kind leaves no known terminal table.
+    let end = if id.local == "tbl" { TcEnd::Table } else { TcEnd::NoKnownTable };
+    if id.unresolved {
+        // It may be a paragraph or a table (by its local name): the cell has block
+        // content whose terminal kind is a candidate, keyed by the namespace
+        // binding in effect for its prefix. Only the immediately enclosing
+        // frame can consume the candidate, so it is checked before the
+        // binding is resolved: the resolution searches the declaration
+        // scopes and is wasted on any other parent. Inherited keys share
+        // the binding stack's Rc<[u8]> without copying the raw value.
+        let Some(f) = state.frames.last_mut().filter(|f| f.is_tc) else {
+            return;
+        };
+        f.tc_has_block = true;
+        f.tc_unresolved_candidate = true;
+        match cell_binding_key(&state.ns_values, &state.open_bindings, &state.hash_state, id, attrs, own_on_stack) {
+            Some(key) => f.tc_binding_ends.record(key, end),
+            None => f.tc_end = f.tc_end.with_unresolved_block(end),
+        }
         return;
     }
     if let Some(f) = state.frames.last_mut()
@@ -1865,15 +2020,150 @@ fn mark_block_content(state: &mut State, id: &ElemId) {
     {
         f.tc_has_block = true;
         f.tc_known_block = true;
-        // Only a nested table is a *known* non-paragraph ending (calibration fixture 32).
-        // The wrapper kinds (sdt, customXml, altChunk) can hold a terminal paragraph the
-        // scanner does not descend into, so they leave the terminal kind unknown — the
-        // same treatment a skipped AlternateContent branch gets in enter_alt.
-        f.tc_last_block = match id.local.as_str() {
-            "p" => Some(TcEnd::Paragraph),
-            "tbl" => Some(TcEnd::Other),
-            _ => None,
+        f.tc_end = end;
+        f.tc_binding_ends.clear();
+    }
+}
+
+/// The binding key for an unresolved element's cell-ending candidate: the raw
+/// namespace value in effect for its prefix. An element that does not redeclare
+/// the prefix, or redeclares it with a raw value an open scope already carries,
+/// shares that scope's key (and its allocation); a divergent own redeclaration
+/// is a candidate of its own, keyed by that value. A prefix declared nowhere
+/// keys by its own name. Only an element without an unresolved prefix has no
+/// key. A start tag's own declarations are already on the binding stack; an
+/// empty tag's are read from its attributes, and never retained.
+fn cell_binding_key(
+    ns_values: &[Vec<(String, BindingKey)>],
+    open_bindings: &OpenBindings,
+    hash_state: &std::collections::hash_map::RandomState,
+    id: &ElemId<'_>,
+    attrs: &[Attribute<'_>],
+    own_on_stack: bool,
+) -> Option<BindingKey> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "one unresolved element and the namespace declarations in scope for it";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let prefix = id.unknown.as_deref()?;
+    let ancestor = ns_values.iter().rev().find_map(|scope| scope.iter().find(|(p, _)| p == prefix).map(|(_, v)| v));
+    // The declared prefix of an attribute: a bare `xmlns` declares the
+    // default namespace, whose prefix is the empty name an unresolved
+    // default-namespace element carries.
+    let own = if own_on_stack {
+        None
+    } else {
+        attrs
+            .iter()
+            .filter_map(|a| {
+                let key = a.key.as_ref();
+                if key == b"xmlns" {
+                    Some((&b""[..], &a.value))
+                } else {
+                    key.strip_prefix(b"xmlns:").filter(|p| !p.is_empty()).map(|p| (p, &a.value))
+                }
+            })
+            .find(|(p, _)| *p == prefix.as_bytes())
+            .map(|(_, v)| v)
+    };
+    Some(match (own, ancestor) {
+        (Some(value), Some(inherited)) if value[..] == inherited.value[..] => inherited.clone(),
+        (Some(value), _) => open_or_fresh_binding(open_bindings, hash_state, &value[..]),
+        (None, Some(inherited)) => inherited.clone(),
+        (None, None) => open_or_fresh_binding(open_bindings, hash_state, prefix.as_bytes()),
+    })
+}
+
+/// The key of a raw value that no scope will retain: an open scope's canonical
+/// allocation when one carries the same bytes (no refcount taken), else a new one.
+fn open_or_fresh_binding(open_bindings: &OpenBindings, hash_state: &std::collections::hash_map::RandomState, bytes: &[u8]) -> BindingKey {
+    observation_contract! {
+        rules: "-";
+        collections: "-";
+        scope: "one namespace value";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let fingerprint = std::hash::BuildHasher::hash_one(hash_state, bytes);
+    let open = open_bindings.get(&fingerprint).and_then(|bucket| bucket.iter().find(|(k, _)| k[..] == *bytes));
+    BindingKey { value: open.map_or_else(|| Rc::from(bytes), |(k, _)| Rc::clone(k)), fingerprint }
+}
+
+/// Open one element's declaration scope: each raw value shares the canonical
+/// allocation of an equal value declared in any open scope (or becomes it).
+fn push_ns_scope(state: &mut State, attrs: &[Attribute]) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.ns_values*1,type.Vec*1";
+        scope: "one element's namespace declarations";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let mut scope = Vec::new();
+    for a in attrs {
+        let key = a.key.as_ref();
+        let prefix = if key == b"xmlns" {
+            lossy(b"")
+        } else {
+            match key.strip_prefix(b"xmlns:") {
+                Some(p) if !p.is_empty() => lossy(p),
+                _ => continue,
+            }
         };
+        let fingerprint = std::hash::BuildHasher::hash_one(&state.hash_state, &a.value[..]);
+        let bucket = state.open_bindings.entry(fingerprint).or_default();
+        let value = if let Some((k, open)) = bucket.iter_mut().find(|(k, _)| k[..] == a.value[..]) {
+            *open += 1;
+            Rc::clone(k)
+        } else {
+            let k: Rc<[u8]> = Rc::from(&a.value[..]);
+            bucket.push((Rc::clone(&k), 1));
+            k
+        };
+        scope.push((prefix, BindingKey { value, fingerprint }));
+    }
+    state.ns_values.push(scope);
+}
+
+/// Close the innermost declaration scope, releasing its canonical allocations.
+fn pop_ns_scope(state: &mut State) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.ns_values*1,type.HashMap*1";
+        scope: "one element's namespace declarations";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let Some(scope) = state.ns_values.pop() else {
+        return;
+    };
+    for (_, key) in scope {
+        let Some(bucket) = state.open_bindings.get_mut(&key.fingerprint) else {
+            continue;
+        };
+        if let Some(i) = bucket.iter().position(|(k, _)| Rc::ptr_eq(k, &key.value)) {
+            bucket[i].1 -= 1;
+            if bucket[i].1 == 0 {
+                bucket.swap_remove(i);
+            }
+        }
+        if bucket.is_empty() {
+            state.open_bindings.remove(&key.fingerprint);
+        }
+    }
+    if state.open_bindings.is_empty() && state.open_bindings.capacity() > 64 {
+        state.open_bindings = HashMap::new();
     }
 }
 
@@ -3126,7 +3416,7 @@ fn restore_branch(state: &mut State, prev: Option<(u32, bool, bool)>) {
 }
 
 fn on_open(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, role: PartRole, part: &str, acc: &mut Acc) {
-    mark_block_content(state, id);
+    mark_block_content(state, id, attrs, true);
     check_math_placement(state, id, role, part, acc);
     check_protection(id, attrs, res, role, part, acc);
     check_header_source(state, id, role, part, acc);
@@ -3151,7 +3441,7 @@ fn on_empty(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespace
         package_loss: "independent";
     }
 
-    mark_block_content(state, id);
+    mark_block_content(state, id, attrs, false);
     check_math_placement(state, id, role, part, acc);
     check_protection(id, attrs, res, role, part, acc);
     check_header_source(state, id, role, part, acc);
@@ -4086,6 +4376,12 @@ fn note_loss(state: &State, role: PartRole) -> u8 {
     let (footnote, endnote) = state.unresolved_note;
     let any = role.conflicting();
     let mut loss = state.note_loss | if state.note_capped { NOTE_ALL } else { 0 };
+    // A settings listing may sit inside an AlternateContent subtree skipped
+    // for an unresolved wrapper: its entries were never examined, so both
+    // listings of a settings part are unestablished.
+    if state.unresolved_alt_content && (role.is_settings() || any) {
+        loss |= NOTE_LIST_F | NOTE_LIST_E;
+    }
     if role.is_settings() || any {
         loss |= if footnote { NOTE_LIST_F } else { 0 } | if endnote { NOTE_LIST_E } else { 0 };
     }
@@ -4319,16 +4615,28 @@ fn deliberately_expand_ignorable_entities(raw: &[u8], decls: &BTreeMap<String, S
             "apos" => out.push('\''),
             "quot" => out.push('"'),
             _ => {
-                let expansion = if let Some(number) = name.strip_prefix('#') {
+                if let Some(number) = name.strip_prefix('#') {
                     let code = match number.strip_prefix(['x', 'X']) {
                         Some(hex) => u32::from_str_radix(hex, 16).ok()?,
                         None => number.parse().ok()?,
                     };
-                    char::from_u32(code)?.to_string()
+                    out.push(char::from_u32(code)?);
                 } else {
-                    decls.get(name).filter(|text| text.find(['&', '<']).is_none())?.clone()
-                };
-                out.push_str(&expansion);
+                    let replacement = decls.get(name)?;
+                    // Test the bound against the borrowed replacement before
+                    // spending any per-byte work on it: a replacement that
+                    // cannot fit yields no value whatever its content, so
+                    // neither the plain-text scan below nor the copy is
+                    // spent on it, only to be rejected by the length check
+                    // below, after the match.
+                    if out.len().saturating_add(replacement.len()) > 8192 {
+                        return None;
+                    }
+                    if replacement.find(['&', '<']).is_some() {
+                        return None;
+                    }
+                    out.push_str(replacement);
+                }
             }
         }
         if out.len() > 8192 {
@@ -6258,6 +6566,51 @@ mod tests {
     }
 
     #[test]
+    fn deliberately_expand_ignorable_entities_bounds_entity_expansion() {
+        let mut decls = BTreeMap::new();
+        decls.insert("big".to_string(), "x".repeat(9000));
+        decls.insert("small".to_string(), "begin".to_string());
+        // A replacement past the 8 KiB output bound yields no value.
+        assert_eq!(deliberately_expand_ignorable_entities(b"&big;", &decls), None);
+        // A short replacement is delivered verbatim, as are predefined and
+        // character references.
+        assert_eq!(deliberately_expand_ignorable_entities(b"&small;", &decls).as_deref(), Some("begin"));
+        assert_eq!(deliberately_expand_ignorable_entities(b"a&amp;b&#33;", &decls).as_deref(), Some("a&b!"));
+        // A replacement containing markup is not plain text and yields no value.
+        decls.insert("markup".to_string(), "<w:p/>".to_string());
+        assert_eq!(deliberately_expand_ignorable_entities(b"&markup;", &decls), None);
+    }
+
+    #[test]
+    fn deliberately_expand_ignorable_entities_checks_the_bound_before_copying() {
+        let mut decls = BTreeMap::new();
+        decls.insert("exact".to_string(), "x".repeat(8192));
+        decls.insert("over".to_string(), "x".repeat(8193));
+        // Exactly at the bound the replacement is delivered; one byte over, no value.
+        assert_eq!(deliberately_expand_ignorable_entities(b"&exact;", &decls).map(|v| v.len()), Some(8192));
+        assert_eq!(deliberately_expand_ignorable_entities(b"&over;", &decls), None);
+        // A preceding literal counts toward the same bound.
+        assert_eq!(deliberately_expand_ignorable_entities(b"a&exact;", &decls), None);
+
+        // The return value cannot distinguish a guard that runs before the
+        // copy from one that copies and only then rejects: both return
+        // None. The pin is therefore the
+        // codebase's timing idiom: with an 8 MiB replacement, a
+        // copy-then-reject path moves 32 GiB over 4,000 calls, while the
+        // pre-copy guard returns immediately.
+        decls.insert("huge".to_string(), "x".repeat(8 * 1024 * 1024));
+        let start = std::time::Instant::now();
+        for _ in 0..4_000 {
+            assert_eq!(deliberately_expand_ignorable_entities(b"&huge;", &decls), None);
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "oversized replacements were copied before rejection: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
     fn external_id_keywords_as_root_names_keep_internal_entities() {
         for root in ["SYSTEM", "PUBLIC", "ordinary"] {
             let xml = |tail: &str| format!(r#"<!DOCTYPE {root}{tail}[<!ENTITY ns "urn:example">]><{root}>&ns;</{root}>"#);
@@ -6832,5 +7185,215 @@ mod tests {
                 "valid NCName alias {good_prefix:?} with canonical \"end\" must close begin: {canonical:?}"
             );
         }
+    }
+
+    #[test]
+    fn nested_unresolved_table_cell_binding_withholds_cell_ending_checks() {
+        let xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<!DOCTYPE w:document [ <!ENTITY e "x"> ]>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:u="&e;urn:short">"#,
+            r#"<w:body><w:tbl><w:tr><w:tc>"#,
+            r#"<u:tbl><w:tr><w:tc><u:tbl><w:tr><w:tc><u:tbl><w:tr><w:tc>"#,
+            r#"</w:tc></w:tr></u:tbl></w:tc></w:tr></u:tbl></w:tc></w:tr></u:tbl>"#,
+            r#"</w:tc></w:tr></w:tbl></w:body></w:document>"#,
+        );
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let _ = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+        let report = acc.finish();
+        assert!(!report.findings.iter().any(|f| f.rule == "STRUCT-END-P"), "unresolved nested tables must not decide STRUCT-END-P: {report:?}");
+        // The innermost <w:tc></w:tc> is empty, so it produces exactly one STRUCT-TC-NO-P finding,
+        // while the three outer cells whose direct child is <u:tbl> withhold STRUCT-END-P and STRUCT-TC-NO-P.
+        assert_eq!(
+            report.findings.iter().filter(|f| f.rule == "STRUCT-TC-NO-P").count(),
+            1,
+            "only the empty innermost w:tc should produce STRUCT-TC-NO-P: {report:?}"
+        );
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided")),
+            "STRUCT-END-P must be withheld via a coverage note: {report:?}"
+        );
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("could not be decided")),
+            "STRUCT-TC-NO-P must be withheld for cells whose only block candidate is unresolved: {report:?}"
+        );
+    }
+
+    fn attr<'a>(key: &'a str, value: &'a str) -> Attribute<'a> {
+        Attribute { key: QName(key.as_bytes()), value: Cow::Borrowed(value.as_bytes()) }
+    }
+
+    fn unresolved(prefix: &str) -> ElemId<'static> {
+        ElemId { ns: None, local: "tbl".to_string(), unknown: Some(prefix.to_string()), unresolved: true }
+    }
+
+    #[test]
+    fn cell_binding_key_shares_inherited_rc_allocation() {
+        let mut state = State::default();
+        push_ns_scope(&mut state, &[attr("xmlns:u", "urn:shared")]);
+        let id = unresolved("u");
+        let k1 = cell_binding_key(&state.ns_values, &state.open_bindings, &state.hash_state, &id, &[], true).expect("inherited binding key");
+        let k2 = cell_binding_key(&state.ns_values, &state.open_bindings, &state.hash_state, &id, &[], false).expect("inherited binding key");
+        assert!(Rc::ptr_eq(&k1.value, &k2.value));
+        assert!(Rc::ptr_eq(&k1.value, &state.ns_values[0][0].1.value));
+        assert_eq!(k1.fingerprint, k2.fingerprint);
+    }
+
+    #[test]
+    fn equal_raw_values_in_open_scopes_share_one_allocation() {
+        let mut state = State::default();
+        // Same tag, two prefixes.
+        push_ns_scope(&mut state, &[attr("xmlns:u", "urn:big"), attr("xmlns:v", "urn:big")]);
+        // A nested scope declares another prefix, and a distinct value.
+        push_ns_scope(&mut state, &[attr("xmlns:x", "urn:big"), attr("xmlns:y", "urn:other")]);
+        let value = |state: &State, scope: usize, i: usize| Rc::clone(&state.ns_values[scope][i].1.value);
+        assert!(Rc::ptr_eq(&value(&state, 0, 0), &value(&state, 0, 1)));
+        assert!(Rc::ptr_eq(&value(&state, 0, 0), &value(&state, 1, 0)));
+        assert!(!Rc::ptr_eq(&value(&state, 0, 0), &value(&state, 1, 1)));
+
+        // An empty tag's equal local alias reuses the open allocation; a different value does not.
+        let local =
+            cell_binding_key(&state.ns_values, &state.open_bindings, &state.hash_state, &unresolved("z"), &[attr("xmlns:z", "urn:big")], false)
+                .expect("key");
+        assert!(Rc::ptr_eq(&local.value, &value(&state, 0, 0)));
+        assert_eq!(local.fingerprint, state.ns_values[0][0].1.fingerprint);
+        let other =
+            cell_binding_key(&state.ns_values, &state.open_bindings, &state.hash_state, &unresolved("z"), &[attr("xmlns:z", "urn:new")], false)
+                .expect("key");
+        assert!(!Rc::ptr_eq(&other.value, &value(&state, 0, 0)));
+        // Neither retains anything once dropped.
+        let held = Rc::strong_count(&local.value);
+        drop(local);
+        drop(other);
+        assert_eq!(Rc::strong_count(&value(&state, 0, 0)), held);
+
+        // Popping the nested scope keeps what the outer scope still declares.
+        pop_ns_scope(&mut state);
+        assert_eq!(state.open_bindings.len(), 1);
+        pop_ns_scope(&mut state);
+        assert!(state.open_bindings.is_empty());
+    }
+
+    #[test]
+    fn repeated_local_allocations_do_not_miskey_later_candidates() {
+        // Repeated locally declared &e; paragraphs (each a fresh allocation of
+        // one raw value) followed by &f; table-then-paragraph candidates: the
+        // final &f; paragraph replaces the &f; table, so the ending is decided
+        // however the earlier allocations are recycled.
+        let xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<!DOCTYPE w:document [ <!ENTITY e "x"> <!ENTITY f "y"> ]>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body><w:tbl><w:tr><w:tc>"#,
+            r#"<w:p/><v:p xmlns:v="&e;"/><v:p xmlns:v="&e;"/><v:p xmlns:v="&e;"/><v:tbl xmlns:v="&f;"/><v:p xmlns:v="&f;"/>"#,
+            r#"</w:tc></w:tr></w:tbl></w:body></w:document>"#,
+        );
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let _ = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+        let report = acc.finish();
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided")),
+            "replaced candidates must decide STRUCT-END-P regardless of allocation reuse: {report:?}"
+        );
+    }
+
+    #[test]
+    fn locally_declared_alias_with_inherited_raw_value_decides_cell_ending() {
+        // Inherited xmlns:u="&e;" and a locally declared xmlns:v="&e;" carry the
+        // same raw binding: if it is WordprocessingML the final <v:p/> is a
+        // paragraph; if it is foreign, the first <w:p/> is the last WML block.
+        // Either way the cell does not end in a table, so STRUCT-END-P is decided.
+        let xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<!DOCTYPE w:document [ <!ENTITY e "x"> ]>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:u="&e;">"#,
+            r#"<w:body><w:tbl><w:tr><w:tc>"#,
+            r#"<w:p/><u:tbl/><v:p xmlns:v="&e;"/>"#,
+            r#"</w:tc></w:tr></w:tbl></w:body></w:document>"#,
+        );
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let _ = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+        let report = acc.finish();
+        assert!(
+            !report.findings.iter().any(|f| f.rule == "STRUCT-END-P"),
+            "locally declared alias with equal raw value must decide STRUCT-END-P: {report:?}"
+        );
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided")),
+            "STRUCT-END-P must not be withheld when the alias shares the inherited raw value: {report:?}"
+        );
+    }
+
+    #[test]
+    fn independent_local_table_candidate_keeps_cell_ending_undecided() {
+        // The inherited u candidate is replaced by a paragraph (<u:p/>), so only
+        // the independent locally declared v:tbl candidate keeps the ending
+        // undecided: discarding unmatched local candidates would decide it.
+        let xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<!DOCTYPE w:document [ <!ENTITY e "x"> <!ENTITY f "y"> ]>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:u="&e;">"#,
+            r#"<w:body><w:tbl><w:tr><w:tc>"#,
+            r#"<w:p/><u:tbl/><v:tbl xmlns:v="&f;"/><u:p/>"#,
+            r#"</w:tc></w:tr></w:tbl></w:body></w:document>"#,
+        );
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let _ = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+        let report = acc.finish();
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided")),
+            "the independent local table candidate must withhold STRUCT-END-P: {report:?}"
+        );
+    }
+
+    #[test]
+    fn many_distinct_local_bindings_replace_by_raw_value() {
+        // 200 distinct locally declared bindings, each first a table candidate
+        // and then replaced by a paragraph under the same raw value: every
+        // candidate is replaced, so the ending is decided.
+        let mut body = String::from("<w:p/>");
+        for i in 0..200 {
+            body.push_str(&format!(r#"<v:tbl xmlns:v="&e;{i}"/>"#));
+        }
+        for i in 0..200 {
+            body.push_str(&format!(r#"<v:p xmlns:v="&e;{i}"/>"#));
+        }
+        let xml = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<!DOCTYPE w:document [ <!ENTITY e "x"> ]>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body><w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl></w:body></w:document>"#,
+            ),
+            body
+        );
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let _ = scan_part("word/document.xml", &xml, PartRole::Main, &mut acc);
+        let report = acc.finish();
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided")),
+            "all 200 distinct local candidates replaced by paragraphs must decide STRUCT-END-P: {report:?}"
+        );
+    }
+
+    #[test]
+    fn locally_declared_alias_with_distinct_raw_value_still_withholds_cell_ending() {
+        // A locally declared alias whose raw value differs from the inherited
+        // binding is a separate candidate: the cell ending stays undecided.
+        let xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<!DOCTYPE w:document [ <!ENTITY e "x"> <!ENTITY f "y"> ]>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:u="&e;">"#,
+            r#"<w:body><w:tbl><w:tr><w:tc>"#,
+            r#"<w:p/><u:tbl/><v:p xmlns:v="&f;"/>"#,
+            r#"</w:tc></w:tr></w:tbl></w:body></w:document>"#,
+        );
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let _ = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+        let report = acc.finish();
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided")),
+            "distinct raw values must remain separate candidates and withhold STRUCT-END-P: {report:?}"
+        );
     }
 }
