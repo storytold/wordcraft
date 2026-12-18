@@ -784,16 +784,27 @@ mod text_box_anchor_tests {
         let _ribbon = session.reuse_text_box_anchors();
         let before = session.text_box_anchor(part).unwrap();
         let rev = session.rev();
-        {
-            let _command = session.suspend_text_box_anchor_reuse_for_command();
-            session.doc.insert_text(&Pos::body(0, 0), "changed ", &CharProps::default()).unwrap();
-            let after = session.text_box_anchor(part).unwrap();
-            assert_ne!(after, before);
-            assert_eq!(session.rev(), rev);
-        }
+        session.registry = Arc::new(crate::Registry::new(vec![crate::CommandSpec::new(
+            "test.editAndQueryTextBoxAnchor",
+            "Edit and query text box anchor",
+            "Test",
+            |session, params| {
+                let part = u32::try_from(params["part"].as_u64().unwrap()).unwrap();
+                let before = session.text_box_anchor(part).unwrap();
+                let rev = session.rev();
+                session.doc.insert_text(&Pos::body(0, 0), "changed ", &CharProps::default()).unwrap();
+                let after = session.text_box_anchor(part).unwrap();
+                assert_ne!(after, before);
+                assert_eq!(session.rev(), rev);
+                Ok(json!({"anchor": after}))
+            },
+        )]));
+        let result = session.run("test.editAndQueryTextBoxAnchor", &json!({"part": part})).unwrap();
+        assert_ne!(result["anchor"], serde_json::to_value(&before).unwrap());
+        assert_ne!(session.rev(), rev);
         let after = session.text_box_anchor(part).unwrap();
         assert_ne!(after, before);
-        assert_eq!(session.rev(), rev);
+        assert_eq!(result["anchor"], serde_json::to_value(&after).unwrap());
     }
 }
 
