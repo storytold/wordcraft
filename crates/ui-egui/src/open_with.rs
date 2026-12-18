@@ -106,8 +106,26 @@ pub(crate) fn write_copy(root: &Path, name: &str, bytes: &[u8]) -> std::io::Resu
     // `create`, not `create_all`: the folder must be new, not one someone else made first.
     builder.create(&dir)?;
     let path = dir.join(name);
-    std::fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, bytes))?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    if cfg!(windows) {
+        mark_from_internet(&path)?;
+    }
+    std::io::Write::write_all(&mut file, bytes)?;
     Ok(path)
+}
+
+/// What Windows keeps beside a file that came from the internet: zone 3. Apps then open it in
+/// their protected, read-only mode and ask before loading anything it links to.
+const FROM_THE_INTERNET: &str = "[ZoneTransfer]\r\nZoneId=3\r\n";
+
+/// Windows: marks the copy as coming from the internet (the `Zone.Identifier` stream of the file).
+/// The embedded file's own origin isn't known: it was written by whoever made the document, so the
+/// copy is never treated as a local file the user made. It's an error when the marker can't be
+/// written (a file system without streams): the copy is then not handed on.
+fn mark_from_internet(path: &Path) -> std::io::Result<()> {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::write(stream, FROM_THE_INTERNET)
 }
 
 /// Shows the system's app chooser for `path` off the UI thread (it waits for the user, and a
@@ -348,6 +366,24 @@ mod tests {
             let mode = std::fs::metadata(first.parent().unwrap()).unwrap().permissions().mode();
             assert_eq!(mode & 0o077, 0, "other users can't look in the folder");
         }
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// #8823 review: on Windows the copy carries the internet-zone marker, so the app that opens
+    /// it treats it as the untrusted file it is (the marker is the stream's text).
+    #[test]
+    fn a_copy_is_marked_as_from_the_internet() {
+        let root = std::env::temp_dir().join(format!("wc-open-with-zone-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let copy = write_copy(&root, "oleObject1.xlsx", b"workbook").unwrap();
+        if cfg!(windows) {
+            let mut stream = copy.as_os_str().to_owned();
+            stream.push(":Zone.Identifier");
+            let marker = std::fs::read_to_string(stream).unwrap();
+            assert_eq!(marker, FROM_THE_INTERNET);
+            assert!(marker.contains("ZoneId=3"));
+        }
+        assert_eq!(std::fs::read(&copy).unwrap(), b"workbook");
         std::fs::remove_dir_all(root).ok();
     }
 }
