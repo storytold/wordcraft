@@ -29,8 +29,11 @@ const DOCUMENTS: &[&str] =
 
 /// Whether `name` is already the basename of any open document, including parked documents.
 pub(super) fn open_document_name_exists(session: &wordcraft_engine::Session, name: &str) -> bool {
-    session.documents().iter().filter_map(|doc| doc.path.as_deref()).filter_map(std::path::Path::file_name)
-        .filter_map(std::ffi::OsStr::to_str).any(|open| open.eq_ignore_ascii_case(name))
+    session.documents().iter().filter_map(|doc| doc.path.as_deref()).any(|path| path_name_eq(path, name))
+}
+
+pub(super) fn path_name_eq(path: &std::path::Path, name: &str) -> bool {
+    path.file_name().and_then(std::ffi::OsStr::to_str).is_some_and(|open| open.eq_ignore_ascii_case(name))
 }
 
 /// Choose a non-conflicting download name without touching the host filesystem.
@@ -537,6 +540,9 @@ impl WordApp {
                     self.clear_export_error();
                     return Ok(json!({"cancelled": true}));
                 };
+                if open_document_name_exists(&self.session, std::path::Path::new(&path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or(&path)) {
+                    return Err(self.fail_export("An open document already uses that file name; choose another name".into()));
+                }
                 let r = if ext == "png" {
                     self.run("file.exportPng", json!({"path": path, "copy": true}))
                 } else if ext == "xml" || ext == crate::print_page::EXPORT_WORD_2003 {

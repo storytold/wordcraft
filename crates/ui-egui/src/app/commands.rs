@@ -175,7 +175,7 @@ impl WordApp {
         }
         // Compare file names only: a copy given as a path still lands on the opened file's name.
         let copy_name = std::path::Path::new(name).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
-        if matches!(id, "file.exportPdf" | "file.exportPng") && file_dialogs::open_document_name_exists(&self.session, &copy_name) {
+        if self.session.path.as_deref().is_some_and(|path| file_dialogs::path_name_eq(path, &copy_name)) {
             return Err("a copy can't have the same name as the open document: choose another name".into());
         }
         if matches!(id, "file.save" | "file.saveAs") && params.get("password").is_some_and(|pw| !pw.is_null()) {
