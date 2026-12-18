@@ -23555,6 +23555,91 @@ fn a_turned_cells_nested_background_keeps_its_turn_when_the_row_splits() {
     assert!(near(image.w, 6.0) && near(image.h, 30.0), "turned: {image:?} in {clip:?}");
 }
 
+/// A fixed two-cell row whose second cell has `lines` lines and whose first cell's text runs `outer`, holding a fixed
+/// table `width` points wide whose cell has a 30 by 6 point picture shown once at `align` as its background. With
+/// `middle`, the picture's table is in the cell (text running `middle`) of another fixed table `width` points wide in
+/// the first cell. The document and the picture's media.
+fn turned_nested_document(outer: TextDirection, middle: Option<TextDirection>, lines: usize, width: f32, align: [f32; 2]) -> (Document, String) {
+    use wordcraft_doc::props::{CellPicture, PictureRepeat};
+    let mut d = Document::new();
+    let media = d.add_media(vec![2u8; 8], "png");
+    let line = |s: &str| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(s, Default::default()));
+    let table = |blocks: Vec<std::sync::Arc<wordcraft_doc::Block>>, turn: TextDirection, picture: Option<Box<CellPicture>>| {
+        let mut t = Table::new(1, 1, width);
+        t.props.style = None;
+        t.props.fixed = true;
+        t.rows[0].cells[0].props.text_direction = turn;
+        t.rows[0].cells[0].props.picture = picture;
+        t.rows[0].cells[0].blocks = blocks;
+        std::sync::Arc::new(wordcraft_doc::Block::Table(t))
+    };
+    let picture = CellPicture { media: media.clone(), size: [30.0, 6.0], repeat: PictureRepeat::None, align };
+    let pictured = table(vec![line("Inner")], TextDirection::Horizontal, Some(Box::new(picture)));
+    let content = match middle {
+        Some(turn) => table(vec![pictured, line("")], turn, None),
+        None => pictured,
+    };
+    let mut row = Table::new(1, 2, 400.0);
+    row.props.style = None;
+    row.props.fixed = true;
+    row.rows[0].cells[0].props.text_direction = outer;
+    row.rows[0].cells[0].blocks = vec![content, line("")];
+    row.rows[0].cells[1].blocks = (0..lines).map(|i| line(&format!("Line {i}"))).collect();
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(row)), line("After")];
+    (d, media)
+}
+
+/// The nested picture's background clip on the first page of [`turned_nested_document`] and its one picture there,
+/// checking that the page's end cuts the clip (it is smaller than on a page tall enough for the whole row).
+fn first_page_cut_picture(outer: TextDirection, middle: Option<TextDirection>, lines: usize, width: f32, align: [f32; 2]) -> (Rect, Rect) {
+    let (mut d, media) = turned_nested_document(outer, middle, lines, width, align);
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the row splits");
+    let clips = background_media(&l.pages[0]);
+    let (clip, images) = clip_of(&clips, &media).unwrap_or_else(|| panic!("the nested cell's picture on the first page: {clips:?}"));
+    d.last_section.page_h = 5000.0;
+    let whole = lay(&d);
+    let whole_clips = background_media(&whole.pages[0]);
+    let (full, _) = clip_of(&whole_clips, &media).unwrap_or_else(|| panic!("the nested cell's picture: {whole_clips:?}"));
+    assert!(near(clip.w, full.w) && clip.h < full.h - 1.0, "the page's end cuts {full:?} to {clip:?}");
+    assert_eq!(images.len(), 1, "{images:?}");
+    (*clip, images[0].0)
+}
+
+/// A table nested in a cell whose text runs down or up the page, its background cut by the page's end: the picture
+/// is laid out in the first page's part of it in its own frame and turned from there, 6 by 30 points on the page, at
+/// the part's bottom (where the frame's right edge is for text running down, its left edge for text running up).
+#[test]
+fn a_turned_cells_nested_background_cut_by_the_page_is_laid_out_in_its_frame() {
+    // Text running down: the frame's top right is the part's bottom right on the page.
+    let (clip, image) = first_page_cut_picture(TextDirection::Down, None, 30, 680.0, [1.0, 0.0]);
+    assert!(
+        near(image.x, clip.right() - 6.0) && near(image.y, clip.bottom() - 30.0) && near(image.w, 6.0) && near(image.h, 30.0),
+        "down: {image:?} in {clip:?}"
+    );
+    // Text running up: the frame's top left is the part's bottom left.
+    let (clip, image) = first_page_cut_picture(TextDirection::Up, None, 30, 500.0, [0.0, 0.0]);
+    assert!(near(image.x, clip.x) && near(image.y, clip.bottom() - 30.0) && near(image.w, 6.0) && near(image.h, 30.0), "up: {image:?} in {clip:?}");
+}
+
+/// A table nested in a turned cell of a table nested in a turned cell, its background cut by the page's end: the
+/// picture is laid out in the part in the innermost frame and turned by both cells, as the whole row lays it out (two
+/// cells running down turn it half way round, one running down in one running up leaves it upright).
+#[test]
+fn a_background_in_a_turned_cell_in_a_turned_cell_is_laid_out_in_its_frame() {
+    // Down in down: the frame's top left is the part's bottom right on the page.
+    let (clip, image) = first_page_cut_picture(TextDirection::Down, Some(TextDirection::Down), 30, 666.0, [0.0, 0.0]);
+    assert!(
+        near(image.x, clip.right() - 30.0) && near(image.y, clip.bottom() - 6.0) && near(image.w, 30.0) && near(image.h, 6.0),
+        "down in down: {image:?} in {clip:?}"
+    );
+    // Down in up: the frame's bottom left is the part's bottom left.
+    let (clip, image) = first_page_cut_picture(TextDirection::Up, Some(TextDirection::Down), 30, 110.0, [0.0, 1.0]);
+    assert!(
+        near(image.x, clip.x) && near(image.y, clip.bottom() - 6.0) && near(image.w, 30.0) && near(image.h, 6.0),
+        "down in up: {image:?} in {clip:?}"
+    );
+}
 /// A turned background (a table's nested in a cell whose text runs down or up the page) cut into a part is laid out
 /// in the part in its own frame and turned from there: a picture shown once at the frame's top left is at the part's
 /// top right for text running down, at its bottom left for text running up, 6 by 30 points on the page.
