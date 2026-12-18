@@ -45,6 +45,7 @@ fn date_formats(language: &str) -> impl Iterator<Item = &'static str> + Clone + 
 }
 
 /// Exact preset pictures are document data in the Date and Time dialog, not interface strings.
+#[cfg(test)]
 pub(crate) fn is_date_time_preset_picture(text: &str) -> bool {
     date_formats("en-US").chain(date_formats("pt-BR")).any(|picture| picture == text)
 }
