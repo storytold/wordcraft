@@ -936,6 +936,66 @@ fn same_frame_close_and_text_in_single_window_mode_leaves_previous_document_clea
     assert_eq!(text(&a), "First", "text after Mod+W must not reach the underlying document");
 }
 
+/// Alt+Q, then `key` with the platform's command modifier, in one frame.
+#[cfg(not(target_os = "macos"))]
+fn alt_q_then(key: egui::Key) -> Vec<egui::Event> {
+    let press = |key, modifiers| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    vec![
+        egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+        press(egui::Key::Q, egui::Modifiers::ALT),
+        egui::Event::ModifiersChanged(ctrl),
+        press(key, ctrl),
+        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+    ]
+}
+
+/// Whether Search Commands was asked for: its dialog, or the title bar's search box.
+#[cfg(not(target_os = "macos"))]
+fn search_open(a: &WordApp) -> bool {
+    crate::chrome::search::is_open(a) || a.dialog_host.open_dialogs().into_iter().any(|d| d.key.as_deref() == Some("commands"))
+}
+
+/// #10135: a key after Alt+Q that opens another window cancels the search: it opens neither there nor
+/// in its own window when that one is shown again.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_search_key_followed_by_a_new_window_does_not_open_later() {
+    let mut rig = Rig::new();
+    let mut a = app("First");
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 3);
+    let first = a.windows.shown();
+    rig.frame_events(&mut a, alt_q_then(egui::Key::N), Vec::new());
+    assert_ne!(a.windows.shown(), first, "Ctrl+N opened a window");
+    rig.frame(&mut a);
+    assert!(!search_open(&a), "not in the new window");
+    a.focus_window(first);
+    for _ in 0..3 {
+        rig.frame(&mut a);
+        assert_eq!(a.windows.shown(), first);
+        assert!(!search_open(&a), "not when its window returns");
+    }
+}
+
+/// #10135: a key after Alt+Q that opens Save Changes cancels the search: nothing opens over the prompt.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_search_key_followed_by_a_close_does_not_open_over_the_prompt() {
+    let mut rig = Rig::new();
+    let mut a = app("First");
+    a.run("text.insert", json!({"text": "Draft"})).unwrap();
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 3);
+    rig.frame_events(&mut a, alt_q_then(egui::Key::W), Vec::new());
+    assert_eq!(prompt(&a).as_deref(), Some("saveChanges"));
+    for _ in 0..3 {
+        rig.frame(&mut a);
+        assert!(!search_open(&a));
+        assert_eq!(prompt(&a).as_deref(), Some("saveChanges"));
+    }
+}
+
 /// A window whose document closed without the windows following (an agent closed it) isn't
 /// drawn or made active; the next frame closes it.
 #[test]

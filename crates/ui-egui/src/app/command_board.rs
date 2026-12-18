@@ -13,6 +13,14 @@ use craft::ui::runtime::frame::FrameOutput;
 
 use super::{Value, WordApp, json};
 
+/// A dialog a page's key asked for, waiting for the next frame, with the window and document the key
+/// was pressed in.
+pub(crate) struct DeferredDialog {
+    pub(crate) window: u64,
+    pub(crate) doc: u64,
+    pub(crate) fired: Fired,
+}
+
 /// A pointer release on the ribbon's Format Painter button, noted by the ribbon pass that drew it.
 /// The button's command stays constant, so the originating window travels here, in release order,
 /// and the app queue pairs each pointer-fired Format Painter command with the next one.
@@ -400,8 +408,17 @@ impl WordApp {
     pub(crate) fn run_fired(&mut self, ctx: &egui::Context, output: &FrameOutput) {
         let mut releases =
             ctx.data_mut(|data| data.remove_temp::<VecDeque<RibbonPainterRelease>>(RibbonPainterRelease::pending_key())).unwrap_or_default();
-        let deferred = std::mem::take(&mut self.canvas.deferred_dialogs);
-        for fired in deferred.iter().chain(&output.fired) {
+        for DeferredDialog { window, doc, fired } in std::mem::take(&mut self.deferred_dialogs) {
+            if let Some(active) = self.windows.active() {
+                self.enter_window(active);
+            }
+            // A later key of the same pass moved on to another window or document, or opened a modal
+            // dialog or Backstage: the request is dropped, not kept for when its window returns.
+            if self.windows.shown() == window && self.session.document_id() == doc && !self.modal_open() && !self.ui.backstage {
+                self.run_fired_command(ctx, &fired, None);
+            }
+        }
+        for fired in &output.fired {
             let painter_release =
                 if fired.source == FireSource::Pointer && fired.command.id == "edit.formatPainter" { releases.pop_front() } else { None };
             if let Some(release) = painter_release {

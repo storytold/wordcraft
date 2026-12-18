@@ -504,6 +504,10 @@ pub struct WordApp {
     /// The agent's folders while this pass plays input an agent sent ([`WordApp::logic`]); the
     /// commands its keys fired run inside them at the next `frame_input`.
     pub(crate) pass_roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
+    /// Dialogs a page's key asked for in the last pass (Alt+Q's command search). They open at the next
+    /// frame's start, so the text such a shortcut types a frame late (#819) finds no focused field.
+    /// [`WordApp::run_fired`] empties the list every frame: a request never outlives it.
+    pub(crate) deferred_dialogs: Vec<app::command_board::DeferredDialog>,
     /// The last screenshot token handed out; tokens start at 1.
     pub(crate) capture_token: u64,
     /// The Navigation pane's search box takes the keyboard on its next frame (Ctrl+F, #712).

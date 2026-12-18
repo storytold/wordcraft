@@ -10,6 +10,7 @@ use super::ime::{
     note_automatic_change,
 };
 use super::{Key, Modifiers, WordApp, json};
+use crate::app::command_board::DeferredDialog;
 
 /// What a refused or interrupted IME replacement still has to drop from the same input list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +89,7 @@ pub fn page_input(app: &mut WordApp, pass: &ToolPass, ctx: &egui::Context) {
             // A dialog a key opens waits for the next frame's `run_fired`: text the shortcut types a frame
             // late (Alt+Q's `q`, #819) must not find the dialog's field already focused.
             EditorStep::Command(_, fired) if fired.command.id == "ui.dialog" && fired.source == FireSource::Key => {
-                app.canvas.deferred_dialogs.push(fired);
+                app.deferred_dialogs.push(DeferredDialog { window, doc, fired });
             }
             EditorStep::Command(_, fired) => {
                 app.canvas.ime_join_text = None;
