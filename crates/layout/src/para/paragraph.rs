@@ -101,6 +101,28 @@ fn is_special(c: char) -> bool {
     matches!(c, '\t' | LINE_BREAK | PAGE_BREAK | COLUMN_BREAK | OBJ | '\r')
 }
 
+/// The pieces of `p`'s text the visible run `range` is shaped in, as [`Shaped::visible_run`]
+/// cuts it: a drop cap letter apart, then the text between tabs, breaks and objects. `rp` is the
+/// paragraph's resolved formatting, its table style's included. Each piece is shaped on its own,
+/// so which of its characters are complex script, and which digits Numeral › Context shows as
+/// Hindi, is decided within the piece (the accessibility checker's large text).
+pub fn shaping_pieces(p: &Paragraph, rp: &ResolvedPara, range: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+    let Some(text) = p.text.get(range.clone()) else { return Vec::new() };
+    let mut seg = drop_cap_char(p, rp).filter(|c| range.start == 0 && text.starts_with(*c)).map_or(0, char::len_utf8);
+    let mut pieces = Vec::new();
+    pieces.push(range.start..range.start + seg);
+    for (i, c) in text.char_indices() {
+        if i < seg || !is_special(c) {
+            continue;
+        }
+        pieces.push(range.start + seg..range.start + i);
+        seg = i + c.len_utf8();
+    }
+    pieces.push(range.start + seg..range.end);
+    pieces.retain(|r| !r.is_empty());
+    pieces
+}
+
 /// The paragraph's formatting: its style's, the table's and the list level's indents.
 fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
     let doc = env.doc;

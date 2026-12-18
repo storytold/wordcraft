@@ -2146,6 +2146,17 @@ fn region_text(st: &TableStyleProps, region: Region) -> CellText {
     CellText { para, chr }
 }
 
+/// The table style's text formatting for the paragraphs of cell `ci` of row `ri` of `t`, as
+/// [`layout_table_rows`] gives them: the style parts of the cell's place in the grid
+/// ([`region_text`]). `None` when the table has no style, or no such cell.
+pub fn cell_text(doc: &wordcraft_doc::Document, t: &Table, ri: usize, ci: usize) -> Option<CellText> {
+    let style = doc.styles.table_style(t.props.style.as_deref()?)?;
+    let row = t.rows.get(ri)?;
+    let span = row.cells.get(ci)?.span();
+    let g = row.first_grid() + row.cells.iter().take(ci).map(|c| c.span()).sum::<usize>();
+    Some(region_text(&style, region_of(t, Some(&style), ri, g, span, grid_cols(t).max(1))))
+}
+
 /// Each column's narrowest and widest content, cell margins included: its longest word and its
 /// longest line. A cell spanning columns shares what they lack between them; nested tables count
 /// with their own. `None` when every cell is empty.

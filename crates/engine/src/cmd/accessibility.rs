@@ -13,11 +13,11 @@ use serde_json::{Value, json};
 use wordcraft_doc::fill::Fill;
 use wordcraft_doc::para::{COLUMN_BREAK, InlineObject, OBJ, PAGE_BREAK, ShapeKind};
 use wordcraft_doc::props::{Rgb, TextColor, VMerge};
-use wordcraft_doc::resolve::ResolvedChar;
+use wordcraft_doc::resolve::{ResolvedChar, ResolvedPara};
 use wordcraft_doc::table::Table;
 use wordcraft_doc::{Block, Document, Paragraph, PartKind, Path, Pos, StoryRef};
 use wordcraft_layout::NumeralMode;
-use wordcraft_layout::para::{SymbolRun, bidi_levels, context_digit_dirs, draws_something, is_mark};
+use wordcraft_layout::para::{SymbolRun, bidi_levels, context_digit_dirs, draws_something, is_mark, shaping_pieces};
 
 /// Most issues reported (a hostile document can't make the report huge).
 const MAX_ISSUES: usize = 500;
@@ -266,38 +266,57 @@ impl Checker<'_> {
             let t = doc.table(story, &tp)?;
             t.rows.get(r).and_then(|row| row.cells.get(c)).and_then(|c| c.props.shading).or(t.props.shading)
         });
-        let numeral = self.numeral;
+        // Text in a table cell is formatted by its table style too, as layout lays it out.
+        let table_text = path.cell().and_then(|(tp, r, c)| wordcraft_layout::cell_text(doc, doc.table(story, &tp)?, r, c));
+        let rp = doc.styles.resolve_para_in(&p.props, table_text.as_ref().map(|t| &t.para));
         // Numeral › Context shows a digit as Hindi by the bidi levels of the paragraph's text
         // around it, as layout computes them (`layout_para`).
-        let levels = if numeral == NumeralMode::Context { bidi_levels(&p.text, doc.styles.resolve_para(&p.props).bidi) } else { Vec::new() };
+        let levels = if self.numeral == NumeralMode::Context { bidi_levels(&p.text, rp.bidi) } else { Vec::new() };
         let mut start = 0usize;
         for r in &p.runs {
-            let run_start = start;
-            let text = p.text.get(start..start.saturating_add(r.len)).unwrap_or("");
-            start = start.saturating_add(r.len);
-            if text.trim().is_empty() || r.props.hidden == Some(true) {
+            let range = start..start.saturating_add(r.len);
+            start = range.end;
+            if p.text.get(range.clone()).is_none_or(|text| text.trim().is_empty()) {
                 continue;
             }
-            let rc = doc.styles.resolve_char(p.props.style.as_deref(), &r.props);
+            let rc = doc.styles.resolve_char_in(p.props.style.as_deref(), table_text.as_ref().map(|t| &t.chr), &r.props);
             let TextColor::Rgb(fg) = rc.color else { continue };
-            // Text as layout draws it (`Builder::segment_keys`): a symbol font's characters as
-            // their symbols, digits as the numeral setting shows them. A run that draws nothing
-            // (zero-width spaces, bidi marks) has no colour to read.
-            let sym = SymbolRun::of_run(doc, &rc);
-            let context = if levels.is_empty() { Vec::new() } else { context_digit_dirs(text, &levels, run_start) };
-            let shown = |i: usize, c: char| numeral.map(sym.map_or(c, |s| s.show(c)), context.get(i).copied().unwrap_or(false));
-            if !text.char_indices().any(|(i, c)| draws_something(shown(i, c))) {
-                continue;
-            }
+            // Hidden text isn't drawn (`left_out`); a run that draws nothing (zero-width spaces,
+            // bidi marks) has no colour to read.
+            let Some(large) = self.drawn_large_run(p, &rp, &levels, &rc, range).filter(|_| !rc.hidden) else { continue };
             let bg = rc.highlight.or(rc.shading).or(para_shading).or(cell).unwrap_or(background);
             let ratio = contrast_ratio(fg, bg);
-            let need = if drawn_large(&rc, text, shown) { 3.0 } else { 4.5 };
+            let need = if large { 3.0 } else { 4.5 };
             if ratio < need {
                 let kind = if ratio < 3.0 { "warning" } else { "tip" };
                 self.push(json!({"kind": kind, "rule": "contrast", "issue": format!("Text is hard to read: contrast {:.1}:1, {need}:1 needed", ratio), "where": path.0, "pos": at(story, path, 0), "fix": "Use a darker or lighter text colour, or change the shading behind it"}));
                 return;
             }
         }
+    }
+
+    /// Whether the run `range` of `p`, formatted `rc`, is all large text as layout draws it
+    /// ([`drawn_large`]); `None` when it draws nothing. Layout shapes the run in pieces
+    /// (`para::shaping_pieces`: between tabs, breaks and objects), each on its own: a piece's
+    /// characters are complex script only beside complex-script text in that piece, and
+    /// Numeral › Context looks for a digit's neighbours within it. Each character is taken as
+    /// layout shows it (`Builder::segment_keys`): a symbol font's characters as their symbols,
+    /// digits as the numeral setting shows them. `rp` is the paragraph's formatting and `levels`
+    /// its text's bidi levels (empty unless the digits follow their context).
+    fn drawn_large_run(&self, p: &Paragraph, rp: &ResolvedPara, levels: &[u8], rc: &ResolvedChar, range: std::ops::Range<usize>) -> Option<bool> {
+        let numeral = self.numeral;
+        let sym = SymbolRun::of_run(self.doc, rc);
+        let (mut drawn, mut large) = (false, true);
+        for piece in shaping_pieces(p, rp, range) {
+            let Some(text) = p.text.get(piece.clone()) else { continue };
+            let context = if levels.is_empty() { Vec::new() } else { context_digit_dirs(text, levels, piece.start) };
+            let shown = |i: usize, c: char| numeral.map(sym.map_or(c, |s| s.show(c)), context.get(i).copied().unwrap_or(false));
+            if text.char_indices().any(|(i, c)| draws_something(shown(i, c))) {
+                drawn = true;
+                large &= drawn_large(rc, text, shown);
+            }
+        }
+        drawn.then_some(large)
     }
 
     fn table(&mut self, story: StoryRef, tp: &Path, t: &Table) {
@@ -809,6 +828,62 @@ mod tests {
         assert_eq!(contrast(&mut s), 1);
     }
 
+    /// Layout shapes a run in pieces between tabs, breaks and objects, each on its own: a digit
+    /// shown as Hindi is complex script only beside complex-script text in its piece, and
+    /// Numeral › Context looks for its neighbours there. 11 pt text with a 20 pt complex-script
+    /// size: after a tab, the digits of "\u{628}\t12" are drawn at 11 pt, as is the 2 of
+    /// "\u{628}\t2\u{915}" in Context, whose only neighbour in its piece is left to right.
+    #[test]
+    fn contrast_judges_each_piece_of_a_run_on_its_own() {
+        use wordcraft_layout::NumeralMode;
+        let reported = |texts: &[&str], numeral| {
+            let mut d = Document::from_text("Intro");
+            d.core.title = "T".into();
+            let cs = grey(CharProps { size: Some(11.0), size_cs: Some(20.0), ..Default::default() });
+            for text in texts {
+                d.body.push(para_block(Paragraph::with_text(text, cs.clone())));
+            }
+            let mut w: Vec<u64> =
+                super::check_shown(&d, numeral).iter().filter(|i| i["rule"] == "contrast").filter_map(|i| i["where"][0].as_u64()).collect();
+            w.sort_unstable();
+            w
+        };
+        assert_eq!(reported(&["\u{628} 12", "\u{628}\t12"], NumeralMode::Hindi), [2]);
+        assert_eq!(reported(&["\u{628} 2\u{915}", "\u{628}\t2\u{915}"], NumeralMode::Context), [2]);
+    }
+
+    /// Text in a table cell is formatted by the table style as layout draws it: its size and
+    /// hidden text, and its paragraph direction, which Numeral › Context reads: "\u{60c}12\u{915}"
+    /// (11 pt, 20 pt complex script) in a right-to-left paragraph shows its digits as Hindi, at
+    /// 20 pt; left to right they stay Western, at 11 pt.
+    #[test]
+    fn contrast_uses_the_table_style_formatting_of_a_cell() {
+        use wordcraft_doc::{Block, Style, StyleKind, Table};
+        use wordcraft_layout::NumeralMode;
+        let reported = |style: Style, text: &str, run: CharProps| {
+            let mut d = Document::from_text("Intro");
+            d.core.title = "T".into();
+            let mut t = Table::new(1, 1, 400.0);
+            t.props.style = Some(style.id.clone());
+            t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text(text, run))];
+            d.body.push(std::sync::Arc::new(Block::Table(t)));
+            std::sync::Arc::make_mut(&mut d.styles).upsert(style);
+            super::check_shown(&d, NumeralMode::Context).iter().any(|i| i["rule"] == "contrast")
+        };
+        let table_style = |id: &str| Style { id: id.into(), name: id.into(), kind: StyleKind::Table, ..Default::default() };
+        let cs = grey(CharProps { size: Some(11.0), size_cs: Some(20.0), ..Default::default() });
+        let mut rtl = table_style("RtlGrid");
+        rtl.para.bidi = Some(true);
+        assert!(!reported(rtl, "\u{60c}12\u{915}", cs.clone()), "right to left by the table style: Hindi digits");
+        assert!(reported(table_style("Grid"), "\u{60c}12\u{915}", cs), "left to right: Western digits");
+        let mut big = table_style("BigGrid");
+        big.chr.size = Some(20.0);
+        assert!(!reported(big, "Some text", grey(CharProps::default())), "20 pt by the table style");
+        let mut hidden = table_style("HiddenGrid");
+        hidden.chr.hidden = Some(true);
+        let faint = CharProps { color: Some(TextColor::Rgb(Rgb(0xDD, 0xDD, 0xDD))), ..Default::default() };
+        assert!(!reported(hidden, "Some text", faint), "hidden by the table style");
+    }
     const PROSE: &str = "The class will read the chapter before the first meeting and bring one question for discussion.";
 
     fn heading_fixture(labels: &[&str]) -> Document {
