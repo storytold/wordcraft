@@ -111,6 +111,7 @@ impl App {
             embed::before_ui(ui.ctx(), frame);
         }
         self.app.ui(ui);
+        self.app.show_print_properties(ui.ctx());
         self.pump_file_panels(frame);
     }
 
@@ -374,6 +375,13 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
     let make_default_app: Option<MakeDefault> = None;
     Services {
         print: Some(spool),
+        #[cfg(any(windows, unix))]
+        print_papers: Some(wordcraft_ui_egui::native_print_papers),
+        #[cfg(windows)]
+        print_properties: Some(Box::new(|job, ctx, viewport| {
+            let owner = WindowHost::of(ctx).native_window_handle(viewport).ok_or("the print window has no native owner")?;
+            craft::print::driver_settings_dialog(job, Some(owner.get())).map_err(|error| error.to_string())
+        })),
         templates_dir: wordcraft_control_key::settings_dir().map(|d| d.join("Templates")),
         make_default_app,
         intake: Some(intake),
@@ -809,7 +817,7 @@ fn main() -> eframe::Result {
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         craft::gpu::configure(setup);
     }
-    prefs::load_user_fonts();
+    let has_user_font_dir = prefs::load_user_fonts();
     // Where the root window was last, kept beside the settings; in memory when preferences are off.
     // The settings open with it: a first run imports the old `ui.json`'s window place into it.
     let mut placement = match settings_dir.as_ref().filter(|_| prefs::enabled()) {
@@ -935,7 +943,13 @@ fn main() -> eframe::Result {
             prefs::load_user_dictionary(&mut session, &settings, path);
         }
         let spool = Spool::new(host.jobs_shared().clone());
-        let mut app = WordApp::new(session, services(spool.clone(), intake, nightly)).with_host(host).with_settings(settings.clone());
+        let mut app_services = services(spool.clone(), intake, nightly);
+        if has_user_font_dir {
+            let catalog = craft::font_manager::Catalog::global().clone();
+            let ctx = ctx.clone();
+            app_services.refresh_user_fonts = Some(prefs::user_font_refresh(catalog, move || ctx.request_repaint()));
+        }
+        let mut app = WordApp::new(session, app_services).with_host(host).with_settings(settings.clone());
         // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
         if let Some(state) = &cc.wgpu_render_state {
             let info = state.adapter.get_info();

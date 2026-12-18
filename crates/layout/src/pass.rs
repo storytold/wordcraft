@@ -232,6 +232,7 @@ fn new_page_builder<'p>(
         web,
         notes: Vec::new(),
         carry: Vec::new(),
+        mark_floor: None,
         orig_bottom: 0.0,
         prev: None,
         after_break_mark: false,
@@ -624,7 +625,7 @@ fn index_lines(pages: &[Page]) -> HashMap<(StoryRef, Path), Vec<(usize, usize)>>
 
 /// One layout pass, numbering footnotes restarted on each page by `note_pages` ([`note_info`]),
 /// with `totals` assumed for the page totals in the body, `marks` for the pages its `PAGEREF`s
-/// show and `chain_even` for the share-sized linked boxes on even pages
+/// show and `chain_pages` for share-sized linked boxes on the pages that drew them
 /// ([`textbox::chain_pages`]). With `may_repeat`, a pass whose body shows totals that turn out different asks to be
 /// done again. Pages start with the wrap areas of the `early` floats; with `may_rewrap`, a pass
 /// that finds others asks to be done again.
@@ -632,14 +633,14 @@ pub(crate) fn layout_pass(
     doc: &Document,
     cache: &mut LayoutCache,
     opts: &LayoutOptions,
-    (note_pages, marks, chain_even): (&HashMap<u32, usize>, Option<&Arc<BookmarkPages>>, &Arc<std::collections::BTreeSet<u32>>),
+    (note_pages, marks, chain_pages): (&HashMap<u32, usize>, Option<&Arc<BookmarkPages>>, &Arc<textbox::ChainPages>),
     totals: &Totals,
     may_repeat: bool,
     (early, may_rewrap): (&EarlyFloats, bool),
 ) -> Pass {
     reset_cache(doc, cache, opts);
     let mut ctx = new_ctx(doc, cache, opts, (note_pages, marks, totals));
-    ctx.chains = textbox::Chains::with_even(Arc::clone(chain_even));
+    ctx.chains = textbox::Chains::with_pages(Arc::clone(chain_pages));
     let hf = Arc::clone(&ctx.hf);
     let sections = &hf.sections;
     let mode = Mode::of(opts.view);
