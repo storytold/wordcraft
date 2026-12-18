@@ -5277,6 +5277,119 @@ fn turned_text_in_a_narrow_cell_keeps_its_unwrapped_length() {
     }
 }
 
+/// #11191: an autofit table 100% wide whose cells ask for point widths, with rotated headers over
+/// narrow columns and long text in the first column. Turned text needs only its lines' height
+/// across a column, so the narrow columns keep their widths and the first column keeps its share
+/// of the table (Word: about 3.6 cm, not 1.8 cm with its text wrapping word by word).
+#[test]
+fn turned_headers_leave_an_autofit_tables_preferred_widths_alone() {
+    use wordcraft_doc::props::VMerge;
+    crate::test_fonts();
+    let twips = [2800.0, 313.0, 597.0, 436.0, 312.0, 354.0, 597.0, 434.0, 354.0, 354.0, 516.0, 556.0, 339.0, 339.0, 1287.0];
+    let widths: Vec<f32> = twips.iter().map(|w| w / 20.0).collect();
+    let small = wordcraft_doc::props::CharProps { size: Some(7.0), ..Default::default() };
+    let text = |s: &str| vec![wordcraft_doc::para_block(Paragraph::with_text(s, Default::default()))];
+    let small_text = |s: &str| vec![wordcraft_doc::para_block(Paragraph::with_text(s, small.clone()))];
+    let mut t = Table::new(5, 15, 400.0);
+    t.props.style = None;
+    t.props.width_pct = Some(100.0);
+    t.props.cell_margins = Some([0.0, 2.85, 0.0, 2.85]);
+    t.grid = [2698.0, 313.0, 597.0, 436.0, 312.0, 354.0, 597.0, 434.0, 354.0, 354.0, 516.0, 556.0, 339.0, 339.0, 1287.0]
+        .iter()
+        .map(|w| w / 20.0)
+        .collect();
+    for row in &mut t.rows {
+        for (c, w) in row.cells.iter_mut().zip(&widths) {
+            c.props.width = Some(*w);
+        }
+    }
+    // Header rows: the first column merged down, a heading over columns 1 and 2, turned headings.
+    t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[0].cells[0].blocks = text("Description");
+    t.rows[1].cells[0].props.vmerge = VMerge::Continue;
+    t.rows[0].cells[1].props.span = 2;
+    t.rows[0].cells[1].props.width = Some(widths[1] + widths[2]);
+    t.rows[0].cells.remove(2);
+    for (ri, heading) in [(0, "Temperature"), (1, "Pressure")] {
+        for c in t.rows[ri].cells.iter_mut().skip(1) {
+            c.props.text_direction = TextDirection::Up;
+            c.blocks = small_text(heading);
+        }
+    }
+    for row in t.rows.iter_mut().skip(2) {
+        row.cells[0].blocks = text("Inspection of the main entrance area");
+        for c in row.cells.iter_mut().skip(1) {
+            c.blocks = small_text("1");
+        }
+    }
+    let mut d = Document::from_text("After");
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let tw = d.sections().first().map_or(0.0, |(_, s)| s.text_width());
+    let l = lay(&d);
+    let cell = |row: usize, cell: usize| {
+        l.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Cell { rect, row: r, cell: c, .. } if (*r, *c) == (row, cell) => Some(*rect),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let share = |w: f32| w * tw / widths.iter().sum::<f32>();
+    let first = cell(2, 0);
+    assert!(first.w > share(widths[0]) - 4.0, "the first column keeps its share {}: {first:?}", share(widths[0]));
+    for ci in [1, 4, 12] {
+        let w = cell(2, ci).w;
+        assert!((w - share(widths[ci])).abs() < 4.0, "column {ci} keeps its share {}: {w}", share(widths[ci]));
+    }
+    let lines = l.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { path, l0, l1, .. } if path.0 == [0, 2, 0, 0] => Some(l1 - l0),
+            _ => None,
+        })
+        .unwrap();
+    assert!(lines <= 2, "the first column's text isn't wrapped word by word: {lines} lines");
+}
+
+/// Turned text still needs its lines' height across its column: a column narrower than one line
+/// of it widens to hold the line, in an autofit table with preferred widths and in one without.
+#[test]
+fn turned_text_widens_its_autofit_column_to_its_line_height() {
+    crate::test_fonts();
+    let big = wordcraft_doc::props::CharProps { size: Some(24.0), ..Default::default() };
+    for automatic in [false, true] {
+        let mut t = Table::new(1, 2, 320.0);
+        t.props.style = None;
+        t.props.cell_margins = Some([0.0, 2.0, 0.0, 2.0]);
+        t.grid = vec![12.0, 308.0];
+        for (c, w) in t.rows[0].cells.iter_mut().zip([12.0, 308.0]) {
+            c.props.width = (!automatic).then_some(w);
+        }
+        t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+        t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Heading", big.clone()))];
+        t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+        let mut d = Document::from_text("After");
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let first = l.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Cell { rect, row: 0, cell: 0, .. } => Some(*rect),
+                _ => None,
+            })
+            .unwrap();
+        let across = l.pages[0].items.iter().find_map(|it| it.turned_bounds()).unwrap().w;
+        assert!(across > 20.0, "one 24pt line: {across}");
+        assert!(first.w >= across + 4.0 - 0.5, "automatic {automatic}: the column holds the line ({across}) and margins: {first:?}");
+        // Not as wide as the word laid flat.
+        assert!(first.w < 60.0, "automatic {automatic}: {first:?}");
+    }
+}
+
 /// The probe is skipped inside a text box: the box's own layout decides its size, so turned text
 /// there keeps its unwrapped length even when the lines at the minimum height would fit across
 /// the cell (which is exactly when a body table would take the minimum as the length).

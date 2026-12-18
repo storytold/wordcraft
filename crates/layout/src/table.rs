@@ -2162,7 +2162,11 @@ fn column_content(ctx: &mut Ctx, t: &Table, style: Option<&TableStyleProps>, dep
             let span = cell.span();
             if cell.props.vmerge != VMerge::Continue {
                 let text = style.map(|st| region_text(st, region_of(t, style, ri, g, cell.span(), cols.len())));
-                let (lo, hi) = blocks_content(ctx, &cell.blocks, text.as_ref(), depth);
+                let (lo, hi) = if cell.props.text_direction.is_turned() {
+                    turned_content(ctx, &cell.blocks, text.as_ref())
+                } else {
+                    blocks_content(ctx, &cell.blocks, text.as_ref(), depth)
+                };
                 any |= hi > 0.0;
                 let m = cell.props.resolved_margins(margins_def);
                 let need = (lo + m[1] + m[3], hi + m[1] + m[3]);
@@ -2249,6 +2253,24 @@ fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth
         hi = hi.max(h);
     }
     (lo, hi)
+}
+
+/// What a cell of turned text needs across its column: its lines run along the cell's height, so
+/// it takes the height of its lines, laid out unwrapped as a row without a height lays them out
+/// (wrapping only adds lines across), not the length of its words (#11191). Rotated headers over
+/// narrow columns keep the columns' preferred widths. A nested table there takes no width.
+fn turned_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>) -> (f32, f32) {
+    let mut across = 0.0f32;
+    for b in blocks.iter() {
+        if let Block::Para(p) = &**b {
+            let label = list_level(ctx, p).map(|l| (String::new(), l));
+            // Measured at the turned length, never at `UNBOUNDED`: the cache keeps one result per
+            // paragraph and width, and `blocks_content` keeps word and line widths at that one.
+            let (h, _) = ctx.para_measured(p, TURNED_MAX, text, label, |pl| (pl.height, pl.height));
+            across += if h.is_finite() { h.clamp(0.0, TURNED_LIMIT) } else { 0.0 };
+        }
+    }
+    (across, across)
 }
 
 /// The list level `p` is in, for its indents (without counting it: measuring isn't laying out).
