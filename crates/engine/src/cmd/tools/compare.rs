@@ -2533,14 +2533,19 @@ fn resolve_mapped_span_del(
             if let Some(bi) = out_to_base.get(*idx).copied().flatten() {
                 return base_obj_dels.get(bi).copied().flatten();
             }
-            if !plain_range.is_empty() {
-                return (plain_range.start..plain_range.end)
-                    .find_map(|p| plain_b_to_a.get(p).copied().flatten())
-                    .and_then(|a_off| base_plain_dels.get(a_off).copied().flatten());
-            }
-            None
+            whole_range_del(plain_range, |p| plain_b_to_a.get(p).copied().flatten().and_then(|a_off| base_plain_dels.get(a_off).copied().flatten()))
         }
     }
+}
+
+/// The deletion of an atomic object's text only when every byte of its `plain_range` is deleted;
+/// a partly live range stays undeleted so live text is never removed with the object.
+pub(super) fn whole_range_del(plain_range: &std::ops::Range<usize>, del_at: impl Fn(usize) -> Option<u32>) -> Option<u32> {
+    if plain_range.is_empty() {
+        return None;
+    }
+    let first = del_at(plain_range.start)?;
+    plain_range.clone().all(|p| del_at(p).is_some()).then_some(first)
 }
 
 /// Overlays base-side pending deletions onto `out.runs` by aligning visible plain text and paired
@@ -2795,7 +2800,14 @@ impl<'a> BaseDelPreserver<'a> {
         depth: usize,
         stack: &mut Vec<BaseDelWork<'b, 'o>>,
     ) {
-        if tables_cells_align_positionally(ta, tb) {
+        let cells_cover_dels = ta.rows.iter().zip(&tb.rows).all(|(ra, rb)| {
+            ra.cells.iter().zip(&rb.cells).all(|(ca, cb)| {
+                !blocks_have_deletions(&doc.parts, &ca.blocks)
+                    || (ca.blocks.len() == cb.blocks.len()
+                        && ca.blocks.iter().zip(&cb.blocks).all(|(a, b)| self.block_key(a, depth + 1) == self.block_key(b, depth + 1)))
+            })
+        });
+        if cells_cover_dels && tables_cells_align_positionally(ta, tb) {
             for (ra, rb) in ta.rows.iter().zip(&mut tb.rows) {
                 for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
                     if blocks_have_deletions(&doc.parts, &ca.blocks) {
@@ -2842,7 +2854,12 @@ impl<'a> BaseDelPreserver<'a> {
             match op {
                 Op::Same => {
                     if let (Some(a_blk), Some(b_blk)) = (it_a.next(), it_b.next()) {
-                        self.visit_matched_block(doc, a_blk, b_blk, depth + 1, stack);
+                        // Deletions were already mapped table-wide: only the objects remain.
+                        if !has_unmatched_del {
+                            self.visit_matched_block(doc, a_blk, b_blk, depth + 1, stack);
+                        } else if let (Some(pa), Some(pb)) = (a_blk.as_para(), b_blk.as_para()) {
+                            self.enqueue_para_objects(&doc.parts, pa, pb);
+                        }
                     }
                 }
                 Op::Del => {
@@ -2899,9 +2916,12 @@ impl<'a> BaseDelPreserver<'a> {
             else {
                 continue;
             };
+            let outer_unmapped = std::mem::take(&mut self.unmapped_table);
             self.drain_work(doc, vec![BaseDelWork::Blocks(&base_blocks, &mut out_blocks, 0)]);
+            let box_unmapped = std::mem::replace(&mut self.unmapped_table, outer_unmapped);
             if let Some(part) = doc.parts.get_mut(&id_b) {
-                part.blocks = out_blocks;
+                // An unmappable table keeps the base story so no base deletion is lost.
+                part.blocks = if box_unmapped { base_blocks } else { out_blocks };
             }
         }
     }
@@ -3048,10 +3068,9 @@ fn apply_mapped_para_plain_dels(p: &mut Paragraph, b_to_a: &[Option<usize>], a_d
             OutSpan::Plain(p_off) => {
                 b_to_a.get(cursor.saturating_add(p_off)).copied().flatten().and_then(|a_off| a_dels.get(a_off).copied().flatten())
             }
-            OutSpan::Obj { plain_range, .. } if !plain_range.is_empty() => (plain_range.start..plain_range.end)
-                .find_map(|off| b_to_a.get(cursor.saturating_add(off)).copied().flatten())
-                .and_then(|a_off| a_dels.get(a_off).copied().flatten()),
-            OutSpan::Obj { .. } => None,
+            OutSpan::Obj { plain_range, .. } => whole_range_del(&plain_range, |off| {
+                b_to_a.get(cursor.saturating_add(off)).copied().flatten().and_then(|a_off| a_dels.get(a_off).copied().flatten())
+            }),
         };
         changed |= apply_base_del_to_segment(&mut new_runs, &p.text, raw_off..(raw_off + raw_len), out_props, want_del);
     }
@@ -4421,6 +4440,14 @@ fn tok_has_deletion(t: Option<&Tok<'_>>) -> bool {
     }
 }
 
+fn tok_has_live_run(t: Option<&Tok<'_>>) -> bool {
+    match t {
+        Some(Tok::Text { runs: TokRuns::Single(p), .. }) | Some(Tok::Obj(_, p)) => p.del.is_none(),
+        Some(Tok::Text { runs: TokRuns::Multi(v), .. }) => v.iter().any(|&(len, p)| len > 0 && p.del.is_none()),
+        None => false,
+    }
+}
+
 fn tok_is_substantive_match(t: Option<&Tok<'_>>) -> bool {
     match t {
         Some(Tok::Text { text, .. }) => text.chars().any(char::is_alphanumeric),
@@ -4448,7 +4475,7 @@ fn should_preserve_base_mark_del(a: &Paragraph, ta: &[Tok<'_>], tb: &[Tok<'_>], 
             }
             Op::Del => i += 1,
             Op::Ins => {
-                if plain_revised || !tok_has_deletion(tb.get(j)) {
+                if plain_revised || tok_has_live_run(tb.get(j)) {
                     has_live_ins = true;
                 }
                 j += 1;
@@ -4583,7 +4610,14 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         }
         let run = ops.get(k..).unwrap_or_default();
         let hunk = run.get(..run.iter().take_while(|o| **o != Op::Same).count()).unwrap_or_default();
-        let ins_mode = revised_preserve_del.map(|del| RevisedDel { del, keep_ins: hunk.contains(&Op::Del) });
+        // A kept 1-token match splitting a replacement leaves this hunk's `Del` in its neighbour.
+        let (before, after) = (ops.get(..k).unwrap_or_default(), ops.get(k + hunk.len()..).unwrap_or_default());
+        let (sb, sa) = (before.iter().rev().take_while(|o| **o == Op::Same).count(), after.iter().take_while(|o| **o == Op::Same).count());
+        let split_del = (sb > 0
+            && sb <= NOISE_MATCH_LEN
+            && before.get(..k - sb).unwrap_or_default().iter().rev().take_while(|o| **o != Op::Same).any(|o| *o == Op::Del))
+            || (sa > 0 && sa <= NOISE_MATCH_LEN && after.get(sa..).unwrap_or_default().iter().take_while(|o| **o != Op::Same).any(|o| *o == Op::Del));
+        let ins_mode = revised_preserve_del.map(|del| RevisedDel { del, keep_ins: hunk.contains(&Op::Del) || split_del });
         for op in hunk {
             match op {
                 Op::Del => {

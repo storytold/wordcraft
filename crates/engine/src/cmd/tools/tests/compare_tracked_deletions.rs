@@ -4623,3 +4623,111 @@ fn combine_replacement_paragraph_does_not_inherit_base_mark_del_from_punctuation
     assert_eq!(accept_all_text(&comb_edit.doc, StoryRef::Body), "North\nHello brave South");
     assert_eq!(reject_all_text(&comb_edit.doc, StoryRef::Body), "North\nHello world\nSouth");
 }
+
+fn cell_table_doc(blocks: Vec<Paragraph>) -> Document {
+    let mut d = Document::new();
+    d.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let mut cell = wordcraft_doc::table::Cell::empty();
+    cell.blocks = blocks.into_iter().map(para_block).collect();
+    let tbl = wordcraft_doc::table::Table {
+        grid: vec![200.0],
+        rows: vec![wordcraft_doc::table::Row { cells: vec![cell], ..Default::default() }],
+        ..Default::default()
+    };
+    d.body = vec![Arc::new(Block::Table(tbl)), para_block(Paragraph::new())];
+    d
+}
+
+fn plain_para(text: &str) -> Paragraph {
+    let mut p = Paragraph::new();
+    p.insert_text(0, text, &CharProps::default()).unwrap();
+    p
+}
+
+#[test]
+fn combine_positional_table_cell_with_merged_paragraphs_keeps_base_deletion() {
+    let mut first = Paragraph::new();
+    first.insert_text(0, "draft ", &CharProps { del: Some(0), ..Default::default() }).unwrap();
+    first.insert_text(6, "A", &CharProps::default()).unwrap();
+    let base = cell_table_doc(vec![first, plain_para("B")]);
+    let rev = cell_table_doc(vec![plain_para("draft A\tB")]);
+    let (comb, _) = combine_docs(&base, &rev, "combine-cell-merged-paras");
+    assert_all_revision_indices_valid(&comb.doc);
+    assert_eq!(accept_all_text(&comb.doc, StoryRef::Body).trim(), "A\tB");
+    assert_eq!(reject_all_text(&comb.doc, StoryRef::Body).trim(), "draft A\tB");
+}
+
+#[test]
+fn combine_partly_deleted_atomic_field_is_not_deleted_whole() {
+    let mut bp = plain_para("a");
+    bp.insert_text(1, "b", &CharProps { del: Some(0), ..Default::default() }).unwrap();
+    bp.insert_text(2, "c", &CharProps::default()).unwrap();
+    let base = cell_table_doc(vec![bp]);
+    let mut rp = plain_para("a");
+    let field = InlineObject::Field { instr: "QUOTE bc".into(), result: "bc".into(), locked: true, dirty: false, code: false, form: String::new() };
+    rp.insert_object(1, field, &CharProps::default()).unwrap();
+    let rev = cell_table_doc(vec![rp]);
+    let (comb, _) = combine_docs(&base, &rev, "combine-partial-field");
+    assert_all_revision_indices_valid(&comb.doc);
+    assert_eq!(accept_all_text(&comb.doc, StoryRef::Body).trim(), "abc", "live 'c' must survive Accept All");
+}
+
+#[test]
+fn combine_whole_range_del_ignores_empty_range() {
+    assert_eq!(compare::whole_range_del(&(1..1), |_| Some(0)), None);
+    assert_eq!(compare::whole_range_del(&(1..3), |_| Some(7)), Some(7));
+    assert_eq!(compare::whole_range_del(&(1..3), |p| (p == 1).then_some(7)), None);
+}
+
+#[test]
+fn combine_replacement_with_mixed_deleted_token_does_not_merge_paragraph() {
+    let mut base = Document::from_text("North\nGone shared words\nSouth");
+    base.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let p1 = base.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    let len1 = p1.len();
+    p1.format(0, len1, &|c| c.del = Some(0)).unwrap();
+    p1.mark.del = Some(0);
+    let rev = doc_with_deleted_text("North\nnew shared words\nSouth", "n");
+    let (comb, _) = combine_docs(&base, &rev, "combine-mixed-token");
+    assert_all_revision_indices_valid(&comb.doc);
+    assert_eq!(accept_all_text(&comb.doc, StoryRef::Body), "North\new shared words\nSouth");
+    assert_eq!(reject_all_text(&comb.doc, StoryRef::Body), "North\nGone shared words\nSouth");
+}
+
+#[test]
+fn combine_pending_deleted_object_after_kept_match_is_removed_on_reject() {
+    let make = |rgba: [u8; 4], obj_first: bool| {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
+        let bytes = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap();
+        let mut d = Document::new();
+        d.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+        let media = d.add_media(bytes, "png");
+        let obj = InlineObject::Image {
+            media,
+            w: 16.0,
+            h: 16.0,
+            alt: "img".into(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        };
+        let mut p = Paragraph::new();
+        if obj_first {
+            p.insert_object(0, obj, &CharProps::default()).unwrap();
+            p.insert_text(wordcraft_doc::para::OBJ.len_utf8(), "x", &CharProps::default()).unwrap();
+        } else {
+            p.insert_text(0, "x", &CharProps::default()).unwrap();
+            p.insert_object(1, obj, &CharProps { del: Some(0), ..Default::default() }).unwrap();
+        }
+        d.body = vec![para_block(p)];
+        d
+    };
+    let (comb, _) = combine_docs(&make([220, 20, 20, 255], true), &make([20, 40, 220, 255], false), "combine-split-repl-obj");
+    assert_all_revision_indices_valid(&comb.doc);
+    let mut rej = Session::new(comb.doc.clone());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    let rp = rej.doc.body[0].as_para().unwrap();
+    assert_eq!(rp.objects.len(), 1, "only the original [red] object may be restored");
+    assert!(rp.text.starts_with(wordcraft_doc::para::OBJ));
+}
