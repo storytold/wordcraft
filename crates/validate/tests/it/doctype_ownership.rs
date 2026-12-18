@@ -201,14 +201,20 @@ fn adjacent_other_measured_part_types_stay_warning_when_unreferenced_and_error_w
         assert_eq!((rf.severity, rf.evidence), (Severity::Error, Evidence::ByConstruction), "reached {part}: {reached_report:?}");
     }
 
-    // Uppercase +XML settings orphan is not XML-classified (silence, Pass); reached still grades Error/ByConstruction.
+    // Content-type identity is case-insensitive (#8182): an uppercase +XML settings orphan is XML-classified
+    // exactly like its lowercase spelling (Warning/ByConstruction, Pass); reached grades Error/ByConstruction.
     let upper_ct = "application/vnd.openxmlformats-officedocument.Wordprocessingml.Settings+XML";
     let settings_xml = format!(r#"{}<w:settings xmlns:w="{W_NS}"/>"#, dtd("w:settings"));
     let mut upper_orphan = Doc::minimal();
     upper_orphan.add_with_override("word/settings.xml", upper_ct, settings_xml.clone());
     let uor = validate_bytes(&upper_orphan.build());
     assert_eq!(uor.verdict, Verdict::Pass, "{uor:?}");
-    assert!(!uor.findings.iter().any(|f| f.rule == "XML-DOCTYPE"), "uppercase +XML orphan should produce no XML-DOCTYPE finding: {uor:?}");
+    let uorf = uor
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/settings.xml"))
+        .unwrap_or_else(|| panic!("uppercase +XML orphan must be XML-classified like its lowercase spelling: {uor:?}"));
+    assert_eq!((uorf.severity, uorf.evidence), (Severity::Warning, Evidence::ByConstruction), "{uor:?}");
     let mut upper_reached = Doc::minimal();
     upper_reached.add_with_override("word/settings.xml", upper_ct, settings_xml);
     upper_reached.set_doc_rels(&format!(r#"<Relationship Id="r1" Type="{R_NS}/settings" Target="settings.xml"/>"#));

@@ -8953,6 +8953,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "winapi-util",
+ "winsafe",
  "wordcraft-doc",
  "wordcraft-docbin",
  "wordcraft-docx",
