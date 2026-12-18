@@ -1878,7 +1878,7 @@ fn chart_parts(pkg: &Package) -> HashMap<String, bool> {
 fn check_chart_external_data(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "CHART-EXTERNAL-DATA";
-        collections: "field.chart_external_data*1,field.parts*1,field.rels*1,lookup.canonical_entry*1,type.HashSet*2,type.Vec*1";
+        collections: "field.chart_external_data*1,field.incomplete*1,field.parts*1,field.rels*2,lookup.canonical_entry*1,type.HashSet*2,type.Vec*1";
         scope: "chart-part c:externalData relationship references resolved against each chart part's own .rels";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence; unresolved or unexamined relationships produce no finding here";
@@ -1891,6 +1891,17 @@ fn check_chart_external_data(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     chart_keys.sort_unstable();
     for part in chart_keys {
         let part_id = PartId::new(part);
+        // An unscanned chart matters only when its own .rels could hold a matching external package
+        // relationship (or is itself incomplete); otherwise the rule could never fire for it.
+        let rels_name = package::rels_part_name(part);
+        let can_match = pkg
+            .rels
+            .iter()
+            .find(|rp| rp.name.eq_ignore_ascii_case(&rels_name))
+            .is_some_and(|rp| rp.incomplete || package::relationship_bindings(rp).values().any(is_chart_external_data_rel));
+        if !can_match {
+            continue;
+        }
         let (display, reason) = match xml.parts.get(&part_id) {
             Some(facts) if facts.syntax == Completeness::Complete => continue,
             Some(facts) => {

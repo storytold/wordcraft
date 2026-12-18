@@ -7536,6 +7536,31 @@ fn chart_external_data_unscanned_chart_part_records_coverage_loss() {
     );
 }
 
+/// CHART-EXTERNAL-DATA: an unscanned chart part whose own relationships cannot hold a matching
+/// external package relationship (no `.rels`, or no external package relationship) leaves the rule
+/// unable to fire anyway, so it must not record coverage loss or make the run Incomplete.
+#[test]
+fn chart_external_data_unscanned_chart_part_without_matching_rels_stays_complete() {
+    for with_empty_rels in [false, true] {
+        let mut d = fixture_30_doc();
+        detach_fixture_30_chart_link(&mut d);
+        d.set("word/charts/chart1.xml", vec![0x80, 0x81, 0x82]);
+        if with_empty_rels {
+            d.set("word/charts/_rels/chart1.xml.rels", rels_xml(""));
+        } else {
+            d.remove("word/charts/_rels/chart1.xml.rels");
+        }
+
+        let report = validate(&d);
+        assert_ne!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("CHART-EXTERNAL-DATA")),
+            "no chart coverage-loss note expected; notes were {:?}",
+            report.coverage_notes
+        );
+    }
+}
+
 #[test]
 fn doctype_overlapping_header_at_diagram_layout_path_preserves_form_precedence() {
     // Minimal header stored at word/diagrams/layout1.xml (Astra review reproduction):
