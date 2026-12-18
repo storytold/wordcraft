@@ -118,7 +118,7 @@ impl ModifyStyleForm {
     }
 
     /// Builds `(name_changed, chr, para)` diffs against `self.start`; `font` is the family as the document stores it.
-    fn diff_parts(&self, font: &str, font_changed: bool) -> (bool, serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
+    fn diff_parts(&self, font: &str, font_changed: bool, bidi: bool) -> (bool, serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
         let w = self.start.as_deref();
         let name_changed = w.is_none_or(|w| w.name != self.name);
         let mut chr = serde_json::Map::new();
@@ -143,7 +143,7 @@ impl ModifyStyleForm {
         let mut para = serde_json::Map::new();
         if !self.is_char {
             if w.is_none_or(|w| w.align != self.align) {
-                let logical_align = if self.bidi {
+                let logical_align = if bidi {
                     match self.align.as_str() {
                         "left" => "right",
                         "right" => "left",
@@ -157,7 +157,7 @@ impl ModifyStyleForm {
             let left_changed = w.is_none_or(|w| (self.left - w.left).abs() > 1e-3);
             let right_changed = w.is_none_or(|w| (self.right - w.right).abs() > 1e-3);
             let first_changed = w.is_none_or(|w| (self.first - w.first).abs() > 1e-3);
-            if self.bidi {
+            if bidi {
                 if left_changed {
                     para.insert("indentRight".into(), json!(self.left));
                 }
@@ -200,14 +200,14 @@ impl ModifyStyleForm {
     #[cfg(test)]
     fn params(&self, font: &str) -> Value {
         let font_changed = self.start.as_deref().is_none_or(|w| w.font != self.font);
-        let (_, chr, para) = self.diff_parts(font, font_changed);
+        let (_, chr, para) = self.diff_parts(font, font_changed, self.bidi);
         json!({"style": self.id, "name": self.name, "chr": chr, "para": para})
     }
 
     /// The `styles.modify` parameters for fields that changed since `start`, or `None` when nothing changed so an
     /// untouched OK leaves the style's own properties and base-style inheritance intact (#5833).
-    fn edited_params(&self, font: &str, start_font: &str) -> Option<Value> {
-        let (name_changed, chr, para) = self.diff_parts(font, font != start_font);
+    fn edited_params(&self, font: &str, start_font: &str, bidi: bool) -> Option<Value> {
+        let (name_changed, chr, para) = self.diff_parts(font, font != start_font, bidi);
         let mut params = serde_json::Map::new();
         params.insert("style".into(), json!(self.id));
         if name_changed {
@@ -540,8 +540,15 @@ fn modify_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
         let start_font = form.start.as_deref().map(|s| app.previews.font_stored(&s.font)).unwrap_or_default();
         // New documents too: in the same step, so a template that can't be saved changes nothing here either and the
         // dialog stays open with the user's edits (#4237 review).
+        let current_bidi = app
+            .session
+            .doc
+            .styles
+            .get(&form.id)
+            .map(|_| app.session.doc.styles.para_style_props(&form.id).0.bidi.unwrap_or(false))
+            .unwrap_or(form.bidi);
         let mut commands = Vec::new();
-        if let Some(params) = form.edited_params(&font, &start_font) {
+        if let Some(params) = form.edited_params(&font, &start_font, current_bidi) {
             commands.push(("styles.modify".to_string(), params));
         }
         if form.new_documents {

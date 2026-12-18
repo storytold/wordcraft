@@ -20,10 +20,12 @@ mod build_flavor;
 mod control_server;
 mod default_apps;
 mod launch_profile;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod native_menu;
 mod nightly_session;
 mod prefs;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod primary;
 mod process_identity;
 mod profile_root;
 mod region;
@@ -107,8 +109,11 @@ impl App {
     fn ui_pass(&mut self, ui: &mut egui::Ui, frame: Option<&eframe::Frame>) {
         if let Some(frame) = frame {
             embed::before_ui(ui.ctx(), frame);
+            #[cfg(target_os = "linux")]
+            self.app.set_chooser_parents(chooser_parents(frame, &self.dialog_windows));
         }
         self.app.ui(ui);
+        self.app.show_print_properties(ui.ctx());
         self.pump_file_panels(frame);
     }
 
@@ -208,6 +213,28 @@ fn has_x11_file_panel_handle(window: &(impl winit::raw_window_handle::HasWindowH
 
     window.display_handle().is_ok()
         && window.window_handle().is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)))
+}
+
+/// Each window's X11 id as the desktop portal names a parent window (`x11:<hex id>`), so an app
+/// chooser WordCraft asks for opens over the window that asked rather than behind it (#8823).
+/// Wayland windows are left out: the portal needs an exported handle there.
+#[cfg(target_os = "linux")]
+fn chooser_parents(root: &eframe::Frame, windows: &DialogWindows) -> Vec<(egui::ViewportId, String)> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let parent = |window: &dyn HasWindowHandle| match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(handle) => Some(format!("x11:{:x}", handle.window)),
+        RawWindowHandle::Xcb(handle) => Some(format!("x11:{:x}", handle.window.get())),
+        _ => None,
+    };
+    let mut parents: Vec<_> = parent(root).map(|p| (egui::ViewportId::ROOT, p)).into_iter().collect();
+    if let Ok(attached) = windows.0.lock() {
+        for (key, window) in attached.iter() {
+            if let Some(p) = window.upgrade().and_then(|w| parent(&*w)) {
+                parents.push((key.viewport_id(), p));
+            }
+        }
+    }
+    parents
 }
 
 #[cfg(target_os = "linux")]
@@ -372,9 +399,18 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
     let make_default_app: Option<MakeDefault> = None;
     Services {
         print: Some(spool),
+        #[cfg(any(windows, unix))]
+        print_papers: Some(wordcraft_ui_egui::native_print_papers),
+        #[cfg(windows)]
+        print_properties: Some(Box::new(|job, ctx, viewport| {
+            let owner = WindowHost::of(ctx).native_window_handle(viewport).ok_or("the print window has no native owner")?;
+            craft::print::driver_settings_dialog(job, Some(owner.get())).map_err(|error| error.to_string())
+        })),
         templates_dir: wordcraft_control_key::settings_dir().map(|d| d.join("Templates")),
         make_default_app,
         intake: Some(intake),
+        #[cfg(all(unix, not(target_os = "macos")))]
+        set_primary_text: Some(Box::new(primary::set)),
         ..Default::default()
     }
 }
@@ -805,7 +841,7 @@ fn main() -> eframe::Result {
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         craft::gpu::configure(setup);
     }
-    prefs::load_user_fonts();
+    let has_user_font_dir = prefs::load_user_fonts();
     // Where the root window was last, kept beside the settings; in memory when preferences are off.
     // The settings open with it: a first run imports the old `ui.json`'s window place into it.
     let mut placement = match settings_dir.as_ref().filter(|_| prefs::enabled()) {
@@ -931,7 +967,13 @@ fn main() -> eframe::Result {
             prefs::load_user_dictionary(&mut session, &settings, path);
         }
         let spool = Spool::new(host.jobs_shared().clone());
-        let mut app = WordApp::new(session, services(spool.clone(), intake, nightly)).with_host(host).with_settings(settings.clone());
+        let mut app_services = services(spool.clone(), intake, nightly);
+        if has_user_font_dir {
+            let catalog = craft::font_manager::Catalog::global().clone();
+            let ctx = ctx.clone();
+            app_services.refresh_user_fonts = Some(prefs::user_font_refresh(catalog, move || ctx.request_repaint()));
+        }
+        let mut app = WordApp::new(session, app_services).with_host(host).with_settings(settings.clone());
         // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
         if let Some(state) = &cc.wgpu_render_state {
             let info = state.adapter.get_info();
