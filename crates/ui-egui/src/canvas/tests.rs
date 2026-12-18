@@ -576,6 +576,19 @@ fn scroll_commands_move_the_view_without_moving_the_selection() {
     h.app_frame();
     assert!(h.state().canvas.view.offset.1 < farther, "Scroll Up moves the viewport toward earlier pages");
     assert_eq!((&h.state().session.doc, h.state().session.rev(), &h.state().session.sel), (&doc, rev, &sel));
+
+    h.state_mut().run("view.readMode", json!({})).unwrap();
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let (rev, sel, column) = (h.state().session.rev(), h.state().session.sel.clone(), h.state().canvas.reading.column);
+    h.state_mut().run("view.scrollDown", json!({})).unwrap();
+    h.app_frame();
+    assert_eq!(h.state().canvas.reading.column, column + 1);
+    h.state_mut().run("view.scrollUp", json!({})).unwrap();
+    h.app_frame();
+    assert_eq!(h.state().canvas.reading.column, column);
+    assert_eq!((&h.state().session.doc, h.state().session.rev(), &h.state().session.sel), (&doc, rev, &sel));
 }
 
 /// `viewed_page`: the caret's page while any of its line is on screen, else the window's top page.

@@ -229,7 +229,7 @@ pub struct CanvasState {
     pub(crate) ink_ui: crate::ink::InkUi,
     /// Synchronous Scrolling (#322): document points the partner window scrolled, still to apply…
     pub(crate) sync_in: f32,
-    /// A user command to move the reading viewport without moving the document selection.
+    /// Viewport steps requested by commands since the last canvas pass.
     pub(crate) pending_scroll: i32,
     /// …and this window's own scrolling since the last frame, for the partner.
     pub(crate) sync_out: f32,
@@ -824,6 +824,7 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
     let columns = Rect::from_min_max(full.min, pos2(full.max.x, (full.max.y - metrics.nav_bar).max(full.min.y)));
     let footer = Rect::from_min_max(pos2(full.min.x, columns.max.y), full.max);
     let mut state = std::mem::take(&mut app.canvas.reading);
+    state.turn(std::mem::take(&mut app.canvas.pending_scroll), layout.pages.len());
     // Read Mode sizes its columns itself: no view scale to rasterise at.
     // Read Mode edits nothing, so no page is rendered in the pass.
     let source = source::WordPages::new(app, layout, false, None, None, None);
