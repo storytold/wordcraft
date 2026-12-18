@@ -290,9 +290,9 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
         collections: "field.bytes*1,field.entries*1";
-        scope: "original prolog of every XML and relationships part, independent of ownership and profile; grading resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
+        scope: "original prolog of every XML and relationships part, independent of profile; measured-adverse grading is gated on part establishment (consumption-scoped per #9197: Word refuses a DOCTYPE-bearing established part but opens the same DOCTYPE in an unreferenced orphan part) — a part is established when it is in pkg.reachable (however its target was spelled), is the main part, or is _rels/.rels; a relationships part is established when its owner exists and is established; while relationship or entry discovery is incomplete every part counts as established and keeps the cell grade; unestablished parts receive the generic XML_DOCTYPE_UNMEASURED Warning/ByConstruction treatment; grading otherwise resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
-        fallback: "The probed matrix in DOCTYPE_CELLS contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md), plus 7 unmeasured matrix cells. The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations retain Error severity with ByConstruction evidence pending complete attestations. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
+        fallback: "The probed matrix in DOCTYPE_CELLS contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md), plus 7 unmeasured matrix cells. The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations on established parts retain Error severity with ByConstruction evidence pending complete attestations; on unestablished parts they route through XML_DOCTYPE_UNMEASURED as Warning with ByConstruction evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
     }
 
@@ -300,6 +300,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     let mut roles = None;
     let mut alt_chunk_targets = None;
     let mut custom_xml_targets = None;
+    let mut incomplete = None;
     for entry in pkg.entries.iter().filter(|entry| !entry.is_dir && package::is_xml_part(pkg, &entry.name)) {
         let declared = match entry.decoded.as_deref() {
             Some(text) => scan::doctype_in_prolog(text),
@@ -313,7 +314,11 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             let message = format!("{} contains a DOCTYPE declaration", entry.name);
             match resolve_doctype_cell(DOCTYPE_CELLS, role, form) {
                 Some(cell) if cell.disposition() == DoctypeDisposition::MeasuredAdverse => {
-                    acc.add_doctype_cell(cell, Some(entry.name.clone()), format!("{message}; see corpus/EVIDENCE.md for measured outcomes"));
+                    if doctype_part_established(pkg, *incomplete.get_or_insert_with(|| discovery_incomplete(pkg)), &entry.name) {
+                        acc.add_doctype_cell(cell, Some(entry.name.clone()), format!("{message}; see corpus/EVIDENCE.md for measured outcomes"));
+                    } else {
+                        acc.add_graded(&XML_DOCTYPE_UNMEASURED, Some(entry.name.clone()), message);
+                    }
                 }
                 Some(cell) => {
                     acc.add_doctype_cell(cell, Some(entry.name.clone()), message);
@@ -324,6 +329,109 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             }
         }
     }
+}
+
+/// Whether the part `name` (any case, any leading `/`) is in `pkg.reachable`. The loader keeps a
+/// reachable spelling as resolved, so a target such as `/%2Fword/header1.xml` is stored with a
+/// leading slash; the part is the same part, so the comparison ignores leading slashes.
+fn part_reached(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.reachable*2";
+        scope: "membership of a part in the relationship-reachable set, however its target was spelled";
+        loss: "archive entry cap or incomplete relationship discovery";
+        fallback: "positive membership only; absence from an incomplete set is not negative membership";
+        package_loss: "independent";
+    }
+
+    let lower = name.trim_start_matches('/').to_ascii_lowercase();
+    pkg.reachable.contains(&lower) || pkg.reachable.iter().any(|reached| reached.trim_start_matches('/') == lower)
+}
+
+/// Whether `name` is the resolved main document part.
+fn is_resolved_main(pkg: &Package, name: &str) -> bool {
+    matches!(&pkg.main, Resolution::One(main) if main.eq_ignore_ascii_case(name))
+}
+
+/// Whether relationship or entry discovery was incomplete: the entry list is a prefix, an
+/// unreadable entry has no identity, or a relationships part that could extend reachability
+/// (`_rels/.rels`, or one whose owner is reachable or the main part) was not fully read or is
+/// not a well-formed relationships inventory (a malformed element can swallow a relationship
+/// without marking the part incomplete). A part
+/// missing from `pkg.reachable` is then not proven unreached.
+fn discovery_incomplete(pkg: &Package) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.incomplete*1,field.rels*1";
+        scope: "completeness of relationship and entry discovery for establishment checks";
+        loss: "archive entry cap or incomplete relationship discovery";
+        fallback: "incomplete discovery keeps the cell grade; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if pkg.identity_incomplete || pkg.entries_truncated {
+        return true;
+    }
+    pkg.rels.iter().any(|rp| {
+        (rp.incomplete || !rp.inventory_complete)
+            && (rp.name.eq_ignore_ascii_case("_rels/.rels")
+                || rels_owner_name(&rp.name).is_some_and(|owner| part_reached(pkg, &owner) || is_resolved_main(pkg, &owner)))
+    })
+}
+
+/// Whether a relationships part is established: `_rels/.rels` itself, or a canonical
+/// part-relationships part whose owning non-directory entry exists in `pkg.entries`
+/// and is in `pkg.reachable` or is the resolved main document part. The resolved-main
+/// alternative matters when the root `officeDocument` target's spelling reaches
+/// `pkg.reachable` in a form the loader canonicalises away (e.g. `/%2Fword/document.xml`
+/// resolves to `/word/document.xml` in `pkg.reachable` while `pkg.main` resolves to
+/// `word/document.xml`): the main part is established however its target was spelled.
+/// While relationship or entry discovery is incomplete, a canonical relationships part counts
+/// as established, because its owner may be reached through a declaration that was not read.
+fn rels_part_established(pkg: &Package, incomplete: bool, rels_name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.entry_names*1";
+        scope: "positive establishment of a relationships source from package root or reachable owner";
+        loss: "archive entry cap or incomplete relationship discovery";
+        fallback: "positive establishment, or establishment kept while discovery is incomplete; orphan relationships parts return false only after complete discovery";
+        package_loss: "independent";
+    }
+
+    if rels_name.eq_ignore_ascii_case("_rels/.rels") {
+        return true;
+    }
+    let Some(owner) = rels_owner_name(rels_name) else {
+        return false;
+    };
+    rels_name.eq_ignore_ascii_case(&rels_part_name(&owner))
+        && (incomplete || ((part_reached(pkg, &owner) || is_resolved_main(pkg, &owner)) && pkg.entry_names.contains(&owner.to_ascii_lowercase())))
+}
+
+/// Whether a part is established for measured-adverse `XML-DOCTYPE` grading (#8244 Cases 1–2,
+/// consumption-scoped per #9197). `_rels/.rels` is always established; a canonical relationships
+/// part is established iff its owning non-directory entry exists and is in `pkg.reachable`
+/// or is the resolved main document part; any
+/// other part is established iff it is in `pkg.reachable` or is the resolved main document part.
+/// While relationship or entry discovery is incomplete every part is established, so the cell's
+/// grade is kept rather than downgraded on a part that may be reached through an unread declaration.
+fn doctype_part_established(pkg: &Package, incomplete: bool, entry_name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "-";
+        scope: "positive establishment of an XML or relationships part for measured-adverse XML-DOCTYPE grading";
+        loss: "archive entry cap or incomplete relationship discovery";
+        fallback: "positive establishment, or establishment kept while discovery is incomplete; unestablished parts return false only after complete discovery and route through XML_DOCTYPE_UNMEASURED";
+        package_loss: "independent";
+    }
+
+    if entry_name.eq_ignore_ascii_case("_rels/.rels") || incomplete {
+        return true;
+    }
+    if rels_owner_name(entry_name).is_some_and(|owner| entry_name.eq_ignore_ascii_case(&rels_part_name(&owner))) {
+        return rels_part_established(pkg, incomplete, entry_name);
+    }
+    part_reached(pkg, entry_name) || is_resolved_main(pkg, entry_name)
 }
 
 /// Map a scanned [`scan::DoctypeForm`] to its key in [`DOCTYPE_CELLS`], returning `None` for
@@ -796,14 +904,7 @@ fn note_altchunk_embedded<'a>(pkg: &'a Package, acc: &mut Acc) -> Vec<&'a str> {
         package_loss: "independent";
     }
 
-    // `relationship_targets` only lowercases its targets; the loader's classifier also trims
-    // leading slashes (`t.trim_start_matches('/').to_ascii_lowercase()` on the resolved target
-    // in `classified_xml_parts`), so a target spelled `/%2Fword/blob.rels` segment-decodes to
-    // `/word/blob.rels` there and is compared against the part name `word/blob.rels`. Trim the
-    // collected targets the same way here so the membership test below agrees with the parts
-    // the loader actually excluded.
-    let mut alt_chunks = relationship_targets(pkg, "aFChunk");
-    alt_chunks = alt_chunks.into_iter().map(|t| t.trim_start_matches('/').to_string()).collect();
+    let alt_chunks = relationship_targets_unfiltered(pkg, "aFChunk");
     let mut main_typed: Vec<&str> = Vec::new();
     for e in pkg.entries.iter().filter(|e| !e.is_dir && !e.name.eq_ignore_ascii_case("[Content_Types].xml")) {
         let name = e.name.as_str();
@@ -4835,12 +4936,54 @@ fn decode_png_pixels(bytes: &[u8], allocation: u64) -> Result<(), CodecError> {
     Ok(())
 }
 
-/// Collect lowercased internal target paths for an official relationship kind.
+/// Collect lowercased internal target paths for an official relationship kind from established
+/// relationships parts.
 fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
     observation_contract! {
         rules: "-";
         collections: "field.rels*2,type.HashSet*2";
-        scope: "source-local bounded extraction; no implicit document owner";
+        scope: "source-local bounded extraction from established relationships parts; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let mut set = HashSet::new();
+    let incomplete = discovery_incomplete(pkg);
+    for rp in &pkg.rels {
+        if !rels_part_established(pkg, incomplete, &rp.name) {
+            continue;
+        }
+        for r in &rp.rels {
+            if r.role.kind() == Some(kind)
+                && let Some(t) = &r.target_abs
+            {
+                set.insert(t.to_ascii_lowercase());
+            }
+        }
+    }
+    set
+}
+
+/// Collect lowercased internal target paths for an official relationship kind from every
+/// relationships part, without the establishment gate [`relationship_targets`] applies.
+///
+/// This mirrors the loader's `classified_xml_parts` exclusion (see `package.rs`), which
+/// collects `aFChunk` targets from all relationships parts, without a guard, and excludes a part
+/// from XML examination only when `exclusion_sound` and its other conditions hold (it is not an
+/// office document or role target, and it is a zip package). It exists
+/// solely for `check_dup_main`'s coverage reporting: a part the loader excluded on the
+/// strength of an orphan relationships part must still receive its "contents were not
+/// examined" note, even though that relationships part is not established. The set feeds
+/// `check_dup_main`'s embedded determination, which controls both the coverage note and
+/// duplicate-main cardinality: a loader-excluded embedded part is not counted as a second
+/// main document. Do not use it for classification or grading decisions, which stay gated
+/// on establishment.
+fn relationship_targets_unfiltered(pkg: &Package, kind: &str) -> HashSet<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*2,type.HashSet*2";
+        scope: "source-local bounded extraction from all relationships parts, mirroring the loader's classified_xml_parts aFChunk exclusion for coverage reporting; no establishment gate and no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
@@ -4852,7 +4995,7 @@ fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
             if r.role.kind() == Some(kind)
                 && let Some(t) = &r.target_abs
             {
-                set.insert(t.to_ascii_lowercase());
+                set.insert(t.trim_start_matches('/').to_ascii_lowercase());
             }
         }
     }
@@ -8461,6 +8604,77 @@ mod budget_tests {
     }
 
     #[test]
+    fn orphan_rels_altchunk_target_keeps_embedded_coverage_note() {
+        // The loader's `classified_xml_parts` collects aFChunk targets from every relationships
+        // part (ungated), so an orphan relationships part still excludes its ZIP-bodied,
+        // XML-typed target from XML examination. `check_dup_main` must mirror that set for its
+        // coverage note even though the relationships part is not established (its owner
+        // `word/ghost.xml` is absent): the "contents were not examined" note must not disappear.
+        let report = validate_bytes(&tiny_zip(&[
+            ("[Content_Types].xml", content_types_with_override("word/blob.xml", "application/xml")),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/_rels/ghost.xml.rels", rels(&format!(r#"<Relationship Id="rChunk" Type="{NS_R}/aFChunk" Target="blob.xml"/>"#))),
+            ("word/blob.xml", minimal_zip()),
+        ]));
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|note| note == "word/blob.xml is a package embedded through an altChunk relationship; its contents were not examined"),
+            "{report:?}"
+        );
+        assert!(!report.findings.iter().any(|f| f.rule == "CT-DUP-MAIN" && f.part.as_deref() == Some("word/blob.xml")), "{report:?}");
+    }
+
+    #[test]
+    fn orphan_rels_altchunk_encoded_target_keeps_embedded_coverage_note() {
+        // The encoded target `/%2Fword/blob.xml` resolves with a leading slash after
+        // percent-decoding, so membership in the embedded-part set must be tested against the
+        // loader-normalized form (`word/blob.xml`).
+        let report = validate_bytes(&tiny_zip(&[
+            ("[Content_Types].xml", content_types_with_override("word/blob.xml", "application/xml")),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/_rels/ghost.xml.rels", rels(&format!(r#"<Relationship Id="rChunk" Type="{NS_R}/aFChunk" Target="/%2Fword/blob.xml"/>"#))),
+            ("word/blob.xml", minimal_zip()),
+        ]));
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|note| note == "word/blob.xml is a package embedded through an altChunk relationship; its contents were not examined"),
+            "{report:?}"
+        );
+        assert!(!report.findings.iter().any(|f| f.rule == "CT-DUP-MAIN" && f.part.as_deref() == Some("word/blob.xml")), "{report:?}");
+    }
+
+    #[test]
+    fn orphan_rels_altchunk_encoded_main_typed_target_is_not_a_duplicate_main() {
+        // A loader-excluded embedded part reached through an encoded altChunk target must keep
+        // its CT-DUP-MAIN coverage note and must not be counted as a second main document.
+        let report = validate_bytes(&tiny_zip(&[
+            ("[Content_Types].xml", content_types_with_override("word/blob.xml", package::MAIN_CONTENT_TYPE)),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/_rels/ghost.xml.rels", rels(&format!(r#"<Relationship Id="rChunk" Type="{NS_R}/aFChunk" Target="/%2Fword/blob.xml"/>"#))),
+            ("word/blob.xml", minimal_zip()),
+        ]));
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|note| note
+                    == "CT-DUP-MAIN: word/blob.xml is a package embedded through an altChunk relationship; its contents were not examined"),
+            "{report:?}"
+        );
+        assert!(!report.findings.iter().any(|f| f.rule == "CT-DUP-MAIN"), "{report:?}");
+    }
+
+    #[test]
     /// A main part over the per-part byte budget is unreadable content: the verdict is INCOMPLETE, never a manufactured verdict on a part that was not read.
     fn oversized_main_part_is_incomplete() {
         let zip = tiny_zip(&[
@@ -9698,6 +9912,10 @@ mod budget_tests {
         )
         .into_bytes();
         let header = format!(r#"<w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#).into_bytes();
+        let doc_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rHdr" Type="{NS_R}/header" Target="header1.xml"/></Relationships>"#
+        )
+        .into_bytes();
         let header_rels = br#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_vec();
         fn doctype_finding(report: &Report) -> &Finding {
             report
@@ -9707,20 +9925,21 @@ mod budget_tests {
                 .unwrap_or_else(|| panic!("expected XML-DOCTYPE on header1.xml.rels: {report:?}"))
         }
 
-        // Case 1: entry-count cap (`entries_truncated = true`) leaves a sixth entry unexamined
-        // while one header entry and its rels sit inside the examined prefix.
+        // Case 1: entry-count cap (`entries_truncated = true`) leaves a seventh entry unexamined
+        // while one reached header entry and its rels sit inside the examined prefix.
         let truncated_entries_zip = tiny_zip(&[
             ("[Content_Types].xml", ct.clone()),
             ("_rels/.rels", package_rels()),
             ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels.clone()),
             ("word/header1.xml", header.clone()),
             ("word/_rels/header1.xml.rels", header_rels.clone()),
             ("word/extra.xml", b"<extra/>".to_vec()),
         ]);
-        let capped = validate_bytes_limited(&truncated_entries_zip, Limits { entries: 5, ..Limits::default() });
+        let capped = validate_bytes_limited(&truncated_entries_zip, Limits { entries: 6, ..Limits::default() });
         assert_eq!(capped.verdict, Verdict::Incomplete, "entry-capped package should be Incomplete: {capped:?}");
         assert!(
-            capped.coverage_notes.iter().any(|n| n.contains("only the first 5 were examined")),
+            capped.coverage_notes.iter().any(|n| n.contains("only the first 6 were examined")),
             "expected entry-truncation coverage note: {:?}",
             capped.coverage_notes
         );
@@ -9735,12 +9954,13 @@ mod budget_tests {
 
         // Case 2: raw central-directory record cap (`directory_truncated = true`) while `zip.len()`
         // stays within the entry budget (`entries_truncated = false`). An unrelated duplicate
-        // pushes raw directory records from 6 to 7.
+        // pushes raw directory records from 7 to 8.
         let truncated_dir_zip = replace_same_len(
             &tiny_zip(&[
                 ("[Content_Types].xml", ct.clone()),
                 ("_rels/.rels", package_rels()),
                 ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels.clone()),
                 ("word/header1.xml", header.clone()),
                 ("word/_rels/header1.xml.rels", header_rels.clone()),
                 ("word/pad.xml", b"<pad/>".to_vec()),
@@ -9749,7 +9969,7 @@ mod budget_tests {
             b"word/xad.xml",
             b"word/pad.xml",
         );
-        let capped_dir = validate_bytes_limited(&truncated_dir_zip, Limits { entries: 6, ..Limits::default() });
+        let capped_dir = validate_bytes_limited(&truncated_dir_zip, Limits { entries: 7, ..Limits::default() });
         assert!(
             capped_dir.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
             "expected central-directory truncation note: {:?}",
@@ -9766,12 +9986,13 @@ mod budget_tests {
         assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction));
 
         // Case 3: a duplicate of `word/header1.xml` itself hidden past the raw directory cap
-        // (`zip.len() == 5 == limits.entries`, `dir.total == 6`).
+        // (`zip.len() == 6 == limits.entries`, `dir.total == 7`).
         let hidden_dup_header_zip = replace_same_len(
             &tiny_zip(&[
                 ("[Content_Types].xml", ct),
                 ("_rels/.rels", package_rels()),
                 ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels),
                 ("word/header1.xml", header.clone()),
                 ("word/_rels/header1.xml.rels", header_rels),
                 ("word/xeader1.xml", header),
@@ -9779,7 +10000,7 @@ mod budget_tests {
             b"word/xeader1.xml",
             b"word/header1.xml",
         );
-        let capped_hidden = validate_bytes_limited(&hidden_dup_header_zip, Limits { entries: 5, ..Limits::default() });
+        let capped_hidden = validate_bytes_limited(&hidden_dup_header_zip, Limits { entries: 6, ..Limits::default() });
         assert!(
             capped_hidden.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
             "expected central-directory truncation note: {:?}",
