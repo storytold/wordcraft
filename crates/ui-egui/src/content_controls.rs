@@ -8,15 +8,16 @@ use craft::pages::ui::PageBody;
 use craft::ui::buttons::Button;
 use craft::ui::contract::overlay::Anchor;
 use craft::ui::contract::{
-    Access, Bind, Common, Component, Cx, Entry, MeasureCx, Name, NoValue, Outcome, PaintUi, PartsCx, Pointer as _, Props as _, Role, Show as _,
-    ShowContainer as _, Trigger,
+    Access, Bind, Common, Component, Cx, Entry, MeasureCx, Name, NoValue, Outcome, PaintUi, PartsCx, Pointer as _, PopupKind, Props as _, Role,
+    Show as _, ShowContainer as _, Trigger,
 };
 use craft::ui::menu::Menu;
 use craft::ui::pickers::{Calendar, CalendarView, DatePrecision, PickedDate};
 use craft::ui::popover::Popover;
 use craft::ui::primitives::{PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::{Env, Label};
-use craft::ui::style::{ComponentStyle, StyleColor, StyleCx, TypeRole};
+use craft::ui::runtime::focus::FocusPolicy;
+use craft::ui::style::{ComponentStyle, FocusLook, StyleColor, StyleCx, TypeRole};
 use egui::{CornerRadius, Rect, Response, Ui, Vec2, pos2, vec2};
 use serde_json::json;
 use wordcraft_doc::Pos;
@@ -85,6 +86,8 @@ struct ControlFrame {
 pub(crate) struct ContentControlsStyle {
     #[style(metrics)]
     metrics: Metrics,
+    #[style(focus)]
+    focus: FocusLook,
     /// How far a frame stands off its content.
     margin: f32,
     /// The tab's height and the list button's width.
@@ -117,6 +120,13 @@ fn clicked(phase: &PressPhase) -> bool {
     matches!(phase, PressPhase::Release { start, click: true, .. } if start.button == PointerButton::Primary)
 }
 
+#[derive(Clone, Copy)]
+struct PickerButton {
+    last: Rect,
+    popup: PopupKind,
+    expanded: bool,
+}
+
 /// The frames and title tabs of the content controls, their check boxes and the list or date button of the control
 /// the caret is in. The check boxes and the button are parts, so a press on one never reaches the page tool, and it
 /// keeps the page's keyboard focus: a list or calendar opened from the page gives the focus back to it as it closes.
@@ -127,15 +137,14 @@ struct ContentControls<'a> {
     common: Common,
     frames: &'a [ControlFrame],
     checks: &'a [Rect],
-    /// The last content rect of the control that has a list or calendar button.
-    button: Option<Rect>,
+    button: Option<PickerButton>,
     toggled: Option<usize>,
     opened: bool,
     button_at: Option<Rect>,
 }
 
 impl<'a> ContentControls<'a> {
-    fn new(label: impl Into<Label>, frames: &'a [ControlFrame], checks: &'a [Rect], button: Option<Rect>) -> Self {
+    fn new(label: impl Into<Label>, frames: &'a [ControlFrame], checks: &'a [Rect], button: Option<PickerButton>) -> Self {
         ContentControls { common: Common::new(), frames, checks, button, toggled: None, opened: false, button_at: None }.label(label)
     }
 }
@@ -166,6 +175,7 @@ impl Component for ContentControls<'_> {
         let t = cx.tokens;
         ContentControlsStyle {
             metrics: Metrics::new(),
+            focus: cx.focus_look(),
             margin: t.space.gap.tight,
             tab_height: t.size.control.sm,
             pad: t.space.pad.chip,
@@ -185,6 +195,11 @@ impl Component for ContentControls<'_> {
         Vec2::ZERO
     }
 
+    fn focus_scope(&self) -> FocusPolicy {
+        // Tab edits the document. F6 can reach the picker while its button is visible.
+        if self.button.is_some() { FocusPolicy::PANE } else { FocusPolicy::NONE }
+    }
+
     fn parts(&mut self, _rect: Rect, cx: &mut PartsCx<'_, Self>) {
         let handle = HitPriority::new(HitLevel::Handle, 0);
         for (i, r) in self.checks.iter().enumerate() {
@@ -194,25 +209,23 @@ impl Component for ContentControls<'_> {
                 .cursor(CursorIcon::PointingHand)
                 .pointer_only("Developer > Check Box ticks the control the caret is in");
         }
-        if let Some(b) = self.button.map(|last| button_rect(last, cx.style)) {
+        if let Some(b) = self.button.map(|button| button_rect(button.last, cx.style)) {
             cx.part(PartRef::from(BUTTON), HitShape::Rect(b))
-                .sense(Sense::CLICK | Sense::KEEP_FOCUS)
+                .sense(Sense::CLICK | Sense::FOCUS | Sense::KEEP_FOCUS)
                 .priority(handle)
                 .cursor(CursorIcon::PointingHand)
-                .pointer_only("Developer > Choose Item and Set Date run the same commands");
+                .focusable();
         }
     }
 
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
-        self.button_at = self.button.map(|last| button_rect(last, cx.style));
+        self.button_at = self.button.map(|button| button_rect(button.last, cx.style));
         for i in 0..self.checks.len() {
             if cx.part_if_declared(CHECK.at(i as u64)).is_some_and(|r| clicked(&r.press.phase)) {
                 self.toggled = Some(i);
             }
         }
-        if cx.part_if_declared(PartRef::from(BUTTON)).is_some_and(|r| clicked(&r.press.phase)) {
-            self.opened = true;
-        }
+        self.opened = cx.part_activated(BUTTON).is_some();
     }
 
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
@@ -247,8 +260,10 @@ impl Component for ContentControls<'_> {
         for i in 0..self.checks.len() {
             access.node(CHECK.at(i as u64), Role::CHECK_BOX).name = Name::Text(tl!("Check box").to_string());
         }
-        if self.button.is_some() {
-            access.node(PartRef::from(BUTTON), Role::BUTTON).name = Name::Text(tl!("Choose item").to_string());
+        if let Some(button) = self.button {
+            let node = access.node(PartRef::from(BUTTON), Role::BUTTON);
+            node.name = Name::Text(tl!("Choose item").to_string());
+            node.has_popup(button.popup).expanded(button.expanded);
         }
     }
 
@@ -299,8 +314,12 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
         }
         framed.push(ControlFrame { rects, title, current: is_current });
     }
-    let out = ContentControls::new(tl!("Content controls").to_string(), &framed, &check_rects, button.as_ref().map(|(last, _)| *last))
-        .show_at(ui, body.rect);
+    let picker = button.as_ref().map(|(last, range)| PickerButton {
+        last: *last,
+        popup: if matches!(range.control.kind, ControlKind::Date { .. }) { PopupKind::Dialog } else { PopupKind::Menu },
+        expanded: app.canvas.control_popup.is_some(),
+    });
+    let out = ContentControls::new(tl!("Content controls").to_string(), &framed, &check_rects, picker).show_at(ui, body.rect);
     // The pointer parts preserve the caret. Give the page focus before a popup opens so closing it
     // returns to the page even when another field had the keyboard before the click.
     if (out.toggled.is_some() || out.opened) && !app.canvas.focused(ui.ctx()) {
@@ -523,6 +542,61 @@ mod tests {
         let mut h = dropdown_harness();
         focus_font_size(&mut h);
         assert_list_close_returns_focus_to_page(&mut h);
+    }
+
+    /// #7864: assistive technology can open the list directly, and a keyboard user can
+    /// activate its focused button. Neither route needs a pointer to pick the last item.
+    #[test]
+    fn choose_item_without_a_pointer() {
+        use crate::test_harness::frames;
+        use egui_kittest::kittest::NodeT;
+        for by_key in [false, true] {
+            let mut h = dropdown_harness();
+            focus_page(&mut h);
+            let caret = h.state().session.sel.focus.clone();
+            let button = egui::accesskit::Role::Button;
+            if by_key {
+                h.key_press(egui::Key::F6);
+                frames(&mut h, 2);
+                assert!(h.get_by_role_and_label(button, "Choose item").is_focused());
+                h.key_press(egui::Key::Enter);
+            } else {
+                h.get_by_role_and_label(button, "Choose item").click_accesskit();
+            }
+            frames(&mut h, 3);
+            let opener = h.get_by_role_and_label(button, "Choose item");
+            assert_eq!(opener.accesskit_node().data().is_expanded(), Some(true), "the list opens (by_key={by_key})");
+            assert!(h.get_by_role_and_label(egui::accesskit::Role::MenuItem, "A").is_focused());
+            assert_eq!(h.state().session.sel.focus, caret);
+            h.key_press(egui::Key::End);
+            frames(&mut h, 2);
+            h.key_press(egui::Key::Enter);
+            frames(&mut h, 2);
+            assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Btail text");
+            assert!(!popup_open(h.state()));
+            end_key_reaches_page(&mut h);
+        }
+    }
+
+    /// The date picker opens a popover instead of a menu. Cancelling leaves the date intact.
+    #[test]
+    fn open_and_dismiss_calendar_by_keyboard() {
+        use crate::test_harness::frames;
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        app.run("developer.datePicker", json!({"date": "2000-01-15"})).unwrap();
+        let mut h = harness(app);
+        focus_page(&mut h);
+        let original = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+        h.key_press(egui::Key::F6);
+        frames(&mut h, 2);
+        h.key_press(egui::Key::Space);
+        frames(&mut h, 3);
+        assert!(h.query_by_label("Today").is_some());
+        h.key_press(egui::Key::Escape);
+        frames(&mut h, 2);
+        assert!(!popup_open(h.state()));
+        assert!(page_focused(&h));
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), original);
     }
 
     fn check_box_is_ticked(h: &egui_kittest::Harness<'static, WordApp>) -> bool {
