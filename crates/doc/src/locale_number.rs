@@ -64,13 +64,21 @@ fn strip_symbol(s: &str, suffix: bool) -> Option<&str> {
 /// either end.
 fn strip_currency(s: &str) -> &str {
     let mut s = s.trim();
-    if let Some(rest) = strip_symbol(s, false) {
-        s = trim_currency(rest);
+    // A multi-character sign may sit inside a single-character one (`$ B/. 1,250.50`): try the
+    // multi-character signs, trim single-character signs, and try the multi-character signs again.
+    for _ in 0..2 {
+        if let Some(rest) = strip_symbol(s, false) {
+            s = trim_currency(rest);
+        }
+        if let Some(rest) = strip_symbol(s, true) {
+            s = trim_currency(rest);
+        }
+        let trimmed = trim_currency(s);
+        if trimmed.len() == s.len() {
+            break;
+        }
+        s = trimmed;
     }
-    if let Some(rest) = strip_symbol(s, true) {
-        s = trim_currency(rest);
-    }
-    s = trim_currency(s);
     if let Some((head, word)) = s.rsplit_once(SPACES)
         && (1..=3).contains(&word.chars().count())
         && word.chars().all(|c| c.is_alphabetic() || c == '.')
@@ -229,6 +237,12 @@ mod tests {
         assert_eq!(parse_number("B/.\u{a0}1,234.50", en), Some(1234.5), "a no-break space after the sign");
         assert_eq!(parse_number("B/. 1,234.50 B/.", en), Some(1234.5), "the sign at both ends");
         assert_eq!(parse_number("-B/. 1,234.50", en), Some(-1234.5), "a minus before the sign");
+        // A single-character sign outside the balboa sign is still stripped, as before the
+        // Latin American signs were added.
+        assert_eq!(parse_number("$ B/. 1,250.50", en), Some(1250.5), "a dollar sign outside the balboa sign");
+        assert_eq!(parse_number("-$ B/. 1,250.50", en), Some(-1250.5), "a minus, then a dollar sign outside the balboa sign");
+        assert_eq!(parse_number("1,250.50 B/. $", en), Some(1250.5), "a dollar sign outside the balboa suffix");
+        assert_eq!(parse_number("$B/. 1,250.50", en), Some(1250.5), "a dollar sign touching the balboa sign");
         assert_eq!(parse_number("B/. 1,234.50", Some("es-PA")), Some(1234.5), "the balboa's own region");
         // The sign has no space of its own in Word: touching the number is text.
         assert_eq!(parse_number("B/.1,234.50", en), None);

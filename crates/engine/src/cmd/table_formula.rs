@@ -926,6 +926,7 @@ mod tests {
         assert_eq!(parse_number("$1,200", None), Some(1200.0));
         assert_eq!(parse_number("B/. 1,234.50", None), Some(1234.5), "the Panamanian balboa");
         assert_eq!(parse_number("1,234.50 B/.", None), Some(1234.5));
+        assert_eq!(parse_number("$ B/. 1,234.50", None), Some(1234.5), "a dollar sign outside the balboa sign");
         assert_eq!(parse_number("(B/. 1,234.50)", None), Some(-1234.5), "an accounting negative");
         assert_eq!(parse_number("B/.1,234.50", None), None, "Word needs a space after the sign");
         assert_eq!(parse_number("1/.5", None), None, "a fraction is not a balboa amount");
@@ -959,6 +960,8 @@ mod tests {
         assert_eq!(ev(&real, 1, 0, "=SUM(ABOVE)"), Ok(1250.5), "a real cell sums");
         let boliviano = table(&[&["Bs. 1,250.50"], &[""]]);
         assert_eq!(ev(&boliviano, 1, 0, "=SUM(ABOVE)"), Ok(1250.5), "a boliviano cell sums");
+        let balboa_currency = table(&[&["$ B/. 1,250.50"], &[""]]);
+        assert_eq!(ev(&balboa_currency, 1, 0, "=SUM(ABOVE)"), Ok(1250.5), "a balboa cell with an outer dollar sign sums");
         assert_eq!(parse_number(" 12% ", None), Some(12.0));
         assert_eq!(parse_number("(5)", None), Some(-5.0));
         assert_eq!(parse_number("x9", None), None);
