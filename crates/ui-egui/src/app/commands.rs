@@ -35,6 +35,11 @@ impl WordApp {
         result
     }
 
+    /// Whether `id` can run right now.
+    pub fn command_enabled(&self, id: &str) -> bool {
+        command_enabled(self, id)
+    }
+
     /// Run a command the user asked for (ribbon, shortcut, Backstage, file drop). New, Open,
     /// Close, Envelopes, Labels and Finish & Merge on a document with unsaved changes first ask
     /// Save / Don't Save / Cancel, and the command runs once that is answered (`ui.saveChanges`).
@@ -277,6 +282,9 @@ impl WordApp {
         }
         // Web: saving and exporting become downloads.
         if self.browser_saves() && matches!(id, "file.save" | "file.saveAs" | "file.exportPdf" | "file.exportPng") {
+            // Text typed in Markdown Source goes into the document first, as for the engine's own
+            // save: otherwise the file would lack it while the document says it is saved (#8349).
+            wordcraft_engine::cmd::md_source::apply(&mut self.session);
             let name = params.get("path").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| self.web_save_name(id));
             // Inspect only the suffix bytes: no full-name allocation or UTF-8 slicing.
             let has_pdf_suffix = name.as_bytes().last_chunk::<4>().is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".pdf"));
@@ -302,7 +310,18 @@ impl WordApp {
                 return Err(e);
             }
             // Like a failed native save, a failed serialization or delivery keeps the save stamps.
-            let dirty_before = self.session.dirty;
+            // A Save while an earlier one of the same text is still unanswered finds the document
+            // marked saved by that one: if both fail, it is as unsaved as before the first.
+            // An export is a copy, and so is a save in a format that doesn't keep everything (a
+            // page image, plain text): the document itself still has unsaved changes. So only a
+            // save that will itself be marked saved carries the in-flight flag over; a lossy one
+            // puts back the flag it saw.
+            let marked_saved = matches!(id, "file.save" | "file.saveAs") && !as_copy && keeps_everything(&name);
+            let dirty_before = self.session.dirty
+                || (marked_saved
+                    && self.saves_in_flight.iter().any(|s| {
+                        s.marked_saved && s.document == self.session.document_id() && s.rev == crate::save_state(&self.session) && s.dirty_before
+                    }));
             let before_stamp = (
                 self.session.doc.settings.zoom,
                 self.session.doc.core.last_modified_by.clone(),
@@ -333,14 +352,10 @@ impl WordApp {
                 }
             };
             self.restore_copy_stamps(as_copy, &before_stamp);
-            // An export is a copy, and so is a save in a format that doesn't keep everything (a
-            // page image, plain text): the document itself still has unsaved changes.
-            let marked_saved = matches!(id, "file.save" | "file.saveAs") && !as_copy && keeps_everything(&name);
             // The ticket's answer may be a failure: what the save stamped is put back then (`settle_saves`).
             // A copy already restored its stamps above, so settling it leaves the document's own stamps alone.
             let undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>> =
                 (matches!(id, "file.save" | "file.saveAs") && !as_copy).then(|| {
-                    let dirty = dirty_before;
                     Box::new(move |session: &mut wordcraft_engine::Session| {
                         (
                             session.doc.settings.zoom,
@@ -349,7 +364,6 @@ impl WordApp {
                             session.doc.core.modified,
                             session.doc.core.revision,
                         ) = before_stamp;
-                        session.dirty = dirty;
                     }) as Box<dyn FnOnce(&mut wordcraft_engine::Session)>
                 });
             // Save As tells the host page the document is now this file, which it only is when the
@@ -368,9 +382,20 @@ impl WordApp {
             // The browser's picker writes the file later (#1315): until it says how that went
             // (`settle_saves` reads the ticket), the document's save isn't confirmed.
             let document = self.session.document_id();
-            let rev = self.session.rev();
+            let rev = crate::save_state(&self.session);
             let pending = ticket.0;
-            self.saves_in_flight.push(SaveInFlight { ticket, name: name.clone(), document, marked_saved, rev, undo_stamp });
+            self.saves_in_flight.push(SaveInFlight {
+                ticket,
+                name: name.clone(),
+                document,
+                marked_saved,
+                export_copy: as_copy,
+                rev,
+                dirty_before,
+                after_failed: false,
+                written_rev: None,
+                undo_stamp,
+            });
             return Ok(json!({"downloaded": name, "bytes": len, "pendingSave": pending}));
         }
         let document = self.session.document_id();
@@ -435,6 +460,7 @@ impl WordApp {
         }
         if let Ok(v) = &r {
             self.keep_web_font(id, &params, v);
+            self.refresh_user_fonts(id, v);
         }
         self.after_command(id, r.is_ok() && stroke_history_keeps_view);
         panes::after_comment_command(self, id, r.is_ok());
@@ -450,6 +476,19 @@ impl WordApp {
             "edit.undoTo" if wordcraft_engine::p::u64(params, "count") == Some(1) => self.session.stroke_undo_keeps_selection(),
             "edit.redo" => self.session.stroke_redo_keeps_selection(),
             _ => false,
+        }
+    }
+
+    pub(crate) fn refresh_user_fonts(&self, id: &str, result: &Value) {
+        let Some(refresh) = &self.services.refresh_user_fonts else { return };
+        let has_file = |font: &Value| font["path"].is_string();
+        let changed = match id {
+            "font.add" => has_file(result),
+            "font.remove" => result["removed"].as_array().is_some_and(|fonts| fonts.iter().any(has_file)),
+            _ => false,
+        };
+        if changed {
+            refresh();
         }
     }
 
@@ -558,9 +597,10 @@ impl WordApp {
         // Drawing leaves the caret where it was: following it would pull the view off the ink.
         // Pointer gestures using `run_keep_view` also keep the view in place. A caret in an empty
         // story (a footer just made) also spans the whole story: it isn't a selection of it, and
-        // the view follows it. Saving, exporting, printing, the document's properties and File ›
-        // Options move neither the caret nor the text, so the view stays where the user is
-        // reading (#3864); AutoSave runs its save on the session and never gets here.
+        // the view follows it. Saving, exporting, printing, the document's properties, File ›
+        // Options and saving an embedded object's file (#8823) move neither the caret nor the
+        // text, so the view stays where the user is reading (#3864); AutoSave runs its save on
+        // the session and never gets here.
         let file_keeps_view = matches!(
             id,
             "file.save"
@@ -581,6 +621,7 @@ impl WordApp {
                 | "file.encrypt"
                 | "file.share"
                 | "file.options"
+                | "object.saveEmbedded"
         );
         if (self.session.selects_whole_story() && !self.session.sel.is_collapsed())
             || id == "select.all"
@@ -601,10 +642,12 @@ impl WordApp {
             self.handle_request(&req);
         }
         self.user_origin = origin;
-        // The open document goes to the front of the recent list after every command. The recent
+        // A browser document has a display name but no path we can open again (#7338).
+        // On desktop the open document goes to the front of the list after every command. The recent
         // commands (`ui.recentRemove`, `ui.recentClear`) return from `ui_command` before this
         // runs, so taking a document off the list is never undone by the re-add (#2716).
-        if let Some(p) = self.session.path.as_ref().map(|p| p.to_string_lossy().to_string())
+        if !self.browser_saves()
+            && let Some(p) = self.session.path.as_ref().map(|p| p.to_string_lossy().to_string())
             && self.ui.recent.first() != Some(&p)
         {
             self.ui.recent.retain(|r| *r != p);
@@ -659,12 +702,15 @@ impl WordApp {
                 }
                 "exportPdf" => self.export_dialog("pdf"),
                 "exportPng" => self.export_dialog("png"),
+                "saveEmbedded" => self.save_embedded_dialog(req.get("part").and_then(Value::as_str)),
                 "insertPicture" => self.pick_picture(),
                 "addFont" => self.pick_font(),
                 "loadSystemFonts" => self.load_system_fonts(),
                 "print" => {
+                    let (was_shown, was_page) = (self.ui.backstage, self.ui.backstage_page.clone());
                     self.ui.backstage = true;
                     self.ui.backstage_page = "print".into();
+                    self.enter_print_draft(was_shown, &was_page);
                 }
                 "options" => {
                     self.ui.backstage = true;
@@ -730,7 +776,9 @@ impl WordApp {
             "ui.tab" => {
                 let tab = s("tab").unwrap_or("Home").to_string();
                 if tab == "File" {
+                    let (was_shown, was_page) = (self.ui.backstage, self.ui.backstage_page.clone());
                     self.ui.backstage = true;
+                    self.enter_print_draft(was_shown, &was_page);
                 } else {
                     self.ui.tab = tab;
                     self.ui.backstage = false;
@@ -738,14 +786,22 @@ impl WordApp {
                 json!({"tab": self.ui.tab})
             }
             "ui.backstage" => {
-                self.ui.backstage = p.get("value").and_then(Value::as_bool).unwrap_or(!self.ui.backstage);
-                if let Some(pg) = s("page") {
-                    self.ui.backstage_page = pg.into();
+                let pg = s("page");
+                if pg == Some("close") && p.get("value").and_then(Value::as_bool) != Some(false) {
+                    return Some(self.close_document(p));
                 }
+                let was_shown = self.ui.backstage;
+                let was_page = self.ui.backstage_page.clone();
+                self.ui.backstage = p.get("value").and_then(Value::as_bool).unwrap_or(!self.ui.backstage);
+                if let Some(pg) = pg.filter(|p| *p != "close") {
+                    crate::backstage::go_to_page(self, pg);
+                }
+                // Entering Print (opening the Backstage on it, or moving to it) starts a new print draft.
+                self.enter_print_draft(was_shown, &was_page);
                 if let Some(pane) = s("pane") {
                     self.ui.options_pane = pane.into();
                 }
-                json!({"backstage": self.ui.backstage})
+                json!({"backstage": self.ui.backstage, "page": self.ui.backstage_page})
             }
             "ui.dialog" if s("name") == Some("colors") => {
                 // The font colour's More Colors… (#606); `tab`: standard or custom.
@@ -1000,7 +1056,16 @@ impl WordApp {
             // Native printing submits the selected queue on a worker; the browser owns its dialog.
             "ui.printSettings" => {
                 let discover = self.services.print.as_ref().map(craft::print::spool::Spool::discoverer);
-                return Some(printing::settings(&mut self.printing, p, discover.as_ref()));
+                let result = printing::settings(&mut self.printing, p, discover.as_ref()).map(|mut status| {
+                    self.print.driver_properties.select_queue(printing::printer_name(&self.printing.settings));
+                    printing::update_papers(self, p.get("refresh").and_then(Value::as_bool) == Some(true), None);
+                    if let Some(error) = self.properties_error() {
+                        status["ready"] = json!(false);
+                        status["detail"] = json!(error);
+                    }
+                    status
+                });
+                return Some(result);
             }
             "ui.printPage" => return Some(printing::print_page(self, p)),
             "ui.print" | "ui.printSubmit" => return Some(self.print_to_system(p)),
@@ -1200,14 +1265,7 @@ impl WordApp {
             }
             "export" => {
                 let ext = pending.unwrap_or_else(|| "pdf".into());
-                let file_ext = crate::print_page::export_file_ext(&ext).to_string();
-                let mut request =
-                    PickRequest::save("export").file_name(format!("{}.{}", self.title_stem(), file_ext)).suggested_extension(file_ext.clone());
-                // The chosen format's type, so the chooser's type menu shows it (as `export_dialog` does).
-                if let Some(&(label, _)) = crate::print_page::EXPORT_FORMATS.iter().find(|&&(_, e)| e == ext) {
-                    request = request.filter(tl!(label), &[file_ext.as_str()]);
-                }
-                (request, file_dialogs::AfterPick::Export { ext })
+                (self.export_request(&ext), file_dialogs::AfterPick::Export { ext })
             }
             _ => (PickRequest::open("document"), file_dialogs::AfterPick::OpenDocument { document }),
         };
@@ -1472,6 +1530,9 @@ fn flushes_comment_drafts(id: &str, params: &Value) -> bool {
 /// User commands that close the shown document: Close. New, Open, restoring a recovered copy,
 /// Envelopes, Labels, Finish & Merge and Print Documents open their document beside it (Open and restoring
 /// replace only an untouched blank document, which has nothing to lose).
-pub(crate) fn discards_document(id: &str, _params: &Value) -> bool {
+pub(crate) fn discards_document(id: &str, params: &Value) -> bool {
     id == "file.close"
+        || (id == "ui.backstage"
+            && params.get("page").and_then(Value::as_str) == Some("close")
+            && params.get("value").and_then(Value::as_bool) != Some(false))
 }
