@@ -768,6 +768,40 @@ mod tests {
         });
     }
 
+    #[test]
+    fn dismissing_one_no_list_alias_keeps_one_offer_for_its_proofing_language() {
+        with_uncached(with_greenlandic(), |s, _| {
+            s.run("document.setText", &json!({"text": "Aluu\nAjoraluartumik"})).unwrap();
+            for (para, lang) in [(1, "kl-GL"), (2, "kl-GL-x-local")] {
+                s.run("caret.set", &json!({"pos": {"block": para, "off": 0}})).unwrap();
+                s.run("select.paragraph", &json!({})).unwrap();
+                s.run("review.language", &json!({"lang": lang})).unwrap();
+            }
+            let wanted = packs::wanted_languages(s);
+            assert_eq!(wanted, ["kl-GL", "kl-GL-x-local"], "both distinct source tags are retained");
+            assert_eq!(
+                wordcraft_proof::ProofLang::from_tag(Some(&wanted[0])),
+                wordcraft_proof::ProofLang::from_tag(Some(&wanted[1])),
+                "PackLocale::new drops the singleton/private tail and coalesces these aliases"
+            );
+            assert!(packs::available().is_empty() && packs::installed().is_empty(), "no catalog and no installed pack");
+            for tag in &wanted {
+                assert!(wordcraft_proof::missing_dictionary(Some(tag)).is_some(), "{tag} has no system dictionary in this fixture");
+            }
+            assert_eq!(packs::unlisted(s), ["kl-GL"], "the ordinary no-list path offers one per proofing identity");
+            assert_eq!(
+                packs::unlisted_after_dismissals(s, &["KL_gl".into()]),
+                ["kl-GL-x-local"],
+                "a normalized dismissal skips only its source tag before class coalescing"
+            );
+            assert_eq!(
+                packs::unlisted_after_dismissals(s, &["kl_GL".into(), "KL-gl-x-LOCAL".into()]),
+                ["kl-GL"],
+                "when every alias is dismissed, one representative remains for a live error/fetch override"
+            );
+        });
+    }
+
     /// Review: a get refused because downloading is off isn't remembered, so a later fetch (the
     /// person's Refresh in Options) doesn't install it unasked.
     #[test]

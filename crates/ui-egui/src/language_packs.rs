@@ -339,13 +339,27 @@ fn missing(app: &mut WordApp, now: f64) -> Offers {
         return m.clone();
     }
     let packs = packs::missing(&app.session);
-    let unlisted = if packs.is_empty() { packs::unlisted(&app.session) } else { Vec::new() };
+    let document = app.session.document_id();
+    let dismissed_tags = dismissed_unlisted_tags(app, document);
+    let unlisted = if packs.is_empty() { packs::unlisted_after_dismissals(&app.session, &dismissed_tags) } else { Vec::new() };
     let packs_from_undismissed_tags = (!packs.is_empty()
         && app.ui.proofing_pack_dismissals.iter().any(|saved| matches!(saved, crate::prefs::ProofingPackDismissal::Tag(_))))
     .then(|| packs_from_undismissed_tags(app, &packs::available()));
     let m = Offers { packs, unlisted, packs_from_undismissed_tags };
     app.packs_rt.missing = Some((key, now, m.clone()));
     m
+}
+
+fn dismissed_unlisted_tags(app: &WordApp, document: u64) -> Vec<String> {
+    app.ui
+        .proofing_pack_dismissals
+        .iter()
+        .filter_map(|saved| match saved {
+            crate::prefs::ProofingPackDismissal::Tag(tag) => Some(tag.clone()),
+            crate::prefs::ProofingPackDismissal::Pack(_) => None,
+        })
+        .chain(app.packs_rt.dismissed_tags.iter().filter_map(|(saved_document, tag)| (*saved_document == document).then(|| tag.clone())))
+        .collect()
 }
 
 /// Get `tag`'s pack before the list is known: the person clicked the bar's Install. Their click
@@ -487,6 +501,7 @@ pub(crate) fn pack_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
             }
             if closed {
                 app.packs_rt.dismissed_tags.insert((document, tag.clone()));
+                app.packs_rt.missing = None;
             }
             if permanent {
                 remember_dismissal(app, crate::prefs::ProofingPackDismissal::Tag(tag.clone()), error.as_deref());
@@ -2085,6 +2100,16 @@ mod tests {
     }
 
     #[test]
+    fn unlisted_dismissals_include_normalized_preferences_and_only_current_document_closes() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let document = app.session.document_id();
+        super::remember_dismissal(&mut app, crate::prefs::ProofingPackDismissal::Tag("IT_it".into()), None);
+        app.packs_rt.dismissed_tags.insert((document, "it_CH".into()));
+        app.packs_rt.dismissed_tags.insert((document.wrapping_add(1), "it-AT".into()));
+        assert_eq!(super::dismissed_unlisted_tags(&app, document), ["it-it", "it_CH"]);
+    }
+
+    #[test]
     fn permanent_dismissal_acknowledges_old_error_but_keeps_a_later_failure() {
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
         app.packs_rt.errors.insert("nl".into(), "old failure".into());
@@ -2112,6 +2137,8 @@ mod tests {
         super::remember_dismissal(&mut hidden, crate::prefs::ProofingPackDismissal::Tag("kl-gl".into()), displayed.as_deref());
         assert_eq!(super::unlisted_offer_error(&hidden), None, "the stale failure is no longer eligible for the dismissed notice");
         assert_eq!(super::error_of(&hidden, "").as_deref(), Some("catalog failure"), "Options retains the underlying failure");
+        hidden.packs_rt.errors.insert("".into(), "later catalog failure".into());
+        assert_eq!(super::unlisted_offer_error(&hidden).as_deref(), Some("later catalog failure"), "a later failure still overrides dismissal");
 
         let mut unsolicited = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
         unsolicited.packs_rt.asked = false;
