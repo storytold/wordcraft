@@ -395,6 +395,7 @@ impl WordApp {
                 after_failed: false,
                 written_rev: None,
                 undo_stamp,
+                embedded_file: false,
             });
             return Ok(json!({"downloaded": name, "bytes": len, "pendingSave": pending}));
         }
@@ -597,9 +598,10 @@ impl WordApp {
         // Drawing leaves the caret where it was: following it would pull the view off the ink.
         // Pointer gestures using `run_keep_view` also keep the view in place. A caret in an empty
         // story (a footer just made) also spans the whole story: it isn't a selection of it, and
-        // the view follows it. Saving, exporting, printing, the document's properties and File ›
-        // Options move neither the caret nor the text, so the view stays where the user is
-        // reading (#3864); AutoSave runs its save on the session and never gets here.
+        // the view follows it. Saving, exporting, printing, the document's properties, File ›
+        // Options and saving an embedded object's file (#8823) move neither the caret nor the
+        // text, so the view stays where the user is reading (#3864); AutoSave runs its save on
+        // the session and never gets here.
         let file_keeps_view = matches!(
             id,
             "file.save"
@@ -620,6 +622,7 @@ impl WordApp {
                 | "file.encrypt"
                 | "file.share"
                 | "file.options"
+                | "object.saveEmbedded"
         );
         if (self.session.selects_whole_story() && !self.session.sel.is_collapsed())
             || id == "select.all"
@@ -700,6 +703,7 @@ impl WordApp {
                 }
                 "exportPdf" => self.export_dialog("pdf"),
                 "exportPng" => self.export_dialog("png"),
+                "saveEmbedded" => self.save_embedded_dialog(req.get("part").and_then(Value::as_str)),
                 "insertPicture" => self.pick_picture(),
                 "addFont" => self.pick_font(),
                 "loadSystemFonts" => self.load_system_fonts(),
@@ -972,6 +976,67 @@ impl WordApp {
                 }
                 let lang = i18n::Lang::from_pref(&self.ui.language);
                 json!({"language": self.ui.language, "effective": lang.code(), "available": i18n::Lang::all().map(|l| json!({"code": l.code(), "name": l.name()})).collect::<Vec<_>>()})
+            }
+            // #8823: what a double-click on an embedded object asks. No `answer` opens the question
+            // for the selected object; `answer` (`openWith`, `saveAs` or `cancel`) answers it.
+            "ui.embeddedFile" => {
+                let Some(answer) = s("answer") else {
+                    return Some(match wordcraft_engine::cmd::objects::embedded_file(&self.session) {
+                        Ok(file) => {
+                            let name = file.name.clone();
+                            let open_with = crate::open_with::open_with_refusal(&file).is_none();
+                            dialogs::prompts::open_embedded_file(self, file);
+                            Ok(json!({"pending": "embeddedFile", "name": name, "openWith": open_with}))
+                        }
+                        Err(why) => Err(why.into()),
+                    });
+                };
+                let choice = match answer {
+                    "openWith" => craft::ui::dialog::PromptChoice::Proceed,
+                    "saveAs" => craft::ui::dialog::PromptChoice::Alternate,
+                    "cancel" => craft::ui::dialog::PromptChoice::Cancel,
+                    _ => return Some(Err("`answer` must be openWith, saveAs or cancel".into())),
+                };
+                let Some(id) = dialogs::prompts::pending_embedded_file(self) else {
+                    return Some(Err("no embedded file question is open".into()));
+                };
+                let Some(ctx) = self.ctx.clone() else {
+                    return Some(Err("no window to answer in".into()));
+                };
+                if choice == craft::ui::dialog::PromptChoice::Cancel {
+                    self.dialog_host.cancel_by_id(&ctx, id);
+                } else {
+                    let Some(prompt) = self.dialog_host.get_mut_by_id::<dialogs::host::Keyed<craft::ui::dialog::StandardPrompt>>(id) else {
+                        return Some(Err("no embedded file question is open".into()));
+                    };
+                    let prompt = prompt.inner_mut();
+                    // Open With is refused here, in this request's result, rather than later in the
+                    // status bar: the checks (including an agent's write folders) run while the
+                    // request is still confined to them. The question stays open for saveAs or cancel.
+                    if choice == craft::ui::dialog::PromptChoice::Proceed {
+                        let Some(file) = prompt.tag_as::<wordcraft_engine::cmd::objects::EmbeddedFile>() else {
+                            return Some(Err("no embedded file question is open".into()));
+                        };
+                        if let Some(why) = crate::open_with::open_with_refusal(file) {
+                            return Some(Err(why));
+                        }
+                    }
+                    prompt.set_choice(choice);
+                    self.dialog_host.confirm_by_id(&ctx, id);
+                }
+                json!({"answered": answer})
+            }
+            // #8823: Open With… for the selected embedded object's file, in the system's app chooser.
+            "ui.openEmbeddedWith" => {
+                let file = match wordcraft_engine::cmd::objects::embedded_file(&self.session) {
+                    Ok(file) => file,
+                    Err(why) => return Some(Err(why.into())),
+                };
+                let name = file.name.clone();
+                if let Err(e) = self.open_embedded_with(file) {
+                    return Some(Err(e));
+                }
+                json!({"choosing": true, "name": name})
             }
             "ui.recoveryDiscard" => {
                 if let Some(answer) = s("answer") {

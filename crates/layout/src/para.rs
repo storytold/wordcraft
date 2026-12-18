@@ -49,6 +49,8 @@ pub use model::{
 #[cfg(test)]
 pub(crate) use paragraph::glue_objects;
 #[cfg(test)]
+pub(crate) use paragraph::layout_para_in;
+#[cfg(test)]
 pub(crate) use paragraph::word_widths;
 pub use paragraph::{drop_cap_format, layout_para, shaping_pieces};
 pub use proof::{ProofRun, is_list_item, paragraph_issues, proof_runs, proof_text};

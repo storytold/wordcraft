@@ -16,6 +16,7 @@ use wordcraft_doc::props::{Rgb, TextColor, VMerge};
 use wordcraft_doc::resolve::{ResolvedChar, ResolvedPara};
 use wordcraft_doc::table::Table;
 use wordcraft_doc::{Block, Document, Paragraph, PartKind, Path, Pos, StoryRef};
+use wordcraft_fonts::FontDb;
 use wordcraft_layout::NumeralMode;
 use wordcraft_layout::para::{SymbolRun, bidi_levels, context_digit_dirs, draws_something, drop_cap_format, is_mark, shaping_pieces};
 
@@ -319,7 +320,7 @@ impl Checker<'_> {
             };
             let sym = SymbolRun::of_run(self.doc, rc);
             let context = if levels.is_empty() { Vec::new() } else { context_digit_dirs(text, levels, piece.start) };
-            let shown = |i: usize, c: char| numeral.map(sym.map_or(c, |s| s.show(c)), context.get(i).copied().unwrap_or(false));
+            let shown = |i: usize, c: char| numeral.map(sym.map_or(c, |s| s.show(FontDb::global(), c)), context.get(i).copied().unwrap_or(false));
             if text.char_indices().any(|(i, c)| draws_something(shown(i, c))) {
                 drawn = true;
                 large &= drawn_large(rc, text, shown);
@@ -799,7 +800,7 @@ mod tests {
             let rc = Document::new().styles.resolve_char(None, &props);
             let sym = wordcraft_layout::para::SymbolRun::of(&rc.font, &resolved(substituted));
             assert!(sym.is_some(), "{font} is a symbol font");
-            super::drawn_large(&rc, text, |_, c| sym.map_or(c, |s| s.show(c)))
+            super::drawn_large(&rc, text, |_, c| sym.map_or(c, |s| s.show(wordcraft_fonts::FontDb::global(), c)))
         };
         assert!(large("Wingdings", "l", true), "missing Wingdings: the symbol, full size");
         assert!(large("Symbol", "\u{b5}", true), "missing Symbol: ∝, full size");

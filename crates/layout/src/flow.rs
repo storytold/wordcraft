@@ -268,9 +268,9 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
         // would before any other paragraph: a list item ends the automatic space after the item
         // above, a same-style one the contextual spacing (measured in Word, #3976). An empty
         // paragraph with a hidden mark is laid out as nothing at all (#3982).
+        let closes_section = p.section.is_some() && (ctx.opts.show_hidden || !ctx.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark).hidden);
         let mut y_left = y;
-        if p.section.is_some()
-            && (ctx.opts.show_hidden || !ctx.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark).hidden)
+        if closes_section
             && !pb.at_top()
             && let Some(above) = prev.as_mut()
             && drops_space_after(above, &ctx.doc.styles.resolve_para(&p.props), ctx.has_label(p))
@@ -283,6 +283,16 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
         place_para_in_flow(ctx, pb, p, block, body_top);
         pb.bottom = bottom;
         if (pb.pages.len(), pb.col) == at {
+            // It is still the paragraph above for the next one's spacing: a mark of another style
+            // keeps a same-style paragraph's space before after it (Word). What the mark left of the
+            // space after above it (`y_left`) drops only as it would before the mark itself.
+            // (Only a section's visible closing mark: a hidden empty paragraph is no paragraph at all.)
+            let (style, labelled) = (ctx.doc.styles.resolve_para(&p.props).style, ctx.has_label(p));
+            let prev = if closes_section {
+                prev.map(|(above, ctxl, after, after_auto, listed)| (style.clone(), ctxl && above == style, after, after_auto && listed, labelled))
+            } else {
+                prev
+            };
             (pb.y, pb.prev, pb.content_bottom) = (y_left, prev, content_bottom);
             if let Some(page) = pb.page() {
                 strip_mark(page, drawn, true);
@@ -541,9 +551,16 @@ impl<'a> Flow<'a> {
         // ended with a page break, nor (from Word 2013's layout, compatibility mode 15) for a page
         // break before; a section break or, in older modes, a page break before keeps it.
         let after_break_mark = std::mem::take(&mut pb.after_break_mark);
+        // The top of a continuous section mid-page right under the paragraph above: the gap between
+        // them is settled as anywhere else (Word: same-style contextual spacing drops it).
+        // (Not a quiet mark: it takes no room, so it moves no top; the paragraph after it settles the gap.)
+        // shortcut: not when that mark is alone in its section and the space after above it is not
+        // zero: the space stays, as before. Settle it here once Word's gap for that shape is measured.
+        let under_prev = pb.at_top() && !self.fresh(pb) && pb.col == 0 && pb.prev_at_top && ctx.quiet_marks.binary_search(&self.block).is_err();
         if pb.at_top() && (after_break_mark || (broke_before && ctx.doc.settings.effective_compat_mode() >= 15)) {
             before = 0.0;
         } else if pb.at_top()
+            && !under_prev
             && !ctx.doc.settings.sum_paragraph_spacing
             && let Some((_, _, after, _, _)) = &prev_para
         {
@@ -553,9 +570,23 @@ impl<'a> Flow<'a> {
             before = (before - after.max(0.0)).max(0.0);
         }
         if let Some(prev) = pb.prev.take()
-            && !pb.at_top()
+            && (!pb.at_top() || under_prev)
         {
             before = self.merge_gap(ctx, pb, before, prev);
+            // The space after above came off: the section, and its lines between columns, start
+            // that much higher, every column of it.
+            if under_prev && pb.y < pb.top {
+                // Balanced columns end as far below the new top, or at the page bottom if nearer
+                // (a mark being placed with no bottom stays as it is).
+                if let Some((page, h)) = pb.balance
+                    && page + 1 == pb.pages.len()
+                    && pb.bottom <= pb.top + h + 0.01
+                {
+                    pb.bottom = pb.bottom.min(pb.y + h);
+                }
+                (pb.top, pb.max_y) = (pb.y, pb.y);
+                pb.open_column_lines(self.block);
+            }
         }
         // Automatic spacing: none at the top of the document.
         if self.pl.rp.before_auto && self.block == 0 {
@@ -1266,13 +1297,20 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
     if broke_before {
         pb.new_page(block, body_top);
     }
+    let section_top = pb.top;
     let before = f.gap_before(ctx, pb, broke_before);
+    // The top of a continuous section rose by the space after taken off above it.
+    let top_moved = (pb.top - section_top).abs() > 0.01;
     f.fresh_at = f.fresh(pb).then(|| spot(pb));
     pb.y += before;
     let mut rooms = Rooms::of(ctx, block, &f.pl);
     let applied_before = f.keep_together(ctx, pb, rooms, before);
-    // A different top only matters when there is something to wrap around.
-    if spot(pb) != placed_at || ((pb.y - f.guess).abs() > 0.01 && !pb.excl.is_empty()) {
+    // A different top only matters when there is something to wrap around, or when the
+    // section's top moved (the first paragraph of a continuous section rising by the space
+    // after taken off above it): floats anchored to the paragraph follow it. Anywhere else, the
+    // space after or before that contextual spacing or automatic spacing dropped leaves the
+    // paragraph's floats where they are.
+    if spot(pb) != placed_at || ((pb.y - f.guess).abs() > 0.01 && (!pb.excl.is_empty() || top_moved)) {
         let y0 = pb.y;
         f.reanchor(ctx, pb, (y0, applied_before), &[]);
         f.anchor_y = y0 - applied_before;

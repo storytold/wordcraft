@@ -1654,3 +1654,19 @@ fn a_click_in_a_window_that_kept_focus_runs_its_command_there() {
     assert_eq!(a.window_count(), 3);
     assert_eq!(text(&a), "Typed", "the new window shows the clicked window's document");
 }
+
+/// #8823: Open With's app chooser opens over the window it was asked from, not behind another
+/// window: each window passes the portal its own name.
+#[test]
+fn the_app_chooser_opens_over_the_window_that_asked() {
+    let (_rig, mut a, _files, second) = blank_beside_a_document();
+    let first = a.windows.root_key();
+    let second_viewport = a.window_viewport(second).unwrap();
+    a.set_chooser_parents(vec![(ViewportId::ROOT, "x11:1".into()), (second_viewport, "x11:2".into())]);
+    assert!(a.enter_window(first));
+    assert_eq!(a.chooser_parent(), "x11:1");
+    assert!(a.enter_window(second));
+    assert_eq!(a.chooser_parent(), "x11:2");
+    a.set_chooser_parents(Vec::new());
+    assert_eq!(a.chooser_parent(), "", "no name (Wayland, the web): the system places the chooser");
+}
