@@ -152,6 +152,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 
 ## Progress log
 
+- 2026-11-03: Security: PDF export budgets up to 256 MiB for retained metafile geometry, text, clips and pixel buffers between pages, including the embedded copy of each shared pattern tile. Once the budget is used, uncached metafiles are reparsed on later draws. Readiness unchanged.
 - 2026-11-27: Layout: a table cell with a hidden end-of-cell mark (`w:hideMark`) whose last paragraph ends in a line break no longer gives the mark's empty line and the paragraph's space after any room, so such rows are as tall as their text, as in Word (#5457). Readiness unchanged.
 - 2026-11-23: Vertical text: a proportional font's ideographic comma or full stop (、。, about half or two thirds of an em wide) no longer overlaps its neighbours in a top-to-bottom section. One that ends its run (after Latin text) takes its own advance as its square instead of an em, and it moves to the square's upper right by half its advance and 0.05 em instead of 0.55 em; full-width ones are drawn as before (#6060).
 - 2026-11-17: Layout: keep with next no longer moves a paragraph holding a page or column break to the next page, which left that page empty; a Google Docs export (page breaks in Heading 1 paragraphs) now paginates as in Word (#6919). Readiness unchanged.
