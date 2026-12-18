@@ -891,8 +891,9 @@ fn bold_face_to_flag(c: &mut CharProps) {
         return;
     }
     let family = named.face.family.to_string();
-    let regular = wordcraft_fonts::word::resolve(&family, false, false).face;
-    if regular.weight >= 600.0 {
+    // The face Bold off would draw in (#10993; the italic one for a bold italic name, #11449).
+    let unbolded = wordcraft_fonts::word::resolve(&family, false, italic).face;
+    if unbolded.weight >= 600.0 {
         return;
     }
     let with_flags = wordcraft_fonts::word::resolve(&family, true, italic).face;
