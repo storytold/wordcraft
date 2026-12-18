@@ -3213,3 +3213,30 @@ fn table_deletion_reconnects_external_text_box() {
         assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
     }
 }
+
+/// Word deletion and typing over a selection also splice a removed follower out of its chain.
+#[test]
+fn word_delete_and_typing_over_follower_reconnect_chain() {
+    let obj = wordcraft_doc::para::OBJ.len_utf8();
+    for command in ["text.deleteWordBack", "text.deleteWordForward", "text.insert"] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("caret.set", &json!({"pos": Pos::body(0, obj)})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("shape.link", &json!({"target": 1})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+        match command {
+            "text.deleteWordBack" => s.run("caret.set", &json!({"pos": Pos::body(1, obj)})).map(|_| ()).unwrap(),
+            "text.deleteWordForward" => s.run("caret.set", &json!({"pos": Pos::body(1, 0)})).map(|_| ()).unwrap(),
+            _ => s.sel = crate::Selection { anchor: Pos::body(1, 0), focus: Pos::body(1, obj) },
+        }
+        let args = if command == "text.insert" { json!({"text": "x"}) } else { json!({}) };
+        s.run(command, &args).unwrap();
+        assert!(!s.doc.parts.contains_key(&b), "{command}");
+        assert!(s.doc.parts[&a].body.next.is_none(), "{command}");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]], "{command}");
+    }
+}

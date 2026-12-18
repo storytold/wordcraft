@@ -476,7 +476,7 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>,
     // The space is judged with the placeholder gone from the text before the caret and the
     // selection still there to read, and goes in once it is deleted.
     let space = pasting.smart_space && paste::wants_space(s, text.chars().next());
-    let deletion = delete_selection_effect(s)?;
+    let deletion = text::delete_text_selection_effect(s)?;
     // Typed text is new: never deleted, and not a formatting change of the text around it.
     props.fmt_change = None;
     // Its direction comes from its own letters, as on screen, not from the run it's typed into:

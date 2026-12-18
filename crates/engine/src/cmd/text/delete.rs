@@ -7,7 +7,7 @@ use super::{
 /// Ordinary text deletion can remove a box anchor while its predecessor still links to it.
 /// Splice out removed followers before the session prunes stories. Cuts and tracked edits
 /// retain their existing behavior, since their anchors may return or remain in revisions.
-fn delete_text_selection_effect(s: &mut Session) -> Result<super::super::SelectionDelete, super::super::CmdError> {
+pub(in crate::cmd) fn delete_text_selection_effect(s: &mut Session) -> Result<super::super::SelectionDelete, super::super::CmdError> {
     if s.doc.settings.track_changes || !s.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
         return delete_selection_effect(s);
     }
@@ -305,7 +305,7 @@ pub(super) fn delete_word_back(s: &mut Session, v: &Value) -> CmdResult {
     s.pending = None;
     s.pending_at = None;
     s.sel = Selection { anchor: a, focus: f };
-    delete_selection(s)?;
+    delete_text_selection_effect(s)?;
     crate::cmd::controls::restore_placeholder(s)?;
     sel_result(s)
 }
@@ -321,7 +321,7 @@ pub(super) fn delete_word_fwd(s: &mut Session, v: &Value) -> CmdResult {
     }
     let b = Pos { off: para.word_end(f.off), ..f.clone() };
     s.sel = Selection { anchor: f, focus: b };
-    delete_selection(s)?;
+    delete_text_selection_effect(s)?;
     crate::cmd::controls::restore_placeholder(s)?;
     sel_result(s)
 }
@@ -338,7 +338,7 @@ pub(super) fn delete_sentence_back(s: &mut Session, v: &Value) -> CmdResult {
     let Some((previous, _)) = para.text.get(..f.off).and_then(|text| text.char_indices().next_back()) else { return sel_result(s) };
     let start = para.sentence_at(previous).0;
     s.sel = Selection { anchor: Pos { off: start, ..f.clone() }, focus: f };
-    delete_selection(s)?;
+    delete_text_selection_effect(s)?;
     crate::cmd::controls::restore_placeholder(s)?;
     sel_result(s)
 }
