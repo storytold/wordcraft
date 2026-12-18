@@ -1140,38 +1140,36 @@ fn undo_and_redo_restore_shared_footer_page_routing() {
     let (mut s, _, footer) = header_table_session();
     s.run("caret.docEnd", &json!({})).unwrap();
     s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "Second section body"})).unwrap();
     let sections = s.doc.sections();
     assert_eq!(sections.len(), 2);
-    assert_eq!(
-        sections[0].1.footers.default,
-        Some(match footer {
-            StoryRef::Part(id) => id,
-            StoryRef::Body => return,
+    let footer_id = [footer]
+        .into_iter()
+        .filter_map(|story| match story {
+            StoryRef::Part(id) => Some(id),
+            StoryRef::Body => None,
         })
-    );
-    assert_eq!(
-        sections[1].1.footers.default,
-        Some(match footer {
-            StoryRef::Part(id) => id,
-            StoryRef::Body => return,
-        })
-    );
-    let pages = s.layout().pages.iter().filter(|page| page.section == 1).count();
-    assert!(pages > 0, "the second section has a laid out page");
+        .next()
+        .expect("the fixture provides a footer part");
+    assert_eq!(sections[0].1.footers.default, Some(footer_id));
+    assert_eq!(sections[1].1.footers.default, Some(footer_id));
     s.sel = Selection::caret(s.doc.start_of(footer));
+    let layout = s.layout();
+    let page = layout.pages.iter().position(|page| page.section == 1).expect("the second section has a laid out page");
     s.set_page_hint(0);
     let old_section = s.hf_section;
-    let cell = table_resize::story_cell_boxes(&s.layout(), 1, footer).into_iter().find(|b| b.row == 0 && b.cell == 0).unwrap().rect;
+    assert_eq!(old_section, Some(0));
+    let cell = table_resize::story_cell_boxes(&layout, page, footer).into_iter().find(|b| b.row == 0 && b.cell == 0).unwrap().rect;
     let x = cell.x + cell.w / 2.0;
-    s.run("table.draw", &json!({"page": 1, "x0": x, "y0": cell.y + 1.0, "x1": x, "y1": cell.bottom() - 1.0, "story": footer})).unwrap();
-    assert_eq!(s.page_hint, 1);
+    s.run("table.draw", &json!({"page": page, "x0": x, "y0": cell.y + 1.0, "x1": x, "y1": cell.bottom() - 1.0, "story": footer})).unwrap();
+    assert_eq!(s.page_hint, page);
     assert_eq!(s.hf_section, Some(1));
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(s.page_hint, 0);
     assert_eq!(s.hf_section, old_section);
     assert_eq!(s.doc.table(footer, &Path::top(0)).unwrap().cols(), 2);
     s.run("edit.redo", &json!({})).unwrap();
-    assert_eq!(s.page_hint, 1);
+    assert_eq!(s.page_hint, page);
     assert_eq!(s.hf_section, Some(1));
     assert_eq!(s.doc.table(footer, &Path::top(0)).unwrap().cols(), 3);
 }
