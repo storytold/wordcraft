@@ -312,7 +312,7 @@ impl<'a> ArchiveReader<'a> {
                 Ok(Some(()))
             }
             Self::File(reader) => {
-                reader.seek(SeekFrom::Start(offset))?;
+                seek_keeping_buffer(reader, SeekFrom::Start(offset))?;
                 reader.read_exact(buf)?;
                 Ok(Some(()))
             }
@@ -413,6 +413,22 @@ impl Seek for ArchiveReader<'_> {
             Self::File(reader) => reader.seek(pos),
         }
     }
+}
+
+/// Seek a buffered file reader, keeping its buffer when an absolute seek lands inside the
+/// buffered window: a plain `BufReader::seek` discards the buffer and the next small read
+/// would refill the whole 64 KiB.
+fn seek_keeping_buffer(reader: &mut BufReader<BoundedFile>, pos: SeekFrom) -> std::io::Result<u64> {
+    if let SeekFrom::Start(target) = pos
+        && target <= reader.get_ref().len
+    {
+        let current = reader.stream_position()?;
+        if let Ok(delta) = i64::try_from(i128::from(target) - i128::from(current)) {
+            reader.seek_relative(delta)?;
+            return Ok(target);
+        }
+    }
+    reader.seek(pos)
 }
 
 /// First-pass zip record identity verified on any subsequent on-demand reload (H5 XML or

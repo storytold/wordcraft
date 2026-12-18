@@ -160,12 +160,14 @@ impl PausedWalk<'static> {
 }
 
 impl<'a> PausedWalk<'a> {
-    /// Detach a paused walk from its borrowed slice by copying only the live bytes.
+    /// Detach a paused walk from its borrowed slice by copying the whole slice it was given.
+    /// A resumed walk may still read any range of it, so the copy cannot be cut at the current
+    /// high-water mark; it is held until the deferred media checks finish.
     fn into_owned(self) -> PausedWalk<'static> {
         observation_contract! {
             rules: "-";
             collections: "field.chain_next*1,field.children_of*1,field.entries*1,field.examined_dirs*1,field.failed_dirs*1,field.nearest*1,field.parsed*1,field.pending_chain_members*1,field.queue*1,field.value_spans*1,field.visited*1";
-            scope: "detach a paused TIFF directory walk from a borrowed scratch slice by copying only its live bytes";
+            scope: "detach a paused TIFF directory walk from a borrowed scratch slice by copying the whole slice";
             loss: "none";
             fallback: "none";
             package_loss: "independent";
