@@ -626,3 +626,69 @@ fn a_cells_picture_split_over_pages_is_laid_out_in_its_part_where_the_row_opens_
         );
     }
 }
+
+/// The background picture's clip and images on each page after the first of a table whose second row, of 100 lines
+/// (2000 pt), has a `repeat` picture of `size` and `align` and runs over three pages or more, opening each with a 6 pt
+/// top border.
+fn long_row_pictures(repeat: wordcraft_doc::props::PictureRepeat, size: [f32; 2], align: [f32; 2]) -> Vec<(Rect, Vec<Rect>)> {
+    use wordcraft_doc::props::{Borders, CellPicture, LineSpacing};
+    let mut d = Document::from_text("");
+    let media = d.add_media(vec![0u8; 8], "png");
+    let mut t = Table::new(2, 1, 400.0);
+    t.props.style = None;
+    t.props.borders = Some(Borders { top: Some(coloured(255, 0, 0, 6.0)), between: Some(coloured(0, 160, 0, 0.5)), ..Default::default() });
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("row one", Default::default()))];
+    t.rows[1].cells[0].props.picture = Some(Box::new(CellPicture { media, size, repeat, align }));
+    t.rows[1].cells[0].blocks = (0..100)
+        .map(|i| {
+            let mut p = Paragraph::with_text(&format!("line {i}"), Default::default());
+            p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+            p.props.space_after = Some(0.0);
+            wordcraft_doc::para_block(p)
+        })
+        .collect();
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let parts: Vec<(Rect, Vec<Rect>)> = l
+        .pages
+        .iter()
+        .skip(1)
+        .filter_map(|page| {
+            page.items.iter().find_map(|it| match it {
+                Placed::Clip { rect, items, .. } => {
+                    Some((*rect, items.iter().filter_map(|i| if let Placed::Image { rect, .. } = i { Some(*rect) } else { None }).collect()))
+                }
+                _ => None,
+            })
+        })
+        .collect();
+    assert!(parts.len() >= 2, "the row runs over three pages or more: {parts:?}");
+    parts
+}
+
+#[test]
+fn a_cells_picture_split_over_three_pages_is_laid_out_in_each_part() {
+    // The rest of the row on page 2 is taller than the page and splits again. As LibreOffice Writer 26.8 draws a cell
+    // split over pages, each part has the whole background on its own: laid out over that part, not over all of the
+    // rest of the row and cut off at the page's end.
+    use wordcraft_doc::props::PictureRepeat;
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    for (n, (clip, images)) in long_row_pictures(PictureRepeat::Stretch, [30.0, 20.0], [0.0; 2]).into_iter().enumerate() {
+        assert_eq!(images, vec![clip], "part {}: stretched over the part", n + 2);
+    }
+    for (n, (clip, images)) in long_row_pictures(PictureRepeat::None, [30.0, 20.0], [1.0, 1.0]).into_iter().enumerate() {
+        assert_eq!(images.len(), 1, "part {}: one picture {images:?}", n + 2);
+        let image = images[0];
+        assert!(
+            near(image.right(), clip.right()) && near(image.bottom(), clip.bottom()) && near(image.w, 30.0) && near(image.h, 20.0),
+            "part {}: at the part's bottom right: {image:?} in {clip:?}",
+            n + 2
+        );
+    }
+    for (n, (clip, tiles)) in long_row_pictures(PictureRepeat::Tile, [30.0, 20.0], [0.0; 2]).into_iter().enumerate() {
+        let top = tiles.iter().map(|r| r.y).fold(f32::MAX, f32::min);
+        let low = tiles.iter().map(|r| r.bottom()).fold(f32::MIN, f32::max);
+        assert!(near(top, clip.y) && low >= clip.bottom() - 0.01, "part {}: tiles from {top} to {low} in {clip:?}", n + 2);
+        assert!(tiles.iter().all(|r| r.intersects(&clip)), "part {}: only the tiles in the part", n + 2);
+    }
+}
