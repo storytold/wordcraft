@@ -16,6 +16,7 @@ use wordcraft_doc::props::{Rgb, TextColor, VMerge};
 use wordcraft_doc::resolve::ResolvedChar;
 use wordcraft_doc::table::Table;
 use wordcraft_doc::{Block, Document, Paragraph, PartKind, Path, Pos, StoryRef};
+use wordcraft_layout::para::{SymbolRun, draws_something, is_mark};
 
 /// Most issues reported (a hostile document can't make the report huge).
 const MAX_ISSUES: usize = 500;
@@ -263,9 +264,15 @@ impl Checker<'_> {
             }
             let rc = doc.styles.resolve_char(p.props.style.as_deref(), &r.props);
             let TextColor::Rgb(fg) = rc.color else { continue };
+            // Text as layout draws it: a symbol font's characters as their symbols. A run that
+            // draws nothing (zero-width spaces, bidi marks) has no colour to read.
+            let sym = SymbolRun::of_run(doc, &rc);
+            if !text.chars().any(|c| draws_something(sym.map_or(c, |s| s.show(c)))) {
+                continue;
+            }
             let bg = rc.highlight.or(rc.shading).or(para_shading).or(cell).unwrap_or(background);
             let ratio = contrast_ratio(fg, bg);
-            let need = if drawn_large(&rc, text) { 3.0 } else { 4.5 };
+            let need = if drawn_large(&rc, sym, text) { 3.0 } else { 4.5 };
             if ratio < need {
                 let kind = if ratio < 3.0 { "warning" } else { "tip" };
                 self.push(json!({"kind": kind, "rule": "contrast", "issue": format!("Text is hard to read: contrast {:.1}:1, {need}:1 needed", ratio), "where": path.0, "pos": at(story, path, 0), "fix": "Use a darker or lighter text colour, or change the shading behind it"}));
@@ -385,21 +392,25 @@ pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
 /// bold) at the size and weight the layout draws it with (`para::builder`, `segment_keys` and
 /// `style`): complex-script characters (Arabic, Hebrew, Indic, Thai, Lao, every character of an
 /// `rtl`/`cs` run) in the complex-script size and bold; superscript and subscript at their smaller
-/// size; lowercase letters in Small Caps at a further 80%. A mark goes with the character it is
-/// typed after, by layout's rule (`para::is_mark`, bidi class NSM or BN): a spacing vowel sign such
-/// as U+093E is drawn as a character of its own. A run mixing these is judged by its smallest text,
-/// which is what is hardest to read.
-fn drawn_large(rc: &ResolvedChar, text: &str) -> bool {
+/// size; lowercase letters, the space and the ideographic space in Small Caps at a further 80%. A
+/// symbol-font run (Wingdings…) is judged by the characters layout draws for it (`sym`, the run's
+/// `para::SymbolRun`), not the codes stored. A mark goes with the character it is typed after,
+/// even one that draws nothing, by layout's rule (`para::is_mark`, bidi class NSM or BN): a spacing
+/// vowel sign such as U+093E is drawn as a character of its own. Characters that draw nothing
+/// (`para::draws_something`: spaces, U+061C, zero-width characters…) have no size to judge. A run
+/// mixing these is judged by its smallest text, which is what is hardest to read.
+fn drawn_large(rc: &ResolvedChar, sym: Option<SymbolRun<'_>>, text: &str) -> bool {
     let cs = rc.complex();
     // Complex script and small capitals of the character the marks after it belong to.
     let mut base: Option<(bool, bool)> = None;
     text.chars().all(|c| {
+        let c = sym.map_or(c, |s| s.show(c));
         let (complex, small) = match base {
-            Some(k) if wordcraft_layout::para::is_mark(c) => k,
-            _ => (rc.uses_complex(c), rc.small_caps && !rc.caps && c.is_lowercase()),
+            Some(k) if is_mark(c) => k,
+            _ => (rc.uses_complex(c), rc.small_caps && !rc.caps && (c.is_lowercase() || c == ' ' || c == '\u{3000}')),
         };
         base = Some((complex, small));
-        if c.is_whitespace() {
+        if !draws_something(c) {
             return true;
         }
         let f = if complex { &cs } else { rc };
@@ -683,6 +694,41 @@ mod tests {
         let big = grey(CharProps { size: Some(20.0), size_cs: Some(11.0), ..Default::default() });
         let runs = [("a\u{93e}", big.clone()), ("a\u{301}", big.clone()), ("a\u{5b0}", big)];
         assert_eq!(contrast_texts(&runs), [0]);
+    }
+
+    /// Small Caps draws the space and the ideographic space at the small size, and a mark after
+    /// one is drawn at that size too: in 20 pt Small Caps, the acute of "A \u{301}" is 16 pt. A
+    /// no-break space keeps the full size, and a space alone is never judged.
+    #[test]
+    fn contrast_gives_a_mark_after_a_small_caps_space_the_small_size() {
+        let sc = grey(CharProps { size: Some(20.0), small_caps: Some(true), ..Default::default() });
+        let runs = [("A \u{301}", sc.clone()), ("A\u{3000}\u{301}", sc.clone()), ("A\u{a0}\u{301}", sc.clone()), ("A B", sc)];
+        assert_eq!(contrast_texts(&runs), [0, 1]);
+    }
+
+    /// A character layout draws nothing for (U+061C, the Arabic letter mark) has no size to judge,
+    /// though a mark after it still takes its complex-script size: 20 pt with an 11 pt
+    /// complex-script size. A run of such characters alone has nothing to read.
+    #[test]
+    fn contrast_skips_characters_that_draw_nothing() {
+        let big = grey(CharProps { size: Some(20.0), size_cs: Some(11.0), ..Default::default() });
+        let runs = [("A\u{61c}", big.clone()), ("A\u{200b}B", big.clone()), ("A\u{61c}\u{301}", big)];
+        assert_eq!(contrast_texts(&runs), [2]);
+        // #DDDDDD is below 3:1 on white, a warning for any text that is drawn.
+        let faint = CharProps { color: Some(TextColor::Rgb(Rgb(0xDD, 0xDD, 0xDD))), ..Default::default() };
+        assert_eq!(contrast_texts(&[("\u{200b}\u{61c}", faint.clone()), ("A", faint)]), [1]);
+    }
+
+    /// Small Caps shrinks the lowercase letters layout draws: a Wingdings "l" is drawn as its
+    /// symbol (U+26AB) where Wingdings is missing or lacks the letter, and keeps the full size;
+    /// only an installed Wingdings that has the letter itself draws a small "l".
+    #[test]
+    fn contrast_judges_symbol_font_text_by_the_character_drawn() {
+        let sc = grey(CharProps { size: Some(20.0), small_caps: Some(true), font: Some("Wingdings".into()), ..Default::default() });
+        let r = wordcraft_fonts::word::resolve("Wingdings", false, false);
+        let draws_the_letter = !r.substituted && r.face.covers('l');
+        let expected: Vec<usize> = if draws_the_letter { vec![0] } else { vec![] };
+        assert_eq!(contrast_texts(&[("l", sc)]), expected);
     }
 
     const PROSE: &str = "The class will read the chapter before the first meeting and bring one question for discussion.";
