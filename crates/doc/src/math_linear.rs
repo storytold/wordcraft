@@ -7,7 +7,9 @@
 //! Postfix operators apply to the atom before them: `^` `_` scripts, combining accents, `┬` `┴`
 //! limits. `/` `⁄` `∕` `¦` take the operands on either side (an operand is a run of atoms up to
 //! an operator or space; a parenthesised operand loses its parentheses). `^`/`_` with nothing
-//! before them are pre-scripts. A top-level `#` numbers the equation (`E=mc^2#(1)`).
+//! before them are pre-scripts. `〖…〗` right before `^`/`_` only groups the script base and leaves no
+//! delimiter (`〖a^b〗^c`, `〖a+b〗^2`); elsewhere it is an invisible bracket group. A top-level `#`
+//! numbers the equation (`E=mc^2#(1)`).
 
 use crate::math::{Arg, FracKind, MAX_DEPTH, MClass, MNode, MRun, ScriptKind, any_too_deep, is_nary_char, math_class, merge_runs, too_deep};
 
@@ -76,7 +78,7 @@ pub fn closer(c: char) -> Option<char> {
     })
 }
 
-fn is_closer(c: char) -> bool {
+pub(crate) fn is_closer(c: char) -> bool {
     matches!(c, ')' | ']' | '}' | '⟩' | '〉' | '⌉' | '⌋' | '⟧' | '〗' | '┤')
 }
 
@@ -91,7 +93,7 @@ pub fn is_combining(c: char) -> bool {
 }
 
 /// Characters that end an operand.
-fn is_boundary(c: char) -> bool {
+pub(crate) fn is_boundary(c: char) -> bool {
     matches!(c, ' ' | '&' | '@' | '#' | '▒' | '│' | '/' | '⁄' | '∕' | '¦' | '\u{2061}')
         || is_closer(c)
         || matches!(math_class(c), MClass::Bin | MClass::Rel | MClass::Punct)
@@ -165,12 +167,14 @@ impl P {
                 '^' | '_' => {
                     let pre = match out.last() {
                         None => true,
-                        Some(MNode::Run(r)) => r.text == " " || r.text.chars().all(|c| is_boundary(c) && c != '#'),
+                        // A script after a stray closer is the closer's (`)^2`), not a pre-script.
+                        Some(MNode::Run(r)) => r.text == " " || r.text.chars().all(|c| is_boundary(c) && c != '#' && !is_closer(c)),
                         _ => false,
                     };
                     if pre {
                         out.push(self.prescript(stops));
                     } else {
+                        let group = self.after_group();
                         self.i += 1;
                         let s = self.script_operand(stops);
                         if out.last().is_some_and(too_deep) {
@@ -178,7 +182,7 @@ impl P {
                             out.extend(s);
                         } else {
                             let base = out.pop();
-                            out.push(attach_script(base, c == '^', s));
+                            out.push(attach_script(base, c == '^', s, group));
                         }
                     }
                 }
@@ -244,6 +248,11 @@ impl P {
         }
         self.i += 1;
         vec![text(c)]
+    }
+
+    /// The character just before the cursor closed a `〖…〗` group.
+    fn after_group(&self) -> bool {
+        self.i.checked_sub(1).and_then(|k| self.c.get(k)) == Some(&'〗')
     }
 
     /// A bracket group after its opening character; `closers` end it.
@@ -450,11 +459,11 @@ impl P {
             Some(c @ ('^' | '_')) => {
                 self.i += 1;
                 let s = self.script_operand(stops);
-                let mut n = attach_script(Some(MNode::Run(MRun::plain(word.clone()))), c == '^', s);
+                let mut n = attach_script(Some(MNode::Run(MRun::plain(word.clone()))), c == '^', s, false);
                 if let Some(c2 @ ('^' | '_')) = self.peek() {
                     self.i += 1;
                     let s2 = self.script_operand(stops);
-                    n = attach_script(Some(n), c2 == '^', s2);
+                    n = attach_script(Some(n), c2 == '^', s2, false);
                 }
                 vec![n]
             }
@@ -515,8 +524,12 @@ impl P {
         } else if self.peek() == Some('〖') {
             self.i += 1;
             let g = self.group(Some('〖'), &['〗']);
+            // Before a script the closed group stays whole, so `attach_script` takes it as the
+            // grouping it is: `〖a_b〗^c` is a_b with a superscript, and in `〖〖a〗〗^2` only the
+            // outer pair goes. Elsewhere the brackets are dropped here.
+            let scripted = self.after_group() && matches!(self.peek(), Some('^' | '_'));
             out = match g {
-                MNode::Delim { elems, .. } if elems.len() == 1 => elems.into_iter().next().unwrap_or_default(),
+                MNode::Delim { elems, .. } if elems.len() == 1 && !scripted => elems.into_iter().next().unwrap_or_default(),
                 other => vec![other],
             };
             self.postfix(&mut out, stops, true);
@@ -575,6 +588,7 @@ impl P {
             }
             // The base is already deep: the operator is text (see `too_deep`).
             let deep = if whole { any_too_deep(out) } else { out.last().is_some_and(too_deep) };
+            let group = self.after_group();
             self.i += 1;
             if deep {
                 let s = if matches!(c, '^' | '_' | '┬' | '┴') { self.script_operand(stops) } else { Vec::new() };
@@ -586,7 +600,7 @@ impl P {
                 '^' | '_' => {
                     let s = self.script_operand(stops);
                     let b = base(out);
-                    out.push(attach_script(b, c == '^', s));
+                    out.push(attach_script(b, c == '^', s, group));
                 }
                 '┬' | '┴' => {
                     let lim = self.script_operand(stops);
@@ -683,10 +697,21 @@ pub fn strip_parens(mut a: Arg) -> Arg {
     a
 }
 
-fn attach_script(base: Option<MNode>, sup: bool, s: Arg) -> MNode {
+/// `group`: the base was just closed by `〗`, so a characterless delimiter around it is that grouping
+/// (and dropped), not an explicit `├…┤` one (kept).
+fn attach_script(base: Option<MNode>, sup: bool, s: Arg, group: bool) -> MNode {
     match base {
         Some(MNode::Script { kind: ScriptKind::Sub, base, sub, .. }) if sup => MNode::Script { kind: ScriptKind::SubSup, base, sub, sup: s },
         Some(MNode::Script { kind: ScriptKind::Sup, base, sup: sp, .. }) if !sup => MNode::Script { kind: ScriptKind::SubSup, base, sub: s, sup: sp },
+        // `〖…〗` only groups: as a script base it leaves no delimiter, as Word builds it (#6075).
+        Some(MNode::Delim { beg: None, end: None, mut elems, .. }) if group && elems.len() == 1 => {
+            let base = elems.pop().unwrap_or_default();
+            if sup {
+                MNode::Script { kind: ScriptKind::Sup, base, sub: Vec::new(), sup: s }
+            } else {
+                MNode::Script { kind: ScriptKind::Sub, base, sub: s, sup: Vec::new() }
+            }
+        }
         b => {
             let base = b.map(|b| vec![b]).unwrap_or_default();
             if sup {
