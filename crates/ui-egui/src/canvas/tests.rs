@@ -599,6 +599,15 @@ fn command_scroll_uses_small_viewports_and_falls_back_only_when_unavailable() {
     assert_eq!(command_scroll_delta(f32::NAN, 1), 384.0);
 }
 
+#[test]
+fn command_scroll_forwards_its_clamped_pass_but_incoming_only_pass_does_not_echo() {
+    assert!(!should_apply_incoming_scroll(true), "a pending local command runs before incoming sync");
+    assert!(should_apply_incoming_scroll(false), "without a local command the partner delta is applied");
+    assert!(should_forward_scroll(false, 1), "the explicit command is forwarded after PageView clamps it");
+    assert!(!should_forward_scroll(false, 0), "an incoming-only placement is not forwarded back");
+    assert!(should_forward_scroll(true, 0), "physical reader scrolling keeps the existing forwarding path");
+}
+
 /// `viewed_page`: the caret's page while any of its line is on screen, else the window's top page.
 #[test]
 fn the_page_in_view_follows_the_caret_while_it_is_on_screen() {

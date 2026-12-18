@@ -632,6 +632,14 @@ fn command_scroll_delta(viewport_height: f32, steps: i32) -> f64 {
     f64::from(steps) * f64::from(height * 0.8)
 }
 
+fn should_apply_incoming_scroll(command_pending: bool) -> bool {
+    !command_pending
+}
+
+fn should_forward_scroll(scrolled: bool, command_steps: i32) -> bool {
+    scrolled || command_steps != 0
+}
+
 /// The selection's rects by page, in page points, from the layout `layout` is of (the preview's while one shows).
 fn selection_page_rects(app: &mut WordApp, layout: &DocLayout) -> Vec<(usize, wordcraft_geom::Rect)> {
     if let Some(sel) = preview_sel(app) {
@@ -901,13 +909,19 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     }
     // Scrolling the partner window did (Synchronous Scrolling, #322), in screen points at this zoom.
     let scale = state.zoom * f64::from(PX_PER_PT);
-    let synced = f64::from(std::mem::take(&mut app.canvas.sync_in)) * scale;
-    state.offset.1 += synced;
-    let held = hold_scroll_for_preview(app, &mut state.offset);
-    // Establish the outgoing sync baseline after incoming sync, but before this window's
-    // explicit command. This forwards the clamped command movement without echoing sync_in.
-    let started_at = state.offset.1;
     let steps = std::mem::take(&mut app.canvas.pending_scroll);
+    if should_apply_incoming_scroll(steps == 0) {
+        let synced = f64::from(std::mem::take(&mut app.canvas.sync_in)) * scale;
+        state.offset.1 += synced;
+    } else if app.canvas.sync_in != 0.0 {
+        // Preserve the partner's accumulated movement for the next pass. Let this explicit
+        // command run against PageView's already-clamped state so its applied delta is measurable.
+        ui.ctx().request_repaint();
+    }
+    let held = hold_scroll_for_preview(app, &mut state.offset);
+    // The command pass has no incoming sync to echo into the partner. A native gesture in a
+    // mixed pass still follows the existing reader-scroll path.
+    let started_at = state.offset.1;
     if steps != 0 {
         // Move less than a full view so adjacent context stays visible. A preview pins its
         // reference offset while text reflows, so include this explicit user step in that pin.
@@ -1104,7 +1118,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     }
     // The partner window follows this window's own scrolling, not a zoom's.
     let zoomed = (state.zoom - before.0).abs() > 1e-9 || state.fit != before.1;
-    if !zoomed && scale > 0.0 {
+    if !zoomed && scale > 0.0 && should_forward_scroll(out.scrolled, steps) {
         app.canvas.sync_out += (moved_by_user / scale) as f32;
     }
     // A zoom the framework made (wheel, pinch) goes to the session; a fit shows its own zoom.
