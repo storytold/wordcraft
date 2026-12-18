@@ -245,6 +245,19 @@ impl WordApp {
         if windowless_root(ctx) { own.or_else(|| self.windows.viewports(ctx).first().copied()) } else { own }.unwrap_or(ViewportId::ROOT)
     }
 
+    /// Whether the document page has the keyboard in the window drawn in `viewport`, as that window's last pass ended. The
+    /// page is a text editor to the framework (`WindowHost::typing` is true on it), but not a text field: a menu uses this
+    /// to tell the two apart, since egui's focus is per viewport and a menu runs in the root one.
+    pub fn page_has_keys(&self, viewport: ViewportId) -> bool {
+        let Some(ctx) = self.ctx.as_ref().filter(|_| self.windows.native) else { return self.canvas.page_has_keys };
+        let Some(id) = self.windows.list.ids().find(|id| self.windows.viewport_of(ctx, *id) == Some(viewport)) else { return false };
+        if id == self.windows.shown {
+            self.canvas.page_has_keys
+        } else {
+            self.windows.list.get(id).and_then(|w| w.ui.as_ref()).is_some_and(|ui| ui.canvas.page_has_keys)
+        }
+    }
+
     /// The viewport of the window with key `key` (the number `ui.inspect` windows gives: `current`, `others[].id`): `None` when there is no such window or its OS window isn't open yet.
     pub fn window_viewport(&self, key: u64) -> Option<ViewportId> {
         let ctx = self.ctx.as_ref().filter(|ctx| self.windows.native && WindowHost::of(ctx).opens_windows())?;
@@ -571,16 +584,17 @@ impl WordApp {
     }
 
     /// Cascade from the last window with reported outer bounds and a usable client size.
-    /// The outer rect anchors the cascade and the builder sizes the client area.
+    /// The whole frame must fit on the monitor, but the builder sizes the client area.
     fn cascade_from(&self, ui: &egui::Ui, new: WindowId, step: f32) -> Option<egui::Rect> {
         let host = WindowHost::of(ui.ctx());
         let (outer, inner_size) = self.windows.list.recent().filter(|&id| id != new).find_map(|id| {
             let facts = host.facts(self.windows.viewport_of(ui.ctx(), id)?)?;
-            let outer = facts.outer.filter(|rect| rect.is_finite() && rect.is_positive())?;
+            let outer = facts.outer.filter(|rect| rect.is_finite() && rect.is_positive() && rect.size().is_finite())?;
             let inner_size = facts.inner.size();
             (facts.inner.is_positive() && inner_size.is_finite()).then_some((outer, inner_size))
         })?;
-        Some(DocumentWindow::cascaded(ui, outer, inner_size, step))
+        let placement = DocumentWindow::cascaded(ui, outer, outer.size().max(inner_size), step);
+        Some(egui::Rect::from_min_size(placement.min, inner_size))
     }
 
     /// Draw every window (see the module documentation): the root entry in the root viewport,
