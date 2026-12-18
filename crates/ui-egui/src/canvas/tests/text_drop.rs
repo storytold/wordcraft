@@ -217,6 +217,38 @@ fn text_is_not_dropped_where_the_drop_caret_no_longer_is() {
     assert_eq!(body(&h), "The quick very brown fox jumps");
 }
 
+/// A copy of a table put in front of it during the drag (by an agent, say) takes the place the drop
+/// caret marked in the original, and its paragraphs keep the change counters of the ones they copy:
+/// the release, with no move since, drops nothing into the copy.
+#[test]
+fn text_is_not_dropped_into_a_copy_that_took_the_drop_carets_place() {
+    let mut d = wordcraft_doc::Document::from_text("Intro\nAfter");
+    d.insert_block(StoryRef::Body, &wordcraft_doc::Path::top(1), wordcraft_doc::Block::Table(wordcraft_doc::Table::new(2, 2, 400.0))).unwrap();
+    let mut s = wordcraft_engine::Session::new(d);
+    let cell = |t: u32, off: usize| Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![t, 0, 0, 0]), off };
+    s.set_selection(wordcraft_engine::Selection::caret(cell(1, 0)));
+    s.run("text.insert", &json!({"text": "cell"})).unwrap();
+    s.run("select.range", &json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 5)})).unwrap();
+    let mut h = harness(WordApp::new(s, Default::default()), egui::vec2(1440.0, 900.0));
+    let from = at_off(&mut h, 2);
+    let c = h.state_mut().session.layout().caret(&cell(1, 4)).expect("caret in the cell");
+    let to = page_to_screen(h.state_mut(), c.page, c.x + 1.0, c.top + c.height / 2.0).expect("on screen");
+    let mut after_copy = None;
+    press_drag(&mut h, from, to, egui::Modifiers::NONE, |h| {
+        assert!(
+            h.state().canvas.text_drop.as_ref().is_some_and(|d| d.to.as_ref().is_some_and(|(at, _)| *at == cell(1, 4))),
+            "the drop caret is in the cell"
+        );
+        let s = &mut h.state_mut().session;
+        let table = s.doc.body[1].clone();
+        s.doc.body.insert(1, table);
+        s.touch();
+        after_copy = Some(s.doc.clone());
+    });
+    assert!(h.state().session.doc == after_copy.unwrap(), "nothing landed in either table");
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body).matches("Intro").count(), 1);
+}
+
 /// The window on a line whose word "picture" is selected over a Behind Text picture, the
 /// picture's position and the offset of the line's text.
 fn over_a_behind_text_picture() -> (H, Pos, usize) {
