@@ -44,6 +44,11 @@ fn date_formats(language: &str) -> impl Iterator<Item = &'static str> + Clone + 
     default.iter().copied().chain(extra).chain(other.iter().copied())
 }
 
+/// Exact preset pictures are document data in the Date and Time dialog, not interface strings.
+pub(crate) fn is_date_time_preset_picture(text: &str) -> bool {
+    date_formats("en-US").chain(date_formats("pt-BR")).any(|picture| picture == text)
+}
+
 /// What the Date and Time preview list shows at the instant `unix`: document values, not
 /// interface strings. The i18n audit recognizes these instead of treating month names, dates and
 /// times as labels.
@@ -82,7 +87,17 @@ impl DateTimeForm {
     }
     /// Engine command parameters corresponding to the current controls.
     pub fn params(&self) -> Value {
-        json!({"format": self.format, "language": self.language, "update": self.update})
+        let mut params = json!({"language": self.language, "update": self.update});
+        if !self.format.is_empty() {
+            params["format"] = Value::String(self.format.clone());
+        }
+        params
+    }
+
+    pub(crate) fn restore_saved_format(&mut self, saved: &str) {
+        if wordcraft_engine::cmd::insert::valid_date_picture(saved) {
+            self.format = saved.to_string();
+        }
     }
 }
 
@@ -96,6 +111,8 @@ impl WordForm for DateTimeForm {
     }
 
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
+        let original_format = self.format.clone();
+        let original_language = self.language.clone();
         Row::new().show(ui, |ui, _| {
             Stack::new().show(ui, |ui, _| {
                 Text::new(word("Date formats:")).show(ui);
@@ -130,6 +147,12 @@ impl WordForm for DateTimeForm {
                 Checkbox::new(Bind::bound(&mut self.update)).label(word("Update automatically")).show(ui);
             });
         });
+        // Locale changes select that locale's first preset. Preserve a user-entered picture
+        // across the same change while leaving the preset-selection branches untouched.
+        if self.language != original_language && !date_formats(&original_language).any(|picture| picture == original_format) {
+            self.format = original_format;
+        }
+        super::text_field(ui, "date-time-custom-format", &word("Custom format"), &mut self.format);
         true
     }
 
@@ -141,12 +164,16 @@ impl WordForm for DateTimeForm {
         vec![FooterButton::new(word("Set as Default"), DialogRole::Other).stays_open(true)]
     }
 
-    fn applied(&mut self, app: &mut WordApp, filed: Filed, _outcome: Result<&[Value], &str>) {
-        if matches!(filed, Filed::Extra(0)) {
-            app.ui.date_time_format = self.format.clone();
-            app.ui.date_time_language = self.language.clone();
-            app.ui.date_time_update = self.update;
-            app.status(tl!("Default format saved."));
+    fn applied(&mut self, app: &mut WordApp, filed: Filed, outcome: Result<&[Value], &str>) {
+        if matches!(filed, Filed::Extra(0)) && outcome.is_ok() {
+            if self.format.is_empty() || wordcraft_engine::cmd::insert::valid_date_picture(&self.format) {
+                app.ui.date_time_format = self.format.clone();
+                app.ui.date_time_language = self.language.clone();
+                app.ui.date_time_update = self.update;
+                app.status(tl!("Default format saved."));
+            } else {
+                app.status(tl!("Invalid date format. Default was not changed."));
+            }
         }
     }
 }
@@ -172,5 +199,60 @@ mod tests {
         app.ui.date_time_format = "dd/MM/yyyy".into();
         app.ui.date_time_update = true;
         assert_eq!(DateTimeForm::new(&app).params(), json!({"format": "dd/MM/yyyy", "language": "en-US", "update": true}));
+    }
+
+    #[test]
+    fn custom_picture_is_sent_and_empty_picture_uses_engine_default() {
+        let mut form = DateTimeForm { format: "'Day 'dd/MM/yyyy".into(), language: "en-US".into(), update: false };
+        assert_eq!(form.params(), json!({"format": "'Day 'dd/MM/yyyy", "language": "en-US", "update": false}));
+        assert_eq!(
+            wordcraft_engine::cmd::insert::format_date_parts("'Day 'dd/MM/yyyy", 2026, 3, 4, (0, 0, 0), 20_519),
+            "Day 04/03/2026"
+        );
+        form.format.clear();
+        assert_eq!(form.params(), json!({"language": "en-US", "update": false}));
+    }
+
+    #[test]
+    fn set_as_default_saves_only_valid_pictures() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        app.ui.date_time_format = "M/d/yyyy".into();
+        let mut form = DateTimeForm { format: "bad\\picture".into(), language: "en-US".into(), update: false };
+        form.applied(&mut app, Filed::Extra(0), Ok(&[]));
+        assert_eq!(app.ui.date_time_format, "M/d/yyyy");
+
+        form.format = "'Day 'dd/MM/yyyy".into();
+        form.applied(&mut app, Filed::Extra(0), Ok(&[]));
+        assert_eq!(app.ui.date_time_format, "'Day 'dd/MM/yyyy");
+
+        form.format = "another".into();
+        form.applied(&mut app, Filed::Extra(0), Err("invalid date picture"));
+        assert_eq!(app.ui.date_time_format, "'Day 'dd/MM/yyyy");
+    }
+
+    #[test]
+    fn reopening_restores_valid_custom_picture_and_ignores_invalid_saved_value() {
+        let app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        let mut form = DateTimeForm::new(&app);
+        form.restore_saved_format("'Day 'dd/MM/yyyy");
+        assert_eq!(form.format, "'Day 'dd/MM/yyyy");
+        form.restore_saved_format("bad\\picture");
+        assert_eq!(form.format, "'Day 'dd/MM/yyyy");
+    }
+
+    #[test]
+    fn date_picture_bounds_match_engine_acceptance() {
+        assert!(wordcraft_engine::cmd::insert::valid_date_picture("'Day 'dd/MM/yyyy"));
+        assert!(!wordcraft_engine::cmd::insert::valid_date_picture(""));
+        assert!(!wordcraft_engine::cmd::insert::valid_date_picture(&"x".repeat(121)));
+        assert!(!wordcraft_engine::cmd::insert::valid_date_picture("bad\\picture"));
+        assert!(!wordcraft_engine::cmd::insert::valid_date_picture("bad\"picture"));
+    }
+
+    #[test]
+    fn pseudo_locale_exception_is_limited_to_exact_presets() {
+        assert!(is_date_time_preset_picture("M/d/yyyy"));
+        assert!(is_date_time_preset_picture("dd/MM/yyyy"));
+        assert!(!is_date_time_preset_picture("'Day 'dd/MM/yyyy"));
     }
 }

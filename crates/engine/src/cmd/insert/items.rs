@@ -161,7 +161,7 @@ pub(super) fn date_time(s: &mut Session, v: &Value) -> CmdResult {
     // A missing picture follows the selected or inherited language, just like a DATE field
     // without a \\@ switch; an explicitly supplied picture is never overridden.
     let fmt = p::str(v, "format").unwrap_or_else(|| default_date_picture(effective_language.as_deref()));
-    if fmt.is_empty() || fmt.len() > 120 || fmt.contains('"') || fmt.contains('\\') {
+    if !valid_date_picture(fmt) {
         return Err(CmdError::Params("invalid date picture".into()));
     }
     let text = format_date_in(fmt, effective_language.as_deref());
@@ -177,6 +177,11 @@ pub(super) fn date_time(s: &mut Session, v: &Value) -> CmdResult {
         type_text_with_lang(s, &text, language)?;
     }
     sel_result(s)
+}
+
+/// Whether a nonempty Word date picture is within the bounds accepted by `insert.dateTime`.
+pub fn valid_date_picture(fmt: &str) -> bool {
+    !fmt.is_empty() && fmt.len() <= 120 && !fmt.contains('"') && !fmt.contains('\\')
 }
 
 /// Format today's date with a Word picture (`M/d/yyyy`, `MMMM d, yyyy`, `yyyy-MM-dd`, `dddd`…),

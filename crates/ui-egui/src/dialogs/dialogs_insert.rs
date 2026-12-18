@@ -27,6 +27,7 @@ pub use columns::DropCapForm;
 pub use date_time::DateTimeForm;
 #[cfg(test)]
 pub(crate) use date_time::date_time_previews_at;
+pub(crate) use date_time::is_date_time_preset_picture;
 pub use field::{DATE_FORMATS, FIELD_CATEGORIES, FIELDS, FieldForm, FieldKind, NUMBER_FORMATS, STYLEREF_SWITCHES, field_kind};
 pub(crate) use symbol::SymbolDialog;
 pub use symbol::{RECENT_SYMBOLS, RecentSymbol, SPECIAL, SUBSETS, SymbolForm, remember_symbol, subset_of};
@@ -37,7 +38,8 @@ pub use symbol::{RECENT_SYMBOLS, RecentSymbol, SPECIAL, SUBSETS, SymbolForm, rem
 pub(crate) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     match name {
         "dateTime" => {
-            let form = DateTimeForm::new(app);
+            let mut form = DateTimeForm::new(app);
+            form.restore_saved_format(&app.ui.date_time_format);
             Some(open_form(app, parent, form))
         }
         "columns" => columns::open(app, parent),
