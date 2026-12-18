@@ -335,7 +335,9 @@ impl<'a, 'o> Walk<'a, 'o> {
                         } else {
                             Vec::new()
                         };
-                        let Some(node) = self.out.line(parent, &seg.text, &chars, line_rect) else { return false };
+                        let Some(node) = self.out.line(parent, &seg.text, &chars, line_rect, craft::ui::contract::RunDirection::LeftToRight) else {
+                            return false;
+                        };
                         nodes.push((node, seg.chars.len()));
                     }
                 }

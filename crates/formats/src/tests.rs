@@ -1356,8 +1356,8 @@ fn latex_export_keeps_repeated_spaces() {
 }
 
 /// Container `background-color` imports and round-trips as paragraph shading (including mixed
-/// inline highlights and blank lines), while inline `<span style="background-color:...">` and
-/// `<mark>` highlights remain character shading (#6157).
+/// inline highlights and blank lines), while an inline `<span style="background-color:...">` stays
+/// character shading and a `<mark>` is a yellow highlighter mark, as Word reads it (#6157).
 #[test]
 fn html_container_shading_is_paragraph_shading_while_inline_highlight_stays_on_runs() {
     let html = concat!(
@@ -1380,7 +1380,8 @@ fn html_container_shading_is_paragraph_shading_while_inline_highlight_stays_on_r
 
     let Block::Para(mark_hl) = &*doc.body[2] else { panic!("expected mark paragraph") };
     assert_eq!(mark_hl.props.shading, None, "inline <mark> must not become paragraph shading");
-    assert_eq!(mark_hl.runs.first().and_then(|r| r.props.shading), Some(wordcraft_doc::Rgb(0xff, 0xff, 0x00)));
+    assert_eq!(mark_hl.runs.first().and_then(|r| r.props.shading), None, "<mark> is a highlight, not run shading");
+    assert_eq!(mark_hl.runs.first().and_then(|r| r.props.highlight), Some(wordcraft_doc::props::Highlight::Yellow));
 
     let Block::Para(mixed) = &*doc.body[3] else { panic!("expected mixed paragraph") };
     assert_eq!(mixed.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)));
@@ -1401,8 +1402,9 @@ fn html_container_shading_is_paragraph_shading_while_inline_highlight_stays_on_r
         assert!(p0.runs.iter().all(|r| r.props.shading.is_none()), "{exported}");
         assert_eq!(p1.props.shading, None, "{exported}");
         assert_eq!(p1.runs.first().and_then(|r| r.props.shading), Some(wordcraft_doc::Rgb(0xff, 0xff, 0x00)), "{exported}");
-        assert_eq!(p2.props.shading, None, "<p><mark>x</mark></p> round-trips as run shading: {exported}");
-        assert_eq!(p2.runs.first().and_then(|r| r.props.shading), Some(wordcraft_doc::Rgb(0xff, 0xff, 0x00)), "{exported}");
+        assert_eq!(p2.props.shading, None, "<p><mark>x</mark></p> round-trips as a highlight: {exported}");
+        assert_eq!(p2.runs.first().and_then(|r| r.props.shading), None, "{exported}");
+        assert_eq!(p2.runs.first().and_then(|r| r.props.highlight), Some(wordcraft_doc::props::Highlight::Yellow), "{exported}");
     }
 }
 
