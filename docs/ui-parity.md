@@ -6,6 +6,8 @@
 
 > **Page Setup update:** 2026-11-07 · Page Setup number boxes keep long input inside the field, including accepted margin values after focus leaves (#5650); accepted ranges and readiness estimates are unchanged.
 
+> **Review update** · 2026-12-16 · Formatting balloons and `review.changes` group a paragraph mark with the preceding text when the formatting and revision match (#10655).
+
 > **Pointer update:** 2026-12-11 · Off the paper, a held Format Painter drag keeps the copy pointer and a selection-bar drag keeps the arrow (#8434).
 
 ## Select Similar safety (#4834)
@@ -163,6 +165,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-16 | minor | Accept and Reject after Next or Previous Change handle the grouped formatting together and leave a separate paragraph break revision in place (#10655). |
 | 2026-12-12 | minor | Hovering Increase Font Size keeps the page and its selection toolbar in place when larger text would spill onto a second sheet (#10591). |
 | 2026-12-12 | trivial | The Read Aloud player accepts a dragged or typed reading speed. Normal speed resets it to 1× (#10635). |
 | 2026-11-23 | trivial | Selection: a double-click in a footnote or endnote selects the word and a triple-click the paragraph, as in the body; they were taken for leaving a header or footer, so nothing was selected and the caret went back to the body (#6290) |

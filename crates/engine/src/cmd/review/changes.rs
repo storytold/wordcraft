@@ -166,8 +166,8 @@ fn resolve_styles_sel(s: &mut Session, whole_body: bool, accept: bool) -> Result
 /// The change Next / Previous Change selected when the selection alone can't say which one it is,
 /// for the Accept or Reject that follows, while the selection stays where the navigation left it:
 /// a style-definition change (`style`; every one sits at the same collapsed anchor at the start
-/// of the document, #2697), or a table's, row's or cell's change (`style` `None`: formatting, or
-/// a cell's tracked merge or split, at the start of the cell, where tracked text may start too).
+/// of the document, #2697), a table's, row's or cell's change at the start of the cell, or
+/// character formatting that continues onto a paragraph mark outside the visible range (#10655).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ReviewTarget {
     document: u64,
@@ -177,6 +177,7 @@ pub(crate) struct ReviewTarget {
     /// For a table's, row's or cell's change, which one: several share the cell's start, and
     /// one revision may have made more than one of them.
     pub(crate) scope: Option<Scope>,
+    with_mark: bool,
 }
 
 /// Which of the changes at the start of a table cell a change is: the table's formatting, its
@@ -189,7 +190,7 @@ pub(crate) enum Scope {
     Merge,
 }
 
-/// The navigated style change, when the selection is still the one navigation made.
+/// The navigated change, when the selection is still the one navigation made.
 fn navigated_target(s: &Session) -> Option<ReviewTarget> {
     s.review_target.clone().filter(|t| t.document == s.document_id() && t.sel == s.sel)
 }
@@ -207,21 +208,35 @@ fn resolve_style_change(s: &mut Session, style: &str, rev: u32, accept: bool) ->
     true
 }
 
-/// Select change `c` and remember which style or table change it is, if it is one.
+/// Select change `c` and remember any scope the visible range cannot express.
 fn select_change(s: &mut Session, c: &Change) {
     s.sel = Selection { anchor: c.a.clone(), focus: c.b.clone() };
-    s.review_target = c.rev.filter(|_| c.style.is_some() || c.scope.is_some()).map(|rev| ReviewTarget {
+    s.review_target = c.rev.filter(|_| c.style.is_some() || c.scope.is_some() || c.with_mark).map(|rev| ReviewTarget {
         document: s.document_id(),
         sel: s.sel.clone(),
         style: c.style.clone(),
         rev,
         scope: c.scope,
+        with_mark: c.with_mark,
     });
 }
 
 /// Whether `c` is the change target `t` names.
 fn is_target(c: &Change, t: &ReviewTarget) -> bool {
-    c.rev == Some(t.rev) && c.style == t.style && c.scope == t.scope && (t.style.is_some() || c.a == t.sel.anchor)
+    c.rev == Some(t.rev) && c.style == t.style && c.scope == t.scope && c.with_mark == t.with_mark && (t.style.is_some() || c.a == t.sel.anchor)
+}
+
+/// Only resolve the grouped character formatting. Including the break in the selection would
+/// also accept or reject an unrelated insertion, deletion or section change on it.
+fn resolve_text_and_mark(s: &mut Session, target: &ReviewTarget, accept: bool) -> Result<bool, CmdError> {
+    let (a, b) = target.sel.ordered();
+    let p = s.doc.para_mut(a.story, &a.path)?;
+    if b.off != p.len() || p.mark.fmt_change.as_ref().is_none_or(|ch| ch.rev != target.rev) {
+        return Ok(false);
+    }
+    p.format(a.off, b.off, &|c| fmt_revisions::resolve_char(c, accept))?;
+    fmt_revisions::resolve_char(&mut p.mark, accept);
+    Ok(true)
 }
 
 /// Accept or reject the one table, row or cell change `scope` of the table cell `path` is in.
@@ -277,11 +292,17 @@ struct Change {
     props: Vec<Value>,
     style: Option<String>,
     pub(crate) scope: Option<Scope>,
+    /// The text's formatting change also covers its paragraph mark.
+    with_mark: bool,
 }
 
 impl Change {
     fn format(a: Pos, b: Pos, rev: u32, props: Vec<Value>) -> Change {
-        Change { a, b, kind: "format", rev: Some(rev), props, style: None, scope: None }
+        Change { a, b, kind: "format", rev: Some(rev), props, style: None, scope: None, with_mark: false }
+    }
+
+    fn continues_format(&self, start: &Pos, rev: u32, props: &[Value]) -> bool {
+        self.kind == "format" && self.scope.is_none() && self.rev == Some(rev) && self.b == *start && self.props == props
     }
 }
 
@@ -299,7 +320,7 @@ fn mark_change(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -> Opti
     } else {
         a.clone()
     };
-    Some(Change { a, b, kind, rev: p.mark.ins.or(p.mark.del), props: Vec::new(), style: None, scope: None })
+    Some(Change { a, b, kind, rev: p.mark.ins.or(p.mark.del), props: Vec::new(), style: None, scope: None, with_mark: false })
 }
 
 /// The kind of an insertion / deletion change: `insert`, `delete`, or for one end of a move
@@ -1078,6 +1099,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     if let Some(t) = navigated {
         let done = match &t.style {
             Some(style) => resolve_style_change(s, style, t.rev, accept),
+            None if t.with_mark => resolve_text_and_mark(s, &t, accept)?,
             // A table's, row's or cell's change: that one, not the cell's others nor tracked text
             // that starts there too.
             None => match t.scope {
@@ -1097,11 +1119,30 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     let mut caret_mark = None;
     // A caret in a paragraph whose own formatting changed (and no tracked text around it).
     let mut caret_props = None;
+    // The revision of the paragraph mark's formatting that the caret's text shares as one change.
+    let mut caret_group: Option<u32> = None;
     let ranged = a != b;
     let (a, b) = if a == b {
         // The change at the caret: the run around it, else the paragraph mark right after it,
         // else the paragraph's formatting, else the table cell's.
         let found = s.doc.para_at(&a).and_then(|p| revision_span(p, a.off));
+        // The caret is in the text of a change that is listed together with its paragraph mark:
+        // that mark's formatting goes with it, not the mark's other changes.
+        if let Some(r) = &found
+            && let Some(rev) = s.doc.para_at(&a).and_then(|p| p.mark.fmt_change.as_ref().map(|ch| ch.rev))
+            && changes(s).iter().any(|c| {
+                c.with_mark
+                    && c.rev == Some(rev)
+                    && c.a.story == a.story
+                    && c.a.path == a.path
+                    && c.a.off <= a.off
+                    && c.a.off < c.b.off
+                    && r.start < c.b.off
+                    && r.end >= c.b.off
+            })
+        {
+            caret_group = Some(rev);
+        }
         let para_fmt = s.doc.para_at(&a).is_some_and(|p| p.props.fmt_change.is_some() || p.props.num_change.is_some());
         let mark_fmt = s.doc.para_at(&a).is_some_and(|p| a.off == p.len() && p.mark.fmt_change.is_some());
         match found {
@@ -1137,6 +1178,12 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), resolution)?;
         if ranged {
             resolve_cell(s, a.story, &path, accept)?;
+        }
+    }
+    if let Some(rev) = caret_group {
+        let p = s.doc.para_mut(a.story, &a.path)?;
+        if p.mark.fmt_change.as_ref().is_some_and(|ch| ch.rev == rev) {
+            fmt_revisions::resolve_char(&mut p.mark, accept);
         }
     }
     crate::cmd::moves::resolve(s, &moves, accept)?;
@@ -1191,12 +1238,14 @@ fn changes(s: &Session) -> Vec<Change> {
                     props: Vec::new(),
                     style: None,
                     scope: Some(Scope::Merge),
+                    with_mark: false,
                 });
             }
         }
         if let Some(ch) = &p.props.fmt_change {
             out.push(Change::format(mk(&path, 0), mk(&path, p.len()), ch.rev, fmt_revisions::para_diff(&p.props)));
         }
+        let first_run = out.len();
         for (r, c) in p.run_ranges() {
             let kind = run_kind(&s.doc, c.ins, c.del);
             if !kind.is_empty() {
@@ -1208,15 +1257,13 @@ fn changes(s: &Session) -> Vec<Change> {
                     props: Vec::new(),
                     style: None,
                     scope: None,
+                    with_mark: false,
                 });
             }
             let Some(ch) = &c.fmt_change else { continue };
             let props = fmt_revisions::char_diff(c);
             // Neighbouring runs changed the same way by the same revision are one change.
-            if let Some(last) = out
-                .last_mut()
-                .filter(|l| l.kind == "format" && l.scope.is_none() && l.rev == Some(ch.rev) && l.b == mk(&path, r.start) && l.props == props)
-            {
+            if let Some(last) = out.last_mut().filter(|l| l.continues_format(&mk(&path, r.start), ch.rev, &props)) {
                 last.b = mk(&path, r.end);
             } else {
                 out.push(Change::format(mk(&path, r.start), mk(&path, r.end), ch.rev, props));
@@ -1224,7 +1271,16 @@ fn changes(s: &Session) -> Vec<Change> {
         }
         if let Some(ch) = &p.mark.fmt_change {
             let end = mk(&path, p.len());
-            out.push(Change::format(end.clone(), end, ch.rev, fmt_revisions::char_diff(&p.mark)));
+            let props = fmt_revisions::char_diff(&p.mark);
+            // Only a run in this paragraph can own the mark. Empty paragraphs and cells keep
+            // their own entry even when other formatting changes share the same position.
+            if out.len() > first_run
+                && let Some(last) = out.last_mut().filter(|l| l.continues_format(&end, ch.rev, &props))
+            {
+                last.with_mark = true;
+            } else {
+                out.push(Change::format(end.clone(), end, ch.rev, props));
+            }
         }
         out.extend(mark_change(s, StoryRef::Body, &path));
         if let Some(ch) = p.section.as_ref().and_then(|x| x.fmt_change.as_ref().map(|ch| (ch.rev, x))) {
