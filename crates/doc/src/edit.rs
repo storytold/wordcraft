@@ -335,6 +335,8 @@ struct BoxBudget {
     costs: BTreeMap<u32, usize>,
     /// Boxes left without a story because the paste's budget couldn't hold theirs.
     skipped: usize,
+    /// Boxes left without a story because they sit more than [`MAX_BOX_DEPTH`] boxes deep.
+    too_deep: usize,
     alloc: BoxAllocFailures,
     /// A box the fragment has no story for may show this document's story of that id (a
     /// fragment copied from this document without its parts). Off for another document's
@@ -562,6 +564,7 @@ impl BoxBudget {
             active: Vec::new(),
             costs: BTreeMap::new(),
             skipped: 0,
+            too_deep: 0,
             alloc: BoxAllocFailures::default(),
             local: true,
             links: None,
@@ -2014,7 +2017,12 @@ impl Document {
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
-        if depth >= MAX_BOX_DEPTH || budget.active.contains(&old) {
+        if depth >= MAX_BOX_DEPTH {
+            budget.too_deep = budget.too_deep.saturating_add(1);
+            return None;
+        }
+        // A box inside the story it shows: the source shows nothing there either.
+        if budget.active.contains(&old) {
             return None;
         }
         if budget.stories == 0 {
@@ -2243,7 +2251,17 @@ impl Document {
     /// is still here, unshown and unchanged (what a one-step move leaves before the end-of-command
     /// prune): it keeps its link, as with [`Document::insert_fragment_linked`].
     pub fn insert_fragment(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
-        self.insert_fragment_inner(pos, frag, false, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+        self.insert_fragment_inner(pos, frag, false, false, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    /// [`Document::insert_fragment`] that brings every text box of `frag` with its story, and
+    /// every table with its grid, or nothing: where one box would be left empty (past what one
+    /// paste copies, or no part id left), or a table would nest too deep here and become its
+    /// paragraphs, it fails before inserting the blocks. `linked`: as [`Document::insert_fragment_linked`]. A command that took the text away first (a
+    /// move) can then fail and roll back instead of reporting success for a partial result.
+    /// Stories already copied stay in the document unshown until the caller rolls back.
+    pub fn insert_fragment_whole(&mut self, pos: &Pos, frag: &Fragment, linked: bool) -> Result<Pos> {
+        self.insert_fragment_inner(pos, frag, linked, true, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
     }
 
     /// [`Document::insert_fragment`] for a fragment cut or copied from this document: a text box
@@ -2251,7 +2269,7 @@ impl Document {
     /// dropped yet) keeps its link (Create Link) to a box still here, as Word keeps the chain
     /// (#10051). A copied box still stands alone.
     pub fn insert_fragment_linked(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
-        self.insert_fragment_inner(pos, frag, true, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+        self.insert_fragment_inner(pos, frag, true, false, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
     }
 
     #[cfg(test)]
@@ -2259,16 +2277,29 @@ impl Document {
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
-        self.insert_fragment_inner(pos, frag, false, add_part)
+        self.insert_fragment_inner(pos, frag, false, false, add_part)
     }
 
-    fn insert_fragment_inner<F>(&mut self, pos: &Pos, frag: &Fragment, same_doc: bool, add_part: &mut F) -> Result<Pos>
+    #[cfg(test)]
+    fn insert_fragment_whole_with<F>(&mut self, pos: &Pos, frag: &Fragment, add_part: &mut F) -> Result<Pos>
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
-        let media_remap = self.adopt_media(&frag.media);
+        self.insert_fragment_inner(pos, frag, false, true, add_part)
+    }
+
+    /// `whole`: see [`Document::insert_fragment_whole`].
+    fn insert_fragment_inner<F>(&mut self, pos: &Pos, frag: &Fragment, same_doc: bool, whole: bool, add_part: &mut F) -> Result<Pos>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         // Tables that would nest deeper than the limit here become their paragraphs (#1596).
         let room = MAX_TABLE_DEPTH.saturating_sub(pos.path.depth());
+        // Brought whole, a table keeps its grid: one too deep here fails before anything changes.
+        if whole && frag.blocks.iter().any(|b| matches!(b, Block::Table(t) if table_height(t) > room)) {
+            return Err(DocError::Invalid(format!("a table would nest more than {MAX_TABLE_DEPTH} deep here and lose its grid")));
+        }
+        let media_remap = self.adopt_media(&frag.media);
         let mut blocks = Vec::with_capacity(frag.blocks.len());
         for b in frag.blocks.iter().cloned() {
             fit_tables(b, room, &mut blocks);
@@ -2295,6 +2326,13 @@ impl Document {
         self.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, add_part);
         if let Some(links) = budget.links.take() {
             links.finish(self);
+        }
+        let empty = budget.skipped.saturating_add(budget.alloc.failed).saturating_add(budget.too_deep);
+        if whole && empty > 0 {
+            let noun = if empty == 1 { "text box" } else { "text boxes" };
+            return Err(DocError::Invalid(format!(
+                "{empty} {noun} would be left empty: more than one paste can copy, or nested more than {MAX_BOX_DEPTH} deep"
+            )));
         }
         if budget.skipped > 0 {
             // Once per paste, not once per box (review of #3874).
