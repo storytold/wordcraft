@@ -149,9 +149,12 @@ impl Session {
         // Macro recording and Repeat.
         let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat")
             && (spec.mutates || id.starts_with("caret.") || id.starts_with("select."));
+        // A direct Action Pen call is recorded with the classification it executes as, so
+        // playback cannot reclassify its page points against moved text.
+        let recorded = if id == "draw.actionPenStroke" { Some(crate::cmd::draw::action_pen::recorded_params(self, params)) } else { None };
         // A password never lands in a recorded macro or Repeat.
         let kept = || {
-            let mut p = params.clone();
+            let mut p = recorded.clone().unwrap_or_else(|| params.clone());
             if let Some(m) = p.as_object_mut() {
                 m.remove("password");
             }

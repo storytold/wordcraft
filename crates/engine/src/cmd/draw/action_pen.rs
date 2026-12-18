@@ -154,6 +154,9 @@ pub struct RowBox {
     pub right: f32,
     /// Its characters, in the paragraph's order.
     pub cells: Vec<CharBox>,
+    /// Whether the cell budget stopped this row before its text ended: `cells` maps only a
+    /// prefix of the line, so a point past the retained cells would resolve into unmapped text.
+    pub truncated: bool,
 }
 
 impl RowBox {
@@ -273,6 +276,14 @@ impl PageText {
                 v <= HIT_MARGIN && h <= HIT_MARGIN
             })
             .min_by(|a, b| reach(a).0.total_cmp(&reach(b).0).then(reach(a).1.total_cmp(&reach(b).1)))?;
+        // A row cut short by the cell budget maps only its retained prefix: a point over the
+        // omitted text would snap to the last retained caret, so it meets nothing instead.
+        if row.truncated {
+            let (left, right) = row.cells.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, r), c| (l.min(c.rect.x), r.max(c.rect.right())));
+            if x < left || x > right {
+                return None;
+            }
+        }
         row.pos_at(x)
     }
 
@@ -885,17 +896,19 @@ fn page_text_in(s: &Session, layout: &DocLayout, page: usize, band: Option<(f32,
             left: line.left,
             right: line.right,
             cells: Vec::new(),
+            truncated: false,
         };
         for pair in carets.windows(2) {
-            if cells >= MAX_CELLS || row.cells.len() >= MAX_ROW_CELLS {
-                break;
-            }
             let (Some((off, Some(x))), Some((next, Some(nx)))) = (pair.first(), pair.get(1)) else { continue };
             if *next <= *off {
                 continue;
             }
             let Some(seg) = para.text.get(*off..*next) else { continue };
             let Some(ch) = seg.chars().next() else { continue };
+            if cells >= MAX_CELLS || row.cells.len() >= MAX_ROW_CELLS {
+                row.truncated = true;
+                break;
+            }
             // The glyphs' own boxes, not the carets around them: where a right-to-left run is
             // embedded in a left-to-right line the caret before the run sits at the run's far edge,
             // so a box built from the carets would span text this character does not cover, and a
@@ -919,25 +932,27 @@ fn page_text_in(s: &Session, layout: &DocLayout, page: usize, band: Option<(f32,
         // through it would read as ink. Build it from the laid-out cluster's extent — this
         // line's last caret to the next line's first — without adding a caret stop to the
         // layout.
-        if cells < MAX_CELLS
-            && row.cells.len() < MAX_ROW_CELLS
-            && let (Some(&(last_off, Some(last_x))), Some(&(next_off, _))) = (carets.last(), line.para.line_carets(line.li + 1).first())
+        if let (Some(&(last_off, Some(last_x))), Some(&(next_off, _))) = (carets.last(), line.para.line_carets(line.li + 1).first())
             && next_off > last_off
             && let Some(ch) = para.text.get(last_off..next_off).and_then(|t| t.chars().next())
             && !ch.is_whitespace()
             && !ch.is_control()
         {
-            // The cluster's own extent from the layout, in either direction: a right-to-left word
-            // wrapping mid-word ends in a cluster whose leading caret is on its right, so its
-            // caret edge is the box's right side and the box is not rejected for it. The caret x's
-            // keep the logical order of the cluster's edges.
-            let (left, right) = visual_span(line.para, line.li, last_off, next_off, (last_x, last_x));
-            let rtl = line.para.lines.get(line.li).is_some_and(|l| l.cl_rtl(l.c1.saturating_sub(1)));
-            let (start_x, end_x) = if rtl { (line.x + right, line.x + left) } else { (line.x + left, line.x + right) };
-            let rect = Rect::new(line.x + left, line.top, right - left, (line.bottom - line.top).max(1.0));
-            let pos = Pos { story: line.story, path: line.path.clone(), off: last_off };
-            row.cells.push(CharBox { pos, end: next_off, rect, start_x, end_x, ch });
-            cells += 1;
+            if cells >= MAX_CELLS || row.cells.len() >= MAX_ROW_CELLS {
+                row.truncated = true;
+            } else {
+                // The cluster's own extent from the layout, in either direction: a right-to-left word
+                // wrapping mid-word ends in a cluster whose leading caret is on its right, so its
+                // caret edge is the box's right side and the box is not rejected for it. The caret x's
+                // keep the logical order of the cluster's edges.
+                let (left, right) = visual_span(line.para, line.li, last_off, next_off, (last_x, last_x));
+                let rtl = line.para.lines.get(line.li).is_some_and(|l| l.cl_rtl(l.c1.saturating_sub(1)));
+                let (start_x, end_x) = if rtl { (line.x + right, line.x + left) } else { (line.x + left, line.x + right) };
+                let rect = Rect::new(line.x + left, line.top, right - left, (line.bottom - line.top).max(1.0));
+                let pos = Pos { story: line.story, path: line.path.clone(), off: last_off };
+                row.cells.push(CharBox { pos, end: next_off, rect, start_x, end_x, ch });
+                cells += 1;
+            }
         }
         if !row.cells.is_empty() {
             text.rows.push(row);
@@ -1009,6 +1024,36 @@ fn ink_fallback(s: &mut Session, v: &Value, pts: &[[f32; 2]]) -> CmdResult {
 /// macro playback stops before a later step runs without the placement this one would have made.
 fn stale_stroke() -> CmdError {
     CmdError::Failed("the recorded Action Pen stroke was drawn on another document, revision or target".into())
+}
+
+/// The params a direct `draw.actionPenStroke` call is recorded with: a call that came without a
+/// classification keeps the one it executes as, exactly as a canvas-recorded stroke does. Ink
+/// stays ink; a gesture records its name, target, document and revision, so Repeat and macro
+/// playback cannot reclassify the saved page points over moved text. A call that names a
+/// gesture, or that cannot be resolved, is recorded unchanged.
+pub(crate) fn recorded_params(s: &mut Session, v: &Value) -> Value {
+    if v.get("gesture").is_some() {
+        return v.clone();
+    }
+    let Ok((page, layout)) = super::page_param(s, v) else { return v.clone() };
+    let Some(pg) = layout.pages.get(page) else { return v.clone() };
+    let (pw, ph) = (pg.w.max(1.0), pg.h.clamp(1.0, 1.0e5));
+    let Ok(pts) = super::points_param(v, MAX_GESTURE_POINTS.saturating_mul(8), pw, ph) else { return v.clone() };
+    let text = text_for_stroke(s, &layout, page, &pts);
+    let mut out = v.clone();
+    let Some(o) = out.as_object_mut() else { return out };
+    match classify_in(s, &pts, &text) {
+        Some(g) => {
+            o.insert("gesture".into(), Value::from(g.name()));
+            o.insert("rev".into(), Value::from(s.rev()));
+            o.insert("document".into(), Value::from(s.document_id()));
+            o.insert("target".into(), g.target_json());
+        }
+        None => {
+            o.insert("gesture".into(), Value::from("ink"));
+        }
+    }
+    out
 }
 
 /// A recorded stroke (`gesture` param, passed by the canvas) keeps the classification it was
@@ -1111,13 +1156,10 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
             s.sel = Selection::caret(at.clone());
             // Enter's own rules, at the gesture's caret: a one-line control, a check box or a
             // list takes no paragraph break (the control's closing marker stays where it is),
-            // and a caret beside a control that takes no typing moves out of it first.
+            // and a caret beside a control that takes no typing moves out of it first. The
+            // refusal is a command failure so macro playback stops before dependent steps.
             if crate::cmd::controls::refuses_paragraph(s) {
-                let mut out = sel_result(s)?;
-                out["gesture"] = Value::from(name);
-                out["at"] = pos_json(&at);
-                out["refused"] = Value::from("this content control takes no paragraph breaks");
-                return Ok(out);
+                return Err(CmdError::Failed("this content control takes no paragraph breaks".into()));
             }
             crate::cmd::controls::prepare_edit(s)?;
             // A control that showed its placeholder has it selected: consume that selection before
@@ -1164,6 +1206,7 @@ mod tests {
                 left: x0,
                 right: x0 + line.chars().count() as f32 * 10.0,
                 cells,
+                truncated: false,
             });
         }
         PageText { page: 0, w: 600.0, h: 800.0, rows }
@@ -1254,6 +1297,7 @@ mod tests {
                     ch,
                 })
                 .collect(),
+            truncated: false,
         };
         let text = PageText { page: 0, w: 600.0, h: 800.0, rows: vec![row(0, 100.0, "ab"), row(2, 300.0, "cd")] };
         assert_eq!(text.hit(305.0, 106.0).map(|p| p.off), Some(2), "the pen over the second column reads that column");
@@ -1275,9 +1319,38 @@ mod tests {
             end_x: 100.0,
             ch: 'א',
         };
-        let row = RowBox { story: StoryRef::Body, path, top: 100.0, bottom: 112.0, left: 100.0, right: 110.0, cells: vec![cell] };
+        let row = RowBox { story: StoryRef::Body, path, top: 100.0, bottom: 112.0, left: 100.0, right: 110.0, cells: vec![cell], truncated: false };
         assert_eq!(row.pos_at(110.0).map(|p| p.off), Some(0), "the right edge is where the letter starts");
         assert_eq!(row.pos_at(100.0).map(|p| p.off), Some(2), "the left edge is where it ends");
+    }
+
+    /// A row cut short by the cell budget maps only its retained prefix: a point over the
+    /// omitted text meets nothing, while hits within the mapped text still resolve as before.
+    #[test]
+    fn a_truncated_row_meets_no_hit_in_its_omitted_text() {
+        let path = Path::top(0);
+        let cell = |i: usize, x: f32| CharBox {
+            pos: Pos { story: StoryRef::Body, path: path.clone(), off: i },
+            end: i + 1,
+            rect: Rect::new(x, 100.0, 10.0, 12.0),
+            start_x: x,
+            end_x: x + 10.0,
+            ch: 'a',
+        };
+        let row = RowBox {
+            story: StoryRef::Body,
+            path: path.clone(),
+            top: 100.0,
+            bottom: 112.0,
+            left: 100.0,
+            right: 700.0,
+            cells: vec![cell(0, 100.0), cell(1, 110.0), cell(2, 120.0)],
+            truncated: true,
+        };
+        let text = PageText { page: 0, w: 800.0, h: 800.0, rows: vec![row] };
+        assert_eq!(text.hit(105.0, 106.0).map(|p| p.off), Some(0), "a hit on mapped text still resolves");
+        assert_eq!(text.hit(129.0, 106.0).map(|p| p.off), Some(3), "the mapped end still resolves");
+        assert_eq!(text.hit(400.0, 106.0), None, "a hit over the omitted text meets nothing");
     }
 
     #[test]

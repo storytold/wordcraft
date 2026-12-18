@@ -31,6 +31,23 @@ fn session_at_size(text: &str, size: f32) -> Session {
     Session::new(doc)
 }
 
+/// A session whose paragraphs are all laid out at `size` pt, for maps that span several lines.
+fn paragraphs_at_size(paragraphs: &[String], size: f32) -> Session {
+    let text = paragraphs.join("\n");
+    let mut doc = Document::from_text(&text);
+    for path in doc.para_paths(StoryRef::Body) {
+        let end = doc.para(StoryRef::Body, &path).expect("the paragraph").len();
+        let from = Pos { story: StoryRef::Body, path: path.clone(), off: 0 };
+        let to = Pos { story: StoryRef::Body, path, off: end };
+        doc.format_range(&from, &to, &|c| {
+            c.size = Some(size);
+            c.size_cs = Some(size);
+        })
+        .unwrap();
+    }
+    Session::new(doc)
+}
+
 /// The characters of page 0 as they are laid out.
 fn text_map(s: &mut Session) -> PageText {
     let layout = s.layout();
@@ -614,7 +631,8 @@ fn an_unrecognised_stroke_longer_than_the_ink_limit_keeps_its_end() {
 }
 
 /// A backwards L inside a one-line content control breaks no paragraph there, as Enter does not:
-/// the control's closing marker stays in its own paragraph.
+/// the control's closing marker stays in its own paragraph, and the refusal is a command failure
+/// so Repeat reports it and macro playback stops before dependent steps.
 #[test]
 fn a_backwards_l_inside_a_one_line_control_breaks_no_paragraph() {
     let mut s = session("alpha beta gamma");
@@ -627,10 +645,39 @@ fn a_backwards_l_inside_a_one_line_control_breaks_no_paragraph() {
     let x = r.x + r.w / 2.0;
     let mut pts = down(x, r.y - 6.0, r.bottom() + 10.0);
     pts.extend(across(x, x - 26.0, r.bottom() + 10.0).into_iter().skip(1));
-    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
-    assert_eq!(out["gesture"], json!("newLine"), "{out}");
-    assert!(out["refused"].is_string(), "the control takes no paragraph break: {out}");
+    let err = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap_err();
+    assert!(format!("{err}").contains("no paragraph breaks"), "the control takes no paragraph break: {err}");
     assert_eq!(s.doc.plain_text(StoryRef::Body), before, "no paragraph was split");
+    assert_eq!(s.doc.para_paths(StoryRef::Body).len(), 1, "still one paragraph");
+}
+
+/// A fresh, correctly targeted New Line gesture inside a one-line content control fails, so a
+/// macro stops before a following step that assumed the split happened.
+#[test]
+fn a_refused_new_line_stops_macro_playback_before_dependent_steps() {
+    let mut s = session("alpha beta gamma");
+    s.run("select.text", &json!({"text": "alpha"})).unwrap();
+    s.run("developer.plainText", &json!({"tag": "name"})).unwrap();
+    let before = s.doc.plain_text(StoryRef::Body);
+    let map = text_map(&mut s);
+    let row = &map.rows[0];
+    let r = row.cells.iter().find(|c| c.ch == 'l').expect("the control's text is mapped").rect;
+    let x = r.x + r.w / 2.0;
+    let mut pts = down(x, r.y - 6.0, r.bottom() + 10.0);
+    pts.extend(across(x, x - 26.0, r.bottom() + 10.0).into_iter().skip(1));
+    let (params, name) = recorded_stroke(&mut s, &pts);
+    assert_eq!(name, "newLine", "the stroke is a correctly targeted backwards L");
+    s.run(
+        "tools.macros",
+        &json!({"define": {"name": "break", "steps": [
+            {"command": "draw.actionPenStroke", "params": params},
+            {"command": "text.insert", "params": {"text": "Z"}},
+        ]}}),
+    )
+    .unwrap();
+    let err = s.run("tools.macros", &json!({"run": "break"})).unwrap_err();
+    assert!(format!("{err}").contains("no paragraph breaks"), "{err}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), before, "the refused split stops the dependent insert");
     assert_eq!(s.doc.para_paths(StoryRef::Body).len(), 1, "still one paragraph");
 }
 
@@ -722,6 +769,62 @@ fn a_replayed_ink_stroke_stays_ink_after_text_moves_under_its_points() {
     assert_eq!(super::ink(&s).len(), 2, "it draws a second ink stroke");
 }
 
+/// A direct engine Action Pen call without a recorded classification is recorded as the ink it
+/// drew: macro playback still draws ink after text moves under its points.
+#[test]
+fn a_macro_records_a_direct_stroke_as_the_ink_it_drew() {
+    let mut s = session_at_size("alpha", 16.0);
+    let map = text_map(&mut s);
+    let first = map.rows.first().expect("the first line");
+    let first_rect = first.cells[0].rect;
+    let last_rect = first.cells.last().expect("the word's cells").rect;
+    let y = first_rect.y + first_rect.h / 2.0;
+    let x0 = last_rect.right() + 60.0;
+    let pts = across(x0, x0 + 60.0, y);
+    assert!(x0 + 60.0 < map.w, "the stroke fits on the page");
+    let layout = s.layout();
+    assert!(action_pen::preview(&s, &layout, 0, &pts).is_none(), "the stroke starts over no text");
+    s.run("tools.recordMacro", &json!({"name": "pen"})).unwrap();
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("ink"), "{out}");
+    s.run("tools.recordMacro", &json!({})).unwrap();
+    let listed = s.run("tools.macros", &json!({})).unwrap();
+    assert_eq!(listed["pen"][0]["params"]["gesture"], json!("ink"), "the engine recorded the classification it ran: {listed}");
+    assert_eq!(super::ink(&s).len(), 1, "the recorded stroke drew ink");
+    let typed = "a".repeat(160);
+    s.run("text.insert", &json!({"text": typed})).unwrap();
+    let after = format!("{typed}alpha");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), after);
+    let out = s.run("tools.macros", &json!({"run": "pen"})).unwrap();
+    assert_eq!(out["ran"], json!("pen"), "{out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), after, "the replayed ink stroke deletes nothing");
+    assert_eq!(super::ink(&s).len(), 2, "it draws a second ink stroke");
+}
+
+/// A direct engine Action Pen gesture is recorded with its classification, target, document and
+/// revision, so macro playback after the document changes fails instead of reclassifying it.
+#[test]
+fn a_macro_records_a_direct_gesture_with_its_binding() {
+    let mut s = session("alpha beta gamma");
+    let r = word_box(&text_map(&mut s), 0, 5);
+    let pts = across(r.x, r.right(), r.y + r.h / 2.0);
+    let (rev, document) = (s.rev(), s.document_id());
+    s.run("tools.recordMacro", &json!({"name": "cross"})).unwrap();
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("delete"), "{out}");
+    s.run("tools.recordMacro", &json!({})).unwrap();
+    let listed = s.run("tools.macros", &json!({})).unwrap();
+    let step = &listed["cross"][0]["params"];
+    assert_eq!(step["gesture"], json!("delete"), "{step}");
+    assert_eq!(step["rev"], json!(rev), "{step}");
+    assert_eq!(step["document"], json!(document), "{step}");
+    assert!(step["target"]["delete"].is_array(), "{step}");
+    s.run("document.setText", &json!({"text": "different words here"})).unwrap();
+    let err = s.run("tools.macros", &json!({"run": "cross"})).unwrap_err();
+    assert!(format!("{err}").contains("recorded Action Pen stroke"), "{err}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "different words here", "the recorded gesture does not reclassify over moved text");
+}
+
 /// The params a canvas release records for a gesture: its classification, target, document and
 /// revision. Returns the params and the gesture's name.
 fn recorded_stroke(s: &mut Session, pts: &[[f32; 2]]) -> (serde_json::Value, &'static str) {
@@ -802,6 +905,37 @@ fn a_recorded_gesture_requires_its_original_target() {
     let err = s.run("draw.actionPenStroke", &params).unwrap_err();
     assert!(format!("{err}").contains("recorded Action Pen stroke"), "{err}");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "alpha beta gamma", "a target mismatch edits nothing");
+}
+
+/// The text map keeps at most one line's 600 cells: a line cut short records that it is
+/// incomplete, so a hit over its omitted text meets nothing instead of resolving to a kept caret.
+#[test]
+fn a_long_line_truncated_by_the_row_cell_budget_rejects_hits_in_its_omitted_text() {
+    let mut s = session_at_size(&"a".repeat(700), 1.0);
+    let map = text_map(&mut s);
+    let row = map.rows.first().expect("a line");
+    assert_eq!(row.cells.len(), 600, "the line keeps MAX_ROW_CELLS");
+    assert!(row.truncated, "the omitted text is recorded as truncated");
+    let last = row.cells.last().expect("cells").rect;
+    let y = last.y + last.h / 2.0;
+    assert!(map.hit(last.right() - 1.0, y).is_some(), "a hit on mapped text still resolves");
+    assert!(row.right > last.right() + 16.0, "the line continues past the kept cells: {row:?}");
+    assert_eq!(map.hit((last.right() + row.right) / 2.0, y), None, "a hit over the omitted text meets nothing");
+}
+
+/// The page's total cell budget also marks the row it cuts short incomplete.
+#[test]
+fn the_page_cell_budget_marks_the_cut_row_incomplete() {
+    let paragraphs = vec!["a".repeat(700); 7];
+    let mut s = paragraphs_at_size(&paragraphs, 1.0);
+    let map = text_map(&mut s);
+    let total: usize = map.rows.iter().map(|r| r.cells.len()).sum();
+    assert_eq!(total, 4_000, "the page keeps MAX_CELLS");
+    let cut = map.rows.iter().find(|r| r.truncated && r.cells.len() < 600).expect("a row cut mid-line by the page budget");
+    assert_eq!(cut.cells.len(), 400, "the last row keeps only the remaining budget");
+    let last = cut.cells.last().expect("cells").rect;
+    let y = last.y + last.h / 2.0;
+    assert_eq!(map.hit((last.right() + cut.right) / 2.0, y), None, "a hit over the omitted text meets nothing");
 }
 
 /// A stale recorded gesture fails as stale even when its saved page no longer exists; live
