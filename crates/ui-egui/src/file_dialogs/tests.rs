@@ -26,6 +26,23 @@ fn open_document_name_guard_includes_active_and_parked_paths() {
     assert!(!open_document_name_exists(&session, "other.pdf"));
 }
 
+#[test]
+fn picked_export_refuses_active_or_parked_document_names_before_delivery() {
+    let dir = scratch("export_open_name");
+    let mut session = Session::new(wordcraft_doc::Document::new());
+    session.path = Some(dir.join("active.docx"));
+    let parked = session.add_document(wordcraft_doc::Document::new());
+    session.with_document(parked, |session| session.path = Some(dir.join("parked.pdf"))).unwrap();
+    let mut app = WordApp::new(session, Services::default());
+
+    let active_copy = dir.join("ACTIVE.DOCX").to_string_lossy().into_owned();
+    assert!(app.finish_pick(AfterPick::Export { ext: "pdf".into() }, Some(active_copy)).is_err());
+    let parked_copy = dir.join("parked.pdf").to_string_lossy().into_owned();
+    assert!(app.finish_pick(AfterPick::Export { ext: "pdf".into() }, Some(parked_copy)).is_err());
+    assert!(!dir.join("ACTIVE.DOCX").exists() && !dir.join("parked.pdf").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Original Word 97 compound file: one compressed text piece, built from MS-DOC's FIB/Clx.
 fn legacy_word_bytes() -> Vec<u8> {
     use std::io::{Cursor, Write};

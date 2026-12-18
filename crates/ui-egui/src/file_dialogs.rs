@@ -541,7 +541,7 @@ impl WordApp {
                     return Ok(json!({"cancelled": true}));
                 };
                 if open_document_name_exists(&self.session, std::path::Path::new(&path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or(&path)) {
-                    return Err(self.fail_export("An open document already uses that file name; choose another name".into()));
+                    return Err(self.fail_export(tl!("An open document already uses that file name; choose another name").to_owned()));
                 }
                 let r = if ext == "png" {
                     self.run("file.exportPng", json!({"path": path, "copy": true}))
