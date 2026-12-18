@@ -5,12 +5,13 @@ use super::grid::{auto_space, snap_chars};
 use super::justify::hyphenation_points;
 use super::lines::break_lines;
 use super::model::{ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, ParaEnv, RubyLayout, StyleRun, undrawable_bullet};
+use super::object_text::{FieldShows, field_code_format, field_shows, note_mark, note_mark_format, ruby_format};
 use super::proof::{ProofRun, is_list_item, proof_issues};
 use wordcraft_fonts::ShapeContext;
 
 use super::{
-    Arc, COLUMN_BREAK, CharProps, Document, FIELD_SHADING, InlineObject, LINE_BREAK, NoteKind, OBJ, PAGE_BREAK, PTabAlign, PTabBase, ParaLayout,
-    Paragraph, ResolvedChar, ResolvedPara, TabLeader, field_code_text, field_text_on, reference_link,
+    Arc, COLUMN_BREAK, CharProps, Document, InlineObject, LINE_BREAK, NoteKind, OBJ, PAGE_BREAK, PTabAlign, PTabBase, ParaLayout, Paragraph,
+    ResolvedChar, ResolvedPara, TabLeader, field_text_on, reference_link,
 };
 
 /// A run's formatting resolved in the paragraph's style and table.
@@ -472,26 +473,14 @@ impl<'a> Shaped<'a> {
 
     /// A field: a legacy form field, its code in braces, or its result.
     fn field(&mut self, cx: &Cx, (k, o): (usize, &InlineObject), slot: Slot, rc: &Arc<ResolvedChar>) {
-        let InlineObject::Field { instr, result, code, locked, .. } = o else { return };
-        let env = cx.env;
-        let form = if env.field_codes != *code { None } else { o.legacy_form() };
-        if let Some(wordcraft_doc::legacy_form::LegacyForm::CheckBox { size, .. }) = form {
-            self.check_box((k, slot), rc, size);
-        } else if let Some(text) = form.as_ref().and_then(|f| f.shown_text()) {
-            // A drop-down shows its selected entry, whatever result was saved.
-            self.b.shape_atomic(text, slot.start, slot.end, rc);
-        } else if env.field_codes != *code {
-            // The code in braces on grey, like Word's field shading.
-            let mut shaded = (**rc).clone();
-            if shaded.highlight.is_none() && shaded.shading.is_none() {
-                shaded.shading = Some(FIELD_SHADING);
-            }
-            self.b.shape_atomic(&field_code_text(instr), slot.start, slot.end, &Arc::new(shaded));
-        } else if *locked && crate::fields::field_name(instr) == "PAGEREF" {
-            // A locked page reference keeps its result, as Word prints and exports it.
-            self.b.shape_atomic(result, slot.start, slot.end, &linked(rc, instr));
-        } else {
-            self.field_result(cx, (instr, result), slot, rc);
+        let InlineObject::Field { instr, result, .. } = o else { return };
+        match field_shows(o, cx.env.field_codes) {
+            Some(FieldShows::CheckBox(size)) => self.check_box((k, slot), rc, size),
+            Some(FieldShows::Entry(text)) => self.b.shape_atomic(&text, slot.start, slot.end, rc),
+            Some(FieldShows::Code(text)) => self.b.shape_atomic(&text, slot.start, slot.end, &Arc::new(field_code_format(rc))),
+            Some(FieldShows::Locked(text)) => self.b.shape_atomic(text, slot.start, slot.end, &linked(rc, instr)),
+            Some(FieldShows::Result) => self.field_result(cx, (instr, result), slot, rc),
+            None => {}
         }
     }
 
@@ -520,19 +509,8 @@ impl<'a> Shaped<'a> {
 
     /// A footnote or endnote reference: its mark, raised.
     fn note_ref(&mut self, cx: &Cx, (kind, id, custom): (NoteKind, u32, &str), slot: Slot, rc: &Arc<ResolvedChar>) {
-        let doc = cx.env.doc;
-        let num = if custom.is_empty() {
-            let fmt = match kind {
-                NoteKind::Footnote => doc.settings.footnote_format,
-                NoteKind::Endnote => doc.settings.endnote_format,
-            };
-            cx.env.fields.note_mark(id, fmt)
-        } else {
-            custom.into()
-        };
-        let mut sup = (**rc).clone();
-        sup.vert_align = wordcraft_doc::props::VertAlign::Superscript;
-        self.b.shape_atomic(&num, slot.start, slot.end, &Arc::new(sup));
+        let num = note_mark(cx.env.doc, cx.env.fields, (kind, id, custom));
+        self.b.shape_atomic(&num, slot.start, slot.end, &Arc::new(note_mark_format(rc)));
         self.notes.push((self.b.clusters.len().saturating_sub(1), id));
     }
 
@@ -550,10 +528,7 @@ impl<'a> Shaped<'a> {
 
     fn ruby(&mut self, cx: &Cx, o: &InlineObject, slot: Slot, (rc, props): (&Arc<ResolvedChar>, &CharProps)) {
         let InlineObject::Ruby { base, ruby, align, size, raise, props: ruby_props, .. } = o else { return };
-        let mut rr = (*cx.res.char(&props.clone().overlaid(ruby_props))).clone();
-        let size = if size.is_finite() { size.clamp(1.0, 1584.0) } else { rc.size * 0.5 };
-        (rr.size, rr.size_cs, rr.position) = (size, size, 0.0);
-        rr.vert_align = wordcraft_doc::props::VertAlign::Baseline;
+        let rr = ruby_format((*cx.res.char(&props.clone().overlaid(ruby_props))).clone(), rc, *size);
         let raise = if raise.is_finite() { raise.clamp(0.0, 1584.0) } else { rc.size };
         if let Some(r) = self.b.ruby(base, ruby, *align, raise, (slot.start, slot.end), (rc, &Arc::new(rr))) {
             self.rubies.push(r);

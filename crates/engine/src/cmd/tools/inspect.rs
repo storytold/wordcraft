@@ -1,7 +1,7 @@
 use super::{Block, CmdError, CmdResult, Document, InlineObject, Paragraph, Pos, Session, StoryRef, Value, json};
 
 pub(super) fn accessibility(s: &mut Session, _: &Value) -> CmdResult {
-    let issues = crate::cmd::accessibility::check_shown(&s.doc, s.view.numeral.resolve(crate::locale::system_locale()));
+    let issues = crate::cmd::accessibility::check_shown(&s.doc, s.accessibility_shown());
     Ok(json!({"ok": issues.is_empty(), "issues": issues}))
 }
 

@@ -1049,42 +1049,12 @@ fn times_new_roman_covers(c: char) -> bool {
     )
 }
 
-/// Lay out an `EQ \o` field (ECMA-376 Part 1 §17.16.5.20): its arguments drawn on top of one
-/// another, as one cluster. An enclosure symbol among them (○ □ △ ◇, see
-/// [`wordcraft_doc::eq::EncloseShape`]) is drawn as a shape around the text rather than as a
-/// glyph, so it never depends on the font: "shrink text" scales the text to fit inside a shape
-/// one em high, "enlarge symbol" grows the shape around text at its own size.
-pub(super) fn overstrike(
-    b: &mut Builder,
-    o: &wordcraft_doc::eq::Overstrike,
-    instr: &str,
-    start: usize,
-    end: usize,
-    rc: &Arc<ResolvedChar>,
-    enclosures: &mut Vec<(usize, Enclosed)>,
-) {
-    use wordcraft_doc::eq::{EncloseShape, EncloseStyle, Enclosure};
-    use wordcraft_doc::para::ShapeKind;
-    let shapes: Vec<EncloseShape> = o.args.iter().filter_map(|a| EncloseShape::from_symbol(a)).collect();
-    let texts: Vec<&str> = o.args.iter().filter(|a| !a.is_empty() && EncloseShape::from_symbol(a).is_none()).map(String::as_str).collect();
-    let Some(shape) = shapes.first().copied() else {
-        b.shape_overstruck(&texts, (start, end), rc, o.align, (0.0, 0.0));
-        return;
-    };
-    let style = Enclosure::parse(instr).map(|e| e.style).unwrap_or_default();
-    let s = rc.size.clamp(1.0, 1638.0);
-    // The widest text at the run's own size.
-    let (c0, g0, s0) = (b.clusters.len(), b.glyphs.len(), b.shown.len());
-    for t in &texts {
-        b.shape_atomic(t, start, end, rc);
-    }
-    let w0 = b.clusters.get(c0..).map(|cs| cs.iter().map(|c| c.adv).fold(0.0f32, f32::max)).unwrap_or(0.0).max(0.0);
-    b.clusters.truncate(c0);
-    b.glyphs.truncate(g0);
-    b.shown.truncate(s0);
-    // The shape's box (`bw` × `bh`, centred `cy` above the baseline) and the text's size.
-    let cy = s * 0.34;
-    let (bw, bh, size) = match style {
+/// The box of an `EQ \o` enclosure `shape` drawn `style` around text of size `s` whose widest
+/// text is `w0` wide at that size, and the size the text is drawn at in it: (width, height,
+/// size). "Shrink text" fits the text inside a shape one em high; "enlarge symbol" keeps its size.
+pub(super) fn enclosed_text_size(shape: wordcraft_doc::eq::EncloseShape, style: wordcraft_doc::eq::EncloseStyle, s: f32, w0: f32) -> (f32, f32, f32) {
+    use wordcraft_doc::eq::{EncloseShape, EncloseStyle};
+    match style {
         EncloseStyle::Shrink => {
             // Room for the text inside each shape: (height, width) as fractions of the box.
             let (fh, fw) = match shape {
@@ -1110,16 +1080,58 @@ pub(super) fn overstrike(
             let bh = s * kh;
             (bh.max(w0 * kw), bh, s)
         }
+    }
+}
+
+/// The formatting of the text of an `EQ \o` enclosure, in a run formatted `rc`: at `size`
+/// ([`enclosed_text_size`]).
+pub(super) fn enclosed_text_format(rc: &ResolvedChar, size: f32) -> ResolvedChar {
+    let mut r = rc.clone();
+    if (size - rc.size).abs() > 0.01 {
+        r.size = size;
+    }
+    r
+}
+
+/// Lay out an `EQ \o` field (ECMA-376 Part 1 §17.16.5.20): its arguments drawn on top of one
+/// another, as one cluster. An enclosure symbol among them (○ □ △ ◇, see
+/// [`wordcraft_doc::eq::EncloseShape`]) is drawn as a shape around the text rather than as a
+/// glyph, so it never depends on the font: "shrink text" scales the text to fit inside a shape
+/// one em high, "enlarge symbol" grows the shape around text at its own size.
+pub(super) fn overstrike(
+    b: &mut Builder,
+    o: &wordcraft_doc::eq::Overstrike,
+    instr: &str,
+    start: usize,
+    end: usize,
+    rc: &Arc<ResolvedChar>,
+    enclosures: &mut Vec<(usize, Enclosed)>,
+) {
+    use wordcraft_doc::eq::{EncloseShape, Enclosure};
+    use wordcraft_doc::para::ShapeKind;
+    let shapes: Vec<EncloseShape> = o.args.iter().filter_map(|a| EncloseShape::from_symbol(a)).collect();
+    let texts: Vec<&str> = o.args.iter().filter(|a| !a.is_empty() && EncloseShape::from_symbol(a).is_none()).map(String::as_str).collect();
+    let Some(shape) = shapes.first().copied() else {
+        b.shape_overstruck(&texts, (start, end), rc, o.align, (0.0, 0.0));
+        return;
     };
+    let style = Enclosure::parse(instr).map(|e| e.style).unwrap_or_default();
+    let s = rc.size.clamp(1.0, 1638.0);
+    // The widest text at the run's own size.
+    let (c0, g0, s0) = (b.clusters.len(), b.glyphs.len(), b.shown.len());
+    for t in &texts {
+        b.shape_atomic(t, start, end, rc);
+    }
+    let w0 = b.clusters.get(c0..).map(|cs| cs.iter().map(|c| c.adv).fold(0.0f32, f32::max)).unwrap_or(0.0).max(0.0);
+    b.clusters.truncate(c0);
+    b.glyphs.truncate(g0);
+    b.shown.truncate(s0);
+    // The shape's box (`bw` × `bh`, centred `cy` above the baseline) and the text's size.
+    let cy = s * 0.34;
+    let (bw, bh, size) = enclosed_text_size(shape, style, s, w0);
     // A triangle's middle is low; the text sits there.
     let ty = if shape == EncloseShape::Triangle { cy - bh * 0.13 } else { cy };
-    let trc = if (size - rc.size).abs() > 0.01 {
-        let mut r = (**rc).clone();
-        r.size = size;
-        Arc::new(r)
-    } else {
-        rc.clone()
-    };
+    let trc = if (size - rc.size).abs() > 0.01 { Arc::new(enclosed_text_format(rc, size)) } else { rc.clone() };
     let pad = s * 0.05;
     let Some(k) = b.shape_overstruck(&texts, (start, end), &trc, o.align, (bw + 2.0 * pad, ty - size * 0.34)) else { return };
     let adv = b.clusters.get(k).map(|c| c.adv).unwrap_or(bw);

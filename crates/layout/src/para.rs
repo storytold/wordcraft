@@ -23,11 +23,12 @@ mod grid;
 mod justify;
 mod lines;
 mod model;
+mod object_text;
 mod paragraph;
 mod proof;
 mod tabs;
 
-pub use bidi::{bidi_levels, visual_order};
+pub use bidi::{bidi_levels, isolate_levels, visual_order};
 #[cfg(test)]
 pub(crate) use builder::is_times_twin;
 pub(crate) use builder::{cluster_face, draws_all, left_out};
@@ -46,6 +47,7 @@ pub(crate) use lines::{block_spans, takes_room};
 pub use model::{
     CellText, ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, Line, LineEnd, PARA_MARK_WIDTH, ParaEnv, RubyLayout, StyleRun, SymbolRun, VisCl,
 };
+pub use object_text::{ObjectEnv, object_texts};
 #[cfg(test)]
 pub(crate) use paragraph::glue_objects;
 #[cfg(test)]
