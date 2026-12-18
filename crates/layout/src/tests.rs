@@ -4180,6 +4180,63 @@ fn a_vertical_merge_keeps_center_bottom_and_turned_text_in_first_page_body() {
     }
 }
 
+/// #11328: next to a drawing, a fitting row whose own merge's content overflows the band moves on
+/// (`defer_merge`). An earlier merge spanning that row must stop its `merge_room` before it so its
+/// bottom/center-aligned text stays inside the rows actually placed in the band.
+#[test]
+fn an_earlier_merge_stops_at_a_fitting_row_whose_merge_overflows_a_drawing_band() {
+    crate::test_fonts();
+    use wordcraft_doc::para::Wrap;
+    use wordcraft_doc::props::{HeightRule, VAlign, VMerge};
+    for valign in [VAlign::Center, VAlign::Bottom] {
+        let mut d = Document::from_text("before");
+        let f = wordcraft_doc::para::Float { wrap: Wrap::TopAndBottom, ..page_float(72.0, 170.0) };
+        d.insert_object(&Pos::body(0, 0), rect_shape(468.0, 50.0, f), &Default::default()).unwrap();
+
+        let mut t = Table::new(4, 3, 468.0);
+        for (i, row) in t.rows.iter_mut().enumerate() {
+            row.props.height = Some(30.0);
+            row.props.height_rule = HeightRule::Exact;
+            row.cells[2].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(&format!("r{i}"), Default::default()))];
+        }
+        t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+        t.rows[0].cells[0].props.valign = Some(valign);
+        t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("EARLIER", Default::default()))];
+        t.rows[1].cells[0].props.vmerge = VMerge::Continue;
+
+        t.rows[1].cells[1].props.vmerge = VMerge::Restart;
+        t.rows[1].cells[1].props.valign = Some(VAlign::Top);
+        t.rows[1].cells[1].blocks =
+            (1..=5).map(|k| wordcraft_doc::para_block(Paragraph::with_text(&format!("line {k}"), Default::default()))).collect();
+        t.rows[2].cells[1].props.vmerge = VMerge::Continue;
+        t.rows[3].cells[1].props.vmerge = VMerge::Continue;
+
+        d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let page = &l.pages[0];
+        let restart_rect = page
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Placed::Cell { rect, row: 0, cell: 0, covered: false, .. } => Some(*rect),
+                _ => None,
+            })
+            .unwrap();
+        // Row 1 moved past the drawing, so row 0's merge fragment closed at row 0's bottom.
+        assert!((restart_rect.h - 30.0).abs() < 1.0, "{valign:?}: expected row 0 fragment height ~30, got {restart_rect:?}");
+        let Placed::Lines { para, l1, y: top, .. } =
+            page.items.iter().find(|item| matches!(item, Placed::Lines { path, .. } if path.0 == [1, 0, 0, 0])).unwrap()
+        else {
+            panic!("{valign:?}: expected lines for EARLIER");
+        };
+        let bottom = para.lines[*l1 - 1].top + para.lines[*l1 - 1].height;
+        assert!(
+            *top >= restart_rect.y - 0.01 && bottom <= restart_rect.bottom() + 0.01,
+            "{valign:?}: text {top}..{bottom} outside closed merge rect {restart_rect:?}"
+        );
+    }
+}
+
 /// #8526: adjusting only the restart row's merged cells keeps multi-page grouped merges aligned
 /// inside the page where each restart row lands, without disturbing adjacent non-merged cells.
 #[test]
