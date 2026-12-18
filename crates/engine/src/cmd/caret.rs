@@ -94,10 +94,11 @@ fn heading(s: &mut Session, next: bool) -> CmdResult {
         wordcraft_layout::outline::hidden(&levels, &s.view.outline.view())
     });
     let is_heading = |path: &Path| {
-        if let Some(hidden) = &hidden_in_outline {
-            if path.0.len() != 1 || path.0.first().is_none_or(|block| hidden.get(*block as usize).copied().unwrap_or(true)) {
-                return false;
-            }
+        if hidden_in_outline.as_ref().is_some_and(|hidden| match path.0.as_slice() {
+            [block] => hidden.get(*block as usize) != Some(&false),
+            _ => true,
+        }) {
+            return false;
         }
         s.doc.para(StoryRef::Body, path).is_some_and(|para| {
             let props = s.doc.styles.resolve_para(&para.props);
@@ -817,10 +818,16 @@ mod heading_tests {
         }
         assert!(s.run("view.outline", &Value::Null).is_ok());
         s.sel = Selection::caret(Pos::body(0, 0));
-        assert!(s.run("outline.collapse", &Value::Null).is_ok());
-        assert!(s.run("caret.nextHeading", &Value::Null).is_ok());
-        assert_eq!(s.sel.focus, Pos::body(4, 0), "Next skips the collapsed heading and lands on the next shown heading");
-        assert!(s.run("caret.previousHeading", &Value::Null).is_ok());
-        assert_eq!(s.sel.focus, Pos::body(0, 0), "Previous skips the collapsed heading and lands on the previous shown heading");
+        // Outline collapses the deepest open subheading before collapsing its parent.
+        s.run("outline.collapse", &Value::Null).expect("collapse child heading");
+        s.run("outline.collapse", &Value::Null).expect("collapse parent heading");
+        let outline = s.view.outline.view();
+        assert!(outline.collapsed.contains(&0), "the parent hides its child heading");
+        for (command, block) in [("caret.nextHeading", 4), ("caret.previousHeading", 0)] {
+            let result = s.run(command, &Value::Null).expect("run heading navigation");
+            assert_eq!(s.sel.focus, Pos::body(block, 0), "{command} skips the hidden heading");
+            assert_eq!(result["focus"], crate::cmd::pos_json(&s.sel.focus), "{command} reports the settled caret");
+            assert_eq!(s.view.outline.view(), outline, "{command} preserves collapse state");
+        }
     }
 }
