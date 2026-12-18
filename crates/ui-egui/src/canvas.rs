@@ -632,14 +632,6 @@ fn command_scroll_delta(viewport_height: f32, steps: i32) -> f64 {
     f64::from(steps) * f64::from(height * 0.8)
 }
 
-fn should_apply_incoming_scroll(command_pending: bool) -> bool {
-    !command_pending
-}
-
-fn should_forward_scroll(scrolled: bool, command_steps: i32) -> bool {
-    scrolled || command_steps != 0
-}
-
 /// The selection's rects by page, in page points, from the layout `layout` is of (the preview's while one shows).
 fn selection_page_rects(app: &mut WordApp, layout: &DocLayout) -> Vec<(usize, wordcraft_geom::Rect)> {
     if let Some(sel) = preview_sel(app) {
@@ -910,7 +902,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     // Scrolling the partner window did (Synchronous Scrolling, #322), in screen points at this zoom.
     let scale = state.zoom * f64::from(PX_PER_PT);
     let steps = std::mem::take(&mut app.canvas.pending_scroll);
-    if should_apply_incoming_scroll(steps == 0) {
+    if steps == 0 {
         let synced = f64::from(std::mem::take(&mut app.canvas.sync_in)) * scale;
         state.offset.1 += synced;
     } else if app.canvas.sync_in != 0.0 {
@@ -1118,7 +1110,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     }
     // The partner window follows this window's own scrolling, not a zoom's.
     let zoomed = (state.zoom - before.0).abs() > 1e-9 || state.fit != before.1;
-    if !zoomed && scale > 0.0 && should_forward_scroll(out.scrolled, steps) {
+    if !zoomed && scale > 0.0 && (out.scrolled || steps != 0) {
         app.canvas.sync_out += (moved_by_user / scale) as f32;
     }
     // A zoom the framework made (wheel, pinch) goes to the session; a fit shows its own zoom.
