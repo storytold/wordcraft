@@ -377,6 +377,20 @@ fn step(s: &mut Session, v: &Value, up: bool) -> CmdResult {
     // edit, so both the preflight and every shift reuse the same result, including misses.
     let styles = HeadingStyles::new(s, up, &headings);
     check_step_formatting(s, &headings, up, &styles)?;
+    // #10131 review: shifting a section writes every heading's paragraph properties, so a
+    // heading inside a content-locked control must refuse the whole command before any write.
+    let edits: Vec<(Pos, Pos)> = headings
+        .iter()
+        .filter_map(|(p, _)| {
+            s.doc.para(StoryRef::Body, p).map(|para| {
+                (
+                    Pos { story: StoryRef::Body, path: p.clone(), off: 0 },
+                    Pos { story: StoryRef::Body, path: p.clone(), off: para.len() },
+                )
+            })
+        })
+        .collect();
+    crate::cmd::controls::check_edits(s, StoryRef::Body, edits.iter().map(owned_pair))?;
     // Numbering definitions do not change during the edit: build the lookup once per section
     // change instead of rehashing every list for every heading.
     let numbering_snapshot = (*s.doc.numbering).clone();
@@ -393,6 +407,11 @@ fn step(s: &mut Session, v: &Value, up: bool) -> CmdResult {
     }
     set_section_caret(s, path.clone());
     Ok(json!({"path": path.0, "level": level(s, &path).unwrap_or(l), "changed": changed}))
+}
+
+/// (&Pos, &Pos) from owned pairs, for the batch control-lock preflight.
+fn owned_pair((a, b): &(Pos, Pos)) -> (&Pos, &Pos) {
+    (a, b)
 }
 
 /// The document range a section covers: its heading through the paragraph before the next

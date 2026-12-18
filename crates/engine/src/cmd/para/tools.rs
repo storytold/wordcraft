@@ -208,12 +208,15 @@ fn live_leading_spaces(para: &wordcraft_doc::Paragraph) -> Vec<usize> {
 /// `para.trimLeadingSpaces`: delete the spaces at the start of each selected paragraph.
 pub(super) fn trim_leading(s: &mut Session, v: &Value) -> CmdResult {
     scope_all(s, v)?;
-    let (story, paths) = targets(s)?;
-    check_target_edits(s, story, &paths)?;
-    for path in paths {
-        let Some(para) = s.doc.para(story, &path) else { continue };
+    // #10131 review: Select All Instances stores its targets in `column.segments`; honour
+    // them so every instance is processed, not only the first live selection.
+    if s.column.as_ref().is_some_and(|c| c.table_paragraphs) {
+        return Err(CmdError::Failed("this command does not support a Select All Tables selection; use scope all".into()));
+    }
+    for pos in crate::cmd::selected_positions(s) {
+        let Some(para) = s.doc.para(pos.story, &pos.path) else { continue };
         let n = leading_spaces(para);
-        apply_deletions(s, story, &path, vec![(0, n)])?;
+        apply_deletions(s, pos.story, &pos.path, vec![(0, n)])?;
     }
     sel_result(s)
 }
@@ -223,10 +226,13 @@ pub(super) fn trim_leading(s: &mut Session, v: &Value) -> CmdResult {
 /// Leading spaces stay (that is `para.trimLeadingSpaces`).
 pub(super) fn remove_extra_spaces(s: &mut Session, v: &Value) -> CmdResult {
     scope_all(s, v)?;
-    let (story, paths) = targets(s)?;
-    check_target_edits(s, story, &paths)?;
-    for path in paths {
-        let Some(para) = s.doc.para(story, &path) else { continue };
+    // #10131 review: Select All Instances stores its targets in `column.segments`; honour
+    // them so every instance is processed, not only the first live selection.
+    if s.column.as_ref().is_some_and(|c| c.table_paragraphs) {
+        return Err(CmdError::Failed("this command does not support a Select All Tables selection; use scope all".into()));
+    }
+    for pos in crate::cmd::selected_positions(s) {
+        let Some(para) = s.doc.para(pos.story, &pos.path) else { continue };
         // Runs of live spaces (deleted characters are skipped, as if absent). A run at the
         // paragraph's start stays; a run inside the text collapses to its last space, and one
         // that reaches the paragraph's end to its first.
@@ -247,7 +253,7 @@ pub(super) fn remove_extra_spaces(s: &mut Session, v: &Value) -> CmdResult {
         if !leading && run.len() > 1 {
             runs.extend(run[1..].iter().map(|&a| (a, a + 1)));
         }
-        apply_deletions(s, story, &path, runs)?;
+        apply_deletions(s, pos.story, &pos.path, runs)?;
     }
     sel_result(s)
 }

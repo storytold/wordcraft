@@ -1,0 +1,434 @@
+warning: unused workspace dependency `aes`
+   --> Cargo.toml:122:1
+    |
+122 | aes = "0.9"
+    | ^^^
+    |
+    = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `aes`
+warning: unused workspace dependency `hmac`
+   --> Cargo.toml:125:1
+    |
+125 | hmac = "0.13"
+    | ^^^^
+    |
+help: consider removing the workspace dependency `hmac`
+warning: unused workspace dependency `miniz_oxide`
+   --> Cargo.toml:113:1
+    |
+113 | miniz_oxide = "0.9"
+    | ^^^^^^^^^^^
+    |
+help: consider removing the workspace dependency `miniz_oxide`
+warning: unused workspace dependency `sha1`
+   --> Cargo.toml:123:1
+    |
+123 | sha1 = "0.11"
+    | ^^^^
+    |
+help: consider removing the workspace dependency `sha1`
+warning: unused workspace dependency `sha2`
+   --> Cargo.toml:124:1
+    |
+124 | sha2 = "0.11"
+    | ^^^^
+    |
+help: consider removing the workspace dependency `sha2`
+warning: unused field `rust-version` in `workspace.package`
+  --> Cargo.toml:19:1
+   |
+19 | rust-version = "1.95"
+   | ^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.rust-version`
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:20:1
+   |
+20 | repository = "https://github.com/storytold/wordcraft"
+   | ^^^^^^^^^^
+   |
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 7 warnings
+warning: patch `egui_demo_lib v0.37.0 (D:\work\wordcraft\_deps\src\egui\crates\egui_demo_lib)` was not used in the crate graph
+warning: patch `egui_inspection v0.37.0 (D:\work\wordcraft\_deps\src\egui\crates\egui_inspection)` was not used in the crate graph
+warning: patch `egui_system_font_provider v0.37.0 (D:\work\wordcraft\_deps\src\egui\crates\egui_system_font_provider)` was not used in the crate graph
+warning: patch `hayro v0.7.1 (D:\work\wordcraft\_deps\src\craft-libs\vendor\hayro)` was not used in the crate graph
+help: Check that the patched package version and available features are compatible
+      with the dependency requirements. If the patch has a different version from
+      what is locked in the Cargo.lock file, run `cargo update` to use the new
+      version. This may also occur with an optional dependency that is not enabled.
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.26
+   Compiling serde_core v1.0.229
+   Compiling serde v1.0.229
+   Compiling cfg-if v1.0.5
+   Compiling thiserror v2.0.21
+   Compiling simd-adler32 v0.3.10
+   Compiling windows-link v0.2.1
+   Compiling adler2 v2.0.1
+   Compiling memchr v2.8.3
+   Compiling autocfg v1.5.1
+   Compiling crc32fast v1.5.2
+   Compiling zlib-rs v0.6.8
+   Compiling log v0.4.34
+   Compiling bitflags v2.13.2
+   Compiling either v1.19.0
+   Compiling stable_deref_trait v1.2.1
+   Compiling itoa v1.0.18
+   Compiling foldhash v0.2.0
+   Compiling typenum v1.20.1
+   Compiling zerocopy v0.8.61
+   Compiling zune-core v0.5.3
+   Compiling miniz_oxide v0.9.1
+   Compiling miniz_oxide v0.8.9
+   Compiling quick-xml v0.41.0
+   Compiling fdeflate v0.3.7
+   Compiling quick-error v2.0.1
+   Compiling weezl v0.1.12
+   Compiling arrayvec v0.7.8
+   Compiling zmij v1.0.23
+   Compiling num-traits v0.2.19
+   Compiling hashbrown v0.17.1
+   Compiling serde_json v1.0.154
+   Compiling zune-jpeg v0.5.15
+   Compiling equivalent v1.0.2
+   Compiling color_quant v1.1.0
+   Compiling fax v0.2.7
+   Compiling byteorder-lite v0.1.0
+   Compiling polycool v0.4.0
+   Compiling base64 v0.23.1
+   Compiling windows-sys v0.61.2
+   Compiling crossbeam-utils v0.8.23
+   Compiling pxfm v0.1.30
+   Compiling writeable v0.6.4
+   Compiling unicode-segmentation v1.13.3
+   Compiling flate2 v1.1.10
+   Compiling gif v0.14.2
+   Compiling once_cell v1.21.4
+   Compiling image-webp v0.2.4
+   Compiling indexmap v2.14.2
+   Compiling hybrid-array v0.4.15
+   Compiling alloc-no-stdlib v3.0.0
+   Compiling rustversion v1.0.23
+   Compiling crossbeam-epoch v0.9.21
+   Compiling getrandom v0.4.3
+   Compiling syn v3.0.6
+   Compiling syn v2.0.119
+   Compiling crossbeam-deque v0.8.8
+   Compiling png v0.18.1
+   Compiling rayon-core v1.13.0
+   Compiling alloc-stdlib v0.3.0
+   Compiling roxmltree v0.21.2
+   Compiling litemap v0.8.3
+   Compiling chrono v0.4.45
+   Compiling crypto-common v0.2.2
+   Compiling multiversion_no_op v1.0.0
+   Compiling brotli-decompressor v6.3.1
+   Compiling cmov v0.5.4
+   Compiling zeroize v1.9.1
+   Compiling simdutf8 v0.1.5
+   Compiling moxcms v0.8.1
+   Compiling scopeguard v1.2.0
+   Compiling target-features v0.1.6
+   Compiling typed-path v0.13.0
+   Compiling core_detect v1.0.0
+   Compiling ctutils v0.4.7
+   Compiling block-buffer v0.12.1
+   Compiling windows-strings v0.5.1
+   Compiling windows-result v0.4.1
+   Compiling fearless_simd v0.4.1
+   Compiling craft-codepage v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\codepage)
+   Compiling const-oid v0.10.2
+   Compiling synstructure v0.14.0
+   Compiling version_check v0.9.5
+   Compiling unicode-bidi v0.3.18
+   Compiling digest v0.11.3
+   Compiling cpufeatures v0.3.1
+   Compiling inout v0.2.2
+   Compiling zune-inflate v0.2.54
+   Compiling zip v9.1.0
+   Compiling libm v0.2.16
+   Compiling lebe v0.5.3
+   Compiling generic-array v0.14.7
+   Compiling rayon v1.12.0
+   Compiling getrandom v0.3.4
+   Compiling encoding_rs v0.8.42
+   Compiling bit_field v0.10.4
+   Compiling cipher v0.5.2
+   Compiling zune-jpegxl v0.5.2
+   Compiling windows_x86_64_gnu v0.52.6
+   Compiling winnow v1.0.4
+   Compiling find-msvc-tools v0.1.14
+   Compiling cpubits v0.1.1
+   Compiling bytes v1.12.1
+   Compiling shlex v2.0.1
+   Compiling jpeg-encoder v0.7.1
+   Compiling aes v0.9.3
+   Compiling toml_parser v1.1.7+spec-1.1.0
+   Compiling sha1 v0.11.0
+   Compiling cc v1.6.0
+   Compiling sha2 v0.11.1
+   Compiling hmac v0.13.0
+   Compiling serde_spanned v1.1.3
+   Compiling craft-dds v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\dds)
+   Compiling toml_datetime v1.1.3+spec-1.1.0
+   Compiling hayro-jpeg2000 v0.3.5
+   Compiling alloc-no-stdlib v2.0.4
+   Compiling linebender_resource_handle v0.1.1
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling alloc-stdlib v0.2.4
+   Compiling toml v1.1.8+spec-1.1.0
+   Compiling craft-cfb v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\cfb)
+   Compiling icu_locale_fallback_data v2.3.0
+   Compiling core_maths v0.1.1
+   Compiling digest v0.10.7
+   Compiling brotli-decompressor v5.0.3
+   Compiling windows-targets v0.52.6
+   Compiling windows-registry v0.6.1
+   Compiling windows-threading v0.2.1
+   Compiling icu_normalizer_data v2.3.0
+   Compiling utf8_iter v1.0.4
+   Compiling icu_properties_data v2.3.0
+   Compiling windows-sys v0.59.0
+   Compiling chardetng v1.0.0
+   Compiling brotli v9.1.6
+   Compiling rustls-pki-types v1.15.1
+   Compiling euclid v0.22.14
+   Compiling wuff v0.2.9
+   Compiling getrandom v0.2.17
+   Compiling untrusted v0.9.0
+   Compiling io-lifetimes v2.0.4
+   Compiling httparse v1.10.1
+   Compiling tinyvec v1.13.3
+   Compiling cpufeatures v0.2.17
+   Compiling io-lifetimes v3.0.1
+   Compiling craft-proof v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\proof)
+   Compiling wordcraft-fonts v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\fonts)
+   Compiling unicode-normalization v0.1.26
+   Compiling guillotiere v0.7.0
+   Compiling craft-mime v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\mime)
+   Compiling craft-sheet v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\sheet)
+   Compiling write16 v1.0.0
+   Compiling strict-num v0.1.1
+   Compiling unicode-script v0.5.8
+   Compiling utf16_iter v1.0.5
+   Compiling ryu v1.0.23
+   Compiling rustls v0.23.46
+   Compiling rustc-hash v2.1.3
+   Compiling io-extras v0.19.0
+   Compiling arrayref v0.3.9
+   Compiling http v1.5.0
+warning: craft-proof@0.1.0: CRAFT_I18N_DIR is unset: craft-proof embeds no Language data (English spelling falls back to system Hunspell or the built-in Moby word list; no hyphenation)
+   Compiling pdf-writer v0.15.0
+   Compiling crossbeam-channel v0.5.17
+   Compiling float-cmp v0.9.0
+   Compiling toml_edit v0.25.15+spec-1.1.0
+   Compiling siphasher v1.0.4
+   Compiling ring v0.17.14
+   Compiling unicode-linebreak v0.1.5
+   Compiling parlance v0.1.1
+   Compiling base64 v0.22.1
+   Compiling bumpalo v3.20.3
+   Compiling xmp-writer v0.3.3
+   Compiling sys-locale v0.3.2
+   Compiling imagesize v0.14.0
+   Compiling subtle v2.6.1
+   Compiling cap-primitives v4.0.3
+   Compiling memmap2 v0.9.11
+   Compiling ureq-proto v0.6.5
+   Compiling craft-i18n v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\i18n)
+   Compiling ordered-channel v1.2.0
+   Compiling fs-set-times v0.20.3
+   Compiling winx v0.36.4
+   Compiling proc-macro-crate v3.5.0
+   Compiling sha1 v0.10.7
+   Compiling serde_derive v1.0.229
+   Compiling thiserror-impl v2.0.21
+   Compiling bytemuck_derive v1.12.1
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.4
+   Compiling displaydoc v0.2.7
+   Compiling zerovec-derive v0.11.7
+   Compiling webpki-roots v1.0.11
+   Compiling md-5 v0.10.6
+   Compiling md4 v0.11.0
+   Compiling winapi-util v0.1.11
+   Compiling aho-corasick v1.1.5
+   Compiling thread_local v1.1.10
+   Compiling filetime v0.2.29
+   Compiling regex-syntax v0.8.11
+   Compiling maybe-owned v0.3.4
+   Compiling web-time v1.1.0
+   Compiling percent-encoding v2.3.2
+   Compiling ambient-authority v0.0.2
+   Compiling utf8-zero v0.8.1
+   Compiling ipnet v2.12.2
+   Compiling tar v0.4.46
+   Compiling craft-atomic v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\atomic)
+   Compiling sha2 v0.10.9
+   Compiling ruzstd v0.9.1
+   Compiling craft-tracked v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\tracked)
+   Compiling regex-automata v0.4.18
+   Compiling calendrical_calculations v0.2.4
+   Compiling zerofrom v0.1.8
+   Compiling bytemuck v1.25.2
+   Compiling yoke v0.8.4
+   Compiling qoi v0.4.1
+   Compiling font-types v0.12.7
+   Compiling font-types v0.11.3
+   Compiling color v0.3.3
+   Compiling tiny-skia-path v0.12.0
+   Compiling zerocopy-derive v0.8.61
+   Compiling cobs v0.3.0
+   Compiling craft-zip v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\zip)
+   Compiling multiversion-macros v0.8.1
+   Compiling windows-implement v0.60.2
+   Compiling windows-interface v0.59.3
+   Compiling craft-jpeg v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\jpeg)
+   Compiling read-fonts v0.41.0
+   Compiling read-fonts v0.44.0
+   Compiling read-fonts v0.39.2
+   Compiling read-fonts v0.43.3
+   Compiling craft-ui-macros v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\ui-macros)
+   Compiling craft-xls v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\xls)
+   Compiling regex v1.13.1
+   Compiling smallvec v1.16.2
+   Compiling kurbo v0.13.1
+   Compiling zerovec v0.11.9
+   Compiling craft-xml v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\xml)
+   Compiling postcard v1.1.3
+   Compiling fixed_decimal v0.7.3
+   Compiling tinystr v0.8.4
+   Compiling zerotrie v0.2.5
+   Compiling icu_locale_core v2.3.0
+   Compiling craft-math v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\math)
+   Compiling potential_utf v0.1.6
+   Compiling craft-offcrypto v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\offcrypto)
+   Compiling icu_collections v2.3.0
+   Compiling read-fonts v0.46.0
+   Compiling peniko v0.6.1
+   Compiling craft-drawingml v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\drawingml)
+   Compiling craft-opc v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\opc)
+   Compiling icu_provider v2.3.1
+   Compiling icu_pattern v0.5.1
+   Compiling craft-wordmodel v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\wordmodel)
+   Compiling windows-core v0.62.2
+   Compiling icu_calendar v2.3.0
+   Compiling windows-future v0.3.2
+   Compiling windows-collections v0.3.2
+   Compiling windows-numerics v0.3.1
+   Compiling skrifa v0.47.0
+   Compiling windows v0.62.2
+   Compiling write-fonts v0.48.1
+   Compiling skrifa v0.42.1
+   Compiling icu_time v2.3.0
+   Compiling icu_locale_fallback v2.3.0
+   Compiling multiversion v0.8.1
+   Compiling icu_decimal v2.3.0
+   Compiling icu_plurals v2.3.0
+   Compiling icu_provider_adapters v2.3.0
+   Compiling skrifa v0.44.0
+   Compiling icu_provider_blob v2.3.0
+   Compiling icu_datetime v2.3.0
+   Compiling icu_properties v2.3.0
+   Compiling rustls-webpki v0.103.16
+   Compiling icu_normalizer v2.3.0
+   Compiling vello_common v0.2.0
+   Compiling fontique v0.11.1
+   Compiling craft-font-os-windows v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\font-os-windows)
+   Compiling subsetter v0.2.6
+   Compiling glifo v0.3.0
+   Compiling harfrust v0.13.3
+   Compiling craft-docx v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\docx)
+   Compiling krilla v0.8.2 (D:\work\wordcraft\_deps\src\craft-libs\vendor\krilla)
+   Compiling vello_cpu v0.2.0
+   Compiling half v2.7.1
+   Compiling craft-xlsx v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\xlsx)
+   Compiling tiff v0.11.3
+   Compiling exr v1.74.3
+   Compiling harfrust v0.15.0
+   Compiling image v0.25.10
+   Compiling craft-tiff v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\tiff)
+   Compiling craft-font-catalog v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\font-catalog)
+   Compiling ureq v3.5.0
+   Compiling craft-metadata v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\metadata)
+   Compiling craft-pdf v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\pdf)
+   Compiling craft-metafile v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\metafile)
+   Compiling craft-image-codecs v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\image-codecs)
+   Compiling craft-flow v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\flow)
+   Compiling craft-html v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\html)
+   Compiling craft-odf v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\odf)
+   Compiling craft-markdown v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\markdown)
+   Compiling craft-latex v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\latex)
+   Compiling craft-rtf v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\rtf)
+   Compiling craft-doc-binary v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\doc-binary)
+   Compiling wordcraft-geom v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\geom)
+   Compiling craft-host v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\host)
+   Compiling craft-font-store v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\font-store)
+   Compiling wordcraft-doc v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\doc)
+   Compiling craft-ods v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\ods)
+   Compiling craft-keymap v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\keymap)
+   Compiling wordcraft-layout v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\layout)
+   Compiling wordcraft-docx v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\docx)
+   Compiling wordcraft-docbin v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\docbin)
+   Compiling wordcraft-formats v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\formats)
+   Compiling wordcraft-pdf v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\pdf)
+   Compiling wordcraft-render v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\render)
+   Compiling wordcraft-engine v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\engine)
+warning: unused variable: `a`
+  --> crates\engine\src\cmd\para\lists.rs:32:9
+   |
+32 |     let a = s.sel.ordered().0;
+   |         ^ help: if this is intentional, prefix it with an underscore: `_a`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates\engine\src\cmd\paste.rs:183:9
+    |
+183 |     let mut frag = match fmt {
+    |         ----^^^^
+    |         |
+    |         help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates\engine\src\cmd\paste.rs:739:5
+    |
+739 |     mut out_abstracts: Option<&mut BTreeMap<u32, u32>>,
+    |     ----^^^^^^^^^^^^^
+    |     |
+    |     help: remove this `mut`
+
+warning: unused variable: `column_mode_before`
+   --> crates\engine\src\session\run.rs:155:57
+    |
+155 |     fn run_command(&mut self, id: &str, params: &Value, column_mode_before: bool) -> Result<Value, CmdError> {
+    |                                                         ^^^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_column_mode_before`
+
+warning: function `check_fmt_unlocked` is never used
+  --> crates\engine\src\cmd\para.rs:33:15
+   |
+33 | pub(crate) fn check_fmt_unlocked(s: &Session, targets: &[Pos]) -> Result<(), CmdError> {
+   |               ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `fmt_directional` is never used
+   --> crates\engine\src\cmd\para\format.rs:253:4
+    |
+253 | fn fmt_directional(s: &mut Session, f: &dyn Fn(&mut ParaProps, bool)) -> CmdResult {
+    |    ^^^^^^^^^^^^^^^
+
+warning: function `preceding_heading_level` is never used
+   --> crates\engine\src\cmd\para\outline.rs:135:4
+    |
+135 | fn preceding_heading_level(s: &Session, story: wordcraft_doc::StoryRef, path: &wordcraft_doc::Path) -> u8 {
+    |    ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `wordcraft-engine` (lib) generated 7 warnings (run `cargo fix --lib -p wordcraft-engine` to apply 4 suggestions)
+    Finished `dev` profile [optimized + debuginfo] target(s) in 8m 32s

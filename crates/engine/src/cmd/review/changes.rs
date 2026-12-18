@@ -93,6 +93,15 @@ fn resolve_para(
         if sectioned {
             s.doc.remove_section_break(path.last());
         }
+        // #10131 review 4903013920: an empty paragraph inside a content-locked control can be
+        // taken by `remove_empty_para` before the table-boundary branch below. Preflight the
+        // whole paragraph, mark included, so a locked control cannot be edited that way.
+        if s.doc.para(story, path).is_some_and(|p| p.is_empty()) {
+            let end = s.doc.para(story, path).map_or(0, |p| p.len());
+            crate::cmd::controls::check_delete(s,
+                &Pos { story, path: path.clone(), off: 0 },
+                &Pos { story, path: path.clone(), off: end })?;
+        }
         if crate::cmd::remove_empty_para(s, story, path)? {
             return Ok(Some(0));
         }
@@ -464,6 +473,18 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
                     let end_off = s.doc.para(story, &previous).map_or(0, Paragraph::len);
                     end.path = previous;
                     *offset = end_off;
+                }
+            // A whole paragraph removed by the tracked change no longer exists (CodeRabbit on
+            // #10122). Endpoints that were on it belong to the end of the preceding paragraph,
+            // not to the table (or other follower) that shifts into its old path. A joined
+            // paragraph still exists, so its surviving prefix keeps the old clamping behavior.
+            } else if s.doc.para(story, path).is_none() && path.last() > 0 {
+                let prev = path.with_last(path.last() - 1);
+                if let Some(prev_para) = s.doc.para(story, &prev) {
+                    end.path = prev;
+                    *offset = prev_para.len();
+                } else {
+                    *offset = (*offset).min(prefix_len);
                 }
             } else {
                 *offset = (*offset).min(prefix_len);

@@ -2936,12 +2936,16 @@ impl Document {
                         frames.push((dep.clone(), deps_of(&dep, styles, used), 0));
                     } else if on_stack.contains(&dep) {
                         let d = index[&dep];
-                        let slot = low.get_mut(&node).unwrap();
-                        if d < *slot { *slot = d; }
+                        // #10131 review: no unwrap in production (the workspace denies clippy::unwrap_used).
+                        if let Some(slot) = low.get_mut(&node) {
+                            if d < *slot { *slot = d; }
+                        }
                     }
                     continue;
                 }
-                let (node, _, _) = frames.pop().unwrap();
+                // #10131 review: no unwrap in production.
+                let Some((node, _, _)) = frames.pop() else { continue };
+
                 if low[&node] == index[&node] {
                     let mut component = std::collections::BTreeSet::new();
                     while let Some(member) = stack.pop() {
@@ -2953,8 +2957,10 @@ impl Document {
                 }
                 if let Some(parent) = frames.last().map(|frame| frame.0.clone()) {
                     let child_low = low[&node];
-                    let slot = low.get_mut(&parent).unwrap();
-                    if child_low < *slot { *slot = child_low; }
+                    // #10131 review: no unwrap in production.
+                    if let Some(slot) = low.get_mut(&parent) {
+                        if child_low < *slot { *slot = child_low; }
+                    }
                 }
             }
         }
@@ -3848,7 +3854,10 @@ impl Document {
             let target = self.para_mut(pos.story, &pos.path)?;
             let tail = target.split_off(pos.off)?;
             let added = src.len();
-            let keep = target.props.clone();
+            // #10131 review: a one-block fragment pasted into an empty destination whose own
+            // properties are all default takes the source's paragraph properties, as the multi-block
+            // path's `keep_empty` branch does; a destination with its own style keeps it (#6157).
+            let keep = if is_dest_empty && target.props.is_empty() && destination_shading.is_none() { src.props.clone() } else { target.props.clone() };
             let sect = tail.section.clone();
             let mut src = src;
             src.section = None;

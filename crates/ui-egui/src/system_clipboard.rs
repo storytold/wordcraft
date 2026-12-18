@@ -173,6 +173,11 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     }
     let merge_bitmap = matches!(id, "edit.pasteMerge" | "edit.pasteNestedTable") && !explicit && !owned;
     if (ordinary || merge_bitmap) && o.get("text").is_none() && o.get("html").is_none() && !o.contains_key("rtf") {
+        // `insert.picture` doesn't leave an equation being edited the way the paste commands do
+        // (the caret sits at its start), so leave it first: the picture lands after it.
+        if app.session.math.is_some() {
+            let _ = app.run("equation.exit", serde_json::json!({}));
+        }
         return paste_picture::paste(app, true).map_or(PasteFill::Continue, PasteFill::Handled);
     }
     if ordinary {

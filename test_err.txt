@@ -1,0 +1,151 @@
+warning: unused workspace dependency `aes`
+   --> Cargo.toml:122:1
+    |
+122 | aes = "0.9"
+    | ^^^
+    |
+    = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `aes`
+warning: unused workspace dependency `hmac`
+   --> Cargo.toml:125:1
+    |
+125 | hmac = "0.13"
+    | ^^^^
+    |
+help: consider removing the workspace dependency `hmac`
+warning: unused workspace dependency `miniz_oxide`
+   --> Cargo.toml:113:1
+    |
+113 | miniz_oxide = "0.9"
+    | ^^^^^^^^^^^
+    |
+help: consider removing the workspace dependency `miniz_oxide`
+warning: unused workspace dependency `sha1`
+   --> Cargo.toml:123:1
+    |
+123 | sha1 = "0.11"
+    | ^^^^
+    |
+help: consider removing the workspace dependency `sha1`
+warning: unused workspace dependency `sha2`
+   --> Cargo.toml:124:1
+    |
+124 | sha2 = "0.11"
+    | ^^^^
+    |
+help: consider removing the workspace dependency `sha2`
+warning: unused field `rust-version` in `workspace.package`
+  --> Cargo.toml:19:1
+   |
+19 | rust-version = "1.95"
+   | ^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.rust-version`
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:20:1
+   |
+20 | repository = "https://github.com/storytold/wordcraft"
+   | ^^^^^^^^^^
+   |
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 7 warnings
+warning: patch `egui_demo_lib v0.37.0 (D:\work\wordcraft\_deps\src\egui\crates\egui_demo_lib)` was not used in the crate graph
+warning: patch `egui_inspection v0.37.0 (D:\work\wordcraft\_deps\src\egui\crates\egui_inspection)` was not used in the crate graph
+warning: patch `egui_system_font_provider v0.37.0 (D:\work\wordcraft\_deps\src\egui\crates\egui_system_font_provider)` was not used in the crate graph
+warning: patch `hayro v0.7.1 (D:\work\wordcraft\_deps\src\craft-libs\vendor\hayro)` was not used in the crate graph
+help: Check that the patched package version and available features are compatible
+      with the dependency requirements. If the patch has a different version from
+      what is locked in the Cargo.lock file, run `cargo update` to use the new
+      version. This may also occur with an optional dependency that is not enabled.
+   Compiling wordcraft-doc v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\doc)
+warning: craft-proof@0.1.0: CRAFT_I18N_DIR is unset: craft-proof embeds no Language data (English spelling falls back to system Hunspell or the built-in Moby word list; no hyphenation)
+   Compiling craft-xls v0.1.0 (D:\work\wordcraft\_deps\src\craft-libs\crates\xls)
+   Compiling fnv v1.0.7
+   Compiling uuid v1.27.0
+   Compiling cfb v0.15.0
+   Compiling wordcraft-layout v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\layout)
+   Compiling wordcraft-docx v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\docx)
+   Compiling wordcraft-docbin v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\docbin)
+   Compiling wordcraft-formats v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\formats)
+   Compiling wordcraft-render v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\render)
+   Compiling wordcraft-pdf v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\pdf)
+   Compiling wordcraft-engine v0.21.0 (D:\work\wordcraft\wc-split\wc-merge3\crates\engine)
+warning: cannot test inner items
+    --> crates\engine\src\cmd\review\tests.rs:2561:1
+     |
+2561 | #[test]
+     | ^^^^^^^
+     |
+     = note: `#[warn(unnameable_test_items)]` on by default
+
+warning: unused import: `Paragraph`
+   --> crates\engine\src\cmd.rs:960:36
+    |
+960 |     use wordcraft_doc::{CharProps, Paragraph, Revision, RevisionKind};
+    |                                    ^^^^^^^^^
+    |
+    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `a`
+  --> crates\engine\src\cmd\para\lists.rs:32:9
+   |
+32 |     let a = s.sel.ordered().0;
+   |         ^ help: if this is intentional, prefix it with an underscore: `_a`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates\engine\src\cmd\paste.rs:183:9
+    |
+183 |     let mut frag = match fmt {
+    |         ----^^^^
+    |         |
+    |         help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates\engine\src\cmd\paste.rs:739:5
+    |
+739 |     mut out_abstracts: Option<&mut BTreeMap<u32, u32>>,
+    |     ----^^^^^^^^^^^^^
+    |     |
+    |     help: remove this `mut`
+
+warning: unused variable: `column_mode_before`
+   --> crates\engine\src\session\run.rs:155:57
+    |
+155 |     fn run_command(&mut self, id: &str, params: &Value, column_mode_before: bool) -> Result<Value, CmdError> {
+    |                                                         ^^^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_column_mode_before`
+
+warning: function `check_fmt_unlocked` is never used
+  --> crates\engine\src\cmd\para.rs:33:15
+   |
+33 | pub(crate) fn check_fmt_unlocked(s: &Session, targets: &[Pos]) -> Result<(), CmdError> {
+   |               ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `fmt_directional` is never used
+   --> crates\engine\src\cmd\para\format.rs:253:4
+    |
+253 | fn fmt_directional(s: &mut Session, f: &dyn Fn(&mut ParaProps, bool)) -> CmdResult {
+    |    ^^^^^^^^^^^^^^^
+
+warning: function `preceding_heading_level` is never used
+   --> crates\engine\src\cmd\para\outline.rs:135:4
+    |
+135 | fn preceding_heading_level(s: &Session, story: wordcraft_doc::StoryRef, path: &wordcraft_doc::Path) -> u8 {
+    |    ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `reject_of_a_removed_heading_before_a_table_puts_the_caret_at_the_end_of_the_previous_paragraph` is never used
+    --> crates\engine\src\cmd\review\tests.rs:2562:4
+     |
+2562 | fn reject_of_a_removed_heading_before_a_table_puts_the_caret_at_the_end_of_the_previous_paragraph() {
+     |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `wordcraft-engine` (lib test) generated 10 warnings (run `cargo fix --lib -p wordcraft-engine --tests` to apply 5 suggestions)
+    Finished `test` profile [optimized + debuginfo] target(s) in 5m 00s
+     Running unittests src\lib.rs (target\debug\build\wordcraft-engine/e9b4c92f441dcacf\out\wordcraft_engine-e9b4c92f441dcacf.exe)
+error: test failed, to rerun pass `-p wordcraft-engine --lib`

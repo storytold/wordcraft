@@ -2480,6 +2480,7 @@ fn toc_style_name_with_a_non_toc_id_is_not_a_heading() {
     d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Sumrio3".into());
     let blocks: Vec<Block> = d.body.iter().map(|b| (**b).clone()).collect();
     assert!(!fragment_has_heading(&d, &blocks), "the localized TOC name must exclude heading detection");
+}
 
 /// A too-deep trailing table is fitted into paragraphs before insertion. The structural-heading
 /// decision for the reported break bounds must use those fitted blocks too: an empty Heading2
@@ -3959,4 +3960,3 @@ fn adopt_fragment_undefined_parent_follows_copy_time_normal_not_live() {
                12.0, "A must inherit the copy-time Normal (12pt), not the live Normal (20pt)");
 }
 
-}

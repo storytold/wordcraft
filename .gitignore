@@ -15,3 +15,9 @@ plan/
 /.nightly-input
 /craft-i18n
 __pycache__/
+# 本地合并树的工具残留（2026-12-17 建库时排除）
+*.engine-backup
+*.git-backup
+build_*.txt
+test_*.txt
+_rebase_report.json

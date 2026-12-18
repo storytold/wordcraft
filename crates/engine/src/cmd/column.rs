@@ -401,6 +401,9 @@ fn per_row(s: &mut Session, run: fn(&mut Session, &Value) -> CmdResult, v: &Valu
             last_mapped_sel = Some(s.sel.clone());
         }
         if a == b && visit_collapsed {
+            // #10131 review: an empty cell inside a content-locked control must not be
+            // cleared or reset either; the base code skipped empty segments.
+            crate::cmd::controls::check_edit(s, &a, &b)?;
             if let Ok(p) = s.doc.para_mut(a.story, &a.path) {
                 match empty {
                     EmptyCellFormat::Clear => {

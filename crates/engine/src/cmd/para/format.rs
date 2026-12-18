@@ -50,8 +50,11 @@ fn table_style_para(doc: &wordcraft_doc::Document, story: wordcraft_doc::StoryRe
 /// over it, as Word does (`w:beforeLines="0"`). Paragraphs without spacing in lines are left as
 /// they are.
 pub(super) fn cancel_line_spacing(s: &mut Session, before: bool, after: bool) -> CmdResult {
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
+    // A disjoint selection can span stories: resolve each paragraph with its own story, the same
+    // way `fmt` and `set_props` do. Using the focus story would cancel spacing on an unselected
+    // paragraph with the same path and miss the selected one (#10122 review).
+    for pos in crate::cmd::selected_positions(s) {
+        let (story, path) = (pos.story, pos.path);
         let Some(para) = s.doc.para(story, &path) else { continue };
         let table = table_style_para(&s.doc, story, &path);
         let [b, a] = s.doc.styles.resolve_para_in(&para.props, table.as_ref()).space_lines;
@@ -251,6 +254,8 @@ pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
 /// and an RTL header cell, and using the focus direction for both aligns the body cell wrong
 /// (#10127 review).
 fn fmt_directional(s: &mut Session, f: &dyn Fn(&mut ParaProps, bool)) -> CmdResult {
+    // Keep the P3 all-or-nothing lock preflight on the P9 per-paragraph direction path.
+    check_fmt_unlocked(s, &crate::cmd::selected_positions(s))?;
     for (story, path) in crate::cmd::selected_para_targets(s) {
         let bidi = s.doc.para(story, &path)
             .map(|p| s.doc.styles.resolve_para(&p.props).bidi)
@@ -289,12 +294,14 @@ pub(super) fn align(s: &mut Session, a: Align) -> CmdResult {
     // resolved direction below.
     let logical = a.visual(r.bidi);
     let target = if r.align == logical && logical != Align::Left { None } else { Some(a) };
-    align_in_each_direction(s, |p| target.map_or(Align::Left, |a| a.visual(p.bidi)))
+    fmt_directional(s, &|p, rtl| {
+        p.align = Some(target.map_or(Align::Left, |a| a.visual(rtl)));
+    })
 }
 
 /// Set the alignment as seen on the page in every selected paragraph, in its own direction.
 pub(super) fn set_align(s: &mut Session, a: Align) -> CmdResult {
-    align_in_each_direction(s, |p| a.visual(p.bidi))
+    fmt_directional(s, &|p, rtl| p.align = Some(a.visual(rtl)))
 }
 
 /// Paragraph reading order (Word's Right-to-Left / Left-to-Right Text Direction buttons). Only
@@ -497,4 +504,46 @@ pub(super) fn line_spacing(s: &mut Session, v: &Value) -> CmdResult {
         LineSpacing::Multiple(p::req_f32(v, "value")?.clamp(0.06, 132.0))
     };
     ls(s, l)
+}
+
+#[cfg(test)]
+mod cross_story_tests {
+    use std::sync::Arc;
+    use super::*;
+    use crate::{ColumnBlock, Selection};
+    use wordcraft_doc::{PartKind, Pos, StoryRef};
+
+    /// Setting spacing in points across a disjoint selection that spans stories cancels line-based
+    /// spacing in every selected paragraph, using each one's own story (not the focus story).
+    /// `cancel_line_spacing` must use the same per-position story as `set_props` (#10122 review).
+    #[test]
+    fn cancel_line_spacing_uses_each_selected_paragraphs_story() {
+        let mut doc = wordcraft_doc::Document::from_text("BodyOne\nBodyTwo");
+        let hdr = doc.add_part(PartKind::Header, vec![Arc::new(wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::with_text("Head", Default::default())))]);
+        let hs = StoryRef::Part(hdr);
+        // Both selected paragraphs have line-based spacing in their style; the focus is in the body.
+        for story in [StoryRef::Body, hs] {
+            let p = doc.para_mut(story, &wordcraft_doc::Path::top(0)).unwrap();
+            p.props.space_before_lines = Some(2.0);
+        }
+        let mut s = Session::new(doc);
+        let body = Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 0 };
+        let head = Pos { story: hs, path: wordcraft_doc::Path::top(0), off: 0 };
+        s.sel = Selection { anchor: body.clone(), focus: body.clone() };
+        let segs = vec![(body.clone(), body.clone()), (head.clone(), head.clone())];
+        s.column = Some(ColumnBlock { sel: s.sel.clone(), anchor_x: 0.0, focus_x: 0.0, segments: segs, cells: None, table_paragraphs: false });
+
+        s.run("para.set", &serde_json::json!({"props": {"spaceBefore": 12.0}})).unwrap();
+
+        assert_eq!(
+            s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.space_before_lines,
+            Some(0.0),
+            "the body paragraph's line spacing is cancelled"
+        );
+        assert_eq!(
+            s.doc.para(hs, &wordcraft_doc::Path::top(0)).unwrap().props.space_before_lines,
+            Some(0.0),
+            "the header paragraph's line spacing is cancelled too"
+        );
+    }
 }
