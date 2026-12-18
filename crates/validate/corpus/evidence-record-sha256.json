@@ -28,5 +28,15 @@
   "28-dml-fractional-win": "c343f72676872b8c6a6ad9c8d61cb4cf514fca3d87ec851db2e639b2b1b1390a",
   "28-dml-fractional-mac": "329e1adf651cc5436052c0d279f72c626ef2f4d39745dd5a7a7b3fd6755e5151",
   "29-dml-fallback-fractional-win": "368132daf63d652c0a5069c665d026d498bf1ac9d5abc74117049490908046c8",
-  "29-dml-fallback-fractional-mac": "6f69cb27aee74d273b9624a4ca7e23805a1ba031189106348141bfa1c562431b"
+  "29-dml-fallback-fractional-mac": "6f69cb27aee74d273b9624a4ca7e23805a1ba031189106348141bfa1c562431b",
+  "30-pkg-concatenated-mac-20261130": "e6563eb648576d822690de2c4b1adf6fabaf56bae122374fb5f79d1b639e0a93",
+  "30-pkg-concatenated-win-20261127": "2742a154c37a4b6af0db03ce2c4adb638e3045c8aaa0bbdf716c6567951d40e0",
+  "30-pkg-concatenated-win-20261127-ext": "ca2bc6a3cdd9837848f1c38f834a97ad3f1ada4c88d463d6d6af113f04ea260f",
+  "31-ct-filename-main-type-mac-20261130": "e685dcd1a753e195112bc8d758fb63f8f0a58eb9928194ad5630c73496bc5f83",
+  "31-ct-filename-main-type-win-20261127": "a22d1178be74b9445740ca977555ce1dacf24cf32e6d921f23fe341438487304",
+  "31-ct-filename-main-type-win-20261127-ext": "35df9a359d5294188f5d1c67270396912b01fedc0b3db11741b69ab01117c1df",
+  "30-pkg-concatenated-win": "04d4f3d09e2100fbd912214cb5a8606fd69d832ef35fae0a1b75dd4fb1e872b0",
+  "30-pkg-concatenated-win-s2": "52a32304501be25d09a46e2aa6594a29dc15067f6bb01d2d9ea7077c538c32f5",
+  "31-ct-filename-main-type-win": "bd3cfb32dfeb63b858d79f2f4dff25d9b7a8824a83439fbf18c666600f93306a",
+  "31-ct-filename-main-type-win-s2": "e02f3858a913614da90d84cac1310aa183dc9f75b010ab4378711f64a1c6fb20"
 }

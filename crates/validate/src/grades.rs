@@ -195,6 +195,8 @@ pub(crate) const XML_DOCTYPE_ID: &str = "XML-DOCTYPE";
 
 /// `PKG-NOT-ZIP`: the input is not a readable zip archive.
 pub(crate) const PKG_NOT_ZIP: RuleSpec = RuleSpec { id: "PKG-NOT-ZIP", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
+/// Two complete OPC packages occupy consecutive archive ranges.
+pub(crate) const PKG_CONCATENATED: RuleSpec = RuleSpec { id: "PKG-CONCATENATED", severity: Severity::Error, evidence: Evidence::Observed };
 /// `PKG-DUP-ENTRY`: the same entry name appears twice. Observed: Word web shows the view-only
 /// corruption banner.
 pub(crate) const PKG_DUP_ENTRY: RuleSpec = RuleSpec { id: "PKG-DUP-ENTRY", severity: Severity::Error, evidence: Evidence::ByConstruction };
@@ -208,6 +210,8 @@ pub(crate) const PKG_NO_CONTENT_TYPES: RuleSpec =
 pub(crate) const PKG_NO_MAIN: RuleSpec = RuleSpec { id: "PKG-NO-MAIN", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `CT-UNDECLARED`: a part has no effective content type. Observed: view-only corruption banner.
 pub(crate) const CT_UNDECLARED: RuleSpec = RuleSpec { id: "CT-UNDECLARED", severity: Severity::Error, evidence: Evidence::ByConstruction };
+/// A .docx filename supplies a document format that disagrees with the main part's type.
+pub(crate) const CT_FILENAME_MAIN_TYPE: RuleSpec = RuleSpec { id: "CT-FILENAME-MAIN-TYPE", severity: Severity::Error, evidence: Evidence::Observed };
 /// `CT-MAIN-TYPE`: the main part's effective content type is not one of the WordprocessingML main
 /// types (document, template, or a macro-enabled variant).
 /// Observed: Word web refuses.
@@ -405,15 +409,17 @@ pub(crate) const CUSTOMXML_SCHEMA: RuleSpec = RuleSpec { id: "CUSTOMXML-SCHEMA",
 /// `Inferred` until drawing target selection is one predicate over resolved relationship state.
 pub(crate) const MEDIA_MAGIC: RuleSpec = RuleSpec { id: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Inferred };
 
-/// Every default-graded rule (all 59 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
+/// Every default-graded rule (all 61 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
 /// through [`DOCTYPE_CELLS`] and [`XML_DOCTYPE_UNMEASURED`] and has no `RuleSpec` at all).
 pub(crate) const RULES: &[&RuleSpec] = &[
     &PKG_NOT_ZIP,
+    &PKG_CONCATENATED,
     &PKG_DUP_ENTRY,
     &PKG_CASE_COLLISION,
     &PKG_NO_CONTENT_TYPES,
     &PKG_NO_MAIN,
     &CT_UNDECLARED,
+    &CT_FILENAME_MAIN_TYPE,
     &CT_MAIN_TYPE,
     &CT_DUP_MAIN,
     &CT_DUP_DEFAULT,
@@ -832,6 +838,9 @@ pub(crate) struct Acc {
     dml_coordinate_errors: usize,
     incomplete: bool,
     pub(crate) limits: Limits,
+    /// When set, `package::load` is probing an isolated archive slice whose own footer must lie at
+    /// or after this byte offset and whose walked central directory must end before it.
+    pub(crate) expected_footer: Option<usize>,
     rule_counts: HashMap<&'static str, usize>,
     /// An entry was found whose identity could not be recovered. It could be any part, so no
     /// absence conclusion is established while this is set (see [`contracts_generated::PACKAGE_ABSENCE_RULES`]).
@@ -1090,6 +1099,20 @@ impl Acc {
         }
 
         self.incomplete = true;
+    }
+
+    /// Whether the validation run has been marked incomplete.
+    pub(crate) fn is_incomplete(&self) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1";
+            scope: "report accumulator and emission budgets; no input definition collection";
+            loss: "per-rule findings, total findings, or coverage-note budget";
+            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
+            package_loss: "independent";
+        }
+
+        self.incomplete
     }
 
     /// Sort findings deterministically and produce the final validation [`Report`].

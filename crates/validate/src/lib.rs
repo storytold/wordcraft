@@ -184,15 +184,15 @@ pub struct Finding {
 mod grades;
 pub(crate) use grades::{
     Acc, BOOKMARK_COUNT, BOOKMARK_UNPAIRED, COMMENT_RANGE_COUNT, COMMENT_RANGE_UNPAIRED, COMMENTEX_LINK, CONTENTPART_TYPE, CT_DUP_DEFAULT,
-    CT_DUP_MAIN, CT_DUP_OVERRIDE, CT_MAIN_TYPE, CT_MISMATCH, CT_MISMATCH_EXTENSION, CT_MISMATCH_GLOSSARY, CT_UNDECLARED, CUSTOMXML_SCHEMA,
-    DML_COORDINATE_OBSERVED_CONTEXT, DML_COORDINATE_UNMEASURED, DOCTYPE_CELLS, DoctypeCell, DoctypeDisposition, DoctypeFormKey, DoctypeRole,
-    FLD_UNBALANCED, FONT_DUP_NAME, HEADERSOURCE_PRESENT, ID_BOOKMARK_DUP, ID_COMMENT_DUP, ID_COMMENT_REF, ID_DOCPR_DUP, ID_REVISION_DUP,
+    CT_DUP_MAIN, CT_DUP_OVERRIDE, CT_FILENAME_MAIN_TYPE, CT_MAIN_TYPE, CT_MISMATCH, CT_MISMATCH_EXTENSION, CT_MISMATCH_GLOSSARY, CT_UNDECLARED,
+    CUSTOMXML_SCHEMA, DML_COORDINATE_OBSERVED_CONTEXT, DML_COORDINATE_UNMEASURED, DOCTYPE_CELLS, DoctypeCell, DoctypeDisposition, DoctypeFormKey,
+    DoctypeRole, FLD_UNBALANCED, FONT_DUP_NAME, HEADERSOURCE_PRESENT, ID_BOOKMARK_DUP, ID_COMMENT_DUP, ID_COMMENT_REF, ID_DOCPR_DUP, ID_REVISION_DUP,
     MATH_PLACEMENT, MATH_PLACEMENT_PROHIBITED_PARENT, MATH_PLACEMENT_STRAY_WARN, MEDIA_MAGIC, MEDIA_MAGIC_WARN, MOVE_RANGE_COUNT, NOTE_DUP,
-    NOTE_PR_DANGLING, NOTE_PR_LISTING, NUM_DANGLING, PARAID_DUP, PARAID_VALUE, PERM_COUNT, PKG_CASE_COLLISION, PKG_DUP_ENTRY, PKG_NO_CONTENT_TYPES,
-    PKG_NO_MAIN, PKG_NOT_ZIP, PROP_DUP_NAME, PROTECTION_PASSWORD, REF_HEADER, REF_NOTE, REF_STYLE, REL_DANGLING, REL_DUP_ID, REL_REF_MISSING,
-    REL_TYPED, RuleSpec, STRUCT_DELTEXT, STRUCT_END_P, STRUCT_MOVE_UNPAIRED, STRUCT_TC_NO_P, STYLE_COUNT, STYLE_DUP_ID, STYLE_DUP_NAME,
-    STYLE_ID_LENGTH, STYLE_RESERVED_ID, STYLE_RESERVED_NAME, XML_DOCTYPE_UNMEASURED, XML_INVALID_CHAR, XML_MALFORMED, XML_MALFORMED_REACHABLE,
-    XML_MALFORMED_UNUSED, XML_UNDECLARED_PREFIX,
+    NOTE_PR_DANGLING, NOTE_PR_LISTING, NUM_DANGLING, PARAID_DUP, PARAID_VALUE, PERM_COUNT, PKG_CASE_COLLISION, PKG_CONCATENATED, PKG_DUP_ENTRY,
+    PKG_NO_CONTENT_TYPES, PKG_NO_MAIN, PKG_NOT_ZIP, PROP_DUP_NAME, PROTECTION_PASSWORD, REF_HEADER, REF_NOTE, REF_STYLE, REL_DANGLING, REL_DUP_ID,
+    REL_REF_MISSING, REL_TYPED, RuleSpec, STRUCT_DELTEXT, STRUCT_END_P, STRUCT_MOVE_UNPAIRED, STRUCT_TC_NO_P, STYLE_COUNT, STYLE_DUP_ID,
+    STYLE_DUP_NAME, STYLE_ID_LENGTH, STYLE_RESERVED_ID, STYLE_RESERVED_NAME, XML_DOCTYPE_UNMEASURED, XML_INVALID_CHAR, XML_MALFORMED,
+    XML_MALFORMED_REACHABLE, XML_MALFORMED_UNUSED, XML_UNDECLARED_PREFIX,
 };
 pub use grades::{Findings, Report};
 
@@ -203,6 +203,10 @@ pub fn validate_bytes(bytes: &[u8]) -> Report {
 
 /// [`validate_bytes`] with explicit [`Limits`] (used by the budget tests).
 pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
+    validate_limited(bytes, limits, None)
+}
+
+fn validate_limited(bytes: &[u8], limits: Limits, path: Option<&Path>) -> Report {
     let mut acc = Acc::with_limits(limits);
     if bytes.len() > limits.input_bytes {
         acc.note(format!("the input is {} bytes, over the {}-byte examination limit; it was not examined", bytes.len(), limits.input_bytes));
@@ -213,6 +217,9 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
         return acc.finish();
     };
     check_doctypes(&pkg, &mut acc);
+    if path.and_then(Path::extension).is_some_and(|ext| ext.eq_ignore_ascii_case("docx")) {
+        check_filename_main_type(&pkg, &mut acc);
+    }
     check_document(&pkg, &mut acc);
     acc.finish()
 }
@@ -638,7 +645,40 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
         acc.set_incomplete();
         return Ok(acc.finish());
     }
-    Ok(validate_bytes_limited(&bytes, limits))
+    Ok(validate_limited(&bytes, limits, Some(path)))
+}
+
+/// Check the measured filename/type disagreements for a supplied .docx path.
+fn check_filename_main_type(pkg: &Package, acc: &mut Acc) {
+    observation_contract! {
+        rules: "CT-FILENAME-MAIN-TYPE";
+        collections: "field.content_types*2,field.incomplete*1";
+        scope: "supplied .docx filename and resolved package main";
+        loss: "unresolved main or incomplete content type declarations";
+        fallback: "retain existing package coverage and skip the comparison";
+        package_loss: "independent";
+    }
+
+    let Resolution::One(main) = &pkg.main else {
+        return;
+    };
+    if pkg.content_types.incomplete {
+        return;
+    }
+    let Some(content_type) = pkg.content_types.of_valid(main) else {
+        return;
+    };
+    acc.ran("CT-FILENAME-MAIN-TYPE");
+    let expected = match content_type {
+        package::TEMPLATE_MAIN_CONTENT_TYPE => ".dotx",
+        package::MACRO_MAIN_CONTENT_TYPE => ".docm",
+        _ => return,
+    };
+    acc.add(
+        &crate::CT_FILENAME_MAIN_TYPE,
+        Some(main.clone()),
+        format!("main part {main} has content type {content_type} ({expected}), which disagrees with the supplied .docx filename"),
+    );
 }
 
 /// Validate `[Content_Types].xml` integrity: undeclared parts, duplicate main parts, and duplicate overrides/defaults.
@@ -7438,6 +7478,16 @@ mod budget_tests {
     }
 
     #[test]
+    fn concatenated_archive_boundary_respects_entry_budget() {
+        let single = tiny_zip(&[("[Content_Types].xml", content_types()), ("_rels/.rels", package_rels()), ("word/document.xml", document())]);
+        let double = [single.as_slice(), single.as_slice()].concat();
+        let report = validate_bytes_limited(&double, Limits { entries: 1, ..Limits::default() });
+        assert_eq!(report.verdict, Verdict::Incomplete);
+        assert!(report.coverage_notes.iter().any(|note| note.contains("could not resolve a candidate boundary")));
+        assert!(!report.findings.iter().any(|finding| finding.rule == "PKG-CONCATENATED"));
+    }
+
+    #[test]
     fn media_magic_explains_an_alternate_decode_budget_stop() {
         let jpeg = test_jpeg(128);
         assert!(jpeg.len() < 4096);
@@ -11997,7 +12047,7 @@ mod round8_fallback_contributor_tests {
             assert_ne!(spec.id(), grades::XML_DOCTYPE_ID, "XML-DOCTYPE must not have a RuleSpec in RULES");
             assert!(rule_ids.insert(spec.id()), "duplicate rule id in RULES: {}", spec.id());
         }
-        assert_eq!(rule_ids.len(), 59);
+        assert_eq!(rule_ids.len(), 61);
         assert!(rule_ids.insert(grades::XML_DOCTYPE_ID));
         let mut site_keys = HashSet::new();
         for &(variant, grade) in grades::SITE_GRADES {

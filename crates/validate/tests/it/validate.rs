@@ -24,6 +24,7 @@ const DS_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custo
 /// `COMMENTEX-LINK` and `DML-COORDINATE` require their respective input markup.
 const ALL_CHECKS: &[&str] = &[
     "PKG-NOT-ZIP",
+    "PKG-CONCATENATED",
     "PKG-DUP-ENTRY",
     "PKG-CASE-COLLISION",
     "PKG-NO-CONTENT-TYPES",
@@ -185,6 +186,54 @@ fn encrypted_package_is_incomplete_not_corrupt() {
     assert!(report.coverage_notes.iter().any(|n| n.contains("password-protected") && n.contains("not examined")), "{:?}", report.coverage_notes);
 }
 
+/// An OLE compound file with an 8192-byte `/EncryptedPackage` stream ending in `tail`.
+fn compound_file_with_encrypted_package_tail(tail: &[u8]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut payload = vec![0u8; 8192];
+    let start = payload.len() - tail.len();
+    payload[start..].copy_from_slice(tail);
+    let mut cf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    cf.create_stream("/EncryptionInfo").unwrap().write_all(b"opaque").unwrap();
+    cf.create_stream("/EncryptedPackage").unwrap().write_all(&payload).unwrap();
+    cf.flush().unwrap();
+    cf.into_inner().into_inner()
+}
+
+/// A password-protected package whose ciphertext happens to end with ZIP-footer lookalikes must stay
+/// `Incomplete` with only the password note, without running the concatenated-boundary scan.
+#[test]
+fn encrypted_package_with_zip_footer_lookalikes_skips_concatenated_scan() {
+    fn eocd() -> Vec<u8> {
+        let mut e = Vec::new();
+        e.extend(0x0605_4b50u32.to_le_bytes());
+        e.extend(0u16.to_le_bytes());
+        e.extend(1u16.to_le_bytes());
+        e.extend(1u16.to_le_bytes());
+        e.extend(1u16.to_le_bytes());
+        e.extend(46u32.to_le_bytes());
+        e.extend(0u32.to_le_bytes());
+        e.extend(0u16.to_le_bytes());
+        e
+    }
+
+    let mut tail = Vec::new();
+    tail.extend(eocd());
+    tail.extend_from_slice(b"PK\x01\x02");
+    tail.extend_from_slice(&[0u8; 42]);
+    tail.extend(eocd());
+    assert_eq!(tail.len(), 90);
+
+    let bytes = compound_file_with_encrypted_package_tail(&tail);
+    assert!(bytes.ends_with(&tail), "compound file must end with the lookalike tail so the boundary scan would inspect it");
+
+    let report = validate_bytes(&bytes);
+    assert_eq!(report.verdict, Verdict::Incomplete);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("password-protected") && n.contains("not examined")), "{:?}", report.coverage_notes);
+    assert!(!report.coverage_notes.iter().any(|n| n.to_ascii_lowercase().contains("concatenated")), "{:?}", report.coverage_notes);
+    assert_eq!(report.checks_run, vec!["PKG-NOT-ZIP"]);
+}
+
 /// A compound file without `EncryptedPackage` (a legacy `.doc`, say) and a truncated header stay `PKG-NOT-ZIP`.
 #[test]
 fn compound_file_without_encrypted_package_is_not_zip() {
@@ -324,12 +373,137 @@ fn ct_main_type() {
     assert_finding(&report, "CT-MAIN-TYPE", Some("word/document.xml"));
 }
 
+#[test]
+fn complete_archives_concatenated_at_eof() {
+    let ordinary = Doc::minimal().build();
+    let mut repeated = Doc::minimal();
+    repeated.set_document(&"<w:p><w:r><w:t>Repeated paragraph</w:t></w:r></w:p>".repeat(200));
+    let repeated = repeated.build();
+
+    for single in [&ordinary, &repeated] {
+        assert_eq!(validate_bytes(single).verdict, Verdict::Pass);
+    }
+    for second in [&ordinary, &repeated] {
+        let report = validate_bytes(&[ordinary.as_slice(), second.as_slice()].concat());
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert_finding(&report, "PKG-CONCATENATED", None);
+    }
+}
+
+#[test]
+fn archive_comment_is_part_of_the_archive_boundary() {
+    let ordinary = Doc::minimal().build();
+    let mut commented = ordinary.clone();
+    let footer = commented.len() - 22;
+    let comment = b"PK\x03\x04 ZIP signature inside a comment";
+    commented[footer + 20..].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+    commented.extend_from_slice(comment);
+    assert_eq!(validate_bytes(&commented).verdict, Verdict::Pass);
+
+    for payload in [ordinary.clone(), [ordinary[footer..].to_vec(), ordinary.clone()].concat()] {
+        let mut zip_in_comment = ordinary.clone();
+        zip_in_comment[footer + 20..].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        zip_in_comment.extend_from_slice(&payload);
+        // The comment holds EOCD signature starts, so which record owns it
+        // cannot be resolved: the boundary is reported, alone or followed.
+        let report = validate_bytes(&zip_in_comment);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(!has(&report, "PKG-CONCATENATED"));
+        assert!(report.coverage_notes.iter().any(|note| note.contains("could not resolve a candidate boundary")), "{report:?}");
+
+        let report = validate_bytes(&[zip_in_comment.as_slice(), ordinary.as_slice()].concat());
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(!has(&report, "PKG-CONCATENATED"));
+        assert!(report.coverage_notes.iter().any(|note| note.contains("could not resolve a candidate boundary")), "{report:?}");
+    }
+
+    for (first, second) in [(&commented, &ordinary), (&ordinary, &commented)] {
+        let report = validate_bytes(&[first.as_slice(), second.as_slice()].concat());
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert_finding(&report, "PKG-CONCATENATED", None);
+    }
+}
+
+#[test]
+fn concatenation_requires_loadable_main_parts() {
+    let ordinary = Doc::minimal().build();
+    for xml in ["<", "<!-- no document element -->", "<root/>", ""] {
+        let mut bad = Doc::minimal();
+        bad.set("word/document.xml", xml);
+        let bad = bad.build();
+        let report = validate_bytes(&bad);
+        assert_ne!(report.verdict, Verdict::Pass, "{xml:?}: {report:?}");
+        if xml != "<root/>" {
+            assert_finding(&report, "XML-MALFORMED", Some("word/document.xml"));
+        }
+
+        for (first, second) in [(&ordinary, &bad), (&bad, &ordinary), (&bad, &bad)] {
+            let report = validate_bytes(&[first.as_slice(), second.as_slice()].concat());
+            assert!(!has(&report, "PKG-CONCATENATED"), "{xml:?}: {report:?}");
+            assert!(report.coverage_notes.iter().any(|note| note.contains("could not resolve a candidate boundary")), "{report:?}");
+            if first == &ordinary {
+                assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn supplied_filename_agrees_with_main_type() {
+    for (main_type, extension) in [(CT_MAIN, "docx"), (CT_TEMPLATE_MAIN, "dotx"), (CT_MACRO_MAIN, "docm")] {
+        let bytes = doc_typed_as(main_type).build();
+        let in_memory = validate_bytes(&bytes);
+        assert_eq!(in_memory.verdict, Verdict::Pass);
+        assert!(!has(&in_memory, "CT-FILENAME-MAIN-TYPE"));
+        assert!(!in_memory.checks_run.contains(&"CT-FILENAME-MAIN-TYPE"));
+
+        for ext in [extension, "docx", "DOCX"] {
+            let report = validate_with_filename(&bytes, extension, ext);
+            let docx = ext.eq_ignore_ascii_case("docx");
+            if docx && matches!(main_type, CT_TEMPLATE_MAIN | CT_MACRO_MAIN) {
+                assert_eq!(report.verdict, Verdict::Fail, "{extension} bytes with .{ext} name");
+                assert_eq!(report.findings.len(), 1);
+                assert_finding(&report, "CT-FILENAME-MAIN-TYPE", Some("word/document.xml"));
+            } else {
+                assert_eq!(report.verdict, Verdict::Pass);
+            }
+            if main_type != CT_MAIN {
+                assert_eq!(report.checks_run.contains(&"CT-FILENAME-MAIN-TYPE"), docx);
+            }
+        }
+    }
+}
+
+/// Filename coverage for the macro-enabled template main type is unmeasured and deferred.
+/// Preserve the current verdict for these paths while CT-MAIN-TYPE is tested independently.
+#[test]
+fn macro_enabled_template_filename_coverage_is_deferred() {
+    let bytes = doc_typed_as(CT_MACRO_TEMPLATE_MAIN).build();
+    for ext in ["dotm", "docx", "DOCX"] {
+        let report = validate_with_filename(&bytes, "dotm", ext);
+        assert_eq!(report.verdict, Verdict::Pass);
+        assert!(!has(&report, "CT-FILENAME-MAIN-TYPE"));
+    }
+}
+
+fn validate_with_filename(bytes: &[u8], kind: &str, ext: &str) -> Report {
+    let path = std::env::temp_dir().join(format!("wordcraft-validate-filename-{}-{kind}.{ext}", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let result = validate_path(&path);
+    std::fs::remove_file(path).unwrap();
+    result.unwrap()
+}
+
 /// A minimal package whose main part carries `main_ct` instead of the ordinary document type.
-fn main_typed_as(main_ct: &str) -> Report {
+fn doc_typed_as(main_ct: &str) -> Doc {
     let mut d = Doc::minimal();
     let ct = String::from_utf8(content_types_xml(&[], &[])).unwrap().replace(CT_MAIN, main_ct);
     d.set("[Content_Types].xml", ct);
-    validate(&d)
+    d
+}
+
+fn main_typed_as(main_ct: &str) -> Report {
+    validate(&doc_typed_as(main_ct))
 }
 
 /// A template (`.dotx`) is a valid package: its main part's template content type is one of the
