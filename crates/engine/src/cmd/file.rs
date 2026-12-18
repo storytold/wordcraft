@@ -555,7 +555,7 @@ fn save_as(s: &mut Session, v: &Value) -> CmdResult {
     save(s, v)
 }
 
-fn radio_copy_is_open_file(open: &std::path::Path, output: &std::path::Path) -> bool {
+pub(crate) fn radio_copy_is_open_file(open: &std::path::Path, output: &std::path::Path) -> bool {
     if open == output {
         return true;
     }
@@ -578,6 +578,25 @@ pub fn radio_export_warning(doc: &wordcraft_doc::Document, name: &str, params: &
             "Save as ODT, or use File › Export to make a Word copy with locked radio choices (automation: set `copy` and `flattenRadioControls`)."
         } else {
             "Save as ODT, or use File › Export to make a .docx copy with locked radio choices instead (automation: set `copy` and `flattenRadioControls`); an .xml file cannot hold them."
+        };
+        return Err(format!("Word files cannot keep editable radio groups. {advice}"));
+    }
+    Ok(Some("Radio choices in the Word copy are locked labels. Save as ODT to keep editable groups."))
+}
+
+/// Guard a radio conversion for a command that always writes a separate copy (such as
+/// `mailings.finish` with `path`), where no `copy` parameter exists.
+pub(crate) fn radio_copy_warning(doc: &wordcraft_doc::Document, name: &str, flatten: bool) -> Result<Option<&'static str>, String> {
+    let ext = std::path::Path::new(name).extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+    let word_package = crate::io::is_word_package(&ext);
+    if !(word_package || ext == "xml") || !doc.has_radio_controls() {
+        return Ok(None);
+    }
+    if !word_package || !flatten {
+        let advice = if word_package {
+            "Save as ODT, or pass `flattenRadioControls: true` to write a Word copy with locked radio choices."
+        } else {
+            "Save as ODT, or write a .docx copy with `flattenRadioControls: true` for locked radio choices; an .xml file cannot hold them."
         };
         return Err(format!("Word files cannot keep editable radio groups. {advice}"));
     }

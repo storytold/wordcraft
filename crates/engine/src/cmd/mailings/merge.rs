@@ -387,8 +387,22 @@ pub(super) fn finish(s: &mut Session, v: &Value) -> CmdResult {
     }
     out.ensure_nonempty();
     if let Some(path) = p::str(v, "path") {
-        crate::io::save_path(std::path::Path::new(path), &out).map_err(CmdError::Failed)?;
-        return Ok(json!({"records": count, "path": path}));
+        let out_path = std::path::Path::new(path);
+        let flatten = p::bool(v, "flattenRadioControls") == Some(true);
+        let radio_warning = crate::cmd::file::radio_copy_warning(&out, path, flatten).map_err(CmdError::Params)?;
+        if radio_warning.is_some() {
+            crate::file_access::check_write(path).map_err(CmdError::Params)?;
+            if s.path.as_deref().is_some_and(|open| crate::cmd::file::radio_copy_is_open_file(open, out_path)) {
+                return Err(CmdError::Params("Export the radio choices to a separate file.".into()));
+            }
+        }
+        let opts = crate::io::ExportOptions { flatten_radio_controls: flatten, ..crate::io::ExportOptions::default() };
+        crate::io::save_path_with(out_path, &out, None, &opts).map_err(CmdError::Failed)?;
+        let mut res = json!({"records": count, "path": path});
+        if let Some(warning) = radio_warning {
+            res["warning"] = json!(warning);
+        }
+        return Ok(res);
     }
     s.add_document(out);
     s.dirty = true;
