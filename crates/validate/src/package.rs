@@ -259,7 +259,10 @@ pub(crate) struct Package {
     /// target is case-collided. Selection and dependent absence checks treat names in this set as
     /// unestablished so findings never depend on ZIP entry order (mirroring `collapsed_names`).
     pub case_collided_names: HashSet<String>,
+    /// Types used by ordinary package diagnostics, including the bounded-prefix fallback.
     pub content_types: ContentTypes,
+    /// The full-group manifest view when ordinary diagnostics use prefix-only types.
+    collided_content_types: Option<ContentTypes>,
     pub content_types_present: bool,
     /// Duplicate evidence from collided manifests is reported independently of ordinary typing.
     pub manifest_twins: bool,
@@ -288,6 +291,22 @@ pub(crate) struct Package {
     /// The raw central directory held more records than the entry budget (or was unavailable),
     /// so duplicate entry checking stopped early and later archive records were not checked.
     pub directory_truncated: bool,
+}
+
+impl Package {
+    /// Effective types and duplicate declarations established by the manifest group.
+    pub(crate) fn manifest_content_types(&self) -> &ContentTypes {
+        observation_contract! {
+            rules: "-";
+            collections: "field.content_types*1";
+            scope: "effective types and duplicate evidence for the full manifest group";
+            loss: "incomplete group counts, body discovery, or declarations";
+            fallback: "use the group result when prefix typing is retained for ordinary diagnostics";
+            package_loss: "independent";
+        }
+
+        self.collided_content_types.as_ref().unwrap_or(&self.content_types)
+    }
 }
 
 /// Is the input a compound file holding an `EncryptedPackage` stream (a password-protected
@@ -332,7 +351,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.by_index*3,field.bytes*1,field.dup_defaults*1,field.dup_overrides*1,field.entries*5,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*6";
+        collections: "field.by_index*2,field.bytes*1,field.entries*5,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*6";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -357,15 +376,16 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let reader_only_collisions = extend_reader_case_collisions(directory_disagreement, cd.as_ref(), &zip, limit, &mut case_collided_names);
     let prefix_ct_collision = has_case_collision(&case_collided_names, "[content_types].xml");
     let manifests = cd.as_ref().filter(|dir| dir.truncated || prefix_ct_collision).and_then(|dir| collided_manifest_counts(bytes, dir, &zip));
-    // A suffix spelling whose records are all withheld adds no body to the selected view.
-    // Preserve the ordinary prefix typing checks when the prefix itself has no case collision.
+    // Withheld suffix spellings add no body to the selected view. Preserve the ordinary
+    // prefix diagnostics while keeping their type map out of the collided manifest view.
     let use_prefix_types = if entries_truncated && !prefix_ct_collision {
         manifests.as_ref().is_some_and(|counts| counts.complete && counts.by_index.iter().all(|(&i, &count)| i < limit || count > 1))
     } else {
         false
     };
-    let ct_collided = manifests.is_some() && !use_prefix_types;
-    if ct_collided {
+    let manifest_twins = prefix_ct_collision || manifests.is_some();
+    let diagnose_ct_collision = manifests.is_some() && !use_prefix_types;
+    if diagnose_ct_collision {
         case_collided_names.insert("[content_types].xml".to_string());
     }
     let has_case_collisions = !case_collided_names.is_empty();
@@ -390,7 +410,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         let reader_name = zip.name_for_index(i);
         let prefix_count = reader_name.and_then(|name| prefix_counts.get(name)).copied().unwrap_or(0);
         let name_parts = reader_name.map(split_leading_slashes);
-        let manifest_unique = manifests.as_ref().and_then(|counts| counts.by_index.get(&i).map(|&count| counts.complete && count == 1));
+        let manifest_unique = manifests.as_ref().and_then(|counts| counts.body_is_unique(i));
         if let Some((ref n, slashes)) = name_parts
             && match manifest_unique {
                 Some(unique) => !unique,
@@ -469,9 +489,9 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         );
     }
     let mut content_types = ContentTypes { incomplete: !content_types_present && entries_truncated, ..ContentTypes::default() };
-    content_types.incomplete |= ct_collided;
+    content_types.incomplete |= diagnose_ct_collision;
     let mut ct_guard = ParseGuard::new(limits.events, limits.depth);
-    if !ct_collided
+    if !diagnose_ct_collision
         && let Some(e) = ct_at.and_then(|i| entries.get(i))
         && let Some(text) = &e.decoded
         && parse_content_types(text, &mut content_types, limits.entries, &mut ct_guard, false).0
@@ -505,12 +525,10 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let package_rels_collided = has_case_collision(&case_collided_names, "_rels/.rels");
     let discovery_complete = discovery_complete && !package_rels_collided;
     let entries_complete = !entries_truncated && !unknown_unreadable;
+    let mut collided_content_types = use_prefix_types.then(|| ContentTypes { incomplete: true, ..ContentTypes::default() });
     if manifests.is_some() {
-        // In the prefix typing path, the ordinary parse establishes types. Only the
-        // stricter per-twin scan supplies duplicate evidence for a collided manifest.
-        content_types.dup_defaults.clear();
-        content_types.dup_overrides.clear();
-        load_collided_content_types(&entries, &mut content_types, entries_complete, acc);
+        let types = collided_content_types.as_mut().unwrap_or(&mut content_types);
+        load_collided_content_types(&entries, types, entries_complete, acc);
     }
     let xml_parts = classified_xml_parts(&entries, &content_types, &rels, discovery_complete);
     for e in entries.iter_mut().filter(|e| !e.is_dir) {
@@ -574,8 +592,9 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         collapsed_names,
         case_collided_names,
         content_types,
+        collided_content_types,
         content_types_present,
-        manifest_twins: prefix_ct_collision || manifests.is_some(),
+        manifest_twins,
         rels,
         diagnostic_rels_order,
         main,
@@ -2145,6 +2164,21 @@ struct ManifestCounts {
     complete: bool,
 }
 
+impl ManifestCounts {
+    fn body_is_unique(&self, index: usize) -> Option<bool> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.by_index*1";
+            scope: "full-directory proof of one body for an exact manifest key";
+            loss: "interrupted or otherwise incomplete count";
+            fallback: "withhold every manifest body when the count is incomplete";
+            package_loss: "independent";
+        }
+
+        self.by_index.get(&index).map(|&count| self.complete && count == 1)
+    }
+}
+
 fn note_entry_limit(reader_entries: usize, limit: usize, suffix_manifests: usize, displaced: usize, acc: &mut Acc) {
     if suffix_manifests == 0 {
         acc.note(format!("the archive declares {reader_entries} entries; only the first {limit} were examined"));
@@ -2161,7 +2195,7 @@ fn note_entry_limit(reader_entries: usize, limit: usize, suffix_manifests: usize
 fn schedule_collided_manifests(zip: &zip::ZipArchive<Cursor<&[u8]>>, manifests: &ManifestCounts, read_schedule: &mut Vec<usize>, acc: &mut Acc) {
     observation_contract! {
         rules: "-";
-        collections: "field.by_index*4,type.Vec*2";
+        collections: "field.by_index*3,type.Vec*2";
         scope: "prioritize proven singleton manifests in the bounded body schedule";
         loss: "body entry cap or repeated or uncountable manifest identities";
         fallback: "report withheld and omitted bodies and account for changes to prefix coverage";
@@ -2169,25 +2203,27 @@ fn schedule_collided_manifests(zip: &zip::ZipArchive<Cursor<&[u8]>>, manifests: 
     }
 
     let limit = read_schedule.len();
-    let mut unique: Vec<_> = manifests.by_index.iter().filter(|&(_, &count)| manifests.complete && count == 1).map(|(&i, _)| i).collect();
-    let omitted = unique.len().saturating_sub(limit);
     let raw_name = |i| zip.name_for_index(i).unwrap_or_default();
+    let mut unique: Vec<_> =
+        manifests.by_index.iter().filter(|&(_, &count)| manifests.complete && count == 1).map(|(&i, _)| (manifest_key(raw_name(i)), i)).collect();
+    let omitted = unique.len().saturating_sub(limit);
+    let mut omitted_prefix_manifests = 0;
     if omitted > 0 {
         // Give the two conventional unprefixed spellings priority when all the unique
-        // bodies cannot fit. Admit other spellings by the usual deterministic key.
-        unique.sort_unstable_by_key(|&i| {
-            let name = raw_name(i);
-            (!matches!(name, "[Content_Types].xml" | "[content_types].xml"), manifest_key(name))
+        // bodies cannot fit. The cached (trimmed name, slash count) identifies an exact key.
+        unique.sort_unstable_by_key(|&((name, slashes), _)| {
+            (slashes != 0 || !matches!(name, "[Content_Types].xml" | "[content_types].xml"), (name, slashes))
         });
+        omitted_prefix_manifests = unique[limit..].iter().filter(|&&(_, i)| i < limit).count();
         unique.truncate(limit);
     }
-    unique.sort_unstable_by_key(|&i| manifest_key(raw_name(i)));
+    unique.sort_unstable_by_key(|&(key, _)| key);
 
     let non_manifests = |index: &usize| !manifests.by_index.contains_key(index);
     let first_displaced = (0..limit).filter(non_manifests).nth(limit - unique.len()).unwrap_or(limit);
     if zip.len() > limit {
-        let suffix = unique.iter().filter(|&&i| i >= limit).count();
-        let displaced = (first_displaced..limit).filter(non_manifests).count();
+        let suffix = unique.iter().filter(|&&(_, i)| i >= limit).count();
+        let displaced = (first_displaced..limit).filter(non_manifests).count() + omitted_prefix_manifests;
         note_entry_limit(zip.len(), limit, suffix, displaced, acc);
     }
     if omitted > 0 {
@@ -2199,11 +2235,11 @@ fn schedule_collided_manifests(zip: &zip::ZipArchive<Cursor<&[u8]>>, manifests: 
         acc.note("case-colliding [Content_Types].xml records could not be counted; their bodies were not examined".to_string());
         acc.set_incomplete();
     }
-    read_schedule.retain(|index| match manifests.by_index.get(index) {
-        Some(&count) => !manifests.complete || count != 1,
+    read_schedule.retain(|index| match manifests.body_is_unique(*index) {
+        Some(unique) => !unique,
         None => *index < first_displaced,
     });
-    read_schedule.splice(..0, unique);
+    read_schedule.splice(..0, unique.into_iter().map(|(_, index)| index));
 }
 
 /// Discover every manifest spelling in the reader's table and count its exact decoded key
@@ -2775,31 +2811,42 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
     }
 }
 
-/// Parse all competing `[Content_Types].xml` records in deterministic diagnostic order under the
+/// The retained manifest identities in declaration-scan order, including blank identities.
+fn collided_manifest_entries(entries: &[Entry]) -> Vec<&Entry> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*2";
+        scope: "stable ordering of retained manifest identities for the declaration scan";
+        loss: "an unadmitted manifest body or a blank retained identity";
+        fallback: "preserve blank identities so the caller can withhold agreement";
+        package_loss: "independent";
+    }
+
+    let mut manifests: Vec<_> = entries.iter().filter(|e| !e.is_dir && e.name.eq_ignore_ascii_case("[Content_Types].xml")).collect();
+    manifests.sort_unstable_by_key(|e| (e.name.as_str(), e.leading_slashes));
+    manifests
+}
+
+/// Parse all competing `[Content_Types].xml` records in name and leading-slash order under the
 /// shared parse guard and declaration budget, retaining unanimous `Default` and `Override`
 /// declarations without copying `Default` values per package entry. When any twin is unavailable
 /// or incomplete, or entry discovery is incomplete, no agreement is established.
 /// Duplicates found in each complete, stable twin are retained as soon as that twin finishes parsing.
-/// The caller supplies ordinary prefix types only when withheld suffix repeats are the
-/// sole source of case collision. In that path discovery is incomplete, so this scan
-/// contributes duplicate evidence without merging effective types.
 fn load_collided_content_types(entries: &[Entry], content_types: &mut ContentTypes, entries_complete: bool, acc: &mut Acc) {
     observation_contract! {
         rules: "-";
-        collections: "field.dup_defaults*2,field.dup_overrides*2,field.entries*1,field.incomplete*1,parser.parse_content_types*1,type.Vec*3";
+        collections: "field.dup_defaults*2,field.dup_overrides*2,field.entries*1,field.incomplete*1,parser.parse_content_types*1,type.Vec*2";
         scope: "source-local duplicate evidence and unanimous types across bounded competing manifests";
         loss: "unavailable, malformed, or budgeted manifest twin; truncated or incomplete entry discovery";
         fallback: "retain duplicates from complete twins and merge effective types only on complete discovery and unanimous declarations";
         package_loss: "independent";
     }
 
-    let mut manifests: Vec<_> = entries.iter().filter(|e| !e.is_dir && e.name.eq_ignore_ascii_case("[Content_Types].xml")).collect();
-    manifests.sort_unstable_by_key(|e| (e.name.as_str(), e.leading_slashes));
     let mut can_merge = entries_complete;
     let mut parsed: Vec<ContentTypes> = Vec::new();
     let mut remaining_cap = acc.limits.entries;
     let mut guard = ParseGuard::new(acc.limits.events, acc.limits.depth);
-    for e in manifests {
+    for e in collided_manifest_entries(entries) {
         let Some(text) = e.decoded.as_deref().filter(|_| !e.content_unavailable) else {
             can_merge = false;
             continue;

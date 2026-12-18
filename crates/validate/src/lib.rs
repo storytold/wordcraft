@@ -694,7 +694,6 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
             format!("main part {main} has content type {}, not a main-document content type", BoundedContentType(got)),
         );
     }
-    acc.ran("CT-DUP-MAIN");
     check_dup_main(pkg, acc);
     if !pkg.manifest_twins {
         report_content_type_duplicates(pkg, false, acc);
@@ -704,27 +703,28 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
 fn report_content_type_duplicates(pkg: &Package, collided: bool, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-DUP-DEFAULT,CT-DUP-OVERRIDE";
-        collections: "field.content_types*4,field.dup_defaults*2,field.dup_overrides*2";
+        collections: "field.dup_defaults*2,field.dup_overrides*2";
         scope: "source-local duplicate declarations";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "report proven duplicates, including those from complete manifest twins";
         package_loss: "independent";
     }
 
-    if !collided || !pkg.content_types.dup_defaults.is_empty() {
+    let types = pkg.manifest_content_types();
+    if !collided || !types.dup_defaults.is_empty() {
         acc.ran("CT-DUP-DEFAULT");
     }
-    if !collided || !pkg.content_types.dup_overrides.is_empty() {
+    if !collided || !types.dup_overrides.is_empty() {
         acc.ran("CT-DUP-OVERRIDE");
     }
-    for ext in &pkg.content_types.dup_defaults {
+    for ext in &types.dup_defaults {
         acc.add(
             &CT_DUP_DEFAULT,
             Some("[Content_Types].xml".to_string()),
             format!("[Content_Types].xml declares two Default entries for extension {ext}"),
         );
     }
-    for part in &pkg.content_types.dup_overrides {
+    for part in &types.dup_overrides {
         acc.add(
             &CT_DUP_OVERRIDE,
             Some("[Content_Types].xml".to_string()),
@@ -783,11 +783,17 @@ fn check_dup_main(pkg: &Package, acc: &mut Acc) {
         rules: "CT-DUP-MAIN";
         collections: "access.missing*1,field.bytes*1,field.content_types*3,type.Vec*2";
         scope: "main-typed OPC parts; inert classification requires a selected ordinary main and complete internal target discovery";
-        loss: "selection unavailable or ambiguous; incomplete content-type or relationship discovery";
-        fallback: "retain proven cardinality findings when inertness cannot be established";
+        loss: "case-colliding content-type manifests; selection unavailable or ambiguous; incomplete content-type or relationship discovery";
+        fallback: "withhold the check for case-colliding manifests; otherwise retain proven cardinality findings when inertness cannot be established";
         package_loss: "independent";
     }
 
+    // An unambiguous manifest is required for this check, including when ordinary diagnostics
+    // can still use prefix types. Keep the embedded-package coverage from that prefix.
+    let check_main = !pkg.manifest_twins;
+    if check_main {
+        acc.ran("CT-DUP-MAIN");
+    }
     // The manifest supplies types to parts but is itself package metadata. A whole package embedded
     // through an altChunk is content, not a second main document or an XML part: the XML classifier
     // excludes it (never the part an officeDocument relationship selects), and its contents are not
@@ -806,7 +812,7 @@ fn check_dup_main(pkg: &Package, acc: &mut Acc) {
             } else if pkg.content_types.of(name).is_some_and(package::is_xml_content_type) || name.to_ascii_lowercase().ends_with(".rels") {
                 acc.note(format!("{name} is a package embedded through an altChunk relationship; its contents were not examined"));
             }
-        } else if main {
+        } else if check_main && main {
             main_typed.push(name);
         }
     }

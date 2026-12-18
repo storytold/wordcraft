@@ -100,7 +100,7 @@ fn next_order(order: &mut [usize]) -> bool {
 }
 
 fn ct_dup_rule(rule: &str) -> bool {
-    matches!(rule, "CT-DUP-DEFAULT" | "CT-DUP-OVERRIDE")
+    rule.starts_with("CT-DUP-")
 }
 
 fn withheld_note(name: &str) -> String {
@@ -174,8 +174,8 @@ fn assert_manifest_orbit(label: &str, orbit: &ManifestOrbit, manifests: &[Manife
         }
 
         let package = load(&bytes, &mut Acc::with_limits(limits)).unwrap();
-        let inputs: Vec<_> = diagnostic_entries(&package)
-            .filter(|entry| entry.name.eq_ignore_ascii_case(MANIFEST_A))
+        let inputs: Vec<_> = collided_manifest_entries(&package.entries)
+            .into_iter()
             .filter_map(|entry| entry.decoded.as_deref().map(|body| (reader_key(&entry.name, entry.leading_slashes), body)))
             .collect();
         assert_eq!(
@@ -183,7 +183,7 @@ fn assert_manifest_orbit(label: &str, orbit: &ManifestOrbit, manifests: &[Manife
             expected_inputs,
             "{label} {order:?}: merge input identity/body"
         );
-        let content_types = &package.content_types;
+        let content_types = package.manifest_content_types();
         let datatype = (zip.len() <= cap
             && expected_inputs.len() == identities.len()
             && expected_inputs.iter().all(|(_, body)| body.contains(DEFAULT_DAT)))
@@ -194,6 +194,8 @@ fn assert_manifest_orbit(label: &str, orbit: &ManifestOrbit, manifests: &[Manife
             credit,
             notes,
             inputs,
+            content_types.incomplete,
+            content_types.defaults.iter().collect::<BTreeMap<_, _>>(),
             content_types.overrides.iter().collect::<BTreeMap<_, _>>(),
             content_types.unanimous_defaults.iter().collect::<BTreeMap<_, _>>(),
         ))
@@ -228,6 +230,22 @@ fn collided_manifest_exact_multiplicity_small_orbits() {
             assert!((1..orders).contains(&pad_duplicates), "PKG-DUP-ENTRY must still change when the padding repeat crosses the cap");
         }
     }
+}
+
+#[test]
+fn manifest_fix2_repeated_suffix_keeps_prefix_defaults_out_of_the_merge() {
+    use ManifestRecord::{A, BClean, BDup};
+    let manifests = [A, BClean, BDup];
+    let records: Vec<_> = manifests.iter().map(|m| m.record()).chain(["pad1/", "pad2/", "pad3/"].map(|p| Record::new(p, 0, b""))).collect();
+    assert_manifest_orbit("repeated suffix keeps prefix defaults out of the merge", &ManifestOrbit::new(&records), &manifests, 0, 4);
+}
+
+#[test]
+fn manifest_fix2_repeated_suffix_keeps_prefix_overrides_out_of_the_merge() {
+    use ManifestRecord::{A, BDup2, Slash};
+    let manifests = [A, A, BDup2, Slash];
+    let records: Vec<_> = manifests.iter().map(|m| m.record()).chain(["pad1/", "pad2/"].map(|p| Record::new(p, 0, b""))).collect();
+    assert_manifest_orbit("repeated suffix keeps prefix overrides out of the merge", &ManifestOrbit::new(&records), &manifests, 0, 4);
 }
 
 #[test]
@@ -314,9 +332,9 @@ fn assert_dat_duplicate(report: &crate::Report, expected: bool) {
     assert_eq!(report.checks_run.contains(&"CT-DUP-DEFAULT"), expected);
 }
 
-fn clean_manifest_variants() -> Vec<Record> {
+fn clean_manifest_variants(count: usize) -> Vec<Record> {
     // Enumerate the 15 letter positions in byte order. The all-lowercase B sorts last.
-    (0..MANIFEST_ENTRY_CAP)
+    (0..count)
         .map(|mask| {
             let mut letter = 15;
             let name: Vec<_> = MANIFEST_B
@@ -336,25 +354,31 @@ fn clean_manifest_variants() -> Vec<Record> {
 
 #[test]
 fn manifest_fix1_last_sorted_unique_manifest_survives_body_cap() {
-    let mut records = vec![ManifestRecord::BDup.record()];
-    records.extend(clean_manifest_variants());
-    let orbit = ManifestOrbit::new(&records);
-    let mut bytes = orbit.bytes.clone();
-    let mut order: Vec<_> = (0..records.len()).collect();
-    for _ in 0..2 {
-        orbit.permute(0, &order, &mut bytes);
-        let report = crate::validate_bytes(&bytes);
-        assert_dat_duplicate(&report, true);
-        assert!(report.coverage_notes.iter().any(|note| note.contains("unique case-colliding [Content_Types].xml") && note.contains("entry body budget")));
-        order.swap(0, records.len() - 1);
+    // B is the all-lowercase variant. In the larger archive every spelling appears.
+    for count in [MANIFEST_ENTRY_CAP, (1 << 15) - 1] {
+        let mut records = vec![ManifestRecord::BDup.record()];
+        records.extend(clean_manifest_variants(count));
+        let orbit = ManifestOrbit::new(&records);
+        let mut bytes = orbit.bytes.clone();
+        let mut order: Vec<_> = (0..records.len()).collect();
+        for _ in 0..2 {
+            orbit.permute(0, &order, &mut bytes);
+            let report = crate::validate_bytes(&bytes);
+            assert_dat_duplicate(&report, true);
+            let omitted = records.len() - MANIFEST_ENTRY_CAP;
+            assert!(report.coverage_notes.iter().any(|note| {
+                note.contains("unique case-colliding [Content_Types].xml") && note.ends_with(&format!("({omitted} total)"))
+            }));
+            order.swap(0, records.len() - 1);
+        }
     }
 }
 
 #[test]
 fn manifest_fix1_repeated_keys_spend_no_manifest_body_slots() {
     let mut records = vec![ManifestRecord::BDup.record()];
-    records.extend(clean_manifest_variants());
-    records.extend(clean_manifest_variants());
+    records.extend(clean_manifest_variants(MANIFEST_ENTRY_CAP));
+    records.extend(clean_manifest_variants(MANIFEST_ENTRY_CAP));
     let report = crate::validate_bytes(&build(&records));
     assert_dat_duplicate(&report, true);
 }
@@ -362,7 +386,7 @@ fn manifest_fix1_repeated_keys_spend_no_manifest_body_slots() {
 #[test]
 fn manifest_fix1_repeated_key_outside_body_cap_has_exact_note() {
     let mut records = vec![ManifestRecord::BDup.record()];
-    records.extend(clean_manifest_variants());
+    records.extend(clean_manifest_variants(MANIFEST_ENTRY_CAP));
     records.push(ManifestRecord::BClean.record());
     let report = crate::validate_bytes(&build(&records));
     assert_dat_duplicate(&report, false);
@@ -464,4 +488,81 @@ fn manifest_fix1_unique_suffix_displacement_has_accurate_coverage() {
     assert!(report.coverage_notes.iter().any(|note| note.contains("The 20000-entry body budget selected manifest bodies beyond the reader prefix (1 total)")
         && note.contains("displaced other prefix entries (1 total)")));
     assert!(!report.coverage_notes.iter().any(|note| note.contains("only the first 20000 were examined")));
+}
+
+#[test]
+fn manifest_fix2_repeated_twin_crosses_the_body_cap() {
+    let a = ManifestRecord::A.body().replace(
+        DEFAULT_DAT,
+        &format!(
+            r#"<Default Extension="doc" ContentType="{MAIN_CONTENT_TYPE}"/><Override PartName="/probe.dat" ContentType="{XML}"/>{DEFAULT_DAT}{DEFAULT_DAT}"#
+        ),
+    );
+    let mut records = vec![Record::new(MANIFEST_A, 0, &a), Record::new("one.doc", 0, b"<x/>"), Record::new("two.doc", 0, b"<x/>")];
+    records.extend((0..MANIFEST_ENTRY_CAP - 4).map(|i| Record::new(format!("p{i:05}/"), 0, b"")));
+    records.push(Record::new("xxxxxxxxxxxxxxxxxx/", 0, b""));
+    records.extend([ManifestRecord::BClean.record(), ManifestRecord::BDup.record()]);
+    let orbit = ManifestOrbit::new(&records);
+    let mut bytes = orbit.bytes.clone();
+    let limits = crate::Limits::default();
+    let observations = [[0, 1, 2], [1, 0, 2]].map(|order| {
+        orbit.permute(MANIFEST_ENTRY_CAP - 1, &order, &mut bytes);
+        let mut acc = Acc::with_limits(limits);
+        let pkg = load(&bytes, &mut acc).expect("directory accepted");
+        assert!(pkg.entries_truncated && pkg.directory_truncated);
+        let decoded: Vec<_> = pkg.entries.iter().filter(|entry| entry.name.eq_ignore_ascii_case(MANIFEST_A)).filter_map(|entry| entry.decoded.as_deref()).collect();
+        assert_eq!(decoded, [a.as_str()]);
+        let report = crate::validate_bytes(&bytes);
+        assert_dat_duplicate(&report, true);
+        assert!(report.coverage_notes.contains(&withheld_note(MANIFEST_B)));
+        (
+            pkg.manifest_content_types().of("probe.dat").map(str::to_string),
+            report.findings.iter().filter(|finding| finding.rule == "CT-DUP-MAIN").count(),
+            report.checks_run.contains(&"CT-DUP-MAIN"),
+        )
+    });
+    assert_eq!(observations[0], observations[1]);
+    assert_eq!(observations[0], (None, 0, false));
+}
+
+#[test]
+fn manifest_fix2_suffix_selection_counts_an_omitted_prefix_manifest() {
+    let mut records = clean_manifest_variants(MANIFEST_ENTRY_CAP);
+    let zzz = ManifestRecord::BDup.body().replace("dat", "zzz");
+    records.last_mut().unwrap().body = zzz.into_bytes();
+    let control = crate::validate_bytes(&build(&records));
+    assert!(control.findings.iter().any(|f| f.rule == "CT-DUP-DEFAULT" && f.message.ends_with("extension zzz")));
+
+    records.push(ManifestRecord::BDup.record());
+    let report = crate::validate_bytes(&build(&records));
+    assert_dat_duplicate(&report, true);
+    assert!(report.coverage_notes.iter().any(|note| note.contains("omitted unique case-colliding [Content_Types].xml bodies (1 total)")));
+    let entry_limit = report.coverage_notes.iter().find(|note| note.contains("selected manifest bodies beyond the reader prefix (1 total)"));
+    assert!(entry_limit.is_some_and(|note| note.contains("displaced other prefix entries (1 total)")), "{entry_limit:?}");
+}
+
+#[test]
+fn manifest_fix2_interrupted_count_blocks_all_body_reads() {
+    let bytes = build(&[ManifestRecord::A.record(), ManifestRecord::BClean.record(), ManifestRecord::BDup.record(), Record::new("pad/", 0, b"")]);
+    let zip = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+    let footer = find_eocd(&bytes).unwrap();
+    let dir = central_directory(&bytes, 3, &footer).unwrap();
+    let interrupted = &bytes[..dir.examined_end + 3];
+    for cap in [2, 3] {
+        let dir = central_directory(&bytes, cap, &footer).unwrap();
+        let counts = collided_manifest_counts(interrupted, &dir, &zip).unwrap();
+        assert!(!counts.complete);
+        assert_eq!(counts.by_index[&0], 1);
+        assert_eq!(counts.by_index[&1], 2);
+        assert_eq!(counts.body_is_unique(0), Some(false));
+        assert_eq!(counts.body_is_unique(1), Some(false));
+
+        let mut schedule = build_read_schedule(&zip, 2, &HashSet::new());
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        schedule_collided_manifests(&zip, &counts, &mut schedule, &mut acc);
+        assert_eq!(schedule, [0, 1]); // Both prefix identities remain as blank entries.
+        let report = acc.finish();
+        assert!(report.coverage_notes.contains(&withheld_note(MANIFEST_B)));
+        assert!(report.coverage_notes.iter().any(|note| note == COUNT_FAILED));
+    }
 }
