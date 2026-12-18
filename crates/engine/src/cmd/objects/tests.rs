@@ -3240,3 +3240,29 @@ fn word_delete_and_typing_over_follower_reconnect_chain() {
         assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]], "{command}");
     }
 }
+
+
+/// Ribbon table deletion must splice the same linked stories as keyboard deletion.
+#[test]
+fn ribbon_table_deletion_reconnects_linked_text_box() {
+    for command in ["table.deleteRow", "table.deleteColumn", "table.deleteTable"] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("caret.set", &json!({"pos": Pos::body(0, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+        let path = s.doc.para_paths(StoryRef::Body).into_iter().find(|p| p.depth() > 0).unwrap();
+        let pos = Pos { story: StoryRef::Body, path, off: 0 };
+        s.run("caret.set", &json!({"pos": pos})).unwrap();
+        let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("shape.link", &json!({"target": 1})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+        s.run("caret.set", &json!({"pos": pos})).unwrap();
+        s.run(command, &json!({})).unwrap();
+        assert!(s.doc.parts[&a].body.next.is_none(), "{command}");
+        assert!(!s.doc.parts.contains_key(&b), "{command}");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]], "{command}");
+    }
+}

@@ -36,7 +36,18 @@ pub(in crate::cmd) fn col(s: &mut Session, right: bool) -> CmdResult {
     fix_caret(s, &tp, r, if right { c + 1 } else { c })
 }
 
-pub(super) fn del_row(s: &mut Session, _: &Value) -> CmdResult {
+pub(super) fn del_row(s: &mut Session, args: &Value) -> CmdResult {
+    let before = super::super::anchored_text_boxes_before_delete(s);
+    let result = del_row_inner(s, args);
+    if result.is_ok()
+        && let Some(before) = before
+    {
+        super::super::repair_deleted_text_boxes(s, &before);
+    }
+    result
+}
+
+fn del_row_inner(s: &mut Session, _: &Value) -> CmdResult {
     let (tp, r, _) = cell(s)?;
     let rows: std::collections::BTreeSet<usize> = selected_cells(s).into_iter().map(|x| x.0).collect();
     let story = s.sel.focus.story;
@@ -55,7 +66,18 @@ pub(super) fn del_row(s: &mut Session, _: &Value) -> CmdResult {
     fix_caret(s, &tp, r, 0)
 }
 
-pub(super) fn del_col(s: &mut Session, _: &Value) -> CmdResult {
+pub(super) fn del_col(s: &mut Session, args: &Value) -> CmdResult {
+    let before = super::super::anchored_text_boxes_before_delete(s);
+    let result = del_col_inner(s, args);
+    if result.is_ok()
+        && let Some(before) = before
+    {
+        super::super::repair_deleted_text_boxes(s, &before);
+    }
+    result
+}
+
+fn del_col_inner(s: &mut Session, _: &Value) -> CmdResult {
     let (tp, r, c) = cell(s)?;
     let cells = selected_cells(s);
     let story = s.sel.focus.story;
@@ -129,7 +151,11 @@ pub(in crate::cmd) fn delete_table_at(s: &mut Session, tp: &Path) -> CmdResult {
     if let Some(done) = guard_delete(s, &spans)? {
         return Ok(done);
     }
+    let before = super::super::anchored_text_boxes_before_delete(s);
     s.doc.remove_block(story, &tp)?;
+    if let Some(before) = before {
+        super::super::repair_deleted_text_boxes(s, &before);
+    }
     s.sel = Selection::caret(s.doc.clamp(&Pos { story, path: tp, off: 0 }));
     sel_result(s)
 }
