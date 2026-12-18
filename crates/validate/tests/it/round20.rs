@@ -1,9 +1,7 @@
 //! Round 20 binding H6 probes; raw metadata is patched only in synthetic ZIP headers.
 #![allow(dead_code)]
-#[path = "../common/raw_zip.rs"]
-mod raw_zip;
 use crate::common::*;
-use raw_zip::Record;
+use crate::raw_zip::Record;
 use std::io::{Cursor, Write};
 use wordcraft_validate::{Report, Severity, Verdict, validate_bytes, validate_path};
 
@@ -248,7 +246,7 @@ fn h6_p3_leading_slash_and_directory_duplicates() {
         &["word/f.xml"],
         &[],
     );
-    duplicate_orders(records(Doc::minimal()), vec![Record::new("word/x/", 0, b""), Record::new("word/x/", 0, b"")], &["word/x/"], &[]);
+    duplicate_orders(records(Doc::minimal()), vec![Record::new("word/x/", 0, b""), Record::new("word/x/", 0x800, b"")], &["word/x/"], &[]);
 }
 #[test]
 fn h6_p8_combined_groups() {

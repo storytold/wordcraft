@@ -203,18 +203,34 @@ pub fn validate_bytes(bytes: &[u8]) -> Report {
 
 /// [`validate_bytes`] with explicit [`Limits`] (used by the budget tests).
 pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
-    let mut acc = Acc::with_limits(limits);
+    let (report, cap_bound) = validate_pass(bytes, limits, true);
+    if cap_bound {
+        // C6: a report cap bound on an admitted exact-twin package, so the identity findings could
+        // change which findings survive. Roll back by running the whole validation again with the
+        // admission off: a fresh accumulator and a fresh loader pass with its own byte total,
+        // independent of the candidate's. That run is the base path by construction.
+        return validate_pass(bytes, limits, false).0;
+    }
+    report
+}
+
+/// One whole validation, and whether an admitted exact-twin package's report met a cap event. With
+/// `twins` off nothing is admitted and the flag is always false.
+fn validate_pass(bytes: &[u8], limits: Limits, twins: bool) -> (Report, bool) {
+    let acc = Acc::with_limits(limits);
+    let mut acc = if twins { acc } else { acc.without_twins() };
     if bytes.len() > limits.input_bytes {
         acc.note(format!("the input is {} bytes, over the {}-byte examination limit; it was not examined", bytes.len(), limits.input_bytes));
         acc.set_incomplete();
-        return acc.finish();
+        return (acc.finish(), false);
     }
     let Some(pkg) = package::load(bytes, &mut acc) else {
-        return acc.finish();
+        return (acc.finish(), false);
     };
     check_doctypes(&pkg, &mut acc);
     check_document(&pkg, &mut acc);
-    acc.finish()
+    let cap_bound = acc.twin_groups() > 0 && acc.cap_events() > 0;
+    (acc.finish(), cap_bound)
 }
 
 /// Apply document checks after the package-wide prolog scan.
@@ -9655,6 +9671,74 @@ mod budget_tests {
             "the duplicate must still be reported under a generous budget: {:?}",
             full.findings
         );
+    }
+
+    /// The archive of the minimal package plus `extra` parts, with one more raw record repeating
+    /// `repeated` byte for byte (a same-length alias renamed in place).
+    fn twinned(extra: &[(&str, Vec<u8>)], repeated: &str) -> Vec<u8> {
+        let mut all: Vec<(&str, Vec<u8>)> = vec![
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ];
+        all.extend(extra.iter().cloned());
+        let body = all.iter().find(|(n, _)| *n == repeated).unwrap().1.clone();
+        let alias = format!("~{}", &repeated[1..]);
+        all.push((&alias, body));
+        replace_same_len(&tiny_zip(&all), alias.as_bytes(), repeated.as_bytes())
+    }
+
+    fn json_of(report: &Report) -> serde_json::Value {
+        serde_json::to_value(report).unwrap()
+    }
+
+    /// C7: two reader keys equal after the slash trim and ASCII case fold keep the package on the
+    /// base path, whatever else holds (the first-match manifest lookups are order dependent there).
+    #[test]
+    fn package_with_case_equal_keys_keeps_the_base_path() {
+        let limits = Limits::default();
+        let control = twinned(&[], "word/document.xml");
+        assert!(validate_bytes_limited(&control, limits).coverage_notes.iter().any(|n| n.contains("byte-identical")), "control is admitted");
+        let zip = twinned(&[("[content_types].xml", b"<Types/>".to_vec())], "[Content_Types].xml");
+        let report = validate_bytes_limited(&zip, limits);
+        assert!(report.coverage_notes.iter().all(|n| !n.contains("byte-identical")), "{:?}", report.coverage_notes);
+        assert_eq!(json_of(&report), json_of(&validate_pass(&zip, limits, false).0));
+    }
+
+    /// C6: when a report cap binds on an admitted package, the whole validation runs again with the
+    /// admission off, with its own fresh accumulator and loader pass, so the answer is the base path's.
+    #[test]
+    fn a_report_cap_event_rolls_the_package_back_to_the_base_path() {
+        let parts: Vec<(&str, Vec<u8>)> = ["a.bin", "b.bin", "c.bin", "d.bin"].iter().map(|n| (*n, b"1".to_vec())).collect();
+        let zip = twinned(&parts, "word/document.xml");
+        // The four undeclared parts fit a cap of four findings per rule: the package is admitted.
+        let fits = Limits { findings_per_rule: 4, ..Limits::default() };
+        let (admitted, cap_bound) = validate_pass(&zip, fits, true);
+        assert!(!cap_bound && admitted.coverage_notes.iter().any(|n| n.contains("byte-identical")), "{:?}", admitted.coverage_notes);
+        // With a cap of three, the fourth finding is refused: a cap event.
+        let binds = Limits { findings_per_rule: 3, ..Limits::default() };
+        let (_, cap_bound) = validate_pass(&zip, binds, true);
+        assert!(cap_bound, "the candidate met a cap event");
+        let report = validate_bytes_limited(&zip, binds);
+        assert!(report.coverage_notes.iter().all(|n| !n.contains("byte-identical")), "{:?}", report.coverage_notes);
+        assert_eq!(json_of(&report), json_of(&validate_pass(&zip, binds, false).0));
+    }
+
+    /// C1 at a reduced cap: R and K at most `entries - 1` are admitted, one more keeps the base path.
+    #[test]
+    fn the_entry_count_boundary_follows_the_configured_cap() {
+        let dirs = |n: usize| -> Vec<(String, Vec<u8>)> { (0..n).map(|i| (format!("d{i}/"), Vec::new())).collect() };
+        let at = |dirs_n: usize| {
+            let owned = dirs(dirs_n);
+            let extra: Vec<(&str, Vec<u8>)> = owned.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+            let zip = twinned(&extra, "word/document.xml");
+            validate_bytes_limited(&zip, Limits { entries: 12, ..Limits::default() }).coverage_notes.iter().any(|n| n.contains("byte-identical"))
+        };
+        // 4 parts + dirs + 1 twin: R = 5 + dirs.
+        assert!(at(6), "R = 11 = cap - 1");
+        assert!(!at(7), "R = 12 = cap");
+        assert!(!at(8), "R = 13");
     }
 
     /// Incomplete archive entry or central-directory duplicate discovery must not supply unique-owner
