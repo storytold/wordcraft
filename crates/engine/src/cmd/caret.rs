@@ -89,7 +89,16 @@ fn heading(s: &mut Session, next: bool) -> CmdResult {
     if from.story != StoryRef::Body {
         return sel_result(s);
     }
+    let hidden_in_outline = (s.view.mode == ViewMode::Outline).then(|| {
+        let levels = wordcraft_layout::outline::levels(&s.doc);
+        wordcraft_layout::outline::hidden(&levels, &s.view.outline.view())
+    });
     let is_heading = |path: &Path| {
+        if let Some(hidden) = &hidden_in_outline {
+            if path.0.len() != 1 || path.0.first().is_none_or(|block| hidden.get(*block as usize).copied().unwrap_or(true)) {
+                return false;
+            }
+        }
         s.doc.para(StoryRef::Body, path).is_some_and(|para| {
             let props = s.doc.styles.resolve_para(&para.props);
             props.outline_level.is_some_and(|level| level < 9) && !props.style.starts_with("TOC") && !para.plain_text().trim().is_empty()
@@ -798,5 +807,20 @@ mod heading_tests {
             let assignment = s.run("tools.customizeKeyboard", &serde_json::json!({"key": key}));
             assert!(assignment.is_ok_and(|value| value["assignedTo"] == id), "{key} dispatches {id}");
         }
+    }
+
+    #[test]
+    fn outline_heading_navigation_skips_collapsed_targets_in_both_directions() {
+        let mut s = Session::new(Document::from_text("One\na\nTwo\nb\nThree\nc"));
+        for (block, style) in [(0, "Heading1"), (2, "Heading2"), (4, "Heading1")] {
+            s.doc.para_mut(StoryRef::Body, &Path::top(block)).expect("outline fixture heading").props.style = Some(style.into());
+        }
+        assert!(s.run("view.outline", &Value::Null).is_ok());
+        s.sel = Selection::caret(Pos::body(0, 0));
+        assert!(s.run("outline.collapse", &Value::Null).is_ok());
+        assert!(s.run("caret.nextHeading", &Value::Null).is_ok());
+        assert_eq!(s.sel.focus, Pos::body(4, 0), "Next skips the collapsed heading and lands on the next shown heading");
+        assert!(s.run("caret.previousHeading", &Value::Null).is_ok());
+        assert_eq!(s.sel.focus, Pos::body(0, 0), "Previous skips the collapsed heading and lands on the previous shown heading");
     }
 }
