@@ -66,6 +66,21 @@ pub(crate) const CHART_CONTENT_TYPE: &str = "application/vnd.openxmlformats-offi
 pub(crate) const XML_CONTENT_TYPE: &str = "application/xml";
 /// A custom-XML item-properties part's content type (lowercased for normalized matching).
 pub(crate) const CUSTOM_XML_PROPS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.customxmlproperties+xml";
+/// Standard spellings of the lowercased catalogue types above, for messages only: the lowercase
+/// constants are comparison keys, but the standard writes these types in camelCase.
+const CONTENT_TYPE_DISPLAY: &[(&str, &str)] = &[
+    (COMMENTS_EXTENDED_CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"),
+    (COMMENTS_IDS_CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsIds+xml"),
+    (FONT_TABLE_CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml"),
+    (WEB_SETTINGS_CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.wordprocessingml.webSettings+xml"),
+    (CUSTOM_XML_PROPS_CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.customXmlProperties+xml"),
+];
+
+/// The standard spelling of a catalogue content type's comparison key, for display in messages;
+/// a type with no distinct spelling is returned as given.
+pub(crate) fn display_content_type(key: &str) -> &str {
+    CONTENT_TYPE_DISPLAY.iter().find(|(k, _)| *k == key).map_or(key, |(_, shown)| shown)
+}
 /// The custom document-properties part's content type (docProps/custom.xml).
 pub(crate) const CUSTOM_PROPERTIES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.custom-properties+xml";
 

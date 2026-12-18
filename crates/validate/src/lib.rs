@@ -2269,7 +2269,12 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 Resolution::Unknown(_) => target.clone(),
                 Resolution::Ambiguous(_) => target.clone(),
             };
-            let message = format!("relationship {} ({kind}) in {} targets {part}, whose content type {ct} is not the required {want}", r.id, rp.name);
+            let message = format!(
+                "relationship {} ({kind}) in {} targets {part}, whose content type {ct} is not the required {}",
+                r.id,
+                rp.name,
+                package::display_content_type(want)
+            );
             match kind {
                 "glossaryDocument" => acc.add_graded(&CT_MISMATCH_GLOSSARY, Some(part), message),
                 "commentsExtended" | "commentsIds" | "people" => acc.add_graded(&CT_MISMATCH_EXTENSION, Some(part), message),
