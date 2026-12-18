@@ -30,6 +30,11 @@ and the new document is left as it is.
 `ui.zotero.status` returns the current state. A successful `ui.zotero.answer` returns
 `{"answered": n}` for the selected button.
 
+A citation shown as one character, such as a numeric style's superscript 7, has no room for the
+caret inside it, so Add/Edit Citation also edits it when the caret is right before or after it
+(where a click on the digit puts the caret). A longer citation is edited with the caret inside it;
+with the caret just before or after it, Add/Edit Citation adds a new citation there.
+
 From a terminal, against a file:
 
 ```
