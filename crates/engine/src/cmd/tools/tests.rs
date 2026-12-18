@@ -3691,34 +3691,37 @@ fn cleanup_languages_cleans_parts_channels_and_style_tags() {
     let p = s.doc.para_mut(StoryRef::Part(part), &vec![0]).unwrap();
     p.runs[0].props.lang_bidi = Some("ar-SA".into());
     p.runs[0].props.lang_ea = Some("ja-JP".into());
+    use wordcraft_doc::styles::{PartFormat, TablePart};
     let styles = Arc::make_mut(&mut s.doc.styles);
     styles.styles[0].chr.lang = Some("it-IT".into());
-    let marker_before = s.doc.parts[&part].blocks[0].as_para().unwrap().runs[0].props.clone();
+    let table_style = styles.styles.iter_mut().find(|style| style.id == "TableNormal").unwrap();
+    let mut first_row = PartFormat::default();
+    first_row.chr.lang_ea = Some("ko-KR".into());
+    table_style.set_table_part(TablePart::FirstRow, first_row);
+    let run_before = s.doc.parts[&part].blocks[0].as_para().unwrap().runs[0].props.clone();
     let result = s.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":[]})).unwrap();
-    assert_eq!(result["replacedLanguages"].as_array().unwrap().len(), 4);
+    assert_eq!(result["replacedLanguages"], json!(["ar-SA", "de-DE", "it-IT", "ja-JP", "ko-KR"]));
     let run = &s.doc.parts[&part].blocks[0].as_para().unwrap().runs[0].props;
     assert_eq!(run.lang_bidi.as_deref(), Some("en-US"));
     assert_eq!(run.lang_ea.as_deref(), Some("en-US"));
-    assert_ne!(run, &marker_before);
+    assert_ne!(run, &run_before);
     assert_eq!(s.doc.styles.styles[0].chr.lang.as_deref(), Some("en-US"));
+    let table_style = s.doc.styles.styles.iter().find(|style| style.id == "TableNormal").unwrap();
+    assert_eq!(table_style.table_part(TablePart::FirstRow).chr.lang_ea.as_deref(), Some("en-US"));
 }
 
 #[test]
 fn cleanup_languages_preserves_marker_only_props_and_refuses_untracked_default_channels() {
     let mut s = Session::new(Document::from_text("marker"));
-    let p = match Arc::make_mut(&mut s.doc.body[0]) {
-        Block::Para(p) => p,
-        _ => unreachable!(),
-    };
+    let p = s.doc.para_mut(StoryRef::Body, &vec![0]).unwrap();
     p.text = "\u{fffc}".into();
-    let mut props = wordcraft_doc::CharProps::default();
-    props.lang = Some("de-DE".into());
-    p.runs = vec![wordcraft_doc::Run { len: 3, props: props.clone() }];
+    let props = wordcraft_doc::CharProps { lang: Some("de-DE".into()), ..Default::default() };
+    p.runs = vec![wordcraft_doc::Run { len: p.text.len(), props }];
     p.touch();
     let before = p.runs[0].props.clone();
     s.doc.settings.track_changes = true;
     s.prefs.markup.track_formatting = true;
-    s.doc.styles.default_chr.lang_bidi = Some("ar-SA".into());
+    Arc::make_mut(&mut s.doc.styles).default_chr.lang_bidi = Some("ar-SA".into());
     let doc_before = s.doc.clone();
     assert!(s.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":[]})).is_err());
     assert!(s.doc == doc_before, "tracked refusal must be atomic");
