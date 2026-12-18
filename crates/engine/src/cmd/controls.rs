@@ -679,10 +679,13 @@ fn toggle_check_box(s: &mut Session, v: &Value) -> CmdResult {
         if p::bool(v, "value") == Some(false) {
             return Err(CmdError::Params("Select a different radio choice to change the group.".into()));
         }
+        // A form's ID is document-wide, so its group may have choices in any story (a choice
+        // pasted into a header or a text box keeps its form): clear checked peers everywhere.
         let mut changes: Vec<_> = s
             .doc
-            .control_ranges(r.start.story)
+            .control_stories()
             .into_iter()
+            .flat_map(|story| s.doc.control_ranges(story))
             .filter(|peer| {
                 peer.start != r.start
                     && peer.control.radio_state().is_some_and(|state| state.form == radio.form && state.group == radio.group)
@@ -695,8 +698,11 @@ fn toggle_check_box(s: &mut Session, v: &Value) -> CmdResult {
         }
         // Replacing a mark can change its UTF-8 width. Apply later ranges first so earlier
         // positions remain valid. Imported radio choices occupy an ordinary inline range.
+        // Positions compare story first, so each story's ranges stay together, latest first.
         changes.sort_unstable_by(|(a, _), (b, _)| b.start.cmp(&a.start));
-        if changes.iter().any(|(range, _)| range.start.path != range.end.path) || changes.windows(2).any(|pair| pair[1].0.end > pair[0].0.start) {
+        if changes.iter().any(|(range, _)| range.start.path != range.end.path)
+            || changes.windows(2).any(|pair| pair[1].0.start.story == pair[0].0.start.story && pair[1].0.end > pair[0].0.start)
+        {
             return Err(CmdError::Disabled("The radio choices overlap or span multiple paragraphs.".into()));
         }
         for (range, value) in changes {
