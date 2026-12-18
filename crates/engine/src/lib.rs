@@ -207,6 +207,26 @@ pub mod p {
     pub fn bool(v: &Value, k: &str) -> Option<bool> {
         v.get(k).and_then(Value::as_bool)
     }
+    /// Read an optional properties object. Unknown non-null keys are refused: the parsed value is
+    /// serialized back, and every non-null input key must be one the value can produce. `None` when
+    /// `k` is absent. A known field set to `null` is accepted and keeps its current value (the
+    /// overlay applies only `Some` fields); an unknown key set to `null` is still ignored.
+    pub fn props<T>(v: &Value, k: &str) -> Result<Option<T>, CmdError>
+    where
+        T: serde::de::DeserializeOwned + serde::Serialize,
+    {
+        let Some(raw) = v.get(k) else { return Ok(None) };
+        let parsed: T = serde_json::from_value(raw.clone()).map_err(|e| CmdError::Params(e.to_string()))?;
+        let normalized = serde_json::to_value(&parsed).map_err(|e| CmdError::Params(e.to_string()))?;
+        if let (Some(input), Some(output)) = (raw.as_object(), normalized.as_object()) {
+            for (key, value) in input {
+                if !value.is_null() && !output.contains_key(key) {
+                    return Err(CmdError::Params(format!("unknown field `{key}` in `{k}`")));
+                }
+            }
+        }
+        Ok(Some(parsed))
+    }
     /// The `value` param, or the first positional-ish string.
     pub fn value(v: &Value) -> Option<&Value> {
         v.get("value")

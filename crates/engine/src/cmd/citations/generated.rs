@@ -110,7 +110,7 @@ pub(in crate::cmd) fn wrapped_list(s: &Session, i: usize) -> Option<(String, usi
     None
 }
 
-fn list_kind(p: &Paragraph) -> Option<String> {
+pub(super) fn list_kind(p: &Paragraph) -> Option<String> {
     p.objects.iter().find_map(list_field)
 }
 

@@ -112,12 +112,12 @@ pub struct Session {
     pub author: String,
     /// Initials for comments (File › Options › General); empty = the name's initials.
     pub initials: String,
-    /// Format painter: copied formatting waiting to be applied (and whether it stays on).
-    pub painter: Option<(CharProps, wordcraft_doc::props::ParaProps, bool)>,
+    /// Format Painter: character formatting, eligible paragraph formatting and whether the brush stays on.
+    pub painter: Option<(CharProps, Option<wordcraft_doc::props::ParaProps>, bool)>,
     /// Formatting picked up by Copy Formatting (Mod+Shift+C): Paste Formatting applies it as often
     /// as asked, as in Word, until the next Copy Formatting. A Format Painter pick is stored here
-    /// as well.
-    pub copied_format: Option<(CharProps, wordcraft_doc::props::ParaProps)>,
+    /// as well. A partial source selection captures character formatting only.
+    pub copied_format: Option<(CharProps, Option<wordcraft_doc::props::ParaProps>)>,
     /// Last message for the status bar / agents.
     pub status: String,
     /// Headers/footers `insert.createHeader`/`insert.createFooter` made for a page that had none
@@ -134,6 +134,9 @@ pub struct Session {
     /// follows (`cmd::review`). It names its document and selection, so it is shared by the open
     /// documents and stops counting once either changes.
     pub(crate) review_target: Option<crate::cmd::review::ReviewTarget>,
+    /// Actual post-edit selection recorded by a command (e.g. `edit.replace`) before advancing
+    /// the caret to the next match, used to map scoped Find results accurately.
+    pub(crate) edit_after: Option<Selection>,
     /// Undo and redo steps. Shared so `run` can snapshot both stacks cheaply (a pointer per
     /// step) and put them back exactly when a command fails.
     history: Vec<Arc<Undo>>,
@@ -167,6 +170,8 @@ pub struct Session {
     untitled: u32,
     /// `rev` when the document was made, for [`Session::is_untouched_blank`].
     made_rev: u64,
+    /// Bumped by every password change ([`Session::password_rev`]); not a revision of the text.
+    password_rev: u64,
     /// What Restrict Editing's outright refusals depend on, for greying out commands
     /// ([`Session::why_disabled`]): computed once per document, revision and author instead of
     /// for every button on every frame.

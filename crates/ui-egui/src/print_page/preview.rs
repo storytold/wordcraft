@@ -100,10 +100,14 @@ fn composite_page(image: &mut ColorImage, straight: &[u8], page_w: usize, x0: i6
     }
 }
 
+/// Width of the sheet outline in logical points, space permitting.
 const EDGE_WIDTH: f32 = 1.0;
 /// Fit inside the plot frame with room for the stroke and its antialiasing.
 const FIT_INSET: f32 = 5.0;
 
+/// Mark the paper's edge when the preview well is as light as the sheet (#9111).
+/// Use the well's foreground for contrast and leave a device pixel between the outline
+/// and the page image where space allows. In a tight fit the outline takes priority.
 fn paint_sheet_edge(draw: &ContentPainterCx, picture: Rect) {
     let painter = &draw.painter;
     let edge_color = draw.ink_on(SurfaceKind::Well);
@@ -162,7 +166,13 @@ fn band_with_pixel(min: f32, max: f32, clip_min: f32, clip_max: f32, scale: f32,
 /// The preview (#1156): the sheet fills the pane, a bar below pages through the sheets and zooms; zoomed in,
 /// the sheet pans.
 pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
-    let params = app.print.settings.params();
+    let params = match app.print.pdf_params(crate::printing::printer_name(&app.printing.settings)) {
+        Ok(params) => params,
+        Err(error) => {
+            Text::new(error).show(ui);
+            return;
+        }
+    };
     let sheets = match wordcraft_engine::print::sheets(&params, lay, app.session.current_pages(lay)) {
         Ok(sheets) => sheets,
         Err(error) => {
