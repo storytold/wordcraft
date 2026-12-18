@@ -42,7 +42,7 @@ fn inset(d: &Document) -> f32 {
 
 fn document(levels: usize) -> Document {
     let mut d = Document::new();
-    d.settings.compat_mode = 12;
+    d.settings.compat_mode = Some(12);
     let mut blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Inner", Default::default()))];
     for _ in 0..levels {
         let nested = table(300.0, MARGIN, blocks);
@@ -82,7 +82,7 @@ fn an_outer_table_still_moves_out_by_its_margin() {
 #[test]
 fn a_table_at_the_top_of_a_text_box_still_moves_out_by_its_margin() {
     let mut d = Document::new();
-    d.settings.compat_mode = 12;
+    d.settings.compat_mode = Some(12);
     let inner = vec![para_block(Paragraph::with_text("Inner", Default::default()))];
     let mut t = table(200.0, MARGIN, inner);
     // An older-mode table moves out only with an explicit indent (#3407).
@@ -128,7 +128,7 @@ fn a_floating_nested_table_still_moves_out_by_its_margin() {
 #[test]
 fn the_reading_view_fits_a_floating_nested_table_by_its_old_outdent() {
     let mut d = Document::new();
-    d.settings.compat_mode = 14;
+    d.settings.compat_mode = Some(14);
     let mut inner = table(300.0, MARGIN, vec![para_block(Paragraph::with_text("Inner", Default::default()))]);
     inner.props.indent = Some(20.0);
     inner.props.float = Some(TableFloat { h_rel: Anchor::Column, v_rel: Anchor::Paragraph, ..Default::default() });
@@ -147,7 +147,7 @@ fn the_reading_view_fits_a_floating_nested_table_by_its_old_outdent() {
 fn in_mode_15_a_nested_tables_text_is_inset_by_its_margin() {
     for levels in 1..=3 {
         let mut d = document(levels);
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let inset = inset(&d);
         assert!((inset - MARGIN * levels as f32).abs() < 0.01, "{levels} levels: inner text {inset}pt in");
     }
@@ -197,7 +197,7 @@ fn line_in(d: &Document) -> f32 {
 /// [`document`]`(1)` in `mode`, its nested table with a 1.5pt left line.
 fn lined(mode: u32) -> Document {
     let mut d = document(1);
-    d.settings.compat_mode = mode;
+    d.settings.compat_mode = Some(mode);
     nested(&mut d).props.borders = Some(Borders { left: Some(Border::single(1.5)), ..Default::default() });
     d
 }
