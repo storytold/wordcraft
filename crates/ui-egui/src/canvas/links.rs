@@ -53,6 +53,8 @@ pub(crate) fn follow_link(app: &mut WordApp, link: String) {
         }
     } else if let Some(url) = followable_link(&link) {
         app.canvas.open_url = Some(url);
+    } else if wordcraft_doc::link::has_followable_scheme(&link) {
+        app.status(tl!("This link is not a valid web or email address"));
     } else {
         app.status(tl!("Only web (http, https) and email (mailto) links can be followed"));
     }

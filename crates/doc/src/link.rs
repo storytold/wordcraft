@@ -2,13 +2,20 @@
 //! document: followed by the OS, or written into an exported HTML/Markdown file where a browser
 //! would run them.
 
-/// The URL Ctrl/⌘+click may hand to the system, if any: a web link with a host or an email link,
-/// so a document can't launch `file:` paths, programs or custom-scheme handlers. Exact: a leading
-/// space or a control character makes it not a link. Returns what must be opened (see
-/// `opened_form`).
+/// Whether `url` starts with a scheme Ctrl/⌘+click may follow (`http`, `https` or `mailto`). Exact:
+/// a leading space or a control character makes it not a link. Says nothing about whether the
+/// rest of the link is well formed (see `followable_url`).
+pub fn has_followable_scheme(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, _)| ["http", "https", "mailto"].iter().any(|s| scheme.eq_ignore_ascii_case(s)))
+}
+
+/// The URL Ctrl/⌘+click may hand to the system, if any: a web or email link, so a document can't
+/// launch `file:` paths, programs or custom-scheme handlers. Exact: a leading space or a control
+/// character makes it not a link. Returns what must be opened (see `opened_form`). On the desktop
+/// the link must also parse as a URL, and a web link must have a host; on the web build only the
+/// scheme is checked, so `https://` or `http:` come back unchanged.
 pub fn followable_url(url: &str) -> Option<String> {
-    let (scheme, _) = url.split_once(':')?;
-    if !["http", "https", "mailto"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) {
+    if !has_followable_scheme(url) {
         return None;
     }
     opened_form(url)
@@ -26,8 +33,9 @@ fn opened_form(url: &str) -> Option<String> {
 fn opened_form(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
     let ok = parsed.scheme() == "mailto" || parsed.host_str().is_some_and(|h| !h.is_empty());
-    // `webbrowser` on WSL runs `cmd.exe /c start <url>`, escaping only `^` and `&`, and `url`
-    // leaves `|` as it is: a raw `|` would pipe into another command there.
+    // Defence in depth: older `webbrowser` versions on WSL ran `cmd.exe /c start <url>`, escaping
+    // only `^` and `&`, and `url` leaves `|` as it is: a raw `|` would pipe into another command
+    // there. The locked version (1.2.6) opens links differently, but `%7C` reads the same.
     ok.then(|| parsed.as_str().replace('|', "%7C"))
 }
 
@@ -216,7 +224,7 @@ mod tests {
             ("MAILTO:a@b.c?subject=hi there", "mailto:a@b.c?subject=hi%20there"),
             ("https:\\\\example.com\\a\\b", "https://example.com/a/b"),
             ("https://us er:p@ss@example.com/", "https://us%20er:p%40ss@example.com/"),
-            // A `|` would pipe into another command where the opener runs `cmd.exe /c start`.
+            // A `|` could pipe into another command where an opener runs `cmd.exe /c start`.
             ("https://x.test/a|calc?q=|#|", "https://x.test/a%7Ccalc?q=%7C#%7C"),
             ("mailto:a|b@c.d", "mailto:a%7Cb@c.d"),
         ] {
