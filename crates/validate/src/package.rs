@@ -2470,7 +2470,7 @@ fn is_media_token(s: &str) -> bool {
     !s.is_empty() && s.as_bytes().iter().all(|&b| is_media_token_byte(b))
 }
 
-/// Validate one or more `; name=value` parameter segments starting at the leading `;`,
+/// Validate zero or more `; name=value` parameter segments starting at the leading `;`,
 /// against the parameter grammar of ECMA-376 Part 2 `ST_ContentType`:
 /// `((\s+)*;(\s+)* name = (token | quoted-string))*`, where a quoted string is a
 /// double quote, then any sequence of ordinary quoted characters, whitespace, and
