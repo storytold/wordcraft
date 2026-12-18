@@ -1100,9 +1100,6 @@ fn web_print_pdf_delivers_selected_sheets_once_without_saving_the_document() {
     app.run("text.insert", json!({"text": "First print page"})).unwrap();
     app.run("insert.pageBreak", json!({})).unwrap();
     app.run("text.insert", json!({"text": "Second print page"})).unwrap();
-    app.session.path = Some("notes.md".into());
-    app.run("view.markdownSource", json!({})).unwrap();
-    app.run("view.markdownSourceText", json!({"text": "Typed in the source pane"})).unwrap();
     // Keep PDF metadata deterministic across the two renderings.
     app.session.doc.core.created = "2020-01-01T00:00:00Z".into();
     let path = app.session.path.clone();
@@ -1136,6 +1133,36 @@ fn web_print_pdf_delivers_selected_sheets_once_without_saving_the_document() {
     app.print_pdf_dialog();
     assert_eq!(files.requests().len(), 1, "invalid ranges are not downloaded");
     assert!(!app.export_error.is_empty());
+}
+
+/// Browser Print PDF includes pending Markdown Source edits without changing file association.
+#[test]
+fn web_print_pdf_applies_pending_markdown_source_before_rendering() {
+    let files = Arc::new(ScriptedFiles::new().in_browser().saving_suggested());
+    let mut app = app_with_files(&files);
+    app.run("text.insert", json!({"text": "Original document text"})).unwrap();
+    app.session.path = Some("notes.md".into());
+    app.run("view.markdownSource", json!({})).unwrap();
+    app.run("view.markdownSourceText", json!({"text": "Typed in the source pane"})).unwrap();
+    app.session.doc.core.created = "2020-01-01T00:00:00Z".into();
+    let path = app.session.path.clone();
+    let core = app.session.doc.core.clone();
+    let rev_before_source_apply = crate::save_state(&app.session);
+    let settings = app.print.settings.params();
+    let mut expected_session = app.session.clone();
+    wordcraft_engine::cmd::md_source::apply(&mut expected_session);
+    let (expected, plan) = expected_session.print_pdf(&settings).unwrap();
+    assert_eq!(plan.pages.len(), 1);
+
+    app.print_pdf_dialog();
+    let request = files.requests().pop().expect("the PDF download was requested");
+    let name = request.file_name.as_ref().unwrap();
+    assert_eq!(files.file(std::path::Path::new(name)).unwrap(), expected);
+    assert!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Typed in the source pane"));
+    assert_eq!(app.session.path, path, "a PDF copy does not replace the Markdown path");
+    assert_eq!(app.session.doc.core, core, "a PDF copy does not change document stamps");
+    assert!(app.session.dirty, "the document remains unsaved after exporting a copy");
+    assert_ne!(crate::save_state(&app.session), rev_before_source_apply, "applying source text is an ordinary edit");
 }
 
 /// A cancelled export dialog drops an earlier refusal: it is not news any more.
