@@ -1699,3 +1699,29 @@ fn equation_paste_uses_event_text_over_stale_clipboard() {
     crate::test_harness::frame(&mut h);
     assert_eq!(linear(&mut h), "a+x");
 }
+
+/// #11180: right after Ctrl+Enter the caret is at the start of the new page, so the first
+/// typed text goes there with no extra Enter. In the middle of a paragraph the text after the
+/// break stays after what is typed, not overwritten.
+#[test]
+fn typing_right_after_ctrl_enter_goes_on_the_new_page() {
+    let brk = wordcraft_doc::para::PAGE_BREAK;
+    for (at, expect) in [(None, format!("Short paragraph.\n{brk}\nPage two")), (Some(5), format!("Short\n{brk}\nPage two paragraph."))] {
+        let mut h = alt_frame_app();
+        run(&mut h, "text.insert", json!({"text": "Short paragraph."}));
+        if let Some(off) = at {
+            caret(&mut h, off);
+        }
+        let m = mod_held();
+        mods_frame(&mut h, m, vec![key_event(Key::Enter, true, m)]);
+        mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::Enter, false, Modifiers::NONE)]);
+        let focus = h.state().session.sel.focus.clone();
+        assert_eq!(focus, wordcraft_doc::Pos::body(2, 0), "{at:?}: the caret starts the paragraph after the break");
+        let caret = h.state_mut().session.layout().caret(&focus).map(|c| c.page);
+        assert_eq!(caret, Some(1), "{at:?}: the caret is drawn on the new page");
+        mods_frame(&mut h, Modifiers::NONE, vec![egui::Event::Text("Page two".into())]);
+        assert_eq!(body(h.state()), expect, "{at:?}");
+        let focus = h.state().session.sel.focus.clone();
+        assert_eq!(h.state_mut().session.layout().page_of(&focus), Some(1), "{at:?}");
+    }
+}

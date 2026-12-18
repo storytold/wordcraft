@@ -482,6 +482,10 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     let lower_output = o.to_ascii_lowercase();
     let to_png = lower_output.ends_with(".png");
     let to_pdf = lower_output.ends_with(".pdf");
+    let extension = std::path::Path::new(&lower_output).extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if a.flatten_radio_controls && !wordcraft_engine::io::is_word_package(extension) {
+        return Err(CliError::Usage("convert: --flatten-radio-controls needs a .docx, .docm, .dotx or .dotm output".into()));
+    }
     if a.strict && !to_png && !to_pdf {
         return Err(CliError::Usage("convert: --strict needs a .pdf or .png output".into()));
     }
@@ -495,12 +499,25 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     if a.update_fields {
         update_fields(&mut s, io)?;
     }
+    // Refuse before writing when the output cannot preserve editable radio groups and flattening was not requested.
+    if !a.flatten_radio_controls && !to_png && wordcraft_engine::cmd::file::radio_export_warning(&s.doc, &o, &json!({"path": o})).is_err() {
+        return Err(CliError::Failed(if wordcraft_engine::io::is_word_package(extension) {
+            "convert: Word files cannot keep editable radio groups. Convert to ODT, or add --flatten-radio-controls to write locked radio labels"
+                .into()
+        } else {
+            "convert: an .xml file cannot keep editable radio groups. Convert to ODT, or to a .docx with --flatten-radio-controls to write locked radio labels".into()
+        }));
+    }
     let r = if to_png {
         s.run("file.exportPng", &json!({"path": o, "page": 1, "markup": a.markup, "strict": a.strict}))
     } else {
         let mut params = json!({"path": o, "markup": a.markup, "strict": a.strict});
         if let Some(f) = a.format {
             params["format"] = json!(f.name());
+        }
+        if a.flatten_radio_controls {
+            params["copy"] = json!(true);
+            params["flattenRadioControls"] = json!(true);
         }
         if to_pdf {
             params["metricFontNotices"] = json!(true);
@@ -523,6 +540,8 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     } else if to_pdf {
         report_pdf_metric_font_notices(io, &saved);
     }
+    let mut output = RunOutput::default();
+    report_run_result(io, &mut output, "file.save", &saved, false);
     // The confirmation is a result, so it goes to stdout with the others (#7070).
     write_stdout(io, |w| writeln!(w, "wrote {}", escape_output_path(&o)))
 }
@@ -608,6 +627,17 @@ fn report_run_result(io: &mut Io, out: &mut RunOutput, id: &str, result: &Value,
     }
 }
 
+/// Is `out` a Word package (.docx, .docm, .dotx, .dotm) by its extension?
+fn is_word_output(out: &str) -> bool {
+    let extension = Path::new(out).extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+    wordcraft_engine::io::is_word_package(&extension)
+}
+
+/// Does `run --flatten-radio-controls` write `out` as a copy with locked radio labels? Only a Word package can.
+fn flattens_radios(a: &RunArgs, out: &str) -> bool {
+    a.flatten_radio_controls && is_word_output(out)
+}
+
 fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     // Each --save is checked before any command runs, as convert checks its output: it must name a file, and its name
     // must be valid Unicode (only the opened file may not be, #1440).
@@ -665,7 +695,19 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
             return Err(CliError::Failed(escape_text(&format!("{out}: is a folder, not a file"), false)));
         }
         if !out.to_ascii_lowercase().ends_with(".png") {
-            wordcraft_engine::io::save_bytes(out, &s.doc).map_err(engine_error)?;
+            let flatten = flattens_radios(&a, out);
+            // Say which flag does the job here, not the library's own parameters.
+            if !flatten && wordcraft_engine::cmd::file::radio_export_warning(&s.doc, out, &json!({"path": out})).is_err() {
+                let advice = if is_word_output(out) {
+                    "Save to ODT, or add --flatten-radio-controls to write locked radio labels"
+                } else {
+                    "Save to ODT, or to a .docx with --flatten-radio-controls to write locked radio labels"
+                };
+                let what = if is_word_output(out) { "Word files" } else { "an .xml file" };
+                return Err(CliError::Failed(escape_text(&format!("{out}: {what} cannot keep editable radio groups. {advice}"), false)));
+            }
+            let options = wordcraft_engine::io::ExportOptions { flatten_radio_controls: flatten, ..Default::default() };
+            wordcraft_engine::io::save_bytes_opts(out, &s.doc, &options).map_err(engine_error)?;
         }
     }
     for out in outputs {
@@ -679,7 +721,12 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
             }
             s.run("file.exportPng", &v)
         } else {
-            s.run("file.save", &json!({"path": out, "copy": plain_copy(&out)}))
+            let mut v = json!({"path": out, "copy": plain_copy(&out)});
+            if flattens_radios(&a, &out) {
+                v["copy"] = json!(true);
+                v["flattenRadioControls"] = json!(true);
+            }
+            s.run("file.save", &v)
         };
         r.map_err(|e| engine_error(format!("{out}: {e}")))?;
         // The confirmation is a result, so it goes to stdout. A reader that hung up only loses it; the remaining saves run.
