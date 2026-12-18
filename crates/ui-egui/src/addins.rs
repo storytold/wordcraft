@@ -290,10 +290,13 @@ pub(crate) fn leave_file_for_tab(app: &mut WordApp, tab: String) {
 pub(crate) fn set_backstage(app: &mut WordApp, want: bool, page: Option<String>, pane: Option<String>) {
     let leaving = !want || page.as_deref().is_some_and(|p| p != app.ui.backstage_page) || pane.as_deref().is_some_and(|p| p != app.ui.options_pane);
     if !leaving || app.leave_addin_page() {
+        let (was_shown, was_page) = (app.ui.backstage, app.ui.backstage_page.clone());
         app.ui.backstage = want;
         if let Some(pg) = page {
             crate::backstage::go_to_page(app, &pg);
         }
+        // Entering Print (opening the Backstage on it, or moving to it) starts a new print draft.
+        app.enter_print_draft(was_shown, &was_page);
         if let Some(pane) = pane {
             app.ui.options_pane = pane;
         }

@@ -406,6 +406,7 @@ impl WordApp {
                 after_failed: false,
                 written_rev: None,
                 undo_stamp,
+                embedded_file: false,
             });
             return Ok(json!({"downloaded": name, "bytes": len, "pendingSave": pending}));
         }
@@ -471,6 +472,7 @@ impl WordApp {
         }
         if let Ok(v) = &r {
             self.keep_web_font(id, &params, v);
+            self.refresh_user_fonts(id, v);
         }
         self.after_command(id, r.is_ok() && stroke_history_keeps_view);
         panes::after_comment_command(self, id, r.is_ok());
@@ -486,6 +488,19 @@ impl WordApp {
             "edit.undoTo" if wordcraft_engine::p::u64(params, "count") == Some(1) => self.session.stroke_undo_keeps_selection(),
             "edit.redo" => self.session.stroke_redo_keeps_selection(),
             _ => false,
+        }
+    }
+
+    pub(crate) fn refresh_user_fonts(&self, id: &str, result: &Value) {
+        let Some(refresh) = &self.services.refresh_user_fonts else { return };
+        let has_file = |font: &Value| font["path"].is_string();
+        let changed = match id {
+            "font.add" => has_file(result),
+            "font.remove" => result["removed"].as_array().is_some_and(|fonts| fonts.iter().any(has_file)),
+            _ => false,
+        };
+        if changed {
+            refresh();
         }
     }
 
@@ -594,9 +609,10 @@ impl WordApp {
         // Drawing leaves the caret where it was: following it would pull the view off the ink.
         // Pointer gestures using `run_keep_view` also keep the view in place. A caret in an empty
         // story (a footer just made) also spans the whole story: it isn't a selection of it, and
-        // the view follows it. Saving, exporting, printing, the document's properties and File ›
-        // Options move neither the caret nor the text, so the view stays where the user is
-        // reading (#3864); AutoSave runs its save on the session and never gets here.
+        // the view follows it. Saving, exporting, printing, the document's properties, File ›
+        // Options and saving an embedded object's file (#8823) move neither the caret nor the
+        // text, so the view stays where the user is reading (#3864); AutoSave runs its save on
+        // the session and never gets here.
         let file_keeps_view = matches!(
             id,
             "file.save"
@@ -617,6 +633,7 @@ impl WordApp {
                 | "file.encrypt"
                 | "file.share"
                 | "file.options"
+                | "object.saveEmbedded"
         );
         if (self.session.selects_whole_story() && !self.session.sel.is_collapsed())
             || id == "select.all"
@@ -637,10 +654,12 @@ impl WordApp {
             self.handle_request(&req);
         }
         self.user_origin = origin;
-        // The open document goes to the front of the recent list after every command. The recent
+        // A browser document has a display name but no path we can open again (#7338).
+        // On desktop the open document goes to the front of the list after every command. The recent
         // commands (`ui.recentRemove`, `ui.recentClear`) return from `ui_command` before this
         // runs, so taking a document off the list is never undone by the re-add (#2716).
-        if let Some(p) = self.session.path.as_ref().map(|p| p.to_string_lossy().to_string())
+        if !self.browser_saves()
+            && let Some(p) = self.session.path.as_ref().map(|p| p.to_string_lossy().to_string())
             && self.ui.recent.first() != Some(&p)
         {
             self.ui.recent.retain(|r| *r != p);
@@ -698,6 +717,7 @@ impl WordApp {
                 }
                 "exportPdf" => self.export_dialog("pdf"),
                 "exportPng" => self.export_dialog("png"),
+                "saveEmbedded" => self.save_embedded_dialog(req.get("part").and_then(Value::as_str)),
                 "insertPicture" => self.pick_picture(),
                 "addFont" => self.pick_font(),
                 "loadSystemFonts" => self.load_system_fonts(),
@@ -768,7 +788,9 @@ impl WordApp {
             "ui.tab" => {
                 let tab = s("tab").unwrap_or("Home").to_string();
                 if tab == "File" {
+                    let (was_shown, was_page) = (self.ui.backstage, self.ui.backstage_page.clone());
                     self.ui.backstage = true;
+                    self.enter_print_draft(was_shown, &was_page);
                 } else {
                     crate::addins::leave_file_for_tab(self, tab);
                 }
@@ -957,6 +979,67 @@ impl WordApp {
                 let lang = i18n::Lang::from_pref(&self.ui.language);
                 json!({"language": self.ui.language, "effective": lang.code(), "available": i18n::Lang::all().map(|l| json!({"code": l.code(), "name": l.name()})).collect::<Vec<_>>()})
             }
+            // #8823: what a double-click on an embedded object asks. No `answer` opens the question
+            // for the selected object; `answer` (`openWith`, `saveAs` or `cancel`) answers it.
+            "ui.embeddedFile" => {
+                let Some(answer) = s("answer") else {
+                    return Some(match wordcraft_engine::cmd::objects::embedded_file(&self.session) {
+                        Ok(file) => {
+                            let name = file.name.clone();
+                            let open_with = crate::open_with::open_with_refusal(&file).is_none();
+                            dialogs::prompts::open_embedded_file(self, file);
+                            Ok(json!({"pending": "embeddedFile", "name": name, "openWith": open_with}))
+                        }
+                        Err(why) => Err(why.into()),
+                    });
+                };
+                let choice = match answer {
+                    "openWith" => craft::ui::dialog::PromptChoice::Proceed,
+                    "saveAs" => craft::ui::dialog::PromptChoice::Alternate,
+                    "cancel" => craft::ui::dialog::PromptChoice::Cancel,
+                    _ => return Some(Err("`answer` must be openWith, saveAs or cancel".into())),
+                };
+                let Some(id) = dialogs::prompts::pending_embedded_file(self) else {
+                    return Some(Err("no embedded file question is open".into()));
+                };
+                let Some(ctx) = self.ctx.clone() else {
+                    return Some(Err("no window to answer in".into()));
+                };
+                if choice == craft::ui::dialog::PromptChoice::Cancel {
+                    self.dialog_host.cancel_by_id(&ctx, id);
+                } else {
+                    let Some(prompt) = self.dialog_host.get_mut_by_id::<dialogs::host::Keyed<craft::ui::dialog::StandardPrompt>>(id) else {
+                        return Some(Err("no embedded file question is open".into()));
+                    };
+                    let prompt = prompt.inner_mut();
+                    // Open With is refused here, in this request's result, rather than later in the
+                    // status bar: the checks (including an agent's write folders) run while the
+                    // request is still confined to them. The question stays open for saveAs or cancel.
+                    if choice == craft::ui::dialog::PromptChoice::Proceed {
+                        let Some(file) = prompt.tag_as::<wordcraft_engine::cmd::objects::EmbeddedFile>() else {
+                            return Some(Err("no embedded file question is open".into()));
+                        };
+                        if let Some(why) = crate::open_with::open_with_refusal(file) {
+                            return Some(Err(why));
+                        }
+                    }
+                    prompt.set_choice(choice);
+                    self.dialog_host.confirm_by_id(&ctx, id);
+                }
+                json!({"answered": answer})
+            }
+            // #8823: Open With… for the selected embedded object's file, in the system's app chooser.
+            "ui.openEmbeddedWith" => {
+                let file = match wordcraft_engine::cmd::objects::embedded_file(&self.session) {
+                    Ok(file) => file,
+                    Err(why) => return Some(Err(why.into())),
+                };
+                let name = file.name.clone();
+                if let Err(e) = self.open_embedded_with(file) {
+                    return Some(Err(e));
+                }
+                json!({"choosing": true, "name": name})
+            }
             "ui.recoveryDiscard" => {
                 if let Some(answer) = s("answer") {
                     let Some(id) = dialogs::prompts::pending_discard_recovery(self) else {
@@ -1037,7 +1120,16 @@ impl WordApp {
             // Native printing submits the selected queue on a worker; the browser owns its dialog.
             "ui.printSettings" => {
                 let discover = self.services.print.as_ref().map(craft::print::spool::Spool::discoverer);
-                return Some(printing::settings(&mut self.printing, p, discover.as_ref()));
+                let result = printing::settings(&mut self.printing, p, discover.as_ref()).map(|mut status| {
+                    self.print.driver_properties.select_queue(printing::printer_name(&self.printing.settings));
+                    printing::update_papers(self, p.get("refresh").and_then(Value::as_bool) == Some(true), None);
+                    if let Some(error) = self.properties_error() {
+                        status["ready"] = json!(false);
+                        status["detail"] = json!(error);
+                    }
+                    status
+                });
+                return Some(result);
             }
             "ui.printPage" => return Some(printing::print_page(self, p)),
             "ui.print" | "ui.printSubmit" => return Some(self.print_to_system(p)),

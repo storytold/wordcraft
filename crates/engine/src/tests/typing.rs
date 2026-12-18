@@ -524,6 +524,50 @@ fn double_hyphen_arrow_respects_autocorrect_preferences() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Go custom here");
 }
 
+/// #10630: a user rule "==>" -> "➜" wins; the built-in "=>" -> "⇒" must not fire inside it.
+#[test]
+fn user_autocorrect_rule_for_triple_equals_arrow() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"add": {"from": "==>", "to": "\u{279C}"}}));
+    typ(&mut s, "a ==> b");
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(text.contains('\u{279C}'), "got {text:?}");
+    assert!(!text.contains('\u{21D2}'), "got {text:?}");
+    assert_eq!(text.to_lowercase(), "a \u{279C} b");
+}
+
+/// #10630: a user rule replaces the built-in "-->" -> "→".
+#[test]
+fn user_autocorrect_rule_overrides_builtin_arrow() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"add": {"from": "-->", "to": "\u{279C}"}}));
+    typ(&mut s, "a --> b");
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert_eq!(text.to_lowercase(), "a \u{279C} b");
+    assert!(!text.contains('\u{2192}'), "got {text:?}");
+}
+
+/// #10630: the inserted arrow keeps the surrounding character formatting.
+#[test]
+fn user_autocorrect_arrow_keeps_surrounding_char_props() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"add": {"from": "==>", "to": "\u{279C}"}}));
+    // A font and size other than the defaults, so a replacement inserted with default
+    // formatting would show.
+    run(&mut s, "format.font", json!({"name": "Courier New"}));
+    run(&mut s, "format.size", json!({"size": 18.0}));
+    typ(&mut s, "a ==> b");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    // props_of_char takes byte offsets.
+    let byte_of = |ch: char| p.text.char_indices().find(|&(_, c)| c == ch).map(|(i, _)| i);
+    let arrow = byte_of('\u{279C}').expect("arrow inserted");
+    let b = byte_of('b').expect("b typed");
+    assert_eq!(p.props_of_char(arrow).font.as_deref(), Some("Courier New"));
+    assert_eq!(p.props_of_char(arrow).size, Some(18.0));
+    assert_eq!(p.props_of_char(arrow), p.props_of_char(0));
+    assert_eq!(p.props_of_char(arrow), p.props_of_char(b));
+}
+
 /// #835: the English replacement list applies only to English text. Polish "i" ("and") stays
 /// lowercase; symbols still change; English and untagged text still get "I".
 #[test]
@@ -6018,4 +6062,14 @@ fn a_tracked_page_break_is_one_undo_step() {
     assert!(para(&s, 1).is_some_and(|p| p.mark.ins.is_some() && p.props_of_char(0).ins.is_some()));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(texts(&s), ["onetwo"]);
+}
+
+#[test]
+fn undo_right_after_enter_undoes_only_the_autocorrect() {
+    let mut s = typed("hello\n");
+    let exact = |s: &Session| paras(s).into_iter().map(|p| p.0).collect::<Vec<_>>();
+    assert_eq!(exact(&s), ["Hello", ""]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(exact(&s), ["hello", ""]);
+    assert_eq!(s.sel.focus, Pos::body(1, 0));
 }

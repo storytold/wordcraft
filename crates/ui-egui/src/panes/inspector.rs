@@ -91,7 +91,43 @@ fn direct_list(v: &Value) -> Vec<String> {
 
 /// Each `{"prop", "value"}` of a list (the Style Inspector's, or a formatting change's) as text.
 pub(crate) fn describe_props(list: &[Value]) -> Vec<String> {
-    list.iter().take(64).map(|d| describe(d["prop"].as_str().unwrap_or(""), &d["value"])).collect()
+    let has = |key: &str| list.iter().any(|d| d["prop"].as_str() == Some(key));
+    // Setting a point indent also zeroes the matching character-based one (to cancel an inherited value);
+    // that zero is bookkeeping, not something the user set, so it is left out next to its point indent.
+    let accompanies_point_indent = |d: &Value| {
+        let point = match d["prop"].as_str() {
+            Some("indentLeftChars") => "indentLeft",
+            Some("indentRightChars") => "indentRight",
+            Some("indentFirstChars") => "indentFirst",
+            _ => return false,
+        };
+        d["value"].as_f64() == Some(0.0) && has(point)
+    };
+    list.iter().filter(|d| !accompanies_point_indent(d)).take(64).map(|d| describe(d["prop"].as_str().unwrap_or(""), &d["value"])).collect()
+}
+
+/// Describes tracked formatting, expanding the nested paragraph and character properties of a style change.
+pub(crate) fn describe_format_change(list: &[Value], style_name: Option<&str>) -> Vec<String> {
+    let mut descriptions = Vec::new();
+    for change in list.iter().take(64) {
+        if descriptions.len() == 64 {
+            break;
+        }
+        let section = match change["prop"].as_str() {
+            Some("chr") => Some(tl!("Character")),
+            Some("para") => Some(tl!("Paragraph")),
+            _ => None,
+        };
+        if let (Some(section), Some(properties)) = (section, change["value"].as_array()) {
+            let prefix = style_name.map(|name| format!("{name} — ")).unwrap_or_default();
+            let remaining = 64 - descriptions.len();
+            descriptions.extend(describe_props(properties).into_iter().take(remaining).map(|property| format!("{prefix}{section}: {property}")));
+        } else {
+            let remaining = 64 - descriptions.len();
+            descriptions.extend(describe_props(std::slice::from_ref(change)).into_iter().take(remaining));
+        }
+    }
+    descriptions
 }
 
 /// "Bold", "Not Italic", "Font: Arial", "Size: 14 pt"…
@@ -124,10 +160,44 @@ fn describe(prop: &str, v: &Value) -> String {
         "shadow" => "Shadow",
         "emboss" => "Emboss",
         "engrave" => "Engrave",
+        "kern" => "Kerning for fonts",
+        "emphasis" => "Emphasis mark",
+        "ligatures" => "Ligatures",
+        "snapToGrid" => "Snap to grid",
+        "symFont" => "Symbol font",
+        "border" => "Character border",
+        "webHidden" => "Hidden in web view",
+        "noProof" => "Don't check spelling or grammar",
+        "rtl" => "Right-to-left text",
+        "cs" => "Complex script",
+        "langBidi" => "Complex-script language",
+        "langEa" => "East Asian language",
+        "fontEaTheme" => "East Asian theme font",
+        "eastAsianLayout" => "East Asian typography",
+        "textEffects" => "Text effects",
+        "link" => "Linked style",
         "align" => "Alignment",
         "indentLeft" => "Left indent",
         "indentRight" => "Right indent",
         "indentFirst" => "First line",
+        "indentLeftChars" => "Left indent (characters)",
+        "indentRightChars" => "Right indent (characters)",
+        "indentFirstChars" => "First line (characters)",
+        "spaceBeforeLines" => "Space before (lines)",
+        "spaceAfterLines" => "Space after (lines)",
+        "spaceBeforeAuto" => "Automatic space before",
+        "spaceAfterAuto" => "Automatic space after",
+        "adjustRightIndent" => "Adjust right indent for document grid",
+        "textDirection" => "Text direction",
+        "textAlignment" => "Text alignment",
+        "frame" => "Frame",
+        "kinsoku" => "Kinsoku line breaking",
+        "wordWrap" => "Break Latin words at line end",
+        "overflowPunct" => "Hanging punctuation",
+        "topLinePunct" => "Compress punctuation at line start",
+        "autoSpaceDe" => "Space between East Asian and Latin text",
+        "autoSpaceDn" => "Space between East Asian text and numbers",
+        "listItem" => "List item level",
         "spaceBefore" => "Space before",
         "spaceAfter" => "Space after",
         "lineSpacing" => "Line spacing",
@@ -167,8 +237,40 @@ fn describe(prop: &str, v: &Value) -> String {
             l @ 0..=8 => crate::i18n::fmt(tl!("Level {n}"), &[("n", &(l + 1).to_string())]),
             _ => tl!("Body Text").to_string(),
         },
-        ("font" | "fontCs" | "fontEa", Value::String(s)) => s.chars().take(64).collect(),
+        ("font" | "fontCs" | "fontEa" | "symFont" | "langEa" | "langBidi", Value::String(s)) => s.chars().take(64).collect(),
         ("dropCapFont", Value::String(s)) => s.clone(),
+        ("kern", Value::Number(n)) => match n.as_f64().unwrap_or(0.0) {
+            x if x > 0.0 => crate::i18n::fmt(tl!("{n} pt and above"), &[("n", &trim_num(x))]),
+            _ => tl!("Off").to_string(),
+        },
+        ("indentLeftChars" | "indentRightChars" | "indentFirstChars", Value::Number(n)) => {
+            crate::i18n::fmt(tl!("{n} characters"), &[("n", &trim_num(n.as_f64().unwrap_or(0.0)))])
+        }
+        ("spaceBeforeLines" | "spaceAfterLines", Value::Number(n)) => {
+            crate::i18n::fmt(tl!("{n} lines"), &[("n", &trim_num(n.as_f64().unwrap_or(0.0)))])
+        }
+        ("listItem", Value::Number(n)) => crate::i18n::fmt(tl!("Level {n}"), &[("n", &(n.as_u64().unwrap_or(0) + 1).to_string())]),
+        ("emphasis", Value::String(s)) => tl!(match s.as_str() {
+            "dot" => "Dot above",
+            "comma" => "Comma above",
+            "circle" => "Circle above",
+            "underDot" => "Dot below",
+            _ => "None",
+        })
+        .to_string(),
+        ("ligatures", Value::Object(o)) => {
+            let on = |k: &str| o.get(k).and_then(Value::as_bool).unwrap_or(false);
+            let names: Vec<&str> = [
+                ("standard", tl!("Standard")),
+                ("contextual", tl!("Contextual")),
+                ("historical", tl!("Historical")),
+                ("discretional", tl!("Discretionary")),
+            ]
+            .into_iter()
+            .filter_map(|(k, name)| on(k).then_some(name))
+            .collect();
+            if names.is_empty() { tl!("None").to_string() } else { names.join(", ") }
+        }
         ("dropCap", Value::Number(n)) => crate::i18n::fmt(tl!("{n} lines"), &[("n", &n.to_string())]),
         (_, Value::Number(n)) => pt(n.as_f64().unwrap_or(0.0)),
         ("align", Value::String(s)) => tl!(match s.as_str() {
@@ -230,5 +332,81 @@ mod tests {
             {"prop": "fontEa", "value": "Noto Sans CJK JP"}
         ]));
         assert_eq!(labels, ["Font: Georgia", "Complex-script font: Noto Sans Arabic", "East Asian font: Noto Sans CJK JP"]);
+    }
+
+    #[test]
+    fn tracked_style_formatting_balloon_expands_character_and_paragraph_properties() {
+        let labels = describe_format_change(
+            &[
+                json!({"prop": "chr", "value": [{"prop": "bold", "value": true}, {"prop": "font", "value": "Georgia"}]}),
+                json!({"prop": "para", "value": [{"prop": "align", "value": "center"}]}),
+            ],
+            Some("Heading 1"),
+        );
+        assert_eq!(labels, ["Heading 1 — Character: Bold", "Heading 1 — Character: Font: Georgia", "Heading 1 — Paragraph: Alignment: Centered",]);
+    }
+
+    #[test]
+    fn tracked_style_formatting_expands_without_a_resolved_style_name_and_keeps_the_cap() {
+        let properties: Vec<_> = (0..65).map(|_| json!({"prop": "bold", "value": true})).collect();
+        let labels = describe_format_change(&[json!({"prop": "chr", "value": properties})], None);
+        assert_eq!(labels.len(), 64);
+        assert!(labels.iter().all(|label| label == "Character: Bold"));
+    }
+
+    #[test]
+    fn ordinary_formatting_balloon_keeps_direct_colour_and_tabs_descriptions() {
+        let props = [json!({"prop": "color", "value": [255, 0, 128]}), json!({"prop": "tabs", "value": [{"pos": 36.0, "kind": "left"}]})];
+        assert_eq!(describe_format_change(&props, None), ["Font color: #FF0080", "Tabs"]);
+    }
+
+    #[test]
+    fn symbol_fonts_and_language_tags_are_shown_as_they_are() {
+        assert_eq!(one("symFont", json!("Segoe UI Symbol")), "Symbol font: Segoe UI Symbol");
+        assert_eq!(one("langEa", json!("ja-JP")), "East Asian language: ja-JP");
+        assert_eq!(one("langBidi", json!("ar-SA")), "Complex-script language: ar-SA");
+    }
+
+    fn one(prop: &str, value: Value) -> String {
+        describe_props(&[json!({"prop": prop, "value": value})]).remove(0)
+    }
+
+    #[test]
+    fn kerning_has_a_label_and_a_unit_and_never_the_raw_key() {
+        let on = one("kern", json!(12.0));
+        assert!(on.contains("12") && on.contains("pt") && !on.contains("kern"), "{on}");
+        assert_ne!(one("kern", json!(0.0)), on);
+    }
+
+    #[test]
+    fn character_indents_are_not_shown_in_points() {
+        for key in ["indentLeftChars", "indentRightChars", "indentFirstChars"] {
+            let s = one(key, json!(1.5));
+            assert!(s.contains("1.5") && !s.contains(" pt") && !s.contains("Chars"), "{s}");
+        }
+    }
+
+    #[test]
+    fn emphasis_ligatures_and_snap_to_grid_have_labels() {
+        assert_eq!(one("emphasis", json!("underDot")), "Emphasis mark: Dot below");
+        assert_eq!(
+            one("ligatures", json!({"standard": true, "contextual": false, "historical": false, "discretional": true})),
+            "Ligatures: Standard, Discretionary"
+        );
+        assert_eq!(one("ligatures", json!({})), "Ligatures: None");
+        assert_eq!(one("snapToGrid", json!(true)), "Snap to grid");
+        assert_eq!(one("snapToGrid", json!(false)), "Not Snap to grid");
+    }
+
+    #[test]
+    fn a_zeroed_character_indent_is_left_out_beside_its_point_indent_only() {
+        let list = |items: &[(&str, f64)]| describe_props(&items.iter().map(|(k, v)| json!({"prop": k, "value": v})).collect::<Vec<_>>());
+        let both = list(&[("indentLeft", 36.0), ("indentLeftChars", 0.0), ("indentFirst", 18.0), ("indentFirstChars", 0.0)]);
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert!(both.iter().all(|s| !s.contains("characters")), "{both:?}");
+        // Alone, non-zero, or next to a different point indent: it stays.
+        assert_eq!(list(&[("indentLeftChars", 0.0)]).len(), 1);
+        assert_eq!(list(&[("indentLeft", 36.0), ("indentLeftChars", 2.0)]).len(), 2);
+        assert_eq!(list(&[("indentRight", 36.0), ("indentLeftChars", 0.0)]).len(), 2);
     }
 }

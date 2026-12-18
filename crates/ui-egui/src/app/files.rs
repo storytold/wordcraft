@@ -531,8 +531,8 @@ impl WordApp {
                 self.status(msg);
             }
             // The guard waits on this save when it asks about no one and its front document is
-            // the one saved.
-            let waits = self.closing.as_ref().is_some_and(|c| c.prompt.is_none() && c.guard.current() == Some(&save.document));
+            // the one saved. An embedded object's file is no save of the document (#8823).
+            let waits = !save.embedded_file && self.closing.as_ref().is_some_and(|c| c.prompt.is_none() && c.guard.current() == Some(&save.document));
             if !waits {
                 continue;
             }
