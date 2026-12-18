@@ -1000,6 +1000,43 @@ fn a_math_name_is_corrected_by_any_character_that_cannot_continue_it() {
     assert_eq!(linear(&s), r"\alpha+");
 }
 
+#[test]
+fn a_typed_number_is_a_whole_script_base() {
+    // #6229, Word for Windows (build 16.0.20527): `10^3` + Space builds 10³, not 1·0³; a decimal too.
+    use wordcraft_doc::math::ScriptKind;
+    for (typed, base) in [("10^3 ", "10"), ("2.5^2 ", "2.5"), ("1,000_i ", "1,000")] {
+        let mut s = session();
+        s.run("insert.equation", &json!({})).unwrap();
+        s.run("equation.type", &json!({"text": typed})).unwrap();
+        let nodes = nodes_of(&s, &s.math.as_ref().unwrap().at).unwrap();
+        let [MNode::Script { kind: ScriptKind::Sup | ScriptKind::Sub, base: b, .. }] = &nodes[..] else { panic!("{typed}: {nodes:#?}") };
+        assert!(matches!(b.as_slice(), [MNode::Run(r)] if r.text == base), "{typed}: {nodes:#?}");
+    }
+}
+
+#[test]
+fn typing_on_after_a_number_keeps_what_space_built() {
+    // #6229: build-up writes the equation back to linear text and reads it again, so a script or a
+    // fraction Space built isn't continued by a `,3` typed after it, and a grouped number base keeps
+    // no brackets. Typed one character at a time, as a user does.
+    use wordcraft_doc::math::parse_linear;
+    for (typed, built) in
+        [("x^2 ,3 ", "x^2 ,3"), ("a/2 ,3 ", "a/2 ,3"), ("a/2 3 ", "a/2 3"), ("f(x_1a,2) ", "f(x_1a,2)"), ("1,000^2 +y ", "1,000^2+y")]
+    {
+        let mut s = session();
+        s.run("insert.equation", &json!({})).unwrap();
+        for ch in typed.chars() {
+            s.run("equation.type", &json!({"text": ch.to_string()})).unwrap();
+        }
+        let mut nodes = nodes_of(&s, &s.math.as_ref().unwrap().at).unwrap();
+        // The last typed space stays in the trailing text; the structure is what counts.
+        if let Some(MNode::Run(r)) = nodes.last_mut() {
+            r.text = r.text.trim_end().to_string();
+        }
+        assert_eq!(nodes, parse_linear(built), "{typed}");
+    }
+}
+
 /// Paste Formatting keeps an open equation open (matching other formatting commands and
 /// `cmd::column`), whereas content-pasting commands leave the equation first.
 #[test]
