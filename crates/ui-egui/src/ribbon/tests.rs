@@ -38,6 +38,121 @@ pub(super) fn tab_harness(app: WordApp, tab: &str) -> Harness {
     app_harness(app, vec2(2560.0, 900.0))
 }
 
+/// One active ribbon draw should inspect the owning paragraph's anchor only once, even though
+/// the tab strip and Shape Format controls ask for the same box.
+#[test]
+fn shape_format_pass_reuses_the_active_text_box_anchor() {
+    use wordcraft_doc::{Document, Path, Pos, StoryRef, para::OBJ, work::count_text_box_anchor_visits};
+    use wordcraft_engine::Selection;
+
+    let mut app = WordApp::new(Session::new(Document::from_text(&("Unrelated\n".repeat(384) + "Anchor"))), Default::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    let result = app.run("insert.textBox", json!({"text": "Inside", "width": 170, "height": 75})).unwrap();
+    let part: u32 = result["story"].as_u64().unwrap().try_into().unwrap();
+    let inside = Pos::new(StoryRef::Part(part), Path::top(0), 0);
+    let end = app.session.doc.text_box_anchor(part).unwrap();
+    let start = Pos { off: end.off - OBJ.len_utf8(), ..end.clone() };
+    let selected = Selection { anchor: start, focus: end };
+    let one_lookup = count_text_box_anchor_visits(|| {
+        assert!(app.session.doc.text_box_anchor(part).is_some());
+    });
+    assert!(one_lookup > 384);
+    app.ui.language = "en".into();
+    app.session.set_selection(Selection::caret(inside.clone()));
+    app.run("ui.tab", json!({"tab": "Shape Format"})).unwrap();
+
+    let mut h = crate::test_harness::builder().with_size(vec2(2560.0, 300.0)).build_ui_state(
+        |ui, (app, visits): &mut (WordApp, usize)| {
+            app.logic(ui.ctx());
+            *visits = count_text_box_anchor_visits(|| {
+                super::show(app, ui);
+            });
+        },
+        (app, 0),
+    );
+    // Match the app frame lifecycle for this harness's tuple state.
+    let app_frame = |h: &mut egui_kittest::Harness<'_, (WordApp, usize)>| {
+        let ctx = h.ctx.clone();
+        craft::ui::shell::embed::before_input(&ctx, |out| h.state_mut().0.frame_input(out));
+        h.step();
+    };
+    app_frame(&mut h);
+    assert_eq!(h.state().0.ui.tab, "Shape Format");
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_some());
+    assert!(h.query_by_label_contains("Rotation").is_some(), "the real Shape Format body drew");
+    assert_eq!(h.state().1, one_lookup, "the active ribbon inspected the anchor once");
+
+    let app = &mut h.state_mut().0;
+    app.session.set_selection(Selection::caret(Pos { off: 3, ..inside.clone() }));
+    assert_eq!(
+        count_text_box_anchor_visits(|| {
+            assert!(app.ribbon_slot_version().is_some());
+        }),
+        0,
+        "the active tab key uses the revision"
+    );
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    assert_eq!(
+        count_text_box_anchor_visits(|| {
+            assert!(app.ribbon_slot_version().is_some());
+        }),
+        one_lookup,
+        "the Home key inspected the anchor once"
+    );
+
+    h.state_mut().0.session.set_selection(selected);
+    app_frame(&mut h);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_some(), "selected shapes still expose the tab");
+    assert_eq!(h.state().1, 0, "a direct selection needs no anchor search");
+
+    h.state_mut().0.session.set_selection(Selection::caret(Pos::body(0, 0)));
+    app_frame(&mut h);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_none(), "the tab disappears outside the box");
+
+    let app = &mut h.state_mut().0;
+    app.session.set_selection(Selection::caret(inside));
+    let previous = app.session.document_id();
+    app.session.add_document(Document::from_text("Another document"));
+    app_frame(&mut h);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_none(), "switching documents cannot keep the box tab");
+    h.state_mut().0.session.switch_document(previous).unwrap();
+    app_frame(&mut h);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_some(), "the original document restores its box tab");
+}
+
+/// Inside one open read scope, an edit or another document must not be answered from the anchor
+/// the scope read before: the revision and document gate its reuse.
+#[test]
+fn text_box_anchor_reads_in_one_scope_follow_revision_and_document() {
+    use wordcraft_doc::{Document, Path, Pos, StoryRef, work::count_text_box_anchor_visits};
+    use wordcraft_engine::Selection;
+
+    let mut app = WordApp::new(Session::new(Document::from_text(&("Unrelated\n".repeat(64) + "Anchor"))), Default::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    let part: u32 = app.run("insert.textBox", json!({"text": "Inside"})).unwrap()["story"].as_u64().unwrap().try_into().unwrap();
+    let inside = Pos::new(StoryRef::Part(part), Path::top(0), 0);
+    let visits = |app: &WordApp| count_text_box_anchor_visits(|| assert!(contextual_tabs(&app.session).contains(&"Shape Format")));
+
+    let _scope = app.session.reuse_text_box_anchors();
+    app.session.set_selection(Selection::caret(inside.clone()));
+    assert!(visits(&app) > 0, "the first read searches the document");
+    assert_eq!(visits(&app), 0, "the same document and revision reuse the read");
+
+    app.session.set_selection(Selection::caret(Pos::body(0, 0)));
+    app.run("text.insert", json!({"text": "x"})).unwrap();
+    app.session.set_selection(Selection::caret(inside.clone()));
+    assert!(visits(&app) > 0, "an edit changes the revision, so the read is made again");
+    assert_eq!(visits(&app), 0);
+
+    let first = app.session.document_id();
+    app.session.add_document(Document::from_text("Another"));
+    app.run("insert.textBox", json!({"text": "Other"})).unwrap();
+    assert!(visits(&app) > 0, "another document does not reuse the first one's read");
+    app.session.switch_document(first).unwrap();
+    app.session.set_selection(Selection::caret(inside));
+    assert!(visits(&app) > 0, "coming back does not reuse the other document's read");
+}
+
 /// Click the ribbon button named `name` (role Button, exact name first).
 fn click_button(h: &mut Harness, name: &str) {
     let node = h
@@ -2851,4 +2966,25 @@ fn the_shapes_menu_inserts_every_shape_kind() {
         let at = h.query_all(By::new().role(Role::ListItem).label(label)).next().unwrap_or_else(|| panic!("shape tile {label}")).rect().center();
         assert_shape_click_and_undo(&mut h, at, label, kind);
     }
+}
+
+/// #11180: Insert › Page Break on the ribbon leaves the caret at the start of the new page with
+/// the page still holding the keyboard, so typing goes on there at once.
+#[test]
+fn typing_right_after_the_page_break_button_goes_on_the_new_page() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Short paragraph.")), crate::Services::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    let mut h = tab_harness(app, "Insert");
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    crate::test_harness::frames(&mut h, 4);
+    click_button(&mut h, "Page Break");
+    let focus = h.state().session.sel.focus.clone();
+    assert_eq!(focus, wordcraft_doc::Pos::body(2, 0), "the caret starts the paragraph after the break");
+    assert_eq!(h.state_mut().session.layout().caret(&focus).map(|c| c.page), Some(1), "on the new page");
+    assert!(h.state().canvas.focused(&ctx), "the page keeps the keyboard");
+    h.event(egui::Event::Text("Page two".into()));
+    crate::test_harness::frames(&mut h, 2);
+    let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert_eq!(text.trim_end_matches(['\r', '\n']), format!("Short paragraph.\n{}\nPage two", wordcraft_doc::para::PAGE_BREAK));
 }
