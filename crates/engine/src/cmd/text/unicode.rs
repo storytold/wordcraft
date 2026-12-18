@@ -120,7 +120,7 @@ pub(super) fn insert_break(s: &mut Session, c: char) -> CmdResult {
 
 /// A page break, in a paragraph of its own ([`type_page_break`]). On a selected picture or shape
 /// it goes in front of it, which then starts the paragraph after the break, still selected.
-pub(super) fn page_break(s: &mut Session) -> CmdResult {
+pub(in crate::cmd) fn page_break(s: &mut Session) -> CmdResult {
     break_before_object(s, type_page_break)
 }
 

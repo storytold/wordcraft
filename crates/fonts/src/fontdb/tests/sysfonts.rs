@@ -888,6 +888,7 @@ fn a_check_box_draws_every_state_in_one_face() {
     db.set_system_fallback(false);
     let primary = db.face("Inter", "Regular");
     assert!(!primary.covers('☐'), "the requested face lacks the boxes");
+    let mixed = db.fallback_for_diagram(&['☐', 'A'], primary.id(), false).unwrap();
     // A listed symbol face with ☐ and ☑ only, then a later one with all three.
     db.add_document_fonts(vec![
         (named_face("SourceSerif4-Regular.ttf", "Apple Symbols"), "Apple Symbols".to_string()),
@@ -897,6 +898,14 @@ fn a_check_box_draws_every_state_in_one_face() {
     assert!(faces.iter().all(|f| *f == faces[0]), "one face for every state: {faces:?}");
     let run = db.fallback_for_run(&['☐', '☑'], primary.id(), false, false).expect("a face has them");
     assert_eq!(run.id(), faces[0], "a run of them takes the same face");
+    for missing in [&['☐'][..], &['☑'], &['☒'], &['☐', '☑', '☐']] {
+        for prefer_serif in [false, true] {
+            let diagram = db.fallback_for_diagram(missing, primary.id(), prefer_serif).unwrap();
+            assert_eq!(diagram.id(), run.id(), "diagram labels and body text agree for {missing:?}");
+        }
+    }
+    assert_eq!(db.fallback_for_diagram(&['☐', 'A'], primary.id(), false).unwrap().id(), mixed.id(), "mixed labels keep normal ranking");
+    assert_ne!(db.fallback_for_diagram(&['☐'], run.id(), false).unwrap().id(), run.id(), "the excluded face stays excluded");
 }
 
 #[test]
@@ -914,6 +923,11 @@ fn a_bold_check_box_draws_every_state_in_one_face() {
     assert!(faces.iter().all(|f| *f == faces[0]), "one face for every state: {faces:?}");
     let run = db.fallback_for_run(&['☐', '☑'], primary.id(), true, false).expect("a face has them");
     assert_eq!(run.id(), faces[0], "a bold run of them takes the same face");
+    let diagram = db.fallback_for_diagram(&['☐'], primary.id(), false).unwrap();
+    let bold = db.face(&diagram.family, "Bold");
+    assert!(bold.covers('☐') && !bold.covers('☒'));
+    assert!(!bold.can_style_fallback(&diagram, &['☐']), "ticking a bold label must not change faces");
+    assert!(bold.can_style_fallback(&diagram, &['A']), "ordinary labels can still use bold");
 }
 
 #[test]

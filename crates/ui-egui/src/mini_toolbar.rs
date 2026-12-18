@@ -185,8 +185,9 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
         |ui| {
             Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
                 Row::new().gap(Gap::Tight).show(ui, |ui, _| {
-                    let mut family = st.get("font").and_then(Value::as_str).unwrap_or("").to_string();
-                    let picked = crate::widgets::font_box::font_box(ui, app, tl!("Font").to_string(), &mut family);
+                    let family = st.get("font").and_then(Value::as_str).unwrap_or("").to_string();
+                    // The picker keeps its wheel proposal until Commit; the document still supplies the last committed font.
+                    let picked = crate::widgets::font_box(ui, app, tl!("Font").to_string(), Bind::given(family));
                     crate::ribbon::common::painted_ibeam_over(ui, &picked.edit.response);
                     follow_list(app, preview, &picked.preview, |f| Some(("format.font".to_string(), json!({"name": f}))));
                     if let Some(f) = &picked.picked {
