@@ -153,6 +153,9 @@ git -C ../craft-i18n checkout "$(cat craft-i18n.rev)"
 CRAFT_I18N_DIR="$PWD/../craft-i18n" cargo run --release -p wordcraft -- --sample
 ```
 
+The egui and winit forks and craft-libs are pinned as git dependencies in
+`Cargo.toml`, so a plain clone builds without extra setup.
+
 Command line:
 
 ```sh
