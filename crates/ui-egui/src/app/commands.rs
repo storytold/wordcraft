@@ -692,6 +692,17 @@ impl WordApp {
         if req.get("toggle").and_then(Value::as_str) == Some("interfaceTheme") {
             self.ui.theme = if self.ui_is_dark() { theme::Appearance::Light } else { theme::Appearance::Dark };
         }
+        if let Some(direction) = req.get("viewScroll").and_then(Value::as_str) {
+            let step = match direction {
+                "up" => -1,
+                "down" => 1,
+                _ => 0,
+            };
+            self.canvas.pending_scroll = self.canvas.pending_scroll.saturating_add(step);
+            if step != 0 {
+                self.canvas.scroll_to_caret = false;
+            }
+        }
         if let Some(what) = req.get("open").and_then(Value::as_str) {
             match what {
                 "openFile" => self.open_dialog(),

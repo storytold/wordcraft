@@ -540,6 +540,44 @@ fn the_status_bar_names_the_page_in_view_not_only_the_caret_page() {
     assert_eq!((h.state().session.rev(), &h.state().session.sel), (rev, &sel), "scrolling changes neither the document nor the selection");
 }
 
+/// #11111: the standalone navigation commands move the viewport while leaving the selected text
+/// and document untouched, including when moving in the opposite direction.
+#[test]
+fn scroll_commands_move_the_view_without_moving_the_selection() {
+    let mut a =
+        WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(&"A page of text.\n".repeat(180))), Default::default());
+    a.run("select.text", json!({"text": "page of text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1100.0, 760.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let (doc, rev, sel, top) = {
+        let app = h.state();
+        (app.session.doc.clone(), app.session.rev(), app.session.sel.clone(), app.canvas.view.offset.1)
+    };
+    h.state_mut().run("view.scrollDown", json!({})).unwrap();
+    h.app_frame();
+    let down = h.state().canvas.view.offset.1;
+    assert!(down > top, "Scroll Down moves the viewport toward later pages");
+    assert_eq!((&h.state().session.doc, h.state().session.rev(), &h.state().session.sel), (&doc, rev, &sel));
+    h.state_mut().run("view.scrollDown", json!({})).unwrap();
+    h.state_mut().run("view.scrollDown", json!({})).unwrap();
+    h.app_frame();
+    let farther = h.state().canvas.view.offset.1;
+    assert!(farther - down > down - top, "queued scroll commands accumulate");
+    h.state_mut().run("view.scrollUp", json!({})).unwrap();
+    h.app_frame();
+    assert!(h.state().canvas.view.offset.1 < farther, "Scroll Up moves the viewport toward earlier pages");
+    assert_eq!((&h.state().session.doc, h.state().session.rev(), &h.state().session.sel), (&doc, rev, &sel));
+}
+
 /// `viewed_page`: the caret's page while any of its line is on screen, else the window's top page.
 #[test]
 fn the_page_in_view_follows_the_caret_while_it_is_on_screen() {

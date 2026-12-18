@@ -229,6 +229,8 @@ pub struct CanvasState {
     pub(crate) ink_ui: crate::ink::InkUi,
     /// Synchronous Scrolling (#322): document points the partner window scrolled, still to apply…
     pub(crate) sync_in: f32,
+    /// A user command to move the reading viewport without moving the document selection.
+    pub(crate) pending_scroll: i32,
     /// …and this window's own scrolling since the last frame, for the partner.
     pub(crate) sync_out: f32,
     /// Screen rects of the comment balloons last frame (for the control channel and tests).
@@ -509,6 +511,7 @@ impl Default for CanvasState {
             erasing: None,
             ink_ui: Default::default(),
             sync_in: 0.0,
+            pending_scroll: 0,
             sync_out: 0.0,
             balloon_rects: Vec::new(),
             table_tool: None,
@@ -892,6 +895,14 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let scale = state.zoom * f64::from(PX_PER_PT);
     let synced = f64::from(std::mem::take(&mut app.canvas.sync_in)) * scale;
     state.offset.1 += synced;
+    let steps = std::mem::take(&mut app.canvas.pending_scroll);
+    if steps != 0 {
+        // Move less than a full view so the adjacent context stays visible. A command invoked
+        // before the first settled pass still gets a useful page-sized step.
+        let height = app.canvas.shown.rect.height().max(480.0);
+        state.offset.1 += f64::from(steps) * f64::from(height * 0.8);
+        app.canvas.scroll_to_caret = false;
+    }
     let held = hold_scroll_for_preview(app, &mut state.offset);
     let started_at = state.offset.1;
 
