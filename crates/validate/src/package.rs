@@ -443,15 +443,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
 
     unknown_unreadable |= directory_disagreement;
     if directory_disagreement {
-        if let Some(note) = disagreement_note {
-            acc.note(note.to_string());
-        }
-        // The reader may have retained an arbitrary decoded-name twin. Even a
-        // source-local finding would attribute that record's contents to an
-        // unproven part identity, so do not inspect the selected bodies.
-        acc.note("the selected entry bodies were not checked because their directory identities could not be established".to_string());
-        acc.set_unknown_unreadable();
-        acc.set_incomplete();
+        report_directory_disagreement(disagreement_note, acc);
         return None;
     }
     let directory_truncated = cd.as_ref().is_none_or(|dir| dir.truncated);
@@ -596,6 +588,20 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         identity_incomplete: unknown_unreadable,
         directory_truncated,
     })
+}
+
+/// Report a reader/directory identity disagreement, then let the caller stop the load: no
+/// selected body can be attributed to a proven part identity.
+fn report_directory_disagreement(disagreement_note: Option<&'static str>, acc: &mut Acc) {
+    if let Some(note) = disagreement_note {
+        acc.note(note.to_string());
+    }
+    // The reader may have retained an arbitrary decoded-name twin. Even a
+    // source-local finding would attribute that record's contents to an
+    // unproven part identity, so do not inspect the selected bodies.
+    acc.note("the selected entry bodies were not checked because their directory identities could not be established".to_string());
+    acc.set_unknown_unreadable();
+    acc.set_incomplete();
 }
 
 fn main_selection_loss(package_rels_collapsed: bool, package_rels_collided: bool, main_ambiguous: bool) -> Option<&'static str> {
