@@ -67,6 +67,34 @@ fn clicking_a_recent_row_opens_its_document_from_home_and_open() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// #7338: the browser gives Browse the bytes and a display name. Opening a document and later
+/// commands must never turn that name into a path for Recent.
+#[test]
+fn browser_recent_never_records_a_picked_name_as_a_path() {
+    let files = Arc::new(ScriptedFiles::answering([Picked::Contents(vec![("Notes.txt".into(), b"Summer plans".to_vec())])]).in_browser());
+    let mut h = file_page(app_with_files(&files), "open");
+    h.get_by_label("Browse…").click();
+    h.run_steps(6);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Summer plans");
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    assert!(h.state().ui.recent.is_empty(), "{:?}", h.state().ui.recent);
+}
+
+/// Older preferences may already contain names. Neither page should offer them or promise
+/// that more files will appear. Browse and the template gallery remain available.
+#[test]
+fn browser_recent_hides_old_names_on_home_and_open() {
+    for page in ["home", "open"] {
+        let files = Arc::new(ScriptedFiles::new().in_browser());
+        let mut app = app_with_files(&files);
+        app.ui.recent = vec!["Unreachable.docx".into()];
+        let h = file_page(app, page);
+        assert!(recent_row(&h, "Unreachable.docx").is_none(), "{page}");
+        assert!(h.query_by_label("Recent").is_none(), "{page}");
+        h.get_by_label(if page == "open" { "Browse…" } else { "More templates →" });
+    }
+}
+
 /// #2938: opening a deleted file from Recent keeps File open and the page shows the error instead
 /// of closing it on a greyed-out window.
 #[test]
@@ -1198,6 +1226,26 @@ fn deleting_from_recent_after_moving_down_removes_the_focused_row() {
     h.run_steps(4);
     assert_eq!(h.state().ui.recent, ["reports/first.docx"]);
     assert!(h.state().ui.backstage, "moving the lead must not open a file");
+}
+
+/// #10815: Home and Open show the same empty Recent list. Both should use the
+/// document message already translated in the Swedish WordCraft catalog.
+#[test]
+fn swedish_recent_message_on_home_and_open() {
+    use crate::i18n;
+    let Some(lang) = i18n::Lang::from_code("sv") else {
+        return; // A build without the Swedish catalog.
+    };
+    let source = "Documents you open will show up here.";
+    let translated = i18n::tr(lang, source);
+    assert_ne!(translated, source);
+    for page in ["home", "open"] {
+        let mut a = new_app();
+        a.ui.language = "sv".into();
+        let h = file_page(a, page);
+        assert!(page_text_exists(&h, translated), "{page} should show {translated:?}");
+        assert!(h.query_by_label("Files you open show here.").is_none());
+    }
 }
 
 /// File › Open presents the recent list without thumbnail letterboxing (#7372).

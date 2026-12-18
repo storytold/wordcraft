@@ -123,6 +123,37 @@ fn citations_survive_docx_and_zotero_finds_them_again() {
 }
 
 #[test]
+fn zotero_finds_a_one_character_result_selected_with_its_field_markers() {
+    let mut z = Z::new("x", 0);
+    z.begin();
+    z.cite(0, r"{\rtf 7}");
+    z.ok("Document_complete", json!([1]));
+    let bytes = wordcraft_docx::write(&z.s.doc).unwrap();
+    let mut z = Z { b: Bridge::new(), s: Session::new(wordcraft_docx::read(&bytes).unwrap()), h: Headless::default() };
+    z.begin();
+    let id = z.ok("Document_getFields", json!([1, "ReferenceMark"]))[0][0].as_u64().unwrap();
+    let field = z.s.doc.field_ranges(StoryRef::Body)[0].clone();
+    let content_start = Pos { off: field.start.off + OBJ.len_utf8(), ..field.start.clone() };
+    let after = Pos { off: field.end.off + OBJ.len_utf8(), ..field.end.clone() };
+
+    // Layout may make the zero-width FieldStart the earlier caret stop at the digit's left edge.
+    z.s.sel = Selection { anchor: field.start.clone(), focus: field.end.clone() };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), json!([id, CITE, 0]));
+    z.s.sel = Selection { anchor: field.end.clone(), focus: field.start.clone() };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), json!([id, CITE, 0]));
+
+    // Canonical visible-result selection remains supported, while marker-only and partial ranges do not.
+    z.s.sel = Selection { anchor: content_start.clone(), focus: field.end.clone() };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), json!([id, CITE, 0]));
+    z.s.sel = Selection { anchor: field.start.clone(), focus: content_start.clone() };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), Value::Null);
+    z.s.sel = Selection { anchor: field.start.clone(), focus: Pos { off: after.off + 1, ..after.clone() } };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), Value::Null);
+    z.s.sel = Selection::caret(after);
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), Value::Null);
+}
+
+#[test]
 fn bibliography_spans_paragraphs_with_its_style() {
     let mut z = Z::new("Text.", 5);
     z.begin();

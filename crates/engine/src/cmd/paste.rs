@@ -461,7 +461,7 @@ fn emphasis_of(styles: &StyleSheet, src: &CharProps) -> CharProps {
     e
 }
 
-/// Which of the run's own bold and italic its source text and stored field results show.
+/// Which of the run's own bold and italic its source text and inline objects show.
 /// Paragraph properties can choose the complex-script channel or provide its own toggle,
 /// which prevents borrowing Latin.
 fn shown_emphasis(text: &str, objects: &[InlineObject], run: &CharProps, para: &CharProps) -> (bool, bool) {
@@ -475,7 +475,7 @@ fn shown_emphasis(text: &str, objects: &[InlineObject], run: &CharProps, para: &
         ..Default::default()
     });
     let (mut bold, mut italic) = (false, false);
-    let field_chars = objects.iter().filter_map(stored_field_text).flat_map(str::chars);
+    let field_chars = objects.iter().filter_map(drawn_text).flat_map(str::chars);
     for ch in text.chars().chain(field_chars).filter(|c| wordcraft_layout::para::draws_something(*c)) {
         if shown.uses_complex(ch) {
             bold |= shown.bold_cs;
@@ -491,16 +491,23 @@ fn shown_emphasis(text: &str, objects: &[InlineObject], run: &CharProps, para: &
     (bold, italic)
 }
 
-/// A field whose text comes from its stored result. The fragment cannot reproduce the source's
-/// pagination, field-code view, or generated labels.
-fn stored_field_text(object: &InlineObject) -> Option<&str> {
-    let InlineObject::Field { instr, result, code: false, form, .. } = object else { return None };
-    if result.is_empty() || !form.is_empty() {
-        return None;
-    }
-    match wordcraft_layout::fields::field_name(instr).as_str() {
-        "ASK" | "SET" | "PAGE" | "NUMPAGES" | "SECTION" | "SECTIONPAGES" | "PAGEREF" | "STYLEREF" | "EQ" => None,
-        _ => Some(result),
+/// The text an inline object draws in the run's font, as far as the fragment can know it: a
+/// field's stored result, or one digit standing for a mark or a number that layout generates (a
+/// note reference's mark, PAGE, an EQ result), which the fragment cannot reproduce but which
+/// shows the run's emphasis. ASK and SET draw nothing. Fields shown as their code and legacy form
+/// fields are left out: the fragment cannot reproduce how they are displayed.
+fn drawn_text(object: &InlineObject) -> Option<&str> {
+    match object {
+        InlineObject::NoteRef { custom, .. } => Some(if custom.is_empty() { "1" } else { custom }),
+        InlineObject::Field { instr, result, code: false, form, .. } if form.is_empty() => {
+            match wordcraft_layout::fields::field_name(instr).as_str() {
+                "ASK" | "SET" => None,
+                "STYLEREF" if !result.is_empty() => Some(result.as_str()),
+                "PAGE" | "NUMPAGES" | "SECTION" | "SECTIONPAGES" | "PAGEREF" | "STYLEREF" | "EQ" => Some("1"),
+                _ => Some(result.as_str()).filter(|r| !r.is_empty()),
+            }
+        }
+        _ => None,
     }
 }
 
@@ -862,7 +869,8 @@ fn adopt(s: &mut Session, src: Document) -> Fragment {
 
 /// Another program's bold face named as a font ("Arial-BoldMT", "LiberationSans-BoldItalic")
 /// becomes the face's family with the bold (and italic) flags, so the Bold button turns it off
-/// (#7724). Only when the family with those flags draws in the very face the name picked.
+/// (#7724). Only when the family has a lighter regular face (#10993) and with those flags draws
+/// in the very face the name picked.
 fn bold_face_to_flag(c: &mut CharProps) {
     const BOLD: [&str; 3] = ["-boldmt", "-bold", " bold"];
     const BOLD_ITALIC: [&str; 7] = ["-bolditalicmt", "-bolditalic", "-boldobliquemt", "-boldoblique", "-boldit", " bold italic", " bold oblique"];
@@ -877,6 +885,10 @@ fn bold_face_to_flag(c: &mut CharProps) {
         return;
     }
     let family = named.face.family.to_string();
+    let regular = wordcraft_fonts::word::resolve(&family, false, false).face;
+    if regular.weight >= 600.0 {
+        return;
+    }
     let with_flags = wordcraft_fonts::word::resolve(&family, true, italic).face;
     if with_flags.id() == named.face.id() {
         c.font = Some(family);
