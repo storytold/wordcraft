@@ -279,15 +279,15 @@ const QUESTION_KEY: &str = "zotero";
 const ERROR_KEY: &str = "zoteroError";
 
 fn show_error(app: &mut WordApp, message: &str) {
-    if app.dialog_host.stack().contains(dialog_id(ERROR_KEY)) {
-        return;
-    }
-    let prompt = StandardPrompt::custom(message.to_owned()).title("Zotero").button(PromptChoice::Proceed, tl!("OK"));
-    open_with(app, None, Keyed::new(ERROR_KEY, prompt), DialogHooks { prepare: None, settle: settle_error });
+    let prompt = StandardPrompt::custom(message.to_owned()).title("Zotero").button(PromptChoice::Proceed, tl!("OK")).instance(ERROR_KEY);
+    let id = open_with(app, None, Keyed::new(ERROR_KEY, prompt), DialogHooks { prepare: None, settle: settle_error });
+    // Replacing an already-open error prompt stores a `Cancel` result for `id`; drop it so `settle_error` stays active for the new prompt.
+    let _ = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id);
 }
 
 fn settle_error(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
-    if app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id).is_some() { Settle::Done } else { Settle::Keep }
+    while app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id).is_some() {}
+    if app.dialog_host.get_by_id::<Keyed<StandardPrompt>>(id).is_some() { Settle::Keep } else { Settle::Done }
 }
 
 fn settle_question(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
@@ -333,6 +333,18 @@ mod tests {
         for _ in 0..500 {
             super::poll(app, ctx);
             if done(app) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("timed out");
+    }
+
+    /// Run harness frames until `done` or a few seconds pass.
+    fn pump_harness(h: &mut egui_kittest::Harness<'static, WordApp>, done: impl Fn(&WordApp) -> bool) {
+        for _ in 0..500 {
+            h.run_steps(1);
+            if done(h.state()) {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -422,6 +434,106 @@ mod tests {
         pump(&mut app, &ctx, |a| a.zotero.busy.is_none());
         let open = app.dialog_host.open_dialogs();
         assert!(open.iter().any(|d| d.key.as_deref() == Some("zoteroError")), "expected Zotero error dialog, got {open:?}");
+    }
+
+    #[test]
+    fn error_dialog_has_distinct_instance_from_other_prompts() {
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut app = WordApp::new(Session::new(Document::new()), Services::default());
+        crate::dialogs::prompts::open_embedded_file(
+            &mut app,
+            wordcraft_engine::cmd::objects::EmbeddedFile {
+                part: "word/embeddings/a.bin".into(),
+                name: "a.bin".into(),
+                bytes: std::sync::Arc::new(vec![1, 2, 3]),
+            },
+        );
+        app.zotero.options.addr = free;
+        let ctx = egui::Context::default();
+        app.run("ui.zotero.addEditCitation", json!({})).unwrap();
+        pump(&mut app, &ctx, |a| a.zotero.busy.is_none());
+        let open = app.dialog_host.open_dialogs();
+        assert!(open.iter().any(|d| d.key.as_deref() == Some("embeddedFile")), "embeddedFile prompt should stay open: {open:?}");
+        assert!(open.iter().any(|d| d.key.as_deref() == Some("zoteroError")), "zoteroError prompt should also open: {open:?}");
+    }
+
+    #[test]
+    fn second_error_replaces_existing_error_dialog_message() {
+        use std::io::Write as _;
+
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bad_addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = wire::read_frame(&mut s);
+            s.write_all(&[1, 2, 3]).unwrap();
+        });
+
+        let mut app = WordApp::new(Session::new(Document::new()), Services::default());
+        app.zotero.options.addr = free;
+        let mut h = crate::dialogs::host::testing::harness(app);
+        h.state_mut().run("ui.zotero.addEditCitation", json!({})).unwrap();
+        pump_harness(&mut h, |a| a.zotero.busy.is_none());
+
+        let first_msg = h
+            .state()
+            .dialog_host
+            .get_by_id::<super::Keyed<super::StandardPrompt>>(super::dialog_id(super::ERROR_KEY))
+            .expect("first error dialog should be open")
+            .inner()
+            .shown_message(&h.state().host);
+        assert!(first_msg.contains("Could not connect to Zotero"), "unexpected first message: {first_msg:?}");
+
+        h.state_mut().zotero.options.addr = bad_addr;
+        h.state_mut().run("ui.zotero.refresh", json!({})).unwrap();
+        pump_harness(&mut h, |a| a.zotero.busy.is_none());
+        server.join().unwrap();
+        // Run additional passes to ensure `settle_error` does not drop the hook due to the replaced dialog's Cancel.
+        h.run_steps(2);
+
+        let open = h.state().dialog_host.open_dialogs();
+        let err_count = open.iter().filter(|d| d.key.as_deref() == Some(super::ERROR_KEY)).count();
+        assert_eq!(err_count, 1, "should replace without duplicating: {open:?}");
+
+        let second_msg = h
+            .state()
+            .dialog_host
+            .get_by_id::<super::Keyed<super::StandardPrompt>>(super::dialog_id(super::ERROR_KEY))
+            .expect("updated error dialog should be open")
+            .inner()
+            .shown_message(&h.state().host);
+        assert_ne!(second_msg, first_msg, "error message should update to the latest failure");
+        assert!(second_msg.contains("unexpected data from Zotero"), "unexpected second message: {second_msg:?}");
+
+        crate::dialogs::host::testing::confirm(&mut h, super::dialog_id(super::ERROR_KEY));
+        assert!(h.state().dialog_host.is_empty(), "confirming should close the replaced error dialog");
+        assert!(h.state().dialog_hooks.is_empty(), "settle hook should settle and clear cleanly");
+    }
+
+    #[test]
+    fn error_dialog_does_not_steal_focus_back_to_canvas_while_open() {
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut app = WordApp::new(Session::new(Document::new()), Services::default());
+        app.zotero.options.addr = free;
+        let mut h = crate::dialogs::host::testing::harness(app);
+        let ctx = h.ctx.clone();
+        h.state_mut().canvas.focus_page(&ctx);
+        h.run_steps(2);
+        assert!(h.state().canvas.focused(&ctx), "canvas starts focused");
+
+        h.state_mut().run("ui.zotero.addEditCitation", json!({})).unwrap();
+        pump_harness(&mut h, |a| a.zotero.busy.is_none());
+        h.run_steps(3);
+
+        let open = h.state().dialog_host.open_dialogs();
+        assert!(open.iter().any(|d| d.key.as_deref() == Some(super::ERROR_KEY)), "error dialog should be open: {open:?}");
+        assert!(!h.state().canvas.focused(&ctx), "canvas must not keep/steal focus while error dialog is open");
+        assert!(!h.state().canvas.focus_pending, "canvas should not queue pending focus behind modal dialog");
+
+        crate::dialogs::host::testing::confirm(&mut h, super::dialog_id(super::ERROR_KEY));
+        assert!(h.state().dialog_host.is_empty(), "error dialog should close on OK");
+        assert!(h.state().canvas.focused(&ctx), "closing the dialog restores focus to the canvas");
     }
 
     #[test]
