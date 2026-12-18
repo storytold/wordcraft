@@ -128,7 +128,7 @@ pub(super) fn cleanup_languages(s: &mut Session, v: &Value) -> CmdResult {
     let allowed = allowed;
     let mut changed = 0usize;
     let mut languages = std::collections::BTreeSet::new();
-    let mut change = |c: &mut CharProps, has_text: bool| {
+    let mut change = |c: &mut CharProps| {
         let mut run_changed = false;
         for slot in [&mut c.lang, &mut c.lang_bidi, &mut c.lang_ea] {
             if let Some(tag) = slot.as_deref().filter(|tag| outside(tag)) {
@@ -137,45 +137,41 @@ pub(super) fn cleanup_languages(s: &mut Session, v: &Value) -> CmdResult {
                 run_changed = true;
             }
         }
-        if has_text && run_changed {
-            changed += 1;
-        }
+        run_changed
     };
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
     for story in stories {
         for path in s.doc.para_paths(story) {
             let para = s.doc.para_mut(story, &path)?;
-            let before = (para.runs.clone(), para.mark.clone());
+            let mut paragraph_changed = false;
             let mut start = 0usize;
             for run in &mut para.runs {
                 let end = start + run.len;
                 let has_text = para.text.get(start..end).is_some_and(|t| t.chars().any(|c| c != '\u{fffc}'));
-                if has_text {
-                    change(&mut run.props, true);
+                if has_text && change(&mut run.props) {
+                    changed += 1;
+                    paragraph_changed = true;
                 }
                 start = end;
             }
-            change(&mut para.mark, false);
-            if para.runs != before.0 || para.mark != before.1 {
+            if change(&mut para.mark) || paragraph_changed {
                 para.touch();
             }
         }
     }
     let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
     for style in &mut styles.styles {
-        change(&mut style.chr, false);
+        change(&mut style.chr);
         if let Some(table) = &mut style.table {
             for part in wordcraft_doc::styles::TablePart::ALL.into_iter().filter(|part| *part != wordcraft_doc::styles::TablePart::WholeTable) {
                 let mut format = table.part(part);
-                let before = format.chr.clone();
-                change(&mut format.chr, false);
-                if format.chr != before {
+                if change(&mut format.chr) {
                     table.set_part(part, format);
                 }
             }
         }
     }
-    change(&mut styles.default_chr, false);
+    change(&mut styles.default_chr);
     Ok(json!({"changedRuns": changed, "replacedLanguages": languages, "keptLanguage": keep}))
 }
 

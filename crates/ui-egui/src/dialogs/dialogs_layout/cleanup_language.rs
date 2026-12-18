@@ -10,8 +10,7 @@ use crate::WordApp;
 use crate::dialogs::host::{Asks, Filed, WordForm, labelled};
 
 fn valid_tag(tag: &str) -> bool {
-    let parts = tag.split('-').collect::<Vec<_>>();
-    parts.iter().all(|part| (1..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+    tag.split('-').all(|part| (1..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// Whole-document replacement of stray proofing-language tags.
@@ -48,8 +47,8 @@ impl WordForm for CleanupLanguageForm {
         if !valid_tag(&self.keep) {
             return Err("Enter a valid replacement language tag.".into());
         }
-        let tags = self.allowed.split(',').map(str::trim).filter(|s| !s.is_empty());
-        if tags.clone().any(|tag| !valid_tag(tag)) {
+        let mut tags = self.allowed.split(',').map(str::trim).filter(|s| !s.is_empty());
+        if tags.any(|tag| !valid_tag(tag)) {
             return Err("Every allowed language must be a valid tag.".into());
         }
         Ok(())
