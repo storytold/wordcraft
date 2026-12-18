@@ -329,7 +329,9 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
                     return ToolResult { content: vec![json!({"type": "text", "text": Value::Array(out).to_string()})], is_error: true };
                 }
             }
-            ToolResult::json(&Value::Array(out))
+            // Compact, as the budget above counts it (pretty-printing would add indentation the
+            // budget never saw).
+            ToolResult::text(Value::Array(out).to_string())
         }
         "new_document" => {
             let r = exec(b, "file.new", json!({"template": st("template").unwrap_or("blank")}), None);
@@ -517,6 +519,10 @@ mod tests {
         // A small batch is untouched.
         let r = call_tool(&mut b, "batch", &json!({"commands": [{"command": "edit.copy"}]}));
         assert!(!r.is_error);
+        // Its reply is the compact text the budget counts, with no pretty-printing on top.
+        let text = r.content[0]["text"].as_str().unwrap_or_default();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(text, parsed.to_string());
     }
 
     /// The window's screenshot reply carries the picture as `base64`; the tool returns it as an image.
