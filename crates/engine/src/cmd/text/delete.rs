@@ -1,7 +1,7 @@
 use super::enter_tab::tab_indent_on;
 use super::{
-    Block, COLUMN_BREAK, CmdResult, NumRef, OBJ, PAGE_BREAK, Pos, Selection, Session, StoryRef, Value, delete_selection,
-    delete_selection_effect as delete_effect, sel_result,
+    Block, COLUMN_BREAK, CmdResult, NumRef, OBJ, PAGE_BREAK, Pos, Selection, Session, StoryRef, Value, delete_selection, delete_selection_effect,
+    sel_result,
 };
 
 /// Ordinary text deletion can remove a box anchor while its predecessor still links to it.
@@ -9,17 +9,17 @@ use super::{
 /// retain their existing behavior, since their anchors may return or remain in revisions.
 fn delete_text_selection_effect(s: &mut Session) -> Result<super::super::SelectionDelete, super::super::CmdError> {
     if s.doc.settings.track_changes || !s.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
-        return delete_effect(s);
+        return delete_selection_effect(s);
     }
     let (a, b) = s.sel.ordered();
     if a.story == b.story && a.path == b.path && s.doc.para_at(&a).and_then(|p| p.text.get(a.off..b.off)).is_some_and(|text| !text.contains(OBJ)) {
-        return delete_effect(s);
+        return delete_selection_effect(s);
     }
     if !s.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox && p.body.next.is_some()) {
-        return delete_effect(s);
+        return delete_selection_effect(s);
     }
     let before = s.doc.shown_text_boxes();
-    let effect = delete_effect(s)?;
+    let effect = delete_selection_effect(s)?;
     super::super::repair_deleted_text_boxes(s, &before);
     Ok(effect)
 }
