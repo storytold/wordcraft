@@ -22219,9 +22219,10 @@ fn a_hidden_page_break_does_not_end_a_keep_with_next_chain() {
             let hidden = wordcraft_doc::CharProps { hidden: Some(true), ..Default::default() };
             first.insert_text(first.len(), &wordcraft_doc::para::PAGE_BREAK.to_string(), &hidden).unwrap();
         }
-        // Six kept paragraphs and the one ending the chain: 140 pt, more than a page.
+        // Five kept paragraphs and the one ending the chain: 120 pt, more than a page; from its
+        // second paragraph on it would fit.
         d.body = vec![wordcraft_doc::para_block(para("Filler", plain(40.0))), wordcraft_doc::para_block(first)];
-        d.body.extend((1..6).map(|k| wordcraft_doc::para_block(para(&format!("Kept {k}"), kept.clone()))));
+        d.body.extend((1..5).map(|k| wordcraft_doc::para_block(para(&format!("Kept {k}"), kept.clone()))));
         d.body.push(wordcraft_doc::para_block(para("Last", plain(20.0))));
         let l = lay(&d);
         (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect()
