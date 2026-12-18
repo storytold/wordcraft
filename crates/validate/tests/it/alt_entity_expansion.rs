@@ -1,6 +1,7 @@
 //! Regression tests for #8181 case 3 (ported from PR #8244): an `AlternateContent` wrapper whose
 //! namespace binding is spelled through an internal-subset entity with a definite plain-text
-//! expansion is established by that expansion, not promoted to markup-compatibility.
+//! expansion is not promoted to markup-compatibility: the expansion only refutes the promotion
+//! (it never establishes the binding), so the wrapped checks run.
 //! Bindings the scanner leaves unresolved (external, chained, or parameter-entity subsets)
 //! keep the unresolved treatment: the wrapper may be the MC one, so its contents are skipped.
 //! (An external reference is itself not permitted in an attribute value - XML 1.0 section 3.1 -
@@ -8,7 +9,6 @@
 //! Malformed entity references in the binding attribute (recursive or undefined in a complete
 //! subset) fail the part as `XML-MALFORMED` before the wrapper is entered, so wrapped checks
 //! still do not run.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::common::{Doc, NS};
 use wordcraft_validate::validate_bytes;
@@ -75,8 +75,10 @@ fn case3_unresolvable_entity_bindings_keep_the_unresolved_wrapper_treatment() {
         );
         validate_bytes(&doc.build())
     };
-    // Well-formed unresolvable bindings keep the unresolved wrapper treatment: the MC note
-    // is emitted, STRUCT-TC-NO-P stays suppressed, and the part is not graded XML-MALFORMED.
+    // Unresolvable bindings keep the unresolved wrapper treatment: the MC note is emitted,
+    // STRUCT-TC-NO-P stays suppressed, and the scanner does not grade the part XML-MALFORMED.
+    // (The external entity is not actually well-formed in an attribute value; the scanner
+    // simply stops at the unsupported declaration and leaves the binding unresolved.)
     let unresolved_cases: [(&str, &str); 4] = [
         // External general entity: no internal replacement text exists to establish the binding.
         (r#"<!DOCTYPE w:document [<!ENTITY ext SYSTEM "urn:external">]>"#, "&ext;"),

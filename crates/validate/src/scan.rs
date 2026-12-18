@@ -4887,8 +4887,11 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
 
 /// The internal-subset entities whose replacement text is plain: no reference, markup, or
 /// parameter marker of its own, and no `]]>` sequence, so a namespace declaration spelled
-/// `&name;` expands to exactly this text. Any other replacement (a chained or recursive
-/// reference, markup, an invalid character) establishes nothing and is left out.
+/// `&name;` expands to this text (inside an attribute value each tab, line feed and carriage
+/// return in it becomes a space; the stored literal keeps them raw, which does not matter
+/// for the markup-compatibility comparison, as that namespace has no whitespace). Any other
+/// replacement (a chained or recursive reference, markup, an invalid character) establishes
+/// nothing and is left out.
 fn plain_text_entities(decls: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     observation_contract! {
         rules: "-";
