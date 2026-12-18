@@ -3157,9 +3157,9 @@ fn the_action_pen_drops_a_stroke_when_the_layout_changes_mid_stroke() {
     assert_eq!(body_ink(h.state()), 0, "the dropped stroke commits no ink");
 }
 
-/// Draw › Pens › Action Pen (#5984): a queued synchronized scroll moves the placed page while
-/// the stroke is held without changing the layout or document; the screen-to-page mapping
-/// changed, so the stroke is dropped and a stationary press and release commits no ink or edit.
+/// Draw › Pens › Action Pen (#5984): the placed page scrolls while the stroke is held without
+/// changing the layout or document; the screen-to-page mapping changed, so the stroke is
+/// dropped and a stationary press and release commits no ink or edit.
 #[test]
 fn the_action_pen_drops_a_stroke_when_the_page_moves_mid_stroke() {
     use egui::{Event, PointerButton};
@@ -3175,6 +3175,11 @@ fn the_action_pen_drops_a_stroke_when_the_page_moves_mid_stroke() {
         a,
     );
     for _ in 0..6 {
+        h.app_frame();
+    }
+    // Zoom in so the page is taller than the viewport and a scroll moves it.
+    h.state_mut().run("view.zoom", json!({"value": 200})).unwrap();
+    for _ in 0..3 {
         h.app_frame();
     }
     let cells = {
@@ -3194,8 +3199,12 @@ fn the_action_pen_drops_a_stroke_when_the_page_moves_mid_stroke() {
     h.app_frame();
     h.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
     h.app_frame();
-    h.state_mut().canvas.sync_in = delta;
+    h.state_mut().canvas.scroll_to_caret = false;
+    let scale = h.state().canvas.view.zoom * f64::from(super::PX_PER_PT);
+    h.state_mut().canvas.view.offset.1 += delta as f64 * scale;
     h.app_frame();
+    let moved = page_to_screen(h.state_mut(), 0, x, middle - delta / 2.0).expect("on screen");
+    assert_ne!(moved, start, "the page moved under the pointer");
     h.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
     for _ in 0..3 {
         h.app_frame();
