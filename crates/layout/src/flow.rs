@@ -1242,15 +1242,18 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
     if broke_before {
         pb.new_page(block, body_top);
     }
+    let section_top = pb.top;
     let before = f.gap_before(ctx, pb, broke_before);
+    // The top of a continuous section rose by the space after taken off above it.
+    let top_moved = (pb.top - section_top).abs() > 0.01;
     pb.y += before;
     let mut rooms = Rooms::of(ctx, block, &f.pl);
     let applied_before = f.keep_together(ctx, pb, rooms, before);
     // A different top only matters when there is something to wrap around, or when the
-    // paragraph's own top moved (the first paragraph of a continuous section rising by the space
-    // after taken off above it): floats anchored to the paragraph follow it. A space before that
-    // contextual spacing dropped leaves the top, and those floats, where they are.
-    let top_moved = (pb.y - applied_before - f.anchor_y).abs() > 0.01;
+    // section's top moved (the first paragraph of a continuous section rising by the space
+    // after taken off above it): floats anchored to the paragraph follow it. Anywhere else, the
+    // space after or before that contextual spacing or automatic spacing dropped leaves the
+    // paragraph's floats where they are.
     if spot(pb) != placed_at || ((pb.y - f.guess).abs() > 0.01 && (!pb.excl.is_empty() || top_moved)) {
         let y0 = pb.y;
         f.reanchor(ctx, pb, (y0, applied_before), &[]);
