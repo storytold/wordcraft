@@ -3761,15 +3761,20 @@ fn cleanup_languages_cleans_glossary_and_note_separator_stories_or_refuses_them_
     s.doc.endnote_separators =
         NoteSeparators { separator: Some(blocks()), continuation_separator: Some(blocks()), continuation_notice: Some(blocks()) };
 
+    let before = s.doc.clone();
     let out = s.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":[]})).unwrap();
     assert_eq!(out["changedRuns"], 7, "glossary and six note-separator stories");
-    let language = |blocks: &wordcraft_doc::Blocks| blocks[0].as_para().unwrap().runs[0].props.lang.as_deref();
+    fn language(blocks: &wordcraft_doc::Blocks) -> Option<&str> {
+        blocks[0].as_para().unwrap().runs[0].props.lang.as_deref()
+    }
     assert_eq!(language(&s.doc.glossary[0].blocks), Some("en-US"));
     for separators in [&s.doc.footnote_separators, &s.doc.endnote_separators] {
         for blocks in [&separators.separator, &separators.continuation_separator, &separators.continuation_notice].into_iter().flatten() {
             assert_eq!(language(blocks), Some("en-US"));
         }
     }
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.doc == before, "one Undo restores glossary and all note-separator stories");
 
     let mut tracked = Session::new(Document::from_text("Body"));
     tracked.doc.glossary.push(BuildingBlock { name: "Quick Part".into(), blocks: blocks(), ..Default::default() });

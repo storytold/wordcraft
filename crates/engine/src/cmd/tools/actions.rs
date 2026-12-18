@@ -110,18 +110,20 @@ pub(super) fn cleanup_languages(s: &mut Session, v: &Value) -> CmdResult {
     let tracking = s.doc.settings.track_changes && s.prefs.markup.track_formatting;
     let outside = |tag: &str| !tag.eq_ignore_ascii_case(&keep) && !allowed.iter().any(|a| a.eq_ignore_ascii_case(tag));
     let props_need_change = |c: &CharProps| [&c.lang, &c.lang_bidi, &c.lang_ea].into_iter().flatten().any(|tag| outside(tag));
-    let special_blocks_need_change = |blocks: &wordcraft_doc::Blocks| cleanup_blocks_need_change(blocks, 0, &props_need_change);
-    let mut special_story_needs_change = s.doc.glossary.iter().any(|entry| special_blocks_need_change(&entry.blocks));
-    for separators in [&s.doc.footnote_separators, &s.doc.endnote_separators] {
-        special_story_needs_change |= [&separators.separator, &separators.continuation_separator, &separators.continuation_notice]
-            .into_iter()
-            .flatten()
-            .any(|blocks| special_blocks_need_change(blocks));
-    }
-    if tracking && special_story_needs_change {
-        return Err(CmdError::Disabled(
-            "review.cleanupLanguages: set Track Formatting off before changing glossary or note-separator languages".into(),
-        ));
+    if tracking {
+        let special_blocks_need_change = |blocks: &wordcraft_doc::Blocks| cleanup_blocks_need_change(blocks, 0, &props_need_change);
+        let mut special_story_needs_change = s.doc.glossary.iter().any(|entry| special_blocks_need_change(&entry.blocks));
+        for separators in [&s.doc.footnote_separators, &s.doc.endnote_separators] {
+            special_story_needs_change |= [&separators.separator, &separators.continuation_separator, &separators.continuation_notice]
+                .into_iter()
+                .flatten()
+                .any(|blocks| special_blocks_need_change(blocks));
+        }
+        if special_story_needs_change {
+            return Err(CmdError::Disabled(
+                "review.cleanupLanguages: set Track Formatting off before changing glossary or note-separator languages".into(),
+            ));
+        }
     }
     if tracking && props_need_change(&s.doc.styles.default_chr) {
         return Err(CmdError::Disabled("review.cleanupLanguages: set Track Formatting off before changing the document default language".into()));
@@ -155,20 +157,7 @@ pub(super) fn cleanup_languages(s: &mut Session, v: &Value) -> CmdResult {
     for story in stories {
         for path in s.doc.para_paths(story) {
             let para = s.doc.para_mut(story, &path)?;
-            let mut paragraph_changed = false;
-            let mut start = 0usize;
-            for run in &mut para.runs {
-                let end = start + run.len;
-                let has_text = para.text.get(start..end).is_some_and(|t| t.chars().any(|c| c != '\u{fffc}'));
-                if has_text && change(&mut run.props) {
-                    changed += 1;
-                    paragraph_changed = true;
-                }
-                start = end;
-            }
-            if change(&mut para.mark) || paragraph_changed {
-                para.touch();
-            }
+            changed += cleanup_paragraph(para, &mut change);
         }
     }
     for entry in &mut s.doc.glossary {
@@ -222,6 +211,26 @@ fn cleanup_blocks_need_change(blocks: &wordcraft_doc::Blocks, depth: usize, need
     })
 }
 
+/// Apply the cleanup policy to one paragraph, shared by ordinary stories and special block trees.
+fn cleanup_paragraph(para: &mut wordcraft_doc::Paragraph, change: &mut dyn FnMut(&mut CharProps) -> bool) -> usize {
+    let mut changed_runs = 0;
+    let mut paragraph_changed = false;
+    let mut start = 0usize;
+    for run in &mut para.runs {
+        let end = start + run.len;
+        let has_text = para.text.get(start..end).is_some_and(|text| text.chars().any(|c| c != '\u{fffc}'));
+        start = end;
+        if has_text && change(&mut run.props) {
+            changed_runs += 1;
+            paragraph_changed = true;
+        }
+    }
+    if change(&mut para.mark) || paragraph_changed {
+        para.touch();
+    }
+    changed_runs
+}
+
 /// Mutate the same bounded off-story block trees. Only changed text-bearing runs contribute to
 /// `changedRuns`; paragraph marks are changed but are not runs, matching normal-story reporting.
 fn cleanup_blocks(blocks: &mut wordcraft_doc::Blocks, depth: usize, change: &mut dyn FnMut(&mut CharProps) -> bool) -> usize {
@@ -231,23 +240,7 @@ fn cleanup_blocks(blocks: &mut wordcraft_doc::Blocks, depth: usize, change: &mut
     let mut changed_runs = 0;
     for block in blocks {
         match Arc::make_mut(block) {
-            wordcraft_doc::Block::Para(para) => {
-                let mut para_changed = false;
-                let mut start = 0usize;
-                for run in &mut para.runs {
-                    let end = start + run.len;
-                    let has_text = para.text.get(start..end).is_some_and(|text| text.chars().any(|c| c != '\u{fffc}'));
-                    start = end;
-                    if has_text && change(&mut run.props) {
-                        changed_runs += 1;
-                        para_changed = true;
-                    }
-                }
-                para_changed |= change(&mut para.mark);
-                if para_changed {
-                    para.touch();
-                }
-            }
+            wordcraft_doc::Block::Para(para) => changed_runs += cleanup_paragraph(para, change),
             wordcraft_doc::Block::Table(table) => {
                 for row in &mut table.rows {
                     for cell in &mut row.cells {
