@@ -5390,6 +5390,101 @@ fn turned_text_widens_its_autofit_column_to_its_line_height() {
     }
 }
 
+/// How far across the page the turned lines under `prefix` reach: (left, right).
+fn turned_reach(items: &[Placed], prefix: &[u32]) -> Option<(f32, f32)> {
+    let mut reach: Option<(f32, f32)> = None;
+    let mut add = |(a, b): (f32, f32)| reach = Some(reach.map_or((a, b), |(x, y)| (x.min(a), y.max(b))));
+    for it in items {
+        match it {
+            Placed::Clip { items, .. } => {
+                if let Some(r) = turned_reach(items, prefix) {
+                    add(r);
+                }
+            }
+            Placed::Lines { path, .. } if path.0.starts_with(prefix) => {
+                if let Some(b) = it.turned_bounds() {
+                    add((b.x, b.x + b.w));
+                }
+            }
+            _ => {}
+        }
+    }
+    reach
+}
+
+/// A body table of one row, autofit with preferred widths: a 12pt column of turned text holding
+/// `blocks` (in a row of exactly `exact` points when given) and a wide column. Returns the turned
+/// cell's rectangle and how far its lines reach across the page.
+fn turned_cell_in_autofit_table(blocks: Vec<Arc<Block>>, exact: Option<f32>) -> (Rect, (f32, f32)) {
+    use wordcraft_doc::props::HeightRule;
+    crate::test_fonts();
+    let mut t = Table::new(1, 2, 320.0);
+    t.props.style = None;
+    t.props.cell_margins = Some([0.0, 2.0, 0.0, 2.0]);
+    t.grid = vec![12.0, 308.0];
+    for (c, w) in t.rows[0].cells.iter_mut().zip([12.0, 308.0]) {
+        c.props.width = Some(w);
+    }
+    if let Some(h) = exact {
+        t.rows[0].props.height = Some(h);
+        t.rows[0].props.height_rule = HeightRule::Exact;
+    }
+    t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+    t.rows[0].cells[0].blocks = blocks;
+    t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+    let mut d = Document::from_text("After");
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let items = &l.pages[0].items;
+    let cell = items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row: 0, cell: 0, .. } if table.0 == [0] => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    (cell, turned_reach(items, &[0, 0, 0]).unwrap())
+}
+
+/// #11411 review: a nested table in a cell of turned text stacks its rows across the column, so
+/// an autofit column widens to hold them, as it does for the cell's own lines.
+#[test]
+fn an_autofit_column_holds_a_nested_table_in_turned_text() {
+    let mut inner = Table::new(3, 1, 40.0);
+    inner.props.style = None;
+    for row in &mut inner.rows {
+        row.cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Row", Default::default()))];
+    }
+    let blocks = vec![Arc::new(Block::Table(inner)), wordcraft_doc::para_block(Paragraph::new())];
+    let (cell, (left, right)) = turned_cell_in_autofit_table(blocks, None);
+    assert!(right - left > 36.0, "three rows of the nested table across the cell: {left}..{right}");
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds the nested table: {left}..{right} in {cell:?}");
+}
+
+/// #11411 review: in a row of an exact height turned text wraps at that height, so its autofit
+/// column holds all the lines it wraps into, not the one line it would take unwrapped.
+#[test]
+fn an_autofit_column_holds_turned_text_wrapped_by_an_exact_row_height() {
+    let p = Paragraph::with_text("ab ab ab ab ab ab ab ab ab ab", Default::default());
+    let (cell, (left, right)) = turned_cell_in_autofit_table(vec![wordcraft_doc::para_block(p)], Some(40.0));
+    assert!(right - left > 24.0, "the text wraps into several lines at 40pt: {left}..{right}");
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds every line: {left}..{right} in {cell:?}");
+}
+
+/// #11411 review: the space between paragraphs of turned text runs across the cell too, so an
+/// autofit column holds it with the lines.
+#[test]
+fn an_autofit_column_holds_the_spacing_between_turned_paragraphs() {
+    let para = |s: &str| {
+        let mut p = Paragraph::with_text(s, Default::default());
+        p.props.space_after = Some(24.0);
+        wordcraft_doc::para_block(p)
+    };
+    let (cell, (left, right)) = turned_cell_in_autofit_table(vec![para("One"), para("Two")], None);
+    assert!(right - left > 40.0, "two lines 24pt apart: {left}..{right}");
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds both paragraphs: {left}..{right} in {cell:?}");
+}
+
 /// The probe is skipped inside a text box: the box's own layout decides its size, so turned text
 /// there keeps its unwrapped length even when the lines at the minimum height would fit across
 /// the cell (which is exactly when a body table would take the minimum as the length).

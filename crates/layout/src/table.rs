@@ -648,7 +648,7 @@ fn preferred_grid(t: &Table, avail: f32) -> Vec<f32> {
     grid
 }
 
-fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool, style: Option<&TableStyleProps>) -> TableFrame {
+fn table_frame(ctx: &mut Ctx, story: StoryRef, t: &Table, avail: f32, depth: usize, in_cell: bool, style: Option<&TableStyleProps>) -> TableFrame {
     let ncols = grid_cols(t).max(1);
     let mut grid = preferred_grid(t, avail);
     let mut total: f32 = grid.iter().sum();
@@ -697,7 +697,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     if !t.props.fixed {
         // Measuring lays paragraphs out once more; it mustn't count their equations twice.
         let eq_count = ctx.eq_count;
-        let content = column_content(ctx, t, style, depth, &grid);
+        let content = column_content(ctx, story, t, style, depth, &grid);
         ctx.eq_count = eq_count;
         if let Some(content) = content {
             autofit(&mut grid, &content, t, avail);
@@ -960,7 +960,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
     // Cell text formatting and looks per set of style parts, built once per table.
     let mut cell_text: Vec<(Region, CellText)> = Vec::new();
     let mut looks: Vec<(Region, RegionLook)> = Vec::new();
-    let TableFrame { ncols, colx, acc, total, margins_def, tborders, rtl, x } = table_frame(ctx, t, avail, depth, in_cell, style.as_ref());
+    let TableFrame { ncols, colx, acc, total, margins_def, tborders, rtl, x } = table_frame(ctx, story, t, avail, depth, in_cell, style.as_ref());
     let nrows = t.rows.len();
     let layout_count = match scope {
         RowScope::Prefix(n) => n.min(nrows),
@@ -1025,8 +1025,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             }
             // Word keeps the cell's text clear of its top border (and the last row's of its bottom
             // border): the border's width sits on top of the cell margin.
-            let band = |b: Option<Border>| b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
-            let (band_t, band_b) = (band(borders.top), if ri + 1 == nrows { band(borders.bottom) } else { 0.0 });
+            let (band_t, band_b) = (border_band(borders.top), if ri + 1 == nrows { border_band(borders.bottom) } else { 0.0 });
             // A shared edge painted by the row above still clears this cell's text and minimum.
             let band_t = if band_t > 0.0 || cell.props.vmerge == VMerge::Continue {
                 band_t
@@ -1035,13 +1034,8 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     .into_iter()
                     .flatten()
                     .filter(|above| above.g < g + span && g < above.g + above.span)
-                    .filter(|above| {
-                        above.vmerge == VMerge::None
-                            || !t.cell_at_grid(ri, above.g).is_some_and(|ci| {
-                                t.grid_col(ri, ci) == above.g && row.cells.get(ci).is_some_and(|c| c.props.vmerge == VMerge::Continue)
-                            })
-                    })
-                    .map(|above| band(above.borders.bottom))
+                    .filter(|above| paints_edge_below(t, ri, above.g, above.vmerge))
+                    .map(|above| border_band(above.borders.bottom))
                     .fold(0.0, f32::max)
             };
             let insets = margins[0] + margins[2] + band_t + band_b;
@@ -1128,7 +1122,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             row_insets = row_insets.max(insets);
             row_below = row_below.max(margins[2] + band_b);
             if ri + 1 < nrows {
-                row_edge = row_edge.max(band(borders.bottom));
+                row_edge = row_edge.max(border_band(borders.bottom));
             }
             cells.push(CellBox {
                 items,
@@ -2149,7 +2143,7 @@ fn region_text(st: &TableStyleProps, region: Region) -> CellText {
 /// Each column's narrowest and widest content, cell margins included: its longest word and its
 /// longest line. A cell spanning columns shares what they lack between them; nested tables count
 /// with their own. `None` when every cell is empty.
-fn column_content(ctx: &mut Ctx, t: &Table, style: Option<&TableStyleProps>, depth: usize, grid: &[f32]) -> Option<Vec<(f32, f32)>> {
+fn column_content(ctx: &mut Ctx, story: StoryRef, t: &Table, style: Option<&TableStyleProps>, depth: usize, grid: &[f32]) -> Option<Vec<(f32, f32)>> {
     let margins_def = default_margins(t, style);
     // The grid's width once: counting it walks every row.
     let ncols = grid_cols(t);
@@ -2158,14 +2152,15 @@ fn column_content(ctx: &mut Ctx, t: &Table, style: Option<&TableStyleProps>, dep
     let mut any = false;
     for (ri, row) in t.rows.iter().enumerate() {
         let mut g = row.first_grid();
-        for cell in &row.cells {
+        for (ci, cell) in row.cells.iter().enumerate() {
             let span = cell.span();
             if cell.props.vmerge != VMerge::Continue {
                 let text = style.map(|st| region_text(st, region_of(t, style, ri, g, cell.span(), cols.len())));
                 let (lo, hi) = if cell.props.text_direction.is_turned() {
-                    turned_content(ctx, &cell.blocks, text.as_ref())
+                    let len = exact_turned_len(t, style, (ri, ci, g, span, ncols), margins_def).unwrap_or(TURNED_MAX);
+                    turned_content(ctx, BoxInput::cell(story, &cell.blocks, &[], len, text.as_ref(), depth))
                 } else {
-                    blocks_content(ctx, &cell.blocks, text.as_ref(), depth)
+                    blocks_content(ctx, story, &cell.blocks, text.as_ref(), depth)
                 };
                 any |= hi > 0.0;
                 let m = cell.props.resolved_margins(margins_def);
@@ -2224,7 +2219,7 @@ fn row_gaps(row: &Row, end: usize) -> impl Iterator<Item = (usize, usize, f32)> 
 }
 
 /// The narrowest and widest a block list can be laid out.
-fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth: usize) -> (f32, f32) {
+fn blocks_content(ctx: &mut Ctx, story: StoryRef, blocks: &Blocks, text: Option<&CellText>, depth: usize) -> (f32, f32) {
     let (mut lo, mut hi) = (0.0f32, 0.0f32);
     for b in blocks.iter() {
         let (l, h) = match &**b {
@@ -2242,7 +2237,7 @@ fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth
                 } else {
                     let style = table_style(ctx, nt);
                     let weights = preferred_grid(nt, width);
-                    let cols = column_content(ctx, nt, style.as_ref(), depth + 1, &weights).unwrap_or_default();
+                    let cols = column_content(ctx, story, nt, style.as_ref(), depth + 1, &weights).unwrap_or_default();
                     let (l, h) = cols.iter().fold((0.0, 0.0), |(l, h), c| (l + c.0, h + c.1));
                     (width.max(l), width.max(h))
                 }
@@ -2256,21 +2251,82 @@ fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth
 }
 
 /// What a cell of turned text needs across its column: its lines run along the cell's height, so
-/// it takes the height of its lines, laid out unwrapped as a row without a height lays them out
-/// (wrapping only adds lines across), not the length of its words (#11191). Rotated headers over
-/// narrow columns keep the columns' preferred widths. A nested table there takes no width.
-fn turned_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>) -> (f32, f32) {
-    let mut across = 0.0f32;
-    for b in blocks.iter() {
-        if let Block::Para(p) = &**b {
-            let label = list_level(ctx, p).map(|l| (String::new(), l));
-            // Measured at the turned length, never at `UNBOUNDED`: the cache keeps one result per
-            // paragraph and width, and `blocks_content` keeps word and line widths at that one.
-            let (h, _) = ctx.para_measured(p, TURNED_MAX, text, label, |pl| (pl.height, pl.height));
-            across += if h.is_finite() { h.clamp(0.0, TURNED_LIMIT) } else { 0.0 };
+/// it takes the room its blocks take across, not the length of its words (#11191). Rotated
+/// headers over narrow columns keep the columns' preferred widths. `input` lays the cell out as
+/// [`layout_table_rows`] does, at the length its lines get, so the room counts their wrapping,
+/// the paragraphs' spacing and nested tables' rows just as the cell will have them. A row
+/// without an exact height lays its turned text out unwrapped (at a minimum height only when it
+/// fits across the column, and the second pass only makes the lines longer), so its cells are
+/// measured unwrapped.
+fn turned_content(ctx: &mut Ctx, input: BoxInput<'_>) -> (f32, f32) {
+    // Measuring mustn't move list numbers on (the table's own layout counts them once).
+    let snap = (ctx.counters.clone(), ctx.eq_count);
+    let b = layout_box(ctx, input);
+    (ctx.counters, ctx.eq_count) = snap;
+    // Up to the far side of its lines and nested tables (and the floating objects it grows to
+    // hold): the space before and between paragraphs counts, the blank space after the last one
+    // doesn't (with the lines stacked from the cell's start edge it runs past nothing).
+    let across = b
+        .items
+        .iter()
+        .filter(|it| matches!(it, Placed::Lines { .. } | Placed::Cell { .. }))
+        .map(|it| it.vertical_span().1)
+        .fold(b.floats_bottom, f32::max);
+    let across = if across.is_finite() { across.clamp(0.0, TURNED_LIMIT) } else { 0.0 };
+    (across, across)
+}
+
+/// The length the lines of turned text in cell `ci` (at grid column `g`, `span` columns wide) of
+/// row `ri` get when the row's height is exact, as [`layout_table_rows`] sets it: the height less
+/// the row's top margin and the cell's border bands (an exact height leaves the bottom margin
+/// out). `None` when the row's height isn't exact.
+fn exact_turned_len(
+    t: &Table,
+    style: Option<&TableStyleProps>,
+    (ri, ci, g, span, ncols): (usize, usize, usize, usize, usize),
+    margins_def: [f32; 4],
+) -> Option<f32> {
+    let row = t.rows.get(ri)?;
+    let h = row.props.height.filter(|h| *h > 0.0 && row.props.height_rule == HeightRule::Exact)?;
+    let row_top = row.cells.iter().map(|c| c.props.resolved_margins(margins_def)[0]).fold(0.0f32, f32::max);
+    let tborders = table_borders(t, style);
+    let borders = |ri: usize, ci: usize, g: usize, span: usize| {
+        let look = style.map(|st| region_look(st, region_of(t, style, ri, g, span, ncols)));
+        resolved_cell_borders(t, ri, ci, (g, span, ncols), look.as_ref().map(|l| l.borders.as_slice()), tborders)
+    };
+    let own = borders(ri, ci, g, span);
+    let band_b = if ri + 1 == t.rows.len() { border_band(own.bottom) } else { 0.0 };
+    let mut band_t = border_band(own.top);
+    // A shared edge painted by the row above, as in the layout.
+    if band_t <= 0.0
+        && let Some(above) = ri.checked_sub(1).and_then(|r| t.rows.get(r))
+    {
+        let mut ag = above.first_grid();
+        for (aci, a) in above.cells.iter().enumerate() {
+            let aspan = a.span();
+            if ag < g + span && g < ag + aspan && paints_edge_below(t, ri, ag, a.props.vmerge) {
+                band_t = band_t.max(border_band(borders(ri - 1, aci, ag, aspan).bottom));
+            }
+            ag += aspan;
         }
     }
-    (across, across)
+    Some((h - row_top - band_t - band_b).clamp(4.0, TURNED_LIMIT))
+}
+
+/// How far a cell's border keeps its text in from its edge: Word puts the border's width on top
+/// of the cell margin.
+fn border_band(b: Option<Border>) -> f32 {
+    b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0))
+}
+
+/// Whether the bottom border of a cell of the row above row `ri`, starting at grid column `g`
+/// and merged as `vmerge`, is the top edge of the row's cells there: not when the row continues
+/// that cell's vertical merge.
+fn paints_edge_below(t: &Table, ri: usize, g: usize, vmerge: VMerge) -> bool {
+    vmerge == VMerge::None
+        || !t.cell_at_grid(ri, g).is_some_and(|ci| {
+            t.grid_col(ri, ci) == g && t.rows.get(ri).and_then(|r| r.cells.get(ci)).is_some_and(|c| c.props.vmerge == VMerge::Continue)
+        })
 }
 
 /// The list level `p` is in, for its indents (without counting it: measuring isn't laying out).
