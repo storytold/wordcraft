@@ -117,25 +117,29 @@ fn embedded_download_name(name: &str, document: Option<&std::path::Path>) -> Str
 }
 
 /// A Drawing Canvas member picked on its own when the Text from File picker
-/// opened, with the member object as it then was. The pick itself is only an
-/// index (`CanvasMember`): if an earlier member is removed while the picker
-/// waits, that index slides onto another member, and restoring it would aim
-/// Delete at that member instead. The object is the identity check — the
-/// captured pick comes back only while the member at its index is still that
-/// member, though a property-only edit of it (a resize, a recolour) does not
-/// drop it (#8843 review).
+/// opened, with the canvas's members as they then were. The pick itself is
+/// only an index (`CanvasMember`) and members carry no stable identity (a
+/// new shape's drawing id is 0, a picture is only its media key), so the
+/// captured sequence is the identity check: if an earlier member is removed
+/// while the picker waits, that index slides onto another member — even one
+/// of the same kind, which structural comparison alone cannot tell apart —
+/// and restoring it would aim Delete at that member instead. The captured
+/// pick comes back only while the sequence still proves the member at its
+/// index is the captured one; a property-only edit (a resize, a recolour)
+/// does not drop it (#8843 review).
 pub(crate) struct CapturedMember {
     member: wordcraft_engine::cmd::canvas::CanvasMember,
     obj: wordcraft_doc::para::InlineObject,
+    children: Vec<wordcraft_doc::para::GroupChild>,
 }
 
-/// Whether two canvas members are the same member, as opposed to one that
-/// slid into the other's index: the structural identity (what the member
-/// is), not its mutable properties (size, fill, outline), so resizing or
-/// recolouring the captured member while the picker waits keeps it, while
-/// an index that slid onto a different member does not. Members with no
-/// distinguishing structure — two plain rectangles, say — are
-/// indistinguishable either way.
+/// Whether two canvas members have the same structural identity (what the
+/// member is), as opposed to its mutable properties (size, fill, outline):
+/// resizing or recolouring a member keeps this, while a member of another
+/// kind, another picture or another diagram does not. On its own this is
+/// not identity — two plain rectangles share it — so
+/// [`captured_member_intact`] also checks the captured sequence around the
+/// member.
 fn same_member(a: &wordcraft_doc::para::InlineObject, b: &wordcraft_doc::para::InlineObject) -> bool {
     use wordcraft_doc::para::InlineObject as O;
     match (a, b) {
@@ -153,6 +157,52 @@ fn same_member(a: &wordcraft_doc::para::InlineObject, b: &wordcraft_doc::para::I
         }
         _ => a == b,
     }
+}
+
+/// Whether the member at the captured index is still the captured member,
+/// judged by the canvas's member sequence as a whole. Members have no
+/// stable identity to compare, so the sequence has to prove it:
+///
+/// - every other member exactly as captured: only the captured member may
+///   have had a property-only edit (a resize, a recolour, a move);
+/// - the same members in the same order with the captured one untouched:
+///   other members may have had property-only edits;
+/// - members only added or removed after the captured one, with it and
+///   everything before it untouched: its index never shifted.
+///
+/// Anything else — an earlier member removed so the index slid onto a
+/// same-kind member, the captured member itself removed, a combination the
+/// sequence cannot tell from those — drops the pick, leaving the whole
+/// canvas selected rather than aiming Delete at the wrong member. Members
+/// that are identical in every property and position remain
+/// indistinguishable, which is behaviourally the same target.
+fn captured_member_intact(captured: &CapturedMember, children: &[wordcraft_doc::para::GroupChild]) -> bool {
+    let index = captured.member.index;
+    let (Some(before), Some(was), Some(after)) = (captured.children.get(..index), captured.children.get(index), captured.children.get(index + 1..))
+    else {
+        return false;
+    };
+    let Some(now) = children.get(index) else { return false };
+    if !same_member(&captured.obj, &now.obj) {
+        return false;
+    }
+    let before_exact = children.get(..index) == Some(before);
+    if before_exact && children.get(index + 1..) == Some(after) {
+        return true;
+    }
+    if now != was {
+        return false;
+    }
+    if children.len() == captured.children.len() {
+        return children.iter().zip(&captured.children).all(|(a, b)| same_member(&a.obj, &b.obj));
+    }
+    if !before_exact {
+        return false;
+    }
+    let Some(rest) = children.get(index + 1..) else { return false };
+    let (short, long) = if rest.len() < after.len() { (rest, after) } else { (after, rest) };
+    let mut long = long.iter();
+    short.iter().all(|child| long.any(|other| other == child))
 }
 
 /// What to do with the path picked in a dialog.
@@ -178,8 +228,9 @@ pub(crate) enum AfterPick {
     /// opened, if there was one: picking a member does not move `sel`, so
     /// without capturing it an interim pick would survive the restore and the
     /// insert would fail on a member the user never had selected (#8843 review).
-    /// It carries the member object too, so a pick whose index slid onto
-    /// another member while the picker waited is dropped, not restored.
+    /// It carries the canvas's member sequence too, so a pick whose index
+    /// slid onto another member while the picker waited is dropped, not
+    /// restored.
     /// `math` is the equation editing session open when the picker was asked
     /// for, by its stable token: an equation inserted at the captured caret
     /// while the picker waits sits at the same position, so position alone
@@ -984,10 +1035,11 @@ impl WordApp {
     /// block: picking a member does not move the selection, so an interim pick
     /// would otherwise survive and aim Delete (or block the insert) at one
     /// member of a canvas captured whole. A captured member is kept only while
-    /// its index still names the member it was captured with, so a canvas that
-    /// changed under the picker — an earlier member removed, sliding the index
-    /// onto another member — does not resurrect a stale target; a
-    /// property-only edit of that member (a resize, a recolour) keeps it.
+    /// the canvas's member sequence still proves its index names the member
+    /// it was captured with, so a canvas that changed under the picker — an
+    /// earlier member removed, sliding the index onto another member, even
+    /// one of the same kind — does not resurrect a stale target; a
+    /// property-only edit (a resize, a recolour) keeps it.
     pub(crate) fn restore_captured_selection(
         &mut self,
         sel: &wordcraft_engine::Selection,
@@ -1009,10 +1061,14 @@ impl WordApp {
             self.session.math = None;
         }
         self.session.member = member.as_deref().map(|c| c.member.clone());
-        if let Some(c) = member.as_deref()
-            && wordcraft_engine::cmd::canvas::selected_member(&self.session).is_none_or(|(_, _, obj)| !same_member(&c.obj, obj))
-        {
-            self.session.member = None;
+        if let Some(c) = member.as_deref() {
+            let intact = wordcraft_engine::cmd::canvas::selected_member(&self.session).is_some()
+                && wordcraft_engine::cmd::canvas::selected_canvas(&self.session).is_some_and(
+                    |(_, canvas)| matches!(canvas, wordcraft_doc::para::InlineObject::Group { children, .. } if captured_member_intact(c, children)),
+                );
+            if !intact {
+                self.session.member = None;
+            }
         }
     }
 
@@ -1025,8 +1081,14 @@ impl WordApp {
         let sel = self.session.sel.clone();
         let column = self.session.column.clone().map(Box::new);
         let column_mode = self.session.column_mode;
-        let member = match (&self.session.member, wordcraft_engine::cmd::canvas::selected_member(&self.session)) {
-            (Some(m), Some((_, _, obj))) => Some(Box::new(CapturedMember { member: m.clone(), obj: obj.clone() })),
+        let member = match (
+            &self.session.member,
+            wordcraft_engine::cmd::canvas::selected_member(&self.session),
+            wordcraft_engine::cmd::canvas::selected_canvas(&self.session),
+        ) {
+            (Some(m), Some((_, _, obj)), Some((_, wordcraft_doc::para::InlineObject::Group { children, .. }))) => {
+                Some(Box::new(CapturedMember { member: m.clone(), obj: obj.clone(), children: children.clone() }))
+            }
             _ => None,
         };
         let math = self.session.math.as_ref().map(|m| m.session);

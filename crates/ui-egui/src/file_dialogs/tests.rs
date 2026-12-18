@@ -2188,6 +2188,73 @@ fn text_from_file_keeps_a_canvas_member_resized_while_it_was_open() {
     assert_eq!(members["members"].as_array().map(|m| m.len()), Some(2), "Delete took the resized member, not the whole canvas");
 }
 
+/// Removing an earlier member of the same kind while the picker waits shifts
+/// the captured index onto a same-kind member with different properties, so
+/// the captured pick is dropped rather than restored onto that member
+/// (#8843 review).
+#[test]
+fn text_from_file_drops_a_same_kind_canvas_member_whose_index_shifted_while_it_was_open() {
+    let (mut a, shown) = async_app();
+    a.run("insert.canvas", json!({"width": 400, "height": 300})).unwrap();
+    a.run("insert.shape", json!({"kind": "rectangle", "width": 100, "height": 40})).unwrap();
+    a.run("insert.shape", json!({"kind": "rectangle", "width": 50, "height": 40})).unwrap();
+    a.run("insert.shape", json!({"kind": "rectangle", "width": 30, "height": 40})).unwrap();
+    a.run("select.member", json!({"index": 1})).unwrap();
+    a.pick_text_from_file();
+    // The first rectangle goes while the picker waits: the captured rectangle
+    // is now index 0, and index 1 names the narrower rectangle.
+    a.run("canvas.member", json!({"index": 0, "delete": true})).unwrap();
+    answer(&shown, None);
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap(), json!({"cancelled": true}));
+    assert!(a.session.member.is_none(), "the shifted captured index is not restored onto the same-kind member");
+    a.run("text.delete", json!({})).unwrap();
+    assert!(a.run("canvas.member", json!({})).is_err(), "Delete took the whole canvas, not the member the index slid onto");
+}
+
+/// Removing the captured canvas member itself while the picker waits leaves
+/// a same-kind member at its index, so the captured pick is dropped rather
+/// than restored onto that member (#8843 review).
+#[test]
+fn text_from_file_drops_a_canvas_member_removed_while_it_was_open() {
+    let (mut a, shown) = async_app();
+    a.run("insert.canvas", json!({"width": 400, "height": 300})).unwrap();
+    a.run("insert.shape", json!({"kind": "rectangle", "width": 100, "height": 40})).unwrap();
+    a.run("insert.shape", json!({"kind": "rectangle", "width": 50, "height": 40})).unwrap();
+    a.run("insert.shape", json!({"kind": "rectangle", "width": 30, "height": 40})).unwrap();
+    a.run("select.member", json!({"index": 1})).unwrap();
+    a.pick_text_from_file();
+    a.run("canvas.member", json!({"index": 1, "delete": true})).unwrap();
+    answer(&shown, None);
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap(), json!({"cancelled": true}));
+    assert!(a.session.member.is_none(), "the removed captured member is not restored onto the member that took its index");
+    a.run("text.delete", json!({})).unwrap();
+    assert!(a.run("canvas.member", json!({})).is_err(), "Delete took the whole canvas, not the member that took the index");
+}
+
+/// Changes to other canvas members while the picker waits — an earlier
+/// member resized, a member added after the captured one — leave the
+/// captured member where it was, so cancelling still restores it
+/// (#8843 review).
+#[test]
+fn text_from_file_keeps_a_canvas_member_when_other_members_change() {
+    for change in ["resize-earlier", "add-later"] {
+        let (mut a, shown) = async_app();
+        a.run("insert.canvas", json!({"width": 400, "height": 300})).unwrap();
+        a.run("insert.shape", json!({"kind": "rectangle", "width": 100, "height": 40})).unwrap();
+        a.run("insert.shape", json!({"kind": "rectangle", "width": 50, "height": 40})).unwrap();
+        a.run("insert.shape", json!({"kind": "rectangle", "width": 30, "height": 40})).unwrap();
+        a.run("select.member", json!({"index": 1})).unwrap();
+        a.pick_text_from_file();
+        match change {
+            "resize-earlier" => a.run("canvas.member", json!({"index": 0, "width": 80})).unwrap(),
+            _ => a.run("insert.shape", json!({"kind": "ellipse", "width": 20, "height": 20})).unwrap(),
+        };
+        answer(&shown, None);
+        assert_eq!(a.poll_file_dialog().unwrap().unwrap(), json!({"cancelled": true}));
+        assert_eq!(a.session.member.as_ref().map(|m| m.index), Some(1), "cancel restores the member it opened with ({change})");
+    }
+}
+
 /// Browse in WordCraft… continues a pending Text from File insertion in the
 /// built-in chooser, keeping its captured selection and Word-document filter,
 /// as it does for Insert Object (#8843 review).
