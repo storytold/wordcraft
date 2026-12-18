@@ -91,9 +91,14 @@ pub(crate) struct Entry {
 #[derive(Default)]
 pub(crate) struct ContentTypes {
     overrides: HashMap<String, String>,
+    /// Every value declared by an Override for a part name, including conflicting
+    /// ones: a conflicted declaration may still carry a type a lookup asks for.
+    override_values: HashMap<String, HashSet<String>>,
     /// Later declarations were not examined; absence and Default fallbacks are unestablished.
     pub incomplete: bool,
     defaults: HashMap<String, String>,
+    /// Every value declared by a Default for an extension, including conflicting ones.
+    default_values: HashMap<String, HashSet<String>>,
     /// Extensions with more than one Default entry (lowercased).
     pub dup_defaults: BTreeSet<String>,
     /// Part names with more than one Override entry (lowercased, leading `/` stripped).
@@ -122,6 +127,64 @@ impl ContentTypes {
         }
         let ext = part.rsplit_once('.').map(|(_, e)| e)?;
         self.defaults.get(ext).map(String::as_str)
+    }
+
+    /// Whether `ct` is among the values declared for `part`'s selecting
+    /// declaration (its Override when one exists, else the Default for its
+    /// extension), even when those declarations conflict: a conflicted
+    /// candidate may still carry the requested type, so absence must not be
+    /// concluded from it.
+    pub fn could_be(&self, part: &str, ct: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.default_values*1,field.incomplete*1,field.override_values*1";
+            scope: "declared content type candidates for one package part";
+            loss: "unexamined content-type declarations";
+            fallback: "withhold absence conclusions that require an established effective type";
+            package_loss: "independent";
+        }
+
+        let part = part.trim_start_matches('/').to_ascii_lowercase();
+        if let Some(values) = self.override_values.get(&part) {
+            return values.contains(ct);
+        }
+        // An unexamined Override can supersede any recorded Default, so on
+        // an incomplete manifest a Default makes nothing possible either
+        // (mirroring `of`): the unknown is unexamined discovery, not a
+        // conflict among declarations that were never fully read.
+        if self.incomplete {
+            return false;
+        }
+        let Some(ext) = part.rsplit_once('.').map(|(_, e)| e) else { return false };
+        self.default_values.get(ext).is_some_and(|values| values.contains(ct))
+    }
+
+    /// Whether `ct` is the ESTABLISHED content type of `part`: every value
+    /// its selecting declaration carries (its Override when one exists, else
+    /// the Default for its extension) is `ct`. A declaration whose values
+    /// disagree establishes no type, however the last-wins [`ContentTypes::of`]
+    /// happens to land; identical duplicates agree. Defaults are not
+    /// consulted on an incomplete manifest, mirroring `of`: an unexamined
+    /// Override can supersede any recorded Default.
+    pub fn established(&self, part: &str, ct: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.default_values*1,field.incomplete*1,field.override_values*1";
+            scope: "declared content type candidates for one package part";
+            loss: "unexamined content-type declarations or disagreeing selecting values";
+            fallback: "withhold roles and grades that require a unique effective type";
+            package_loss: "independent";
+        }
+
+        let part = part.trim_start_matches('/').to_ascii_lowercase();
+        if let Some(values) = self.override_values.get(&part) {
+            return values.len() == 1 && values.contains(ct);
+        }
+        if self.incomplete {
+            return false;
+        }
+        let Some(ext) = part.rsplit_once('.').map(|(_, e)| e) else { return false };
+        self.default_values.get(ext).is_some_and(|values| values.len() == 1 && values.contains(ct))
     }
 }
 
@@ -158,6 +221,9 @@ pub(crate) struct Rel {
     pub role: RelationKind,
     /// Resolved package path for internal targets; `None` for external ones.
     pub target_abs: Option<String>,
+    /// The same path as `target_abs`, but as spelled in the relationship (percent-escapes kept);
+    /// `None` for external targets. Matched against stored entry names, which are never decoded.
+    pub target_spelled: Option<String>,
     pub external: bool,
 }
 
@@ -244,6 +310,8 @@ pub(crate) struct Package {
     pub roots_ambiguous: bool,
     /// Lowercased names of parts reachable from the package root.
     pub reachable: HashSet<String>,
+    /// Lowercased names of the non-directory entries, for single-lookup existence checks.
+    pub entry_names: HashSet<String>,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
@@ -491,7 +559,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
 
-    let rels = load_rels(&entries, acc);
+    let mut rels = load_rels(&entries, acc);
+    align_targets_with_entries(&entries, &mut rels, !entries_truncated && !unknown_unreadable);
 
     // Classify XML parts once (J4) and decode every classified part, whichever its file name, so a
     // supporting or story part with an unconventional name still has its checks run (H5). The
@@ -499,7 +568,11 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     // role.
     let package_rels = rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
-    let discovery_complete = !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
+    let discovery_complete = !entries_truncated
+        && !unknown_unreadable
+        && !directory_truncated
+        && !package_rels_unavailable
+        && !package_rels.is_some_and(|rp| rp.incomplete);
     let xml_parts = classified_xml_parts(&entries, &content_types, &rels, discovery_complete);
     for e in entries.iter_mut().filter(|e| !e.is_dir) {
         if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
@@ -539,7 +612,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let glossary = if main_ambiguous {
         Resolution::Unknown("package main is ambiguous")
     } else {
-        glossary_part(&entries, &content_types, &rels, main_name, !entries_truncated && !unknown_unreadable)
+        glossary_part(&entries, &content_types, &rels, main_name, !entries_truncated && !unknown_unreadable && !directory_truncated)
     };
     let glossary_ambiguous = matches!(glossary, Resolution::Ambiguous(_));
     if let Resolution::Ambiguous(reason) = &glossary {
@@ -553,6 +626,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
     let reachable = reachability(&rels, main_name);
+    let entry_names = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
     Some(Package {
         entries,
         collapsed_names,
@@ -563,6 +637,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         glossary,
         roots_ambiguous,
         reachable,
+        entry_names,
         xml_parts,
         entries_truncated,
         identity_incomplete: unknown_unreadable,
@@ -615,7 +690,13 @@ fn competing_targets(rp: Option<&RelsPart>, matches: impl Fn(&str) -> bool) -> b
 
 /// Select the main document's official glossary target, else the unique glossary-content-typed
 /// part. Multiple fallback candidates are unknown selection, never a ZIP-order tie-break.
-fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: Option<&str>, entries_complete: bool) -> Resolution<String> {
+pub(crate) fn glossary_part(
+    entries: &[Entry],
+    ct: &ContentTypes,
+    rels: &[RelsPart],
+    main: Option<&str>,
+    entries_complete: bool,
+) -> Resolution<String> {
     observation_contract! {
         rules: "-";
         collections: "field.incomplete*3,field.rels*1";
@@ -627,11 +708,13 @@ fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: 
 
     if let Some(main) = main {
         let want = rels_part_name(main);
-        let rp = rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want));
+        let mut matching_rels = rels.iter().filter(|r| r.name.eq_ignore_ascii_case(&want));
+        let rp = matching_rels.next();
+        let duplicate_rels = matching_rels.next().is_some();
         if competing_targets(rp, |kind| relationship_kind(kind) == Some("glossaryDocument")) {
             return Resolution::Ambiguous("distinct official targets compete");
         }
-        if rp.is_some_and(|r| r.incomplete) {
+        if duplicate_rels || rp.is_some_and(|r| r.incomplete) {
             return Resolution::Unknown("glossaryDocument relationships were not fully examined");
         }
         if let Some(rp) = rp
@@ -639,6 +722,9 @@ fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: 
             && let Some(t) = &r.target_abs
             && let Some(name) = canonical(entries, t)
         {
+            if !entries_complete {
+                return Resolution::Unknown("glossaryDocument relationships were not fully examined");
+            }
             return Resolution::One(name);
         }
     }
@@ -656,6 +742,9 @@ fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: 
     };
     if candidates.next().is_some() {
         return Resolution::Ambiguous("multiple glossary-content-typed fallback candidates compete");
+    }
+    if !entries_complete {
+        return Resolution::Unknown("glossaryDocument candidates were not fully examined");
     }
     Resolution::One(first.name.clone())
 }
@@ -1753,42 +1842,97 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
     seen
 }
 
+/// Rewrite each resolved internal target to the stored spelling of its entry when the entry
+/// matches the target only as spelled. Relationship targets are URIs and `resolve` decodes them,
+/// but a zip item name is never decoded: an entry `word/media/my%20image.png` is the part named
+/// with those literal escapes, and only a target spelled with the same escapes
+/// (`media/my%20image.png`) refers to it; the unescaped `media/my image.png` is a different name.
+/// Rewriting once, here, lets every later comparison of a target against an entry name (dangling,
+/// reachability, ownership, content type) agree. A decoded target that matches an entry as stored
+/// always wins and is left alone; otherwise the as-spelled target is matched against the stored
+/// names and, on a hit, replaces the decoded one. Matching is ASCII case-insensitive. The match is on
+/// the spelling, never on a decoded entry name, so a target whose escapes did not decode to valid
+/// UTF-8 (`caf%E9.png`) or that encoded a separator (`a%2Fb.png`) is aligned only with an entry
+/// spelled the same, and is never folded onto the replacement text or folder its decoding invents.
+/// When entry discovery is incomplete nothing is rewritten: the exact spelling may sit beyond the
+/// examined prefix.
+fn align_targets_with_entries(entries: &[Entry], rels: &mut [RelsPart], entries_complete: bool) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*1,type.HashMap*1";
+        scope: "internal part-name spelling alignment of resolved relationship targets; no absence is concluded";
+        loss: "raw entries may be an examined prefix";
+        fallback: "an unmatched target, or any target while entry discovery is incomplete, keeps its resolved spelling";
+        package_loss: "independent";
+    }
+
+    if !entries_complete {
+        return;
+    }
+    let stored: HashMap<String, &str> = entries.iter().filter(|e| !e.is_dir).map(|e| (e.name.to_ascii_lowercase(), e.name.as_str())).collect();
+    for rel in rels.iter_mut().flat_map(|rp| rp.rels.iter_mut()) {
+        let (Some(target), Some(spelled)) = (rel.target_abs.as_mut(), rel.target_spelled.as_ref()) else { continue };
+        if stored.contains_key(&target.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(name) = stored.get(&spelled.to_ascii_lowercase()) {
+            *target = (*name).to_string();
+        }
+    }
+}
+
 /// Resolve an internal relationship target against a source directory into a package path,
 /// following the OPC resolution steps: strip any query/fragment (OPC §§6.3.2, 6.4),
 /// percent-decode each segment, and root-clamp `..` segments (a leading `/` is
 /// package-absolute). Part-name equivalence itself is ASCII case-insensitive (§6.2.2.3) and is
-/// applied by the caller when it looks the result up.
-pub(crate) fn resolve(dir: &str, target: &str) -> String {
+/// applied by the caller when it looks the result up. Returns the decoded path (an escape that is not
+/// valid UTF-8 decodes to replacement text) and the same path as spelled, with the escapes kept;
+/// `.` and `..` are decided on the decoded segment.
+pub(crate) fn resolve(dir: &str, target: &str) -> (String, String) {
     observation_contract! {
         rules: "-";
-        collections: "type.Vec*2";
+        collections: "type.Vec*4";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
+    let decode = |seg: &str| match String::from_utf8(percent_decode_bytes(seg)) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
     let target = target.split(['?', '#']).next().unwrap_or(target);
-    let mut parts: Vec<String> =
-        if target.starts_with('/') { Vec::new() } else { dir.split('/').filter(|s| !s.is_empty()).map(percent_decode).collect() };
-    for seg in target.split('/') {
-        let seg = percent_decode(seg);
+    let mut parts: Vec<String> = Vec::new();
+    let mut spelled: Vec<&str> = Vec::new();
+    if !target.starts_with('/') {
+        for seg in dir.split('/').filter(|s| !s.is_empty()) {
+            parts.push(decode(seg));
+            spelled.push(seg);
+        }
+    }
+    for raw in target.split('/') {
+        let seg = decode(raw);
         match seg.as_str() {
             "" | "." => {}
             ".." => {
                 parts.pop();
+                spelled.pop();
             }
-            _ => parts.push(seg),
+            _ => {
+                parts.push(seg);
+                spelled.push(raw);
+            }
         }
     }
-    parts.join("/")
+    (parts.join("/"), spelled.join("/"))
 }
 
-/// Percent-decode a URI path segment (`%20` → space); invalid escapes are left as written.
-fn percent_decode(s: &str) -> String {
+/// Percent-decode a URI path segment to raw bytes; invalid escapes are left as written.
+fn percent_decode_bytes(s: &str) -> Vec<u8> {
     observation_contract! {
         rules: "-";
-        collections: "type.Vec*1";
+        collections: "type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1809,7 +1953,7 @@ fn percent_decode(s: &str) -> String {
         out.push(b[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// Convert an ASCII hexadecimal byte to its numeric nibble value (0..=15).
@@ -1875,6 +2019,11 @@ pub(crate) enum EntryPointProfile {
     Strict,
 }
 
+/// Reason returned by [`entry_point_profile`] when a lone Transitional entry point is observed
+/// while the raw directory held records beyond the examined entry set, so an unexamined
+/// duplicate-named record could declare Strict.
+pub(crate) const ENTRY_POINT_PROFILE_UNCERTAIN: crate::resolution::Reason = "entry-point profile agreement was not fully examined";
+
 /// Resolve the profile across all recognized internal entry points, without choosing a target.
 /// Repeated targets cannot excuse profile disagreement: first-match scanning could manufacture
 /// a Transitional verdict for an uncertain package. The relationship loader bounds this walk.
@@ -1891,6 +2040,7 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
 
     let complete = !pkg.entries_truncated
         && !pkg.identity_incomplete
+        && !pkg.directory_truncated
         && (match content_unavailable(pkg, "_rels/.rels") {
             Resolution::One(unavailable) => !unavailable,
             Resolution::Absent => true,
@@ -1912,7 +2062,9 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
     }
     match (transitional, strict) {
         (true, true) => Resolution::Ambiguous("mixed Transitional/Strict entry points"),
+        (true, false) if pkg.directory_truncated && !pkg.entries_truncated => Resolution::Unknown(ENTRY_POINT_PROFILE_UNCERTAIN),
         (true, false) => Resolution::One(EntryPointProfile::Transitional),
+        // Either completion of a lone Strict entry point (all Strict, or mixed) stops document checks.
         (false, true) => Resolution::One(EntryPointProfile::Strict),
         (false, false) => Resolution::discovered(None, complete),
     }
@@ -2159,7 +2311,7 @@ fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mu
     raw.iter().all(xml_space)
 }
 
-fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
+pub(crate) fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
     let Ok(raw) = std::str::from_utf8(decl.as_ref()) else { return false };
     let declaration = BytesStart::from_content(raw, 3);
     let mut tail = declaration.attributes_raw();
@@ -2199,7 +2351,7 @@ fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
 fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     observation_contract! {
         rules: "-";
-        collections: "field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.overrides*1";
+        collections: "field.default_values*1,field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.override_values*1,field.overrides*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2215,7 +2367,12 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     let Some(key) = key else { return };
     let Some(value) = attr_plain(e, b"ContentType") else { return };
     let key = key.trim_start_matches('/').to_ascii_lowercase();
-    let (map, dups) = if l == b"Override" { (&mut ct.overrides, &mut ct.dup_overrides) } else { (&mut ct.defaults, &mut ct.dup_defaults) };
+    let (map, dups, values) = if l == b"Override" {
+        (&mut ct.overrides, &mut ct.dup_overrides, &mut ct.override_values)
+    } else {
+        (&mut ct.defaults, &mut ct.dup_defaults, &mut ct.default_values)
+    };
+    values.entry(key.clone()).or_default().insert(value.clone());
     if map.insert(key.clone(), value).is_some() {
         dups.insert(key);
     }
@@ -2291,8 +2448,11 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
     }
     let complete = !id.is_empty() && !kind.is_empty() && !target.is_empty();
     let external = attr_plain(e, b"TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
-    let target_abs = (!external).then(|| resolve(dir, &target));
-    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, external }, complete))
+    let (target_abs, target_spelled) = match (!external).then(|| resolve(dir, &target)) {
+        Some((abs, spelled)) => (Some(abs), Some(spelled)),
+        None => (None, None),
+    };
+    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, target_spelled, external }, complete))
 }
 
 /// An unqualified OPC attribute; foreign qualified lookalikes never declare OPC metadata.
@@ -2309,4 +2469,113 @@ fn attr_plain(e: &BytesStart, name: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     include!("zip_name_tests.rs");
+
+    fn parse_ct(body: &str) -> ContentTypes {
+        let xml = format!(r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">{body}</Types>"#);
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(100_000, 512);
+        let capped = parse_content_types(&xml, &mut ct, 10_000, &mut guard);
+        assert!(!capped);
+        assert!(!ct.incomplete);
+        ct
+    }
+
+    #[test]
+    fn content_types_default_identical_and_conflicting_duplicates() {
+        let ct_a = XML_CONTENT_TYPE;
+        let ct_b = MAIN_CONTENT_TYPE;
+        let ct_c = HEADER_CONTENT_TYPE;
+        let part = "word/document.xml";
+
+        let identical = parse_ct(&format!(r#"<Default Extension="xml" ContentType="{ct_a}"/><Default Extension="xml" ContentType="{ct_a}"/>"#));
+        assert_eq!(identical.of(part), Some(ct_a));
+        assert!(identical.established(part, ct_a));
+        assert!(identical.could_be(part, ct_a));
+        assert!(!identical.could_be(part, ct_b));
+
+        let conflicting = parse_ct(&format!(r#"<Default Extension="xml" ContentType="{ct_a}"/><Default Extension="xml" ContentType="{ct_b}"/>"#));
+        assert_eq!(conflicting.of(part), Some(ct_b));
+        assert!(!conflicting.established(part, ct_a));
+        assert!(!conflicting.established(part, ct_b));
+        assert!(conflicting.could_be(part, ct_a));
+        assert!(conflicting.could_be(part, ct_b));
+        assert!(!conflicting.could_be(part, ct_c));
+    }
+
+    #[test]
+    fn content_types_override_identical_and_conflicting_duplicates() {
+        let ct_a = MAIN_CONTENT_TYPE;
+        let ct_b = HEADER_CONTENT_TYPE;
+        let ct_c = FOOTER_CONTENT_TYPE;
+        let part = "word/document.xml";
+
+        let identical = parse_ct(&format!(
+            r#"<Override PartName="/word/document.xml" ContentType="{ct_a}"/><Override PartName="/word/document.xml" ContentType="{ct_a}"/>"#
+        ));
+        assert_eq!(identical.of(part), Some(ct_a));
+        assert!(identical.established(part, ct_a));
+        assert!(identical.could_be(part, ct_a));
+        assert!(!identical.could_be(part, ct_b));
+
+        let conflicting = parse_ct(&format!(
+            r#"<Override PartName="/word/document.xml" ContentType="{ct_a}"/><Override PartName="/word/document.xml" ContentType="{ct_b}"/>"#
+        ));
+        assert_eq!(conflicting.of(part), Some(ct_b));
+        assert!(!conflicting.established(part, ct_a));
+        assert!(!conflicting.established(part, ct_b));
+        assert!(conflicting.could_be(part, ct_a));
+        assert!(conflicting.could_be(part, ct_b));
+        assert!(!conflicting.could_be(part, ct_c));
+    }
+
+    fn aligned(names: &[&str], target: &str, entries_complete: bool) -> String {
+        let entries: Vec<Entry> = names.iter().map(|n| blank_entry((*n).to_string(), false)).collect();
+        let (target_abs, target_spelled) = resolve("word", target);
+        let rel = Rel {
+            id: crate::scan::RelId::from("rId1".to_string()),
+            kind: String::new(),
+            role: RelationKind::Other,
+            target_abs: Some(target_abs),
+            target_spelled: Some(target_spelled),
+            external: false,
+        };
+        let mut rels =
+            vec![RelsPart { name: "word/_rels/document.xml.rels".to_string(), rels: vec![rel], incomplete: false, inventory_complete: true }];
+        align_targets_with_entries(&entries, &mut rels, entries_complete);
+        rels[0].rels[0].target_abs.clone().unwrap()
+    }
+
+    #[test]
+    fn decoded_fallback_aligns_only_for_complete_discovery() {
+        assert_eq!(aligned(&["word/media/my%20image.png"], "media/my%20image.png", true), "word/media/my%20image.png");
+        assert_eq!(aligned(&["word/media/my%20image.png"], "media/my%20image.png", false), "word/media/my image.png");
+        // An encoded entry is not the unescaped name.
+        assert_eq!(aligned(&["word/media/my%20image.png"], "media/my image.png", true), "word/media/my image.png");
+    }
+
+    #[test]
+    fn invalid_utf8_escapes_never_collapse_onto_a_decoded_fallback() {
+        assert_eq!(aligned(&["word/media/a%FF.png"], "media/a%FE.png", true), resolve("word", "media/a%FE.png").0);
+        // The same invalid escapes, spelled alike, name the same stored part.
+        assert_eq!(aligned(&["word/media/a%FF.png", "word/media/a%FE.png"], "media/a%FE.png", true), "word/media/a%FE.png");
+        assert_eq!(aligned(&["word/media/caf%C3%A9.png"], "media/caf%C3%A9.png", true), "word/media/caf%C3%A9.png");
+    }
+
+    #[test]
+    fn invalid_target_escapes_never_match_a_decoded_replacement_character() {
+        // `%FF` is lossily decoded to U+FFFD, which `%EF%BF%BD` encodes validly; they are distinct parts.
+        assert_eq!(aligned(&["word/media/a%EF%BF%BD.png"], "media/a%FF.png", true), resolve("word", "media/a%FF.png").0);
+        assert_eq!(aligned(&["word/media/a%EF%BF%BD.png"], "media/a%EF%BF%BD.png", true), "word/media/a%EF%BF%BD.png");
+    }
+
+    #[test]
+    fn targets_with_an_encoded_separator_never_take_a_decoded_fallback() {
+        // `a%2Fb%20c.png` names one segment; decoding its `%2F` would invent a folder `a`.
+        assert_eq!(aligned(&["word/media/a/b%20c.png"], "media/a%2Fb%20c.png", true), resolve("word", "media/a%2Fb%20c.png").0);
+        assert_eq!(aligned(&["word/media/a\\b%20c.png"], "media/a%5Cb%20c.png", true), resolve("word", "media/a%5Cb%20c.png").0);
+        // The same encoded separator, spelled alike, names the stored part.
+        assert_eq!(aligned(&["word/media/a%2Fb%20c.png"], "media/a%2Fb%20c.png", true), "word/media/a%2Fb%20c.png");
+        // Ordinary escapes still align.
+        assert_eq!(aligned(&["word/media/a/b%20c.png"], "media/a/b%20c.png", true), "word/media/a/b%20c.png");
+    }
 }
