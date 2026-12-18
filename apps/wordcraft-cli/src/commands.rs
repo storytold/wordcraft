@@ -627,6 +627,17 @@ fn report_run_result(io: &mut Io, out: &mut RunOutput, id: &str, result: &Value,
     }
 }
 
+/// Is `out` a Word package (.docx, .docm, .dotx, .dotm) by its extension?
+fn is_word_output(out: &str) -> bool {
+    let extension = Path::new(out).extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+    wordcraft_engine::io::is_word_package(&extension)
+}
+
+/// Does `run --flatten-radio-controls` write `out` as a copy with locked radio labels? Only a Word package can.
+fn flattens_radios(a: &RunArgs, out: &str) -> bool {
+    a.flatten_radio_controls && is_word_output(out)
+}
+
 fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     // Each --save is checked before any command runs, as convert checks its output: it must name a file, and its name
     // must be valid Unicode (only the opened file may not be, #1440).
@@ -684,7 +695,19 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
             return Err(CliError::Failed(escape_text(&format!("{out}: is a folder, not a file"), false)));
         }
         if !out.to_ascii_lowercase().ends_with(".png") {
-            wordcraft_engine::io::save_bytes(out, &s.doc).map_err(engine_error)?;
+            let flatten = flattens_radios(&a, out);
+            // Say which flag does the job here, not the library's own parameters.
+            if !flatten && wordcraft_engine::cmd::file::radio_export_warning(&s.doc, out, &json!({"path": out})).is_err() {
+                let advice = if is_word_output(out) {
+                    "Save to ODT, or add --flatten-radio-controls to write locked radio labels"
+                } else {
+                    "Save to ODT, or to a .docx with --flatten-radio-controls to write locked radio labels"
+                };
+                let what = if is_word_output(out) { "Word files" } else { "an .xml file" };
+                return Err(CliError::Failed(escape_text(&format!("{out}: {what} cannot keep editable radio groups. {advice}"), false)));
+            }
+            let options = wordcraft_engine::io::ExportOptions { flatten_radio_controls: flatten, ..Default::default() };
+            wordcraft_engine::io::save_bytes_opts(out, &s.doc, &options).map_err(engine_error)?;
         }
     }
     for out in outputs {
@@ -698,7 +721,12 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
             }
             s.run("file.exportPng", &v)
         } else {
-            s.run("file.save", &json!({"path": out, "copy": plain_copy(&out)}))
+            let mut v = json!({"path": out, "copy": plain_copy(&out)});
+            if flattens_radios(&a, &out) {
+                v["copy"] = json!(true);
+                v["flattenRadioControls"] = json!(true);
+            }
+            s.run("file.save", &v)
         };
         r.map_err(|e| engine_error(format!("{out}: {e}")))?;
         // The confirmation is a result, so it goes to stdout. A reader that hung up only loses it; the remaining saves run.

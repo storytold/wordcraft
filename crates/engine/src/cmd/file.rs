@@ -575,9 +575,9 @@ pub fn radio_export_warning(doc: &wordcraft_doc::Document, name: &str, params: &
     }
     if !word_package || p::bool(params, "copy") != Some(true) || p::bool(params, "flattenRadioControls") != Some(true) {
         let advice = if word_package {
-            "Save as ODT or explicitly export a Word copy with locked radio choices (set `copy` and `flattenRadioControls`)."
+            "Save as ODT, or use File › Export to make a Word copy with locked radio choices (automation: set `copy` and `flattenRadioControls`)."
         } else {
-            "Save as ODT, or export a .docx copy with locked radio choices instead (set `copy` and `flattenRadioControls`); an .xml file cannot hold them."
+            "Save as ODT, or use File › Export to make a .docx copy with locked radio choices instead (automation: set `copy` and `flattenRadioControls`); an .xml file cannot hold them."
         };
         return Err(format!("Word files cannot keep editable radio groups. {advice}"));
     }
