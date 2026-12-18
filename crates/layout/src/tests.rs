@@ -4206,7 +4206,8 @@ fn an_earlier_merge_stops_at_a_fitting_row_whose_merge_overflows_a_drawing_band(
 
         t.rows[1].cells[1].props.vmerge = VMerge::Restart;
         t.rows[1].cells[1].props.valign = Some(VAlign::Top);
-        t.rows[1].cells[1].blocks = (1..=5).map(|k| wordcraft_doc::para_block(Paragraph::with_text(&format!("line {k}"), Default::default()))).collect();
+        t.rows[1].cells[1].blocks =
+            (1..=5).map(|k| wordcraft_doc::para_block(Paragraph::with_text(&format!("line {k}"), Default::default()))).collect();
         t.rows[2].cells[1].props.vmerge = VMerge::Continue;
         t.rows[3].cells[1].props.vmerge = VMerge::Continue;
 
