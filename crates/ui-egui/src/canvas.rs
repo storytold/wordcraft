@@ -913,9 +913,6 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         // reference offset while text reflows, so include this explicit user step in that pin.
         let delta = command_scroll_delta(app.canvas.shown.rect.height(), steps);
         state.offset.1 += delta;
-        if let Some(preview_offset) = app.canvas.preview_scroll.as_mut() {
-            preview_offset.1 += delta;
-        }
         app.canvas.scroll_to_caret = false;
     }
 
@@ -1150,6 +1147,11 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         app.canvas.focus_page(&ctx);
     }
     app.canvas.resident_pictures = out.resident_pictures();
+    // PageView has now clamped the requested position to its actual layout bounds. Preserve that
+    // applied position as the preview anchor so a later reverse command is not pinned beyond an edge.
+    if steps != 0 && held {
+        app.canvas.preview_scroll = Some(state.offset);
+    }
     app.canvas.view = state;
     if out.toggle_white_space {
         let _ = app.run("view.hideWhiteSpace", json!({"value": !app.session.view.hide_white_space}));
