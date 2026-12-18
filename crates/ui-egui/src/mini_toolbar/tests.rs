@@ -355,6 +355,14 @@ fn the_wheel_in_the_floating_font_box_steps_the_font_and_keeps_focus() {
     box_node.focus();
     steps(&mut h);
 
+    let box_focused = |h: &H| {
+        h.query_all_by_role(Role::ComboBox)
+            .find(|n| viewport.contains_rect(n.rect()) && n.accesskit_node().label().as_deref() == Some("Font"))
+            .expect("the floating toolbar has a Font box")
+            .is_focused()
+    };
+    assert!(box_focused(&h), "the floating Font box has the keyboard before the wheel");
+
     let notch = |h: &mut H, dy| {
         h.event(egui::Event::PointerMoved(font_box(h).center()));
         h.event(egui::Event::MouseWheel {
@@ -368,10 +376,13 @@ fn the_wheel_in_the_floating_font_box_steps_the_font_and_keeps_focus() {
     };
     assert_eq!(format_state(&mut h)["font"], "Inter");
     notch(&mut h, -1.0);
-    assert_ne!(format_state(&mut h)["font"], "Inter", "one notch changes the font");
+    // A notch with a negative delta steps to the next family in the catalog's list after Inter.
+    assert_eq!(format_state(&mut h)["font"], "JetBrains Mono", "one notch steps to the next font");
     assert!(!h.state().canvas.focused(&h.ctx), "a wheel commit leaves the keyboard in the toolbar");
+    assert!(box_focused(&h), "the floating Font box keeps the keyboard after the first notch");
     notch(&mut h, 1.0);
     assert_eq!(format_state(&mut h)["font"], "Inter", "the opposite notch steps back while the box keeps focus");
+    assert!(box_focused(&h), "the floating Font box keeps the keyboard after the second notch");
 }
 
 /// #7482: Hovering the split buttons for highlight and font colour previews their command.
