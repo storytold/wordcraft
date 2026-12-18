@@ -494,16 +494,43 @@ fn lin_arg(a: &[MNode], s: &mut String, depth: usize) {
     if depth > MAX_DEPTH {
         return;
     }
+    let script = |n: &MNode| matches!(n, MNode::Script { kind, .. } if *kind != ScriptKind::Pre);
     for (i, n) in a.iter().enumerate() {
+        // A number base or numerator right after a digit, `.` or `,` would continue the number before
+        // it (`2` then `3²` as `23^2` reads back as `23²`), so a space keeps them apart.
+        if (script(n) || matches!(n, MNode::Frac { .. }))
+            && s.chars().next_back().is_some_and(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
+            && first_lin_char(n).is_some_and(|c| c.is_ascii_digit() || c == '.')
+        {
+            s.push(' ');
+        }
         lin_node(n, s, depth + 1);
         // A bare script or limit ends at a space: a letter, digit or period after it is its own item.
-        if matches!(n, MNode::Script { kind, .. } if *kind != ScriptKind::Pre) || matches!(n, MNode::Lim { .. }) {
-            let ends_bare = s.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '.');
-            if ends_bare && a.get(i + 1).and_then(first_lin_char).is_some_and(|c| c.is_alphanumeric() || c == '.') {
+        // So does a `,` before a digit after a script or a fraction, which a number would take
+        // (`x^2,3` reads as x to the power 2,3).
+        let ends_bare = || s.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '.');
+        let comma_digit = || {
+            let mut cs = a[i + 1..].iter().map_while(|n| if let MNode::Run(r) = n { Some(r.text.chars()) } else { None }).flatten();
+            cs.next() == Some(',') && cs.next().is_some_and(|c| c.is_ascii_digit())
+        };
+        if script(n) || matches!(n, MNode::Lim { .. }) {
+            if ends_bare() && (a.get(i + 1).and_then(first_lin_char).is_some_and(|c| c.is_alphanumeric() || c == '.') || comma_digit()) {
                 s.push(' ');
             }
+        } else if matches!(n, MNode::Frac { .. }) && ends_bare() && comma_digit() {
+            s.push(' ');
         }
     }
+}
+
+/// Whether `t` is one number as the linear-format parser reads it (`number_len`): digits, where a
+/// `.` or `,` continues it only before a digit (`2.5`, `1,000`), and a leading `.` before a digit
+/// starts one (`.5`).
+fn is_number(t: &str) -> bool {
+    let b = t.as_bytes();
+    let digit = |k: usize| b.get(k).is_some_and(u8::is_ascii_digit);
+    (digit(0) || (b.first() == Some(&b'.') && digit(1)))
+        && b.iter().enumerate().all(|(k, &c)| c.is_ascii_digit() || (matches!(c, b'.' | b',') && digit(k + 1)))
 }
 
 /// The first character `n` is written with, when that is cheap to tell (letters and digits).
@@ -527,7 +554,8 @@ fn lin_operand(a: &[MNode], s: &mut String, depth: usize) {
             let mut cs = r.text.chars();
             match (cs.next(), cs.next()) {
                 (Some(c), None) => !"+-−=/^_ ".contains(c),
-                _ => r.text.chars().all(|c| c.is_alphanumeric() || c == '.'),
+                // A number (`1,000`) is one item too.
+                _ => r.text.chars().all(|c| c.is_alphanumeric() || c == '.') || is_number(&r.text),
             }
         }
         [MNode::Delim { .. }] => true,

@@ -1,7 +1,7 @@
 //! The linear format (UnicodeMath, the plain text Word builds equations from) → math tree.
 //!
 //! Grammar, informally: an expression is a sequence of atoms and operators. Atoms are characters,
-//! bracket groups (`(…)`, `[…]`, `{…}`, `|…|`, `〖…〗` invisible, `├…┤` one-sided, `│`
+//! numbers (`10`, `2.5`, `1,000`: a `.` or `,` only before a digit), bracket groups (`(…)`, `[…]`, `{…}`, `|…|`, `〖…〗` invisible, `├…┤` one-sided, `│`
 //! separators), prefix structures (`√x`, `∑_a^b▒x`, `█(…)`, `■(…)`, `▭x`, `□x`, `¯x`, `▁x`,
 //! `⏞x`, `⏟x`, `⟡x`), function names (`sin x`, `log_2 x`, `lim┬(n→∞) x`) and placeholders (`⬚`).
 //! Postfix operators apply to the atom before them: `^` `_` scripts, combining accents, `┬` `┴`
@@ -234,7 +234,7 @@ impl P {
         out
     }
 
-    /// One atom (a character, a bracket group, a structure or a function application).
+    /// One atom (a character, a number, a bracket group, a structure or a function application).
     fn atom(&mut self, stops: &[char]) -> Arg {
         let Some(c) = self.peek() else { return Vec::new() };
         if let Some(close) = closer(c) {
@@ -652,11 +652,14 @@ impl P {
             Some(c) if c.is_ascii_digit() || self.number_len() > 0 => {
                 // A number by `number_len`'s rule (`2.5`, `1,000`, `.5`; `x^2.` keeps the point out),
                 // and letters after it stay in the script (`V_10a`, #1609).
+                // A `,` belongs to the number only before any letter: `x_2a,3` ends at `a`.
                 let start = self.i;
+                let mut letters = false;
                 while let Some(k) = self.peek() {
                     if k.is_alphanumeric() {
+                        letters |= !k.is_ascii_digit();
                         self.i += 1;
-                    } else if matches!(k, '.' | ',') && self.peek_at(1).is_some_and(|n| n.is_ascii_digit()) {
+                    } else if (k == '.' || (k == ',' && !letters)) && self.peek_at(1).is_some_and(|n| n.is_ascii_digit()) {
                         self.i += 2;
                     } else {
                         break;

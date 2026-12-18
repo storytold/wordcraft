@@ -718,6 +718,24 @@ fn a_typed_number_is_a_whole_script_base() {
     }
 }
 
+#[test]
+fn typing_on_after_a_number_keeps_what_space_built() {
+    // #6229: build-up writes the equation back to linear text and reads it again, so a script or a
+    // fraction Space built isn't continued by a `,3` typed after it, and a grouped number base keeps
+    // no brackets. Typed one character at a time, as a user does.
+    use wordcraft_doc::math::{parse_linear, to_linear};
+    for (typed, built) in [("x^2 ,3 ", "x^2 ,3"), ("a/2 ,3 ", "a/2 ,3"), ("f(x_1a,2) ", "f(x_1a,2)"), ("1,000^2 +y ", "1,000^2+y")] {
+        let mut s = session();
+        s.run("insert.equation", &json!({})).unwrap();
+        for ch in typed.chars() {
+            s.run("equation.type", &json!({"text": ch.to_string()})).unwrap();
+        }
+        let nodes = nodes_of(&s, &s.math.as_ref().unwrap().at).unwrap();
+        // The last typed space stays in the trailing text; the structure is what counts.
+        assert_eq!(to_linear(&nodes).trim_end(), to_linear(&parse_linear(built)), "{typed}: {nodes:#?}");
+    }
+}
+
 /// Paste Formatting keeps an open equation open (matching other formatting commands and
 /// `cmd::column`), whereas content-pasting commands leave the equation first.
 #[test]

@@ -4,7 +4,7 @@
 //! `.` before a digit starts one (`.5`). Letters and signs are separate items. Every expected tree is the
 //! one Word for Windows (build 16.0.20527) builds from the same text.
 
-use wordcraft_doc::math::{FracKind, MNode, MRun, ScriptKind, parse_linear};
+use wordcraft_doc::math::{FracKind, MNode, MRun, ScriptKind, parse_linear, to_linear};
 
 fn r(t: &str) -> MNode {
     MNode::Run(MRun::new(t))
@@ -75,6 +75,31 @@ fn a_number_script_is_read_by_the_same_rule() {
     // Letters after the digits stay in the script (#1609).
     parses("x_10a", vec![sub("x", "10a")]);
     parses("2^10", vec![sup("2", "10")]);
+    // After letters the number is over: a `,` is the next item, as before #6229.
+    parses("x_2a,3", vec![sub("x", "2a"), r(",3")]);
+    let [MNode::Run(f), MNode::Delim { elems, .. }] = &parse_linear("f(x_1a,2)")[..] else { panic!() };
+    assert_eq!(f.text, "f");
+    assert_eq!(elems, &vec![vec![sub("x", "1a"), r(",2")]]);
+}
+
+#[test]
+fn what_the_writer_prints_reads_back_as_the_same_number() {
+    // `to_linear` writes what this parser reads back: a script or a fraction before `,3` isn't
+    // continued by it, a digit before a number base isn't joined to it, and a grouped number base is
+    // written bare (`1,000^2`), not in brackets that would read back visible.
+    let cases = [
+        vec![sup("x", "2"), r(",3")],
+        vec![frac("a", "2"), r(",3")],
+        vec![r("2"), sup("3", "2")],
+        vec![r("2."), frac("5", "3")],
+        vec![r("1,"), sub("5", "i")],
+        vec![sup("1,000", "2")],
+        vec![frac("1,000", "2.5")],
+    ];
+    for n in cases {
+        let linear = to_linear(&n);
+        assert_eq!(parse_linear(&linear), n, "{linear}");
+    }
 }
 
 #[test]
