@@ -413,7 +413,7 @@ fn shown_bar(app: &mut WordApp) -> Option<Bar> {
         return Some(Bar::Pack(pack));
     }
     let tag = unlisted.into_iter().find(|t| {
-        !app.packs_rt.dismissed_tags.contains(&(document, t.clone()))
+        !unlisted_tag_temporarily_dismissed(app, document, t)
             && (!unlisted_tag_dismissed(app, t) || packs::fetching() || unlisted_offer_error(app).is_some())
     })?;
     if packs::fetching() && !app.packs_rt.asked {
@@ -520,6 +520,14 @@ fn unlisted_tag_dismissed(app: &WordApp, tag: &str) -> bool {
         .proofing_pack_dismissals
         .iter()
         .any(|saved| matches!(saved, crate::prefs::ProofingPackDismissal::Tag(id) if normalize_language_id(id) == normalized))
+}
+
+fn unlisted_tag_temporarily_dismissed(app: &WordApp, document: u64, tag: &str) -> bool {
+    let normalized = normalize_language_id(tag);
+    app.packs_rt
+        .dismissed_tags
+        .iter()
+        .any(|(saved_document, saved_tag)| *saved_document == document && normalize_language_id(saved_tag) == normalized)
 }
 
 fn normalize_language_id(id: &str) -> String {
@@ -2111,6 +2119,9 @@ mod tests {
         app.packs_rt.dismissed_tags.insert((document, "it_CH".into()));
         app.packs_rt.dismissed_tags.insert((document.wrapping_add(1), "it-AT".into()));
         assert_eq!(super::dismissed_unlisted_tags(&app, document), ["it-it", "it_CH"]);
+        assert!(super::unlisted_tag_temporarily_dismissed(&app, document, "it-ch"), "case and separator changes retain a temporary close");
+        assert!(!super::unlisted_tag_temporarily_dismissed(&app, document, "it-at"), "a close in another document does not apply here");
+        assert!(super::unlisted_tag_temporarily_dismissed(&app, document.wrapping_add(1), "it_AT"), "the owning document retains its close");
     }
 
     #[test]
