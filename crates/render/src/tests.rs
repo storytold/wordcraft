@@ -1058,6 +1058,34 @@ fn translucent_page_fills_composite_over_the_paper() {
     assert!(back.iter().zip([143, 223, 159]).all(|(a, b)| a.abs_diff(b) <= 8), "half the back colour over the paper: {back:?}");
 }
 
+/// A narrow stop inside a rectangle's span is sampled itself: the midpoints of the segments on
+/// either side of it are grey128 (readable against black text), so a black stop between two white
+/// neighbours would otherwise be missed.
+#[test]
+fn visible_fills_in_samples_the_stops_inside_the_rectangles() {
+    use wordcraft_doc::fill::{Gradient, GradientFlip, GradientKind};
+    use wordcraft_doc::wordart::GradStop;
+    let mut d = Document::new();
+    d.settings.page_gradient = Some(Gradient {
+        stops: vec![
+            GradStop { pos: 0.0, color: Rgb::WHITE, transparency: 0.0 },
+            GradStop { pos: 49.9, color: Rgb::WHITE, transparency: 0.0 },
+            GradStop { pos: 50.0, color: Rgb::BLACK, transparency: 0.0 },
+            GradStop { pos: 50.1, color: Rgb::WHITE, transparency: 0.0 },
+            GradStop { pos: 100.0, color: Rgb::WHITE, transparency: 0.0 },
+        ],
+        kind: GradientKind::Linear { angle: 0.0, scaled: false },
+        tile: None,
+        rot_with_shape: false,
+        flip: GradientFlip::None,
+    });
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &l.pages[0];
+    let rect = Rect::new(page.w * 0.2, page.h * 0.2, page.w * 0.61, page.h * 0.6);
+    let fills = RenderOptions::default().visible_fills_in(&d, page, &[rect]);
+    assert!(fills.iter().any(|c| c.luma() < 8.0), "the black stop inside the rect is sampled: {fills:?}");
+}
+
 /// A dark page inks a pattern's and a gradient's colours as it does every other colour, so a light
 /// fill doesn't stay light under the page's white text (#1252).
 #[test]

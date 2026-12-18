@@ -376,6 +376,9 @@ impl RenderOptions {
                     inside.push(tmin);
                     inside.extend(stop_ts.iter().copied().filter(|t| *t > tmin && *t < tmax));
                     inside.push(tmax);
+                    // The stops themselves too: a stop between two stops close to it is a narrow
+                    // band whose colour the midpoints of the segments beside it can miss.
+                    ts.extend(inside.iter().copied());
                     for w in inside.windows(2) {
                         ts.push((w[0] + w[1]) * 0.5);
                     }
