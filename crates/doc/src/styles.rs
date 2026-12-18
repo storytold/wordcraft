@@ -57,6 +57,15 @@ pub struct Style {
     /// the default character, table and list styles something other than the English ids.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub default: bool,
+    /// The style's list came from a based-on style's level-only numbering at read time; rejecting
+    /// a change in that style recomputes it. Native JSON keeps it; DOCX writes the style with
+    /// level-only numbering, and the reader derives it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub numbering_from_base: bool,
+    /// The old side of the style's paragraph change named only a level; rejecting keeps that
+    /// list inherited from the based-on style, while an explicit old list stays explicit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_numbering_from_base: bool,
     /// Table style: conditional formatting for header row, banding etc.
     pub table: Option<TableStyleParts>,
 }
@@ -430,12 +439,18 @@ impl TableStyleParts {
     }
 }
 
+/// Whether a table style named `name` is Word's built-in Normal Table (see
+/// [`Style::is_normal_table`]).
+pub fn is_normal_table_name(name: &str) -> bool {
+    ["Normal Table", "Table Normal"].iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
 impl Style {
     /// Whether this is Word's built-in Normal Table. Word goes by the name, in either order and
     /// any case, not by the id or `w:default`; `TableNormal` in one word is just another style
     /// (measured in Word for Windows).
     pub fn is_normal_table(&self) -> bool {
-        self.kind == StyleKind::Table && ["Normal Table", "Table Normal"].iter().any(|n| self.name.eq_ignore_ascii_case(n))
+        self.kind == StyleKind::Table && is_normal_table_name(&self.name)
     }
     /// Table style part `p` as this style alone sets it (the whole table's text formatting and
     /// paragraph alignment are the style's own).
@@ -805,6 +820,12 @@ impl StyleSheet {
     pub fn find(&self, name_or_id: &str) -> Option<&Style> {
         self.get(name_or_id).or_else(|| self.styles.iter().find(|s| s.name.eq_ignore_ascii_case(name_or_id)))
     }
+    /// Would naming the style `id` `name` give it another style's name (in any case) or id? Not when
+    /// it only keeps its own name.
+    pub fn name_taken(&self, id: &str, name: &str) -> bool {
+        !self.get(id).is_some_and(|s| s.name.eq_ignore_ascii_case(name))
+            && self.styles.iter().any(|s| s.id != id && (s.id == name || s.name.eq_ignore_ascii_case(name)))
+    }
     /// The Quick Styles gallery, in priority order.
     pub fn gallery(&self) -> Vec<&Style> {
         let mut v: Vec<&Style> = self.styles.iter().filter(|s| s.quick && !s.hidden && s.kind != StyleKind::Table).collect();
@@ -863,6 +884,7 @@ impl StyleSheet {
         }
         out.para.style = None;
         out.chr.style = None;
+        out.chr.fmt_change = None;
         Some(out)
     }
     /// Whether table style `id` is Normal Table or based on it.
@@ -1014,6 +1036,15 @@ fn table_styles() -> Vec<Style> {
 mod tests {
     use super::*;
     use crate::resolve::ResolvedPara;
+
+    #[test]
+    fn inherited_numbering_flag_survives_json() {
+        let st = Style { id: "Mid".into(), numbering_from_base: true, ..Default::default() };
+        let json = serde_json::to_string(&st).unwrap_or_default();
+        assert!(json.contains("\"numberingFromBase\":true"), "{json}");
+        let back: Style = serde_json::from_str(&json).unwrap_or_default();
+        assert!(back.numbering_from_base, "the inheritance flag is persisted in native JSON");
+    }
 
     #[test]
     fn adjust_right_indent_inherits_and_can_be_overridden() {
