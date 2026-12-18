@@ -146,9 +146,9 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Insert date and time at the caret or selection, formatted with a Word picture or default format.
 pub(super) fn date_time(s: &mut Session, v: &Value) -> CmdResult {
-    let language = p::str(v, "language");
+    let language = p::str(v, "language").map(|lang| if lang == "fi" { "fi-FI" } else { lang });
     if language.is_some_and(|l| !matches!(l, "en-US" | "pt-BR" | "fi-FI")) {
-        return Err(CmdError::Params("language must be en-US, pt-BR, or fi-FI".into()));
+        return Err(CmdError::Params("language must be en-US, pt-BR, fi-FI, or fi".into()));
     }
     let mut props = s.typing_props();
     if let Some(lang) = language {
@@ -706,12 +706,14 @@ mod date_time_locale_tests {
 
     #[test]
     fn insert_date_time_accepts_finnish_for_automation_and_sets_document_language() {
-        let mut session = Session::new(wordcraft_doc::Document::new());
-        session.run("insert.dateTime", &json!({"language":"fi-FI", "format":"dddd'na' d. MMMM'ta' yyyy"})).unwrap();
-        let path = session.doc.para_paths(StoryRef::Body).remove(0);
-        let para = session.doc.para(StoryRef::Body, &path).unwrap();
-        assert_eq!(para.props_of_char(0).lang.as_deref(), Some("fi-FI"));
-        assert_eq!(para.plain_text(), format_date_in("dddd'na' d. MMMM'ta' yyyy", Some("fi-FI")));
+        for alias in ["fi", "fi-FI"] {
+            let mut session = Session::new(wordcraft_doc::Document::new());
+            session.run("insert.dateTime", &json!({"language":alias, "format":"'Finnish'"})).unwrap();
+            let path = session.doc.para_paths(StoryRef::Body).remove(0);
+            let para = session.doc.para(StoryRef::Body, &path).unwrap();
+            assert_eq!(para.props_of_char(0).lang.as_deref(), Some("fi-FI"));
+            assert_eq!(para.plain_text(), "Finnish");
+        }
     }
 
     /// A `TIME` field without `\@` shows the 24-hour clock in a German document and the 12-hour

@@ -45,7 +45,7 @@ const FI_DATE_FORMATS: &[&str] = &[
     "dddd d.M.yyyy",
     "d.M.yy",
     "yyyy-MM-dd",
-    "d. MMMM yyyy",
+    "d. MMMM'ta' yyyy",
     "d. MMM yyyy",
     "ddd d.M.yyyy",
     "d.M.yyyy H.mm",
