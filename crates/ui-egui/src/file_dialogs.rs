@@ -17,7 +17,7 @@ use craft::host::PickKind;
 use craft::host::{PickId, PickRequest, Picked};
 use serde_json::{Value, json};
 
-use crate::WordApp;
+use crate::{SaveInFlight, WordApp};
 
 /// Most font files one Add Font pick tries; the rest of a bigger selection is skipped.
 const MAX_FONTS_PER_PICK: usize = 2000;
@@ -225,6 +225,17 @@ impl WordApp {
             log::debug!("file dialog already open; ignoring {req:?}");
             self.status(tl!("A file dialog is already open."));
             return Asked::Busy;
+        }
+        // In a browser, File > Print's PDF destination is a download, not a native picker.
+        // Keep this in the user's gesture so the host can start the download immediately.
+        if self.browser_saves() && matches!(after, AfterPick::PrintPdf { .. }) {
+            let stem = self.title_stem();
+            let mut name = format!("{stem}.pdf");
+            let opened = self.session.path.as_deref().and_then(std::path::Path::file_name).and_then(std::ffi::OsStr::to_str);
+            if opened.is_some_and(|opened| opened.eq_ignore_ascii_case(&name)) {
+                name = format!("{stem} (1).pdf");
+            }
+            return Asked::Done(self.finish_pick(after, Some(name)));
         }
         #[cfg(not(target_arch = "wasm32"))]
         let req = with_default_folder(req, self.session.prefs.default_file_location.as_deref(), self.session.path.is_some());
@@ -527,6 +538,9 @@ impl WordApp {
             }
             AfterPick::PrintPdf { settings } => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                if self.browser_saves() {
+                    return self.save_browser_print_pdf(&path, settings).map_err(|error| self.fail_export(error));
+                }
                 let mut params = settings;
                 params["path"] = json!(path);
                 let r = self.run("file.printPdf", params);
@@ -579,6 +593,29 @@ impl WordApp {
                 }
             }
         }
+    }
+
+    fn save_browser_print_pdf(&mut self, name: &str, settings: Value) -> Result<Value, String> {
+        if self.saves_in_flight.iter().any(|save| save.export_copy) {
+            return Err(tl!("An export is still in progress. Try again when it finishes.").to_owned());
+        }
+        let (bytes, _) = self.session.print_pdf(&settings).map_err(|error| error.to_string())?;
+        let request = PickRequest::save("export").file_name(name.to_owned());
+        let ticket = self.host.files().save(request, bytes);
+        self.saves_in_flight.push(SaveInFlight {
+            ticket,
+            name: name.to_owned(),
+            document: self.session.document_id(),
+            marked_saved: false,
+            export_copy: true,
+            rev: crate::save_state(&self.session),
+            dirty_before: self.session.dirty,
+            after_failed: false,
+            written_rev: None,
+            undo_stamp: None,
+        });
+        self.clear_export_error();
+        Ok(json!({"downloaded": name, "pendingSave": ticket.0}))
     }
 
     /// File › Save As › Browse uses the host's save path.

@@ -1092,6 +1092,43 @@ fn web_export_reports_delivery_failure_on_the_file_page() {
     }
 }
 
+/// The browser delivers the selected print sheets as a copy and keeps the document's save state.
+#[test]
+fn web_print_pdf_delivers_selected_sheets_once_without_saving_the_document() {
+    use crate::file_dialogs::AfterPick;
+    use craft::host::PickRequest;
+
+    let files = Arc::new(ScriptedFiles::new().in_browser().saving_suggested());
+    let mut app = app_with_files(&files);
+    app.run("text.insert", json!({"text": "Synthetic print example"})).unwrap();
+    // Keep PDF metadata deterministic across the two renderings.
+    app.session.doc.core.created = "2020-01-01T00:00:00Z".into();
+    let path = app.session.path.clone();
+    let stamps = app.session.doc.core.clone();
+    let rev = crate::save_state(&app.session);
+    let settings = json!({"range": "current", "copies": 2, "markup": false});
+    let (expected, plan) = app.session.print_pdf(&settings).unwrap();
+    assert_eq!(plan.pages.len(), 2);
+    let request = || PickRequest::save("export").file_name("example.pdf");
+    let after = || AfterPick::PrintPdf { settings: settings.clone() };
+    let _ = app.ask_file(request(), after());
+    let requests = files.requests();
+    assert_eq!(requests.len(), 1);
+    let name = requests[0].file_name.as_ref().unwrap();
+    assert_eq!(files.file(std::path::Path::new(name)).unwrap(), expected);
+    let _ = app.ask_file(request(), after());
+    assert_eq!(files.requests().len(), 1, "only one export may be pending");
+    app.settle_saves();
+    assert!(app.session.dirty);
+    assert_eq!(app.session.path, path);
+    assert_eq!(app.session.doc.core, stamps);
+    assert_eq!(crate::save_state(&app.session), rev);
+
+    let _ = app.ask_file(request(), AfterPick::PrintPdf { settings: json!({"pages": "9999"}) });
+    assert_eq!(files.requests().len(), 1, "invalid ranges are not downloaded");
+    assert!(!app.export_error.is_empty());
+}
+
 /// A cancelled export dialog drops an earlier refusal: it is not news any more.
 #[test]
 fn cancelling_an_export_clears_its_page_error() {
