@@ -949,6 +949,16 @@ impl FileStamp {
     }
 }
 
+/// A finished save ([`save_path_checked`], [`save_text_path_checked`]).
+#[derive(Clone, Debug)]
+pub struct SavedFile {
+    /// The written file's stamp.
+    pub stamp: FileStamp,
+    /// Where the previous file was kept, when another program may have changed it while it was
+    /// being replaced (#10034). `None` for nearly every save.
+    pub kept_previous: Option<std::path::PathBuf>,
+}
+
 /// Why a save that may write only over an unchanged file ([`save_path_checked`]) wrote nothing.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
@@ -968,7 +978,7 @@ impl std::error::Error for ChangedOnDisk {}
 /// `unchanged`, only while the file at `path` still has that stamp, checked once the new bytes
 /// are ready, just before they replace it (AutoSave, #7069): otherwise nothing is written.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_checked(path: &std::path::Path, bytes: &[u8], unchanged: Option<FileStamp>, policy: safe_save::FallbackPolicy) -> Result<FileStamp, String> {
+fn write_checked(path: &std::path::Path, bytes: &[u8], unchanged: Option<FileStamp>, policy: safe_save::FallbackPolicy) -> Result<SavedFile, String> {
     let name = || path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()).to_string();
     let check = |meta: Option<&std::fs::Metadata>| match unchanged {
         Some(stamp) => {
@@ -985,7 +995,7 @@ fn write_checked(path: &std::path::Path, bytes: &[u8], unchanged: Option<FileSta
         None => Ok(()),
     };
     match safe_save::write_checked(path, bytes, policy, unchanged.is_some(), check) {
-        Ok(meta) => Ok(FileStamp::of(&meta)),
+        Ok(saved) => Ok(SavedFile { stamp: FileStamp::of(&saved.meta), kept_previous: saved.kept_previous }),
         Err(e) if safe_save::has_error::<ChangedOnDisk>(&e) => Err(e.to_string()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
@@ -1095,7 +1105,7 @@ pub fn save_path_with(path: &std::path::Path, doc: &Document, password: Option<&
     save_path_checked(path, doc, password, opts, None).map(|_| ())
 }
 
-/// [`save_path_with`], returning the written file's stamp; with `unchanged`, writing only over a
+/// [`save_path_with`], returning the written file's stamp and any kept previous file; with `unchanged`, writing only over a
 /// file that still has that stamp (see [`write_checked`]). Uses replacement-only fallback (atomic-only
 /// when encrypting with a password).
 #[cfg(not(target_arch = "wasm32"))]
@@ -1105,7 +1115,7 @@ pub fn save_path_checked(
     password: Option<&str>,
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
-) -> Result<FileStamp, String> {
+) -> Result<SavedFile, String> {
     let policy = if password.is_some() && can_encrypt(&path.to_string_lossy()) {
         safe_save::FallbackPolicy::AtomicOnly
     } else {
@@ -1120,17 +1130,17 @@ pub(crate) fn save_pdf_with_font_notices(
     doc: &Document,
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
-) -> Result<(FileStamp, Vec<(&'static str, String)>), String> {
+) -> Result<(SavedFile, Vec<(&'static str, String)>), String> {
     let mut notices = Vec::new();
     #[cfg(not(target_arch = "wasm32"))]
-    let stamp = save_generated_path(path, unchanged, safe_save::FallbackPolicy::ReplaceOnly, || {
+    let saved = save_generated_path(path, unchanged, safe_save::FallbackPolicy::ReplaceOnly, || {
         crate::io_ext::export_pdf(doc, opts, |layout| notices = crate::cmd::font::output_metric_font_notices(&layout.pages))
     })?;
     #[cfg(target_arch = "wasm32")]
-    let stamp = save_generated_path(path, unchanged, || {
+    let saved = save_generated_path(path, unchanged, || {
         crate::io_ext::export_pdf(doc, opts, |layout| notices = crate::cmd::font::output_metric_font_notices(&layout.pages))
     })?;
-    Ok((stamp, notices))
+    Ok((saved, notices))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1139,7 +1149,7 @@ fn save_generated_path(
     unchanged: Option<FileStamp>,
     policy: safe_save::FallbackPolicy,
     generate: impl FnOnce() -> Result<Vec<u8>, String>,
-) -> Result<FileStamp, String> {
+) -> Result<SavedFile, String> {
     crate::file_access::check_write(&path.to_string_lossy())?;
     let bytes = generate()?;
     write_checked(path, &bytes, unchanged, policy)
@@ -1150,7 +1160,7 @@ fn save_generated_path(
     path: &std::path::Path,
     _unchanged: Option<FileStamp>,
     _generate: impl FnOnce() -> Result<Vec<u8>, String>,
-) -> Result<FileStamp, String> {
+) -> Result<SavedFile, String> {
     Err(format!("{}: files are saved through the browser on the web", path.display()))
 }
 
@@ -1166,10 +1176,10 @@ pub fn save_text_path(path: &std::path::Path, text: &str) -> Result<(), String> 
     save_text_path_checked(path, text, None).map(|_| ())
 }
 
-/// [`save_text_path`], returning the written file's stamp; with `unchanged`, writing only over a
+/// [`save_text_path`], returning the written file's stamp and any kept previous file; with `unchanged`, writing only over a
 /// file that still has that stamp (see [`write_checked`]).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_text_path_checked(path: &std::path::Path, text: &str, unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
+pub fn save_text_path_checked(path: &std::path::Path, text: &str, unchanged: Option<FileStamp>) -> Result<SavedFile, String> {
     crate::file_access::check_write(&path.to_string_lossy())?;
     write_checked(path, text.as_bytes(), unchanged, safe_save::FallbackPolicy::ReplaceOnly)
 }
@@ -1181,7 +1191,7 @@ pub fn save_text_path(path: &std::path::Path, _text: &str) -> Result<(), String>
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn save_text_path_checked(path: &std::path::Path, _text: &str, _unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
+pub fn save_text_path_checked(path: &std::path::Path, _text: &str, _unchanged: Option<FileStamp>) -> Result<SavedFile, String> {
     Err(format!("{}: files are saved through the browser on the web", path.display()))
 }
 
@@ -1192,7 +1202,7 @@ pub fn save_path_checked(
     _password: Option<&str>,
     _opts: &ExportOptions,
     _unchanged: Option<FileStamp>,
-) -> Result<FileStamp, String> {
+) -> Result<SavedFile, String> {
     Err(format!("{}: files are saved through the browser on the web", path.display()))
 }
 
