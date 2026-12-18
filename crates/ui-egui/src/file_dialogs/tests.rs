@@ -1529,7 +1529,7 @@ fn an_agent_can_open_an_embedded_file_only_inside_its_folders() {
     let dir = scratch("agent-open-with");
     let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap();
     let files = Arc::new(ScriptedFiles::held());
-    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", b"PK\x03\x04 [Content_Types].xml xl/workbook.xml")]));
+    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", &crate::open_with::tests::package("xlsx", &[]))]));
     select_object(&mut a, 0);
     let refused = confine(roots.as_ref(), || a.run("ui.openEmbeddedWith", json!({})));
     let why = refused.expect_err("the temp folder is outside the agent's folders").to_string();
@@ -1548,7 +1548,7 @@ fn an_agent_answering_open_with_is_refused_in_the_result() {
     let dir = scratch("agent-answer-open-with");
     let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap();
     let files = Arc::new(ScriptedFiles::held());
-    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", b"PK\x03\x04 [Content_Types].xml xl/workbook.xml")]));
+    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", &crate::open_with::tests::package("xlsx", &[]))]));
     select_object(&mut a, 0);
     let ctx = crate::test_harness::context();
     a.ctx = Some(ctx.clone());
