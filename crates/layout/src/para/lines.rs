@@ -309,7 +309,7 @@ impl<'e> Breaker<'e> {
         if let Some((left, right)) = self.row_rest.pop_front() {
             return (left, right, narrowed);
         }
-        let mut guard = 0;
+        let (mut guard, mut slots) = (0, 0);
         loop {
             let lo = self.row_left(pl);
             // A Top-and-Bottom object ending in the paragraph's space before (or reaching into
@@ -349,9 +349,17 @@ impl<'e> Breaker<'e> {
                     return (a, b.max(a + MIN_LINE_WIDTH), narrowed);
                 }
                 Err(below) if below > self.top && guard < 50 => {
-                    self.top = below;
+                    if let Some((top, snapped)) = self.tight_slot(lo, below, slots) {
+                        self.top = top;
+                        // Single steps down the slots have their own budget: they don't use up
+                        // the guard the objects stacked below this one need.
+                        slots += 1;
+                        guard += usize::from(snapped);
+                    } else {
+                        self.top = below;
+                        guard += 1;
+                    }
                     self.space_band = false;
-                    guard += 1;
                 }
                 Ok((None, _)) | Err(_) => {
                     self.row_first = self.lines.len();
@@ -447,15 +455,56 @@ impl<'e> Breaker<'e> {
         self.top = if self.lines.len() > self.row_first {
             self.top + even_row(self.lines.get_mut(self.row_first..).unwrap_or_default())
         } else {
-            // Nothing on this row: go below the first object that ends, as when no span is wide enough.
+            // Nothing on this row: go below the first object that ends, as when no span is wide
+            // enough; down the line slots when only Tight or Through objects are in the way.
             self.space_band = false;
-            self.exclusions
+            let below = self
+                .exclusions
                 .iter()
                 .filter(|e| e.intersects_row(self.top, self.est_h, self.table_h, sc.row_lo, self.base_right))
                 .map(|e| e.bottom)
-                .reduce(f32::min)
-                .unwrap_or(self.top + self.est_h)
+                .reduce(f32::min);
+            match below {
+                Some(b) => self.tight_slot(sc.row_lo, b, 0).map_or(b, |t| t.0),
+                None => self.top + self.est_h,
+            }
         };
+    }
+
+    /// The pitch of the line slots below an object: the last line laid out here, else the first
+    /// line's height from the spacing (at-least spacing keeps its minimum, the document grid
+    /// rounds up to its pitch).
+    fn line_pitch(&self) -> f32 {
+        if let Some(l) = self.lines.last().filter(|l| l.height > 0.0) {
+            return l.height;
+        }
+        match (self.rp.line_spacing, self.grid.as_ref()) {
+            (LineSpacing::Exactly(v), _) => v,
+            (LineSpacing::AtLeast(v), Some(g)) => g.snap_height(self.est_h).max(v),
+            (LineSpacing::AtLeast(v), None) => self.est_h.max(v),
+            (LineSpacing::Multiple(m), Some(g)) => g.snap_height(self.est_h / m.max(f32::EPSILON)) * m,
+            (LineSpacing::Multiple(..), None) => self.est_h,
+        }
+    }
+
+    /// No room on the row beside objects that all are Tight or Through, the first ending at
+    /// `below`: Word tries each line slot down the lines above, one pitch at a time, and starts
+    /// in the first that clears them or fits (#6354), where Square and Top-and-Bottom text starts
+    /// at the object's bottom. Any other object in the way (square, a table) keeps the jump
+    /// below (`None`). `used` single steps taken so far; a tall object takes more than a small
+    /// budget of them and goes straight to its first slot at or below its bottom (`true`).
+    fn tight_slot(&self, lo: f32, below: f32, used: usize) -> Option<(f32, bool)> {
+        const STEPS: usize = 16;
+        let pitch = self.line_pitch();
+        if !(pitch > 0.0 && pitch.is_finite()) {
+            return None;
+        }
+        let mut hit = self.exclusions.iter().filter(|e| e.intersects_row(self.top, self.est_h, self.table_h, lo, self.base_right)).peekable();
+        if hit.peek().is_none() || !hit.all(|e| e.tight && !e.top_bottom && !e.table) {
+            return None;
+        }
+        let steps = ((below - self.top) / pitch - 1e-4).ceil().max(1.0);
+        if steps > STEPS.saturating_sub(used) as f32 { Some((self.top + steps * pitch, true)) } else { Some((self.top + pitch, false)) }
     }
 
     /// Finish the line scanned: lay out its clusters, measure and align it, and add it.

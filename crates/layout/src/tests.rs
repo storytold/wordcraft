@@ -14845,6 +14845,87 @@ fn legacy_layout_ignores_the_distance_above_and_below_a_tight_object() {
     assert!(far.0 < near.0 && far.1 > near.1 + 10.0, "Square, mode 14: they do: {near:?} {far:?}");
 }
 
+/// A paragraph's lines (tops) beside column-wide rectangles `(y, h, w)` of `wrap`, in compatibility
+/// mode 15 with `spacing` for the paragraph.
+fn tops_around(wrap: wordcraft_doc::para::Wrap, spacing: wordcraft_doc::props::LineSpacing, rects: &[(f32, f32, f32)]) -> Vec<f32> {
+    use wordcraft_doc::para::{Float, ShapeKind};
+    let mut d = Document::from_text(&"Words flow around the shape here. ".repeat(400));
+    for &(y, h, w) in rects.iter().rev() {
+        let float = Float {
+            wrap,
+            y,
+            h_rel: wordcraft_doc::para::Anchor::Column,
+            v_rel: wordcraft_doc::para::Anchor::Paragraph,
+            dist: 9.0,
+            ..Default::default()
+        };
+        let shape = InlineObject::Shape {
+            kind: ShapeKind::Rectangle,
+            w,
+            h,
+            fill: None,
+            stroke: None,
+            stroke_width: 1.0,
+            float,
+            story: None,
+            effects: Default::default(),
+            freeform: None,
+            extra: Default::default(),
+        };
+        d.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
+    }
+    Arc::make_mut(&mut d.styles).default_chr.font = Some(WRAP_TEST_FONT.into());
+    Arc::make_mut(&mut d.styles).default_para.line_spacing = Some(spacing);
+    d.settings.compat_mode = Some(15);
+    line_spans(&lay(&d)).iter().map(|l| l.0).collect()
+}
+
+/// #6354: with no room beside an object, Square text starts at its bottom, but Tight and Through
+/// text goes down the line slots above it (one line pitch apart), to the first slot at or below
+/// the bottom, whatever the spacing; a tall object ends on the same slot.
+#[test]
+fn tight_text_below_an_object_starts_on_a_line_slot() {
+    use wordcraft_doc::para::Wrap;
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    let y = 100.0;
+    for spacing in [LineSpacing::AtLeast(20.0), LineSpacing::AtLeast(5.0), LineSpacing::Exactly(14.0), LineSpacing::Multiple(1.5)] {
+        let above: Vec<f32> = tops_around(Wrap::Square, spacing, &[(y, 100.0, 468.0)]).into_iter().filter(|t| *t < y).collect();
+        assert!(above.len() >= 3, "{spacing:?}: {above:?}");
+        let pitch = above[2] - above[1];
+        let last = *above.last().unwrap();
+        // The first line below the object, from its top, and the slot it should be on.
+        let below = |wrap: Wrap, h: f32, w: f32| tops_around(wrap, spacing, &[(y, h, w)]).into_iter().find(|t| *t >= y + h - 0.01).unwrap();
+        let slot = |h: f32| last + ((y + h - last) / pitch - 1e-3).ceil() * pitch;
+        // The last three are the heights of an object far taller than the stepping budget.
+        for h in [100.0, 100.0 + pitch * 0.4, 100.0 + pitch * 0.9, 100.0 + pitch * 3.0 + 1.0, pitch * 70.0 + 3.0] {
+            let square = below(Wrap::Square, h, 468.0);
+            assert!((square - (y + h)).abs() < 0.5, "{spacing:?}, h {h}: square starts at the bottom {}: {square}", y + h);
+            for wrap in [Wrap::Tight, Wrap::Through] {
+                let tight = below(wrap, h, 468.0);
+                assert!((tight - slot(h)).abs() < 0.5, "{spacing:?}, h {h}, {wrap:?}: the first slot at or below {} is {}: {tight}", y + h, slot(h));
+            }
+        }
+        // A 29pt span beside the object (a word fits, the next doesn't: `skip_row`).
+        let h = 100.0 + pitch * 0.4;
+        let narrow = below(Wrap::Tight, h, 430.0);
+        assert!((narrow - slot(h)).abs() < 0.5, "{spacing:?}, beside: the first slot at or below {} is {}: {narrow}", y + h, slot(h));
+        assert!((below(Wrap::Square, h, 430.0) - (y + h)).abs() < 0.5, "{spacing:?}, Square beside");
+    }
+}
+
+/// #6354: many Tight objects one under the other (more single steps than the loop's guard) all
+/// are cleared: text never runs over the last of them.
+#[test]
+fn stacked_tight_objects_all_are_cleared() {
+    use wordcraft_doc::para::Wrap;
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    let rects: Vec<_> = (0..5).map(|i| (100.0 * i as f32, 100.0, 468.0)).collect();
+    let tops = tops_around(Wrap::Tight, LineSpacing::Exactly(8.0), &rects);
+    assert!(tops.first().is_some_and(|t| *t >= 500.0 - 0.01 && *t < 508.0), "{tops:?}");
+}
+
 #[test]
 fn tight_wrap_follows_an_ellipse() {
     crate::test_fonts();
