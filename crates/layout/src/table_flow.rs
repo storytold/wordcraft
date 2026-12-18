@@ -555,12 +555,14 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         let mut used = 0.0f32;
         for (rj, r) in tl.rows.iter().enumerate().skip(ri) {
             if used + r.height + r.edge <= room + 0.01 {
-                // A fitting row kept with rows that can't start below it moves on with them.
+                // A fitting row kept with rows that can't start below it moves on with them,
+                // as does one whose own merge's content overflows an obstructed band.
                 let defer_kept = used > 0.0
                     && !web
                     && rj.checked_sub(1).and_then(|prev| kept.get(prev)).is_none_or(|&(end, _)| end < rj)
                     && kept_next_cannot_start(rj, room - used, page_height, obstructed);
-                if defer_kept {
+                let defer_merge = used > 0.0 && obstructed && used + merged_content_bottom(r, true) > room + 0.01;
+                if defer_kept || defer_merge {
                     return used;
                 }
                 used += r.height;
