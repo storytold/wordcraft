@@ -344,7 +344,7 @@ fn apply_to_mark(
             // An empty paragraph's mark takes the formatting too (so it shows the new size).
             // Text-only shading has an exact text range, never this caret branch; keep the
             // empty-paragraph behaviour unchanged for the ordinary writer.
-            let fpos = if s.sel.anchor != s.sel.focus { s.sel.anchor.clone() } else { s.sel.focus.clone() };
+            let fpos = s.sel.focus.clone();
             if write_mark
                 && s.doc.para_at(&fpos).is_some_and(|p| p.is_empty())
                 && let Ok(para) = s.doc.para_mut(fpos.story, &fpos.path)
