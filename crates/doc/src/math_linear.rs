@@ -7,7 +7,9 @@
 //! Postfix operators apply to the atom before them: `^` `_` scripts, combining accents, `┬` `┴`
 //! limits. `/` `⁄` `∕` `¦` take the operands on either side (an operand is a run of atoms up to
 //! an operator or space; a parenthesised operand loses its parentheses). `^`/`_` with nothing
-//! before them are pre-scripts. A top-level `#` numbers the equation (`E=mc^2#(1)`).
+//! before them are pre-scripts. `〖…〗` right before `^`/`_` only groups the script base and leaves no
+//! delimiter (`〖a^b〗^c`, `〖a+b〗^2`); elsewhere it is an invisible bracket group. A top-level `#`
+//! numbers the equation (`E=mc^2#(1)`).
 
 use crate::math::{Arg, FracKind, MAX_DEPTH, MClass, MNode, MRun, ScriptKind, any_too_deep, is_nary_char, math_class, merge_runs, too_deep};
 
@@ -76,7 +78,7 @@ pub fn closer(c: char) -> Option<char> {
     })
 }
 
-fn is_closer(c: char) -> bool {
+pub(crate) fn is_closer(c: char) -> bool {
     matches!(c, ')' | ']' | '}' | '⟩' | '〉' | '⌉' | '⌋' | '⟧' | '〗' | '┤')
 }
 

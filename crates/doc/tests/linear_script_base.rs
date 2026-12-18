@@ -54,12 +54,38 @@ fn an_invisible_delimiter_as_the_base_is_kept() {
 
 #[test]
 fn an_operator_as_the_base_prints_back_the_same() {
-    // A script after an operator reads as a pre-script, so an operator base is grouped: `〖⊗〗_i`.
-    for op in ["⊗", "×", "∗", "*", "<", "&", "#"] {
+    // A script after most operators reads as a pre-script, so an operator base is grouped: `〖⊗〗_i`.
+    // `#` doesn't start a pre-script, but grouping it reads back the same too.
+    for op in ["⊗", "×", "∗", "*", "<", "&", "@", "#", ",", ";"] {
         let n = vec![MNode::Script { kind: ScriptKind::Sub, base: a(op), sub: a("i"), sup: Vec::new() }];
         assert_eq!(parse_linear(&to_linear(&n)), n, "{op}: {}", to_linear(&n));
         let n = vec![sup(a(op), a("2"))];
         assert_eq!(parse_linear(&to_linear(&n)), n, "{op}: {}", to_linear(&n));
+    }
+}
+
+#[test]
+fn a_closer_as_the_base_is_not_grouped() {
+    // Inside `〖…〗` a closer would end the group early: `〖)〗^2` read back as an empty delimiter and a
+    // stray `〗`. A closer base is written bare, as before #6075.
+    for c in [")", "]", "}", "〗", "┤"] {
+        assert_eq!(to_linear(&[sup(a(c), a("2"))]), format!("{c}^2"));
+        let n = [MNode::Script { kind: ScriptKind::Sub, base: a(c), sub: a("i"), sup: Vec::new() }];
+        assert_eq!(to_linear(&n), format!("{c}_i"));
+    }
+}
+
+#[test]
+fn a_fraction_bar_or_separator_as_the_base_keeps_its_script_without_brackets() {
+    // These don't read back as the character from any linear text (bare, `/^2` is a fraction over
+    // `^2`), but grouped the script stays on the base and no visible bracket appears, where the
+    // parenthesised base before #6075 read back inside a `(…)` delimiter.
+    for c in ["/", "⁄", "∕", "¦", "│"] {
+        let n = [sup(a(c), a("2"))];
+        let back = parse_linear(&to_linear(&n));
+        let [MNode::Script { kind: ScriptKind::Sup, base, sup: two, .. }] = &back[..] else { panic!("{c}: {back:?}") };
+        assert_eq!(two, &a("2"), "{c}");
+        assert!(!matches!(&base[..], [MNode::Delim { beg: Some(_), .. }]), "{c}: {base:?}");
     }
 }
 
