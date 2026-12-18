@@ -167,7 +167,8 @@ impl P {
                 '^' | '_' => {
                     let pre = match out.last() {
                         None => true,
-                        Some(MNode::Run(r)) => r.text == " " || r.text.chars().all(|c| is_boundary(c) && c != '#'),
+                        // A script after a stray closer is the closer's (`)^2`), not a pre-script.
+                        Some(MNode::Run(r)) => r.text == " " || r.text.chars().all(|c| is_boundary(c) && c != '#' && !is_closer(c)),
                         _ => false,
                     };
                     if pre {

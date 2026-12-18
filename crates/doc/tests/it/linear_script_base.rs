@@ -67,11 +67,15 @@ fn an_operator_as_the_base_prints_back_the_same() {
 #[test]
 fn a_closer_as_the_base_is_not_grouped() {
     // Inside `〖…〗` a closer would end the group early: `〖)〗^2` read back as an empty delimiter and a
-    // stray `〗`. A closer base is written bare, as before #6075.
+    // stray `〗`. A closer base is written bare, as before #6075, and a script after a stray closer
+    // is that closer's, not a pre-script with no base.
     for c in [")", "]", "}", "〗", "┤"] {
-        assert_eq!(to_linear(&[sup(a(c), a("2"))]), format!("{c}^2"));
-        let n = [MNode::Script { kind: ScriptKind::Sub, base: a(c), sub: a("i"), sup: Vec::new() }];
-        assert_eq!(to_linear(&n), format!("{c}_i"));
+        let subscript = MNode::Script { kind: ScriptKind::Sub, base: a(c), sub: a("i"), sup: Vec::new() };
+        for n in [vec![sup(a(c), a("2"))], vec![subscript.clone()], vec![MNode::Run(MRun::new("a")), sup(a(c), a("2"))]] {
+            let linear = to_linear(&n);
+            assert!(!linear.contains('〖'), "{c}: {linear}");
+            assert_eq!(parse_linear(&linear), n, "{c}: {linear}");
+        }
     }
 }
 
