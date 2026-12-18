@@ -70,6 +70,34 @@ fn click_row(h: &mut Harness, name: &str) {
     crate::test_harness::frames(h, 3);
 }
 
+/// #10814: the caption group's one update command rebuilds generated caption lists beyond figures.
+#[test]
+fn references_ribbon_names_the_generated_list_update() {
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    let mut h = tab_harness(app, "References");
+    assert!(
+        h.query_all(By::new().role(egui::accesskit::Role::Button).label("Update Generated Lists")).next().is_some(),
+        "the Captions ribbon exposes the all-generated-lists command with an accurate label"
+    );
+    let button_rect = {
+        let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Update Generated Lists");
+        let identity = button.accesskit_node().description().map(|s| s.to_string()).unwrap_or_default();
+        assert_eq!(identity, "References › Captions\nUpdate Generated Lists");
+        button.rect()
+    };
+    h.event(egui::Event::PointerMoved(button_rect.center()));
+    let step_dt = f64::from(h.ctx.input(|i| i.predicted_dt));
+    assert!(step_dt > 0.0, "the harness step time must be positive");
+    let frames = (craft::ui::contract::tooltip::DELAY / step_dt).ceil() as usize + 3;
+    crate::test_harness::frames(&mut h, frames);
+    assert!(
+        h.query_all(By::new().label_contains("Refreshes generated caption lists for Figures, Tables, and Equations, plus the Bibliography, Index, and Table of Authorities. Heading-based Tables of Contents are updated separately."))
+            .next()
+            .is_some(),
+        "the separate hover tooltip keeps its detail"
+    );
+}
+
 /// The names of the checked rows and buttons now shown.
 fn checked(h: &Harness) -> Vec<String> {
     h.query_all(By::new().predicate(|n| n.toggled() == Some(egui::accesskit::Toggled::True))).filter_map(|n| n.accesskit_node().label()).collect()
@@ -2366,6 +2394,64 @@ fn a_size_typed_in_the_font_size_box_formats_the_selection() {
     let ctx = h.ctx.clone();
     let page = h.state().canvas.shown.canvas.expect("the page is shown");
     assert!(craft::ui::runtime::focus::has(&ctx, page), "the page has the keyboard after Enter");
+}
+
+/// #11066: Enter takes the typed size even when it matches the start of a listed size (1, 2, 4, 7).
+#[test]
+fn a_single_digit_prefix_typed_in_the_font_size_box_applies_on_enter() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    for typed in ["4", "4", "1", "2", "7", "16.5"] {
+        h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").focus();
+        crate::test_harness::frames(&mut h, 2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        crate::test_harness::frames(&mut h, 2);
+        h.event(egui::Event::Text(typed.into()));
+        crate::test_harness::frames(&mut h, 2);
+        h.key_press(egui::Key::Enter);
+        crate::test_harness::frames(&mut h, 3);
+        let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
+        assert_eq!(st.get("size").and_then(Value::as_f64), typed.parse::<f64>().ok(), "Enter applies the typed size {typed}");
+        let ctx = h.ctx.clone();
+        let page = h.state().canvas.shown.canvas.expect("the page is shown");
+        assert!(craft::ui::runtime::focus::has(&ctx, page), "the page has the keyboard after Enter for {typed}");
+    }
+}
+
+/// #11066: an explicit arrow-key selection or click in the filtered Font Size list still applies that row.
+#[test]
+fn an_explicit_pick_from_the_filtered_font_size_box_applies() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").focus();
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    crate::test_harness::frames(&mut h, 2);
+    h.event(egui::Event::Text("1".into()));
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press(egui::Key::ArrowDown);
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
+    assert_eq!(st.get("size").and_then(Value::as_f64), Some(10.5));
+
+    h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").focus();
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    crate::test_harness::frames(&mut h, 2);
+    h.event(egui::Event::Text("4".into()));
+    crate::test_harness::frames(&mut h, 2);
+    h.get_by_label("48").click();
+    crate::test_harness::frames(&mut h, 3);
+    let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
+    assert_eq!(st.get("size").and_then(Value::as_f64), Some(48.0));
 }
 
 /// #9233: Up and Down in the focused Font Size box step the size and leave the box focused, so a second press steps again.

@@ -440,6 +440,89 @@ fn prune_text_boxes_drops_only_unshown_ones() {
     assert_eq!(d.prune_text_boxes(), 0);
 }
 
+#[test]
+fn prune_text_boxes_follows_chain_links_transitively() {
+    let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
+    let mut d = Document::from_text("body");
+    let a = d.add_part(PartKind::TextBox, para_of("head"));
+    let b = d.add_part(PartKind::TextBox, para_of("continuation"));
+    let c = d.add_part(PartKind::TextBox, para_of("tail"));
+    let nested_in_b = d.add_part(PartKind::TextBox, para_of("nested in continuation"));
+    let cyc_a = d.add_part(PartKind::TextBox, para_of("cycle a"));
+    let cyc_b = d.add_part(PartKind::TextBox, para_of("cycle b"));
+    let orphan_head = d.add_part(PartKind::TextBox, para_of("unreached head"));
+    let orphan_tail = d.add_part(PartKind::TextBox, para_of("unreached tail"));
+    let dangling_holder = d.add_part(PartKind::TextBox, para_of("dangling link"));
+
+    d.body.extend(box_para(a, 1));
+    d.body.extend(box_para(cyc_a, 2));
+    d.body.extend(box_para(dangling_holder, 3));
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    d.parts.get_mut(&b).unwrap().body.next = Some(c);
+    d.parts.get_mut(&b).unwrap().blocks.extend(box_para(nested_in_b, 4));
+    d.parts.get_mut(&cyc_a).unwrap().body.next = Some(cyc_b);
+    d.parts.get_mut(&cyc_b).unwrap().body.next = Some(cyc_a);
+    d.parts.get_mut(&orphan_head).unwrap().body.next = Some(orphan_tail);
+    d.parts.get_mut(&dangling_holder).unwrap().body.next = Some(9999);
+
+    assert_eq!(d.prune_text_boxes(), 2);
+    let kept: Vec<u32> = d.parts.keys().copied().collect();
+    assert_eq!(kept, vec![a, b, c, nested_in_b, cyc_a, cyc_b, dangling_holder]);
+    assert_eq!(d.parts[&a].body.next, Some(b));
+    assert_eq!(d.parts[&b].body.next, Some(c));
+    assert_eq!(d.plain_text(StoryRef::Part(b)), "continuation\ncell");
+    assert_eq!(d.plain_text(StoryRef::Part(c)), "tail");
+    assert_eq!(d.parts[&dangling_holder].body.next, None, "dangling link cleared when unreached boxes prune");
+    assert_eq!(d.prune_text_boxes(), 0);
+}
+
+#[test]
+fn prune_text_boxes_preserves_preexisting_dangling_link_when_nothing_pruned() {
+    let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
+    let mut d = Document::from_text("body");
+    let head = d.add_part(PartKind::TextBox, para_of("head"));
+    let tail = d.add_part(PartKind::TextBox, para_of("tail"));
+    let dangling = d.add_part(PartKind::TextBox, para_of("dangling"));
+
+    d.body.extend(box_para(head, 1));
+    d.body.extend(box_para(tail, 2));
+    d.body.extend(box_para(dangling, 3));
+    d.parts.get_mut(&head).unwrap().body.next = Some(tail);
+    d.parts.get_mut(&dangling).unwrap().body.next = Some(9999);
+
+    assert_eq!(d.prune_text_boxes(), 0);
+    let kept: Vec<u32> = d.parts.keys().copied().collect();
+    assert_eq!(kept, vec![head, tail, dangling]);
+    assert_eq!(d.parts[&dangling].body.next, Some(9999), "pre-existing dangling link left alone when no boxes prune");
+    assert_eq!(d.parts[&head].body.next, Some(tail), "valid link untouched");
+}
+
+#[test]
+fn prune_text_boxes_keeps_separator_anchored_boxes_and_chains() {
+    let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
+    let mut d = Document::from_text("body");
+    let sep_box = d.add_part(PartKind::TextBox, para_of("in footnote separator"));
+    let sep_chain = d.add_part(PartKind::TextBox, para_of("chained from separator box"));
+    let notice_box = d.add_part(PartKind::TextBox, para_of("in endnote notice"));
+    let orphan = d.add_part(PartKind::TextBox, para_of("unshown"));
+
+    d.parts.get_mut(&sep_box).unwrap().body.next = Some(sep_chain);
+    let mut sep_p = Paragraph::new();
+    sep_p.insert_object(0, test_shape(Some(sep_box)), &CharProps::default()).unwrap();
+    d.footnote_separators.separator = Some(vec![para_block(sep_p)]);
+
+    let mut notice_p = Paragraph::new();
+    notice_p.insert_object(0, test_shape(Some(notice_box)), &CharProps::default()).unwrap();
+    d.endnote_separators.continuation_notice = Some(vec![para_block(notice_p)]);
+
+    assert_eq!(d.prune_text_boxes(), 1);
+    let kept: Vec<u32> = d.parts.keys().copied().collect();
+    assert_eq!(kept, vec![sep_box, sep_chain, notice_box]);
+    assert!(!d.parts.contains_key(&orphan));
+    assert_eq!(d.parts[&sep_box].body.next, Some(sep_chain));
+    assert_eq!(d.prune_text_boxes(), 0);
+}
+
 /// A text-box shape (`story: Some(id)`) or plain shape (`story: None`) for nested-group tests.
 fn test_shape(story: Option<u32>) -> InlineObject {
     InlineObject::Shape {
@@ -504,9 +587,9 @@ fn prune_text_boxes_keeps_nested_group_boxes_and_drops_unreachable() {
     let orphan = d.add_part(PartKind::TextBox, para_of("unreachable"));
     let orphan_nested = d.add_part(PartKind::TextBox, para_of("inside unreachable"));
 
-    // Live link between two nested-group boxes and a dangling link to an unreachable box.
+    // Live link between two nested-group boxes and a dangling link to a nonexistent part.
     d.parts.get_mut(&depth2).unwrap().body.next = Some(linked_live);
-    d.parts.get_mut(&depth3).unwrap().body.next = Some(orphan);
+    d.parts.get_mut(&depth3).unwrap().body.next = Some(9999);
 
     d.insert_object(&Pos::body(0, 0), nested_group(2, test_shape(Some(depth2))), &CharProps::default()).unwrap();
     d.insert_object(&Pos::body(0, 0), nested_group(3, test_shape(Some(depth3))), &CharProps::default()).unwrap();

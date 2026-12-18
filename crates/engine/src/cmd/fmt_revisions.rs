@@ -292,12 +292,12 @@ pub(crate) fn record_para_props(s: &mut Session, story: StoryRef, path: &Path, b
 }
 
 /// Compare Documents: record how paragraph `new` (the revised version, same text) is formatted
-/// differently from `old` as tracked formatting changes by `author`. Return whether the formatting differs.
+/// differently from `old` as tracked formatting changes by `author`. Returns whether Compare
+/// recorded a new formatting difference (as opposed to only carrying over a pre-existing
+/// base-side record whose visible formatting matches `new`).
 pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions: &mut Vec<Revision>, author: &str, date: &str) -> bool {
     let mut r = Recorder { author: author.to_string(), date: date.to_string(), before: &[], revisions, rid: None };
     r.para(old, new);
-    // Restoring an existing change touches the paragraph without requesting a revision.
-    // A real difference requests one even when it reuses another paragraph's ID.
     r.rid.is_some()
 }
 

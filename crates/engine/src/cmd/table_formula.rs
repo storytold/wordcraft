@@ -11,6 +11,7 @@
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::ops::Range;
 
 use wordcraft_doc::table::{MAX_COLS, MAX_ROWS};
 use wordcraft_doc::{Cell, Document, InlineObject, Path, Pos, StoryRef, Table};
@@ -179,14 +180,81 @@ pub fn split_switch(instr: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// The picture of the `\#` switch in a field's switch text: a quoted one (`"#,##0.00"`) or a
-/// single word.
+/// A table formula's picture is literal text, including backslashes inside quotes.
 fn picture_of(switch: &str) -> Option<String> {
     let rest = switch[switch.find("\\#")? + 2..].trim_start();
     let picture = match rest.strip_prefix('"') {
         Some(quoted) => quoted.split('"').next().unwrap_or_default(),
         None => rest.split_whitespace().next().unwrap_or_default(),
     };
+    bounded_picture(picture)
+}
+
+/// A merge field's picture follows an unquoted `\#` switch, with or without a space before or
+/// after the switch.
+/// Also return the bare argument's byte span so case scanning can skip its literal text.
+pub(super) fn merge_field_picture(instr: &str) -> Option<(String, Option<Range<usize>>)> {
+    if !instr.contains("\\#") {
+        return None;
+    }
+    let mut words = super::references::field_words_with_offsets(instr);
+    let (mut switch, at) = words.find_map(|word| {
+        let at = if word.quoted { None } else { picture_switch_at(&word.text) };
+        at.map(|at| (word, at + 2))
+    })?;
+    let argument = if switch.text.len() > at {
+        switch.text = switch.text.split_off(at);
+        switch.start += at;
+        switch
+    } else {
+        let argument = words.next()?;
+        if !argument.quoted && argument.text.starts_with('\\') {
+            return None;
+        }
+        argument
+    };
+    let picture = if argument.quoted { argument.text.as_str() } else { before_merge_format_switch(&argument.text) };
+    let span = (!argument.quoted).then_some(argument.start..argument.start + picture.len());
+    Some((bounded_picture(picture)?, span))
+}
+
+/// Where the `\#` switch starts in an unquoted word, which may join it to the switch before it
+/// (`\*Upper\#0.00`). Doubled backslashes don't start a switch.
+fn picture_switch_at(word: &str) -> Option<usize> {
+    let mut chars = word.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some((_, '#')) => return Some(at),
+                _ => continue,
+            }
+        }
+    }
+    None
+}
+
+/// A joined general formatting switch ends an unquoted picture. Picture literals in
+/// single quotes and doubled backslashes keep their original text.
+fn before_merge_format_switch(picture: &str) -> &str {
+    let mut chars = picture.char_indices().peekable();
+    let mut quoted = false;
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\'' => quoted = !quoted,
+            '\\' => match chars.peek().map(|&(_, next)| next) {
+                Some('\\') => {
+                    chars.next();
+                }
+                Some('*') if !quoted => return &picture[..at],
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    picture
+}
+
+fn bounded_picture(picture: &str) -> Option<String> {
     let picture: String = picture.chars().take(MAX_PICTURE).collect();
     (!picture.is_empty()).then_some(picture)
 }
@@ -1539,6 +1607,8 @@ mod tests {
         assert_eq!(shown("=A1 \\# \"#,##0.00\""), "1,234.50");
         assert_eq!(shown("=A1"), "1234.50");
         assert_eq!(shown("=A1 \\# 0"), "1235", "a bare picture word");
+        assert_eq!(shown(r"=A1 \#0.0"), "1234.5", "a bare picture attached to its switch");
+        assert_eq!(shown(r#"=A1 \#"0.0""#), "1234.5", "a quoted picture attached to its switch");
         assert_eq!(shown("=A1 \\# \"\""), "1234.50", "an empty picture is none");
     }
 
