@@ -77,4 +77,16 @@ impl BoxBudget {
     pub fn total(&self) -> usize {
         self.total
     }
+
+    /// The boxes counted so far (inside the outermost box, and in all), to take a layout that
+    /// only measures back off the budget with [`BoxBudget::restore_counts`].
+    pub fn counts(&self) -> (usize, usize) {
+        (self.nested, self.total)
+    }
+
+    /// Go back to `counts` ([`BoxBudget::counts`]). The boxes open stay as they are: a layout
+    /// leaves every box it enters.
+    pub fn restore_counts(&mut self, (nested, total): (usize, usize)) {
+        (self.nested, self.total) = (nested, total);
+    }
 }
