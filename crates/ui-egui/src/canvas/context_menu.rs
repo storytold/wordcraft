@@ -225,8 +225,12 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
         item(app, ui, "Reset Picture", "picture.reset", json!({}));
         item(app, ui, "Size and Crop…", "ui.tab", json!({"tab": "Picture Format"}));
         item(app, ui, "Crop", "ui.crop", json!({}));
-        // A picture that shows an embedded object: save the file it holds (#8823).
-        if wordcraft_engine::cmd::objects::embedded_file(&app.session).is_ok() {
+        // A picture that shows an embedded object: open the file it holds in an app the user
+        // picks, where this system has a chooser and the file is a document, or save it (#8823).
+        if let Ok(file) = wordcraft_engine::cmd::objects::embedded_file(&app.session) {
+            if crate::open_with::AVAILABLE && crate::open_with::openable(&file.name, &file.bytes) {
+                item(app, ui, "Open Embedded File With…", "ui.openEmbeddedWith", json!({}));
+            }
             item(app, ui, "Save Embedded File As…", "object.saveEmbedded", json!({}));
         }
     }
