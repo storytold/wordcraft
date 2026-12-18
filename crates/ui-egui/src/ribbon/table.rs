@@ -1,4 +1,4 @@
-use craft::behavior::{ColumnWidth, IconId};
+use craft::behavior::{Codec, ColumnWidth, EditEvent, EditEvents, IconId, Mixed, NumberCodec};
 use craft::keymap::CommandRef;
 use craft::menu::ribbon::{RibbonGroup, RibbonRow};
 use craft::theme::ControlSize;
@@ -9,6 +9,7 @@ use craft::ui::display::Text;
 use craft::ui::layout::{GridFit, empty_cell};
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::menu::MenuItem;
+use craft::ui::runtime::env::{Env, LengthUnits};
 use craft::ui::style::TypeRole;
 use craft::ui::text::NumberField;
 
@@ -113,21 +114,26 @@ pub(super) fn table_design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     });
 }
 
-/// Table Layout › Cell Size: the caret cell's row height and column width. They show the size on the
-/// page (a row without a set height shows the height its text gives it) and editing runs
-/// `table.rowHeight` / `table.columnWidth`; a drag is one undo step.
+/// Table Layout › Cell Size: edit the caret cell's row height and starting grid column width. An
+/// automatic row shows the height its text gives it. A drag is one undo step.
 fn cell_size_boxes(ui: &mut Ui, app: &mut WordApp) {
     let story = app.session.sel.focus.story;
     let Some((tp, r, c)) = app.session.sel.focus.path.cell() else { return };
     let Some(t) = app.session.doc.table(story, &tp) else { return };
     let row = t.rows.get(r).map(|x| x.props.clone()).unwrap_or_default();
-    let stored_w = t.grid.get(t.grid_col(r, c)).copied();
-    let laid = app.session.layout().pages.iter().flat_map(|pg| pg.items.iter()).find_map(|it| match it {
-        wordcraft_layout::Placed::Cell { rect, table, row, cell, story: st, .. } if *table == tp && *row == r && *cell == c && *st == story => {
-            Some(*rect)
-        }
-        _ => None,
-    });
+    let column_w = t.grid.get(t.grid_col(r, c)).copied();
+    let w0 = column_w
+        .or_else(|| {
+            app.session.layout().pages.iter().flat_map(|pg| pg.items.iter()).find_map(|it| match it {
+                wordcraft_layout::Placed::Cell { rect, table, row, cell, story: st, .. }
+                    if *table == tp && *row == r && *cell == c && *st == story =>
+                {
+                    Some(rect.w)
+                }
+                _ => None,
+            })
+        })
+        .unwrap_or(0.0);
     // The row's own height: a vertically merged cell's box spans several rows, so take the
     // shortest box in this row.
     let row_h = app
@@ -142,24 +148,68 @@ fn cell_size_boxes(ui: &mut Ui, app: &mut WordApp) {
         })
         .reduce(f32::min);
     let h0 = row.height.or(row_h).unwrap_or(0.0);
-    let w0 = laid.map(|x| x.w).or(stored_w).unwrap_or(0.0);
     let exact = row.height_rule == wordcraft_doc::props::HeightRule::Exact;
-    let (height_units, width_units) = (crate::options::lengths(app.session.units()), crate::options::lengths(app.session.units()));
-    // As the old ribbon and Layout › Paragraph: a visible label beside each field, two decimals ("0.20").
+    let units = crate::options::lengths(app.session.units());
+    // As the old ribbon and Layout › Paragraph: a visible label beside each field, two decimals ("0.20"). The fields are
+    // as tall as the small buttons, so their rows line up with Distribute Rows and Distribute Columns beside them.
     let caption = |label: &'static str| Text::new(tl!(label)).role(TypeRole::Caption);
+    let edit_field = |ui: &mut Ui, app: &WordApp, label: String, value: f32, units: LengthUnits| -> EditEvents<Option<f64>> {
+        let env_units = Env::of(ui).units();
+        let scale = env_units.length_scale(units).unwrap_or(1.0);
+        let codec = NumberCodec::new(env_units.length_reader(units), 2).fixed();
+        let out = NumberField::length(label, Bind::given(Some(f64::from(value))), units)
+            .range(CELL_SIZE_RANGE)
+            .edit_target((&app.session.sel.anchor, &app.session.sel.focus))
+            .codec(codec.clone())
+            .commit_typed(true)
+            .size(ControlSize::Md)
+            .show(ui);
+        // Re-entering the shown value must preserve the underlying measurement and an Auto row's rule. A typed draft
+        // commits in whatever pass something ends the edit (Enter, Tab, a click or a shortcut elsewhere), so the pass
+        // does not tell. A one-step value is a typed draft unless a step caused it: an arrow or page key, an assistive
+        // technology step or a press on the field's chevrons. A wheel or scrub step arrives as a gesture's commit,
+        // which only the Enter or focus-loss pass can turn back.
+        let field = out.edit.response.rect;
+        let stepped = ui.ctx().input(|i| {
+            i.events.iter().any(|event| match event {
+                egui::Event::Key { key, pressed: true, .. } => {
+                    matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::PageUp | egui::Key::PageDown)
+                }
+                egui::Event::AccessKitActionRequest(request) => {
+                    matches!(request.action, egui::accesskit::Action::Increment | egui::accesskit::Action::Decrement)
+                }
+                _ => false,
+            }) || (i.pointer.primary_down() && i.pointer.interact_pos().is_some_and(|at| field.contains(at)))
+        });
+        let typed = out.edit.submitted || out.edit.text_lost_focus;
+        let unchanged = |before: Option<f64>, after: Option<f64>| {
+            let stored = |v: Option<f64>| v.map(|v| v as f32);
+            let shown = before.map(|v| v * scale);
+            stored(before) == stored(after) || codec.parse(&codec.format(&shown), &shown).is_ok_and(|v| stored(v.map(|v| v / scale)) == stored(after))
+        };
+        out.edit
+            .events
+            .into_iter()
+            .filter_map(|event| match event {
+                EditEvent::Set { before: Mixed::Same(before), after, .. } if !stepped && unchanged(before, after) => None,
+                EditEvent::Commit { id, before: Mixed::Same(before), after, .. } if typed && unchanged(before, after) => {
+                    Some(EditEvent::commit(id, Mixed::Same(before), before))
+                }
+                _ => Some(event),
+            })
+            .collect()
+    };
     Grid::new(&[ColumnWidth::Content; 2]).gap(Gap::Tight).show(ui, |ui, _| {
         caption("Height:").show(ui);
-        let field = NumberField::length(tl!("Height:").to_string(), Bind::given(Some(f64::from(h0))), height_units).range(CELL_SIZE_RANGE);
-        let out = field.fixed_decimals(2).size(ControlSize::Sm).show(ui);
-        apply_edits(app, out.edit.events, |app, v| {
+        let events = edit_field(ui, app, tl!("Height:").to_string(), h0, units);
+        apply_edits(app, events, |app, v| {
             if let Some(h) = v {
                 let _ = app.run("table.rowHeight", json!({"height": h, "rule": if exact { "exact" } else { "atLeast" }}));
             }
         });
         caption("Width:").show(ui);
-        let field = NumberField::length(tl!("Width:").to_string(), Bind::given(Some(f64::from(w0))), width_units).range(CELL_SIZE_RANGE);
-        let out = field.fixed_decimals(2).size(ControlSize::Sm).show(ui);
-        apply_edits(app, out.edit.events, |app, v| {
+        let events = edit_field(ui, app, tl!("Width:").to_string(), w0, units);
+        apply_edits(app, events, |app, v| {
             if let Some(w) = v {
                 let _ = app.run("table.columnWidth", json!({"width": w}));
             }
@@ -184,6 +234,9 @@ pub(super) fn table_layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     ] {
                         MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);
                     }
+                    MenuItem::command(CommandRef::with_params("select.all", json!({"whole": false})))
+                        .label(tl!("Expand Selection").to_string())
+                        .show(ui);
                 },
             );
             ToggleButton::command(CommandRef::new("table.viewGridlines"))

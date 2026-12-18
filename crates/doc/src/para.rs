@@ -18,7 +18,7 @@ mod inline_kinds;
 mod inline_object;
 mod run;
 
-pub use float::{AltText, Anchor, Float, FloatAlign, MAX_ALT_TEXT, Wrap, WrapText, cap_alt};
+pub use float::{AltText, Anchor, Float, FloatAlign, MAX_ALT_TEXT, MAX_SHARE_LEN, RelSize, SizeFrom, Wrap, WrapText, cap_alt};
 pub use inline_kinds::{NoteKind, PTabAlign, PTabBase, RubyAlign, ShapeKind, ruby_offset, ruby_raise};
 pub use inline_object::{CanvasStyle, GroupChild, InlineObject, MAX_GROUP_CHILDREN};
 pub use run::{COLUMN_BREAK, LINE_BREAK, NB_HYPHEN, NBSP, OBJ, PAGE_BREAK, Run, SOFT_HYPHEN, next_rev};
@@ -143,6 +143,27 @@ impl Paragraph {
     /// The byte ranges of the tracked deletions.
     pub fn deleted_ranges(&self) -> Vec<std::ops::Range<usize>> {
         self.run_ranges().filter(|(_, c)| c.del.is_some()).map(|(r, _)| r).collect()
+    }
+    /// The objects not in a tracked deletion: the ones left with every change accepted.
+    pub fn live_objects(&self) -> Vec<&InlineObject> {
+        let dead = self.deleted_ranges();
+        if dead.is_empty() {
+            return self.objects.iter().collect();
+        }
+        let mut k = 0;
+        let mut out = Vec::new();
+        for (i, c) in self.text.char_indices() {
+            if c != OBJ {
+                continue;
+            }
+            if let Some(o) = self.objects.get(k)
+                && !dead.iter().any(|r| r.contains(&i))
+            {
+                out.push(o);
+            }
+            k += 1;
+        }
+        out
     }
     /// [`Self::plain_text`] without the text in the byte ranges `dropped` (in any order, overlapping
     /// or not).
@@ -558,6 +579,44 @@ impl Paragraph {
         self.touch();
     }
 
+    /// Append `text` with pre-segmented `(byte_len, CharProps)` runs, normalizing once.
+    ///
+    /// Drops any `U+FFFC` object markers just like [`Self::insert_text`].
+    pub fn append_text_runs<I>(&mut self, text: &str, runs: I)
+    where
+        I: IntoIterator<Item = (usize, CharProps)>,
+    {
+        if text.is_empty() {
+            return;
+        }
+        if !text.contains(OBJ) {
+            self.text.push_str(text);
+            for (len, props) in runs {
+                if len > 0 {
+                    self.runs.push(Run { len, props });
+                }
+            }
+            self.normalize();
+            self.touch();
+            return;
+        }
+        let mut off = 0usize;
+        for (len, props) in runs {
+            let end = off.saturating_add(len).min(text.len());
+            if let Some(slice) = text.get(off..end) {
+                let clean: std::borrow::Cow<str> =
+                    if slice.contains(OBJ) { slice.chars().filter(|c| *c != OBJ).collect::<String>().into() } else { slice.into() };
+                if !clean.is_empty() {
+                    self.text.push_str(&clean);
+                    self.runs.push(Run { len: clean.len(), props });
+                }
+            }
+            off = end;
+        }
+        self.normalize();
+        self.touch();
+    }
+
     /// Previous caret stop before `off` (0 at start): a grapheme boundary that doesn't split a
     /// complex-script syllable ([`crate::cluster`]).
     pub fn prev_boundary(&self, off: usize) -> usize {
@@ -619,7 +678,8 @@ impl Paragraph {
     /// The word around `off` (double-click): (start, end) without trailing space.
     pub fn word_at(&self, off: usize) -> (usize, usize) {
         let off = self.clamp(off);
-        let is_w = |c: char| crate::bidi::is_word_char(c);
+        // Word's word unit takes a typographic apostrophe (’) like `'`, at either end too (#6517).
+        let is_w = |c: char| crate::bidi::is_word_char(c) || c == '’';
         let mut a = off;
         for (i, c) in self.text.get(..off).unwrap_or("").char_indices().rev() {
             if !is_w(c) {
@@ -850,6 +910,21 @@ mod tests {
         assert_eq!(p.sentence_at(3), (0, 21));
         assert_eq!(p.next_boundary(0), 1);
         assert_eq!(p.prev_boundary(0), 0);
+    }
+
+    #[test]
+    fn word_at_takes_a_typographic_apostrophe_like_a_straight_one() {
+        // Byte offsets: `’` is three bytes. Word: `don’t ` (#6517).
+        let p = Paragraph::with_text("don’t stop", CharProps::default());
+        assert_eq!(p.word_at(1), (0, 8));
+        assert_eq!(p.word_at(2), (0, 8));
+        let p = Paragraph::with_text("the dogs’ bone", CharProps::default());
+        assert_eq!(p.word_at(5), (4, 12));
+        let p = Paragraph::with_text("’tis here", CharProps::default());
+        assert_eq!(p.word_at(3), (0, 7));
+        assert_eq!(p.word_at(4), (0, 7));
+        let p = Paragraph::with_text("well-known", CharProps::default());
+        assert_eq!(p.word_at(1), (0, 4));
     }
 
     proptest::proptest! {
