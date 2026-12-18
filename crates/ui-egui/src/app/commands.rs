@@ -203,6 +203,7 @@ impl WordApp {
     /// Run a command for a script or an agent (control channel, MCP bridge): never asks first.
     /// UI-level commands (`ui.*`) are handled here, the rest by the engine.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        crate::language_packs::before_explicit_retry(self, id, &params);
         self.execute_command(id, params, false)
     }
 
