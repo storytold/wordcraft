@@ -32,7 +32,7 @@ impl WordForm for CleanupLanguageForm {
         "cleanupLanguages"
     }
     fn title(&self) -> Label {
-        "Clean Up Proofing Languages".into()
+        tl!("Clean Up Proofing Languages").into()
     }
     fn buttons(&self) -> FormButtons {
         FormButtons::OkCancel
@@ -45,11 +45,11 @@ impl WordForm for CleanupLanguageForm {
     }
     fn check(&self, _app: &WordApp) -> Result<(), Label> {
         if !valid_tag(&self.keep) {
-            return Err("Enter a valid replacement language tag.".into());
+            return Err(tl!("Enter a valid replacement language tag.").into());
         }
         let mut tags = self.allowed.split(',').map(str::trim).filter(|s| !s.is_empty());
         if tags.any(|tag| !valid_tag(tag)) {
-            return Err("Every allowed language must be a valid tag.".into());
+            return Err(tl!("Every allowed language must be a valid tag.").into());
         }
         Ok(())
     }
@@ -69,7 +69,11 @@ impl WordForm for CleanupLanguageForm {
                         .as_array()
                         .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
                         .unwrap_or_default();
-                    app.status(format!("Changed {count} text runs. Replaced languages: {}", if names.is_empty() { "none" } else { &names }));
+                    let names = if names.is_empty() { tl!("None").to_string() } else { names };
+                    app.status(crate::i18n::fmt(
+                        tl!("Changed {count} text runs. Replaced languages: {languages}"),
+                        &[("count", &count.to_string()), ("languages", &names)],
+                    ));
                 }
             }
             Err(error) => app.status(error.to_owned()),

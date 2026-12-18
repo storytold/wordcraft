@@ -406,7 +406,7 @@ pub(crate) fn language_menu(ui: &mut Ui, app: &mut WordApp) {
     row("review.language", json!({"noProof": !no_proof}), tl!("Do Not Check Spelling or Grammar").to_string()).check(no_proof).show(ui);
     Divider::horizontal().show(ui);
     row("review.language", json!({}), tl!("Set Proofing Language…").to_string()).show(ui);
-    row("review.cleanupLanguages", json!({}), "Clean Up Proofing Languages…".to_string()).show(ui);
+    row("review.cleanupLanguages", json!({}), tl!("Clean Up Proofing Languages…").to_string()).show(ui);
     row("file.options", json!({"pane": "language"}), tl!("Language Preferences…").to_string()).show(ui);
 }
 
