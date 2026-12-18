@@ -603,6 +603,9 @@ impl WordApp {
         // Print Markup is rendered. If the document refuses the draft, keep printing and retain
         // the refusal notice, just as the native command does.
         let refused = crate::panes::flush_comment_drafts(self).err();
+        // Match the ordinary save/export dispatch: pending Markdown Source edits become part of
+        // the document before the PDF is rendered.
+        wordcraft_engine::cmd::md_source::apply(&mut self.session);
         let (bytes, _) = self.session.print_pdf(&settings).map_err(|error| error.to_string())?;
         let request = PickRequest::save("export").file_name(name.to_owned()).save_as(false);
         let ticket = self.host.files().save(request, bytes);

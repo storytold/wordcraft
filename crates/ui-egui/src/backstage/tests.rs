@@ -1100,6 +1100,9 @@ fn web_print_pdf_delivers_selected_sheets_once_without_saving_the_document() {
     app.run("text.insert", json!({"text": "First print page"})).unwrap();
     app.run("insert.pageBreak", json!({})).unwrap();
     app.run("text.insert", json!({"text": "Second print page"})).unwrap();
+    app.session.path = Some("notes.md".into());
+    app.run("view.markdownSource", json!({})).unwrap();
+    app.run("view.markdownSourceText", json!({"text": "Typed in the source pane"})).unwrap();
     // Keep PDF metadata deterministic across the two renderings.
     app.session.doc.core.created = "2020-01-01T00:00:00Z".into();
     let path = app.session.path.clone();
@@ -1109,7 +1112,9 @@ fn web_print_pdf_delivers_selected_sheets_once_without_saving_the_document() {
     app.print.settings.pages = "2".into();
     app.print.settings.copies = 2;
     let settings = app.print.settings.params();
-    let (expected, plan) = app.session.print_pdf(&settings).unwrap();
+    let mut expected_session = app.session.clone();
+    wordcraft_engine::cmd::md_source::apply(&mut expected_session);
+    let (expected, plan) = expected_session.print_pdf(&settings).unwrap();
     assert_eq!(plan.pages, [1, 1]);
     app.print_pdf_dialog();
     let requests = files.requests();
@@ -1117,6 +1122,7 @@ fn web_print_pdf_delivers_selected_sheets_once_without_saving_the_document() {
     assert!(!requests[0].save_as, "the host receives a copy, not a request to rename the open document");
     let name = requests[0].file_name.as_ref().unwrap();
     assert_eq!(files.file(std::path::Path::new(name)).unwrap(), expected);
+    assert!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Typed in the source pane"));
     app.print_pdf_dialog();
     assert_eq!(files.requests().len(), 1, "only one export may be pending");
     app.settle_saves();
