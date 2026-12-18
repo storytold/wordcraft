@@ -31,16 +31,15 @@ const DOCUMENTS: &[&str] =
 fn available_browser_copy_name(session: &wordcraft_engine::Session, stem: &str, extension: &str) -> String {
     let paths = session.open_paths();
     let in_use = |name: &str| {
-        paths
-            .iter()
-            .filter_map(|path| path.file_name().and_then(std::ffi::OsStr::to_str))
-            .any(|open| open.eq_ignore_ascii_case(name))
+        paths.iter().filter_map(|path| path.file_name().and_then(std::ffi::OsStr::to_str)).any(|open| open.eq_ignore_ascii_case(name))
     };
-    let name = format!("{stem}.{extension}");
-    if !in_use(&name) {
-        return name;
+    let mut name = format!("{stem}.{extension}");
+    let mut suffix = 1;
+    while in_use(&name) {
+        name = format!("{stem} ({suffix}).{extension}");
+        suffix += 1;
     }
-    (1..).map(|n| format!("{stem} ({n}).{extension}")).find(|name| !in_use(name)).unwrap()
+    name
 }
 
 /// The file types Open offers, as (label, extensions; `*` is any file): pictures for Insert/Change
