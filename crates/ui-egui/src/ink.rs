@@ -292,7 +292,7 @@ impl CanvasTool for InkCanvasTool<'_> {
                         params["document"] = json!(self.app.session.document_id());
                         params["target"] = g.target_json();
                     }
-                    let _ = self.app.run("draw.actionPenStroke", &params);
+                    let _ = self.app.run("draw.actionPenStroke", params);
                 } else {
                     let _ = self.app.run("draw.stroke", json!({"page": d.page, "points": d.pts, "tool": d.tool.name()}));
                 }
