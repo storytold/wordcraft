@@ -1109,9 +1109,7 @@ fn web_print_pdf_delivers_selected_sheets_once_without_saving_the_document() {
     app.print.settings.pages = "2".into();
     app.print.settings.copies = 2;
     let settings = app.print.settings.params();
-    let mut expected_session = app.session.clone();
-    wordcraft_engine::cmd::md_source::apply(&mut expected_session);
-    let (expected, plan) = expected_session.print_pdf(&settings).unwrap();
+    let (expected, plan) = app.session.print_pdf(&settings).unwrap();
     assert_eq!(plan.pages, [1, 1]);
     app.print_pdf_dialog();
     let requests = files.requests();
@@ -1119,7 +1117,6 @@ fn web_print_pdf_delivers_selected_sheets_once_without_saving_the_document() {
     assert!(!requests[0].save_as, "the host receives a copy, not a request to rename the open document");
     let name = requests[0].file_name.as_ref().unwrap();
     assert_eq!(files.file(std::path::Path::new(name)).unwrap(), expected);
-    assert!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Typed in the source pane"));
     app.print_pdf_dialog();
     assert_eq!(files.requests().len(), 1, "only one export may be pending");
     app.settle_saves();
@@ -1149,16 +1146,15 @@ fn web_print_pdf_applies_pending_markdown_source_before_rendering() {
     let core = app.session.doc.core.clone();
     let rev_before_source_apply = crate::save_state(&app.session);
     let settings = app.print.settings.params();
-    let mut expected_session = app.session.clone();
-    wordcraft_engine::cmd::md_source::apply(&mut expected_session);
-    let (expected, plan) = expected_session.print_pdf(&settings).unwrap();
-    assert_eq!(plan.pages.len(), 1);
+    assert!(!app.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Typed in the source pane"));
 
     app.print_pdf_dialog();
     let request = files.requests().pop().expect("the PDF download was requested");
     let name = request.file_name.as_ref().unwrap();
-    assert_eq!(files.file(std::path::Path::new(name)).unwrap(), expected);
     assert!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Typed in the source pane"));
+    let (expected, plan) = app.session.print_pdf(&settings).unwrap();
+    assert_eq!(plan.pages.len(), 1);
+    assert_eq!(files.file(std::path::Path::new(name)).unwrap(), expected);
     assert_eq!(app.session.path, path, "a PDF copy does not replace the Markdown path");
     assert_eq!(app.session.doc.core, core, "a PDF copy does not change document stamps");
     assert!(app.session.dirty, "the document remains unsaved after exporting a copy");
