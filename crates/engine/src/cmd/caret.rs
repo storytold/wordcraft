@@ -81,8 +81,9 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// Move to the next outline heading in the document body. Headings use the same resolved outline
-/// level as the Navigation pane, including inherited styles and direct paragraph outline levels.
+/// Move to the next outline heading in the document body. From inside a heading, Previous/Next
+/// means the strictly preceding/following heading. Only resolved levels 0–8 qualify, as in the
+/// Navigation pane; non-body locations and document edges are no-ops.
 fn heading(s: &mut Session, next: bool) -> CmdResult {
     let from = &s.sel.focus;
     if from.story != StoryRef::Body {
@@ -751,24 +752,48 @@ mod heading_tests {
     #[test]
     fn heading_navigation_uses_body_outline_levels_without_changing_document() {
         let mut s = Session::new(Document::from_text("Intro\nFirst\nContents\nSecond\nEnd"));
-        for (index, level) in [(1, 0), (2, 1), (3, 8), (4, 9)] {
-            if let Some(para) = s.doc.para_mut(StoryRef::Body, &Path::top(index)) {
-                para.props.outline_level = Some(level);
-            }
+        s.doc.styles.styles.push(wordcraft_doc::styles::Style {
+            id: "CustomSection".into(),
+            name: "Custom Section".into(),
+            based_on: Some("Heading2".into()),
+            ..Default::default()
+        });
+        if let Some(para) = s.doc.para_mut(StoryRef::Body, &Path::top(1)) {
+            para.props.style = Some("CustomSection".into());
         }
         if let Some(para) = s.doc.para_mut(StoryRef::Body, &Path::top(2)) {
             para.props.style = Some("TOC1".into());
         }
+        if let Some(para) = s.doc.para_mut(StoryRef::Body, &Path::top(3)) {
+            para.props.outline_level = Some(8);
+        }
+        if let Some(para) = s.doc.para_mut(StoryRef::Body, &Path::top(4)) {
+            para.props.outline_level = Some(9);
+        }
         let rev = s.rev();
         s.sel = Selection::caret(Pos::body(0, 0));
-        assert!(heading(&mut s, true).is_ok());
+        assert!(s.run("caret.nextHeading", &Value::Null).is_ok());
         assert_eq!(s.sel.focus, Pos::body(1, 0));
-        assert!(heading(&mut s, true).is_ok());
+        assert!(s.run("caret.nextHeading", &Value::Null).is_ok());
         assert_eq!(s.sel.focus, Pos::body(3, 0));
-        assert!(heading(&mut s, true).is_ok());
+        assert!(s.run("caret.nextHeading", &Value::Null).is_ok());
         assert_eq!(s.sel.focus, Pos::body(3, 0), "the final heading is a no-op boundary");
-        assert!(heading(&mut s, false).is_ok());
+        assert!(s.run("caret.previousHeading", &Value::Null).is_ok());
         assert_eq!(s.sel.focus, Pos::body(1, 0));
         assert_eq!(s.rev(), rev, "navigation does not change document bytes or revision");
+    }
+
+    #[test]
+    fn heading_commands_are_assignable_in_qat_and_custom_keyboard() {
+        let mut s = Session::new(Document::new());
+        for (id, key) in [("caret.previousHeading", "Mod+Alt+Shift+J"), ("caret.nextHeading", "Mod+Alt+Shift+K")] {
+            assert!(s.registry.get(id).is_some(), "{id} is in the native command registry");
+            let qat = s.run("tools.customizeRibbon", &serde_json::json!({"qatAdd": id}));
+            assert!(qat.is_ok(), "{id} can be added to QAT");
+            assert!(qat.is_ok_and(|value| value["qat"].as_array().is_some_and(|items| items.contains(&serde_json::json!(id)))));
+            assert!(s.run("tools.customizeKeyboard", &serde_json::json!({"assign": {"command": id, "key": key}})).is_ok());
+            let assignment = s.run("tools.customizeKeyboard", &serde_json::json!({"key": key}));
+            assert!(assignment.is_ok_and(|value| value["assignedTo"] == id), "{key} dispatches {id}");
+        }
     }
 }
