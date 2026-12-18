@@ -1,5 +1,7 @@
 # Where WordCraft falls short of Word
 
+> **Update** · 2026-12-18 · The iPad title bar workaround is limited to standalone WebKit. Confirmation on a device with the packaged build is still pending (#5998).
+
 > **Last updated:** 2026-12-15 · Gap 5 narrowed. Resolving a tracked paragraph break preserves the following mark's pending formatting (#10893). Terminal marks without a following paragraph remain a separate case (#8113).
 
 > **Syllable justification update** · 2026-12-15 · Gap 4 narrowed for justified Balinese, Javanese and Kawi text (#7869). The layout tests cover cluster positions. Visual comparison with native fonts remains open.
@@ -254,6 +256,8 @@ Table rows and cells inside `mc:AlternateContent` use the same selected-branch p
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
 ## Revision history
+
+> 2026-12-18 · The status bar backdrop leaves the full canvas available for taps (#5998).
 
 > 2026-12-15 · Justification can wrap after a syllable and spread spare width across the line when spaces are scarce (#7869).
 
