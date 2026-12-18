@@ -3688,7 +3688,7 @@ fn cleanup_languages_preserves_allowed_tags_and_text_and_refuses_protection() {
 fn cleanup_languages_cleans_parts_channels_and_style_tags() {
     let mut s = multi_story_doc();
     let part = *s.doc.parts.keys().next().unwrap();
-    let p = s.doc.para_mut(StoryRef::Part(part), &vec![0]).unwrap();
+    let p = s.doc.para_mut(StoryRef::Part(part), &wordcraft_doc::Path::top(0)).unwrap();
     p.runs[0].props.lang_bidi = Some("ar-SA".into());
     p.runs[0].props.lang_ea = Some("ja-JP".into());
     use wordcraft_doc::styles::{PartFormat, TablePart};
@@ -3713,7 +3713,7 @@ fn cleanup_languages_cleans_parts_channels_and_style_tags() {
 #[test]
 fn cleanup_languages_preserves_marker_only_props_and_refuses_untracked_default_channels() {
     let mut s = Session::new(Document::from_text("marker"));
-    let p = s.doc.para_mut(StoryRef::Body, &vec![0]).unwrap();
+    let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
     p.text = "\u{fffc}".into();
     let props = wordcraft_doc::CharProps { lang: Some("de-DE".into()), ..Default::default() };
     p.runs = vec![wordcraft_doc::Run { len: p.text.len(), props }];

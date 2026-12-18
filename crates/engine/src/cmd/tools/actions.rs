@@ -125,7 +125,6 @@ pub(super) fn cleanup_languages(s: &mut Session, v: &Value) -> CmdResult {
     {
         return Err(CmdError::Disabled("review.cleanupLanguages: set Track Formatting off before changing conditional table-style languages".into()));
     }
-    let allowed = allowed;
     let mut changed = 0usize;
     let mut languages = std::collections::BTreeSet::new();
     let mut change = |c: &mut CharProps| {
