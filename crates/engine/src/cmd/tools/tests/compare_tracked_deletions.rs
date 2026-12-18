@@ -4079,3 +4079,293 @@ fn compare_terminal_table_deleted_paragraph_preserves_parts_and_nested_cell_inva
     let (_, res_nb_rev) = run_compare_json_docs(&nested_both_norm, &nested_both_dels, "nested-both-rev");
     assert_eq!(res_nb_rev["changes"], 0, "nested cell Expired / table / Expired (rev): {res_nb_rev}");
 }
+
+#[test]
+fn combine_preserves_base_pending_deletions_in_matched_body_paragraph() {
+    // 1. Run-level pending deletion in base vs live revised.
+    let base_run = doc_with_deleted_text("The draft audit timetable was agreed.", "draft ");
+    let rev_run = Document::from_text("The draft audit timetable was agreed.");
+    let (mut combined_run, _) = combine_docs(&base_run, &rev_run, "combine-base-matched-run");
+    assert_all_revision_indices_valid(&combined_run.doc);
+    let out_p0 = combined_run.doc.body[0].as_para().unwrap();
+    let draft_off = out_p0.text.find("draft ").unwrap();
+    assert_eq!(out_p0.props_of_char(draft_off).del, Some(0), "base pending deletion must stay at rev 0");
+    assert!(out_p0.props_of_char(draft_off).ins.is_none());
+    assert_eq!(combined_run.doc.revisions[0].kind, RevisionKind::Delete);
+    assert_eq!(combined_run.doc.revisions[0].author, "Prior Author");
+    assert!(out_p0.props_of_char(0).del.is_none());
+    assert!(out_p0.props_of_char(draft_off + "draft ".len()).del.is_none());
+
+    let listed = combined_run.run("review.changes", &json!({})).unwrap();
+    let entries = listed.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "expected 1 change entry, got {listed}");
+    assert_eq!(entries[0]["kind"], "delete");
+    assert_eq!(entries[0]["text"], "draft ");
+    assert_eq!(entries[0]["author"], "Prior Author");
+
+    let mut step_acc = Session::new(combined_run.doc.clone());
+    step_acc.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    step_acc.run("review.nextChange", &json!({})).unwrap();
+    step_acc.run("review.accept", &json!({})).unwrap();
+    assert_eq!(step_acc.doc.plain_text(StoryRef::Body), "The audit timetable was agreed.");
+
+    let mut step_rej = Session::new(combined_run.doc.clone());
+    step_rej.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    step_rej.run("review.nextChange", &json!({})).unwrap();
+    step_rej.run("review.reject", &json!({})).unwrap();
+    assert_eq!(step_rej.doc.plain_text(StoryRef::Body), "The draft audit timetable was agreed.");
+
+    assert_eq!(accept_all_text(&combined_run.doc, StoryRef::Body), "The audit timetable was agreed.");
+    assert_eq!(reject_all_text(&combined_run.doc, StoryRef::Body), "The draft audit timetable was agreed.");
+
+    // 2. Whole-paragraph pending deletion in base vs live revised.
+    let mut base_whole = Document::from_text("North\nReview deletion\nSouth");
+    base_whole.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let bp1 = base_whole.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    let bp1_len = bp1.len();
+    bp1.format(0, bp1_len, &|c| c.del = Some(0)).unwrap();
+    bp1.mark.del = Some(0);
+    let rev_whole = Document::from_text("North\nReview deletion\nSouth");
+    let (combined_whole, _) = combine_docs(&base_whole, &rev_whole, "combine-base-matched-whole");
+    assert_all_revision_indices_valid(&combined_whole.doc);
+    let out_p1 = combined_whole.doc.body[1].as_para().unwrap();
+    assert!(out_p1.runs.iter().all(|r| r.props.del == Some(0)));
+    assert_eq!(out_p1.mark.del, Some(0));
+    assert_eq!(accept_all_text(&combined_whole.doc, StoryRef::Body), "North\nSouth");
+    assert_eq!(reject_all_text(&combined_whole.doc, StoryRef::Body), "North\nReview deletion\nSouth");
+}
+
+#[test]
+fn combine_preserves_base_pending_deletions_in_paired_footnote_and_adopted_text_box() {
+    // 1. Paired footnote: base footnote carries pending deletion on "draft ".
+    let mut base_fn = session_with_note("Body paragraph.", "Clean draft note.", false).doc;
+    let base_fn_id = base_fn.parts.iter().find(|(_, p)| p.kind == wordcraft_doc::PartKind::Footnote).map(|(&id, _)| id).unwrap();
+    let prior_fn_rev = base_fn.revisions.len() as u32;
+    base_fn.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let fn_p = base_fn.para_mut(StoryRef::Part(base_fn_id), &wordcraft_doc::Path::top(0)).unwrap();
+    let fn_draft = fn_p.text.find("draft ").unwrap();
+    fn_p.format(fn_draft, fn_draft + "draft ".len(), &|c| c.del = Some(prior_fn_rev)).unwrap();
+    let rev_fn = session_with_note("Body paragraph.", "Clean draft note.", false).doc;
+
+    let (combined_fn, _) = combine_docs(&base_fn, &rev_fn, "combine-base-paired-fn");
+    assert_all_revision_indices_valid(&combined_fn.doc);
+    let out_fn_id = combined_fn.doc.parts.iter().find(|(_, p)| p.kind == wordcraft_doc::PartKind::Footnote).map(|(&id, _)| id).unwrap();
+    let out_fn_p = combined_fn.doc.para(StoryRef::Part(out_fn_id), &wordcraft_doc::Path::top(0)).unwrap();
+    let out_fn_draft = out_fn_p.text.find("draft ").unwrap();
+    assert_eq!(out_fn_p.props_of_char(out_fn_draft).del, Some(prior_fn_rev));
+    assert_eq!(combined_fn.doc.revisions[prior_fn_rev as usize].author, "Prior Author");
+    assert_eq!(accept_all_text(&combined_fn.doc, StoryRef::Part(out_fn_id)), " Clean note.");
+    assert_eq!(reject_all_text(&combined_fn.doc, StoryRef::Part(out_fn_id)), " Clean draft note.");
+
+    // 2. Adopted text box: matched anchor paragraph AND edited anchor paragraph (word_diff Tok::Obj).
+    let make_tb_doc = |body_text: &str, tb_text: &str, del_word: Option<&str>| {
+        let mut s = Session::new(Document::from_text(body_text));
+        s.run("insert.textBox", &json!({"text": tb_text})).unwrap();
+        if let Some(word) = del_word {
+            let tb_id = s.doc.parts.iter().find(|(_, p)| p.kind == wordcraft_doc::PartKind::TextBox).map(|(&id, _)| id).unwrap();
+            let rev_id = s.doc.revisions.len() as u32;
+            s.doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+            let p = s.doc.para_mut(StoryRef::Part(tb_id), &wordcraft_doc::Path::top(0)).unwrap();
+            let start = p.text.find(word).unwrap();
+            p.format(start, start + word.len(), &|c| c.del = Some(rev_id)).unwrap();
+        }
+        s.doc
+    };
+    let base_tb = make_tb_doc("Main body.", "Box draft content.", Some("draft "));
+    let prior_tb_rev = 0u32;
+    for (tag, rev_body) in [("combine-base-tb-same", "Main body."), ("combine-base-tb-word-diff", "Updated body.")] {
+        let rev_tb = make_tb_doc(rev_body, "Box draft content.", None);
+        let (combined_tb, _) = combine_docs(&base_tb, &rev_tb, tag);
+        assert_all_revision_indices_valid(&combined_tb.doc);
+        let active_tb_id = combined_tb.doc.body[0].as_para().unwrap().objects.iter().find_map(InlineObject::text_box).unwrap();
+        let tb_p = combined_tb.doc.para(StoryRef::Part(active_tb_id), &wordcraft_doc::Path::top(0)).unwrap();
+        let tb_draft = tb_p.text.find("draft ").unwrap();
+        assert_eq!(tb_p.props_of_char(tb_draft).del, Some(prior_tb_rev), "{tag}: active text box must preserve base del");
+        assert_eq!(combined_tb.doc.revisions[prior_tb_rev as usize].author, "Prior Author");
+        assert_eq!(accept_all_text(&combined_tb.doc, StoryRef::Part(active_tb_id)), "Box content.");
+        assert_eq!(reject_all_text(&combined_tb.doc, StoryRef::Part(active_tb_id)), "Box draft content.");
+    }
+}
+
+#[test]
+fn combine_preserves_base_pending_deletions_in_matched_table_cell() {
+    let make_table_doc = |cell_text: &str, del_word: Option<&str>| {
+        let mut s = Session::new(Document::new());
+        s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+        s.run("text.insert", &json!({"text": cell_text})).unwrap();
+        if let Some(word) = del_word {
+            s.author = "Prior Author".into();
+            s.run("review.trackChanges", &json!({"value": true})).unwrap();
+            s.run("select.text", &json!({"text": word})).unwrap();
+            s.run("text.delete", &json!({})).unwrap();
+        }
+        s.doc
+    };
+    let base_tbl = make_table_doc("Cell draft value", Some("draft "));
+    let rev_tbl = make_table_doc("Cell draft value", None);
+    for formatting in [true, false] {
+        let rev_path = save_temp_docx(&rev_tbl, &format!("combine-base-tbl-{formatting}"));
+        let mut combined_tbl = Session::new(base_tbl.clone());
+        combined_tbl
+            .run("review.combine", &json!({"path": rev_path.to_string_lossy(), "author": "Combine Study", "showIn": "new", "formatting": formatting}))
+            .unwrap();
+        let _ = std::fs::remove_file(&rev_path);
+        assert_all_revision_indices_valid(&combined_tbl.doc);
+        let cell_p = combined_tbl.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks[0].as_para().unwrap();
+        let cell_draft = cell_p.text.find("draft ").unwrap();
+        assert_eq!(cell_p.props_of_char(cell_draft).del, Some(0), "formatting={formatting}: cell del preserved");
+        assert_eq!(combined_tbl.doc.revisions[0].author, "Prior Author");
+        assert_eq!(accept_all_text(&combined_tbl.doc, StoryRef::Body).trim(), "Cell value");
+        assert_eq!(reject_all_text(&combined_tbl.doc, StoryRef::Body).trim(), "Cell draft value");
+    }
+}
+
+#[test]
+fn combine_preserves_base_pending_deletions_across_staggered_runs_and_folded_text() {
+    // 1. Staggered/different run boundaries on matched paragraph.
+    let mut base_stag = Document::from_text("The draft interim audit.");
+    base_stag.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    base_stag.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().format(4, 18, &|c| c.del = Some(0)).unwrap();
+
+    let mut rev_stag = Document::new();
+    let mut rev_p = Paragraph::new();
+    rev_p.insert_text(0, "The dr", &CharProps { bold: Some(true), ..Default::default() }).unwrap();
+    rev_p.insert_text(6, "aft in", &CharProps { italic: Some(true), ..Default::default() }).unwrap();
+    rev_p.insert_text(12, "terim audit.", &CharProps { bold: Some(true), ..Default::default() }).unwrap();
+    rev_stag.body[0] = para_block(rev_p);
+
+    let (combined_stag, _) = combine_docs(&base_stag, &rev_stag, "combine-base-staggered-runs");
+    assert_all_revision_indices_valid(&combined_stag.doc);
+    let out_stag = combined_stag.doc.body[0].as_para().unwrap();
+    assert_eq!(out_stag.props_of_char(0).del, None);
+    assert_eq!(out_stag.props_of_char(0).bold, Some(true));
+    assert_eq!(out_stag.props_of_char(4).del, Some(0));
+    assert_eq!(out_stag.props_of_char(4).bold, Some(true));
+    assert_eq!(out_stag.props_of_char(6).del, Some(0));
+    assert_eq!(out_stag.props_of_char(6).italic, Some(true));
+    assert_eq!(out_stag.props_of_char(12).del, Some(0));
+    assert_eq!(out_stag.props_of_char(12).bold, Some(true));
+    assert_eq!(out_stag.props_of_char(18).del, None);
+    assert_eq!(out_stag.props_of_char(18).bold, Some(true));
+    assert_eq!(accept_all_text(&combined_stag.doc, StoryRef::Body), "The audit.");
+    assert_eq!(combined_stag.doc.body[0].as_para().map(|p| p.props_of_char(0).bold), Some(Some(true)));
+    let mut rej_stag = Session::new(combined_stag.doc.clone());
+    rej_stag.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej_stag.doc.plain_text(StoryRef::Body), "The draft interim audit.");
+    assert_eq!(rej_stag.doc.body[0].as_para().unwrap().props_of_char(0).bold, None);
+
+    // 2. Case/whitespace folding on matched paragraph (`caseChanges: false, whiteSpace: false`).
+    let base_ws = doc_with_deleted_text("THE   DRAFT   AUDIT.", "DRAFT   ");
+    let rev_ws = Document::from_text("the draft audit.");
+    let rev_ws_path = save_temp_docx(&rev_ws, "combine-base-ws-fold");
+    let mut combined_ws = Session::new(base_ws);
+    combined_ws
+        .run(
+            "review.combine",
+            &json!({"path": rev_ws_path.to_string_lossy(), "author": "Combine Study", "showIn": "new", "caseChanges": false, "whiteSpace": false}),
+        )
+        .unwrap();
+    let _ = std::fs::remove_file(&rev_ws_path);
+    assert_all_revision_indices_valid(&combined_ws.doc);
+    assert_eq!(accept_all_text(&combined_ws.doc, StoryRef::Body), "the audit.");
+    assert_eq!(reject_all_text(&combined_ws.doc, StoryRef::Body), "the draft audit.");
+}
+
+#[test]
+fn combine_preserves_base_pending_deletions_through_word_diff() {
+    // 1. word_diff Op::Same single-run: edited paragraph keeps base deletion on unchanged token.
+    let base_wd = doc_with_deleted_text("The draft old timetable.", "draft ");
+    let rev_wd = Document::from_text("The draft new timetable.");
+    let (combined_wd, _) = combine_docs(&base_wd, &rev_wd, "combine-base-wd-single");
+    assert_all_revision_indices_valid(&combined_wd.doc);
+    let wd_p = combined_wd.doc.body[0].as_para().unwrap();
+    let wd_draft = wd_p.text.find("draft ").unwrap();
+    assert_eq!(wd_p.props_of_char(wd_draft).del, Some(0));
+    assert!(wd_p.props_of_char(wd_draft).ins.is_none());
+    assert_eq!(accept_all_text(&combined_wd.doc, StoryRef::Body), "The new timetable.");
+    assert_eq!(reject_all_text(&combined_wd.doc, StoryRef::Body), "The draft old timetable.");
+
+    // 2. word_diff Op::Same emit_same_multi: sub-token deletion in base + added footnote in revised.
+    let base_sub = doc_with_deleted_text("The draft audit.", "draft");
+    let rev_sub = session_with_note("The draft audit.", "Note.", false).doc;
+    let (combined_sub, _) = combine_docs(&base_sub, &rev_sub, "combine-base-wd-subtok");
+    assert_all_revision_indices_valid(&combined_sub.doc);
+    let sub_p = combined_sub.doc.body[0].as_para().unwrap();
+    let sub_draft = sub_p.text.find("draft ").unwrap();
+    assert_eq!(sub_p.props_of_char(sub_draft).del, Some(0));
+    assert!(sub_p.props_of_char(sub_draft + "draft".len()).del.is_none());
+    assert_eq!(accept_all_text(&combined_sub.doc, StoryRef::Body), "The  audit.");
+    assert_eq!(reject_all_text(&combined_sub.doc, StoryRef::Body), "The draft audit.");
+
+    // 3. word_diff matched mark.del: base whole-paragraph deletion + added footnote in revised.
+    let mut base_wm = Document::from_text("North\nReview deletion\nSouth");
+    base_wm.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let bm1 = base_wm.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    let bm1_len = bm1.len();
+    bm1.format(0, bm1_len, &|c| c.del = Some(0)).unwrap();
+    bm1.mark.del = Some(0);
+    let mut rev_wm = Session::new(Document::from_text("North\nReview deletion\nSouth"));
+    let rev_mid_len = rev_wm.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().len();
+    rev_wm.run("caret.set", &json!({"pos": Pos::body(1, rev_mid_len)})).unwrap();
+    rev_wm.run("references.footnote", &json!({"text": "Note."})).unwrap();
+    let (combined_wm, _) = combine_docs(&base_wm, &rev_wm.doc, "combine-base-wd-mark");
+    assert_all_revision_indices_valid(&combined_wm.doc);
+    assert_eq!(combined_wm.doc.body[1].as_para().unwrap().mark.del, Some(0));
+    assert_eq!(accept_all_text(&combined_wm.doc, StoryRef::Body), "North\nSouth");
+    assert_eq!(reject_all_text(&combined_wm.doc, StoryRef::Body), "North\nReview deletion\nSouth");
+
+    // 4. Disjoint replacement guard: deleted base paragraph replaced by unrelated live paragraph.
+    let mut base_disj = Document::from_text("North\nGone\nSouth");
+    base_disj.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let bd1 = base_disj.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    let bd1_len = bd1.len();
+    bd1.format(0, bd1_len, &|c| c.del = Some(0)).unwrap();
+    bd1.mark.del = Some(0);
+    let rev_disj = Document::from_text("North\nBrand new\nSouth");
+    let (combined_disj, _) = combine_docs(&base_disj, &rev_disj, "combine-base-wd-disjoint");
+    assert_all_revision_indices_valid(&combined_disj.doc);
+    assert_eq!(accept_all_text(&combined_disj.doc, StoryRef::Body), "North\nBrand new\nSouth");
+    assert_eq!(reject_all_text(&combined_disj.doc, StoryRef::Body), "North\nGone\nSouth");
+}
+
+#[test]
+fn combine_preserves_overlapping_base_and_revised_pending_deletions() {
+    // 1. Overlapping del on Op::Same paragraph path: base deletes "Alpha Beta ", revised deletes "Beta Gamma ".
+    let base_ov = doc_with_deleted_text("Alpha Beta Gamma Delta", "Alpha Beta ");
+    let mut rev_ov = Document::from_text("Alpha Beta Gamma Delta");
+    rev_ov.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Rev Author", "2026-10-16T10:00:00Z"));
+    let beta_off = "Alpha ".len();
+    rev_ov
+        .para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0))
+        .unwrap()
+        .format(beta_off, beta_off + "Beta Gamma ".len(), &|c| c.del = Some(0))
+        .unwrap();
+
+    let (combined_ov, _) = combine_docs(&base_ov, &rev_ov, "combine-base-overlap-same");
+    assert_all_revision_indices_valid(&combined_ov.doc);
+    let ov_p = combined_ov.doc.body[0].as_para().unwrap();
+    assert_eq!(ov_p.props_of_char(0).del, Some(0));
+    assert_eq!(ov_p.props_of_char(beta_off).del, Some(0));
+    let gamma_off = "Alpha Beta ".len();
+    let gamma_del = ov_p.props_of_char(gamma_off).del.expect("revised-only deletion must survive overlap");
+    assert_ne!(gamma_del, 0);
+    assert_eq!(combined_ov.doc.revisions[gamma_del as usize].kind, RevisionKind::Delete);
+    let delta_off = "Alpha Beta Gamma ".len();
+    assert!(ov_p.props_of_char(delta_off).del.is_none());
+    assert!(ov_p.runs.iter().all(|r| r.props.ins.is_none()));
+    assert_eq!(accept_all_text(&combined_ov.doc, StoryRef::Body), "Delta");
+    assert_eq!(reject_all_text(&combined_ov.doc, StoryRef::Body), "Alpha Beta Gamma Delta");
+
+    // 2. Overlapping del through word_diff -> emit_same_multi ("Delta" -> "Epsilon").
+    let mut rev_ov_wd = Document::from_text("Alpha Beta Gamma Epsilon");
+    rev_ov_wd.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Rev Author", "2026-10-16T10:00:00Z"));
+    rev_ov_wd
+        .para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0))
+        .unwrap()
+        .format(beta_off, beta_off + "Beta Gamma ".len(), &|c| c.del = Some(0))
+        .unwrap();
+    let (combined_ov_wd, _) = combine_docs(&base_ov, &rev_ov_wd, "combine-base-overlap-wd");
+    assert_all_revision_indices_valid(&combined_ov_wd.doc);
+    assert_eq!(accept_all_text(&combined_ov_wd.doc, StoryRef::Body), "Epsilon");
+    assert_eq!(reject_all_text(&combined_ov_wd.doc, StoryRef::Body), "Alpha Beta Gamma Delta");
+}
