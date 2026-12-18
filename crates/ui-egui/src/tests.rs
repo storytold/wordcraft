@@ -1564,6 +1564,32 @@ fn zoomed_out_pages_sit_side_by_side_and_clicks_land_on_them() {
     assert_eq!(caret.page, 3);
 }
 
+/// #9628: an explicit Vertical choice keeps pages stacked as the zoom changes.
+#[test]
+fn vertical_page_movement_keeps_zoomed_out_pages_in_one_column() {
+    let mut a = app();
+    a.run("insert.pageBreak", json!({})).unwrap();
+    a.run("view.zoom", json!({"value": 40})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_eframe(|_| a);
+    h.run_steps(3);
+    assert_eq!(columns(h.state().canvas.laid_page_rects()), 2);
+
+    h.state_mut().run("view.vertical", json!({})).unwrap();
+    for percent in [40, 30] {
+        if percent == 30 {
+            h.state_mut().run("view.zoom", json!({"value": percent})).unwrap();
+        }
+        h.run_steps(3);
+        let rects = h.state().canvas.laid_page_rects();
+        assert_eq!(rects.len(), 2);
+        assert!(rects[1].top() > rects[0].bottom(), "Vertical at {percent}%: {rects:?}");
+    }
+
+    h.state_mut().run("view.sideToSide", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(columns(h.state().canvas.laid_page_rects()), 2);
+}
+
 const UNSAVED: &str = "My unsaved novel chapter";
 
 /// An app whose new document has unsaved typing.
@@ -1724,7 +1750,8 @@ fn cut_and_paste_image_via_platform_events() {
     let ctx = h.ctx.clone();
     h.state_mut().canvas.focus_page(&ctx);
     h.state_mut().run("caret.set", json!({"pos": wordcraft_doc::Pos::body(0, 5)})).unwrap();
-    let data = wordcraft_engine::cmd::insert::base64_encode(&png_bytes([200, 30, 30, 255]));
+    let original_png = png_bytes([200, 30, 30, 255]);
+    let data = wordcraft_engine::cmd::insert::base64_encode(&original_png);
     h.state_mut().run("insert.picture", json!({"data": data})).unwrap();
     h.step();
     assert_eq!(object_count(h.state_mut()), 1);
@@ -1738,15 +1765,24 @@ fn cut_and_paste_image_via_platform_events() {
     assert!(h.state().clipboard_published, "Cut published the picture to the system clipboard");
 
     // Move caret to the second paragraph and paste via PasteImage (what egui-winit sends on Windows for Ctrl+V).
+    // Supply a distinct blue image in the event so the test proves the cut picture came from the internal clipboard.
     h.state_mut().run("caret.docEnd", json!({})).unwrap();
     h.step();
-    let img = std::sync::Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::RED));
+    let img = std::sync::Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::BLUE));
     h.event(egui::Event::PasteImage(img));
     h.step();
     h.step();
     assert_eq!(object_count(h.state_mut()), 1, "PasteImage pasted the cut picture back");
     let end_para = &h.state().session.doc.body[1].as_para().unwrap();
     assert_eq!(end_para.objects.len(), 1, "picture landed in the second paragraph");
+    let wordcraft_doc::InlineObject::Image { media, .. } = &end_para.objects[0] else {
+        panic!("expected pasted inline image, got {:?}", end_para.objects[0]);
+    };
+    assert_eq!(
+        h.state().session.doc.media[media].as_slice(),
+        original_png.as_slice(),
+        "pasted inline picture kept the cut image's bytes instead of the PasteImage event's pixels"
+    );
 
     // Floating picture: select it, Event::Cut + empty Event::Paste (when clipboard holds only non-text formats).
     h.state_mut().run("arrange.wrap", json!({"wrap": "square"})).unwrap();
@@ -1764,7 +1800,13 @@ fn cut_and_paste_image_via_platform_events() {
     h.step();
     h.step();
     assert_eq!(object_count(h.state_mut()), 1, "empty Event::Paste pasted the floating picture back");
-    assert_eq!(h.state().session.doc.body[0].as_para().unwrap().objects.len(), 1, "floating picture landed in the first paragraph");
+    let first_para = h.state().session.doc.body[0].as_para().unwrap();
+    assert_eq!(first_para.objects.len(), 1, "floating picture landed in the first paragraph");
+    let wordcraft_doc::InlineObject::Image { media, float, .. } = &first_para.objects[0] else {
+        panic!("expected pasted floating image, got {:?}", first_para.objects[0]);
+    };
+    assert_eq!(float.wrap, wordcraft_doc::para::Wrap::Square, "floating picture preserved square wrapping");
+    assert_eq!(h.state().session.doc.media[media].as_slice(), original_png.as_slice(), "floating picture kept the cut image's bytes");
 }
 
 /// A fresh scratch folder for one test.

@@ -1,9 +1,27 @@
 use super::doc_state::{MAX_UNDO, Selection, UNDO_LIST_MAX, Undo, next_math_session};
 use super::{Arc, Document, Pos, Session, StoryRef};
+use wordcraft_doc::edit::{Fragment, document_radio_form_ids};
 use wordcraft_doc::para::OBJ;
 use wordcraft_doc::{InlineObject, Paragraph};
 
 impl Session {
+    /// Allocate foreign form identities away from forms that can reappear in this document.
+    /// Clipboard and session building blocks are shared by all open documents. Undo and Redo
+    /// belong to this one.
+    pub(crate) fn remap_pasted_radio_forms(&self, fragment: &mut Fragment) -> wordcraft_doc::Result<()> {
+        let origin = self.document_id();
+        if !fragment.needs_radio_form_remap(origin) {
+            return Ok(());
+        }
+        let documents = std::iter::once(&self.doc).chain(self.history.iter().chain(&self.redo).map(|entry| &entry.doc));
+        let mut used = document_radio_form_ids(documents);
+        let clipboard = self.clipboard.iter().chain(self.clip_history.items().iter().map(|item| &item.fragment));
+        for copied in clipboard.chain(self.building_blocks.values()) {
+            copied.reserve_local_radio_forms(origin, &mut used);
+        }
+        fragment.remap_pasted_radio_forms(origin, used)
+    }
+
     /// Snapshot for undo before a change. Returns whether it took a step: typing that is
     /// already in an open step is not a new one.
     pub fn checkpoint(&mut self, label: &str) -> bool {
@@ -17,6 +35,7 @@ impl Session {
             sel: self.sel.clone(),
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
+            math_bold: self.math.as_ref().and_then(|m| Some((m.at.clone(), m.bold?))),
             column: self.column.clone(),
             edit_before: Some(self.sel.clone()),
             edit_after: None,
@@ -77,6 +96,7 @@ impl Session {
             sel,
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
+            math_bold: self.math.as_ref().and_then(|m| Some((m.at.clone(), m.bold?))),
             column: None,
         }));
         if self.history.len() > MAX_UNDO {
@@ -280,6 +300,7 @@ impl Session {
             sel: std::mem::replace(&mut self.sel, u.sel),
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
+            math_bold: self.swap_math_bold(u.math_bold),
             column: std::mem::replace(&mut self.column, u.column),
             edit_before: u.edit_after,
             edit_after: u.edit_before,
@@ -316,6 +337,7 @@ impl Session {
             sel: std::mem::replace(&mut self.sel, u.sel),
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
+            math_bold: self.swap_math_bold(u.math_bold),
             column: std::mem::replace(&mut self.column, u.column),
             edit_before: u.edit_after,
             edit_after: u.edit_before,
@@ -331,6 +353,15 @@ impl Session {
         self.refresh_math_session();
         self.touch();
         true
+    }
+
+    /// Put back the bold waiting at the math caret from an undo step, returning the one it
+    /// replaces. Outside an equation there is none, and bold waiting in another equation does
+    /// not carry over to the one being edited now.
+    fn swap_math_bold(&mut self, bold: Option<(Pos, bool)>) -> Option<(Pos, bool)> {
+        let m = self.math.as_mut()?;
+        let bold = bold.filter(|(at, _)| *at == m.at).map(|(_, b)| b);
+        Some((m.at.clone(), std::mem::replace(&mut m.bold, bold)?))
     }
 
     /// An equation's editing session cannot ride across Undo/Redo: the equation tree, or the

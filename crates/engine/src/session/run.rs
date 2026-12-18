@@ -9,6 +9,8 @@ struct SuccessContext<'a> {
     spec: &'a CommandSpec,
     before_doc: &'a Option<RunSnapshot>,
     pending_before: &'a Option<Option<CharProps>>,
+    /// Bold waiting at the math caret before the command (`MathEdit::bold`).
+    math_bold_before: Option<bool>,
     document_id_before: u64,
     replaces_document: bool,
     dirty_before: Option<bool>,
@@ -149,14 +151,16 @@ impl Session {
         let forced_tracking = spec.mutates && self.doc.settings.protection.as_deref() == Some("trackedChanges") && !self.doc.settings.track_changes;
         self.doc.settings.track_changes |= forced_tracking;
         self.note_for_macro_and_repeat(id, spec.mutates, params);
+        // Capture the math state and caret before `leave_math_for_command` runs, so a failed
+        // command that leaves an equation puts both (and `math_left`) back as they were.
+        let math_before = self.math.clone();
+        let sel_before_math_leave = self.sel.clone();
+        let math_left_before = self.math_left;
         // Typing, caret movement and selection outside the equation commands leave the equation.
         self.leave_math_for_command(id);
         // The undo stacks are snapshotted whole, not as a length: commands run nested commands,
         // whose checkpoints, undos and redos (and evictions at the limit) must be put back too.
         let ime_epoch_before = spec.mutates.then_some(self.ime_body_epoch);
-        // Commands may leave an equation (a whole-body replacement) even after they fail; put
-        // the editing session back with the document.
-        let math_before = spec.mutates.then(|| self.math.clone());
         // A header or footer edit can take its saved body selection before the protection check.
         let hf_return_before = spec.mutates.then(|| self.hf_return.clone()).flatten();
         let mut before_doc: Option<RunSnapshot> = if spec.mutates {
@@ -175,6 +179,8 @@ impl Session {
         // The formatting waiting at the caret (⌘B with nothing selected): an undo step restores
         // it, so a command that only changes it is an edit.
         let pending_before = spec.mutates.then(|| self.pending.clone());
+        // So is the bold waiting at the math caret.
+        let math_bold_before = self.math.as_ref().and_then(|m| m.bold);
         // Which document is open. A command that replaces the document (a mail merge) opens a
         // new one, with a new undo history: it is not an edit of this document, whatever the
         // new document holds.
@@ -245,6 +251,7 @@ impl Session {
         let ime_caret_before = self.current_ime_caret_state();
         let rev_before = self.rev;
         self.run_depth = self.run_depth.saturating_add(1);
+        let _anchor_command = mutates.then(|| self.suspend_text_box_anchor_reuse_for_command());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match crate::cmd::canvas::member_command(self, id, params) {
             Some(r) => r,
             None => crate::cmd::column::dispatch(self, id, mutates, run, params),
@@ -297,6 +304,7 @@ impl Session {
                 spec,
                 before_doc: &before_doc,
                 pending_before: &pending_before,
+                math_bold_before,
                 document_id_before,
                 replaces_document,
                 dirty_before,
@@ -318,9 +326,6 @@ impl Session {
                 self.prefs.default_language = default_language_before;
                 if let Some(epoch) = ime_epoch_before {
                     self.ime_body_epoch = epoch;
-                }
-                if let Some(math) = math_before {
-                    self.math = math;
                 }
                 if let Some(versions) = versions_before {
                     self.versions = versions;
@@ -348,6 +353,11 @@ impl Session {
                     if pushed {
                         self.join_anchor = false;
                     }
+                }
+                self.math = math_before;
+                self.math_left = math_left_before;
+                if self.math.is_some() {
+                    self.sel = sel_before_math_leave;
                 }
                 // The command failed, so the tracked move it would have dropped is still there:
                 // the paste after it is a move, as it was before the command.
@@ -431,6 +441,7 @@ impl Session {
             spec,
             before_doc,
             pending_before,
+            math_bold_before,
             document_id_before,
             replaces_document,
             dirty_before,
@@ -460,7 +471,10 @@ impl Session {
             // `set_document`, which starts a new history the old one must not overwrite).
             let unchanged = |s: &Session| match (before_doc, pending_before) {
                 (Some((doc, sel, _, _, _, _, column)), Some(pending)) => {
-                    !replaces_document && s.document_id == document_id_before && s.unchanged(doc, sel, column, pending)
+                    !replaces_document
+                        && s.document_id == document_id_before
+                        && s.unchanged(doc, sel, column, pending)
+                        && s.math.as_ref().is_none_or(|m| m.bold == math_bold_before)
                 }
                 _ => false,
             };

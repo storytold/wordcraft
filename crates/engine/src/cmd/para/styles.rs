@@ -438,7 +438,17 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     let chr: Option<CharProps> = v.get("chr").map(|c| deserialize_strict("chr", c)).transpose()?;
     let para: Option<ParaProps> = v.get("para").map(|c| deserialize_strict("para", c)).transpose()?;
     let next = p::str(v, "next").map(str::to_string);
-    let name = p::str(v, "name").map(str::to_string);
+    let name = p::str(v, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    // A new name can't be another style's, nor, for a table style, Normal Table's (as in
+    // `table.modifyStyle`).
+    if let Some(n) = name.as_deref() {
+        if s.doc.styles.name_taken(&id, n) {
+            return Err(CmdError::Failed(format!("a style named `{n}` already exists")));
+        }
+        if s.doc.styles.get(&id).is_some_and(|x| x.kind == StyleKind::Table) {
+            crate::cmd::table_style::check_normal_table_name(s, n, Some(&id))?;
+        }
+    }
     // The space before/after given in points wins over the style's spacing in lines, its own or
     // inherited, unless the lines are given too: as for a paragraph, `w:beforeLines="0"`.
     let cancel = para.as_ref().map(|pp| {
@@ -488,7 +498,7 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(n) = next {
         st.next = Some(n);
     }
-    if let Some(n) = name.filter(|n| !n.trim().is_empty()) {
+    if let Some(n) = name {
         st.name = n;
     }
     if numbering_changed {

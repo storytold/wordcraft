@@ -111,7 +111,7 @@ pub(crate) fn name_picked_face(out: &mut FontPickerOutput, family: &mut String, 
 
 /// The ribbon's and mini toolbar's font box over `family`. Add Font… and Load System Installed
 /// Fonts… run their commands here; the output carries the pick and its hover preview.
-pub fn font_box(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>, family: &mut String) -> FontPickerOutput {
+pub fn font_box(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>, family: Bind<'_, String>) -> FontPickerOutput {
     font_box_sized(ui, app, label, family, None, None)
 }
 
@@ -121,15 +121,15 @@ pub fn font_box_sized(
     ui: &mut Ui,
     app: &mut WordApp,
     label: impl Into<Label>,
-    family: &mut String,
+    family: Bind<'_, String>,
     box_size: Option<egui::Vec2>,
     size: Option<ControlSize>,
 ) -> FontPickerOutput {
-    let warning = app.font_box_warning(family);
+    let warning = family.value().and_then(|family| app.font_box_warning(family));
     let rows = actions();
     let catalog = app.font_catalog();
     // PLAN: assumed `UiState::font_picker: FontPickerSettings`, replacing `recent_fonts` (app-hub).
-    let mut picker = font_picker(label, Bind::bound(family), &catalog, Bind::bound(&mut app.ui.font_picker), &rows, warning.as_deref());
+    let mut picker = font_picker(label, family, &catalog, Bind::bound(&mut app.ui.font_picker), &rows, warning.as_deref());
     if let Some(size) = size {
         picker = picker.size(size);
     }
@@ -140,7 +140,8 @@ pub fn font_box_sized(
         }
         None => picker.show(ui),
     };
-    name_picked_face(&mut out, family, &catalog);
+    // The family binding may be a given value, which cannot be written; the pick carries the named face.
+    name_picked_face(&mut out, &mut String::new(), &catalog);
     if let Some(command) = out.action.and_then(action_command) {
         let _ = app.run(command, json!({}));
     }

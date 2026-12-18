@@ -66,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("references.tableOfFigures", "Insert Table of Figures", "References › Captions", table_of_figures).params(
             r#"{"label"?: "Figure|Table|Equation" or a caption label of your own, "includeLabel"?: bool, "pageNumbers"?: bool, "rightAlign"?: bool, "tabLeader"?: "dot|hyphen|underscore|none"}"#,
         ),
-        CommandSpec::new("references.updateFigures", "Update Table", "References › Captions", |s, _| {
+        CommandSpec::new("references.updateFigures", "Update Generated Lists", "References › Captions", |s, _| {
             update_generated(s)?;
             sel_result(s)
         }),
