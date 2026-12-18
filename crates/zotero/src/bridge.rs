@@ -238,7 +238,8 @@ impl Bridge {
                 // The innermost field holding the caret: the last one starting before it.
                 let hit = list.iter().enumerate().rfind(|(_, f)| f.contains(at)).or_else(|| {
                     if collapsed {
-                        None
+                        // A one-character result has no caret stop inside it: beside it is on it (#11386).
+                        fields::beside_caret(&s.doc, &list, &s.sel.focus).and_then(|k| list.get(k).map(|f| (k, f)))
                     } else {
                         list.iter().enumerate().rfind(|(_, f)| f.content_start() < f.end && from == f.start && (to == f.end || to == f.after()))
                     }

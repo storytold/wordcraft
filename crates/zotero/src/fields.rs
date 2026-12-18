@@ -5,7 +5,7 @@
 //! footnotes and endnotes are listed at their note reference, with the note's number.
 
 use wordcraft_doc::para::{NoteKind, OBJ};
-use wordcraft_doc::{Document, InlineObject, PartKind, Pos, StoryRef};
+use wordcraft_doc::{Document, InlineObject, Paragraph, PartKind, Pos, StoryRef};
 
 /// The stored code prefix.
 pub const PREFIX: &str = "ADDIN ZOTERO_";
@@ -42,6 +42,53 @@ impl ZField {
     pub fn contains(&self, p: &Pos) -> bool {
         p.story == self.start.story && *p >= self.content_start() && *p <= self.end
     }
+    /// The byte range of the result's only visible character, when the result is one character
+    /// in one paragraph (a numeric citation such as `7`), zero-width markers aside. The caret has
+    /// no stop inside such a result, only at its edges (#11386).
+    pub fn lone_character(&self, doc: &Document) -> Option<(usize, usize)> {
+        if self.start.story != self.end.story || self.start.path != self.end.path {
+            return None;
+        }
+        let para = doc.para(self.start.story, &self.start.path)?;
+        let (from, to) = (self.content_start().off, self.end.off);
+        let first = para.text.get(from..to)?.char_indices().map(|(i, _)| from + i).find(|&off| !is_marker(para, off))?;
+        let next = para.next_boundary(first);
+        (next <= to && only_markers(para, next, to)).then_some((first, next))
+    }
+}
+
+/// Whether the character at byte `off` is a zero-width marker (a field, bookmark or comment
+/// boundary), which takes no room and so no caret stop of its own.
+fn is_marker(para: &Paragraph, off: usize) -> bool {
+    para.object_at(off).is_some_and(InlineObject::is_marker)
+}
+
+/// Whether `para.text[from..to]` holds only zero-width markers (true when empty).
+fn only_markers(para: &Paragraph, from: usize, to: usize) -> bool {
+    para.text.get(from..to).is_some_and(|t| t.char_indices().all(|(i, _)| is_marker(para, from + i)))
+}
+
+/// The index in `list` of the field a collapsed caret at `p` is beside: one whose result is a
+/// single visible character ([`ZField::lone_character`]) with only zero-width markers between
+/// it and the caret, its own start or end marker among them. A click on either half of such a
+/// character puts the caret at one of these places, never inside the result, so that is where
+/// the user edits it from (#11386). Between two such fields, the one before the caret wins.
+pub fn beside_caret(doc: &Document, list: &[ZField], p: &Pos) -> Option<usize> {
+    let para = doc.para(p.story, &p.path)?;
+    let mut after_caret = None;
+    for (k, f) in list.iter().enumerate() {
+        if f.start.story != p.story || f.start.path != p.path {
+            continue;
+        }
+        let Some((first, next)) = f.lone_character(doc) else { continue };
+        if next <= p.off && only_markers(para, next, p.off) {
+            return Some(k);
+        }
+        if after_caret.is_none() && p.off <= first && only_markers(para, p.off, first) {
+            after_caret = Some(k);
+        }
+    }
+    after_caret
 }
 
 /// Zotero's code for a stored field code, if it is a Zotero field.

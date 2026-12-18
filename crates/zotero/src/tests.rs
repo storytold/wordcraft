@@ -149,8 +149,71 @@ fn zotero_finds_a_one_character_result_selected_with_its_field_markers() {
     assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), Value::Null);
     z.s.sel = Selection { anchor: field.start.clone(), focus: Pos { off: after.off + 1, ..after.clone() } };
     assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), Value::Null);
+    // A collapsed caret beside the one character is on it (#11386).
     z.s.sel = Selection::caret(after);
-    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), Value::Null);
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), json!([id, CITE, 0]));
+}
+
+/// #11386: a one-character result (a numeric style's `7`) has no caret stop inside it, so a
+/// collapsed caret beside it is on it: where a click on either half of the digit puts it, and
+/// every stop the arrow keys make between the text on either side. A longer citation still needs
+/// the caret inside it, so Add/Edit Citation just after or before one adds a new citation.
+#[test]
+fn zotero_finds_a_one_character_result_beside_a_collapsed_caret() {
+    let mut z = Z::new("ab", 1);
+    z.begin();
+    z.cite(0, r"{\rtf 7}");
+    z.ok("Document_complete", json!([1]));
+    let bytes = wordcraft_docx::write(&z.s.doc).unwrap();
+    let mut z = Z { b: Bridge::new(), s: Session::new(wordcraft_docx::read(&bytes).unwrap()), h: Headless::default() };
+    z.begin();
+    let cited = json!([z.ok("Document_getFields", json!([1, "ReferenceMark"]))[0][0], CITE, 0]);
+    let on = |z: &mut Z, caret: &Pos| {
+        z.s.sel = Selection::caret(caret.clone());
+        z.ok("Document_cursorInField", json!([1, "ReferenceMark"]))
+    };
+
+    // A click on the left or the right half of the digit.
+    let field = z.s.doc.field_ranges(StoryRef::Body)[0].clone();
+    let layout = z.s.layout();
+    let left = layout.caret(&Pos { off: field.start.off + OBJ.len_utf8(), ..field.start.clone() }).unwrap();
+    let right = layout.caret(&field.end).unwrap();
+    assert!(right.x > left.x, "the digit takes room: {} → {}", left.x, right.x);
+    let y = left.top + left.height / 2.0;
+    let clicks: Vec<Pos> = [0.25, 0.75].iter().map(|t| layout.hit(left.page, left.x + (right.x - left.x) * t, y, StoryRef::Body).unwrap()).collect();
+    drop(layout);
+    for caret in &clicks {
+        assert_eq!(on(&mut z, caret), cited, "a click putting the caret at {caret:?}");
+    }
+
+    // Every arrow-key stop from before "a" to after "b": on the citation except at the two ends.
+    let mut stops = vec![Pos::body(0, 0)];
+    z.s.sel = Selection::caret(Pos::body(0, 0));
+    for _ in 0..16 {
+        z.s.run("caret.right", &json!({})).unwrap();
+        let p = z.s.sel.focus.clone();
+        if p.path != Path::top(0) || stops.last() == Some(&p) {
+            break;
+        }
+        stops.push(p);
+    }
+    let (first, rest) = stops.split_first().unwrap();
+    let (last, between) = rest.split_last().unwrap();
+    assert_eq!(on(&mut z, first), Value::Null, "\"a\" is between the caret and the digit");
+    assert_eq!(on(&mut z, last), Value::Null, "\"b\" is between the digit and the caret");
+    for caret in between {
+        assert_eq!(on(&mut z, caret), cited, "an arrow-key stop at {caret:?}");
+    }
+
+    // A longer citation: the caret just after or just before it is not in it.
+    let mut z = Z::new("ab", 1);
+    z.begin();
+    z.cite(0, r"{\rtf (Doe, 2020)}");
+    z.ok("Document_complete", json!([1]));
+    z.begin();
+    let field = z.s.doc.field_ranges(StoryRef::Body)[0].clone();
+    assert_eq!(on(&mut z, &field.end), Value::Null);
+    assert_eq!(on(&mut z, &field.start), Value::Null);
 }
 
 #[test]
