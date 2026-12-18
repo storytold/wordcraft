@@ -86,7 +86,7 @@ fn is_number_inside(c: char) -> bool {
 /// the nearest neighbour on either side that isn't part of the number (digits, spaces,
 /// separators) decides. One pass each way, so long runs of digits and spaces stay linear.
 /// Offsets past `levels` count as left to right.
-pub(super) fn context_digit_dirs(text: &str, levels: &[u8], base: usize) -> Vec<bool> {
+pub fn context_digit_dirs(text: &str, levels: &[u8], base: usize) -> Vec<bool> {
     let odd = |o: usize| levels.get(base.saturating_add(o)).is_some_and(|l| l % 2 == 1);
     let mut out = vec![false; text.len()];
     let mut left_rtl = false;

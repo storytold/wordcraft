@@ -246,9 +246,9 @@ pub struct Session {
     /// Custom keyboard shortcuts (`tools.customizeKeyboard`) over the registry's keys; the front
     /// end saves them too. Read with [`Session::keymap`].
     keymap: craft_keymap::Overrides,
-    /// The Accessibility checker's findings and the `(document_id, rev)` they were made for, so
-    /// the pane reading them every frame runs the checker only after a change.
-    findings: Option<((u64, u64), Vec<Value>)>,
+    /// The Accessibility checker's findings and the `(document_id, rev)` and digit display they
+    /// were made for, so the pane reading them every frame runs the checker only after a change.
+    findings: Option<((u64, u64, wordcraft_layout::NumeralMode), Vec<Value>)>,
     /// Custom ribbon and Quick Access Toolbar (`tools.customizeRibbon`); the front end saves it too.
     pub ribbon: crate::RibbonLayout,
     /// The language new blank documents (and opened plain text) are written in, a BCP 47 tag;
@@ -316,12 +316,15 @@ impl Session {
     }
 
     /// The Accessibility checker's findings for the open document as it is now
-    /// ([`crate::cmd::accessibility::check`]). The checker runs again only when the document
-    /// changed: an edit bumps [`Session::rev`], a replacement changes [`Session::document_id`].
+    /// ([`crate::cmd::accessibility::check_shown`]). The checker runs again only when the document
+    /// changed: an edit bumps [`Session::rev`], a replacement changes [`Session::document_id`]; or
+    /// when digits are shown another way (File › Options › Numeral), which can change the size
+    /// they are drawn at.
     pub fn accessibility_findings(&mut self) -> &[Value] {
-        let stamp = (self.document_id, self.rev);
+        let numeral = self.view.numeral.resolve(crate::locale::system_locale());
+        let stamp = (self.document_id, self.rev, numeral);
         if self.findings.as_ref().is_none_or(|(made_for, _)| *made_for != stamp) {
-            self.findings = Some((stamp, crate::cmd::accessibility::check(&self.doc)));
+            self.findings = Some((stamp, crate::cmd::accessibility::check_shown(&self.doc, numeral)));
         }
         self.findings.as_ref().map_or(&[], |(_, findings)| findings.as_slice())
     }

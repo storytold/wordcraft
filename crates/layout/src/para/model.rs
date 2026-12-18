@@ -14,7 +14,8 @@ pub struct SymbolRun<'a> {
 }
 
 impl<'a> SymbolRun<'a> {
-    pub(super) fn of(family: &'a str, r: &wordcraft_fonts::word::Resolved) -> Option<Self> {
+    /// The run set in `family`, resolved as `r` (installed when `r` is not a substitute).
+    pub fn of(family: &'a str, r: &wordcraft_fonts::word::Resolved) -> Option<Self> {
         wordcraft_doc::symbol_fonts::is_symbol_font(family).then_some(SymbolRun { family, installed: !r.substituted, face: r.face })
     }
 

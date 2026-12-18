@@ -36,7 +36,7 @@ use chars::{MISSING_ROMAN_FONT, lookup_family};
 #[cfg(test)]
 use chars::{MISSING_SANS_FONT, lookup_script_family};
 pub(crate) use chars::{caps_char, push_caps};
-pub use chars::{draws_something, east_asian_substitute_face, is_mark, reported_font_name, substitute_face};
+pub use chars::{context_digit_dirs, draws_something, east_asian_substitute_face, is_mark, reported_font_name, substitute_face};
 #[cfg(test)]
 pub(crate) use chars::{ligature_features, remap_range, thai_run_face};
 pub use grid::{Exclusion, Grid, is_east_asian};

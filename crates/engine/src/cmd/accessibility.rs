@@ -16,16 +16,25 @@ use wordcraft_doc::props::{Rgb, TextColor, VMerge};
 use wordcraft_doc::resolve::ResolvedChar;
 use wordcraft_doc::table::Table;
 use wordcraft_doc::{Block, Document, Paragraph, PartKind, Path, Pos, StoryRef};
-use wordcraft_layout::para::{SymbolRun, draws_something, is_mark};
+use wordcraft_layout::NumeralMode;
+use wordcraft_layout::para::{SymbolRun, bidi_levels, context_digit_dirs, draws_something, is_mark};
 
 /// Most issues reported (a hostile document can't make the report huge).
 const MAX_ISSUES: usize = 500;
 /// This many empty paragraphs in a row look like spacing made with Enter.
 const BLANK_RUN: usize = 3;
 
-/// The checker's findings for `doc`, errors first, then warnings, then tips.
+/// The checker's findings for `doc` shown with Western digits ([`NumeralMode::Arabic`]); see
+/// [`check_shown`].
 pub fn check(doc: &Document) -> Vec<Value> {
-    let mut c = Checker { doc, issues: [Vec::new(), Vec::new(), Vec::new()] };
+    check_shown(doc, NumeralMode::Arabic)
+}
+
+/// The checker's findings for `doc`, errors first, then warnings, then tips, with its digits
+/// shown as `numeral` (File › Options › Numeral, resolved): a digit layout shows as an
+/// Arabic-Indic digit in a run with complex-script text is drawn in the complex-script size.
+pub fn check_shown(doc: &Document, numeral: NumeralMode) -> Vec<Value> {
+    let mut c = Checker { doc, numeral, issues: [Vec::new(), Vec::new(), Vec::new()] };
     c.document_language();
     c.run();
     c.visual_headings();
@@ -36,6 +45,8 @@ pub fn check(doc: &Document) -> Vec<Value> {
 
 struct Checker<'a> {
     doc: &'a Document,
+    /// How layout shows digits (resolved: never `System`).
+    numeral: NumeralMode,
     /// Findings by severity: errors, warnings, tips.
     issues: [Vec<Value>; 3],
 }
@@ -255,8 +266,13 @@ impl Checker<'_> {
             let t = doc.table(story, &tp)?;
             t.rows.get(r).and_then(|row| row.cells.get(c)).and_then(|c| c.props.shading).or(t.props.shading)
         });
+        let numeral = self.numeral;
+        // Numeral › Context shows a digit as Hindi by the bidi levels of the paragraph's text
+        // around it, as layout computes them (`layout_para`).
+        let levels = if numeral == NumeralMode::Context { bidi_levels(&p.text, doc.styles.resolve_para(&p.props).bidi) } else { Vec::new() };
         let mut start = 0usize;
         for r in &p.runs {
+            let run_start = start;
             let text = p.text.get(start..start.saturating_add(r.len)).unwrap_or("");
             start = start.saturating_add(r.len);
             if text.trim().is_empty() || r.props.hidden == Some(true) {
@@ -264,15 +280,18 @@ impl Checker<'_> {
             }
             let rc = doc.styles.resolve_char(p.props.style.as_deref(), &r.props);
             let TextColor::Rgb(fg) = rc.color else { continue };
-            // Text as layout draws it: a symbol font's characters as their symbols. A run that
-            // draws nothing (zero-width spaces, bidi marks) has no colour to read.
+            // Text as layout draws it (`Builder::segment_keys`): a symbol font's characters as
+            // their symbols, digits as the numeral setting shows them. A run that draws nothing
+            // (zero-width spaces, bidi marks) has no colour to read.
             let sym = SymbolRun::of_run(doc, &rc);
-            if !text.chars().any(|c| draws_something(sym.map_or(c, |s| s.show(c)))) {
+            let context = if levels.is_empty() { Vec::new() } else { context_digit_dirs(text, &levels, run_start) };
+            let shown = |i: usize, c: char| numeral.map(sym.map_or(c, |s| s.show(c)), context.get(i).copied().unwrap_or(false));
+            if !text.char_indices().any(|(i, c)| draws_something(shown(i, c))) {
                 continue;
             }
             let bg = rc.highlight.or(rc.shading).or(para_shading).or(cell).unwrap_or(background);
             let ratio = contrast_ratio(fg, bg);
-            let need = if drawn_large(&rc, sym, text) { 3.0 } else { 4.5 };
+            let need = if drawn_large(&rc, text, shown) { 3.0 } else { 4.5 };
             if ratio < need {
                 let kind = if ratio < 3.0 { "warning" } else { "tip" };
                 self.push(json!({"kind": kind, "rule": "contrast", "issue": format!("Text is hard to read: contrast {:.1}:1, {need}:1 needed", ratio), "where": path.0, "pos": at(story, path, 0), "fix": "Use a darker or lighter text colour, or change the shading behind it"}));
@@ -393,21 +412,25 @@ pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
 /// `style`): complex-script characters (Arabic, Hebrew, Indic, Thai, Lao, every character of an
 /// `rtl`/`cs` run) in the complex-script size and bold; superscript and subscript at their smaller
 /// size; lowercase letters, the space and the ideographic space in Small Caps at a further 80%. A
-/// symbol-font run (Wingdings…) is judged by the characters layout draws for it (`sym`, the run's
-/// `para::SymbolRun`), not the codes stored. A mark goes with the character it is typed after,
-/// even one that draws nothing, by layout's rule (`para::is_mark`, bidi class NSM or BN): a spacing
-/// vowel sign such as U+093E is drawn as a character of its own. Characters that draw nothing
-/// (`para::draws_something`: spaces, U+061C, zero-width characters…) have no size to judge. A run
-/// mixing these is judged by its smallest text, which is what is hardest to read.
-fn drawn_large(rc: &ResolvedChar, sym: Option<SymbolRun<'_>>, text: &str) -> bool {
+/// character is judged as layout shows it (`shown`, by byte offset in `text`): a symbol-font run
+/// (Wingdings…) by its symbols (`para::SymbolRun`), digits as the numeral setting shows them. As
+/// in layout, a character is complex script only in a run with complex-script text stored, so a
+/// digit shown in Arabic-Indic form is drawn in the complex-script size beside Arabic text but
+/// not alone. A mark goes with the character it is typed after, even one that draws nothing, by
+/// layout's rule (`para::is_mark`, bidi class NSM or BN): a spacing vowel sign such as U+093E is
+/// drawn as a character of its own. Characters that draw nothing (`para::draws_something`:
+/// spaces, U+061C, zero-width characters…) have no size to judge. A run mixing these is judged
+/// by its smallest text, which is what is hardest to read.
+fn drawn_large(rc: &ResolvedChar, text: &str, shown: impl Fn(usize, char) -> char) -> bool {
     let cs = rc.complex();
+    let any_complex = text.chars().any(|c| rc.uses_complex(c));
     // Complex script and small capitals of the character the marks after it belong to.
     let mut base: Option<(bool, bool)> = None;
-    text.chars().all(|c| {
-        let c = sym.map_or(c, |s| s.show(c));
+    text.char_indices().all(|(i, c)| {
+        let c = shown(i, c);
         let (complex, small) = match base {
             Some(k) if is_mark(c) => k,
-            _ => (rc.uses_complex(c), rc.small_caps && !rc.caps && (c.is_lowercase() || c == ' ' || c == '\u{3000}')),
+            _ => (any_complex && rc.uses_complex(c), rc.small_caps && !rc.caps && (c.is_lowercase() || c == ' ' || c == '\u{3000}')),
         };
         base = Some((complex, small));
         if !draws_something(c) {
@@ -729,6 +752,61 @@ mod tests {
         let draws_the_letter = !r.substituted && r.face.covers('l');
         let expected: Vec<usize> = if draws_the_letter { vec![0] } else { vec![] };
         assert_eq!(contrast_texts(&[("l", sc)]), expected);
+    }
+
+    /// Each way layout shows a symbol font, whatever fonts the machine has: the font's
+    /// resolution is given, as `Builder` gets it from `wordcraft_fonts::word::resolve`, with a
+    /// stand-in face that has the letters. In 20 pt Small Caps, a missing Wingdings draws "l" as
+    /// its symbol (U+26AB, or U+25CF where no face has it) at the full size; a missing Symbol
+    /// draws µ (U+00B5, a lowercase letter) as ∝ (U+221D) at the full size and "l" as λ, a
+    /// lowercase letter, at 16 pt. An installed face that has the letters draws them as stored.
+    #[test]
+    fn contrast_follows_each_symbol_font_path() {
+        let face = wordcraft_fonts::word::resolve(wordcraft_fonts::FALLBACK_FAMILY, false, false).face;
+        assert!(face.covers('l') && face.covers('\u{b5}'), "the stand-in face has the letters");
+        let resolved =
+            |substituted| wordcraft_fonts::word::Resolved { face, synth_bold: false, synth_italic: false, substituted, substituted_core: None };
+        let large = |font: &str, text: &str, substituted: bool| {
+            let props = CharProps { size: Some(20.0), small_caps: Some(true), font: Some(font.into()), ..Default::default() };
+            let rc = Document::new().styles.resolve_char(None, &props);
+            let sym = wordcraft_layout::para::SymbolRun::of(&rc.font, &resolved(substituted));
+            assert!(sym.is_some(), "{font} is a symbol font");
+            super::drawn_large(&rc, text, |_, c| sym.map_or(c, |s| s.show(c)))
+        };
+        assert!(large("Wingdings", "l", true), "missing Wingdings: the symbol, full size");
+        assert!(large("Symbol", "\u{b5}", true), "missing Symbol: ∝, full size");
+        assert!(!large("Symbol", "l", true), "missing Symbol: λ, a small capital");
+        assert!(!large("Wingdings", "l", false), "installed with the letter: a small capital");
+        assert!(!large("Symbol", "\u{b5}", false), "installed with the letter: a small capital");
+    }
+
+    /// Hindi digits (File › Options › Numeral) beside Arabic text are drawn in the complex-script
+    /// size, as the Arabic is: 11 pt text with a 20 pt complex-script size is large there, while
+    /// Western digits stay 11 pt. Numeral › Context shows these digits, after Arabic, as Hindi
+    /// too; digits in a run of their own stay at the run's size.
+    #[test]
+    fn contrast_uses_the_size_digits_are_drawn_at_by_the_numeral_setting() {
+        let mut d = Document::from_text("Intro");
+        d.core.title = "T".into();
+        let cs = grey(CharProps { size: Some(11.0), size_cs: Some(20.0), ..Default::default() });
+        d.body.push(para_block(Paragraph::with_text("\u{628} 12", cs.clone())));
+        d.body.push(para_block(Paragraph::with_text("12", cs)));
+        let reported = |numeral| {
+            let issues = super::check_shown(&d, numeral);
+            let mut w: Vec<u64> = issues.iter().filter(|i| i["rule"] == "contrast").filter_map(|i| i["where"][0].as_u64()).collect();
+            w.sort_unstable();
+            w
+        };
+        use wordcraft_layout::NumeralMode;
+        assert_eq!(reported(NumeralMode::Arabic), [1, 2]);
+        assert_eq!(reported(NumeralMode::Hindi), [2]);
+        assert_eq!(reported(NumeralMode::Context), [2]);
+        // The pane's findings follow the setting.
+        let mut s = Session::new(d);
+        let contrast = |s: &mut Session| s.accessibility_findings().iter().filter(|i| i["rule"] == "contrast").count();
+        assert_eq!(contrast(&mut s), 2);
+        s.run("view.numeral", &json!({"value": "hindi"})).unwrap();
+        assert_eq!(contrast(&mut s), 1);
     }
 
     const PROSE: &str = "The class will read the chapter before the first meeting and bring one question for discussion.";
