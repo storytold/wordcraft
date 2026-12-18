@@ -3054,6 +3054,53 @@ fn the_action_pen_line_through_text_deletes_with_the_pointer() {
     assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "alpha beta gamma\nsecond line", "one undo step");
 }
 
+/// Draw › Pens › Action Pen (#5984): the release position completes the stroke even when the
+/// pointer moves no more after the last drag sample, so a stroke dragged through "alpha" and
+/// let go beyond "beta" crosses both words.
+#[test]
+fn the_action_pen_includes_the_release_position_without_a_final_move() {
+    use egui::{Event, PointerButton};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("document.setText", json!({"text": "alpha beta gamma\nsecond line"})).unwrap();
+    a.run("draw.actionPen", json!({"value": true})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let cells = {
+        let layout = h.state_mut().session.layout();
+        let map = wordcraft_engine::cmd::draw::action_pen::page_text(&h.state().session, &layout, 0);
+        map.rows.first().map(|r| r.cells.iter().map(|c| c.rect).collect::<Vec<_>>()).unwrap_or_default()
+    };
+    assert_eq!(cells.len(), 16, "the first line \"alpha beta gamma\" is laid out");
+    let y = cells[0].y + cells[0].h / 2.0;
+    let (x0, x1) = (cells[0].x - 2.0, cells[9].right() + 2.0);
+    let screen = |h: &mut H, x: f32, y: f32| page_to_screen(h.state_mut(), 0, x, y).expect("on screen");
+    let start = screen(&mut h, x0, y);
+    h.event(Event::PointerMoved(start));
+    h.app_frame();
+    h.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    // One drag sample through "alpha", then release beyond "beta" with no move event there.
+    let mid = screen(&mut h, cells[2].x, y);
+    h.event(Event::PointerMoved(mid));
+    h.app_frame();
+    let end = screen(&mut h, x1, y);
+    h.event(Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), " gamma\nsecond line", "the release point extended the stroke through beta");
+    assert_eq!(body_ink(h.state()), 0, "the gesture commits no ink");
+}
+
 /// Draw › Pens › Action Pen (#5984): a document edit reflowing the page while the stroke is
 /// held invalidates the Action Pen stroke, so release never classifies its points against
 /// the changed text.

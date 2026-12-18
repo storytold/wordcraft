@@ -250,13 +250,27 @@ impl CanvasTool for InkCanvasTool<'_> {
         }
     }
 
-    fn release(&mut self, _pointer: &ToolPointer, _cx: &mut ToolContext<'_>) {
-        if let Some(d) = self.app.canvas.ink.take() {
+    fn release(&mut self, pointer: &ToolPointer, _cx: &mut ToolContext<'_>) {
+        if let Some(mut d) = self.app.canvas.ink.take() {
             // The Action Pen's stroke is classified against the page's text. If the layout or
             // document changed while it was held, its points no longer mean the text they were
             // drawn over: drop the stroke rather than edit the wrong target.
             let stale = d.action && (d.stamp != (self.app.session.document_id(), self.app.session.rev()) || !Arc::ptr_eq(&d.layout, self.layout));
             if !stale {
+                // The pointer was let go at a point the last drag sample may not have reached
+                // (a release without a final move): include it, within the point budget and
+                // without duplicating an endpoint drag already recorded.
+                if let Some(pg) = placed(self.body.pages, d.page) {
+                    let at = page_xy(pg, pointer.pos);
+                    let duplicate = d.pts.last().is_some_and(|[lx, ly]| *lx == at[0] && *ly == at[1]);
+                    if !duplicate {
+                        if d.pts.len() < MAX_POINTS {
+                            d.pts.push(at);
+                        } else if let Some(last) = d.pts.last_mut() {
+                            *last = at;
+                        }
+                    }
+                }
                 // The stroke is classified: a gesture edits the text, anything else stays ink, all
                 // in one command and one undo step.
                 let cmd = if d.action { "draw.actionPenStroke" } else { "draw.stroke" };
