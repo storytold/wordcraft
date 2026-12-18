@@ -70,6 +70,12 @@ impl CellBackground {
         all.extend(picture.map(|p| CellBackground { x, w, in_merge, picture: p.clone() }));
     }
 
+    /// The background `picture` of a cell at `x`, `w` wide, in a row's items.
+    #[cfg(test)]
+    pub(crate) fn new(x: f32, w: f32, picture: wordcraft_doc::props::CellPicture) -> Self {
+        Self { x, w, in_merge: false, picture }
+    }
+
     /// The background of the cell `area` covers, as a clip in a row's items (`in_merge` false) or a merge's.
     fn of<'a>(all: &'a [CellBackground], area: &Rect, in_merge: bool) -> Option<&'a CellBackground> {
         all.iter().find(|b| b.in_merge == in_merge && (b.x - area.x).abs() < 0.01 && (b.w - area.w).abs() < 0.01)
@@ -1889,6 +1895,18 @@ pub fn split_row_keeping_cells(row: &RowLayout, cut: f32) -> Option<(RowLayout, 
     split_row_with(row, cut, true)
 }
 
+/// The indices in `row`'s items of its cells' background pictures: a clip over a cell's area among the cell's own
+/// items, outside its content ([`CellPart::content`]).
+fn background_clips(row: &RowLayout) -> Vec<usize> {
+    let areas: Vec<Rect> =
+        row.items.iter().filter_map(|it| if let Placed::Cell { rect, covered: false, .. } = it { Some(*rect) } else { None }).collect();
+    row.cells
+        .iter()
+        .flat_map(|c| c.items.clone().filter(|i| !c.content.contains(i)))
+        .filter(|&i| matches!(row.items.get(i), Some(Placed::Clip { rect, .. }) if areas.contains(rect)))
+        .collect()
+}
+
 fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLayout, RowLayout)> {
     // Also rejects a NaN cut.
     if !(cut > 0.0 && cut < row.height) {
@@ -1896,11 +1914,10 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     }
     let limit = cut - row.bottom.clamp(0.0, cut);
     let fits = |bottom: f32| bottom <= limit + 0.01;
-    // A cell's background picture (a clip as big as the cell's area): split with the area like
-    // shading, not moved on like a picture in the text.
-    let areas: Vec<Rect> =
-        row.items.iter().filter_map(|it| if let Placed::Cell { rect, covered: false, .. } = it { Some(*rect) } else { None }).collect();
-    let background = |it: &Placed| matches!(it, Placed::Clip { rect, .. } if areas.contains(rect));
+    // A cell's background picture, by its index in the row's items: split with the area like shading, not moved on
+    // like a picture in the text. A clip in the cell's content as big as its area is a drawing canvas.
+    let backgrounds = background_clips(row);
+    let background = |index: usize| backgrounds.contains(&index);
     // Each cell's items: every item of a row is in one of its cells.
     let (mut cells, mut ends, realign) = cells_from_top(row, limit);
     // A nested table's cell is deeper than the row's own.
@@ -1910,8 +1927,8 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     // The top of a cell's text on this page decides which paragraph starts the cell's part of the
     // page. Only text in the flow counts: a floating picture or shape anchored in the cell can sit
     // above it without the text being any less the first.
-    let content_top = |it: &Placed| -> Option<f32> {
-        if background(it) {
+    let content_top = |(index, it): (usize, &Placed)| -> Option<f32> {
+        if background(index) {
             return None;
         }
         if let Some((_, _, _, y)) = text_lines(it) {
@@ -1922,14 +1939,15 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     let splits: Vec<Vec<usize>> = cells
         .iter()
         .zip(&ends)
-        .map(|(items, end)| {
+        .zip(&row.cells)
+        .map(|((items, end), c)| {
             // Where the cell's text ends: the paragraph ending lowest is the cell's last.
             let lowest =
                 items.iter().filter_map(|it| text_lines(it).and_then(|(p, l0, l1, y)| crate::item_bottom(y, p, l0, l1))).fold(f32::MIN, f32::max);
             // The top of what the cell holds on this page: a paragraph there starts the cell's
             // part of the page, so a row that doesn't start below other content has nowhere to
             // move it to (see `line_split`).
-            let cell_top = items.iter().filter_map(&content_top).fold(f32::MAX, f32::min);
+            let cell_top = (c.items.start..).zip(items.iter()).filter_map(&content_top).fold(f32::MAX, f32::min);
             items
                 .iter()
                 .map(|it| {
@@ -1965,9 +1983,11 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     // moves on starts above the cut but runs below it (its space after aside).
     let mut kept_cells = vec![false; cells.len()];
     let mut cut_through = vec![false; cells.len()];
-    for ((((items, splits), m), kept), through) in cells.iter().zip(&splits).zip(&mut moved).zip(&mut kept_cells).zip(&mut cut_through) {
-        for (it, &split) in items.iter().zip(splits) {
-            if background(it) {
+    for (((((items, splits), m), kept), through), c) in
+        cells.iter().zip(&splits).zip(&mut moved).zip(&mut kept_cells).zip(&mut cut_through).zip(&row.cells)
+    {
+        for (index, (it, &split)) in (c.items.start..).zip(items.iter().zip(splits)) {
+            if background(index) {
                 continue;
             }
             let mut runs_over = |top: f32, bottom: f32| *through |= top < limit - 0.01 && bottom > limit + 0.01;
@@ -2050,7 +2070,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             // shows the rest of it, from the cut down. Where the row lays its pictures out by part,
             // each part has the cell's picture laid out over it again.
             if let Placed::Clip { rect, spin, items: pictures } = it
-                && background(it)
+                && background(index)
             {
                 let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
                 let in_part = |r: Rect| picture_in_part(row, rect, pictures, r);
