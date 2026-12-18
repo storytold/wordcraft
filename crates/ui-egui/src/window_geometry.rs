@@ -42,8 +42,11 @@ pub fn fit_on_monitors(outer: egui::Rect, monitors: &[Monitor], per_point: f32) 
     let works: Vec<egui::Rect> = monitors.iter().map(|m| m.work_points_at(per_point)).filter(|w| finite(*w)).collect();
     // Monitors don't overlap in desktop pixels, so the parts they show add up.
     let shown: f32 = works.iter().map(|w| outer.intersect(*w)).filter(|r| r.is_positive()).map(|r| r.area()).sum();
-    // Within half a point along the frame's edges is all of it, whatever the rounding.
-    if works.is_empty() || shown >= outer.area() - 0.5 * (outer.width() + outer.height()) {
+    // Within half a point along the frame's edges is all of it, whatever the rounding; but never
+    // more than half of it, so a window of a point or two that is wholly off every work area
+    // still comes back (the review of #11146).
+    let slack = (0.5 * (outer.width() + outer.height())).min(0.5 * outer.area());
+    if works.is_empty() || shown >= outer.area() - slack {
         return None;
     }
     let window_px = egui::Rect::from_min_max(outer.min * per_point, outer.max * per_point);
@@ -65,6 +68,39 @@ pub fn work_areas() -> Vec<Monitor> {
         Some(displays.into_iter().map(|(_, name, pos, size)| Monitor::new(MonitorKey::new(name, size), pos, size, 1.0)).collect())
     });
     listing.monitors()
+}
+
+/// Tries before the main window's fit at start gives up on a monitor listing that lists none.
+const START_FIT_TRIES: u8 = 10;
+
+/// The main window's one fit at start (#11062). It ends after the first try when no monitor
+/// listing is configured, so platforms without one read nothing again; once a try finds a monitor;
+/// or after [`START_FIT_TRIES`] tries a configured listing answered with none (a display that
+/// changed while it was listed), so an empty first listing doesn't leave the window unfitted.
+#[derive(Debug, Default)]
+pub(crate) struct StartFit {
+    tries: u8,
+    done: bool,
+}
+
+impl StartFit {
+    /// Whether the fit is still to be tried.
+    pub(crate) fn pending(&self) -> bool {
+        !self.done
+    }
+
+    /// Ends the fit without a try: the window is not one to fit.
+    pub(crate) fn skip(&mut self) {
+        self.done = true;
+    }
+
+    /// Records a try that found `found` monitors, with `listing` whether a monitor listing is
+    /// configured that a later try could read again. True while it goes on.
+    pub(crate) fn tried(&mut self, found: usize, listing: bool) -> bool {
+        self.tries = self.tries.saturating_add(1);
+        self.done = found > 0 || !listing || self.tries >= START_FIT_TRIES;
+        !self.done
+    }
 }
 
 /// `outer` shrunk to `work` where it is larger, then moved the least that puts it wholly inside;
@@ -144,6 +180,45 @@ mod tests {
         let low = across.translate(vec2(100.0, 200.0));
         let fitted = fit_on_monitors(low, &pair, 1.0).expect("under the taskbar");
         assert!(pair[1].work_points_at(1.0).contains_rect(fitted), "{fitted:?}");
+    }
+
+    /// The review of #11146: the rounding allowance doesn't count a window of a point or so that
+    /// is wholly off the work areas as shown; one on them still stays put.
+    #[test]
+    fn a_tiny_window_off_screen_comes_back() {
+        let screen = [monitor([0, 0], [1920, 1080], 1.0)];
+        let work = screen[0].work_points_at(1.0);
+        for side in [1.0, 2.0] {
+            let off = Rect::from_min_size(pos2(3000.0, 0.0), vec2(side, side));
+            let back = fit_on_monitors(off, &screen, 1.0).expect("wholly off screen");
+            assert!(work.contains_rect(back), "{back:?}");
+            let on = Rect::from_min_size(pos2(100.0, 100.0), vec2(side, side));
+            assert_eq!(fit_on_monitors(on, &screen, 1.0), None);
+        }
+    }
+
+    /// The review of #11146: an empty first monitor listing doesn't end the fit at start; a
+    /// listing that stays empty ends it after a few tries, and no listing ends it at once.
+    #[test]
+    fn the_start_fit_waits_a_little_for_a_monitor_listing() {
+        let mut fit = StartFit::default();
+        assert!(fit.tried(0, true) && fit.pending(), "an empty first listing is read again");
+        assert!(!fit.tried(1, true) && !fit.pending(), "a listed monitor ends it");
+
+        let mut fit = StartFit::default();
+        let mut tries = 0;
+        while fit.pending() {
+            fit.tried(0, true);
+            tries += 1;
+            assert!(tries <= 100, "a listing that stays empty never ends the fit");
+        }
+        assert!(tries > 1, "{tries}");
+
+        let mut fit = StartFit::default();
+        assert!(!fit.tried(0, false) && !fit.pending(), "with no listing one try ends it");
+        let mut fit = StartFit::default();
+        fit.skip();
+        assert!(!fit.pending());
     }
 
     #[test]

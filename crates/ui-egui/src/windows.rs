@@ -41,7 +41,7 @@ use serde_json::{Value, json};
 use wordcraft_engine::WindowView;
 use wordcraft_engine::cmd::view::OtherWindow;
 
-use crate::window_geometry::{MIN_SIZE, fit_on_monitors};
+use crate::window_geometry::{MIN_SIZE, StartFit, fit_on_monitors};
 use crate::{WordApp, documents, window_ui::WindowUi};
 
 pub(crate) mod arrange;
@@ -120,8 +120,8 @@ pub struct Windows {
     /// root entry must not jump to the saved place.
     // lean: once it closes no window saves its place; hand the key over (save-only) if users miss it.
     main_window: Option<WindowId>,
-    /// The main window has been fitted onto its monitor's work area, once, at start (#11062).
-    main_fitted: bool,
+    /// Fitting the main window onto its monitor's work area, once, at start (#11062).
+    main_fit: StartFit,
     /// Documents whose window could not open: they get no new window, or every frame would retry.
     failed_open: Vec<u64>,
 }
@@ -139,7 +139,7 @@ impl Windows {
             arranged: arrange::State::default(),
             root_focused: false,
             main_window: None,
-            main_fitted: false,
+            main_fit: StartFit::default(),
             failed_open: Vec::new(),
         }
     }
@@ -696,15 +696,15 @@ impl WordApp {
     /// the monitor's size but not where it is, and a guess moves fully visible windows on a desktop
     /// of several monitors. macOS keeps new windows on screen itself.
     fn fit_main_window(&mut self, ctx: &egui::Context, id: WindowId) {
-        if self.windows.main_fitted || cfg!(target_os = "macos") {
+        if !self.windows.main_fit.pending() || cfg!(target_os = "macos") {
             return;
         }
         let Some(viewport) = self.windows.viewport_of(ctx, id) else { return };
         let host = WindowHost::of(ctx);
         let Some(facts) = host.facts(viewport) else { return };
         let (Some(outer), Some(scale)) = (facts.outer, facts.scale) else { return };
-        self.windows.main_fitted = true;
         if facts.state != WindowState::Normal {
+            self.windows.main_fit.skip();
             return;
         }
         let listed = host.monitors();
@@ -712,6 +712,10 @@ impl WordApp {
             Some(list) if listed.is_empty() => list(),
             _ => listed,
         };
+        // A listing that came back empty is read again a few frames later.
+        if self.windows.main_fit.tried(monitors.len(), self.services.list_monitors.is_some()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         // The window's points are desktop pixels over its scale and the interface zoom.
         if let Some(fitted) = fit_on_monitors(outer, &monitors, scale * ctx.zoom_factor()) {
             host.set_outer(viewport, fitted);
