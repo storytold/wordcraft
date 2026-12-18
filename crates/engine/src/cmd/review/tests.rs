@@ -1017,7 +1017,7 @@ fn tracked_font_groups_matching_paragraph_marks_in_the_list_and_balloons() {
         assert_eq!(change["text"], s.doc.para(StoryRef::Body, path).unwrap().text);
     }
     let balloons = super::format_changes(&s);
-    assert_eq!(balloons.into_iter().map(|(pos, _, _)| pos.path).collect::<Vec<_>>(), paths);
+    assert_eq!(balloons.into_iter().map(|balloon| balloon.0.path).collect::<Vec<_>>(), paths);
 }
 
 /// A navigated change owns the mark's matching formatting, but not a tracked deletion of the break.
