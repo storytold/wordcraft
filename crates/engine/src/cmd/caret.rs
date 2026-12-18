@@ -51,6 +51,8 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure(),
         CommandSpec::new("caret.pageUp", "Page Up", "Navigation", |s, v| page(s, v, -1)).key("PageUp").params(EXTEND).pure(),
         CommandSpec::new("caret.pageDown", "Page Down", "Navigation", |s, v| page(s, v, 1)).key("PageDown").params(EXTEND).pure(),
+        CommandSpec::new("caret.previousHeading", "Previous Heading", "Navigation", |s, _| heading(s, false)).pure(),
+        CommandSpec::new("caret.nextHeading", "Next Heading", "Navigation", |s, _| heading(s, true)).pure(),
         CommandSpec::new("caret.set", "Set Caret", "Navigation", set)
             .params(r#"{"pos": Pos, "extend"?: bool} | {"page": n, "x": pt, "y": pt}"#)
             .pure(),
@@ -77,6 +79,32 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"end"?: bool (default false: collapse to the start; true: to the end)}"#)
         .pure(),
     ]
+}
+
+/// Move to the next outline heading in the document body. Headings use the same resolved outline
+/// level as the Navigation pane, including inherited styles and direct paragraph outline levels.
+fn heading(s: &mut Session, next: bool) -> CmdResult {
+    let from = &s.sel.focus;
+    if from.story != StoryRef::Body {
+        return sel_result(s);
+    }
+    let headings: Vec<Pos> = s
+        .doc
+        .para_paths(StoryRef::Body)
+        .into_iter()
+        .filter_map(|path| {
+            let para = s.doc.para(StoryRef::Body, &path)?;
+            let props = s.doc.styles.resolve_para(&para.props);
+            (props.outline_level.is_some_and(|level| level < 9) && !props.style.starts_with("TOC") && !para.plain_text().trim().is_empty())
+                .then(|| Pos::new(StoryRef::Body, path, 0))
+        })
+        .collect();
+    let to = if next { headings.into_iter().find(|pos| pos > from) } else { headings.into_iter().rev().find(|pos| pos < from) };
+    s.goal_x = None;
+    if let Some(to) = to {
+        apply(s, to, false);
+    }
+    sel_result(s)
 }
 
 fn extend(v: &Value) -> bool {
@@ -713,4 +741,34 @@ fn select_text(s: &mut Session, v: &Value) -> CmdResult {
     }
     let _ = StoryRef::Body;
     Err(CmdError::Failed(format!("`{needle}` not found")))
+}
+
+#[cfg(test)]
+mod heading_tests {
+    use super::*;
+    use wordcraft_doc::Document;
+
+    #[test]
+    fn heading_navigation_uses_body_outline_levels_without_changing_document() {
+        let mut s = Session::new(Document::from_text("Intro\nFirst\nContents\nSecond\nEnd"));
+        for (index, level) in [(1, 0), (2, 1), (3, 8), (4, 9)] {
+            if let Some(para) = s.doc.para_mut(StoryRef::Body, &Path::top(index)) {
+                para.props.outline_level = Some(level);
+            }
+        }
+        if let Some(para) = s.doc.para_mut(StoryRef::Body, &Path::top(2)) {
+            para.props.style = Some("TOC1".into());
+        }
+        let rev = s.rev();
+        s.sel = Selection::caret(Pos::body(0, 0));
+        assert!(heading(&mut s, true).is_ok());
+        assert_eq!(s.sel.focus, Pos::body(1, 0));
+        assert!(heading(&mut s, true).is_ok());
+        assert_eq!(s.sel.focus, Pos::body(3, 0));
+        assert!(heading(&mut s, true).is_ok());
+        assert_eq!(s.sel.focus, Pos::body(3, 0), "the final heading is a no-op boundary");
+        assert!(heading(&mut s, false).is_ok());
+        assert_eq!(s.sel.focus, Pos::body(1, 0));
+        assert_eq!(s.rev(), rev, "navigation does not change document bytes or revision");
+    }
 }
