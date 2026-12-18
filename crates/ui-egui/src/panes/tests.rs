@@ -232,6 +232,7 @@ fn page_thumbnails_are_kept_near_the_view_and_dropped_when_the_tab_closes() {
     h.state_mut().ui.nav_tab = "headings".into();
     h.run_steps(3);
     assert_eq!(crate::canvas::page_thumbs::held(&h.ctx), 0, "the Headings tab drops them");
+    assert!(h.state().canvas.thumb_keys.layout.is_none(), "and the layout their fingerprints were taken from");
 
     h.state_mut().ui.nav_tab = "pages".into();
     h.run_steps(6);
@@ -239,6 +240,44 @@ fn page_thumbnails_are_kept_near_the_view_and_dropped_when_the_tab_closes() {
     h.state_mut().run("view.navigationPane", serde_json::json!({"value": false})).unwrap();
     h.run_steps(3);
     assert_eq!(crate::canvas::page_thumbs::held(&h.ctx), 0, "closing the pane drops them");
+}
+
+/// Switching to a document whose Navigation pane is closed drops the old document's page pictures.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn page_thumbnails_are_dropped_when_another_document_without_the_pane_is_shown() {
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+    // As in the browser: the new document takes the window over.
+    app.windows.single();
+    app.run("view.navigationPane", serde_json::json!({"value": true})).unwrap();
+    app.ui.nav_tab = "pages".into();
+    let mut h = pane_harness(app);
+    h.run_steps(6);
+    assert!(crate::canvas::page_thumbs::held(&h.ctx) > 0);
+
+    let first = h.state().session.document_id();
+    h.state_mut().run("file.new", serde_json::json!({})).unwrap();
+    h.state_mut().run("view.navigationPane", serde_json::json!({"value": false})).unwrap();
+    assert_ne!(h.state().session.document_id(), first);
+    h.run_steps(3);
+    assert_eq!(crate::canvas::page_thumbs::held(&h.ctx), 0, "the old document's pictures are dropped");
+}
+
+/// A page's picture is not reused for another document's page, even one with the same content and view.
+#[test]
+fn page_thumbnail_revisions_differ_between_documents() {
+    use craft::ui::primitives::{ThumbRequest, ThumbSource};
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+    let layout = app.session.layout();
+    let revision = |app: &mut crate::WordApp| {
+        let source = crate::canvas::page_thumbs::PageThumbs::new(app, layout.clone());
+        source.revision(&0, &ThumbRequest::for_cell(100.0, 1.0))
+    };
+    let first = revision(&mut app);
+    assert!(first == revision(&mut app), "the same document keeps its pictures");
+    let same = app.session.doc.clone();
+    app.session.set_document(same);
+    assert!(first != revision(&mut app), "another document's page is drawn again");
 }
 
 fn pane_harness(app: crate::WordApp) -> egui_kittest::Harness<'static, crate::WordApp> {

@@ -50,8 +50,10 @@ pub(crate) struct PageThumbs<'a> {
     layout: Arc<DocLayout>,
     /// The pages' content fingerprints, kept from pass to pass in [`crate::canvas::CanvasState`].
     keys: RefCell<PageKeys>,
-    /// Everything outside the layout that changes how a page looks ([`view_key`]).
-    view: u64,
+    /// The open document ([`wordcraft_engine::Session::document_id`]) and everything outside the layout that changes
+    /// how a page looks ([`view_key`]). The store is keyed by page index alone, and two documents' pages can have the
+    /// same fingerprint and view but another page background picture.
+    view: (u64, u64),
     options: wordcraft_render::RenderOptions,
 }
 
@@ -60,7 +62,13 @@ impl<'a> PageThumbs<'a> {
     /// [`finish`](Self::finish).
     pub(crate) fn new(app: &'a mut WordApp, layout: Arc<DocLayout>) -> Self {
         let keys = RefCell::new(std::mem::take(&mut app.canvas.thumb_keys));
-        PageThumbs { view: view_key(app, false, None), options: page_render_options(app, false), doc: &app.session.doc, layout, keys }
+        PageThumbs {
+            view: (app.session.document_id(), view_key(app, false, None)),
+            options: page_render_options(app, false),
+            doc: &app.session.doc,
+            layout,
+            keys,
+        }
     }
 
     /// The fingerprints, for the next pass.
@@ -70,7 +78,7 @@ impl<'a> PageThumbs<'a> {
 }
 
 impl ThumbSource<usize> for PageThumbs<'_> {
-    /// A page's picture changes with its content and the view, not with the caret or the size asked.
+    /// A page's picture changes with its document, its content and the view, not with the caret or the size asked.
     fn revision(&self, page: &usize, _request: &ThumbRequest) -> Revision {
         Revision::of(&(self.view, self.keys.borrow_mut().content(&self.layout, *page)))
     }

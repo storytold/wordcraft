@@ -93,7 +93,7 @@ pub(super) fn page_content_key(page: &Page) -> u64 {
 #[derive(Default)]
 pub(crate) struct PageKeys {
     /// The layout these are for; held so its address can't be reused by another one.
-    pub(super) layout: Option<std::sync::Arc<DocLayout>>,
+    pub(crate) layout: Option<std::sync::Arc<DocLayout>>,
     keys: Vec<Option<u64>>,
     /// Pages fingerprinted since the layout last changed.
     pub(crate) hashed: usize,

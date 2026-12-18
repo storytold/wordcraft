@@ -348,6 +348,8 @@ impl CanvasState {
             comments: old.comments,
             comment_draft_id: old.comment_draft_id,
             ime_reset,
+            // The old document's thumbnails are in the context's store: still to drop if the new one shows no Pages tab.
+            page_thumbs_held: old.page_thumbs_held || old.page_thumbs_shown,
             ..CanvasState::default()
         };
     }
@@ -874,6 +876,8 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
         app.canvas.page_thumbs_held = true;
     } else if std::mem::take(&mut app.canvas.page_thumbs_held) {
         page_thumbs::clear(ui.ctx());
+        // The fingerprints hold their layout.
+        app.canvas.thumb_keys = PageKeys::default();
     }
     let full = ui.available_rect_before_wrap();
     let Some(metrics) = reading_metrics::read(ui) else { return };
