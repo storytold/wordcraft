@@ -1411,6 +1411,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             let end = (c.vmerge != VMerge::Continue && c.turned.is_none()).then_some(c.end + dy);
             let mut cell_items = c.items;
             let mut turned_meta = None;
+            let turn = c.turned.as_ref().map(|tn| tn.turn);
             if let Some(tn) = c.turned {
                 dy = 0.0;
                 let m = c.margins;
@@ -1532,7 +1533,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             // of a split row or a shortened merge.
             let own = t.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref());
             let picture = kept_picture(own, merge_picture.get(&c.g).copied(), c.vmerge == VMerge::Continue);
-            let pictures = with_own_picture(c.pictures, path, (ri, ci), picture);
+            let pictures = with_own_picture(c.pictures, turn, path, (ri, ci), picture);
             parts.push(CellPart { top, items: first..items.len(), content, end, align, pictures });
         }
         if row_has_merge && !row_merges.is_empty() {
@@ -1741,8 +1742,8 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 && background(it)
             {
                 let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
-                let part =
-                    |r: Rect| Placed::Clip { rect: r, spin: *spin, items: fragment_background(clip_picture(row, c, rect), pictures, *rect, r) };
+                let picture = clip_picture(row, index);
+                let part = |r: Rect| Placed::Clip { rect: r, spin: *spin, items: fragment_background(picture, pictures, *rect, r) };
                 a.extend(above.map(part));
                 b.extend(below.map(part));
                 continue;
@@ -1891,41 +1892,74 @@ fn at_y(items: &[Placed], y: f32) -> Vec<Placed> {
         .collect()
 }
 
-/// The background pictures a cell part keeps, by the table path, row and cell of the area each covers: those of the
-/// cells of tables nested in the cell, and the cell's own (a merge's for a cell it covers).
-pub(crate) type CellPictures = Vec<(wordcraft_doc::Path, usize, usize, std::sync::Arc<wordcraft_doc::props::CellPicture>)>;
+/// The background picture of a cell area ([`Placed::Cell`]) kept to lay it out again (see [`CellPart::pictures`]).
+#[derive(Clone, Debug)]
+pub(crate) struct AreaPicture {
+    /// The table path, row and cell of the area.
+    pub(crate) table: wordcraft_doc::Path,
+    pub(crate) row: usize,
+    pub(crate) cell: usize,
+    pub(crate) picture: std::sync::Arc<wordcraft_doc::props::CellPicture>,
+    /// The text directions of the turned cells holding its table, innermost first: the background was laid out in
+    /// the table's frame and turned by each onto the page (see [`Placed::turn`]).
+    pub(crate) turns: Vec<TextDirection>,
+}
 
-/// `nested` with the picture of the cell `ri`, `ci` of the table at `path`, if it has one.
+/// The background pictures a cell part keeps: those of the cells of tables nested in the cell, and the cell's own (a
+/// merge's for a cell it covers).
+pub(crate) type CellPictures = Vec<AreaPicture>;
+
+/// `nested` (turned with the cell's text when `turn` is) with the picture of the cell `ri`, `ci` of the table at
+/// `path`, if it has one.
 fn with_own_picture(
     mut nested: CellPictures,
+    turn: Option<TextDirection>,
     path: &[u32],
     (ri, ci): (usize, usize),
     picture: Option<std::sync::Arc<wordcraft_doc::props::CellPicture>>,
 ) -> CellPictures {
-    nested.extend(picture.map(|p| (wordcraft_doc::Path(path.to_vec()), ri, ci, p)));
+    if let Some(turn) = turn.filter(|t| t.is_turned()) {
+        for p in &mut nested {
+            p.turns.push(turn);
+        }
+    }
+    nested.extend(picture.map(|picture| AreaPicture { table: wordcraft_doc::Path(path.to_vec()), row: ri, cell: ci, picture, turns: Vec::new() }));
     nested
 }
 
 impl CellPart {
     /// The background picture of the cell area `it` (a [`Placed::Cell`]), if this part keeps one for it.
-    fn picture_of(&self, it: &Placed) -> Option<&std::sync::Arc<wordcraft_doc::props::CellPicture>> {
+    fn picture_of(&self, it: &Placed) -> Option<&AreaPicture> {
         let Placed::Cell { table, row, cell, .. } = it else { return None };
-        self.pictures.iter().find(|(t, r, c, _)| t == table && r == row && c == cell).map(|(.., p)| p)
+        self.pictures.iter().find(|p| p.table == *table && p.row == *row && p.cell == *cell)
     }
 }
 
-/// The background picture of the clip over `area` among `c`'s items in `row`: the picture of the cell whose area it
-/// is, the cell's own or a nested table's cell's.
-fn clip_picture<'a>(row: &RowLayout, c: &'a CellPart, area: &Rect) -> Option<&'a wordcraft_doc::props::CellPicture> {
+/// The table path of a cell's background clip: that of the pictures [`cell_picture`] laid out in it.
+pub(crate) fn clip_table(clip: &Placed) -> Option<&wordcraft_doc::Path> {
+    let Placed::Clip { items, .. } = clip else { return None };
+    items.iter().find_map(|p| if let Placed::Image { path, .. } = p { Some(path) } else { None })
+}
+
+/// The cell area whose background is the clip `items[at]`: the first area of the clip's table after it (a cell's
+/// background clip comes before its content, nested tables among it, and its area comes after).
+fn clip_owner(items: &[Placed], at: usize) -> Option<&Placed> {
+    let table = clip_table(items.get(at)?)?;
+    items.get(at + 1..)?.iter().find(|it| matches!(it, Placed::Cell { table: t, covered: false, .. } if t == table))
+}
+
+/// The background picture of the clip `row.items[at]`: the picture of the cell whose area it is, the cell's own or a
+/// nested table's cell's.
+pub(crate) fn clip_picture(row: &RowLayout, at: usize) -> Option<&AreaPicture> {
+    let c = row.cells.iter().find(|c| c.items.contains(&at))?;
     let items = row.items.get(c.items.clone())?;
-    let owner = items.iter().find(|it| matches!(it, Placed::Cell { rect, covered: false, .. } if rect == area))?;
-    c.picture_of(owner).map(|p| p.as_ref())
+    c.picture_of(clip_owner(items, at - c.items.start)?)
 }
 
 /// The background picture of the cell of `row` in the column of `area` (`x` and width, relative to
 /// the row): its own, or a merge's for a cell the merge covers. A cell part's own area is its last
 /// item.
-pub(crate) fn cell_background<'a>(row: &'a RowLayout, area: &Rect) -> Option<&'a std::sync::Arc<wordcraft_doc::props::CellPicture>> {
+pub(crate) fn cell_background<'a>(row: &'a RowLayout, area: &Rect) -> Option<&'a AreaPicture> {
     let column = |rect: &Rect| (rect.x - area.x).abs() < 0.01 && (rect.w - area.w).abs() < 0.01;
     row.cells.iter().find_map(|c| {
         let own = c.items.end.checked_sub(1).and_then(|i| row.items.get(i))?;
@@ -1943,11 +1977,7 @@ fn merge_top(row: &RowLayout, to: impl Fn(&Rect) -> Rect) -> Vec<Placed> {
             Placed::Fill { rect, color } => Placed::Fill { rect: to(rect), color: *color },
             Placed::Clip { rect, spin, items } => {
                 let part = to(rect);
-                Placed::Clip {
-                    rect: part,
-                    spin: *spin,
-                    items: fragment_background(cell_background(row, rect).map(|p| p.as_ref()), items, *rect, part),
-                }
+                Placed::Clip { rect: part, spin: *spin, items: fragment_background(cell_background(row, rect), items, *rect, part) }
             }
             other => other.clone(),
         })
@@ -2176,12 +2206,21 @@ fn split_rect(r: Rect, cut: f32, shift: f32) -> (Option<Rect>, Option<Rect>) {
 /// The pictures of a cell's background clip over `area` for `part` of it (a part of a row split
 /// over pages, or a merge's area shortened). As LibreOffice Writer draws a split cell, each part
 /// has the whole background on its own: `picture` laid out in the part, stretched over it, tiled
-/// from its top left or placed by its alignment. Without the picture, the pictures move with the
-/// part's top.
-pub(crate) fn fragment_background(picture: Option<&wordcraft_doc::props::CellPicture>, pictures: &[Placed], area: Rect, part: Rect) -> Vec<Placed> {
+/// from its top left or placed by its alignment, in the frame it was laid out in (a turned cell's
+/// for a table nested in one) and turned from there onto the page. Without the picture, or with a
+/// part as big as the area, the pictures move with the part's top.
+pub(crate) fn fragment_background(picture: Option<&AreaPicture>, pictures: &[Placed], area: Rect, part: Rect) -> Vec<Placed> {
     let source = pictures.iter().find_map(|p| if let Placed::Image { story, path, .. } = p { Some((*story, &path.0)) } else { None });
-    if let (Some(pic), Some((story, path))) = (picture, source) {
-        return cell_picture(pic, part, story, path);
+    let resized = (part.w - area.w).abs() > 0.01 || (part.h - area.h).abs() > 0.01;
+    if resized && let (Some(pic), Some((story, path))) = (picture, source) {
+        let local = pic.turns.iter().rev().fold(part, |r, &turn| crate::placed::unturn_rect(turn, 0.0, 0.0, r));
+        let mut laid = cell_picture(&pic.picture, local, story, path);
+        for it in &mut laid {
+            for &turn in &pic.turns {
+                it.turn(turn, 0.0, 0.0);
+            }
+        }
+        return laid;
     }
     pictures
         .iter()

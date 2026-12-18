@@ -256,6 +256,15 @@ pub fn turn_rect(turn: TextDirection, x: f32, y: f32, r: Rect) -> Rect {
     }
 }
 
+/// The inverse of [`turn_rect`]: the frame rectangle that covers page rectangle `r`.
+pub(crate) fn unturn_rect(turn: TextDirection, x: f32, y: f32, r: Rect) -> Rect {
+    match turn {
+        TextDirection::Horizontal => Rect::new(r.x - x, r.y - y, r.w, r.h),
+        TextDirection::Down => Rect::new(r.y - y, x - r.x - r.w, r.h, r.w),
+        TextDirection::Up => Rect::new(y - r.y - r.h, r.x - x, r.h, r.w),
+    }
+}
+
 /// Which header/footer of its section a page shows ([`Page::hf_slot`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HfSlot {

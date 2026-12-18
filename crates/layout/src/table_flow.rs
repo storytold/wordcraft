@@ -462,13 +462,26 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let is_background = |it: &&Placed| matches!(it, Placed::Fill { .. } | Placed::Clip { .. });
             let backgrounds = top.iter().filter(is_background);
             let rules = top.iter().filter(|it| !is_background(it));
-            for it in backgrounds.chain(&row.items).chain(rules) {
+            // Each item with its index in the row's own items (a merge's continuing backgrounds and rules have none).
+            let own = row.items.iter().enumerate().map(|(i, it)| (it, Some(i)));
+            for (it, index) in backgrounds.map(|it| (it, None)).chain(own).chain(rules.map(|it| (it, None))) {
                 let mut it = it.clone();
                 let is_merge = match &it {
                     Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } => in_spans(&row.merge.spans, rect),
                     _ => false,
                 };
+                // A background clip's picture: that of the cell whose area it is (a table nested in the merged cell
+                // can share its column), or the merge's for its continuing background.
+                let picture = match (&it, index) {
+                    (Placed::Clip { .. }, Some(i)) if is_merge => table::clip_picture(row, i),
+                    (Placed::Clip { rect, .. }, None) if is_merge => table::cell_background(row, rect),
+                    _ => None,
+                };
                 it.translate(x, y);
+                let area = match &it {
+                    Placed::Clip { rect, .. } => *rect,
+                    _ => Rect::default(),
+                };
                 // The merged cell's area ends at this page's bottom, #8872 / #9191.
                 if is_merge
                     && let Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } = &mut it
@@ -477,8 +490,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                     rect.h = (limit - rect.y).max(0.0);
                 }
                 // Its background picture is laid out in the part of it on this page (as LibreOffice Writer draws it).
-                if is_merge {
-                    lay_merge_picture(&mut it, row, x, &mut merge_pictures.borrow_mut());
+                if let Some(picture) = picture {
+                    lay_merge_picture(&mut it, area, picture, &mut merge_pictures.borrow_mut());
                 }
                 pg.items.push(it);
             }
@@ -500,8 +513,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                     && rect.y < bottom
                     && rect.bottom() > bottom
                 {
+                    let area = *rect;
                     rect.h = bottom - rect.y;
-                    refit_merge_picture(it, &kept);
+                    refit_merge_picture(it, area, &kept);
                 }
             }
             pg.items.extend(end);
@@ -1008,28 +1022,30 @@ pub(crate) fn below(excl: &[WrapArea], mut y: f32, x0: f32, x1: f32) -> f32 {
 }
 
 /// A merged cell's background picture placed on a page: its clip's place there (`x`, top `y` and width) and the
-/// picture.
-type KeptPicture = (f32, f32, f32, std::sync::Arc<wordcraft_doc::props::CellPicture>);
+/// picture (with the table path of the cell, which tells it from a clip of a table nested in the cell at the same
+/// place).
+type KeptPicture = (f32, f32, f32, table::AreaPicture);
 
-/// Lay a merged cell's background clip placed at `x` out again from `row`'s picture for the cell, in
-/// the clip as placed (cut at the page's end), and keep the picture for where the fragment ends.
-fn lay_merge_picture(it: &mut Placed, row: &table::RowLayout, x: f32, kept: &mut Vec<KeptPicture>) {
-    if let Placed::Clip { rect, items, .. } = it
-        && let Some(picture) = table::cell_background(row, &Rect::new(rect.x - x, rect.y, rect.w, rect.h))
-    {
-        *items = table::fragment_background(Some(picture), items, *rect, *rect);
+/// Lay a merged cell's background clip, laid out over `area` and placed in what of it is on this page (cut at the
+/// page's end), out again there from its `picture`, and keep the picture for where the fragment ends.
+fn lay_merge_picture(it: &mut Placed, area: Rect, picture: &table::AreaPicture, kept: &mut Vec<KeptPicture>) {
+    if let Placed::Clip { rect, items, .. } = it {
+        *items = table::fragment_background(Some(picture), items, area, *rect);
         kept.push((rect.x, rect.y, rect.w, picture.clone()));
     }
 }
 
-/// Lay a merged cell's background clip cut where its fragment ends out again in what is left of it, from the
-/// picture kept for that clip (a merge that ended above in the same column has its own).
-fn refit_merge_picture(it: &mut Placed, kept: &[KeptPicture]) {
+/// Lay a merged cell's background clip over `area`, cut where its fragment ends, out again in what is left of it,
+/// from the picture kept for that clip (a merge that ended above in the same column has its own, and a table nested
+/// in the cell keeps its own).
+fn refit_merge_picture(it: &mut Placed, area: Rect, kept: &[KeptPicture]) {
+    let owner = table::clip_table(it).cloned();
     if let Placed::Clip { rect, items, .. } = it
-        && let Some((.., picture)) =
-            kept.iter().find(|(kx, ky, kw, _)| (rect.x - kx).abs() < 0.01 && (rect.y - ky).abs() < 0.01 && (rect.w - kw).abs() < 0.01)
+        && let Some((.., picture)) = kept.iter().find(|(kx, ky, kw, p)| {
+            (rect.x - kx).abs() < 0.01 && (rect.y - ky).abs() < 0.01 && (rect.w - kw).abs() < 0.01 && owner.as_ref() == Some(&p.table)
+        })
     {
-        *items = table::fragment_background(Some(picture), items, *rect, *rect);
+        *items = table::fragment_background(Some(picture), items, area, *rect);
     }
 }
 
