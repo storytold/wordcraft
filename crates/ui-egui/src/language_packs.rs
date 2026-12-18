@@ -340,8 +340,12 @@ fn missing(app: &mut WordApp, now: f64) -> Offers {
     }
     let packs = packs::missing(&app.session);
     let document = app.session.document_id();
-    let dismissed_tags = dismissed_unlisted_tags(app, document);
-    let unlisted = if packs.is_empty() { packs::unlisted_after_dismissals(&app.session, &dismissed_tags) } else { Vec::new() };
+    let unlisted = if packs.is_empty() {
+        let dismissed_tags = dismissed_unlisted_tags(app, document);
+        packs::unlisted_after_dismissals(&app.session, &dismissed_tags)
+    } else {
+        Vec::new()
+    };
     let packs_from_undismissed_tags = (!packs.is_empty()
         && app.ui.proofing_pack_dismissals.iter().any(|saved| matches!(saved, crate::prefs::ProofingPackDismissal::Tag(_))))
     .then(|| packs_from_undismissed_tags(app, &packs::available()));
@@ -358,7 +362,7 @@ fn dismissed_unlisted_tags(app: &WordApp, document: u64) -> Vec<String> {
             crate::prefs::ProofingPackDismissal::Tag(tag) => Some(tag.clone()),
             crate::prefs::ProofingPackDismissal::Pack(_) => None,
         })
-        .chain(app.packs_rt.dismissed_tags.iter().filter_map(|(saved_document, tag)| (*saved_document == document).then(|| tag.clone())))
+        .chain(app.packs_rt.dismissed_tags.iter().filter(|entry| entry.0 == document).map(|entry| entry.1.clone()))
         .collect()
 }
 

@@ -772,20 +772,20 @@ mod tests {
     fn dismissing_one_no_list_alias_keeps_one_offer_for_its_proofing_language() {
         with_uncached(with_greenlandic(), |s, _| {
             s.run("document.setText", &json!({"text": "Aluu\nAjoraluartumik"})).unwrap();
-            for (para, lang) in [(1, "kl-GL"), (2, "kl-GL-x-local")] {
+            for (para, lang) in [(0, "kl-GL"), (1, "kl-GL-x-local")] {
                 s.run("caret.set", &json!({"pos": {"block": para, "off": 0}})).unwrap();
                 s.run("select.paragraph", &json!({})).unwrap();
                 s.run("review.language", &json!({"lang": lang})).unwrap();
             }
-            let wanted = packs::wanted_languages(s);
-            assert_eq!(wanted, ["kl-GL", "kl-GL-x-local"], "both distinct source tags are retained");
+            let raw_tags = packs::document_languages(s);
+            assert_eq!(raw_tags, ["kl-GL", "kl-GL-x-local"], "ordinary review.language writes both distinct source tags");
             assert_eq!(
-                wordcraft_proof::ProofLang::from_tag(Some(&wanted[0])),
-                wordcraft_proof::ProofLang::from_tag(Some(&wanted[1])),
+                wordcraft_proof::ProofLang::from_tag(Some(&raw_tags[0])),
+                wordcraft_proof::ProofLang::from_tag(Some(&raw_tags[1])),
                 "PackLocale::new drops the singleton/private tail and coalesces these aliases"
             );
             assert!(packs::available().is_empty() && packs::installed().is_empty(), "no catalog and no installed pack");
-            for tag in &wanted {
+            for tag in &raw_tags {
                 assert!(wordcraft_proof::missing_dictionary(Some(tag)).is_some(), "{tag} has no system dictionary in this fixture");
             }
             assert_eq!(packs::unlisted(s), ["kl-GL"], "the ordinary no-list path offers one per proofing identity");
