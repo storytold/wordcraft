@@ -251,7 +251,7 @@ mod tests {
         let mut a = app();
         a.session.macros.insert("Reusable".into(), vec![("text.insert".into(), json!({"text": "x"}))]);
         a.save_macro("Reusable").unwrap();
-        let command = crate::app::prefs::macro_command("Reusable");
+        let command = crate::app::macro_command("Reusable");
         super::open(&mut a, KEY, &json!({"command": command.key()}), None).expect("keyboard dialog opens");
         let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
         h.run_steps(2);

@@ -126,9 +126,7 @@ fn run_press(app: &mut WordApp, choice: &ListManagerChoice, injected: bool) {
         ("qat", Some(name)) => app.pin_macro(name).map(|()| json!({"qat": name})),
         ("unqat", Some(name)) => Ok(json!({"removedFromQat": app.unpin_macro(name)})),
         ("shortcut", Some(name)) if !app.ui.saved_macros.contains_key(name) => Err(format!("save macro `{name}` before assigning it a shortcut")),
-        ("shortcut", Some(name)) => {
-            app.run("ui.dialog", json!({"name": "customizeKeyboard", "command": crate::app::prefs::macro_command(name).key()}))
-        }
+        ("shortcut", Some(name)) => app.run("ui.dialog", json!({"name": "customizeKeyboard", "command": crate::app::macro_command(name).key()})),
         // Stopping takes no name; starting records under the one typed.
         ("record", _) if app.session.recording.is_some() => app.run("tools.recordMacro", json!({})),
         ("record", _) => app.run("tools.recordMacro", json!({"name": choice.name.trim()})),
@@ -217,7 +215,7 @@ mod tests {
         app.session.macros.insert("Reusable".into(), vec![("text.insert".into(), json!({"text": "transient"}))]);
         app.save_macro("Reusable").unwrap();
         app.pin_macro("Reusable").unwrap();
-        let command = crate::app::prefs::macro_command("Reusable");
+        let command = crate::app::macro_command("Reusable");
         app.session.keymap_mut().insert(command.key(), vec!["Mod+Alt+Shift+F12".into()]);
 
         assert!(super::delete_macro(&mut app, "Reusable", true).is_err(), "an injected click cannot delete saved macro state");

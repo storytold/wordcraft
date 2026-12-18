@@ -163,7 +163,7 @@ fn quick_access(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
             if !app.ui.saved_macros.contains_key(&name) {
                 continue;
             }
-            let command = crate::app::prefs::macro_command(&name);
+            let command = crate::app::macro_command(&name);
             let out = IconButton::command(crate::icons::for_command("tools.macros"), command).glyphs(GlyphRole::Tool).show(ui);
             rects.push(out.response.rect);
         }

@@ -127,7 +127,7 @@ fn explicitly_saved_macros_survive_restart_and_keep_named_bindings() {
     first.save_macro("Second").unwrap();
     first.pin_macro("Reusable").unwrap();
     first.pin_macro("Second").unwrap();
-    let command = crate::app::prefs::macro_command("Reusable");
+    let command = crate::app::macro_command("Reusable");
     first.session.keymap_mut().insert(command.key(), vec!["Mod+Alt+M".into()]);
 
     let saved = serde_json::to_vec(&first.prefs()).unwrap();

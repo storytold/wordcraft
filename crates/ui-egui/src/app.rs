@@ -24,6 +24,7 @@ mod frame;
 mod input;
 mod pictures;
 mod prefs;
+pub(crate) use prefs::macro_command;
 
 #[cfg(test)]
 pub(crate) use commands::works_without_document;
