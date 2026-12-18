@@ -1,17 +1,17 @@
-use super::boxes::{BoxInput, BoxLayout, Edges, Joint, frame_float, joined, layout_box, push_para};
+use super::boxes::{BoxInput, BoxLayout, Edges, Joint, frame_float, joined, layout_box, natural_width, push_para};
 use super::cache::has_page_number_fields;
 use super::ctx::{Ctx, Joining};
 use super::floats::{
-    AnchoredFloat, FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, WrapArea, anchor_floats, body_wraps, continued_exclusions, drawn_size,
-    fitting, float_rect, floating, late_floats, left_out_objects, place_late, place_objects, rel_exclusions, wrap_area,
+    AnchoredFloat, AreaKind, FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, WrapArea, anchor_floats, body_wraps, continued_exclusions,
+    drawing_wrap, drawn_size, fitting, float_rect, floating, late_floats, left_out_objects, place_late, place_objects, rel_exclusions, wrap_area,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
 use super::page::{FrameColumn, PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
 use super::table_flow::table_start_need;
 use super::{
-    Arc, Block, Counters, Document, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, StoryRef, TextDirection, ViewMode,
-    outline, para,
+    Arc, Block, Counters, Document, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, Rect, StoryRef, TextDirection,
+    ViewMode, WrapText, outline, para,
 };
 #[cfg(test)]
 use crate::WRAP_RELAYS;
@@ -122,13 +122,18 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         pb.frame_column = None;
         return true;
     }
-    let width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
+    let initial_width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
     let label = ctx.next_label(p);
     let page = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
     let height = |text: f32| fr.h.map_or(text, |h| if fr.h_exact { h } else { h.max(text) });
     // Each layout after the first counts its automatic equation numbers from where the first did.
     let eq_start = ctx.eq_count;
-    let mut pl = ctx.para_labelled(p, width, None, &[], 0.0, label.clone());
+    let mut pl = ctx.para_labelled(p, initial_width, None, &[], 0.0, label.clone());
+    // With no explicit width, fit the text before positioning an aligned frame on the page.
+    let width = fr.w.map_or_else(|| natural_width(&pl).clamp(1.0, 1584.0), |_| initial_width);
+    if (width - initial_width).abs() > 0.01 {
+        pl = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &[], 0.0, label.clone()));
+    }
     let mut rect = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height), &float);
     let plain_top = pl.lines.first().map_or(0.0, |l| l.top);
     // Its floating objects, placed from the frame: its own text goes around them as their
@@ -234,7 +239,7 @@ fn frame_float_areas(ctx: &mut Ctx, p: &Paragraph, page: PageFrame, rect: wordcr
         let (w, h) = drawn_size(ctx, Some(&page), o, w, h, float);
         let r = float_rect(Some(page), (rect.x, width), rect.y, w, h, float);
         let outline = ctx.wrap_outline(o, (r.w, r.h));
-        areas.extend(wrap_area(r, float, outline.as_deref().map(Vec::as_slice)));
+        areas.extend(wrap_area(r, &drawing_wrap(ctx.doc, float), outline.as_deref().map(Vec::as_slice)));
     }
     areas
 }
@@ -263,9 +268,9 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
         // would before any other paragraph: a list item ends the automatic space after the item
         // above, a same-style one the contextual spacing (measured in Word, #3976). An empty
         // paragraph with a hidden mark is laid out as nothing at all (#3982).
+        let closes_section = p.section.is_some() && (ctx.opts.show_hidden || !ctx.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark).hidden);
         let mut y_left = y;
-        if p.section.is_some()
-            && (ctx.opts.show_hidden || !ctx.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark).hidden)
+        if closes_section
             && !pb.at_top()
             && let Some(above) = prev.as_mut()
             && drops_space_after(above, &ctx.doc.styles.resolve_para(&p.props), ctx.has_label(p))
@@ -278,6 +283,16 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
         place_para_in_flow(ctx, pb, p, block, body_top);
         pb.bottom = bottom;
         if (pb.pages.len(), pb.col) == at {
+            // It is still the paragraph above for the next one's spacing: a mark of another style
+            // keeps a same-style paragraph's space before after it (Word). What the mark left of the
+            // space after above it (`y_left`) drops only as it would before the mark itself.
+            // (Only a section's visible closing mark: a hidden empty paragraph is no paragraph at all.)
+            let (style, labelled) = (ctx.doc.styles.resolve_para(&p.props).style, ctx.has_label(p));
+            let prev = if closes_section {
+                prev.map(|(above, ctxl, after, after_auto, listed)| (style.clone(), ctxl && above == style, after, after_auto && listed, labelled))
+            } else {
+                prev
+            };
             (pb.y, pb.prev, pb.content_bottom) = (y_left, prev, content_bottom);
             if let Some(page) = pb.page() {
                 strip_mark(page, drawn, true);
@@ -378,6 +393,9 @@ struct Fit {
     /// A page break followed only by the paragraph mark: the mark's (empty) line stays on this
     /// page with the break, so nothing of the paragraph goes to the next page (Word).
     mark_with_break: bool,
+    /// The empty mark closing a section before a new page stays on a full page without room for
+    /// it: the footnotes are placed as if it weren't there (Word, #3974).
+    mark_over: bool,
     /// The footnotes referenced on those lines.
     notes: Vec<NoteBox>,
 }
@@ -426,6 +444,9 @@ struct Flow<'a> {
     /// The space before it at the top of the piece being placed (a paragraph starting with a page
     /// break has it on the new page): late floats there are positioned from above it.
     space_here: f32,
+    /// The page and column it started on, if nothing was above it there but its own space before:
+    /// moving its first line on from there would leave that page or column empty (#7468).
+    fresh_at: Option<(usize, usize)>,
 }
 
 impl<'a> Flow<'a> {
@@ -482,7 +503,15 @@ impl<'a> Flow<'a> {
             rechecked: false,
             forced: Vec::new(),
             space_here: 0.0,
+            fresh_at: None,
         }
+    }
+
+    /// Whether moving the paragraph on from here would leave nothing behind: at the top of a fresh
+    /// column, or, for its first line, below nothing but its own space before (#7468). Its first
+    /// line then stays and overflows, as in Word, instead of leaving a blank page.
+    fn fresh_start(&self, pb: &PageBuilder) -> bool {
+        self.fresh(pb) || (self.l0 == 0 && self.fresh_at == Some((pb.pages.len(), pb.col)))
     }
 
     fn n(&self) -> usize {
@@ -522,9 +551,16 @@ impl<'a> Flow<'a> {
         // ended with a page break, nor (from Word 2013's layout, compatibility mode 15) for a page
         // break before; a section break or, in older modes, a page break before keeps it.
         let after_break_mark = std::mem::take(&mut pb.after_break_mark);
+        // The top of a continuous section mid-page right under the paragraph above: the gap between
+        // them is settled as anywhere else (Word: same-style contextual spacing drops it).
+        // (Not a quiet mark: it takes no room, so it moves no top; the paragraph after it settles the gap.)
+        // shortcut: not when that mark is alone in its section and the space after above it is not
+        // zero: the space stays, as before. Settle it here once Word's gap for that shape is measured.
+        let under_prev = pb.at_top() && !self.fresh(pb) && pb.col == 0 && pb.prev_at_top && ctx.quiet_marks.binary_search(&self.block).is_err();
         if pb.at_top() && (after_break_mark || (broke_before && ctx.doc.settings.effective_compat_mode() >= 15)) {
             before = 0.0;
         } else if pb.at_top()
+            && !under_prev
             && !ctx.doc.settings.sum_paragraph_spacing
             && let Some((_, _, after, _, _)) = &prev_para
         {
@@ -534,9 +570,23 @@ impl<'a> Flow<'a> {
             before = (before - after.max(0.0)).max(0.0);
         }
         if let Some(prev) = pb.prev.take()
-            && !pb.at_top()
+            && (!pb.at_top() || under_prev)
         {
             before = self.merge_gap(ctx, pb, before, prev);
+            // The space after above came off: the section, and its lines between columns, start
+            // that much higher, every column of it.
+            if under_prev && pb.y < pb.top {
+                // Balanced columns end as far below the new top, or at the page bottom if nearer
+                // (a mark being placed with no bottom stays as it is).
+                if let Some((page, h)) = pb.balance
+                    && page + 1 == pb.pages.len()
+                    && pb.bottom <= pb.top + h + 0.01
+                {
+                    pb.bottom = pb.bottom.min(pb.y + h);
+                }
+                (pb.top, pb.max_y) = (pb.y, pb.y);
+                pb.open_column_lines(self.block);
+            }
         }
         // Automatic spacing: none at the top of the document.
         if self.pl.rp.before_auto && self.block == 0 {
@@ -595,28 +645,28 @@ impl<'a> Flow<'a> {
     /// next alone moves a paragraph only when it would fit here by itself (Word for Windows): one
     /// that doesn't breaks as usual, its last lines going over with the next paragraph. Returns
     /// the space before applied (`before`, or what is left of it at the top of the next column).
+    /// A paragraph holding a page or column break isn't kept with the next: that one starts after
+    /// the break wherever this goes, so moving it would only leave its page empty (#6919).
     fn keep_together(&self, ctx: &mut Ctx, pb: &mut PageBuilder, rooms: Rooms, before: f32) -> f32 {
         let rp = &self.pl.rp;
+        let keep_next = rp.keep_next && (pb.web || !holds_break(&self.pl));
         // A terminal page-break mark stays with the break and draws no bottom border there.
-        let break_mark = !pb.web
-            && self.pl.lines.len() >= 2
-            && self.pl.lines.get(self.pl.lines.len() - 2).is_some_and(|line| {
-                line.end == LineEnd::PageBreak && self.pl.lines.last().is_some_and(|mark| only_markers(self.p, mark.start..mark.stop))
-            });
+        let break_mark = !pb.web && ends_in_break_mark(self.p, &self.pl);
         let height = self.pl.height + rooms.top + if break_mark { 0.0 } else { rooms.bottom };
         // It fits by itself where its last line does, that line's leading past its text in the bottom
         // margin (Word moves a kept double-spaced caption whose text ends above the margin).
         let own = self.pl.lines.last().map_or(height, |l| height - l.height + fit_height(pb, l, rp, pb.notes.is_empty()));
-        if !(rp.keep_lines || (rp.keep_next && pb.y + own <= pb.bottom + 0.01)) {
-            return before;
-        }
         // A paragraph closing a section that the next one starts on a new page keeps with
         // nothing: what follows is not on this page (Word ignores Keep with next there; measured for a next-page break, odd and even by analogy).
         let closes_page = pb.next_starts_page && self.p.section.is_some();
+        // Nor does Keep with next move it alone: `next_first_line` gives an empty one no room (#3934).
+        if !(rp.keep_lines || (keep_next && !closes_page && pb.y + own <= pb.bottom + 0.01)) {
+            return before;
+        }
         // A table starts below the paragraph's space after.
         let gap = if matches!(ctx.doc.body.get(self.block + 1).map(|b| &**b), Some(Block::Table(_))) { rp.space_after } else { 0.0 };
         let need = height
-            + if rp.keep_next && !closes_page {
+            + if keep_next && !closes_page {
                 gap + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone())
             } else {
                 0.0
@@ -624,7 +674,7 @@ impl<'a> Flow<'a> {
         // (Against the whole column: balanced columns grow to hold it.)
         // With the 0.01 pt of slack the other fit checks take. Balancing from Word 2013's layout
         // keeps the lines and the next paragraph together at the top of a column too (#6821).
-        if pb.y + need > pb.bottom + 0.01 && (!self.fresh(pb) || Self::strict_widow_control(ctx, pb)) && need <= pb.next_room(self.body_top) {
+        if pb.y + need > pb.bottom + 0.01 && (!self.fresh(pb) || Self::strict_widow_control(ctx, pb)) && need <= pb.next_room(self.body_top) + 0.01 {
             pb.advance(self.block, self.body_top);
             unjoin(ctx, self.p);
             pb.y += rp.space_before.min(0.0);
@@ -708,7 +758,7 @@ impl<'a> Flow<'a> {
     fn fit_lines(&self, ctx: &mut Ctx, pb: &PageBuilder, notes: &[(usize, u32)], lead: f32) -> Fit {
         let (pl, n, l0) = (&self.pl, self.n(), self.l0);
         let first_top = pl.lines.get(l0).map_or(0.0, |f| f.top);
-        let mut fit = Fit { l1: l0, forced: None, mark_with_break: false, notes: Vec::new() };
+        let mut fit = Fit { l1: l0, forced: None, mark_with_break: false, mark_over: false, notes: Vec::new() };
         // Worked out only for a last line on a page with notes.
         let mut after_on_page: Option<f32> = None;
         while let Some(l) = pl.lines.get(fit.l1) {
@@ -730,9 +780,14 @@ impl<'a> Flow<'a> {
             if over && fit.l1 > l0 && !split {
                 break;
             }
-            if over && fit.l1 == l0 && !self.fresh(pb) && !split && !self.stays_at_bottom(pb, l) {
+            let kept_over = over && fit.l1 == l0 && !self.fresh_start(pb) && !split;
+            if kept_over && !self.stays_at_bottom(pb, l) {
                 break;
             }
+            // Kept without room and not a break: the empty mark closing the section (#3974). A
+            // mark that draws something (a list label, shading or borders) keeps the room it takes.
+            let draws = self.label.is_some() || pl.rp.shading.is_some() || pl.rp.borders.is_some();
+            fit.mark_over |= kept_over && !draws && !matches!(l.end, LineEnd::PageBreak | LineEnd::ColumnBreak);
             fit.notes.extend(line_notes);
             fit.l1 += 1;
             if self.ends_page(pb, l, &mut fit) || split {
@@ -870,6 +925,9 @@ impl<'a> Flow<'a> {
     /// Put the lines `l0..fit.l1` on the page, with their notes, objects and line numbers.
     fn emit(&mut self, ctx: &mut Ctx, pb: &mut PageBuilder, rooms: Rooms, (lead, fit, notes): (f32, Fit, &[(usize, u32)])) {
         let (l0, l1, n) = (self.l0, fit.l1, self.n());
+        if fit.mark_over && !pb.web {
+            pb.mark_floor = Some(pb.body_floor());
+        }
         add_notes(pb, fit.notes, notes, self.pl.lines.get(l1.saturating_sub(1)).map_or(0, |l| l.c1));
         // Mirror indents: on an even (left-hand) page the inside indent is on the right, so the
         // paragraph's lines (broken for the same width) move over by the indents' difference.
@@ -879,6 +937,7 @@ impl<'a> Flow<'a> {
         // the page before) get what's left under it and continue on the next page.
         if !pb.notes.is_empty()
             && !pb.web
+            && !fit.mark_over
             && let Some(placed_bottom) = item_bottom(y, &self.pl, l0, l1)
             && placed_bottom > pb.bottom + 0.01
         {
@@ -934,13 +993,40 @@ impl<'a> Flow<'a> {
         self.late.drew();
         let raised = items.len()..items.len() + front.len();
         items.extend(front);
-        items.extend(line_numbers(ctx, pb, &self.pl, (l0, l1), y));
+        // A paragraph mark kept with a closing page break (`ends_page` took it along) is drawn
+        // on the break's line in Word: its own line takes no number.
+        let break_mark = (fit.mark_with_break && l1 == n).then(|| l1.saturating_sub(1));
+        items.extend(line_numbers(ctx, pb, &self.pl, (l0, l1), y, break_mark));
         add_items(pb, behind, items, raised);
         if let (Some(f), Some(l)) = (self.pl.lines.get(l0), self.pl.lines.get(l1 - 1)) {
             pb.y = y + (l.top + l.height - f.top);
             pb.content_bottom = pb.content_bottom.max(pb.y);
+            if l0 == 0 && l1 == n {
+                self.wrap_drop_cap(pb, f, x, y);
+            }
         }
         self.l0 = l1;
+    }
+
+    /// A short paragraph ends before its dropped initial does (#7934). Keep the remaining
+    /// height from `hang_drop_cap` clear without pushing the following paragraph below it.
+    fn wrap_drop_cap(&self, pb: &mut PageBuilder, first: &para::Line, x: f32, y: f32) {
+        let Some((_, lines, width)) = self.pl.drop_cap else { return };
+        let bottom = y + (self.pl.height - first.top);
+        if width <= 0.0 || self.n() >= usize::from(lines) || bottom <= pb.y {
+            return;
+        }
+        // The zero-advance cluster marks the text edge, including the requested gap. The
+        // letter hangs to its left in LTR paragraphs and to its right in RTL paragraphs.
+        let Some(edge) = first.cl_left(0) else { return };
+        let left = x + edge - if first.rtl { 0.0 } else { width };
+        let area = Rect::new(left, pb.y, width, bottom - pb.y);
+        // Web view has one continuous page, so page breaks never clear expired areas there.
+        if pb.web {
+            pb.excl.retain(|(rect, ..)| rect.bottom() > pb.y);
+        }
+        pb.excl.push((area, false, None, WrapText::BothSides, AreaKind::Object));
+        pb.content_bottom = pb.content_bottom.max(bottom);
     }
 
     /// Start the next page or column if the lines just placed end one, or are not the last.
@@ -1142,14 +1228,14 @@ fn add_notes(pb: &mut PageBuilder, mut new_notes: Vec<NoteBox>, notes: &[(usize,
 }
 
 /// Line numbers for lines `l0..l1` of `pl` laid out from `y`, left of the column they are in:
-/// each column of a multi-column section gets its own (#6018), as in Word.
-fn line_numbers(ctx: &mut Ctx, pb: &mut PageBuilder, pl: &ParaLayout, (l0, l1): (usize, usize), y: f32) -> Vec<Placed> {
+/// each column of a multi-column section gets its own (#6018), as in Word. Line `skip` takes none.
+fn line_numbers(ctx: &mut Ctx, pb: &mut PageBuilder, pl: &ParaLayout, (l0, l1): (usize, usize), y: f32, skip: Option<usize>) -> Vec<Placed> {
     let mut items = Vec::new();
     if let Some(ln) = pb.sect.line_numbers.clone().filter(|_| !pb.web && pl.rp.style != "Header" && !pl.rp.suppress_line_numbers)
         && let Some(first) = pl.lines.get(l0)
     {
         for li in l0..l1 {
-            let Some(line) = pl.lines.get(li).filter(|l| !l.beside) else { continue };
+            let Some(line) = pl.lines.get(li).filter(|l| !l.beside && skip != Some(li)) else { continue };
             // The first line of a paragraph going on from the line of the one before (#3986)
             // shares that line, numbered already, unless its first word went on the next one.
             if li == 0 && pl.shares_line() {
@@ -1211,12 +1297,20 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
     if broke_before {
         pb.new_page(block, body_top);
     }
+    let section_top = pb.top;
     let before = f.gap_before(ctx, pb, broke_before);
+    // The top of a continuous section rose by the space after taken off above it.
+    let top_moved = (pb.top - section_top).abs() > 0.01;
+    f.fresh_at = f.fresh(pb).then(|| spot(pb));
     pb.y += before;
     let mut rooms = Rooms::of(ctx, block, &f.pl);
     let applied_before = f.keep_together(ctx, pb, rooms, before);
-    // A different top only matters when there is something to wrap around.
-    if spot(pb) != placed_at || ((pb.y - f.guess).abs() > 0.01 && !pb.excl.is_empty()) {
+    // A different top only matters when there is something to wrap around, or when the
+    // section's top moved (the first paragraph of a continuous section rising by the space
+    // after taken off above it): floats anchored to the paragraph follow it. Anywhere else, the
+    // space after or before that contextual spacing or automatic spacing dropped leaves the
+    // paragraph's floats where they are.
+    if spot(pb) != placed_at || ((pb.y - f.guess).abs() > 0.01 && (!pb.excl.is_empty() || top_moved)) {
         let y0 = pb.y;
         f.reanchor(ctx, pb, (y0, applied_before), &[]);
         f.anchor_y = y0 - applied_before;
@@ -1243,7 +1337,7 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
         let kept_over = fit.l1 < settled;
         // On a fresh column an unfitting line can overflow. Strict widow control instead moves
         // the lines on without emitting anything and must release their late floats as well.
-        let overflow = fit.l1 == f.l0 && f.fresh(pb) && !widowed && !kept_over;
+        let overflow = fit.l1 == f.l0 && f.fresh_start(pb) && !widowed && !kept_over;
         if f.settle_late(pb, fit.l1, overflow) {
             continue;
         }
@@ -1395,6 +1489,22 @@ fn space_after_kept(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::Resolv
     after
 }
 
+/// Whether a line of `pl` ends in a page or column break: the paragraph after it starts on a
+/// later page or column wherever this one goes, so keep with next can't hold them together.
+fn holds_break(pl: &ParaLayout) -> bool {
+    pl.lines.iter().any(|l| matches!(l.end, LineEnd::PageBreak | LineEnd::ColumnBreak))
+}
+
+/// Whether `pl` ends with a page break and then only its mark, which stays with the break and
+/// draws no bottom border there.
+fn ends_in_break_mark(p: &Paragraph, pl: &ParaLayout) -> bool {
+    pl.lines.len() >= 2
+        && pl
+            .lines
+            .get(pl.lines.len() - 2)
+            .is_some_and(|line| line.end == LineEnd::PageBreak && pl.lines.last().is_some_and(|mark| only_markers(p, mark.start..mark.stop)))
+}
+
 /// The room the space after body paragraph `block` adds between it and the paragraph after it,
 /// beyond that paragraph's own space before (which [`next_first_line`] counts): the merged gap
 /// (the larger of the two, ISO/IEC 29500-1 §17.3.1.9), or both when they are summed. Nothing when
@@ -1431,6 +1541,10 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
         counters.section_break(&ctx.doc.numbering);
     }
     match ctx.doc.body.get(block + 1).map(|b| &**b) {
+        // An empty paragraph closing the section before a new page stays at the bottom of a full
+        // page (`stays_at_bottom`): it needs no room (#3934, measured in Word). Unless it keeps its
+        // lines together, which moves it first (`keep_together`).
+        Some(Block::Para(p)) if new_page && p.section.is_some() && p.text.is_empty() && !ctx.doc.styles.resolve_para(&p.props).keep_lines => 0.0,
         Some(Block::Para(p)) => {
             // Keep list indents and label metrics without consuming the document counters.
             let rp = ctx.doc.styles.resolve_para(&p.props);
@@ -1477,11 +1591,15 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
             });
             let space_before = if dropped_before { 0.0 } else { pl.rp.space_before };
             // The paragraph closing the section, when the next section starts a new page, keeps
-            // with nothing on this page (Word ignores its Keep with next).
-            if pl.rp.keep_next && depth < 8 && !(new_page && p.section.is_some()) {
-                let bottom = if joined(ctx.doc, &ctx.doc.body, block + 1, Some(block + 2), None) { 0.0 } else { own.bottom };
+            // with nothing on this page (Word ignores its Keep with next). One holding a break
+            // ends the chain: what follows starts after the break (#6919).
+            let bottom = if joined(ctx.doc, &ctx.doc.body, block + 1, Some(block + 2), None) { 0.0 } else { own.bottom };
+            if pl.rp.keep_next && !holds_break(&pl) && depth < 8 && !(new_page && p.section.is_some()) {
                 space_before + top + pl.height + bottom + pl.rp.space_after + next_first_line(ctx, block + 1, width, depth + 1, new_page, counters)
             } else {
+                // A kept one that ends the chain at its break still moves whole under keep lines
+                // together, its bottom border too (`keep_together`): room for all of that.
+                let ends_chain = pl.rp.keep_next && holds_break(&pl) && !ends_in_break_mark(p, &pl);
                 // The room this one needs to start on the page with the kept paragraph before
                 // it (#966).
                 let to = |k: usize| match (pl.lines.first(), pl.lines.get(k)) {
@@ -1491,7 +1609,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
                 space_before
                     + top
                     + if pl.rp.keep_lines {
-                        pl.height
+                        pl.height + if ends_chain { bottom } else { 0.0 }
                     } else if pl.rp.widow_control && pl.lines.len() >= 2 {
                         // Neither split of three lines is allowed (`settled_end`).
                         to(if pl.lines.len() == 3 { 2 } else { 1 })

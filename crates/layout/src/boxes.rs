@@ -1,7 +1,7 @@
 use super::ctx::{Ctx, Joining, page_anchored};
 use super::floats::{
-    AnchoredFloat, AreaKind, ObjFrame, ObjectPlacement, WrapArea, align_in, drawn_size, float_rect, floating, left_out_objects, place_objects,
-    rel_exclusions, wrap_area,
+    AnchoredFloat, AreaKind, ObjFrame, ObjectPlacement, WrapArea, align_in, drawing_wrap, drawn_size, float_rect, floating, left_out_objects,
+    place_objects, rel_exclusions, wrap_area,
 };
 use super::flow::again;
 use super::page::{PageFrame, margin_y};
@@ -259,6 +259,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let mut prev_listed = false;
     let mut prev_style: Option<(String, bool)> = None;
     let mut last_top = 0.0f32;
+    let mut mark_top = None;
     // Word has no frames in a text box: a framed paragraph there (its style's frame, usually)
     // runs with the box's text (#2357).
     let frames = !matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox));
@@ -271,6 +272,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let outer_joined = ctx.joined;
     for (i, b) in blocks.iter().enumerate() {
         last_top = y;
+        mark_top = None;
         let mut path = prefix.to_vec();
         path.push(i as u32);
         match &**b {
@@ -365,7 +367,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                         legacy_reach.extend(legacy_reach_of(float, r));
                     } else {
                         let outline = ctx.wrap_outline(o, (r.w, r.h));
-                        excl.extend(wrap_area(r, float, outline.as_deref().map(Vec::as_slice)));
+                        excl.extend(wrap_area(r, &drawing_wrap(ctx.doc, float), outline.as_deref().map(Vec::as_slice)));
                     }
                     floats.insert(oi, AnchoredFloat::new(r));
                 }
@@ -391,6 +393,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 }
                 let pushed = items.len();
                 prev_end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
+                mark_top = mark_line_top(&pl, y + lead);
                 shade_to_cell_edges(items.get_mut(pushed..).unwrap_or_default(), &pl, width, cell_edges);
                 joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom).filter(|_| mark_hidden && !shows_nothing).or(joint);
                 // Pictures, shapes and text boxes: drawn, their areas and text boxes' text.
@@ -471,15 +474,50 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     ctx.joined = outer_joined;
-    BoxLayout { items, height: y.max(0.0), floats_bottom, last_top: last_top.max(0.0), table_areas, page_table_wraps }
+    BoxLayout { items, height: y.max(0.0), floats_bottom, last_top: last_top.max(0.0), mark_top, table_areas, page_table_wraps }
+}
+
+/// Where the paragraph's last line starts (the paragraph placed at `top`) when that line holds
+/// only its mark after a closing line break (`mark_alone`).
+fn mark_line_top(pl: &ParaLayout, top: f32) -> Option<f32> {
+    let (first, last) = (pl.lines.first()?, pl.lines.last()?);
+    mark_alone(pl, pl.lines.len().checked_sub(1)?).then_some(top + last.top - first.top)
+}
+
+/// Whether line `k` is the paragraph's last and holds only its mark (and markers such as
+/// bookmarks) after a line break: the empty line of `text<w:br/>¶`.
+pub(crate) fn mark_alone(pl: &ParaLayout, k: usize) -> bool {
+    k + 1 == pl.lines.len()
+        && k.checked_sub(1).and_then(|p| pl.lines.get(p)).is_some_and(|p| p.end == para::LineEnd::LineBreak)
+        && pl.lines.get(k).and_then(|l| pl.clusters.get(l.c0..l.c1)).is_some_and(|cs| cs.iter().all(|c| c.kind == para::ClKind::Marker))
 }
 
 /// The width a text frame without one takes: its widest line, with the paragraph's indents.
-fn natural_width(pl: &ParaLayout) -> f32 {
-    let widest = (0..pl.lines.len())
-        .filter_map(|li| {
-            let l = pl.lines.get(li)?;
-            Some((pl.x_of(li, l.stop)? - pl.x_of(li, l.start)?).abs())
+pub(crate) fn natural_width(pl: &ParaLayout) -> f32 {
+    let widest = pl
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(li, line)| {
+            let text = if line.vis.is_empty() {
+                pl.x_of(li, line.start).zip(pl.x_of(li, line.stop)).map_or(0.0, |(start, end)| (end - start).abs())
+            } else {
+                // A logical end caret can sit inside the visual line when its last run reverses.
+                let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+                for cluster in &line.vis {
+                    let end = cluster.x + cluster.w;
+                    left = left.min(cluster.x.min(end));
+                    right = right.max(cluster.x.max(end));
+                }
+                if let Some((_, _, width)) = line.hyphen {
+                    let x = line.hyphen_x(width);
+                    left = left.min(x);
+                    right = right.max(x + width);
+                }
+                right - left
+            };
+            // The first line reserves this room again when laid out at the smaller width.
+            text + if li == 0 { pl.rp.indent_first.max(0.0) } else { 0.0 }
         })
         .fold(0.0f32, f32::max);
     widest + pl.rp.indent_left.max(0.0) + pl.rp.indent_right.max(0.0)
@@ -531,6 +569,9 @@ pub(crate) struct BoxLayout {
     pub(crate) height: f32,
     pub(crate) floats_bottom: f32,
     pub(crate) last_top: f32,
+    /// Where the last paragraph's last line starts when that line holds only the paragraph mark,
+    /// after a closing line break (`text<w:br/>¶`).
+    pub(crate) mark_top: Option<f32>,
 }
 
 /// How a floating table placed by an offset stands from it.
