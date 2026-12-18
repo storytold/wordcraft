@@ -1858,6 +1858,79 @@ fn compare_distinguishes_field_codes_differing_after_an_escaped_quote() {
 }
 
 #[test]
+fn compare_tracks_a_toggled_check_box_and_reject_all_restores_it() {
+    // A FORMCHECKBOX field has no result; its state is in the form data. A toggled box is the
+    // old field deleted and the new one inserted, so Reject All restores the old state.
+    fn with_box(checked: bool, text: &str) -> Session {
+        let mut s = Session::new(Document::from_text(text));
+        let form = format!(
+            r#"<w:ffData><w:name w:val="Box1"/><w:enabled/><w:checkBox><w:sizeAuto/><w:default w:val="{}"/></w:checkBox></w:ffData>"#,
+            u8::from(checked)
+        );
+        let field = InlineObject::Field { instr: " FORMCHECKBOX ".into(), result: String::new(), locked: false, dirty: false, code: false, form };
+        s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(text.len(), field, &Default::default()).unwrap();
+        s
+    }
+    /// Each check box in the paragraph: checked, deleted, inserted.
+    fn boxes(d: &Document) -> Vec<(bool, bool, bool)> {
+        let p = d.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.objects_with_offsets()
+            .filter_map(|(off, o)| match o {
+                InlineObject::Field { form, .. } => {
+                    let checked = matches!(
+                        wordcraft_doc::legacy_form::LegacyForm::parse(form),
+                        Some(wordcraft_doc::legacy_form::LegacyForm::CheckBox { checked: true, .. })
+                    );
+                    let c = p.props_of_char(off);
+                    Some((checked, c.del.is_some(), c.ins.is_some()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-check-box-{}.docx", std::process::id()));
+    for revised_text in ["Agree ", "I agree "] {
+        crate::io::save_path(&rev_path, &with_box(true, revised_text).doc).unwrap();
+        for (then, left) in [("review.acceptAll", true), ("review.rejectAll", false)] {
+            let mut s = with_box(false, "Agree ");
+            s.run("review.compare", &json!({"path": rev_path.to_string_lossy()})).unwrap();
+            assert_eq!(boxes(&s.doc), [(false, true, false), (true, false, true)], "{revised_text}");
+            s.run(then, &json!({})).unwrap();
+            assert_eq!(boxes(&s.doc), [(left, false, false)], "{revised_text} {then}");
+        }
+    }
+    let _ = std::fs::remove_file(&rev_path);
+}
+
+#[test]
+fn compare_reads_field_codes_the_way_field_words_does() {
+    // `REF "a"b` and `REF "a" b` are the same words, so the field is unchanged; and `fields`,
+    // always compared, is not reported as not honoured.
+    fn with_ref(instr: &str, text: &str) -> Session {
+        let mut s = Session::new(Document::from_text(text));
+        s.run("caret.set", &json!({"pos": Pos::body(0, text.len())})).unwrap();
+        s.run("insert.field", &json!({"instr": instr, "result": "Same"})).unwrap();
+        s
+    }
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-field-words-{}.docx", std::process::id()));
+    crate::io::save_path(&rev_path, &with_ref(r#"REF "a" b"#, "New ").doc).unwrap();
+    let mut s = with_ref(r#"REF "a"b"#, "Old ");
+    let r = s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "fields": true})).unwrap();
+    assert!(!r["notHonoured"].as_array().unwrap().iter().any(|v| v == "fields"), "{r}");
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let marked: Vec<bool> = p
+        .objects_with_offsets()
+        .filter(|(_, o)| matches!(o, InlineObject::Field { .. }))
+        .map(|(off, _)| {
+            let c = p.props_of_char(off);
+            c.del.is_some() || c.ins.is_some()
+        })
+        .collect();
+    assert_eq!(marked, [false], "the field stays one unmarked field");
+    let _ = std::fs::remove_file(&rev_path);
+}
+
+#[test]
 fn compare_bounds_total_diff_work() {
     // Many long, slightly different paragraphs: each pair alone fits one comparison table,
     // but the work over all pairs must stay bounded. Pairs past the budget are compared

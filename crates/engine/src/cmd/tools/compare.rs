@@ -7,7 +7,7 @@ use super::{
 use wordcraft_doc::para::OBJ;
 
 /// Compare and Combine take the same settings.
-pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
+pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables and fields, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
 
 /// What Compare / Combine compares (the More >> settings of Word's dialog).
 struct CompareOptions {
@@ -50,7 +50,8 @@ const MAX_CHAR_DIFF: usize = 2000;
 /// Compare the current document (original, or `original` from a file) with a revised one: the
 /// result shows the differences as tracked insertions, deletions and formatting changes, labelled
 /// with `author`. Options Word offers that the comparison can't honour yet (moves, comments,
-/// headers and footers, text boxes, fields) are accepted and listed in the result. Footnotes and
+/// headers and footers, text boxes) are accepted and listed in the result; tables and fields are
+/// always compared. Footnotes and
 /// endnotes are compared by default (`footnotes`: true), tracking edits, insertions, deletions,
 /// and paragraph formatting changes within note stories.
 /// When character-level comparison is requested (`"level": "character"`) but any paragraph exceeds
@@ -87,8 +88,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         characters: matches!(level, "character" | "char"),
     };
     let compare_notes = p::bool(v, "footnotes").unwrap_or(true);
-    let mut not_honoured: Vec<&str> =
-        ["moves", "comments", "headersFooters", "textBoxes", "fields"].into_iter().filter(|k| v.get(*k).is_some()).collect();
+    let mut not_honoured: Vec<&str> = ["moves", "comments", "headersFooters", "textBoxes"].into_iter().filter(|k| v.get(*k).is_some()).collect();
     let author = p::str(v, "author").map(str::trim).filter(|a| !a.is_empty()).map(str::to_string).unwrap_or_else(|| s.author.clone());
     let date = crate::cmd::now_iso();
     let mut budget = MAX_COMPARE_CELLS;
@@ -1839,8 +1839,9 @@ fn flatten_region(out: &mut Vec<Op>, region: &[(Op, usize, Kind)]) {
     out.extend(std::iter::repeat_n(Op::Ins, inss));
 }
 
-/// A token of a changed paragraph: a word (or character), or an inline object without text
-/// of its own (a text box anchor, a picture, a bookmark…), which is compared and kept whole.
+/// A token of a changed paragraph: a word (or character), or an inline object compared and kept
+/// whole: one without text of its own (a text box anchor, a picture, a bookmark…) or a field,
+/// whose text is its result.
 /// Each token also carries the byte range it came from in its source paragraph, so the output
 /// segment can take the formatting of the run it came from instead of the paragraph's first run.
 enum Tok<'a> {
@@ -1854,39 +1855,23 @@ enum Tok<'a> {
 enum Key {
     Text(String),
     Obj(Box<InlineObject>, Vec<String>),
-    /// A field: its code (spacing collapsed) and its result as the options say.
-    Field(String, String),
+    /// A field: its code's words and the field with its result as the options say (see [`field_key`]).
+    Field(Vec<(String, bool)>, Box<InlineObject>),
 }
 
-/// A field code with its spacing collapsed, except inside double quotes, where a file name or
-/// text argument can hold meaningful spaces.
-fn collapse_outside_quotes(instr: &str) -> String {
-    let mut out = String::with_capacity(instr.len());
-    let (mut quoted, mut pending, mut escaped) = (false, false, false);
-    for c in instr.chars() {
-        if quoted {
-            // Inside quotes a backslash escapes the next character, so `\"` does not end them
-            // (the way `field_words` reads them).
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else {
-                quoted = c != '"';
-            }
-            out.push(c);
-        } else if c.is_whitespace() {
-            pending = !out.is_empty();
-        } else {
-            if pending {
-                out.push(' ');
-                pending = false;
-            }
-            quoted = c == '"';
-            out.push(c);
-        }
+/// The comparison key of a field: its code as words (as `field_words` reads them, so spacing
+/// outside quotes does not count) and its result as the options say, with the rest of the field
+/// (form data such as a check box's state, the locked flag…) compared as it is, so a toggled
+/// check box is a changed field.
+fn field_key(o: &InlineObject, opts: &CompareOptions) -> Key {
+    let mut o = o.clone();
+    let mut words = Vec::new();
+    if let InlineObject::Field { instr, result, .. } = &mut o {
+        words = crate::cmd::references::field_words(instr);
+        instr.clear();
+        *result = opts.key(result);
     }
-    out
+    Key::Field(words, Box::new(o))
 }
 
 /// Computes a comparison key for an inline object, taking text box content from `parts` into account.
@@ -2099,7 +2084,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         let key = |t: &Tok<'_>| match t {
             Tok::Text(t, _) => Key::Text(ctx.opts.key(t)),
             // A field whose code or result changed is the old field deleted and the new one inserted.
-            Tok::Obj(InlineObject::Field { instr, result, .. }, _) => Key::Field(collapse_outside_quotes(instr), ctx.opts.key(result)),
+            Tok::Obj(o @ InlineObject::Field { .. }, _) => field_key(o, ctx.opts),
             Tok::Obj(o, _) => obj_key(&doc.parts, o),
         };
         (ta.iter().map(&key).collect(), tb.iter().map(&key).collect())
