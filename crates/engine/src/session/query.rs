@@ -796,3 +796,37 @@ mod text_box_anchor_tests {
         assert_eq!(session.rev(), rev);
     }
 }
+
+#[cfg(test)]
+mod text_box_anchor_rollback_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scoped_text_box_anchors_refresh_after_rollback_and_revision_reuse() {
+        let mut session = Session::new(Document::from_text("Body"));
+        let info = session.run("insert.textBox", &json!({"text": "Box"})).unwrap();
+        let part = u32::try_from(info["story"].as_u64().unwrap()).unwrap();
+        let saved_doc = session.doc.clone();
+        let saved_rev = session.rev();
+        let start = Pos::body(0, 0);
+        let props = CharProps::default();
+        let _outer = session.reuse_text_box_anchors();
+        session.doc.insert_text(&start, "discarded ", &props).unwrap();
+        session.touch();
+        let temporary_rev = session.rev();
+        let stale = session.text_box_anchor(part).unwrap();
+        let inner = session.reuse_text_box_anchors();
+        assert_eq!(session.text_box_anchor(part).as_ref(), Some(&stale));
+        session.doc = saved_doc;
+        session.restore_rev(saved_rev);
+        session.doc.insert_text(&start, "kept ", &props).unwrap();
+        session.touch();
+        assert_eq!(session.rev(), temporary_rev);
+        let fresh = session.doc.text_box_anchor(part).unwrap();
+        assert_ne!(fresh, stale);
+        assert_eq!(session.text_box_anchor(part).as_ref(), Some(&fresh));
+        drop(inner);
+        assert_eq!(session.text_box_anchor(part), Some(fresh));
+    }
+}
