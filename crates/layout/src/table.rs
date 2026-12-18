@@ -64,7 +64,7 @@ pub struct CellPart {
     /// splitting the row; `None` for a cell at the top.
     pub(crate) align: Option<CellAlign>,
     /// Its background picture, laid out again in each part of the cell when the row splits.
-    pub(crate) picture: Option<std::sync::Arc<wordcraft_doc::props::CellPicture>>,
+    pub(crate) pictures: CellPictures,
 }
 
 /// The vertical alignment applied to a cell's content (see [`CellPart::align`]).
@@ -614,6 +614,8 @@ struct CellBox {
     turned: Option<Turned>,
     /// Where the content ends below the cell's top (before vertical alignment).
     end: f32,
+    /// The background pictures of the cells of tables nested in it ([`CellPart::pictures`]).
+    pictures: CellPictures,
 }
 
 struct TableFrame {
@@ -926,7 +928,7 @@ impl TableLayout {
                         content: content_start..content_end,
                         end: None,
                         align: None,
-                        picture: part.picture.clone(),
+                        pictures: part.pictures.clone(),
                     });
                     continue;
                 }
@@ -956,7 +958,7 @@ impl TableLayout {
                     Some(CellAlign { valign: al.valign, dy: al.dy, height: al.height })
                 }
             });
-            cells.push(CellPart { top: part.top, items: first..items.len(), content, end, align, picture: part.picture.clone() });
+            cells.push(CellPart { top: part.top, items: first..items.len(), content, end, align, pictures: part.pictures.clone() });
         }
         Some(RowLayout { height: row.height, items, bottom: row.bottom, edge: row.edge, cells, merge: row.merge.clone() })
     }
@@ -1056,8 +1058,8 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             let insets = margins[0] + margins[2] + band_t + band_b;
             let turn = cell.props.text_direction;
             let mut turned = None;
-            let (items, h) = if cell.props.vmerge == VMerge::Continue {
-                (Vec::new(), 0.0)
+            let (items, h, pictures) = if cell.props.vmerge == VMerge::Continue {
+                (Vec::new(), 0.0, Vec::new())
             } else if turn.is_turned() {
                 collapsed = false;
                 // Turned text: its lines run along the cell's height. An exact row height sets
@@ -1087,7 +1089,8 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     }
                 };
                 let prev_nums = ctx.num_log.replace(Vec::new());
-                let BoxLayout { items, height, floats_bottom, .. } = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
+                let BoxLayout { items, height, floats_bottom, pictures, .. } =
+                    layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
                 let nums = ctx.num_log.take().unwrap_or_default();
                 ctx.num_log = prev_nums.map(|mut prev| {
                     for &num in &nums {
@@ -1100,9 +1103,9 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 let across = height.max(floats_bottom);
                 let snap = (snap.0.subset(&ctx.numbering, &nums), snap.1);
                 turned = Some(Turned { turn, len, across, snap, region, ci, top: margins[0] + band_t });
-                (items, len)
+                (items, len, pictures)
             } else {
-                let BoxLayout { mut items, mut height, floats_bottom, last_top, table_areas, .. } = layout_box(
+                let BoxLayout { mut items, mut height, floats_bottom, last_top, table_areas, pictures, .. } = layout_box(
                     ctx,
                     BoxInput {
                         context: BoxContext::Cell { text, left: -margins[1], right: x1 - x0 - margins[1], clamp: true },
@@ -1123,7 +1126,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     it.translate(x0 + margins[1], margins[0] + band_t);
                 }
                 // The cell grows to hold its floating tables.
-                (items, height.max(floats_bottom))
+                (items, height.max(floats_bottom), pictures)
             };
             let h = h + insets;
             let end = h - margins[2] - band_b;
@@ -1151,6 +1154,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 span,
                 turned,
                 end,
+                pictures,
             });
             g += span;
         }
@@ -1524,7 +1528,8 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             // of a split row or a shortened merge.
             let own = t.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref());
             let picture = kept_picture(own, merge_picture.get(&c.g).copied(), c.vmerge == VMerge::Continue);
-            parts.push(CellPart { top, items: first..items.len(), content, end, align, picture });
+            let pictures = with_own_picture(c.pictures, path, (ri, ci), picture);
+            parts.push(CellPart { top, items: first..items.len(), content, end, align, pictures });
         }
         if row_has_merge && !row_merges.is_empty() {
             merges.push((ri, row_merges));
@@ -1732,7 +1737,8 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 && background(it)
             {
                 let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
-                let part = |r: Rect| Placed::Clip { rect: r, spin: *spin, items: fragment_background(c.picture.as_deref(), pictures, *rect, r) };
+                let part =
+                    |r: Rect| Placed::Clip { rect: r, spin: *spin, items: fragment_background(clip_picture(row, c, rect), pictures, *rect, r) };
                 a.extend(above.map(part));
                 b.extend(below.map(part));
                 continue;
@@ -1831,7 +1837,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             }
         }
         record_split_content_boundary(&c.content, &mut content, c.items.end, b.len());
-        parts.push(CellPart { top: c.top, items: start..b.len(), content, end: end.map(|e| e - shift), align: None, picture: c.picture.clone() });
+        parts.push(CellPart { top: c.top, items: start..b.len(), content, end: end.map(|e| e - shift), align: None, pictures: c.pictures.clone() });
     }
     // The part left on the page is placed and never split again.
     Some((
@@ -1843,7 +1849,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             cells: Vec::new(),
             // Every merge in the row runs on from this part, those ending in the row too.
             merge: MergeEdges {
-                top: row.merge.top.clone(),
+                top: merge_top(row, |r| Rect::new(r.x, r.y, r.w, r.h.min(cut - r.y).max(0.0))),
                 end: at_y(&row.merge.end, cut),
                 spans: [row.merge.spans.as_slice(), &row.merge.ends].concat(),
                 ends: Vec::new(),
@@ -1856,7 +1862,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             edge: row.edge,
             cells: parts,
             merge: MergeEdges {
-                top: shorter(row, row.height - height),
+                top: merge_top(row, |r| Rect::new(r.x, r.y, r.w, r.h - (row.height - height))),
                 end: at_y(&row.merge.end, height),
                 spans: row.merge.spans.clone(),
                 ends: row.merge.ends.clone(),
@@ -1881,32 +1887,62 @@ fn at_y(items: &[Placed], y: f32) -> Vec<Placed> {
         .collect()
 }
 
+/// The background pictures a cell part keeps, by the table path, row and cell of the area each covers: those of the
+/// cells of tables nested in the cell, and the cell's own (a merge's for a cell it covers).
+pub(crate) type CellPictures = Vec<(wordcraft_doc::Path, usize, usize, std::sync::Arc<wordcraft_doc::props::CellPicture>)>;
+
+/// `nested` with the picture of the cell `ri`, `ci` of the table at `path`, if it has one.
+fn with_own_picture(
+    mut nested: CellPictures,
+    path: &[u32],
+    (ri, ci): (usize, usize),
+    picture: Option<std::sync::Arc<wordcraft_doc::props::CellPicture>>,
+) -> CellPictures {
+    nested.extend(picture.map(|p| (wordcraft_doc::Path(path.to_vec()), ri, ci, p)));
+    nested
+}
+
+impl CellPart {
+    /// The background picture of the cell area `it` (a [`Placed::Cell`]), if this part keeps one for it.
+    fn picture_of(&self, it: &Placed) -> Option<&std::sync::Arc<wordcraft_doc::props::CellPicture>> {
+        let Placed::Cell { table, row, cell, .. } = it else { return None };
+        self.pictures.iter().find(|(t, r, c, _)| t == table && r == row && c == cell).map(|(.., p)| p)
+    }
+}
+
+/// The background picture of the clip over `area` among `c`'s items in `row`: the picture of the cell whose area it
+/// is, the cell's own or a nested table's cell's.
+fn clip_picture<'a>(row: &RowLayout, c: &'a CellPart, area: &Rect) -> Option<&'a wordcraft_doc::props::CellPicture> {
+    let items = row.items.get(c.items.clone())?;
+    let owner = items.iter().find(|it| matches!(it, Placed::Cell { rect, covered: false, .. } if rect == area))?;
+    c.picture_of(owner).map(|p| p.as_ref())
+}
+
 /// The background picture of the cell of `row` in the column of `area` (`x` and width, relative to
 /// the row): its own, or a merge's for a cell the merge covers. A cell part's own area is its last
 /// item.
 pub(crate) fn cell_background<'a>(row: &'a RowLayout, area: &Rect) -> Option<&'a std::sync::Arc<wordcraft_doc::props::CellPicture>> {
     let column = |rect: &Rect| (rect.x - area.x).abs() < 0.01 && (rect.w - area.w).abs() < 0.01;
-    row.cells
-        .iter()
-        .find(|c| matches!(c.items.end.checked_sub(1).and_then(|i| row.items.get(i)), Some(Placed::Cell { rect, .. }) if column(rect)))
-        .and_then(|c| c.picture.as_ref())
+    row.cells.iter().find_map(|c| {
+        let own = c.items.end.checked_sub(1).and_then(|i| row.items.get(i))?;
+        if matches!(own, Placed::Cell { rect, .. } if column(rect)) { c.picture_of(own) } else { None }
+    })
 }
 
-/// Shorten a merge's continuation backgrounds by the height removed from its first row. A
-/// background picture is laid out again in the shortened area.
-fn shorter(row: &RowLayout, by: f32) -> Vec<Placed> {
-    let shorten = |rect: &Rect| Rect::new(rect.x, rect.y, rect.w, rect.h - by);
+/// A merge's continuing backgrounds ([`MergeEdges::top`]) over the areas `to` gives for theirs, a background
+/// picture laid out again in its area.
+fn merge_top(row: &RowLayout, to: impl Fn(&Rect) -> Rect) -> Vec<Placed> {
     row.merge
         .top
         .iter()
         .map(|it| match it {
-            Placed::Fill { rect, color } => Placed::Fill { rect: shorten(rect), color: *color },
+            Placed::Fill { rect, color } => Placed::Fill { rect: to(rect), color: *color },
             Placed::Clip { rect, spin, items } => {
-                let short = shorten(rect);
+                let part = to(rect);
                 Placed::Clip {
-                    rect: short,
+                    rect: part,
                     spin: *spin,
-                    items: fragment_background(cell_background(row, rect).map(|p| p.as_ref()), items, *rect, short),
+                    items: fragment_background(cell_background(row, rect).map(|p| p.as_ref()), items, *rect, part),
                 }
             }
             other => other.clone(),

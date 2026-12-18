@@ -964,9 +964,9 @@ pub(crate) fn below(excl: &[WrapArea], mut y: f32, x0: f32, x1: f32) -> f32 {
     y
 }
 
-/// A merged cell's background picture placed on a page: its column (`x` on the page and width) and
-/// the picture.
-type KeptPicture = (f32, f32, std::sync::Arc<wordcraft_doc::props::CellPicture>);
+/// A merged cell's background picture placed on a page: its clip's place there (`x`, top `y` and width) and the
+/// picture.
+type KeptPicture = (f32, f32, f32, std::sync::Arc<wordcraft_doc::props::CellPicture>);
 
 /// Lay a merged cell's background clip placed at `x` out again from `row`'s picture for the cell, in
 /// the clip as placed (cut at the page's end), and keep the picture for where the fragment ends.
@@ -975,14 +975,16 @@ fn lay_merge_picture(it: &mut Placed, row: &table::RowLayout, x: f32, kept: &mut
         && let Some(picture) = table::cell_background(row, &Rect::new(rect.x - x, rect.y, rect.w, rect.h))
     {
         *items = table::fragment_background(Some(picture), items, *rect, *rect);
-        kept.push((rect.x, rect.w, picture.clone()));
+        kept.push((rect.x, rect.y, rect.w, picture.clone()));
     }
 }
 
-/// Lay a merged cell's background clip cut where its fragment ends out again in what is left of it.
+/// Lay a merged cell's background clip cut where its fragment ends out again in what is left of it, from the
+/// picture kept for that clip (a merge that ended above in the same column has its own).
 fn refit_merge_picture(it: &mut Placed, kept: &[KeptPicture]) {
     if let Placed::Clip { rect, items, .. } = it
-        && let Some((.., picture)) = kept.iter().find(|(kx, kw, _)| (rect.x - kx).abs() < 0.01 && (rect.w - kw).abs() < 0.01)
+        && let Some((.., picture)) =
+            kept.iter().find(|(kx, ky, kw, _)| (rect.x - kx).abs() < 0.01 && (rect.y - ky).abs() < 0.01 && (rect.w - kw).abs() < 0.01)
     {
         *items = table::fragment_background(Some(picture), items, *rect, *rect);
     }
