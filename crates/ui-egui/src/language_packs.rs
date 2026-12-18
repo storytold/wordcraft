@@ -2281,7 +2281,7 @@ mod tests {
             }
         }
         let _reset = Reset;
-        let mut inner = FixedBackend::sample();
+        let inner = FixedBackend::sample();
         inner.network.store(true, Ordering::Relaxed);
         let backend = std::sync::Arc::new(Hostile { inner, message: "catalog failure".into() });
         packs::set_background(None);
