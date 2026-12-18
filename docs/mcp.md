@@ -1,6 +1,6 @@
 # MCP server
 
-> **Last updated:** 2026-12-09 · `insert_table` uses the normal table style when the imported document lacks GridTable1Light (#7669). Earlier: turning agents off in File › Options › Agents applies even while an agent sends input; with the flag, roots given to `mcp` are for headless work only and calls to the window work in its agent folders, as before. Earlier: `mcp` without the flag needs both roots also for the window, and goes to the window only when they are its agent folders (shared rule 18, RFC-0015 §6); two setups with the CLI alone: agents in the open window (File › Options › Agents › Let AI agents use this window, then `wordcraft-cli mcp`), or headless (`wordcraft-cli mcp --headless` with both roots). Earlier: command `format.set`/`para.set`/`styles.modify`/table-style `para` params refuse unknown field names, and a `null` keeps the current value (#8350). Earlier: agents in the open window (#8415); `--connect` is deprecated. Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: a `tools/call` with an extra top-level argument the tool's schema does not list still runs, while declared arguments are checked as before (#6972). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
+> **Last updated:** 2026-12-12 · Command-line scripts document where a successful command reports a warning (#8927). Earlier: `insert_table` uses the normal table style when the imported document lacks GridTable1Light (#7669). Earlier: turning agents off in File › Options › Agents applies even while an agent sends input; with the flag, roots given to `mcp` are for headless work only and calls to the window work in its agent folders, as before. Earlier: `mcp` without the flag needs both roots also for the window, and goes to the window only when they are its agent folders (shared rule 18, RFC-0015 §6); two setups with the CLI alone: agents in the open window (File › Options › Agents › Let AI agents use this window, then `wordcraft-cli mcp`), or headless (`wordcraft-cli mcp --headless` with both roots). Earlier: command `format.set`/`para.set`/`styles.modify`/table-style `para` params refuse unknown field names, and a `null` keeps the current value (#8350). Earlier: agents in the open window (#8415); `--connect` is deprecated. Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: a `tools/call` with an extra top-level argument the tool's schema does not list still runs, while declared arguments are checked as before (#6972). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
 
 WordCraft speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so
 Claude and other agents can write and edit documents.
@@ -98,6 +98,11 @@ both roots it stops with an error naming the two flags (shared rule 18, #7124). 
 `--headless`, while agents are let into the window and the roots are its agent folders, `mcp` goes
 to the window instead.
 
+A headless session, also the one `mcp` falls back to when the window is closed, uses the system region for
+its initial blank page, New documents and plain-text, Markdown and HTML imports. `WORDCRAFT_REGION` overrides
+locale detection, as in `run` and `convert`. Opening a file with an explicit page size keeps that size. RTF
+and ODT retain their existing format-specific geometry defaults.
+
 `--author NAME` names the agent on tracked changes and comments in a headless session ([Tracked
 changes by an agent](#tracked-changes-by-an-agent)).
 
@@ -164,7 +169,10 @@ status 1, and nothing is saved. Every output is checked (known extension, folder
 
 With `--print`, successful commands write `id: <JSON>` records to stdout. Successful saves then
 write `wrote <path>` confirmations on the same stream, including when `--print` is absent. A script
-that consumes command results should parse the JSON only in the result records. Use the MCP server
+that consumes command results should parse the JSON only in the result records. If a command succeeds
+with a warning, the default output includes one warning on stderr. With `--print`, the result's
+`warning` field carries the message. For example, `insert.link` reports when a selection across
+paragraphs keeps its original text despite a supplied display label. Use the MCP server
 for framed JSON responses.
 
 ## Tracked changes by an agent
@@ -191,7 +199,7 @@ config works across the suite) keep the agent to the folders you give it:
   file was opened through a link (#3736).
 - Every file a command writes must lie inside the **write root**: `save_document`, `file.save`,
   `file.saveAs`, `file.rename` (the file and its new name), `file.exportPdf`, `file.exportPng`, `file.printPdf`,
-  `file.saveTemplate`, and `mailings.finish` with a `path`. `font.add` and `font.remove` change the
+  `file.saveTemplate`, `mailings.finish` with a `path`, and `object.saveEmbedded` with a `path`. `font.add` and `font.remove` change the
   user font folder, so they are refused when it is outside the write root (#3692), and so are
   `proof.installPack` and `proof.removePack`, which change the font store's `language-packs`
   folder. A save replaces
@@ -222,7 +230,7 @@ What the roots do not cover: commands that take no path (`text.insert`, `execute
 works on the open document) can still read and change that document, and `get_text` and
 `inspect_document` return it. The Zotero commands talk to a local Zotero over a socket, not to files.
 Anything that reads or writes a path goes through one place in the engine (`io::open_path_with`,
-`io::save_path_with`, `io::read_file`, `io::write_file`); a test keeps command modules from
+`io::save_path_with`, `io::read_file`, `io::write_file`, `io::write_file_beside_open`); a test keeps command modules from
 touching the file system on their own.
 
 The checks hold for every thread of the server process. A path is checked, then opened: another
