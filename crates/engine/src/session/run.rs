@@ -31,6 +31,12 @@ struct ElsewhereContext {
     move_before: Option<crate::cmd::moves::PendingMove>,
 }
 
+/// The params a command is recorded with: a direct Action Pen call carries the classification it
+/// executes as, while every other command keeps its params unchanged.
+fn recorded_params(s: &mut Session, id: &str, params: &Value) -> Option<Value> {
+    if id == "draw.actionPenStroke" { Some(crate::cmd::draw::action_pen::recorded_params(s, params)) } else { None }
+}
+
 impl Session {
     fn leave_math_for_command(&mut self, id: &str) {
         self.math_left = false;
@@ -151,7 +157,7 @@ impl Session {
             && (spec.mutates || id.starts_with("caret.") || id.starts_with("select."));
         // A direct Action Pen call is recorded with the classification it executes as, so
         // playback cannot reclassify its page points against moved text.
-        let recorded = if id == "draw.actionPenStroke" { Some(crate::cmd::draw::action_pen::recorded_params(self, params)) } else { None };
+        let recorded = recorded_params(self, id, params);
         // A password never lands in a recorded macro or Repeat.
         let kept = || {
             let mut p = recorded.clone().unwrap_or_else(|| params.clone());
