@@ -71,6 +71,20 @@ pub enum Gesture {
 }
 
 impl Gesture {
+    /// The gesture's exact target positions as JSON: a recorded stroke carries this so playback
+    /// acts only on the same text range it was drawn against.
+    pub fn target_json(&self) -> Value {
+        let pos = |p: &Pos| serde_json::to_value(p).unwrap_or(Value::Null);
+        match self {
+            Gesture::Select { a, b } => json!({"select": [pos(a), pos(b)]}),
+            Gesture::Delete { ranges } => json!({"delete": ranges.iter().map(|(a, b)| json!([pos(a), pos(b)])).collect::<Vec<_>>()}),
+            Gesture::Join { a, b } => json!({"join": [pos(a), pos(b)]}),
+            Gesture::Split { at } => json!({"split": pos(at)}),
+            Gesture::Insert { at } => json!({"insert": pos(at)}),
+            Gesture::NewLine { at } => json!({"newLine": pos(at)}),
+        }
+    }
+
     /// Its name, for command results and messages.
     pub fn name(&self) -> &'static str {
         match self {
@@ -991,33 +1005,49 @@ fn ink_fallback(s: &mut Session, v: &Value, pts: &[[f32; 2]]) -> CmdResult {
     Ok(out)
 }
 
+/// A recorded gesture cannot be replayed as anything else: it fails so Repeat reports it and
+/// macro playback stops before a later step runs without the placement this one would have made.
+fn stale_stroke() -> CmdError {
+    CmdError::Failed("the recorded Action Pen stroke was drawn on another document, revision or target".into())
+}
+
 /// A recorded stroke (`gesture` param, passed by the canvas) keeps the classification it was
-/// drawn as: an ink stroke replays as ink, and a gesture replays only against the revision it
-/// was drawn on and while its points still read as the same gesture. Repeat and macro playback
-/// carry the same params, so a saved page-point stroke cannot turn from ink into a text edit
-/// under a layout that moved.
+/// drawn as: an ink stroke replays as ink, while a gesture replays only on the document, revision
+/// and exact target it was drawn against. Repeat and macro playback carry the same params, so a
+/// saved page-point stroke can neither turn from ink into a text edit under a layout that moved
+/// nor edit another document or a reflowed range.
 pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
-    let (page, layout) = super::page_param(s, v)?;
+    let recorded = p::str(v, "gesture");
+    let recorded_ink = recorded == Some("ink");
+    let recorded_gesture = recorded.filter(|g| *g != "ink");
+    // A recorded gesture's freshness is checked before its saved page is resolved: the page may
+    // no longer exist, and that must still fail as a stale playback step rather than as bad params.
+    if recorded_gesture.is_some() && (p::u64(v, "document") != Some(s.document_id()) || p::u64(v, "rev") != Some(s.rev())) {
+        return Err(stale_stroke());
+    }
+    let (page, layout) = match super::page_param(s, v) {
+        Ok(found) => found,
+        Err(_) if recorded_gesture.is_some() => return Err(stale_stroke()),
+        Err(err) => return Err(err),
+    };
     let pg = layout.pages.get(page).ok_or_else(|| CmdError::Params(format!("no page {page}")))?;
     let (pw, ph) = (pg.w.max(1.0), pg.h.clamp(1.0, 1.0e5));
     // The whole stroke, up to the budget `clean` samples from: the preview classifies every point
     // the pointer collected, so release must too, or a stroke whose first points close a loop
     // while the rest carries on would select on release and show nothing live.
     let pts = super::points_param(v, MAX_GESTURE_POINTS.saturating_mul(8), pw, ph)?;
-    let recorded = p::str(v, "gesture");
-    if recorded == Some("ink") {
+    if recorded_ink {
         return ink_fallback(s, v, &pts);
-    }
-    if recorded.is_some() && p::u64(v, "rev").is_some_and(|rev| rev != s.rev()) {
-        return Ok(json!({"gesture": "dropped"}));
     }
     let text = text_for_stroke(s, &layout, page, &pts);
     let Some(gesture) = classify_in(s, &pts, &text) else {
-        return if recorded.is_some() { Ok(json!({"gesture": "dropped"})) } else { ink_fallback(s, v, &pts) };
+        return if recorded_gesture.is_some() { Err(stale_stroke()) } else { ink_fallback(s, v, &pts) };
     };
     let name = gesture.name();
-    if recorded.is_some_and(|want| want != name) {
-        return Ok(json!({"gesture": "dropped"}));
+    if let Some(want) = recorded_gesture
+        && (want != name || v.get("target") != Some(&gesture.target_json()))
+    {
+        return Err(stale_stroke());
     }
     match gesture {
         Gesture::Select { a, b } => {

@@ -722,27 +722,103 @@ fn a_replayed_ink_stroke_stays_ink_after_text_moves_under_its_points() {
     assert_eq!(super::ink(&s).len(), 2, "it draws a second ink stroke");
 }
 
+/// The params a canvas release records for a gesture: its classification, target, document and
+/// revision. Returns the params and the gesture's name.
+fn recorded_stroke(s: &mut Session, pts: &[[f32; 2]]) -> (serde_json::Value, &'static str) {
+    let layout = s.layout();
+    let g = action_pen::preview(s, &layout, 0, pts).expect("a gesture");
+    let params = json!({
+        "page": 0,
+        "points": pts,
+        "gesture": g.name(),
+        "rev": s.rev(),
+        "document": s.document_id(),
+        "target": g.target_json(),
+    });
+    (params, g.name())
+}
+
 /// A recorded Action Pen gesture is bound to the revision it was drawn on: replayed after the
-/// document changed, it is dropped instead of editing the new text under its points.
+/// document changed, it fails and macro playback stops before a later step runs.
 #[test]
-fn a_replayed_gesture_is_dropped_after_the_document_changed() {
+fn a_replayed_gesture_fails_after_the_document_changed() {
     let mut s = session("alpha beta gamma");
     let r = word_box(&text_map(&mut s), 0, 5);
     let pts = across(r.x, r.right(), r.y + r.h / 2.0);
+    let (params, name) = recorded_stroke(&mut s, &pts);
+    assert_eq!(name, "delete", "the stroke crosses the word");
     let before = s.doc.plain_text(StoryRef::Body);
-    let layout = s.layout();
-    let gesture = action_pen::preview(&s, &layout, 0, &pts).map_or("ink", |g| g.name());
-    assert_eq!(gesture, "delete", "the stroke crosses the word");
-    let rev = s.rev();
-    s.run("tools.recordMacro", &json!({"name": "cross"})).unwrap();
-    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts, "gesture": gesture, "rev": rev})).unwrap();
+    let out = s.run("draw.actionPenStroke", &params).unwrap();
     assert_eq!(out["gesture"], json!("delete"), "{out}");
-    s.run("tools.recordMacro", &json!({})).unwrap();
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc.plain_text(StoryRef::Body), before);
+    s.run(
+        "tools.macros",
+        &json!({"define": {"name": "cross", "steps": [
+            {"command": "draw.actionPenStroke", "params": params},
+            {"command": "text.insert", "params": {"text": "Z"}},
+        ]}}),
+    )
+    .unwrap();
     s.run("document.setText", &json!({"text": "different words here"})).unwrap();
-    let out = s.run("tools.macros", &json!({"run": "cross"})).unwrap();
-    assert_eq!(out["ran"], json!("cross"), "{out}");
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "different words here", "the replayed gesture edits nothing");
-    assert!(super::ink(&s).is_empty(), "a dropped gesture adds no ink");
+    let err = s.run("tools.macros", &json!({"run": "cross"})).unwrap_err();
+    assert!(format!("{err}").contains("recorded Action Pen stroke"), "{err}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "different words here", "the stale gesture edits nothing and stops the next step");
+    assert!(super::ink(&s).is_empty(), "a refused gesture adds no ink");
+}
+
+/// A recorded gesture does not replay in another document that happens to have the same revision.
+#[test]
+fn a_recorded_gesture_does_not_replay_in_another_document_at_the_same_revision() {
+    let mut a = session("alpha beta gamma");
+    let mut b = session("alpha beta gamma");
+    assert_eq!(a.rev(), b.rev(), "both documents are at the same revision");
+    assert_ne!(a.document_id(), b.document_id(), "the documents are distinct");
+    let r = word_box(&text_map(&mut a), 0, 5);
+    let pts = across(r.x, r.right(), r.y + r.h / 2.0);
+    let (params, name) = recorded_stroke(&mut a, &pts);
+    assert_eq!(name, "delete");
+    let out = a.run("draw.actionPenStroke", &params).unwrap();
+    assert_eq!(out["gesture"], json!("delete"), "{out}");
+    let err = b.run("draw.actionPenStroke", &params).unwrap_err();
+    assert!(format!("{err}").contains("recorded Action Pen stroke"), "{err}");
+    assert_eq!(b.doc.plain_text(StoryRef::Body), "alpha beta gamma", "the gesture does not edit the other document");
+}
+
+/// A recorded gesture replays only against the exact target range it was drawn on.
+#[test]
+fn a_recorded_gesture_requires_its_original_target() {
+    let mut s = session("alpha beta gamma");
+    let map = text_map(&mut s);
+    let r = word_box(&map, 0, 5);
+    let other = word_box(&map, 6, 10);
+    let pts = across(r.x, r.right(), r.y + r.h / 2.0);
+    let other_pts = across(other.x, other.right(), other.y + other.h / 2.0);
+    let (mut params, name) = recorded_stroke(&mut s, &pts);
+    assert_eq!(name, "delete");
+    let layout = s.layout();
+    let other = action_pen::preview(&s, &layout, 0, &other_pts).expect("a gesture on the second word");
+    params["target"] = other.target_json();
+    let err = s.run("draw.actionPenStroke", &params).unwrap_err();
+    assert!(format!("{err}").contains("recorded Action Pen stroke"), "{err}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "alpha beta gamma", "a target mismatch edits nothing");
+}
+
+/// A stale recorded gesture fails as stale even when its saved page no longer exists; live
+/// strokes and recorded ink keep the normal page validation.
+#[test]
+fn a_stale_recorded_gesture_fails_before_its_saved_page_is_resolved() {
+    let mut s = session("alpha beta gamma");
+    let r = word_box(&text_map(&mut s), 0, 5);
+    let pts = across(r.x, r.right(), r.y + r.h / 2.0);
+    let (mut params, name) = recorded_stroke(&mut s, &pts);
+    assert_eq!(name, "delete");
+    params["page"] = json!(99);
+    let err = s.run("draw.actionPenStroke", &params).unwrap_err();
+    assert!(format!("{err}").contains("recorded Action Pen stroke"), "a stale gesture is not a page error: {err}");
+    let live = s.run("draw.actionPenStroke", &json!({"page": 99, "points": pts})).unwrap_err();
+    assert!(format!("{live}").contains("no page 99"), "{live}");
+    params["gesture"] = json!("ink");
+    let ink = s.run("draw.actionPenStroke", &params).unwrap_err();
+    assert!(format!("{ink}").contains("no page 99"), "{ink}");
 }

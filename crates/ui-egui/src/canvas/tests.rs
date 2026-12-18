@@ -3032,6 +3032,8 @@ fn the_action_pen_line_through_text_deletes_with_the_pointer() {
     assert_eq!(cells.len(), 16, "the first line \"alpha beta gamma\" is laid out");
     let y = cells[0].y + cells[0].h / 2.0;
     let (x0, x1) = (cells[0].x - 2.0, cells[4].right() + 2.0);
+    let rev = h.state().session.rev();
+    let doc = h.state().session.document_id();
     let screen = |h: &mut H, x: f32, y: f32| page_to_screen(h.state_mut(), 0, x, y).expect("on screen");
     let start = screen(&mut h, x0, y);
     h.event(Event::PointerMoved(start));
@@ -3050,6 +3052,12 @@ fn the_action_pen_line_through_text_deletes_with_the_pointer() {
     }
     assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), " beta gamma\nsecond line", "the crossed word went");
     assert_eq!(body_ink(h.state()), 0, "no ink was committed");
+    let (id, params) = h.state().session.last_command.clone().expect("the stroke was recorded");
+    assert_eq!(id, "draw.actionPenStroke");
+    assert_eq!(params["gesture"], json!("delete"), "the recorded stroke keeps its classification: {params}");
+    assert_eq!(params["rev"], json!(rev), "and the revision it was drawn on: {params}");
+    assert_eq!(params["document"], json!(doc), "and the document it was drawn in: {params}");
+    assert!(params["target"]["delete"].is_array(), "and the deleted range it targeted: {params}");
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "alpha beta gamma\nsecond line", "one undo step");
 }

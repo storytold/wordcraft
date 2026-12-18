@@ -282,14 +282,17 @@ impl CanvasTool for InkCanvasTool<'_> {
             // previewed on: if the text under the points changed, the stroke goes instead.
             if !d.action || (d.rev == self.app.session.rev() && Arc::ptr_eq(&d.layout, self.layout)) {
                 if d.action {
-                    // Carry the classification and revision the preview used, so Repeat and
-                    // macro playback cannot re-read the saved page points as a later gesture.
-                    let gesture =
-                        wordcraft_engine::cmd::draw::action_pen::preview(&self.app.session, self.layout, d.page, &d.pts).map_or("ink", |g| g.name());
-                    let _ = self.app.run(
-                        "draw.actionPenStroke",
-                        json!({"page": d.page, "points": d.pts, "tool": d.tool.name(), "gesture": gesture, "rev": d.rev}),
-                    );
+                    // Carry the classification, document, revision and target the preview used, so
+                    // Repeat and macro playback cannot re-read the saved page points as a later
+                    // gesture, on another document, or over reflowed text.
+                    let preview = wordcraft_engine::cmd::draw::action_pen::preview(&self.app.session, self.layout, d.page, &d.pts);
+                    let gesture = preview.as_ref().map_or("ink", |g| g.name());
+                    let mut params = json!({"page": d.page, "points": d.pts, "tool": d.tool.name(), "gesture": gesture, "rev": d.rev});
+                    if let Some(g) = preview {
+                        params["document"] = json!(self.app.session.document_id());
+                        params["target"] = g.target_json();
+                    }
+                    let _ = self.app.run("draw.actionPenStroke", &params);
                 } else {
                     let _ = self.app.run("draw.stroke", json!({"page": d.page, "points": d.pts, "tool": d.tool.name()}));
                 }
