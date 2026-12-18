@@ -44,6 +44,8 @@
 
 > **Opening local files** · 2026-12-17 · The browser cannot reopen a local file from its name alone. WordCraft now leaves those names out of Recent (#7338).
 
+> **Paragraph automation** · 2026-12-18 · Agents can restore style inheritance for selected direct paragraph properties with `para.clearDirect` (#3581).
+
 > **Browser export update:** 2026-12-11 · File › Export and File › Print send copies through the browser’s save service. The File page reports failed deliveries and warns if an export is already pending (#10291). Save As and saving a range of pages as PDF are separate actions.
 
 > **CLI path update:** 2026-11-04 · Options before a non-Unicode input filename no longer make the CLI reject that filename; text option values still require Unicode; `run --file` and `run --script` retain native paths. No ranked gap or readiness estimate changes.
@@ -371,6 +373,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-07 | trivial | Pagination gap #4: An in-line picture lowered past its own height (`w:position`) lowers its line as far, as in Word; all 156 synthetic lines measured for #3984 match Word (#5796). |
 | 2026-11-07 | trivial | Empty paragraph deletion preserves following paragraph/mark formatting (Leaf #152); synthetic regressions only, no ranked gap closed or estimate changed. |
 | 2026-11-07 | trivial | Charts: a series without its own colour takes the accent its `c:idx` picks, as Word does, not the one its place in the file picks (#5963) |
+| 2026-12-18 | trivial | Automation can remove selected direct paragraph properties while keeping others (#3581). |
 | 2026-11-07 | trivial | A floating anchor after a manual page/column break counts visible content on the far side of the same wrapped row. Marker-only cover anchors retain their previous-page rule. Synthetic picture spacing, placement and history controls; no new native Word measurement. Estimates unchanged. |
 | 2026-12-11 | trivial | Gap 6. Printing a page range across sections of different sizes requests the correct paper when tracked deletions change pagination (#8443). |
 | 2026-11-06 | trivial | Print helpers remove loaded PDF/settings files before driver work, tolerate prior removal and report cleanup errors; a held-driver regression checks the files are already absent (#5710) |

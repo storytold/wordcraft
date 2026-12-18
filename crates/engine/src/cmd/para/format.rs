@@ -59,6 +59,72 @@ pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
     sel_result(s)
 }
 
+/// Remove only the named direct values, so the style supplies those properties again.
+/// Validate the whole request before touching any paragraph. A typed field mapping avoids
+/// round-tripping unrelated properties or tracked revision data through JSON.
+pub(super) fn clear_direct(s: &mut Session, v: &Value) -> CmdResult {
+    let names = v.get("properties").and_then(Value::as_array).ok_or_else(|| CmdError::Params("`properties` must be a list of names".into()))?;
+    if names.is_empty() || names.len() > 64 {
+        return Err(CmdError::Params("`properties` must contain 1–64 names".into()));
+    }
+    let mut fields = Vec::<fn(&mut ParaProps)>::with_capacity(names.len());
+    for name in names {
+        let name = name.as_str().ok_or_else(|| CmdError::Params("each property name must be a string".into()))?;
+        let clear: fn(&mut ParaProps) = match name {
+            "align" => |p| p.align = None,
+            "indentLeft" => |p| p.indent_left = None,
+            "indentRight" => |p| p.indent_right = None,
+            "indentFirst" => |p| p.indent_first = None,
+            "indentLeftChars" => |p| p.indent_left_chars = None,
+            "indentRightChars" => |p| p.indent_right_chars = None,
+            "indentFirstChars" => |p| p.indent_first_chars = None,
+            "spaceBefore" => |p| p.space_before = None,
+            "spaceAfter" => |p| p.space_after = None,
+            "spaceBeforeLines" => |p| p.space_before_lines = None,
+            "spaceAfterLines" => |p| p.space_after_lines = None,
+            "spaceBeforeAuto" => |p| p.space_before_auto = None,
+            "spaceAfterAuto" => |p| p.space_after_auto = None,
+            "lineSpacing" => |p| p.line_spacing = None,
+            "contextualSpacing" => |p| p.contextual_spacing = None,
+            "mirrorIndents" => |p| p.mirror_indents = None,
+            "adjustRightIndent" => |p| p.adjust_right_indent = None,
+            "keepNext" => |p| p.keep_next = None,
+            "keepLines" => |p| p.keep_lines = None,
+            "pageBreakBefore" => |p| p.page_break_before = None,
+            "widowControl" => |p| p.widow_control = None,
+            "outlineLevel" => |p| p.outline_level = None,
+            "numbering" => |p| p.numbering = None,
+            "tabs" => |p| p.tabs = None,
+            "shading" => |p| p.shading = None,
+            "borders" => |p| p.borders = None,
+            "suppressHyphens" => |p| p.suppress_hyphens = None,
+            "suppressLineNumbers" => |p| p.suppress_line_numbers = None,
+            "bidi" => |p| p.bidi = None,
+            "textDirection" => |p| p.text_direction = None,
+            "dropCap" => |p| p.drop_cap = None,
+            "dropCapMargin" => |p| p.drop_cap_margin = None,
+            "dropCapDistance" => |p| p.drop_cap_distance = None,
+            "dropCapFont" => |p| p.drop_cap_font = None,
+            "frame" => |p| p.frame = None,
+            "kinsoku" => |p| p.kinsoku = None,
+            "wordWrap" => |p| p.word_wrap = None,
+            "overflowPunct" => |p| p.overflow_punct = None,
+            "topLinePunct" => |p| p.top_line_punct = None,
+            "autoSpaceDE" => |p| p.auto_space_de = None,
+            "autoSpaceDN" => |p| p.auto_space_dn = None,
+            "snapToGrid" => |p| p.snap_to_grid = None,
+            "textAlignment" => |p| p.text_alignment = None,
+            _ => return Err(CmdError::Params(format!("unknown or non-formatting paragraph property `{name}`"))),
+        };
+        fields.push(clear);
+    }
+    fmt(s, &|p| {
+        for clear in &fields {
+            clear(p);
+        }
+    })
+}
+
 /// `a` is the alignment as seen on the page (the buttons): in a right-to-left paragraph
 /// Align Left is its end edge.
 pub(super) fn align(s: &mut Session, a: Align) -> CmdResult {

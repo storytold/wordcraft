@@ -19,7 +19,7 @@ mod tabs_borders;
 mod tools;
 
 pub(super) use format::drop_direct_indents;
-use format::{align, asian_typography, cancel_line_spacing, cur, direction, line_spacing, ls, set_align, set_props, tog};
+use format::{align, asian_typography, cancel_line_spacing, clear_direct, cur, direction, line_spacing, ls, set_align, set_props, tog};
 pub use format::{cur as selection_para, fmt, indent, outdent};
 pub use lists::{ListButtons, list_buttons, manage_list, touch_all};
 use lists::{list, restart_numbering};
@@ -243,6 +243,9 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         CommandSpec::new("para.set", "Set Paragraph Formatting", "Home › Paragraph › Paragraph", set_props).params(
             r#"{"props": ParaProps, "onPage"?: {"align"?: "left|center|right|justify|distribute", "left"?: pt, "right"?: pt} (alignment and indents as seen on the page: each paragraph's own direction, after `props`, says which edge is its start)}"#,
+        ),
+        CommandSpec::new("para.clearDirect", "Clear Direct Paragraph Properties", "Home › Paragraph", clear_direct).params(
+            r#"{"properties": [string] (names of direct ParaProps formatting fields to unset, e.g. "spaceBefore", "pageBreakBefore"; style, list-item membership and revision metadata cannot be cleared here)}"#,
         ),
         CommandSpec::new("para.dialog", "Paragraph Settings", "Home › Paragraph", |s, _| {
             s.push_ui_request(json!({"open": "paragraph"}));
