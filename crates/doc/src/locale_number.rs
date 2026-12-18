@@ -65,19 +65,20 @@ fn strip_symbol(s: &str, suffix: bool) -> Option<&str> {
 fn strip_currency(s: &str) -> &str {
     let mut s = s.trim();
     // A multi-character sign may sit inside a single-character one (`$ B/. 1,250.50`): try the
-    // multi-character signs, trim single-character signs, and try the multi-character signs again.
-    for _ in 0..2 {
+    // multi-character signs, trim single-character signs, and repeat while that strips anything
+    // (a suffix removal can expose a prefix sign).
+    loop {
+        let before = s;
         if let Some(rest) = strip_symbol(s, false) {
-            s = trim_currency(rest);
+            s = rest;
         }
         if let Some(rest) = strip_symbol(s, true) {
-            s = trim_currency(rest);
+            s = rest;
         }
-        let trimmed = trim_currency(s);
-        if trimmed.len() == s.len() {
+        s = trim_currency(s);
+        if s == before {
             break;
         }
-        s = trimmed;
     }
     if let Some((head, word)) = s.rsplit_once(SPACES)
         && (1..=3).contains(&word.chars().count())
@@ -243,6 +244,7 @@ mod tests {
         assert_eq!(parse_number("-$ B/. 1,250.50", en), Some(-1250.5), "a minus, then a dollar sign outside the balboa sign");
         assert_eq!(parse_number("1,250.50 B/. $", en), Some(1250.5), "a dollar sign outside the balboa suffix");
         assert_eq!(parse_number("$B/. 1,250.50", en), Some(1250.5), "a dollar sign touching the balboa sign");
+        assert_eq!(parse_number("$ B/. 1,250.50 B/.", en), Some(1250.5), "a suffix sign exposed after trimming the outer dollar sign");
         assert_eq!(parse_number("B/. 1,234.50", Some("es-PA")), Some(1234.5), "the balboa's own region");
         // The sign has no space of its own in Word: touching the number is text.
         assert_eq!(parse_number("B/.1,234.50", en), None);

@@ -13296,6 +13296,29 @@ fn table_formula_bare_function_name_takes_its_direction_from_the_cell() {
     assert_eq!((r["formula"].as_str(), r["result"].as_str()), (Some("=SUM(ABOVE)"), Some("12")));
 }
 
+/// A bare `=SUM` picks its direction with the same per-cell language the evaluator reads: an
+/// amount above that is only numeric in the document's language does not select ABOVE when the
+/// cell's own language rejects it, so the numeric cell to the left still sums.
+#[test]
+fn table_formula_bare_function_reads_above_cells_in_their_own_language() {
+    let mut s = s();
+    run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
+    let at = run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}))["table"][0].clone();
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [at, 0, 1, 0], "off": 0}}));
+    run(&mut s, "text.insert", json!({"text": "R$ 1,250.50"}));
+    run(
+        &mut s,
+        "select.range",
+        json!({"anchor": {"story": "body", "path": [at, 0, 1, 0], "off": 0}, "focus": {"story": "body", "path": [at, 0, 1, 0], "off": 11}}),
+    );
+    run(&mut s, "review.language", json!({"lang": "pt-BR"}));
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [at, 1, 0, 0], "off": 0}}));
+    run(&mut s, "text.insert", json!({"text": "100"}));
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [at, 1, 1, 0], "off": 0}}));
+    let r = run(&mut s, "table.formula", json!({"formula": "=SUM"}));
+    assert_eq!((r["formula"].as_str(), r["result"].as_str()), (Some("=SUM(LEFT)"), Some("100")));
+}
+
 /// Update Field (F9) works a formula out again from the cells it reads.
 #[test]
 fn update_fields_recalculates_a_table_formula() {

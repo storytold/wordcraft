@@ -757,7 +757,7 @@ fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &Pag
     // An Action Pen stroke is read against the layout its preview showed: when the document
     // changed under it, release would classify the saved points against different text, so the
     // stroke goes.
-    crate::ink::drop_stroke_after_edit(app);
+    crate::ink::drop_stroke_after_edit(app, layout);
     let host = ToolHost::new().enabled(!app.modal_open());
     if let Some(mut tool) = crate::ink::active_tool(app, body, layout, laid_rev) {
         return host.run(ui, pass, &mut tool);

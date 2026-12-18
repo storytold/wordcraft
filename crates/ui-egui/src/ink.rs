@@ -26,7 +26,9 @@ use craft::ui::runtime::motion::Animate;
 use craft::ui::style::{ComponentStyle, DataColor, StyleCx, SurfaceKind};
 use egui::{Align2, Color32, Pos2, Response, Ui, Vec2};
 use serde_json::json;
+use std::sync::Arc;
 use wordcraft_doc::freeform::{InkTool, MAX_POINTS};
+
 use wordcraft_engine::cmd::draw::{DrawMode, action_pen::Gesture};
 use wordcraft_layout::DocLayout;
 
@@ -42,14 +44,18 @@ pub struct InkDrag {
     /// The document revision the stroke was pressed on; an Action Pen stroke is dropped once
     /// the document has moved past it (its points no longer sit over the previewed text).
     rev: u64,
+    /// The layout the stroke's page points were mapped through; the stroke goes if the layout
+    /// changes while it is held, since a view reflow keeps the revision.
+    layout: Arc<DocLayout>,
 }
 
 /// Drop an Action Pen stroke being drawn when the document changed since it was pressed (`rev`
-/// is the revision the stroke was drawn on): release reads the saved page points against the
-/// layout as it is then, so the gesture could act on text the live preview never showed, whether
-/// the page's own input or another path (a pending paste, a command) made the change.
-pub(crate) fn drop_stroke_after_edit(app: &mut WordApp) {
-    if app.canvas.ink.as_ref().is_some_and(|d| d.action && d.rev != app.session.rev()) {
+/// is the revision the stroke was drawn on) or the layout is no longer the one the stroke's page
+/// points were mapped through: release reads the saved page points against the layout as it is
+/// then, so the gesture could act on text the live preview never showed, whether the page's own
+/// input, another path (a pending paste, a command) or a view reflow made the change.
+pub(crate) fn drop_stroke_after_edit(app: &mut WordApp, layout: &Arc<DocLayout>) {
+    if app.canvas.ink.as_ref().is_some_and(|d| d.action && (d.rev != app.session.rev() || !Arc::ptr_eq(&d.layout, layout))) {
         app.canvas.ink = None;
     }
 }
@@ -155,8 +161,9 @@ fn screen_of(pg: &PlacedPage, p: [f32; 2]) -> Pos2 {
 pub(crate) struct InkCanvasTool<'a> {
     app: &'a mut WordApp,
     body: &'a PageBody<'a>,
-    /// This pass's layout, which the Action Pen reads its live feedback from.
-    layout: &'a DocLayout,
+    /// This pass's layout, which the Action Pen reads its live feedback from and binds a press
+    /// to.
+    layout: &'a Arc<DocLayout>,
     /// The document revision this pass's pages were laid out for: a press takes it so the stroke
     /// belongs to the geometry it was mapped through, not to an edit later in the same pass.
     laid_rev: u64,
@@ -164,7 +171,7 @@ pub(crate) struct InkCanvasTool<'a> {
 
 /// The ink tool for this pass while a pen, the Action Pen, the eraser or the lasso is in use;
 /// `body` is this pass's page body and `layout` its layout.
-pub(crate) fn active_tool<'a>(app: &'a mut WordApp, body: &'a PageBody<'a>, layout: &'a DocLayout, laid_rev: u64) -> Option<InkCanvasTool<'a>> {
+pub(crate) fn active_tool<'a>(app: &'a mut WordApp, body: &'a PageBody<'a>, layout: &'a Arc<DocLayout>, laid_rev: u64) -> Option<InkCanvasTool<'a>> {
     (app.session.view.draw.mode != DrawMode::Select).then_some(InkCanvasTool { app, body, layout, laid_rev })
 }
 
@@ -200,9 +207,13 @@ impl CanvasTool for InkCanvasTool<'_> {
         // text the preview never showed.
         let rev = self.laid_rev;
         match self.app.session.view.draw.mode {
-            DrawMode::Pen(tool) => self.app.canvas.ink = Some(InkDrag { page, tool, pts: vec![at], action: false, rev }),
+            DrawMode::Pen(tool) => {
+                self.app.canvas.ink = Some(InkDrag { page, tool, pts: vec![at], action: false, rev, layout: Arc::clone(self.layout) })
+            }
             // The Action Pen draws like the pen; its release is read as a gesture.
-            DrawMode::ActionPen => self.app.canvas.ink = Some(InkDrag { page, tool: InkTool::Pen, pts: vec![at], action: true, rev }),
+            DrawMode::ActionPen => {
+                self.app.canvas.ink = Some(InkDrag { page, tool: InkTool::Pen, pts: vec![at], action: true, rev, layout: Arc::clone(self.layout) })
+            }
             DrawMode::Eraser => {
                 self.app.canvas.erasing = Some(false);
                 self.erase_at(page, at);
@@ -269,7 +280,7 @@ impl CanvasTool for InkCanvasTool<'_> {
             // The Action Pen's stroke is classified: a gesture edits the text, anything else stays
             // ink, all in one command and one undo step. It acts only on the document it was
             // previewed on: if the text under the points changed, the stroke goes instead.
-            if !d.action || d.rev == self.app.session.rev() {
+            if !d.action || (d.rev == self.app.session.rev() && Arc::ptr_eq(&d.layout, self.layout)) {
                 let cmd = if d.action { "draw.actionPenStroke" } else { "draw.stroke" };
                 let _ = self.app.run(cmd, json!({"page": d.page, "points": d.pts, "tool": d.tool.name()}));
             }
@@ -329,6 +340,7 @@ impl CanvasTool for InkCanvasTool<'_> {
         // Its colours are the theme's accent, so it reads the same in both themes.
         if d.action
             && d.rev == self.app.session.rev()
+            && Arc::ptr_eq(&d.layout, self.layout)
             && let Some(style) = cx.style()
             && let Some(g) = wordcraft_engine::cmd::draw::action_pen::preview(&self.app.session, self.layout, d.page, &d.pts)
         {

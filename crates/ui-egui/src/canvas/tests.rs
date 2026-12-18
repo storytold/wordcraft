@@ -3198,8 +3198,10 @@ fn a_press_in_the_same_pass_as_a_page_input_edit_starts_no_stroke() {
     h.app_frame();
     // The typed character and the press arrive in the same pass: the page input moves the text
     // under the pages the press is mapped through.
-    h.event(Event::Text("x".into()));
-    h.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.input_mut().events.extend([
+        Event::Text("x".into()),
+        Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+    ]);
     h.app_frame();
     for i in 1..=10 {
         let at = screen(&mut h, x0 + (x1 - x0) * i as f32 / 10.0, y);
@@ -3216,6 +3218,67 @@ fn a_press_in_the_same_pass_as_a_page_input_edit_starts_no_stroke() {
         "xalpha beta gamma\nsecond line",
         "only the typed character: the stroke started on the pre-edit layout acted on nothing"
     );
+    assert_eq!(body_ink(h.state()), 0, "the dropped stroke leaves no ink");
+}
+
+/// Draw › Pens › Action Pen (#5984): a layout change with no document edit (a Web Layout
+/// rewrap) moves the text under a held stroke; the stroke is dropped rather than acting on the
+/// re-laid-out text.
+#[test]
+fn a_layout_reflow_during_an_action_pen_stroke_drops_the_stroke() {
+    use egui::{Event, PointerButton};
+    let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma";
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("document.setText", json!({"text": text})).unwrap();
+    a.run("draw.actionPen", json!({"value": true})).unwrap();
+    a.run("view.webLayout", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    for _ in 0..15 {
+        h.app_frame();
+    }
+    let cells = {
+        let layout = h.state_mut().session.layout();
+        let map = wordcraft_engine::cmd::draw::action_pen::page_text(&h.state().session, &layout, 0);
+        map.rows.first().map(|r| r.cells.iter().map(|c| c.rect).collect::<Vec<_>>()).unwrap_or_default()
+    };
+    assert!(cells.len() > 25, "the line is laid out: {}", cells.len());
+    let (first, last) = (cells[20], cells[24]);
+    let y = first.y + first.h / 2.0;
+    let (x0, x1) = (first.x - 2.0, last.right() + 2.0);
+    let screen = |h: &mut H, x: f32, y: f32| page_to_screen(h.state_mut(), 0, x, y).expect("on screen");
+    let start = screen(&mut h, x0, y);
+    h.event(Event::PointerMoved(start));
+    h.app_frame();
+    h.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    for i in 1..=6 {
+        let at = screen(&mut h, x0 + (x1 - x0) * i as f32 / 6.0, y);
+        h.event(Event::PointerMoved(at));
+        h.app_frame();
+    }
+    let rev = h.state().session.rev();
+    // The window narrows while the pen is down: Web Layout re-wraps the paragraph with no
+    // document edit, so the revision stays the same.
+    h.set_size(egui::vec2(360.0, 900.0));
+    for _ in 0..15 {
+        h.app_frame();
+    }
+    assert_eq!(h.state().session.rev(), rev, "the reflow is not a document edit");
+    let end = screen(&mut h, x1, y);
+    h.event(Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), text, "only the layout changed");
     assert_eq!(body_ink(h.state()), 0, "the dropped stroke leaves no ink");
 }
 

@@ -212,7 +212,7 @@ pub(super) fn formula(s: &mut Session, v: &Value) -> CmdResult {
     let raw = p::str(v, "formula").unwrap_or("=SUM(ABOVE)");
     let t = s.doc.table(s.sel.focus.story, &tp).ok_or_else(|| CmdError::Failed("no table".into()))?;
     let default_lang = crate::cmd::default_lang(s);
-    let instr = auto_formula_instr(t, r, c, raw, default_lang.as_deref());
+    let instr = auto_formula_instr(&s.doc, t, r, c, raw, default_lang.as_deref());
     let text = crate::cmd::table_formula::evaluate_field_with(t, Some(&s.doc), default_lang.as_deref(), r, c, &instr)?;
     let props = s.typing_props();
     let at = s.sel.focus.clone();
@@ -244,8 +244,9 @@ pub(crate) fn formula_instr(raw: &str) -> String {
 }
 
 /// A bare function name (`=SUM`, no parentheses) takes its direction from the cell: ABOVE when a
-/// cell above holds a number, else LEFT.
-fn auto_formula_instr(t: &Table, r: usize, c: usize, raw: &str, lang: Option<&str>) -> String {
+/// cell above holds a number, else LEFT. Each cell is read in its own language, as evaluation
+/// reads it.
+fn auto_formula_instr(doc: &wordcraft_doc::Document, t: &Table, r: usize, c: usize, raw: &str, default_lang: Option<&str>) -> String {
     let instr = formula_instr(raw);
     let body = instr.strip_prefix('=').unwrap_or(&instr);
     if !body.contains('(') && matches!(body, "SUM" | "AVERAGE" | "COUNT" | "MAX" | "MIN" | "PRODUCT") {
@@ -253,7 +254,10 @@ fn auto_formula_instr(t: &Table, r: usize, c: usize, raw: &str, lang: Option<&st
         let has_above = (0..r).rev().any(|row| {
             t.cell_at_grid(row, g)
                 .and_then(|ci| t.rows.get(row)?.cells.get(ci))
-                .and_then(|cl| crate::cmd::table_formula::cell_number_in(cl, lang))
+                .and_then(|cl| {
+                    let lang = cell_lang(doc, cl).or_else(|| default_lang.map(str::to_string));
+                    crate::cmd::table_formula::cell_number_in(cl, lang.as_deref())
+                })
                 .is_some()
         });
         let dir = if has_above { "ABOVE" } else { "LEFT" };
