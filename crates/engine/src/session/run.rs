@@ -31,13 +31,50 @@ struct ElsewhereContext {
     move_before: Option<crate::cmd::moves::PendingMove>,
 }
 
-/// The params a command is recorded with: a direct Action Pen call carries the classification it
-/// executes as, while every other command keeps its params unchanged.
-fn recorded_params(s: &mut Session, id: &str, params: &Value) -> Option<Value> {
-    if id == "draw.actionPenStroke" { Some(crate::cmd::draw::action_pen::recorded_params(s, params)) } else { None }
+/// The replay state of a direct Action Pen stroke, captured before it runs so it carries the
+/// classification, target, document and revision it executes against.
+fn action_pen_recorded(s: &mut Session, id: &str, params: &Value) -> Option<Value> {
+    (id == "draw.actionPenStroke").then(|| {
+        let mut p = crate::cmd::draw::action_pen::recorded_params(s, params);
+        if let Some(m) = p.as_object_mut() {
+            m.remove("password");
+        }
+        p
+    })
 }
 
 impl Session {
+    /// Publish a command for Repeat and macro recording before it runs. A direct Action Pen
+    /// stroke is published from [`Session::run`] only after it succeeds, so a failed or refused
+    /// stroke leaves no executable step behind.
+    fn publish_step(&mut self, id: &str, spec: &CommandSpec, params: &Value) {
+        if id == "draw.actionPenStroke" {
+            return;
+        }
+        let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat")
+            && (spec.mutates || id.starts_with("caret.") || id.starts_with("select."));
+        // A password never lands in a recorded macro or Repeat.
+        let mut p = params.clone();
+        if let Some(m) = p.as_object_mut() {
+            m.remove("password");
+        }
+        if record && let Some((_, steps)) = self.recording.as_mut() {
+            steps.push((id.to_string(), p.clone()));
+        }
+        if spec.mutates && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
+            self.last_command = Some((id.to_string(), p));
+        }
+    }
+
+    /// Publish a successful Action Pen stroke to the recording and Repeat with the replay state
+    /// captured before it ran.
+    fn record_action_pen(&mut self, id: &str, params: Value) {
+        if let Some((_, steps)) = self.recording.as_mut() {
+            steps.push((id.to_string(), params.clone()));
+        }
+        self.last_command = Some((id.to_string(), params));
+    }
+
     fn leave_math_for_command(&mut self, id: &str) {
         self.math_left = false;
         if self.math.is_some()
@@ -97,7 +134,13 @@ impl Session {
         let document_before = self.document_id;
         let waiting_before = (self.pending.clone(), self.pending_at.clone());
         let sel_before = self.sel.clone();
+        let pen_recorded = action_pen_recorded(self, id, params);
         let result = self.run_command(id, params);
+        if result.is_ok()
+            && let Some(recorded) = pen_recorded
+        {
+            self.record_action_pen(id, recorded);
+        }
         // A command that moves the selection (a caret or select command, Next Comment, Find…)
         // ends the change Next / Previous Change selected, unless it is that navigation or the
         // Accept or Reject that follows it, which set or end it themselves.
@@ -153,25 +196,7 @@ impl Session {
             self.doc.settings.track_changes = true;
         }
         // Macro recording and Repeat.
-        let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat")
-            && (spec.mutates || id.starts_with("caret.") || id.starts_with("select."));
-        // A direct Action Pen call is recorded with the classification it executes as, so
-        // playback cannot reclassify its page points against moved text.
-        let recorded = recorded_params(self, id, params);
-        // A password never lands in a recorded macro or Repeat.
-        let kept = || {
-            let mut p = recorded.clone().unwrap_or_else(|| params.clone());
-            if let Some(m) = p.as_object_mut() {
-                m.remove("password");
-            }
-            p
-        };
-        if record && let Some((_, steps)) = self.recording.as_mut() {
-            steps.push((id.to_string(), kept()));
-        }
-        if spec.mutates && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
-            self.last_command = Some((id.to_string(), kept()));
-        }
+        self.publish_step(id, spec, params);
         // Typing, caret movement and selection outside the equation commands leave the equation.
         self.leave_math_for_command(id);
         // The undo stacks are snapshotted whole, not as a length: commands run nested commands,

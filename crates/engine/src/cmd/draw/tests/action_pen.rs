@@ -785,7 +785,8 @@ fn a_macro_records_a_direct_stroke_as_the_ink_it_drew() {
     let layout = s.layout();
     assert!(action_pen::preview(&s, &layout, 0, &pts).is_none(), "the stroke starts over no text");
     s.run("tools.recordMacro", &json!({"name": "pen"})).unwrap();
-    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    // A null `gesture` is an unclassified direct call, exactly as an omitted one is.
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts, "gesture": null})).unwrap();
     assert_eq!(out["gesture"], json!("ink"), "{out}");
     s.run("tools.recordMacro", &json!({})).unwrap();
     let listed = s.run("tools.macros", &json!({})).unwrap();
@@ -823,6 +824,48 @@ fn a_macro_records_a_direct_gesture_with_its_binding() {
     let err = s.run("tools.macros", &json!({"run": "cross"})).unwrap_err();
     assert!(format!("{err}").contains("recorded Action Pen stroke"), "{err}");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "different words here", "the recorded gesture does not reclassify over moved text");
+}
+
+/// A failed direct Action Pen stroke publishes no replay state: it adds no macro step and leaves
+/// Repeat on the previous command, so a page missing now cannot become an edit on playback.
+#[test]
+fn a_failed_action_pen_stroke_publishes_no_replay_step() {
+    let mut s = session("alpha beta gamma");
+    let r = word_box(&text_map(&mut s), 0, 5);
+    let pts = across(r.x, r.right(), r.y + r.h / 2.0);
+    let previous = s.last_command.clone();
+    assert!(previous.is_some(), "document.setText is Repeat's command before the stroke");
+    s.run("tools.recordMacro", &json!({"name": "pen"})).unwrap();
+    let err = s.run("draw.actionPenStroke", &json!({"page": 99, "points": pts})).unwrap_err();
+    assert!(format!("{err}").contains("no page 99"), "{err}");
+    let out = s.run("tools.recordMacro", &json!({})).unwrap();
+    assert_eq!(out["steps"], json!(0), "the failed stroke is not recorded: {out}");
+    assert_eq!(s.last_command, previous, "the failed stroke does not become Repeat's command");
+    let listed = s.run("tools.macros", &json!({})).unwrap();
+    assert_eq!(listed["pen"], json!([]), "{listed}");
+}
+
+/// A refused Action Pen gesture (New Line inside a one-line content control) publishes no replay
+/// state either.
+#[test]
+fn a_refused_action_pen_stroke_publishes_no_replay_step() {
+    let mut s = session("alpha beta gamma");
+    s.run("select.text", &json!({"text": "alpha"})).unwrap();
+    s.run("developer.plainText", &json!({"tag": "name"})).unwrap();
+    let map = text_map(&mut s);
+    let r = map.rows[0].cells.iter().find(|c| c.ch == 'l').expect("the control's text is mapped").rect;
+    let x = r.x + r.w / 2.0;
+    let mut pts = down(x, r.y - 6.0, r.bottom() + 10.0);
+    pts.extend(across(x, x - 26.0, r.bottom() + 10.0).into_iter().skip(1));
+    let previous = s.last_command.clone();
+    s.run("tools.recordMacro", &json!({"name": "break"})).unwrap();
+    let err = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap_err();
+    assert!(format!("{err}").contains("no paragraph breaks"), "{err}");
+    let out = s.run("tools.recordMacro", &json!({})).unwrap();
+    assert_eq!(out["steps"], json!(0), "the refused stroke is not recorded: {out}");
+    assert_eq!(s.last_command, previous, "the refused stroke does not become Repeat's command");
+    let listed = s.run("tools.macros", &json!({})).unwrap();
+    assert_eq!(listed["break"], json!([]), "{listed}");
 }
 
 /// The params a canvas release records for a gesture: its classification, target, document and

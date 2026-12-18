@@ -1032,7 +1032,9 @@ fn stale_stroke() -> CmdError {
 /// playback cannot reclassify the saved page points over moved text. A call that names a
 /// gesture, or that cannot be resolved, is recorded unchanged.
 pub(crate) fn recorded_params(s: &mut Session, v: &Value) -> Value {
-    if v.get("gesture").is_some() {
+    // `perform` reads the classification with `p::str`, so a null or non-string `gesture` is an
+    // unclassified live stroke and must be recorded as such.
+    if p::str(v, "gesture").is_some() {
         return v.clone();
     }
     let Ok((page, layout)) = super::page_param(s, v) else { return v.clone() };
