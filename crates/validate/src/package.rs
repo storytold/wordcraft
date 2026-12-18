@@ -348,17 +348,81 @@ fn is_encrypted_package(bytes: &[u8]) -> bool {
     let Ok(cf) = craft_cfb::CompoundFile::open(bytes) else {
         return false;
     };
-    directory_is_complete(&cf)
+    directory_is_complete(bytes, cf.sector_size())
         && stream_is_complete(&cf, "EncryptedPackage")
         && (!cf.has_stream("EncryptionInfo") || stream_is_complete(&cf, "EncryptionInfo"))
 }
 
-/// Is the directory whole? `craft_cfb` tolerates a cut last directory sector and drops the partial
-/// entry and every entry after the cut, so a stream's absence proves nothing unless the entries
-/// (unused ones included) fill whole sectors, as an intact directory chain always does.
-fn directory_is_complete(cf: &craft_cfb::CompoundFile<'_>) -> bool {
-    let entries = (0..).take_while(|&id| cf.entry(id).is_some()).count();
-    (entries * 128).is_multiple_of(cf.sector_size())
+/// Is the directory chain whole? `craft_cfb` tolerates a cut last directory sector and discards
+/// any trailing partial entry (`as_chunks::<128>()`), so `cf.entry(...)` alone can still look
+/// sector-aligned when a second or later directory sector is cut before its first 128-byte entry
+/// completes. Walk the physical directory chain in `bytes` and verify every directory sector is a
+/// full `sector_size` bytes.
+fn directory_is_complete(bytes: &[u8], sector_size: usize) -> bool {
+    if bytes.len() < 512 || (sector_size != 512 && sector_size != 4096) {
+        return false;
+    }
+    let u32_at = |b: &[u8], at: usize| -> u32 { b.get(at..at + 4).and_then(|s| s.try_into().ok()).map_or(0, u32::from_le_bytes) };
+    let max_sectors = bytes.len() / sector_size + 1;
+    let entries_per_fat = sector_size / 4;
+    let n_fat = u32_at(bytes, 44) as usize;
+    let per_difat = entries_per_fat - 1;
+
+    let fat_sector_at = |slot: usize| -> Option<u32> {
+        if slot >= n_fat {
+            return None;
+        }
+        if slot < 109 {
+            let s = u32_at(bytes, 76 + slot * 4);
+            return (s <= craft_cfb::MAXREGSECT).then_some(s);
+        }
+        let mut rem = slot - 109;
+        let mut difat = u32_at(bytes, 68);
+        let mut difat_steps = 0usize;
+        while difat <= craft_cfb::MAXREGSECT {
+            difat_steps += 1;
+            if difat_steps > max_sectors {
+                return None;
+            }
+            let start = (difat as usize).checked_add(1)?.checked_mul(sector_size)?;
+            let sec = bytes.get(start..start.checked_add(sector_size)?)?;
+            if rem < per_difat {
+                let s = u32_at(sec, rem * 4);
+                return (s <= craft_cfb::MAXREGSECT).then_some(s);
+            }
+            rem -= per_difat;
+            difat = u32_at(sec, per_difat * 4);
+        }
+        None
+    };
+
+    let fat_next = |s: u32| -> Option<u32> {
+        let idx = usize::try_from(s).ok()?;
+        let fat_sec = fat_sector_at(idx / entries_per_fat)?;
+        let base = (fat_sec as usize).checked_add(1)?.checked_mul(sector_size)?;
+        let off = base.checked_add((idx % entries_per_fat) * 4)?;
+        Some(u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?))
+    };
+
+    let mut s = u32_at(bytes, 48);
+    let mut steps = 0usize;
+    while s != craft_cfb::ENDOFCHAIN {
+        if s > craft_cfb::MAXREGSECT || steps >= max_sectors {
+            return false;
+        }
+        let Some(end) = (s as usize).checked_add(2).and_then(|n| n.checked_mul(sector_size)) else {
+            return false;
+        };
+        if end > bytes.len() {
+            return false;
+        }
+        steps += 1;
+        let Some(next) = fat_next(s) else {
+            return false;
+        };
+        s = next;
+    }
+    steps > 0
 }
 
 /// Is `name` a root stream whose whole declared length is present in the file?
