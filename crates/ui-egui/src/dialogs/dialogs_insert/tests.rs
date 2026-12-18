@@ -605,7 +605,7 @@ fn date_time_dialog_controls_insert_portuguese_fixed_text() {
 #[test]
 fn date_time_open_restores_custom_default_and_inserts_the_picture() {
     let picture = "'Saved custom date'";
-    let mut a = app();
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     a.ui.date_time_format = picture.into();
     let mut h = testing::harness(a);
     let id = crate::dialogs::open(h.state_mut(), "dateTime", &json!({})).expect("Date & Time dialog");
