@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
+use craft::automation::access;
 use craft::automation::control::{ControlRequest, Reply};
 #[cfg(not(target_arch = "wasm32"))]
 use craft::automation::dialogs;
+use craft::automation::protocol::Params;
 use craft::automation::synthetic::input_method;
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
 use craft::ui::runtime::windows::{WindowAction, WindowHost, windowless_root};
@@ -73,6 +75,22 @@ pub fn inspect(app: &mut WordApp, ctx: &egui::Context) -> Value {
         "perf": {"frameMs": app.frame_ms, "layoutMs": app.session.layout().ms},
         "agentLink": agent_link(app),
     })
+}
+
+/// Keep widget text and geometry out of ordinary status polls. The control channel keeps the
+/// last presented tree for the same viewport that receives `ui.click`.
+fn inspect_request(app: &mut WordApp, ctx: &egui::Context, params: &Value) -> Result<Value, String> {
+    let Some(filter) = params.get("controls") else { return Ok(inspect(app, ctx)) };
+    if !filter.is_object() {
+        return Err("controls must be an object".into());
+    }
+    if Params(filter).uint_field("limit")?.is_some_and(|n| n > access::DEFAULT_LIMIT) {
+        return Err(format!("controls.limit must be at most {}", access::DEFAULT_LIMIT));
+    }
+    let controls = access::inspect(&WindowHost::of(ctx), app.active_viewport(), filter)?;
+    let mut result = inspect(app, ctx);
+    result["controls"] = controls;
+    Ok(result)
 }
 
 /// The agent link for `ui.inspect` ([`crate::agents`]); `null` without one.
@@ -422,7 +440,7 @@ fn handle_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) 
             Ok(v) => ok(v),
             Err(e) => err(e),
         },
-        "ui.inspect" => ok(inspect(app, ctx)),
+        "ui.inspect" => Reply::from_result(inspect_request(app, ctx, p)),
         "ui.parity" => ok(wordcraft_engine::catalog::parity(&app.session.registry)),
         "ui.clickText" => click_text(app, ctx, p),
         "ui.screenshot" => match craft::automation::screenshot::ScreenshotParams::from_params(p) {

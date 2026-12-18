@@ -22,6 +22,8 @@
 
 > **Validation status:** 2026-12-11 · trivial · WebP coverage notes distinguish allocation, frame header and decode failures (#8187). Independent endpoint review remains open.
 
+> **Control bounds** · 2026-12-18 · The control channel can report bounds for accessible controls. Hidden ribbon commands and their reveal buttons are not mapped to each other (#8220).
+
 > **Validator tooling** · 2026-12-16 · The validator source audit restricts macro and capture names to ASCII so that two spellings of the same name cannot pass as distinct definitions (#10788).
 
 > **Tagged PDF update** · 2026-12-16 · A floating text box now has its own section at its anchor in the reading order. Reading order within the anchor paragraph remains at paragraph granularity. (#7440)
@@ -329,6 +331,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-12 | minor | #5875 round 15: gate every owner root, report unresolved custom-property checks, suppress unused-comment absence on incomplete memberships, count unowned exclusions as out of scope, and harden the lexical contract gate; synthetic controls only, readiness estimates unchanged |
 | 2026-12-16 | trivial | The audit checks macro identity before expanding templates, including unused definitions (#10788). |
 | 2026-11-12 | minor | #5875 W6: generated observation contracts and access gate, per-part auxiliary completeness, explicit package-registry exception; independent endpoint review required, estimates unchanged |
+| 2026-12-18 | trivial | Clients can request visible widget bounds without changing ordinary status replies (#8220). |
 | 2026-11-12 | minor | #5875 W5: symmetric extension activation and one duplicate-ID binding policy; estimates unchanged |
 | 2026-11-12 | minor | #5875 W3/W4: per-part observations, distinct glossary memberships and established-unowned declarations scoped only to the named package registry; estimates unchanged |
 | 2026-11-12 | minor | #5875 W2: roots, profile and supporting sources use explicit resolution states; content-type fallback rejects competing candidates. Remaining redesign work is outstanding; synthetic controls only. |
