@@ -205,10 +205,7 @@ mod tests {
     fn custom_picture_is_sent_and_empty_picture_uses_engine_default() {
         let mut form = DateTimeForm { format: "'Day 'dd/MM/yyyy".into(), language: "en-US".into(), update: false };
         assert_eq!(form.params(), json!({"format": "'Day 'dd/MM/yyyy", "language": "en-US", "update": false}));
-        assert_eq!(
-            wordcraft_engine::cmd::insert::format_date_parts("'Day 'dd/MM/yyyy", 2026, 3, 4, (0, 0, 0), 20_519),
-            "Day 04/03/2026"
-        );
+        assert_eq!(wordcraft_engine::cmd::insert::format_date_parts("'Day 'dd/MM/yyyy", 2026, 3, 4, (0, 0, 0), 20_519), "Day 04/03/2026");
         form.format.clear();
         assert_eq!(form.params(), json!({"language": "en-US", "update": false}));
     }
