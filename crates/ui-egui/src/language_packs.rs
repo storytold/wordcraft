@@ -2114,7 +2114,7 @@ mod tests {
         let mut unsolicited = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
         unsolicited.packs_rt.asked = false;
         // With no window-owned error and no user request, an engine catalog failure is not shown by the bar.
-        let mut inner = FixedBackend::sample();
+        let inner = FixedBackend::sample();
         inner.network.store(true, Ordering::Relaxed);
         let backend = std::sync::Arc::new(Hostile { inner, message: "catalog failure".into() });
         let _guard = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2135,7 +2135,7 @@ mod tests {
         assert!(unsolicited.packs_rt.acknowledged_errors.is_empty(), "a failure absent from the notice was not acknowledged");
         assert!(super::error_of(&unsolicited, "").is_some(), "the underlying catalog failure remains available to Options");
 
-        let mut recovered = FixedBackend::sample();
+        let recovered = FixedBackend::sample();
         recovered.network.store(true, Ordering::Relaxed);
         packs::set_backend(Some(std::sync::Arc::new(recovered) as std::sync::Arc<dyn Backend>));
         packs::start_refresh().unwrap();
@@ -2154,7 +2154,7 @@ mod tests {
         }
         let _reset = Reset;
         packs::set_background(None);
-        let mut inner = FixedBackend::sample();
+        let inner = FixedBackend::sample();
         inner.network.store(true, Ordering::Relaxed);
         let backend = std::sync::Arc::new(Hostile { inner, message: "repeat failure".into() });
         packs::set_backend(Some(backend as std::sync::Arc<dyn Backend>));
@@ -2186,7 +2186,7 @@ mod tests {
         super::reset_dismissals(&mut app);
         assert!(app.packs_rt.acknowledged_errors.is_empty(), "Language Options reset clears scoped acknowledgements too");
 
-        let mut recovered = FixedBackend::sample();
+        let recovered = FixedBackend::sample();
         recovered.network.store(true, Ordering::Relaxed);
         packs::set_backend(Some(std::sync::Arc::new(recovered) as std::sync::Arc<dyn Backend>));
         packs::start_install("nl").unwrap();
