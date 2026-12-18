@@ -470,7 +470,8 @@ impl P {
             self.i += 1;
         }
         let next = self.peek();
-        // A `^`/`_` here is what the script chain left at its depth cap: text for `expr`, not an operand.
+        // A `^`/`_` here is one the name did not take (the chain's depth cap, a space before it, a
+        // limit name, a mixed pair that already has both scripts): text for `expr`, not an operand.
         let applies = next.is_some_and(|c| {
             !stops.contains(&c) && !is_closer(c) && !matches!(c, '^' | '_') && (!is_boundary(c) || c == '(' || matches!(c, '−' | '-' | '+'))
         });
@@ -611,9 +612,10 @@ impl P {
 
     /// A script operand, with the same script operator after it nested inside: `a^b^c` is
     /// `a^(b^c)`, as Word builds it (#6074). The chain stops at `WRAP_DEPTH` like every other
-    /// wrap, so `x^1^1^1…` stays shallow (#1456) and the rest is left to the caller as text. The
-    /// cap holds for the whole tree too: when the operands are deep themselves, a level that would
-    /// make it too deep keeps its operator as text, as `expr` does.
+    /// wrap, so `x^1^1^1…` stays shallow (#1456); the operator left at the cap is text for the caller,
+    /// and `expr` starts a new chain on the operands after it. The cap holds for the whole tree too:
+    /// when the operands are deep themselves, a level that would make it too deep keeps its operator
+    /// as text, as `expr` does.
     fn script_chain(&mut self, op: char, stops: &[char], level: usize) -> Arg {
         let s = self.script_operand(stops);
         if self.peek() != Some(op) || s.is_empty() || level + 1 >= WRAP_DEPTH || self.tired() || any_too_deep(&s) {

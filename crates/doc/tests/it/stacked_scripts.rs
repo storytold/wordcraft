@@ -54,7 +54,8 @@ fn stacked_scripts_on_a_function_name_nest_to_the_right() {
 }
 
 /// The whole chain stays within the parsers' depth cap (#1456), also when every operand is itself a
-/// deep chain: the tree survives `serde_json` (its 128-level limit) and the rest is text.
+/// deep chain: the tree survives `serde_json` (its 128-level limit) and the operator left at the cap
+/// is text.
 #[test]
 fn a_chain_of_deep_operands_stays_shallow() {
     std::thread::Builder::new()
@@ -82,4 +83,18 @@ fn an_operator_left_at_the_cap_is_not_a_function_operand() {
         _ => false,
     };
     assert!(!n.iter().any(operand_starts_with_a_script), "{n:?}");
+}
+
+/// A script operator the name did not take (after a space, after a limit name that has no script
+/// chain, or after a mixed pair) is text for `expr`, never the start of the function's operand.
+#[test]
+fn a_script_operator_after_a_function_name_is_not_its_operand() {
+    for s in ["sin ^2 x", "lim_n^2 x", "max_a^b x", "sin^2_a^3 x"] {
+        let n = parse_linear(s);
+        let operand_starts_with_an_operator = |n: &MNode| match n {
+            MNode::Func { e, .. } => matches!(e.first(), Some(MNode::Run(r)) if r.text.starts_with(['^', '_'])),
+            _ => false,
+        };
+        assert!(!n.iter().any(operand_starts_with_an_operator), "{s}: {n:?}");
+    }
 }
