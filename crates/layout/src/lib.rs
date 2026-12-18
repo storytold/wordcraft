@@ -369,11 +369,12 @@ pub fn layout(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) -> 
     let mut marks: Option<Arc<fields::BookmarkPages>> = None;
     let mut mark_passes = 0;
     // Linked boxes sized as a share of the page or a margin split their text at their size on the
-    // page the pass before drew them on: odd until a pass finds them on an even page (bounded).
-    let mut chain_even = Arc::new(std::collections::BTreeSet::new());
+    // page the pass before drew them on. First-page parts shown by continuous or next-column
+    // sections also use their first drawn section (bounded).
+    let mut chain_pages = Arc::new(textbox::ChainPages::default());
     let mut chain_passes = 0;
     let mut l = loop {
-        let found = (&note_pages, marks.as_ref(), &chain_even);
+        let found = (&note_pages, marks.as_ref(), &chain_pages);
         match layout_pass(doc, cache, opts, found, &totals, passes < MAX_TOTAL_PASSES, (&early, rewraps < MAX_REWRAP_PASSES)) {
             Pass::Again(t) => {
                 totals = t;
@@ -406,9 +407,9 @@ pub fn layout(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) -> 
                     }
                 }
                 if chain_passes < textbox::MAX_CHAIN_PASSES {
-                    let even = textbox::chain_pages(doc, &l.pages);
-                    if even != *chain_even {
-                        chain_even = Arc::new(even);
+                    let found = textbox::chain_pages(doc, &l.pages);
+                    if found != *chain_pages {
+                        chain_pages = Arc::new(found);
                         chain_passes += 1;
                         // The text split anew can move text to other pages, as page numbers can.
                         passes = 0;

@@ -189,7 +189,6 @@ The UI icons are SVG files in `crates/ui-egui/icons/`, one row each below. Gener
 | `crates/ui-egui/icons/highlight.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/highlightFields.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/highlightNoColor.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
-| `crates/ui-egui/icons/homeFolder.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/hyphenation.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/icons.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/immersive.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
@@ -269,6 +268,10 @@ The UI icons are SVG files in `crates/ui-egui/icons/`, one row each below. Gener
 | `crates/ui-egui/icons/pencil.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/phonetic.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/picture.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
+| `crates/ui-egui/icons/pictureColor.svg` | WordCraft contributors | original SVG drawn for WordCraft | MIT OR Apache-2.0 | UI icon |
+| `crates/ui-egui/icons/pictureCorrections.svg` | WordCraft contributors | original SVG drawn for WordCraft | MIT OR Apache-2.0 | UI icon |
+| `crates/ui-egui/icons/pictureStyles.svg` | WordCraft contributors | original SVG drawn for WordCraft | MIT OR Apache-2.0 | UI icon |
+| `crates/ui-egui/icons/pictureTransparency.svg` | WordCraft contributors | original SVG drawn for WordCraft | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/pilcrow.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/pin.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/plus.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
@@ -283,6 +286,20 @@ The UI icons are SVG files in `crates/ui-egui/icons/`, one row each below. Gener
 | `crates/ui-egui/icons/properties.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/protect.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/quickParts.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
+| `crates/ui-egui/icons/railAbout.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: About |
+| `crates/ui-egui/icons/railBack.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: Back |
+| `crates/ui-egui/icons/railBackRtl.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: BackRtl |
+| `crates/ui-egui/icons/railClose.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: Close |
+| `crates/ui-egui/icons/railExport.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: Export |
+| `crates/ui-egui/icons/railHome.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: Home |
+| `crates/ui-egui/icons/railInfo.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: Info |
+| `crates/ui-egui/icons/railNew.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: New |
+| `crates/ui-egui/icons/railOpen.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: Open |
+| `crates/ui-egui/icons/railOptions.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: Options |
+| `crates/ui-egui/icons/railPrint.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: Print |
+| `crates/ui-egui/icons/railRecover.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: Recover |
+| `crates/ui-egui/icons/railSave.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: Save |
+| `crates/ui-egui/icons/railSaveAs.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: SaveAs |
 | `crates/ui-egui/icons/readAloud.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/readMode.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/recipients.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
@@ -437,3 +454,10 @@ The UI icons are SVG files in `crates/ui-egui/icons/`, one row each below. Gener
 | `crates/validate/model/content_model_dml_v2.json` | WordCraft contributors | generated by `crates/validate/model/extract_content_model.py --profile dml` from the ECMA-376 Part 1 (5th ed.) Strict schemas (public specification; archive URL and SHA-256 in `crates/validate/model/README.md`); the schemas themselves are not copied | MIT OR Apache-2.0, like the code (element/type content models extracted from a public specification) | wordcraft-validate grammar tables: DrawingML, Strict |
 | `crates/validate/model/content_model_dml_v2_transitional.json` | WordCraft contributors | generated by `crates/validate/model/extract_content_model.py --profile dml` from the ECMA-376 Part 4 (5th ed.) Transitional schemas (public specification; archive URL and SHA-256 in `crates/validate/model/README.md`); the schemas themselves are not copied | MIT OR Apache-2.0, like the code (element/type content models extracted from a public specification) | wordcraft-validate grammar tables: DrawingML, Transitional |
 | `crates/validate/src/model.rs` | WordCraft contributors | generated by `crates/validate/model/generate_model.py` from the four `crates/validate/model/content_model_*.json` tables above and the `ST_NumberFormat` enumeration of the ECMA-376 Part 1 Strict `wml.xsd` | MIT OR Apache-2.0, like the code (data extracted from a public specification) | wordcraft-validate grammar tables compiled into the crate |
+
+## Local font picker test fixtures
+
+The profile picker tests use original CC0-1.0 synthetic TrueType and CFF OpenType
+outlines. [The test generator](apps/wordcraft/src/prefs/test_fonts.rs) builds both
+fonts in memory from the same synthetic contour. The generated fonts are used
+only in disposable test profiles.
