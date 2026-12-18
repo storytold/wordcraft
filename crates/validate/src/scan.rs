@@ -1334,9 +1334,11 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             }
             // CDATA outside the document element, or a declaration that is not the part's first event
             // (like in the OPC walk, `parse_opc_children`), or one that is not well-formed.
+            // A bad XML declaration records `out.malformed` without stopping the scan, so later
+            // prefix-established checks in the part still run (e.g. undeclared prefixes in an
+            // unreferenced part where `XML-MALFORMED` is Warning-only).
             Ok(ev @ (Event::CData(_) | Event::Decl(_))) => {
-                if let Some(msg) = misplaced_markup_problem(&ev, events, state.frames.is_empty()) {
-                    out.malformed = Some(msg.to_string());
+                if handle_misplaced_markup(&ev, events, state.frames.is_empty(), &mut out) {
                     break;
                 }
             }
@@ -4629,14 +4631,24 @@ fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Why a CDATA section or XML declaration, seen as event number `event` (1-based) of a part, makes the part
-/// malformed, if it does. `outside_root` is whether the event is outside the document element.
-fn misplaced_markup_problem(ev: &Event<'_>, event: usize, outside_root: bool) -> Option<&'static str> {
+/// Record a misplaced CDATA section or malformed/misplaced XML declaration on `out`.
+/// Returns `true` when the scan should stop (CDATA outside the document element); XML declarations
+/// continue scanning so later prefix-established defects in the same part are not hidden.
+fn handle_misplaced_markup(ev: &Event<'_>, event: usize, outside_root: bool, out: &mut PartScan) -> bool {
     match ev {
-        Event::CData(_) if outside_root => Some("CDATA outside the document element"),
-        Event::Decl(_) if event != 1 => Some("XML declaration not at the start of the part"),
-        Event::Decl(decl) if !crate::package::opc_xml_decl_valid(decl) => Some("malformed XML declaration"),
-        _ => None,
+        Event::CData(_) if outside_root => {
+            out.malformed.get_or_insert_with(|| "CDATA outside the document element".to_string());
+            true
+        }
+        Event::Decl(_) if event != 1 => {
+            out.malformed.get_or_insert_with(|| "XML declaration not at the start of the part".to_string());
+            false
+        }
+        Event::Decl(decl) if !crate::package::opc_xml_decl_valid(decl) => {
+            out.malformed.get_or_insert_with(|| "malformed XML declaration".to_string());
+            false
+        }
+        _ => false,
     }
 }
 
