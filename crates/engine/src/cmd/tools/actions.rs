@@ -108,14 +108,9 @@ pub(super) fn cleanup_languages(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Disabled(format!("review.cleanupLanguages: stop protection ({mode}) before changing the document")));
     }
     let tracking = s.doc.settings.track_changes && s.prefs.markup.track_formatting;
-    if tracking
-        && s.doc
-            .styles
-            .default_chr
-            .lang
-            .as_deref()
-            .is_some_and(|tag| !tag.eq_ignore_ascii_case(&keep) && !allowed.iter().any(|a| a.eq_ignore_ascii_case(tag)))
-    {
+    let outside = |tag: &str| !tag.eq_ignore_ascii_case(&keep) && !allowed.iter().any(|a| a.eq_ignore_ascii_case(tag));
+    let props_need_change = |c: &CharProps| [&c.lang, &c.lang_bidi, &c.lang_ea].into_iter().flatten().any(|tag| outside(tag));
+    if tracking && props_need_change(&s.doc.styles.default_chr) {
         return Err(CmdError::Disabled("review.cleanupLanguages: set Track Formatting off before changing the document default language".into()));
     }
     if tracking
@@ -123,10 +118,7 @@ pub(super) fn cleanup_languages(s: &mut Session, v: &Value) -> CmdResult {
             style.table.as_ref().is_some_and(|table| {
                 wordcraft_doc::styles::TablePart::ALL.into_iter().filter(|part| *part != wordcraft_doc::styles::TablePart::WholeTable).any(|part| {
                     let chr = table.part(part).chr;
-                    [chr.lang, chr.lang_bidi, chr.lang_ea]
-                        .into_iter()
-                        .flatten()
-                        .any(|tag| !tag.eq_ignore_ascii_case(&keep) && !allowed.iter().any(|a| a.eq_ignore_ascii_case(&tag)))
+                    props_need_change(&chr)
                 })
             })
         })
@@ -139,9 +131,7 @@ pub(super) fn cleanup_languages(s: &mut Session, v: &Value) -> CmdResult {
     let mut change = |c: &mut CharProps, has_text: bool| {
         let mut run_changed = false;
         for slot in [&mut c.lang, &mut c.lang_bidi, &mut c.lang_ea] {
-            if let Some(tag) = slot.as_deref()
-                && !allowed.iter().any(|a| a.eq_ignore_ascii_case(tag))
-            {
+            if let Some(tag) = slot.as_deref().filter(|tag| outside(tag)) {
                 languages.insert(tag.to_string());
                 *slot = Some(keep.clone());
                 run_changed = true;
@@ -155,6 +145,7 @@ pub(super) fn cleanup_languages(s: &mut Session, v: &Value) -> CmdResult {
     for story in stories {
         for path in s.doc.para_paths(story) {
             let para = s.doc.para_mut(story, &path)?;
+            let before = (para.runs.clone(), para.mark.clone());
             let mut start = 0usize;
             for run in &mut para.runs {
                 let end = start + run.len;
@@ -165,7 +156,9 @@ pub(super) fn cleanup_languages(s: &mut Session, v: &Value) -> CmdResult {
                 start = end;
             }
             change(&mut para.mark, false);
-            para.touch();
+            if para.runs != before.0 || para.mark != before.1 {
+                para.touch();
+            }
         }
     }
     let styles = std::sync::Arc::make_mut(&mut s.doc.styles);

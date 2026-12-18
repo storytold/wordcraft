@@ -3704,6 +3704,31 @@ fn cleanup_languages_cleans_parts_channels_and_style_tags() {
 }
 
 #[test]
+fn cleanup_languages_preserves_marker_only_props_and_refuses_untracked_default_channels() {
+    let mut s = Session::new(Document::from_text("marker"));
+    let p = match Arc::make_mut(&mut s.doc.body[0]) {
+        Block::Para(p) => p,
+        _ => unreachable!(),
+    };
+    p.text = "\u{fffc}".into();
+    let mut props = wordcraft_doc::CharProps::default();
+    props.lang = Some("de-DE".into());
+    p.runs = vec![wordcraft_doc::Run { len: 3, props: props.clone() }];
+    p.touch();
+    let before = p.runs[0].props.clone();
+    s.doc.settings.track_changes = true;
+    s.prefs.markup.track_formatting = true;
+    s.doc.styles.default_chr.lang_bidi = Some("ar-SA".into());
+    let doc_before = s.doc.clone();
+    assert!(s.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":[]})).is_err());
+    assert!(s.doc == doc_before, "tracked refusal must be atomic");
+    s.prefs.markup.track_formatting = false;
+    s.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":[]})).unwrap();
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.runs[0].props, before, "a marker-only run is not rewritten");
+}
+
+#[test]
 fn language_scope_document_no_proof_and_pending() {
     let mut s = multi_story_doc();
     s.run("review.language", &json!({"noProof": true, "scope": "document"})).unwrap();
