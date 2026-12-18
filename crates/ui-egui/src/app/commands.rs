@@ -449,6 +449,7 @@ impl WordApp {
             "edit.undo" => self.session.stroke_undo_keeps_selection(),
             "edit.undoTo" if wordcraft_engine::p::u64(params, "count") == Some(1) => self.session.stroke_undo_keeps_selection(),
             "edit.redo" => self.session.stroke_redo_keeps_selection(),
+            "edit.redoTo" if wordcraft_engine::p::u64(params, "count") == Some(1) => self.session.stroke_redo_keeps_selection(),
             _ => false,
         }
     }
