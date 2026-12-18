@@ -93,6 +93,8 @@ pub(crate) struct Runtime {
     /// Failures the window had itself (turning downloading on, starting, removing), by locale
     /// ("" for the list), shown until the next try. The engine keeps the installs' own.
     errors: HashMap<String, String>,
+    /// (locale, message) failures the user acknowledged by permanently dismissing that offer.
+    acknowledged_errors: HashSet<(String, String)>,
     /// (document, pack locale) pairs whose bar was closed.
     dismissed: HashSet<(u64, String)>,
     /// (document, language tag) pairs whose bar was closed before the list was known: the pack
@@ -116,6 +118,8 @@ struct Offers {
     packs: Vec<Pack>,
     /// Languages it asks for while there is no list yet ([`packs::unlisted`]).
     unlisted: Vec<String>,
+    /// Source tags still eligible after per-tag dismissal, before packs are deduplicated.
+    undismissed_tags: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -216,7 +220,7 @@ fn progress(locale: &str) -> Option<(u64, u64)> {
 
 /// The failure to show for `locale` ("" for the list): the window's own, else the engine's.
 fn error_of(app: &WordApp, locale: &str) -> Option<String> {
-    error_in(&app.packs_rt.errors, locale)
+    error_in(&app.packs_rt.errors, locale).filter(|message| !app.packs_rt.acknowledged_errors.contains(&(locale.to_string(), message.clone())))
 }
 
 /// [`error_of`] over a copy of the window's own failures (the Add a language dialog holds one).
@@ -271,6 +275,7 @@ fn start_install(app: &mut WordApp, ctx: &egui::Context, pack: &Pack) {
 
 /// [`start_install`] for a click whose pass was `injected` (or not).
 fn start_install_with(app: &mut WordApp, injected: bool, pack: &Pack) {
+    forget_error_acknowledgement(app, &pack.locale);
     app.packs_rt.errors.remove(&pack.locale);
     if !consent_with(app, injected, &pack.locale) {
         return;
@@ -284,6 +289,7 @@ fn start_install_with(app: &mut WordApp, injected: bool, pack: &Pack) {
 /// Fetch the list again (on the engine's thread): the person clicked Add a language…
 /// or Refresh.
 fn start_fetch(app: &mut WordApp, injected: bool) {
+    forget_error_acknowledgement(app, "");
     app.packs_rt.errors.remove("");
     if !consent_with(app, injected, "") {
         return;
@@ -322,9 +328,10 @@ fn missing(app: &mut WordApp, now: f64) -> Offers {
     {
         return m.clone();
     }
+    let undismissed_tags = packs::wanted_languages(&app.session).into_iter().filter(|tag| !unlisted_tag_dismissed(app, tag)).collect();
     let packs = packs::missing(&app.session);
     let unlisted = if packs.is_empty() { packs::unlisted(&app.session) } else { Vec::new() };
-    let m = Offers { packs, unlisted };
+    let m = Offers { packs, unlisted, undismissed_tags };
     app.packs_rt.missing = Some((key, now, m.clone()));
     m
 }
@@ -333,6 +340,7 @@ fn missing(app: &mut WordApp, now: f64) -> Offers {
 /// turns on downloading ([`consent`]); the list is fetched, then the pack installed if it lists
 /// one (on the engine's thread).
 fn start_get(app: &mut WordApp, ctx: &egui::Context, tag: &str) {
+    forget_error_acknowledgement(app, "");
     app.packs_rt.errors.remove("");
     if !consent(app, ctx, "") {
         return;
@@ -364,14 +372,18 @@ fn shown_bar(app: &mut WordApp) -> Option<Bar> {
     let document = app.session.document_id();
     let offers = missing(app, now);
     // The whole list, for a tag closed before it was known (only then: it is a copy).
-    let index = if app.packs_rt.dismissed_tags.is_empty() && app.ui.proofing_pack_dismissals.is_empty() { Vec::new() } else { packs::available() };
-    if let Some(pack) = offers.packs.into_iter().find(|p| {
+    let has_tag_dismissals = app.ui.proofing_pack_dismissals.iter().any(|saved| matches!(saved, crate::prefs::ProofingPackDismissal::Tag(_)));
+    let index = if app.packs_rt.dismissed_tags.is_empty() && !has_tag_dismissals { Vec::new() } else { packs::available() };
+    let Offers { packs: pack_offers, unlisted, undismissed_tags } = offers;
+    if let Some(pack) = pack_offers.into_iter().find(|p| {
         !dismissed(app, document, p, &index)
-            && (!permanently_dismissed(app, &p.locale, &index) || progress(&p.locale).is_some() || error_of(app, &p.locale).is_some())
+            && ((!exact_pack_dismissed(app, &p.locale) && (!has_tag_dismissals || has_source_tag_for_pack(&undismissed_tags, &p.locale, &index)))
+                || progress(&p.locale).is_some()
+                || error_of(app, &p.locale).is_some())
     }) {
         return Some(Bar::Pack(pack));
     }
-    let tag = offers.unlisted.into_iter().find(|t| {
+    let tag = unlisted.into_iter().find(|t| {
         !app.packs_rt.dismissed_tags.contains(&(document, t.clone()))
             && (!unlisted_tag_dismissed(app, t) || packs::fetching() || app.packs_rt.errors.contains_key(""))
     })?;
@@ -415,9 +427,7 @@ pub(crate) fn pack_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
                     notice = notice.lines([e.clone()]);
                 }
                 let out = notice.show(ui);
-                let already = (running.is_some() || error.is_some())
-                    && !app.ui.proofing_pack_dismissals.is_empty()
-                    && permanently_dismissed(app, &pack.locale, &packs::available());
+                let already = (running.is_some() || error.is_some()) && exact_pack_dismissed(app, &pack.locale);
                 let permanent = !already && clicked(&Button::new(tl!("Don't ask again")).id_salt(("dont_ask", "pack", &pack.locale)).show(ui));
                 if let Some((done, total)) = running {
                     Progress::new(done.min(total) as f32 / total as f32).show(ui);
@@ -475,14 +485,34 @@ pub(crate) fn pack_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
 }
 
 fn unlisted_tag_dismissed(app: &WordApp, tag: &str) -> bool {
-    app.ui.proofing_pack_dismissals.iter().any(|saved| matches!(saved, crate::prefs::ProofingPackDismissal::Tag(id) if id.eq_ignore_ascii_case(tag)))
+    let normalized = normalize_language_id(tag);
+    app.ui
+        .proofing_pack_dismissals
+        .iter()
+        .any(|saved| matches!(saved, crate::prefs::ProofingPackDismissal::Tag(id) if normalize_language_id(id) == normalized))
 }
 
-fn remember_dismissal(app: &mut WordApp, mut dismissal: crate::prefs::ProofingPackDismissal) {
-    let identifier = match &mut dismissal {
-        crate::prefs::ProofingPackDismissal::Pack(id) | crate::prefs::ProofingPackDismissal::Tag(id) => id,
+fn normalize_language_id(id: &str) -> String {
+    id.trim().replace('_', "-").to_ascii_lowercase()
+}
+
+fn forget_error_acknowledgement(app: &mut WordApp, locale: &str) {
+    app.packs_rt.acknowledged_errors.retain(|(saved, _)| saved != locale);
+}
+
+fn remember_dismissal(app: &mut WordApp, dismissal: crate::prefs::ProofingPackDismissal) {
+    let dismissal = match dismissal {
+        crate::prefs::ProofingPackDismissal::Pack(id) => crate::prefs::ProofingPackDismissal::Pack(normalize_language_id(&id)),
+        crate::prefs::ProofingPackDismissal::Tag(id) => crate::prefs::ProofingPackDismissal::Tag(normalize_language_id(&id)),
     };
-    *identifier = identifier.trim().replace('_', "-").to_ascii_lowercase();
+    let error_locale = match &dismissal {
+        crate::prefs::ProofingPackDismissal::Pack(id) => id.as_str(),
+        crate::prefs::ProofingPackDismissal::Tag(_) => "",
+    };
+    if let Some(message) = error_of(app, error_locale) {
+        app.packs_rt.acknowledged_errors.insert((error_locale.to_string(), message));
+    }
+    app.packs_rt.errors.remove(error_locale);
     if !app.ui.proofing_pack_dismissals.contains(&dismissal) {
         app.ui.proofing_pack_dismissals.push(dismissal);
         if let Some(Err(error)) = app.flush_prefs() {
@@ -492,11 +522,15 @@ fn remember_dismissal(app: &mut WordApp, mut dismissal: crate::prefs::ProofingPa
     app.packs_rt.missing = None;
 }
 
-fn permanently_dismissed(app: &WordApp, locale: &str, index: &[Pack]) -> bool {
-    app.ui.proofing_pack_dismissals.iter().any(|saved| match saved {
-        crate::prefs::ProofingPackDismissal::Pack(id) => id.eq_ignore_ascii_case(locale),
-        crate::prefs::ProofingPackDismissal::Tag(tag) => packs::pack_for_tag(tag, index).is_some_and(|pack| pack.locale.eq_ignore_ascii_case(locale)),
-    })
+fn exact_pack_dismissed(app: &WordApp, locale: &str) -> bool {
+    app.ui
+        .proofing_pack_dismissals
+        .iter()
+        .any(|saved| matches!(saved, crate::prefs::ProofingPackDismissal::Pack(id) if id.eq_ignore_ascii_case(locale)))
+}
+
+fn has_source_tag_for_pack(tags: &[String], locale: &str, index: &[Pack]) -> bool {
+    tags.iter().any(|tag| packs::pack_for_tag(tag, index).is_some_and(|pack| pack.locale.eq_ignore_ascii_case(locale)))
 }
 
 fn reset_dismissals(app: &mut WordApp) {
@@ -1971,30 +2005,68 @@ mod tests {
         let other = packs::Pack { locale: "pt-pt".into(), ..kl.clone() };
         let index = vec![kl.clone(), other.clone()];
         super::remember_dismissal(&mut a, crate::prefs::ProofingPackDismissal::Tag("KL_gl".into()));
-        assert!(super::permanently_dismissed(&a, &kl.locale, &index));
-        assert!(!super::permanently_dismissed(&a, &other.locale, &index));
+        assert!(super::unlisted_tag_dismissed(&a, "kl-GL"));
+        assert!(!super::unlisted_tag_dismissed(&a, "kl-CA"));
         let saved = serde_json::to_string(&a.prefs()).unwrap();
         let prefs = serde_json::from_str::<crate::prefs::Prefs>(&saved).unwrap();
         assert_eq!(prefs.proofing_pack_dismissals, vec![crate::prefs::ProofingPackDismissal::Tag("kl-gl".into())]);
         let mut reloaded = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
         reloaded.apply_prefs(prefs);
-        assert!(super::permanently_dismissed(&reloaded, &kl.locale, &index), "unlisted alias remains dismissed after list lookup");
-
         assert!(super::unlisted_tag_dismissed(&reloaded, "kl-GL"));
+        assert!(
+            index.iter().any(|p| packs::pack_for_tag("kl-GL", &index).is_some_and(|matched| matched.locale == p.locale)),
+            "catalog resolution may still identify the same pack"
+        );
         super::reset_dismissals(&mut reloaded);
-        assert!(!super::permanently_dismissed(&reloaded, &kl.locale, &index), "Language Options reset restores the offer");
+        assert!(!super::unlisted_tag_dismissed(&reloaded, "kl-GL"), "Language Options reset restores the offer");
 
         let generic = packs::Pack { locale: "de".into(), ..other.clone() };
         let regional = packs::Pack { locale: "de-ch".into(), ..generic.clone() };
         let only_generic = std::slice::from_ref(&generic);
         assert!(packs::pack_for_tag(&regional.locale, only_generic).is_some(), "a tag choice could resolve to the generic pack");
         super::remember_dismissal(&mut reloaded, crate::prefs::ProofingPackDismissal::Pack(regional.locale.clone()));
-        assert!(!super::permanently_dismissed(&reloaded, &generic.locale, only_generic), "a known pack choice stays exact");
-        assert!(super::permanently_dismissed(&reloaded, &regional.locale, &[generic, regional.clone()]));
+        assert!(!super::exact_pack_dismissed(&reloaded, &generic.locale), "a known pack choice stays exact");
+        assert!(super::exact_pack_dismissed(&reloaded, &regional.locale));
         super::reset_dismissals(&mut reloaded);
         assert!(reloaded.ui.proofing_pack_dismissals.is_empty());
         let old = serde_json::from_str::<crate::prefs::Prefs>(r#"{"checkSpelling":true}"#).unwrap();
         assert!(old.proofing_pack_dismissals.is_empty(), "older preferences retain defaults");
+    }
+
+    #[test]
+    fn dismissing_one_source_tag_keeps_an_undismissed_sibling_offer_for_the_same_pack() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.run("document.setText", json!({"text":"one\ntwo"})).unwrap();
+        app.run("select.text", json!({"text":"one"})).unwrap();
+        app.run("review.language", json!({"lang":"de-CH"})).unwrap();
+        app.run("select.text", json!({"text":"two"})).unwrap();
+        app.run("review.language", json!({"lang":"de-AT"})).unwrap();
+        let generic = packs::Pack { locale: "de".into(), ..FixedBackend::sample().packs[0].clone() };
+        let index = vec![generic.clone()];
+        assert!(packs::pack_for_tag("de-CH", &index).is_some());
+        assert!(packs::pack_for_tag("de-AT", &index).is_some());
+        let source_tags =
+            packs::wanted_languages(&app.session).into_iter().filter(|tag| !super::unlisted_tag_dismissed(&app, tag)).collect::<Vec<_>>();
+        assert!(super::has_source_tag_for_pack(&source_tags, &generic.locale, &index), "no saved choice leaves ordinary offers available");
+        super::remember_dismissal(&mut app, crate::prefs::ProofingPackDismissal::Tag("de_ch".into()));
+        let source_tags =
+            packs::wanted_languages(&app.session).into_iter().filter(|tag| !super::unlisted_tag_dismissed(&app, tag)).collect::<Vec<_>>();
+        assert!(super::has_source_tag_for_pack(&source_tags, &generic.locale, &index), "the undismissed regional alias keeps the offer");
+        super::remember_dismissal(&mut app, crate::prefs::ProofingPackDismissal::Tag("de_at".into()));
+        let source_tags =
+            packs::wanted_languages(&app.session).into_iter().filter(|tag| !super::unlisted_tag_dismissed(&app, tag)).collect::<Vec<_>>();
+        assert!(!super::has_source_tag_for_pack(&source_tags, &generic.locale, &index));
+    }
+
+    #[test]
+    fn permanent_dismissal_acknowledges_old_error_but_keeps_a_later_failure() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.packs_rt.errors.insert("nl".into(), "old failure".into());
+        super::remember_dismissal(&mut app, crate::prefs::ProofingPackDismissal::Pack("nl".into()));
+        assert_eq!(super::error_of(&app, "nl"), None, "the user acknowledges the old failure with the dismissal");
+        super::forget_error_acknowledgement(&mut app, "nl");
+        app.packs_rt.errors.insert("nl".into(), "old failure".into());
+        assert_eq!(super::error_of(&app, "nl").as_deref(), Some("old failure"), "a later explicit failure remains visible even with identical text");
     }
 
     /// Martin's test: a spelling issue's context menu heading is in the interface language, not
