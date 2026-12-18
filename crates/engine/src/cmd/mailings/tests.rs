@@ -776,3 +776,15 @@ fn a_full_width_csv_header_does_not_cost_a_record() {
     let r = s.run("mailings.recipients", &json!({"csv": csv})).unwrap();
     assert_eq!((r["records"].clone(), r.get("dropped")), (json!(50_000), None));
 }
+
+/// The streaming cap keeps at most `MAX_RECORDS` records, with a header row or without one.
+#[test]
+fn csv_streaming_cap_keeps_at_most_the_record_limit() {
+    use super::{CsvCap, parse_csv_streaming};
+    let body = "x\n".repeat(100_005);
+    let cap = |width_from_first_row| Some(CsvCap { max_cells: usize::MAX, width_from_first_row });
+    let (rows, omitted) = parse_csv_streaming(&body, cap(false));
+    assert_eq!((rows.len(), omitted), (100_000, 5));
+    let (rows, omitted) = parse_csv_streaming(&format!("Name\n{body}"), cap(true));
+    assert_eq!((rows.len(), omitted), (100_001, 5)); // the header and 100,000 records
+}
