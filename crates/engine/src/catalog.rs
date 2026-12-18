@@ -22,6 +22,7 @@ File|Backstage|Export Image|file.exportPng
 File|Backstage|Options|file.options
 File|Options|Numerals|view.numeral
 File|Options|Reset Default Formatting|defaults.reset
+File|Options|Embed Fonts|file.embedFonts
 File|Backstage|Share|file.share
 File|Backstage|Protect Document|file.protect
 File|Backstage|Inspect Document|file.inspect

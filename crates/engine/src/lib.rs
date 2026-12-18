@@ -10,6 +10,7 @@ pub mod catalog;
 pub mod cmd;
 pub mod custom_dict;
 pub(crate) mod doc_state;
+pub(crate) mod embed;
 pub mod file_access;
 pub(crate) mod ime;
 pub mod io;

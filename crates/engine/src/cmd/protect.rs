@@ -237,7 +237,7 @@ fn always_allowed(id: &str, params: &Value) -> bool {
         return false;
     }
     match id {
-        "file.privacyOptions" | "file.properties" => false,
+        "file.privacyOptions" | "file.properties" | "file.embedFonts" => false,
         // The user name says who may edit the document and who the revisions belong to: it is
         // checked like any other change, not waved through.
         "file.setAuthor" => false,
@@ -360,6 +360,7 @@ pub(crate) fn check_before(s: &Session, id: &str, params: &Value) -> Result<bool
         match id {
             "file.properties" => return Err(CmdError::Disabled(format!("{id}: stop protection before changing the document's properties"))),
             "file.privacyOptions" => return Err(CmdError::Disabled(format!("{id}: stop protection before changing the privacy options"))),
+            "file.embedFonts" => return Err(CmdError::Disabled(format!("{id}: stop protection before changing the font embedding settings"))),
             "file.inspect" => return Err(CmdError::Disabled(format!("{id}: stop protection before removing content with the inspector"))),
             _ => {}
         }

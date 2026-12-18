@@ -174,6 +174,33 @@ impl FontDb {
         Some(f)
     }
 
+    /// The face of the family `family` in exactly `style`, without a substitute: the installed
+    /// family's face (loaded for the lookup), or none when the family has no face in that style.
+    /// `style` is the style's name ("Regular", "Bold", "Italic", "Bold Italic").
+    pub fn exact_face(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
+        if let Some(f) = self.find_exact(family, style) {
+            return Some(f);
+        }
+        // The family may be installed and not loaded yet.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.load_cataloged(family);
+            if let Some(f) = self.find_exact(family, style) {
+                return Some(f);
+            }
+        }
+        None
+    }
+
+    /// The face of `family` whose style is exactly `style`, among the loaded faces.
+    fn find_exact(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
+        let ns = norm(style);
+        self.read_faces()
+            .iter()
+            .find(|f| (f.family.eq_ignore_ascii_case(family) || f.legacy_family.eq_ignore_ascii_case(family)) && norm(&f.style) == ns)
+            .cloned()
+    }
+
     pub(super) fn find(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
         if style.contains('{') {
             {
