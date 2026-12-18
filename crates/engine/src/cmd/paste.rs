@@ -358,7 +358,7 @@ impl Pasted {
 /// that knows another program owns the clipboard passes `privateClipboard: false`, which keeps
 /// the fragment out even when the text matches.
 pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
-    let (pasted, _, _) = paste_content_with_styles(s, v)?;
+    let (pasted, _, _, _) = paste_content_with_styles(s, v)?;
     Ok(pasted)
 }
 
@@ -366,12 +366,12 @@ pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
 /// actual inserting commands use these to import styles the destination lacks and to remap their
 /// numbering references; callers that only ask what Paste would insert can keep using
 /// `paste_content`.
-pub(crate) fn paste_content_with_styles(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>, Arc<Numbering>), CmdError> {
-    let (pasted, styles, numbering, _source_styles) = clipboard_content(s, v)?;
+pub(crate) fn paste_content_with_styles(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>, Arc<Numbering>, Arc<Vec<wordcraft_doc::Revision>>), CmdError> {
+    let (pasted, styles, numbering, _source_styles, revisions) = clipboard_content(s, v)?;
     // Formatting Backspace carried over is for typing, not for what is pasted (#6518). An empty
     // clipboard pastes nothing, so it stays.
     s.forget_carried();
-    Ok((pasted, styles, numbering))
+    Ok((pasted, styles, numbering, revisions))
 }
 
 /// A WordCraft-to-WordCraft paste carries style *ids* in its fragment but not the definitions.
@@ -531,8 +531,10 @@ fn fragment_has_revisions(frag: &Fragment) -> bool {
         || frag.parts.values().flat_map(|part| part.blocks.iter()).any(|b| block_has(b))
 }
 
-/// Whether a table, row or cell retains a tracked format change in its structural properties.
-/// These revisions index the source table just like paragraph/run changes (#10131 review 4918756183).
+/// Whether a table, row, cell or any nested table inside a cell retains a tracked format
+/// change in its structural properties. These revisions index the source table just like
+/// paragraph/run changes, and an inner table's change must be detected too or it keeps its
+/// source revision index and resolves to the wrong author in the destination (#10131 review).
 fn structural_has_revision(b: &Block) -> bool {
     let Block::Table(t) = b else { return false };
     if t.props.fmt_change.is_some() {
@@ -545,6 +547,11 @@ fn structural_has_revision(b: &Block) -> bool {
         for cell in &row.cells {
             if cell.props.fmt_change.is_some() {
                 return true;
+            }
+            for cb in &cell.blocks {
+                if structural_has_revision(cb) {
+                    return true;
+                }
             }
         }
     }
@@ -959,7 +966,16 @@ fn import_style_chain(s: &mut Session, source: &StyleSheet, id: &str, num_map: &
 /// What a paste reads: the content, the destination-aligned style sheet and numbering, and the
 /// source style sheet (which keeps the source's definitions where the destination already has one,
 /// so emphasis must be read from this one instead).
-type ClipboardContent = (Pasted, Arc<StyleSheet>, Arc<Numbering>, Arc<StyleSheet>);
+/// The revision provenance the pasted fragment's tracked changes index: the native clipboard's
+/// snapshot for our own copies, the destination's own revisions for external rich input (whose
+/// `adopt` already aligned the ids), none for plain text (#10131 review).
+type ClipboardContent = (
+    Pasted,
+    Arc<StyleSheet>,
+    Arc<Numbering>,
+    Arc<StyleSheet>,
+    Arc<Vec<wordcraft_doc::Revision>>,
+);
 
 pub(crate) fn clipboard_content(s: &mut Session, v: &Value) -> Result<ClipboardContent, CmdError> {
     if matches_session_clipboard(s, v)
@@ -967,7 +983,8 @@ pub(crate) fn clipboard_content(s: &mut Session, v: &Value) -> Result<ClipboardC
     {
         let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
         let numbering = s.clipboard_numbering.as_ref().unwrap_or(&s.doc.numbering).clone();
-        return Ok((Pasted::Fragment(f.clone()), styles.clone(), numbering, styles));
+        let revisions = s.clipboard_revisions.clone().unwrap_or_else(|| Arc::new(s.doc.revisions.clone()));
+        return Ok((Pasted::Fragment(f.clone()), styles.clone(), numbering, styles, revisions));
     }
     if let Some(doc) = rich_document(v) {
         // `adopt` already imports the source definitions into the destination and remaps the
@@ -982,26 +999,27 @@ pub(crate) fn clipboard_content(s: &mut Session, v: &Value) -> Result<ClipboardC
         let fragment = adopt(s, doc);
         let styles = s.doc.styles.clone();
         let numbering = s.doc.numbering.clone();
-        return Ok((Pasted::Fragment(fragment), styles, numbering, source_styles));
+        // `adopt` aligned the fragment's revision ids with the destination, so the pasted change
+        // indexes the destination's own revisions - not the unrelated native clipboard snapshot.
+        return Ok((Pasted::Fragment(fragment), styles, numbering, source_styles, Arc::new(s.doc.revisions.clone())));
     }
     let text = p::str(v, "text").map(|t| t.replace("\r\n", "\n"));
     match text {
-        Some(t) if !t.is_empty() => Ok((Pasted::Text(t), s.doc.styles.clone(), s.doc.numbering.clone(), s.doc.styles.clone())),
+        Some(t) if !t.is_empty() => Ok((Pasted::Text(t), s.doc.styles.clone(), s.doc.numbering.clone(), s.doc.styles.clone(), Arc::new(Vec::new()))),
         _ => Err(CmdError::ClipboardEmpty),
     }
 }
 
 /// [`paste_content`] as a fragment. Text becomes paragraphs with no formatting of their own.
 pub fn paste_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> {
-    let (pasted, styles, numbering) = paste_content_with_styles(s, v)?;
+    let (pasted, styles, numbering, source_revisions) = paste_content_with_styles(s, v)?;
     let mut frag = pasted.into_fragment();
-    let source_revisions = s.clipboard_revisions.clone();
-    adopt_fragment_styles(s, &mut frag, &styles, &numbering, &source_revisions);
+    adopt_fragment_styles(s, &mut frag, &styles, &numbering, &Some(source_revisions));
     Ok(frag)
 }
 
 pub(super) fn merge_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> {
-    let (pasted, _aligned, _, source_styles) = clipboard_content(s, v)?;
+    let (pasted, _aligned, _, source_styles, _revisions) = clipboard_content(s, v)?;
     s.forget_carried();
     let mut fragment = pasted.into_fragment();
     merge_formatting_from(s, &mut fragment, &source_styles);

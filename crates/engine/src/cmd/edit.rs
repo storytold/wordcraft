@@ -409,11 +409,10 @@ fn insert_spike(s: &mut Session, _: &Value) -> CmdResult {
 /// else another program's HTML or RTF (#687). The system clipboard's text has none, so it pastes
 /// as Keep Text Only does.
 fn paste(s: &mut Session, v: &Value) -> CmdResult {
-    let (pasted, source_styles, source_numbering) = super::paste::paste_content_with_styles(s, v)?;
+    let (pasted, source_styles, source_numbering, source_revisions) = super::paste::paste_content_with_styles(s, v)?;
     match pasted {
         super::paste::Pasted::Fragment(mut frag) => {
-            let source_revisions = s.clipboard_revisions.clone();
-            super::paste::adopt_fragment_styles(s, &mut frag, &source_styles, &source_numbering, &source_revisions);
+            super::paste::adopt_fragment_styles(s, &mut frag, &source_styles, &source_numbering, &Some(source_revisions));
             if super::paste_cells::paste_over_selection(s, &frag)? {
                 return sel_result(s);
             }
@@ -432,12 +431,11 @@ fn paste(s: &mut Session, v: &Value) -> CmdResult {
 /// instead of laying its rows or cells over the table (#6739).
 fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
     match super::paste::paste_content_with_styles(s, v)? {
-        (super::paste::Pasted::Fragment(mut frag), source_styles, source_numbering) => {
-            let source_revisions = s.clipboard_revisions.clone();
-            super::paste::adopt_fragment_styles(s, &mut frag, &source_styles, &source_numbering, &source_revisions);
+        (super::paste::Pasted::Fragment(mut frag), source_styles, source_numbering, source_revisions) => {
+            super::paste::adopt_fragment_styles(s, &mut frag, &source_styles, &source_numbering, &Some(source_revisions));
             super::paste::insert_as_is_spaced(s, frag)?;
         }
-        (super::paste::Pasted::Text(text), _, _) => super::paste::insert_text(s, &text)?,
+        (super::paste::Pasted::Text(text), _, _, _) => super::paste::insert_text(s, &text)?,
     }
     sel_result(s)
 }
@@ -663,8 +661,14 @@ fn paste_clip(s: &mut Session, item: &ClipItem) -> CmdResult {
     // An inline word selection (one paragraph, no tracked changes) keeps only its runs: insert the
     // adopted fragment directly, so the destination paragraph props — including its list — stay and
     // no list definition is imported just to be discarded (#10123 R11 review).
-    if clip_takes_only_runs(&item.fragment) && item.revisions.is_empty() {
-        let adopted = s.doc.adopt_fragment_with_styles(&item.fragment, &item.styles);
+    // A whole-paragraph History item (its fragment includes the paragraph mark) pastes as a
+    // standalone heading and must keep its own numbering; only a pure runs selection takes the
+    // style-only shortcut (#10131 review).
+    if clip_takes_only_runs(&item.fragment)
+        && !item.fragment.includes_paragraph_boundary
+        && item.revisions.is_empty()
+    {
+        let adopted = s.doc.adopt_fragment_with_styles_keeping_changes(&item.fragment, &item.styles);
         super::paste::insert_as_is_spaced(s, adopted)?;
         return sel_result(s);
     }
@@ -676,8 +680,11 @@ fn paste_clip(s: &mut Session, item: &ClipItem) -> CmdResult {
     // definition behind on every inline paste (#10123 round-5 review, R11 review).
     // An inline word paste takes only the source runs, so the outer paragraph's list is dropped
     // with the props the insertion restores; a list pasted around those runs would go unused.
-    let include_outer = !clip_takes_only_runs(&item.fragment);
-    let (adopted, _) = s.doc.adopt_fragment_full_with_numbering(&item.fragment, &item.styles, &item.numbering, include_outer);
+    // A whole-paragraph item's own numbering travels with the fragment, so it is included
+    // even though the fragment is a single block (#10131 review).
+    let include_outer = !clip_takes_only_runs(&item.fragment) || item.fragment.includes_paragraph_boundary;
+    let (adopted, _) = s.doc
+        .adopt_fragment_full_with_numbering_keeping_changes(&item.fragment, &item.styles, &item.numbering, include_outer);
     let saved_clip = s.clipboard.replace(adopted);
     // The item is already adopted: point the paste at the destination's own sheet and tables so
     // the generic paste path does not adopt a second time (which would import the same lists

@@ -2593,6 +2593,25 @@ impl Document {
             &styles,
             &std::collections::BTreeMap::new(),
             &std::collections::BTreeSet::new(),
+            false,
+        ).0
+    }
+
+    /// [`adopt_fragment_with_styles`] for a Clipboard History item: keeps the source style's
+    /// tracked changes (`para_change`/`chr_change`), which the item's own revisions installed
+    /// after the adoption make reviewable (#10131 review).
+    pub fn adopt_fragment_with_styles_keeping_changes(
+        &mut self,
+        frag: &Fragment,
+        styles: &std::sync::Arc<crate::styles::StyleSheet>,
+    ) -> Fragment {
+        let styles = Self::copy_time_sheet(styles);
+        self.adopt_fragment_with_styles_inner(
+            frag,
+            &styles,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
+            true,
         ).0
     }
 
@@ -3029,6 +3048,7 @@ impl Document {
         styles: &std::sync::Arc<crate::styles::StyleSheet>,
         num_map: &std::collections::BTreeMap<u32, u32>,
         seed_styles: &std::collections::BTreeSet<String>,
+        keep_tracked_changes: bool,
     ) -> (Fragment, std::collections::BTreeMap<String, String>) {
         let mut bases = Self::fragment_style_ids(frag, styles);
         // Numbering levels can reference a style no copied paragraph uses; add those ids before
@@ -3392,8 +3412,10 @@ impl Document {
             // A style adopted from a clipboard item has no revision records here. Keep the copied
             // formatting (in `para`/`chr`) but drop the source's revision indices so review cannot
             // attribute them to an unrelated local revision (#10123 round-7 review, edit.rs:1926).
-            style.para_change = None;
-            style.chr_change = None;
+            if !keep_tracked_changes {
+                style.para_change = None;
+                style.chr_change = None;
+            }
             if new_id != id { renamed.insert(id.clone(), new_id); }
             pending.push((id, style));
             }
@@ -3548,6 +3570,29 @@ impl Document {
         numbering: &std::sync::Arc<crate::numbering::Numbering>,
         include_outer_para_numbering: bool,
     ) -> (Fragment, std::collections::BTreeMap<u32, u32>) {
+        Self::adopt_fragment_full_with_numbering_impl(self, frag, styles, numbering, include_outer_para_numbering, false)
+    }
+
+    /// [`adopt_fragment_full_with_numbering`] for a Clipboard History item: keeps the source
+    /// style's tracked changes so the item's own revisions stay reviewable (#10131 review).
+    pub fn adopt_fragment_full_with_numbering_keeping_changes(
+        &mut self,
+        frag: &Fragment,
+        styles: &std::sync::Arc<crate::styles::StyleSheet>,
+        numbering: &std::sync::Arc<crate::numbering::Numbering>,
+        include_outer_para_numbering: bool,
+    ) -> (Fragment, std::collections::BTreeMap<u32, u32>) {
+        Self::adopt_fragment_full_with_numbering_impl(self, frag, styles, numbering, include_outer_para_numbering, true)
+    }
+
+    fn adopt_fragment_full_with_numbering_impl(
+        &mut self,
+        frag: &Fragment,
+        styles: &std::sync::Arc<crate::styles::StyleSheet>,
+        numbering: &std::sync::Arc<crate::numbering::Numbering>,
+        include_outer_para_numbering: bool,
+        keep_tracked_changes: bool,
+    ) -> (Fragment, std::collections::BTreeMap<u32, u32>) {
         // Use the same synthetic-Normal sheet for numbering discovery and style adoption: both
         // must see the copy-time Normal when the snapshot omitted its definition.
         let styles = Self::copy_time_sheet(styles);
@@ -3638,7 +3683,7 @@ impl Document {
                 new_nums.push(crate::numbering::Num { id, abstract_id, ..n.clone() });
             }
         }
-        let (out, renamed) = self.adopt_fragment_with_styles_inner(frag, &styles, &num_map, &style_seeds);
+        let (out, renamed) = self.adopt_fragment_with_styles_inner(frag, &styles, &num_map, &style_seeds, keep_tracked_changes);
         // Imported list levels link to styles by copy-time id: `level.style` names the paragraph
         // style and `level.chr.style` the character style used to draw the label (layout resolves
         // it independently of the paragraph link). Style adoption may import either under a fresh

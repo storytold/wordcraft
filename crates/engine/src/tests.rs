@@ -2400,7 +2400,7 @@ fn rich_paste_keeps_the_sources_style_definitions_for_emphasis() {
     let mut s = s();
     let dest_heading = Style { id: "Heading1".into(), name: "heading 1".into(), kind: StyleKind::Paragraph, ..Default::default() };
     Arc::make_mut(&mut s.doc.styles).upsert(dest_heading);
-    let (_, aligned, _, source) = crate::cmd::paste::clipboard_content(&mut s, &json!({"html": "<h1>Title</h1>"})).unwrap();
+    let (_, aligned, _, source, _revisions) = crate::cmd::paste::clipboard_content(&mut s, &json!({"html": "<h1>Title</h1>"})).unwrap();
     let source_h1 = source.get("Heading1").expect("the source defines Heading1");
     assert_ne!(source_h1, aligned.get("Heading1").unwrap(), "source and destination definitions differ");
 }

@@ -628,9 +628,10 @@ fn style_revision_leaves_unnumbered_body(
     // chain from live props would skip a pending Normal revision entirely.
     let saved = p.props.fmt_change.as_ref().map(|c| &c.old).unwrap_or(&p.props);
     let effective = s.doc.styles.resolve_para(saved).style;
-    if !s.doc.styles.chain(&effective).iter().any(|st| st.para_change.is_some()) {
-        return false;
-    }
+    // A survivor can depend on a pending style change in an EARLIER paragraph (its generated
+    // number comes from a counter a predecessor feeds), so evaluate the counter under the
+    // rejected sheet whatever the survivor's own chain holds (#10131 review).
+    let _ = &effective;
     let heading = sheet.resolve_para(saved).outline_level.is_some_and(|l| l < 9);
     // A nonempty NumRef can still render nothing: a Roman level starting at 0, a literal-only
     // template, or an override without an abstract definition. Use the same generated-label test
@@ -653,6 +654,13 @@ fn prefix_span_crosses_hidden(s: &Session, p: &wordcraft_doc::Paragraph, end: us
             && props.del.is_none()
             && s.doc.styles.resolve_char(p.props.style.as_deref(), props).hidden
     })
+}
+
+/// Whether the deletion span `0..end` crosses a run carrying a pending tracked deletion.
+/// With tracking off, `delete_range` physically removes that pending deletion, which
+/// Reject All can no longer restore (#10131 review).
+fn prefix_span_crosses_pending_deletion(p: &wordcraft_doc::Paragraph, end: usize) -> bool {
+    p.run_ranges().any(|(range, props)| range.start < end && props.del.is_some())
 }
 
 /// Style id to use for a heading level. Reuse the document's existing (possibly localized)
@@ -1995,6 +2003,12 @@ fn clean_manual_numbering(s: &mut Session, _v: &Value) -> CmdResult {
         }
         // Do not delete hidden text the prefix parser skipped over (#10126 review).
         if prefix_span_crosses_hidden(s, p, end) {
+            skipped += 1;
+            continue;
+        }
+        // With tracking off, deleting the span would physically remove pending tracked
+        // deletions (`del` runs) that Reject All can no longer restore (#10131 review).
+        if !s.doc.settings.track_changes && prefix_span_crosses_pending_deletion(p, end) {
             skipped += 1;
             continue;
         }

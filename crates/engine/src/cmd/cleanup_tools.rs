@@ -152,11 +152,32 @@ fn decode_xml_attr(raw: &str) -> String {
     out
 }
 
+/// The index of a tag's closing `>`: the first one outside a quoted attribute value, so a
+/// style id such as `A>B` stored in an attribute does not truncate the tag and lose the
+/// reference (#10131 review).
+fn tag_close(xml: &str) -> Option<usize> {
+    let mut in_quote = false;
+    let mut quote = ' ';
+    for (i, c) in xml.char_indices() {
+        if in_quote {
+            if c == quote {
+                in_quote = false;
+            }
+        } else if c == '"' || c == '\'' {
+            in_quote = true;
+            quote = c;
+        } else if c == '>' {
+            return Some(i);
+        }
+    }
+    None
+}
+
 fn collect_end_pr_styles(xml: &str, used: &mut BTreeSet<String>) {
     let mut rest = xml;
     while let Some(pos) = rest.find("rStyle") {
         rest = &rest[pos + 6..];
-        let Some(gt) = rest.find('>') else { break };
+        let Some(gt) = tag_close(rest) else { break };
         let tag = &rest[..gt];
         // Both quote styles are valid XML; reading only double-quoted `w:val` drops a style
         // named in a single-quoted attribute (#10127 current-head review).
