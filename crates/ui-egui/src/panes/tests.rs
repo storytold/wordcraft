@@ -298,6 +298,25 @@ fn page_thumbnails_are_dropped_when_another_document_without_the_pane_is_shown()
     assert_eq!(crate::canvas::page_thumbs::held(&h.ctx), 0, "the old document's pictures are dropped");
 }
 
+/// Closing the last document leaves an empty window and still drops its page pictures.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn page_thumbnails_are_dropped_when_the_last_document_closes() {
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+    app.run("view.navigationPane", serde_json::json!({"value": true})).unwrap();
+    app.ui.nav_tab = "pages".into();
+    let mut h = pane_harness(app);
+    h.run_steps(6);
+    assert!(crate::canvas::page_thumbs::held(&h.ctx) > 0);
+    assert!(h.state().canvas.thumb_keys.layout.is_some());
+
+    h.state_mut().run("file.close", serde_json::json!({})).unwrap();
+    assert!(!h.state().has_document());
+    h.run_steps(3);
+    assert_eq!(crate::canvas::page_thumbs::held(&h.ctx), 0, "closing the last document drops them");
+    assert!(h.state().canvas.thumb_keys.layout.is_none());
+}
+
 /// A page's picture is not reused for another document's page, even one with the same content and view.
 #[test]
 fn page_thumbnail_revisions_differ_between_documents() {
