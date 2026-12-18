@@ -3685,6 +3685,24 @@ fn cleanup_languages_preserves_allowed_tags_and_text_and_refuses_protection() {
 }
 
 #[test]
+fn cleanup_languages_rewrites_pending_typing_format_but_keeps_allowlisted_pending_language() {
+    let mut s = Session::new(Document::from_text("Text"));
+    s.run("caret.set", &json!({"pos":Pos::body(0, 4)})).unwrap();
+    s.run("review.language", &json!({"lang":"de-DE"})).unwrap();
+    s.run("review.cleanupLanguages", &json!({"keep":"en-US","allowed":[]})).unwrap();
+    assert_eq!(s.pending.as_ref().and_then(|p| p.lang.as_deref()), Some("en-US"));
+    s.run("text.insert", &json!({"text":"!"})).unwrap();
+    let p = s.doc.para_at(&s.sel.focus).unwrap();
+    assert_eq!(p.props_of_char(4).lang.as_deref(), Some("en-US"));
+
+    let mut allowed = Session::new(Document::from_text("Text"));
+    allowed.run("caret.set", &json!({"pos":Pos::body(0, 4)})).unwrap();
+    allowed.run("review.language", &json!({"lang":"fr-FR"})).unwrap();
+    allowed.run("review.cleanupLanguages", &json!({"keep":"en-US","allowed":["fr-FR"]})).unwrap();
+    assert_eq!(allowed.pending.as_ref().and_then(|p| p.lang.as_deref()), Some("fr-FR"));
+}
+
+#[test]
 fn cleanup_languages_cleans_parts_channels_and_style_tags() {
     let mut s = multi_story_doc();
     let part = *s.doc.parts.keys().next().unwrap();

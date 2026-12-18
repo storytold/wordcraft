@@ -171,6 +171,9 @@ pub(super) fn cleanup_languages(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     change(&mut styles.default_chr);
+    if let Some(pending) = s.pending.as_mut() {
+        change(pending);
+    }
     Ok(json!({"changedRuns": changed, "replacedLanguages": languages, "keptLanguage": keep}))
 }
 
