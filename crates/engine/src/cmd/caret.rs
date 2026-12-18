@@ -90,18 +90,19 @@ fn heading(s: &mut Session, next: bool) -> CmdResult {
         return sel_result(s);
     }
     let is_heading = |path: &Path| {
-        let para = s.doc.para(StoryRef::Body, &path)?;
-        let props = s.doc.styles.resolve_para(&para.props);
-        Some(props.outline_level.is_some_and(|level| level < 9) && !props.style.starts_with("TOC") && !para.plain_text().trim().is_empty())
+        s.doc.para(StoryRef::Body, path).is_some_and(|para| {
+            let props = s.doc.styles.resolve_para(&para.props);
+            props.outline_level.is_some_and(|level| level < 9) && !props.style.starts_with("TOC") && !para.plain_text().trim().is_empty()
+        })
     };
     let paths = s.doc.para_paths(StoryRef::Body);
     let path = if next {
-        paths.into_iter().find(|path| path > &from.path && is_heading(path).unwrap_or(false))
+        paths.into_iter().find(|path| path > &from.path && is_heading(path))
     } else {
-        paths.into_iter().rev().find(|path| path < &from.path && is_heading(path).unwrap_or(false))
+        paths.into_iter().rev().find(|path| path < &from.path && is_heading(path))
     };
-    s.goal_x = None;
     if let Some(path) = path {
+        s.goal_x = None;
         apply(s, Pos::new(StoryRef::Body, path, 0), false);
     }
     sel_result(s)
