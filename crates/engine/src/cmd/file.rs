@@ -95,7 +95,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure(),
         CommandSpec::new("file.save", "Save", "File", save)
             .key("Mod+S / Shift+F12 / Alt+Shift+F2")
-            .params(r#"{"path"?: string (required with `copy`), "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "metricFontNotices"?: bool (for a native PDF save, include the output's [core family, drawn family] pairs in the result), "copy"?: bool (write a copy at `path`, as File › Export does: the document keeps its own file, unsaved changes and save stamps; not with `password`), "ifUnchanged"?: bool (AutoSave: refuse, writing nothing, if the document's own file was changed or removed by another program since it was opened or saved here)}"#)
+            .params(r#"{"path"?: string (required with `copy`), "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "metricFontNotices"?: bool (for a native PDF save, include the output's [core family, drawn family] pairs in the result), "copy"?: bool (write a copy at `path`, as File › Export does: the document keeps its own file, unsaved changes and save stamps; not with `password`), "ifUnchanged"?: bool (AutoSave: refuse, writing nothing, if the document's own file was changed or removed by another program since it was opened or saved here)} → "keptPrevious": string when another program may have changed the previous file while it was being replaced: where that file was kept"#)
             .pure(),
         CommandSpec::new("file.saveAs", "Save As", "File", save_as).key(super::mac_or("F12 / Mod+Shift+S", "F12 / Alt+F2")).params(r#"{"path": string, "password"?: string, "markup"?: bool, "format"?: string (as file.save), "strict"?: bool (as file.save), "copy"?: bool (as file.save)}"#).pure(),
         // Pure: the password must not land in Repeat or a recorded macro, and it isn't an edit
@@ -112,8 +112,10 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             let path = if path.to_ascii_lowercase().ends_with(".pdf") { path.to_string() } else { format!("{path}.pdf") };
             let opts = export_options(s, v);
-            crate::io::save_path_with(std::path::Path::new(&path), &s.doc, None, &opts).map_err(CmdError::Failed)?;
-            Ok(json!({"path": path, "markup": opts.markup}))
+            let saved = crate::io::save_path_checked(std::path::Path::new(&path), &s.doc, None, &opts, None).map_err(CmdError::Failed)?;
+            let mut result = json!({"path": path, "markup": opts.markup});
+            note_kept_previous(&mut result, saved.kept_previous.as_deref());
+            Ok(result)
         })
         .params(r#"{"path": string, "markup"?: bool (Print Markup: tracked changes marked up and each page scaled down beside the comments in balloons; default file.printMarkup), "strict"?: bool (refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport)}"#)
         .pure(),
@@ -396,6 +398,13 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"encrypted": s.password.is_some()}))
 }
 
+/// Reports in a save's `result` where the previous file was kept, if it was (`keptPrevious`).
+pub(super) fn note_kept_previous(result: &mut Value, kept: Option<&std::path::Path>) {
+    if let Some(kept) = kept {
+        result["keptPrevious"] = json!(kept.to_string_lossy());
+    }
+}
+
 /// Executes `file.save`: writes the document or text to disk, preserving exact file text for
 /// unedited Markdown files, and updating session path and dirty state.
 fn save(s: &mut Session, v: &Value) -> CmdResult {
@@ -482,9 +491,9 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let written = match &exact {
         Some(text) => crate::io::save_text_path_checked(&path, text, unchanged),
         None if p::bool(v, "metricFontNotices") == Some(true) && path.to_string_lossy().to_ascii_lowercase().ends_with(".pdf") => {
-            crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged).map(|(stamp, notices)| {
+            crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged).map(|(saved, notices)| {
                 metric_font_notices = Some(notices);
-                stamp
+                saved
             })
         }
         None => crate::io::save_path_checked(&path, doc, password, &opts, unchanged),
@@ -493,11 +502,12 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     if written.is_err() || as_copy {
         (s.doc.settings.zoom, s.doc.core.last_modified_by, s.doc.core.created, s.doc.core.modified, s.doc.core.revision) = before_stamp;
     }
-    let stamp = written.map_err(CmdError::Failed)?;
+    let crate::io::SavedFile { stamp, kept_previous } = written.map_err(CmdError::Failed)?;
     let mut result = json!({"saved": true, "path": path.to_string_lossy(), "encrypted": encrypted});
     if let Some(notices) = metric_font_notices {
         result["metricFontNotices"] = json!(notices);
     }
+    note_kept_previous(&mut result, kept_previous.as_deref());
     if as_copy {
         // A copy over the document's own file is the file now: what AutoSave checks against.
         if s.path.as_deref() == Some(path.as_path()) {

@@ -444,6 +444,9 @@ impl WordApp {
         {
             self.status_long(tl!("Saved. Edits in the formatted view meant writing the Markdown out again, so its own layout wasn't kept."));
         }
+        if let Ok(v) = &r {
+            self.note_kept_previous(v);
+        }
         // A renamed file is the same file: AutoSave keeps covering it, and Recent drops the old name.
         if r.is_ok()
             && id == "file.rename"
@@ -580,6 +583,17 @@ impl WordApp {
         // ignored (the file is read from disk).
         if id == "file.open" && params.get("path").and_then(Value::as_str).is_some() && v.get("alreadyOpen").and_then(Value::as_bool) == Some(false) {
             self.read_from = if params.get("data").and_then(Value::as_str).is_some() { None } else { self.session.path.clone() };
+        }
+    }
+
+    /// Says where a save kept the previous file, when another program may have changed it while it
+    /// was being replaced (#10034): the folder is hidden, so nothing else shows it.
+    pub(super) fn note_kept_previous(&mut self, v: &Value) {
+        if let Some(path) = v.get("keptPrevious").and_then(Value::as_str) {
+            self.status_long(i18n::fmt(
+                tl!("Saved. Another program may have changed the previous file during the save, so it was kept at {path}."),
+                &[("path", path)],
+            ));
         }
     }
 

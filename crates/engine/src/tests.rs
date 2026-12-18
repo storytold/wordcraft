@@ -18586,10 +18586,10 @@ fn a_checked_save_writes_only_over_the_file_it_expects() {
     assert_eq!(std::fs::read(&path).unwrap(), b"theirs, newer");
 
     let now = crate::io::file_stamp(&path).unwrap();
-    let stamp = crate::io::save_path_checked(&path, &doc, None, &opts, Some(now)).unwrap();
+    let stamp = crate::io::save_path_checked(&path, &doc, None, &opts, Some(now)).unwrap().stamp;
     assert_ne!(std::fs::read(&path).unwrap(), b"theirs, newer");
     assert_eq!(crate::io::file_stamp(&path), Some(stamp), "the stamp of the file written");
-    let stamp = crate::io::save_text_path_checked(&path, "mine", Some(stamp)).unwrap();
+    let stamp = crate::io::save_text_path_checked(&path, "mine", Some(stamp)).unwrap().stamp;
     assert_eq!(crate::io::file_stamp(&path), Some(stamp));
     let _ = std::fs::remove_dir_all(&dir);
 }
