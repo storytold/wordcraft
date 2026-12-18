@@ -89,21 +89,20 @@ fn heading(s: &mut Session, next: bool) -> CmdResult {
     if from.story != StoryRef::Body {
         return sel_result(s);
     }
-    let headings: Vec<Pos> = s
-        .doc
-        .para_paths(StoryRef::Body)
-        .into_iter()
-        .filter_map(|path| {
-            let para = s.doc.para(StoryRef::Body, &path)?;
-            let props = s.doc.styles.resolve_para(&para.props);
-            (props.outline_level.is_some_and(|level| level < 9) && !props.style.starts_with("TOC") && !para.plain_text().trim().is_empty())
-                .then(|| Pos::new(StoryRef::Body, path, 0))
-        })
-        .collect();
-    let to = if next { headings.into_iter().find(|pos| pos > from) } else { headings.into_iter().rev().find(|pos| pos < from) };
+    let is_heading = |path: &Path| {
+        let para = s.doc.para(StoryRef::Body, &path)?;
+        let props = s.doc.styles.resolve_para(&para.props);
+        Some(props.outline_level.is_some_and(|level| level < 9) && !props.style.starts_with("TOC") && !para.plain_text().trim().is_empty())
+    };
+    let paths = s.doc.para_paths(StoryRef::Body);
+    let path = if next {
+        paths.into_iter().find(|path| path > &from.path && is_heading(path).unwrap_or(false))
+    } else {
+        paths.into_iter().rev().find(|path| path < &from.path && is_heading(path).unwrap_or(false))
+    };
     s.goal_x = None;
-    if let Some(to) = to {
-        apply(s, to, false);
+    if let Some(path) = path {
+        apply(s, Pos::new(StoryRef::Body, path, 0), false);
     }
     sel_result(s)
 }
@@ -758,10 +757,13 @@ mod heading_tests {
             based_on: Some("Heading2".into()),
             ..Default::default()
         });
+        assert!(s.doc.styles.get("Heading2").is_some_and(|style| style.kind == wordcraft_doc::styles::StyleKind::Paragraph));
+        assert!(s.doc.styles.get("CustomSection").is_some_and(|style| style.kind == wordcraft_doc::styles::StyleKind::Paragraph));
         if let Some(para) = s.doc.para_mut(StoryRef::Body, &Path::top(1)) {
             para.props.style = Some("CustomSection".into());
         }
         if let Some(para) = s.doc.para_mut(StoryRef::Body, &Path::top(2)) {
+            para.props.outline_level = Some(2);
             para.props.style = Some("TOC1".into());
         }
         if let Some(para) = s.doc.para_mut(StoryRef::Body, &Path::top(3)) {
@@ -776,6 +778,13 @@ mod heading_tests {
         assert_eq!(s.sel.focus, Pos::body(1, 0));
         assert!(s.run("caret.nextHeading", &Value::Null).is_ok());
         assert_eq!(s.sel.focus, Pos::body(3, 0));
+        s.sel = Selection::caret(Pos::body(3, 4));
+        assert!(s.run("caret.previousHeading", &Value::Null).is_ok());
+        assert_eq!(s.sel.focus, Pos::body(1, 0), "Previous from within a heading excludes that paragraph");
+        s.sel = Selection::caret(Pos::body(1, 4));
+        assert!(s.run("caret.nextHeading", &Value::Null).is_ok());
+        assert_eq!(s.sel.focus, Pos::body(3, 0), "Next from within a heading excludes that paragraph and TOC entry");
+        s.sel = Selection::caret(Pos::body(3, 0));
         assert!(s.run("caret.nextHeading", &Value::Null).is_ok());
         assert_eq!(s.sel.focus, Pos::body(3, 0), "the final heading is a no-op boundary");
         assert!(s.run("caret.previousHeading", &Value::Null).is_ok());
