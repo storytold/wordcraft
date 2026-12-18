@@ -143,16 +143,24 @@ pub(super) fn shown_layout(app: &mut WordApp) -> std::sync::Arc<DocLayout> {
     // The caret can move, or the view change, with the grid still hovered: the table then goes
     // somewhere else, or the page is laid out to another width.
     let live = app.session.layout();
-    let request = (id.clone(), params.clone(), app.session.document_id(), app.session.rev(), app.session.sel.clone());
+    let request =
+        (id.clone(), params.clone(), app.session.document_id(), app.session.rev(), app.session.sel.clone(), app.canvas.command_preview_from_toolbar);
     if !app.canvas.layout_preview.as_ref().is_some_and(|cached| cached.request == request && std::sync::Arc::ptr_eq(&cached.live, &live)) {
         // A formatting preview that adds or removes a sheet can rearrange the columns under its
         // own button. The pointer then leaves and re-enters it every other frame (#10591).
         // Defer that reflow to the click. Insert Table's grid is anchored outside the page.
-        let toolbar = app.canvas.command_previewed.is_some();
-        let shown = app.session.preview_layout(&id, &params).filter(|(_, _, trial)| !toolbar || trial.pages.len() == live.pages.len());
+        let toolbar = app.canvas.command_previewed.is_some() && app.canvas.command_preview_from_toolbar;
+        let shown =
+            app.session.preview_layout(&id, &params).filter(|(_, _, trial)| preview_page_count_allowed(toolbar, live.pages.len(), trial.pages.len()));
         app.canvas.layout_preview = Some(super::LayoutPreview { request, live: live.clone(), shown });
     }
     app.canvas.shown_preview().map_or(live, |(_, _, layout)| layout.clone())
+}
+
+/// A floating toolbar stays anchored to its selection, so its preview keeps the live page count.
+/// Ribbon previews such as Home's font list can reflow through the added or removed pages.
+fn preview_page_count_allowed(from_toolbar: bool, live: usize, trial: usize) -> bool {
+    !from_toolbar || live == trial
 }
 
 /// The document the pages of [`shown_layout`] are drawn from: the previewed copy while the page
@@ -312,4 +320,23 @@ pub(crate) fn thumbnail_render_options() -> wordcraft_render::RenderOptions {
     let mut opts = wordcraft_render::RenderOptions::default();
     crate::screen_text::ScreenText::PLATFORM.apply(&mut opts);
     opts
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::preview_page_count_allowed;
+    use serde_json::json;
+    use wordcraft_engine::Selection;
+
+    #[test]
+    fn preview_origin_is_part_of_the_cached_layout_request() {
+        let selection = Selection::caret(wordcraft_doc::Pos::body(0, 0));
+        let home = ("format.font", json!({"name": "Inter"}), 1, 2, selection.clone(), false);
+        let toolbar = ("format.font", json!({"name": "Inter"}), 1, 2, selection, true);
+        assert_ne!(home, toolbar, "same command, selection and document have different repagination policy by origin");
+        assert!(preview_page_count_allowed(home.5, 1, 2), "a Home font preview may reflow onto another page");
+        assert!(preview_page_count_allowed(home.5, 2, 1), "a Home font preview may reflow back");
+        assert!(preview_page_count_allowed(true, 1, 1), "a toolbar preview with the current page count remains visible");
+        assert!(!preview_page_count_allowed(true, 1, 2), "a toolbar preview cannot strand its floating anchor on another page");
+    }
 }

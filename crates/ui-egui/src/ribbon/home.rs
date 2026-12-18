@@ -109,6 +109,38 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
         current,
         |ui, family| {
             let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), family);
+            let preview_id = out.edit.response.id.with("font_hover_preview");
+            let pass = ui.ctx().cumulative_pass_nr();
+            let preview = if ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
+                None
+            } else {
+                match &out.preview {
+                    craft::behavior::Preview::Shows(family) => {
+                        Some((family.clone(), app.session.document_id(), app.session.rev(), app.session.sel.clone(), pass))
+                    }
+                    craft::behavior::Preview::Ended => None,
+                    _ => ui.ctx().data(|data| data.get_temp::<FontHoverPreview>(preview_id)).and_then(|held| {
+                        (held.document_id == app.session.document_id()
+                            && held.revision == app.session.rev()
+                            && held.selection == app.session.sel
+                            && pass <= held.pass.saturating_add(1))
+                        .then_some((held.family, held.document_id, held.revision, held.selection, pass))
+                    }),
+                }
+            };
+            match preview {
+                Some((family, document_id, revision, selection, pass)) => {
+                    let held = FontHoverPreview { family: family.clone(), document_id, revision, selection, pass };
+                    ui.ctx().data_mut(|data| data.insert_temp(preview_id, held));
+                    if !app.session.sel.is_collapsed() {
+                        app.canvas.command_preview_from_toolbar = false;
+                        app.canvas.command_preview = Some(("format.font".to_string(), json!({"name": family})));
+                    }
+                }
+                None => {
+                    ui.ctx().data_mut(|data| data.remove::<FontHoverPreview>(preview_id));
+                }
+            }
             (out.edit, out.picked)
         },
         |picked: &Option<String>| picked.clone(),
@@ -124,6 +156,15 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
     if finished && !stepped_in_box(ui.ctx(), &edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id)) {
         app.canvas.focus_page(ui.ctx());
     }
+}
+
+#[derive(Clone)]
+struct FontHoverPreview {
+    family: String,
+    document_id: u64,
+    revision: u64,
+    selection: wordcraft_engine::Selection,
+    pass: u64,
 }
 
 /// The Home tab's Font Size box over `current`, the selection's formatted font size.

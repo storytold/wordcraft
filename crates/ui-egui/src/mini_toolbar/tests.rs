@@ -110,6 +110,14 @@ fn steps(h: &mut H) {
     crate::test_harness::frames(h, 6);
 }
 
+#[test]
+fn hidden_toolbar_repaints_for_owned_preview_or_list_clear_only() {
+    assert!(!hidden_toolbar_needs_repaint(false, true, false, false), "held Home previews are already applied before the toolbar");
+    assert!(hidden_toolbar_needs_repaint(false, true, true, false), "a toolbar preview needs its follow-up page frame");
+    assert!(!hidden_toolbar_needs_repaint(false, true, false, true), "an open context menu owns its preview lifecycle");
+    assert!(hidden_toolbar_needs_repaint(true, false, false, false), "clearing a list preview still needs a page redraw");
+}
+
 fn click_at(h: &mut H, at: egui::Pos2) {
     h.event(egui::Event::PointerMoved(at));
     for pressed in [true, false] {
