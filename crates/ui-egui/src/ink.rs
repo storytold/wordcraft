@@ -26,6 +26,7 @@ use craft::ui::runtime::motion::Animate;
 use craft::ui::style::{ComponentStyle, DataColor, StyleCx, SurfaceKind};
 use egui::{Align2, Color32, Pos2, Response, Ui, Vec2};
 use serde_json::json;
+use std::sync::Arc;
 use wordcraft_doc::freeform::{InkTool, MAX_POINTS};
 use wordcraft_engine::cmd::draw::DrawMode;
 use wordcraft_layout::DocLayout;
@@ -33,12 +34,17 @@ use wordcraft_layout::DocLayout;
 use crate::WordApp;
 
 /// A stroke being drawn: its page and points (page points), and whether the Action Pen drew it
-/// (its release is read as a gesture) or a pen did (it is committed as ink).
+/// (its release is read as a gesture) or a pen did (it is committed as ink). An Action Pen
+/// stroke also remembers the layout and document revision it started on: if the page reflows
+/// or the document changes while it is held, its points no longer name the text it was drawn
+/// over, so release drops it instead of editing the wrong target.
 pub struct InkDrag {
     page: usize,
     tool: InkTool,
     pts: Vec<[f32; 2]>,
     action: bool,
+    layout: Arc<DocLayout>,
+    stamp: (u64, u64),
 }
 
 /// The lasso in use: a loop being drawn, or the selection being dragged (page points).
@@ -136,13 +142,14 @@ fn screen_of(pg: &PlacedPage, p: [f32; 2]) -> Pos2 {
 pub(crate) struct InkCanvasTool<'a> {
     app: &'a mut WordApp,
     body: &'a PageBody<'a>,
-    /// This pass's layout, which the Action Pen reads its live feedback from.
-    layout: &'a DocLayout,
+    /// This pass's layout, which the Action Pen reads its live feedback from and checks the
+    /// stroke's target against on release.
+    layout: &'a Arc<DocLayout>,
 }
 
 /// The ink tool for this pass while a pen, the Action Pen, the eraser or the lasso is in use;
 /// `body` is this pass's page body and `layout` its layout.
-pub(crate) fn active_tool<'a>(app: &'a mut WordApp, body: &'a PageBody<'a>, layout: &'a DocLayout) -> Option<InkCanvasTool<'a>> {
+pub(crate) fn active_tool<'a>(app: &'a mut WordApp, body: &'a PageBody<'a>, layout: &'a Arc<DocLayout>) -> Option<InkCanvasTool<'a>> {
     (app.session.view.draw.mode != DrawMode::Select).then_some(InkCanvasTool { app, body, layout })
 }
 
@@ -173,10 +180,15 @@ impl CanvasTool for InkCanvasTool<'_> {
     fn press(&mut self, pointer: &ToolPointer, _cx: &mut ToolContext<'_>) -> ToolAction {
         let Some(pg) = page_under(self.body.pages, pointer.pos) else { return ToolAction::Ignored };
         let (page, at) = (pg.page, page_xy(pg, pointer.pos));
+        let stamp = (self.app.session.document_id(), self.app.session.rev());
         match self.app.session.view.draw.mode {
-            DrawMode::Pen(tool) => self.app.canvas.ink = Some(InkDrag { page, tool, pts: vec![at], action: false }),
+            DrawMode::Pen(tool) => {
+                self.app.canvas.ink = Some(InkDrag { page, tool, pts: vec![at], action: false, layout: self.layout.clone(), stamp })
+            }
             // The Action Pen draws like the pen; its release is read as a gesture.
-            DrawMode::ActionPen => self.app.canvas.ink = Some(InkDrag { page, tool: InkTool::Pen, pts: vec![at], action: true }),
+            DrawMode::ActionPen => {
+                self.app.canvas.ink = Some(InkDrag { page, tool: InkTool::Pen, pts: vec![at], action: true, layout: self.layout.clone(), stamp })
+            }
             DrawMode::Eraser => {
                 self.app.canvas.erasing = Some(false);
                 self.erase_at(page, at);
@@ -240,10 +252,16 @@ impl CanvasTool for InkCanvasTool<'_> {
 
     fn release(&mut self, _pointer: &ToolPointer, _cx: &mut ToolContext<'_>) {
         if let Some(d) = self.app.canvas.ink.take() {
-            // The Action Pen's stroke is classified: a gesture edits the text, anything else stays
-            // ink, all in one command and one undo step.
-            let cmd = if d.action { "draw.actionPenStroke" } else { "draw.stroke" };
-            let _ = self.app.run(cmd, json!({"page": d.page, "points": d.pts, "tool": d.tool.name()}));
+            // The Action Pen's stroke is classified against the page's text. If the layout or
+            // document changed while it was held, its points no longer mean the text they were
+            // drawn over: drop the stroke rather than edit the wrong target.
+            let stale = d.action && (d.stamp != (self.app.session.document_id(), self.app.session.rev()) || !Arc::ptr_eq(&d.layout, self.layout));
+            if !stale {
+                // The stroke is classified: a gesture edits the text, anything else stays ink, all
+                // in one command and one undo step.
+                let cmd = if d.action { "draw.actionPenStroke" } else { "draw.stroke" };
+                let _ = self.app.run(cmd, json!({"page": d.page, "points": d.pts, "tool": d.tool.name()}));
+            }
         }
         self.app.canvas.erasing = None;
         match self.app.canvas.ink_ui.lasso.take() {

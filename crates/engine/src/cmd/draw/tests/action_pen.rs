@@ -272,6 +272,32 @@ fn a_stroke_drawn_out_and_back_over_text_deletes_what_it_crosses() {
     gesture_deletes(pts, " beta gamma", "out-and-back");
 }
 
+/// A backwards L over a content control follows Enter's rules: a one-line text control takes
+/// no paragraph break, and a locked control refuses the edit.
+#[test]
+fn a_backwards_l_respects_content_controls_like_enter() {
+    let mut s = session("alpha beta gamma");
+    s.sel = crate::Selection { anchor: Pos::body(0, 6), focus: Pos::body(0, 10) };
+    s.run("developer.plainText", &json!({"title": "Word", "tag": "word"})).unwrap();
+    let map = text_map(&mut s);
+    let row = map.rows.first().expect("the line");
+    let e = row.cells.iter().find(|c| c.ch == 'e').expect("the control's text is mapped");
+    let next = row.cells.iter().find(|c| c.pos.off == e.end).expect("the character after it");
+    let x = (e.rect.right() + next.rect.x) / 2.0;
+    let mut pts = down(x, e.rect.y - 6.0, e.rect.bottom() + 10.0);
+    pts.extend(across(x, x - 26.0, e.rect.bottom() + 10.0).into_iter().skip(1));
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("newLine"), "{out}");
+    assert_eq!(s.doc.body.len(), 1, "a one-line text control takes no paragraph break");
+    assert_eq!(s.doc.plain_text(StoryRef::Body).replace(wordcraft_doc::para::OBJ, ""), "alpha beta gamma");
+    assert!(super::ink(&s).is_empty());
+    // A multi-line control takes a break, but a locked one refuses the edit.
+    s.run("developer.properties", &json!({"control": "word", "multiLine": true, "lockEdit": true})).unwrap();
+    assert!(s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).is_err(), "a locked control refuses the split");
+    assert_eq!(s.doc.body.len(), 1);
+    assert_eq!(s.doc.plain_text(StoryRef::Body).replace(wordcraft_doc::para::OBJ, ""), "alpha beta gamma");
+}
+
 /// The backwards L is the shape, not the order it is drawn in or a level arm: drawn from the
 /// left end to the corner and up the arm, with the leftward arm sloping down, it still breaks
 /// the line there.

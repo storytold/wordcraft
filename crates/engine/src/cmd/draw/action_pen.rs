@@ -702,6 +702,40 @@ fn crossed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
     hits.sort_by(|a, b| a.0.cmp(&b.0));
     let first = hits.first()?.0.clone();
     let last = hits.last()?;
+    // The returned range deletes every character between the first and last crossed ones, so
+    // all of it must come from the map. The map can be band-limited, capped or leave out turned
+    // lines; a range spanning omitted text would delete characters the stroke never crossed.
+    // Require one paragraph whose mapped cells contiguously cover the whole range.
+    if first.story != last.0.story || first.path != last.0.path {
+        return None;
+    }
+    let (from, to) = (first.off, last.1);
+    let mut covered: Vec<(usize, usize)> = Vec::new();
+    for row in &text.rows {
+        if row.story != first.story || row.path != first.path {
+            continue;
+        }
+        for c in &row.cells {
+            if c.end <= from || c.pos.off >= to {
+                continue;
+            }
+            if c.pos.off < from || c.end > to {
+                return None;
+            }
+            covered.push((c.pos.off, c.end));
+        }
+    }
+    covered.sort_unstable();
+    let mut cursor = from;
+    for (start, end) in covered {
+        if start > cursor {
+            return None;
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor != to {
+        return None;
+    }
     // Don't turn separated marks into one deletion spanning untouched characters.
     for row in &text.rows {
         for c in &row.cells {
@@ -950,8 +984,19 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
             Ok(out)
         }
         // A backwards L splits the paragraph at the point: the text after it starts a new line.
+        // Enter's content-control rules apply to the resolved target: a one-line text control,
+        // check box or list takes no paragraph break, and a locked control refuses the edit.
+        // `split_para` enforces neither, so check them here before splitting.
         Gesture::NewLine { at } => {
             s.sel = Selection::caret(at.clone());
+            if crate::cmd::controls::refuses_paragraph(s) {
+                let mut out = sel_result(s)?;
+                out["gesture"] = Value::from("newLine");
+                out["at"] = pos_json(&at);
+                return Ok(out);
+            }
+            crate::cmd::controls::prepare_edit(s)?;
+            let at = delete_selection(s)?;
             let new = split_para(s, &at)?;
             s.sel = Selection::caret(new.clone());
             let mut out = sel_result(s)?;
@@ -1151,5 +1196,27 @@ mod tests {
         let g = classify(&loop_around(Rect::new(120.0, 100.0, 30.0, 12.0)), &text);
         let Some(Gesture::Select { a, b }) = g else { panic!() };
         assert!(a.off > 0 && b.off < text.rows[0].cells.last().map_or(0, |c| c.end), "a few characters: {a:?} {b:?}");
+    }
+
+    #[test]
+    fn a_cross_out_spanning_text_missing_from_the_map_stays_ink() {
+        // A band-limited, capped or turned-line map can leave characters out between two
+        // crossed lines. The stroke crosses every mapped character on both rows; the range
+        // between them holds characters the map omits, so it must not become a deletion.
+        let mut text = page(&["alpha", "beta"]);
+        let second = text.rows.get_mut(1).expect("a second row");
+        for c in &mut second.cells {
+            c.pos.off += 12;
+            c.end += 12;
+        }
+        let mut stroke = across(100.0, 150.0, 106.0);
+        stroke.extend(across(150.0, 100.0, 126.0));
+        assert!(crossed(&stroke, &text).is_none(), "text 5..12 is not in the map and must not be deleted");
+        // The same two rows with contiguous offsets cover the range: the cross-out deletes it.
+        for c in &mut text.rows[1].cells {
+            c.pos.off -= 7;
+            c.end -= 7;
+        }
+        assert!(matches!(crossed(&stroke, &text), Some((a, b)) if a.off == 0 && b.off == 9));
     }
 }
