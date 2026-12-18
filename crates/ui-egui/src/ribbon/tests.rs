@@ -70,6 +70,34 @@ fn click_row(h: &mut Harness, name: &str) {
     crate::test_harness::frames(h, 3);
 }
 
+/// #10814: the caption group's one update command rebuilds generated caption lists beyond figures.
+#[test]
+fn references_ribbon_names_the_generated_list_update() {
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    let mut h = tab_harness(app, "References");
+    assert!(
+        h.query_all(By::new().role(egui::accesskit::Role::Button).label("Update Generated Lists")).next().is_some(),
+        "the Captions ribbon exposes the all-generated-lists command with an accurate label"
+    );
+    let button_rect = {
+        let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Update Generated Lists");
+        let identity = button.accesskit_node().description().map(|s| s.to_string()).unwrap_or_default();
+        assert_eq!(identity, "References › Captions\nUpdate Generated Lists");
+        button.rect()
+    };
+    h.event(egui::Event::PointerMoved(button_rect.center()));
+    let step_dt = f64::from(h.ctx.input(|i| i.predicted_dt));
+    assert!(step_dt > 0.0, "the harness step time must be positive");
+    let frames = (craft::ui::contract::tooltip::DELAY / step_dt).ceil() as usize + 3;
+    crate::test_harness::frames(&mut h, frames);
+    assert!(
+        h.query_all(By::new().label_contains("Refreshes generated caption lists for Figures, Tables, and Equations, plus the Bibliography, Index, and Table of Authorities. Heading-based Tables of Contents are updated separately."))
+            .next()
+            .is_some(),
+        "the separate hover tooltip keeps its detail"
+    );
+}
+
 /// The names of the checked rows and buttons now shown.
 fn checked(h: &Harness) -> Vec<String> {
     h.query_all(By::new().predicate(|n| n.toggled() == Some(egui::accesskit::Toggled::True))).filter_map(|n| n.accesskit_node().label()).collect()
@@ -221,21 +249,24 @@ fn shape_outline_weight_keeps_a_canvas_borders_colour() {
     assert_eq!(selected_outline(&h.state().session), blue.map(|c| (c, 3.0)), "a new weight keeps the border blue");
 }
 
-/// #4229: with a group selected the Group button stays on, so Ungroup in its menu can be
-/// reached; with nothing selected it is off, and with two objects it offers Group.
-#[test]
-fn the_group_menu_stays_on_for_a_selected_group() {
-    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::from_text("one\ntwo\nthree")), crate::Services::default());
-    assert!(a.session.why_disabled(group_menu_command(&a)).is_some(), "nothing selected");
+fn select_two_shapes(a: &mut WordApp) {
     a.run("insert.shape", json!({"kind": "rectangle", "width": 80, "height": 40})).unwrap();
     a.run("arrange.bounds", json!({"page": 0, "x": 100, "y": 150})).unwrap();
     a.run("select.collapse", json!({"end": true})).unwrap();
     a.run("insert.shape", json!({"kind": "ellipse", "width": 80, "height": 40})).unwrap();
     a.run("arrange.bounds", json!({"page": 0, "x": 300, "y": 150})).unwrap();
     a.run("select.addObject", json!({"index": 0})).unwrap();
+}
+
+/// #4229: with a group selected the Group button stays on, so Ungroup in its menu can be
+/// reached; with nothing selected it is off, and with two objects it offers Group.
+#[test]
+fn the_group_menu_stays_on_for_a_selected_group() {
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::from_text("one\ntwo\nthree")), crate::Services::default());
+    assert!(a.session.why_disabled(group_menu_command(&a)).is_some(), "nothing selected");
+    select_two_shapes(&mut a);
     assert_eq!(group_menu_command(&a), "arrange.group");
     assert!(a.session.why_disabled(group_menu_command(&a)).is_none(), "two objects to group");
-    // Layout › Arrange holds the Group button; Shape Format's Arrange group has none.
     let mut h = tab_harness(a, "Layout");
     let group_button_off = |h: &Harness| h.get_by_role_and_label(egui::accesskit::Role::Button, "Group").accesskit_node().is_disabled();
     assert!(!group_button_off(&h), "two objects: the Group button is on");
@@ -246,6 +277,30 @@ fn the_group_menu_stays_on_for_a_selected_group() {
     assert_eq!(group_menu_command(a), "arrange.ungroup");
     assert!(a.session.why_disabled(group_menu_command(a)).is_none(), "the menu reaches Ungroup");
     assert!(!group_button_off(&h), "a selected group: the Group button stays on to reach Ungroup");
+}
+
+/// #7018: making a group must leave Shape Format available so the same menu can split it again.
+#[test]
+fn shape_format_groups_and_ungroups_without_switching_tabs() {
+    use wordcraft_doc::para::InlineObject;
+    use wordcraft_engine::cmd::objects::selected;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("one\ntwo\nthree")), crate::Services::default());
+    select_two_shapes(&mut app);
+    let mut h = tab_harness(app, "Shape Format");
+    click_button(&mut h, "Group options");
+    assert!(h.get(menu_row("Ungroup")).accesskit_node().is_disabled());
+    click_row(&mut h, "Group");
+    let s = &h.state().session;
+    assert!(matches!(selected(s), Some((_, InlineObject::Group { children, .. })) if children.len() == 2));
+    assert!(contextual_tabs(s).contains(&"Shape Format"));
+    assert_eq!(h.state().ui.tab, "Shape Format");
+    click_button(&mut h, "Group options");
+    assert!(h.get(menu_row("Group")).accesskit_node().is_disabled());
+    click_row(&mut h, "Ungroup");
+    let s = &h.state().session;
+    assert!(matches!(selected(s), Some((_, InlineObject::Shape { .. }))));
+    assert!(s.why_disabled("arrange.group").is_none(), "both shapes remain selected");
 }
 
 /// #1206: Margins, Orientation, Size and Columns mark the caret section's setting, as Word
@@ -2046,6 +2101,108 @@ fn the_styles_gallery_reads_from_the_right_in_a_right_to_left_interface() {
     }
 }
 
+/// Lay out the Home tab's Paragraph row in LTR or Arabic RTL and return the alignment and
+/// direction controls' rects and toggled states by accessible name.
+fn alignment_layout(interface_rtl: bool, paragraph_rtl: bool) -> std::collections::HashMap<String, (egui::Rect, Option<egui::accesskit::Toggled>)> {
+    use egui::accesskit::Role;
+
+    struct ResetLang;
+    impl Drop for ResetLang {
+        fn drop(&mut self) {
+            crate::i18n::apply_language(crate::i18n::Lang::EN);
+        }
+    }
+    let _reset = ResetLang;
+
+    let lang = if interface_rtl { crate::i18n::fixture_lang("ar", "\tHome\tالرئيسية\n") } else { crate::i18n::Lang::EN };
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    app.ui.language = "en".into();
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    if paragraph_rtl {
+        app.run("para.rtl", json!({})).unwrap();
+    }
+
+    let mut h = crate::test_harness::builder().with_size(vec2(2560.0, 900.0)).build_ui_state(
+        move |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            if interface_rtl {
+                ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                crate::i18n::apply_language(lang);
+                ctx.global_style_mut(|s| s.right_to_left = true);
+                craft::ui::runtime::env::with_env(ui, |o| o.direction = Some(craft::i18n::Direction::Rtl), |ui| app.ui(ui));
+                ctx.global_style_mut(|s| s.right_to_left = false);
+                crate::i18n::apply_language(crate::i18n::Lang::EN);
+            } else {
+                app.ui(ui);
+            }
+        },
+        app,
+    );
+    crate::test_harness::frames(&mut h, 4);
+
+    ["Align Left", "Center", "Align Right", "Justify", "Left-to-Right Text Direction", "Right-to-Left Text Direction"]
+        .into_iter()
+        .map(|name| {
+            let node = h.get_by_role_and_label(Role::Button, name);
+            (name.to_string(), (node.rect(), node.accesskit_node().toggled()))
+        })
+        .collect()
+}
+
+#[test]
+fn alignment_buttons_keep_left_on_left_in_a_right_to_left_interface() {
+    use egui::accesskit::Toggled;
+
+    for (interface_rtl, paragraph_rtl) in [(false, false), (false, true), (true, false), (true, true)] {
+        let layout = alignment_layout(interface_rtl, paragraph_rtl);
+        let rect = |name: &str| layout.get(name).unwrap_or_else(|| panic!("missing {name}: {layout:?}")).0;
+        let toggled = |name: &str| layout.get(name).unwrap().1;
+        for (name, (rect, _)) in layout.iter() {
+            assert!(rect.is_positive(), "{interface_rtl}/{paragraph_rtl}: {name} rect {rect:?}");
+        }
+        let (left, center, right, justify) = (rect("Align Left"), rect("Center"), rect("Align Right"), rect("Justify"));
+        assert!(
+            left.center().x < center.center().x && center.center().x < right.center().x,
+            "interface_rtl={interface_rtl}, paragraph_rtl={paragraph_rtl}: left {left:?}, center {center:?}, right {right:?}"
+        );
+        if interface_rtl {
+            assert!(
+                justify.center().x < left.center().x,
+                "RTL interface: Justify {justify:?} sits at the reading end (mirrored end), left of Align Left {left:?}"
+            );
+            assert!(
+                rect("Right-to-Left Text Direction").center().x < rect("Left-to-Right Text Direction").center().x
+                    && rect("Left-to-Right Text Direction").center().x < justify.center().x,
+                "RTL interface text-direction order: {:?}",
+                layout
+            );
+        } else {
+            assert!(right.center().x < justify.center().x, "LTR interface: Justify {justify:?} stays right of Align Right {right:?}");
+            assert!(
+                justify.center().x < rect("Left-to-Right Text Direction").center().x
+                    && rect("Left-to-Right Text Direction").center().x < rect("Right-to-Left Text Direction").center().x,
+                "LTR interface text-direction order: {:?}",
+                layout
+            );
+        }
+        assert_eq!(
+            toggled("Align Left"),
+            Some(if paragraph_rtl { Toggled::False } else { Toggled::True }),
+            "interface_rtl={interface_rtl}, paragraph_rtl={paragraph_rtl}: Align Left selection"
+        );
+        assert_eq!(
+            toggled("Align Right"),
+            Some(if paragraph_rtl { Toggled::True } else { Toggled::False }),
+            "interface_rtl={interface_rtl}, paragraph_rtl={paragraph_rtl}: Align Right selection"
+        );
+        for rect in layout.values().map(|(rect, _)| *rect) {
+            assert!((rect.center().y - left.center().y).abs() <= 1.0, "alignment controls share one row: {layout:?}");
+        }
+    }
+}
+
 #[test]
 fn a_combo_field_reached_with_tab_shows_its_hint_after_a_delay() {
     use egui::accesskit::Role;
@@ -2366,6 +2523,64 @@ fn a_size_typed_in_the_font_size_box_formats_the_selection() {
     let ctx = h.ctx.clone();
     let page = h.state().canvas.shown.canvas.expect("the page is shown");
     assert!(craft::ui::runtime::focus::has(&ctx, page), "the page has the keyboard after Enter");
+}
+
+/// #11066: Enter takes the typed size even when it matches the start of a listed size (1, 2, 4, 7).
+#[test]
+fn a_single_digit_prefix_typed_in_the_font_size_box_applies_on_enter() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    for typed in ["4", "4", "1", "2", "7", "16.5"] {
+        h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").focus();
+        crate::test_harness::frames(&mut h, 2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        crate::test_harness::frames(&mut h, 2);
+        h.event(egui::Event::Text(typed.into()));
+        crate::test_harness::frames(&mut h, 2);
+        h.key_press(egui::Key::Enter);
+        crate::test_harness::frames(&mut h, 3);
+        let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
+        assert_eq!(st.get("size").and_then(Value::as_f64), typed.parse::<f64>().ok(), "Enter applies the typed size {typed}");
+        let ctx = h.ctx.clone();
+        let page = h.state().canvas.shown.canvas.expect("the page is shown");
+        assert!(craft::ui::runtime::focus::has(&ctx, page), "the page has the keyboard after Enter for {typed}");
+    }
+}
+
+/// #11066: an explicit arrow-key selection or click in the filtered Font Size list still applies that row.
+#[test]
+fn an_explicit_pick_from_the_filtered_font_size_box_applies() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").focus();
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    crate::test_harness::frames(&mut h, 2);
+    h.event(egui::Event::Text("1".into()));
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press(egui::Key::ArrowDown);
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
+    assert_eq!(st.get("size").and_then(Value::as_f64), Some(10.5));
+
+    h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").focus();
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    crate::test_harness::frames(&mut h, 2);
+    h.event(egui::Event::Text("4".into()));
+    crate::test_harness::frames(&mut h, 2);
+    h.get_by_label("48").click();
+    crate::test_harness::frames(&mut h, 3);
+    let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
+    assert_eq!(st.get("size").and_then(Value::as_f64), Some(48.0));
 }
 
 /// #9233: Up and Down in the focused Font Size box step the size and leave the box focused, so a second press steps again.

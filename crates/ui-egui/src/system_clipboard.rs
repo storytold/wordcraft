@@ -13,6 +13,7 @@ use craft::platform::clipboard::{ClipboardError, HTML, RTF, Written};
 use craft::platform::clock::monotonic_ms;
 // PLAN(app-hub): craft facade path of the framework's clipboard handle, and the craft-platform dependency
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+use craft::ui::runtime::egui::input::INPUT_TEXT_LIMIT;
 use serde_json::Value;
 use wordcraft_engine::cmd::paste::{MAX_PASTE_BYTES, MAX_PICTURE_BYTES};
 
@@ -105,6 +106,25 @@ pub(crate) enum PasteFill {
 /// a clipboard that changed since the event. `fill` removes it; it is never explicit paste content.
 pub(crate) const PASTE_EVENT_TEXT: &str = "pasteEventText";
 
+/// Whether the live clipboard text `live` still matches the `Event::Paste` text `event`.
+///
+/// `craft`'s input filter truncates `Event::Paste` to [`INPUT_TEXT_LIMIT`] Unicode scalar values
+/// before the app receives it, while [`ClipboardHandle::read_text`] reads the uncapped clipboard.
+/// When `event` hit that cap, a live text that starts with it still counts as matching so long
+/// pastes keep their full text, HTML/RTF formatting, and internal clipboard ownership.
+fn event_matches_live(live: &str, event: &str) -> bool {
+    if live == event {
+        return true;
+    }
+    let capped = event.len() >= INPUT_TEXT_LIMIT && event.chars().take(INPUT_TEXT_LIMIT + 1).count() == INPUT_TEXT_LIMIT;
+    if capped && live.starts_with(event) {
+        return true;
+    }
+    let live_norm = live.replace("\r\n", "\n");
+    let event_norm = event.replace("\r\n", "\n");
+    live_norm == event_norm || (capped && live_norm.starts_with(&event_norm))
+}
+
 /// Add what the system clipboard holds to a paste command's params: its text (the ribbon and
 /// context-menu Paste send none), its HTML and RTF, and for Paste Special its picture. Params a
 /// caller already gave are kept. For ordinary desktop Paste, unusable rich formats may leave
@@ -115,20 +135,21 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     }
     let Some(o) = params.as_object_mut() else { return PasteFill::Continue };
     // Taken out first so the internal key never reaches the engine, whatever happens below.
-    let event_text = o.remove(PASTE_EVENT_TEXT).and_then(|v| v.as_str().map(|t| t.replace("\r\n", "\n")));
+    let raw_event_text = o.remove(PASTE_EVENT_TEXT).and_then(|v| v.as_str().map(str::to_owned));
     let Some(clip) = handle(app) else {
         // No clipboard to read: the event's text is all there is to paste.
-        if let Some(t) = event_text
+        if let Some(t) = raw_event_text
             && !o.contains_key("text")
         {
-            o.insert("text".into(), Value::String(t));
+            o.insert("text".into(), Value::String(t.replace("\r\n", "\n")));
         }
         return PasteFill::Continue;
     };
     let explicit = ["text", "html", "rtf", "picture"].iter().any(|k| o.contains_key(*k));
-    if let Some(event_text) = event_text {
-        let live_text = clip.read_text().ok().flatten().map(|t| t.replace("\r\n", "\n"));
-        if live_text.as_deref() != Some(event_text.as_str()) {
+    let mut live_text = None;
+    if let Some(raw_event_text) = raw_event_text {
+        let read = clip.read_text().ok().flatten();
+        if !read.as_deref().is_some_and(|live| event_matches_live(live, &raw_event_text)) {
             // The clipboard changed (e.g. an external tool restored the prior clipboard) after
             // `Event::Paste` captured its text: paste that text and attach nothing stale (HTML,
             // RTF, ownership, pictures) from the clipboard.
@@ -136,10 +157,11 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
                 o.insert("privateClipboard".into(), Value::Bool(false));
             }
             if !o.contains_key("text") {
-                o.insert("text".into(), Value::String(event_text));
+                o.insert("text".into(), Value::String(raw_event_text.replace("\r\n", "\n")));
             }
             return PasteFill::Continue;
         }
+        live_text = read;
     }
     // A caller that captured ownership already (Paste Special's dialog) keeps that value.
     if !o.contains_key("privateClipboard") {
@@ -149,7 +171,7 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     let owned = app.session.clipboard.is_some() && o.get("privateClipboard").and_then(Value::as_bool) == Some(true);
     let ordinary = id == "edit.paste" && !explicit && !owned;
     if !o.contains_key("text")
-        && let Some(text) = clip.read_text().ok().flatten().filter(|t| !t.is_empty())
+        && let Some(text) = live_text.or_else(|| clip.read_text().ok().flatten()).filter(|t| !t.is_empty())
     {
         if ordinary
             && app.session.math.is_none()
@@ -171,13 +193,8 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     if let Some(rtf) = read_markup(&clip, RTF) {
         o.insert("rtf".into(), Value::String(rtf));
     }
-    let merge_bitmap = id == "edit.pasteMerge" && !explicit && !owned;
+    let merge_bitmap = matches!(id, "edit.pasteMerge" | "edit.pasteNestedTable") && !explicit && !owned;
     if (ordinary || merge_bitmap) && o.get("text").is_none() && o.get("html").is_none() && !o.contains_key("rtf") {
-        // `insert.picture` doesn't leave an equation being edited the way the paste commands do
-        // (the caret sits at its start), so leave it first: the picture lands after it.
-        if app.session.math.is_some() {
-            let _ = app.run("equation.exit", serde_json::json!({}));
-        }
         return paste_picture::paste(app, true).map_or(PasteFill::Continue, PasteFill::Handled);
     }
     if ordinary {
@@ -1317,5 +1334,61 @@ mod tests {
         a2.run("caret.docEnd", json!({})).unwrap();
         a2.run("edit.paste", json!({"pasteEventText": "dictated text"})).unwrap();
         assert_eq!(first_para(&a2), "own copydictated text");
+    }
+
+    #[test]
+    fn event_matches_live_handles_input_text_limit_and_line_endings() {
+        let full = "a".repeat(INPUT_TEXT_LIMIT + 10);
+        let cut = &full[..INPUT_TEXT_LIMIT];
+        assert!(event_matches_live(&full, cut), "event cut at INPUT_TEXT_LIMIT matches longer live text");
+        assert!(event_matches_live(&full, &full), "exact match above limit");
+        assert!(!event_matches_live(&full, &full[..INPUT_TEXT_LIMIT - 1]), "shorter prefix below limit is stale");
+
+        let mut different = full.clone();
+        different.replace_range(INPUT_TEXT_LIMIT - 1..INPUT_TEXT_LIMIT, "b");
+        assert!(!event_matches_live(&different, cut), "different text at same length is stale");
+
+        // Multi-byte UTF-8: byte len >= INPUT_TEXT_LIMIT with fewer than INPUT_TEXT_LIMIT chars must not match a longer string.
+        let multibyte_short = "\u{00e9}".repeat(INPUT_TEXT_LIMIT - 1);
+        let multibyte_long = "\u{00e9}".repeat(INPUT_TEXT_LIMIT + 10);
+        assert!(multibyte_short.len() >= INPUT_TEXT_LIMIT);
+        assert!(!event_matches_live(&multibyte_long, &multibyte_short));
+        assert!(event_matches_live(&multibyte_long, &"\u{00e9}".repeat(INPUT_TEXT_LIMIT)));
+
+        // `\r\n` split right at the `INPUT_TEXT_LIMIT` character boundary vs normalized before `cap_text`.
+        let crlf_split_live = format!("{}\r\nmore", "a".repeat(INPUT_TEXT_LIMIT - 1));
+        let crlf_split_event = format!("{}\r", "a".repeat(INPUT_TEXT_LIMIT - 1));
+        assert!(event_matches_live(&crlf_split_live, &crlf_split_event));
+
+        let crlf_norm_live = format!("{}{}", "\r\n".repeat(100), "a".repeat(INPUT_TEXT_LIMIT));
+        let crlf_norm_event = format!("{}{}", "\n".repeat(100), "a".repeat(INPUT_TEXT_LIMIT - 100));
+        assert!(event_matches_live(&crlf_norm_live, &crlf_norm_event));
+    }
+
+    /// A paste event longer than `INPUT_TEXT_LIMIT` is truncated by the framework before reaching
+    /// `fill`; when the capped text is a prefix of the live clipboard, `fill` must treat the
+    /// clipboard as matching and paste the full live text and rich formatting (#10977).
+    #[test]
+    fn capped_paste_event_text_keeps_full_text_and_formatting() {
+        let full = "a".repeat(INPUT_TEXT_LIMIT + 10);
+        let cut = &full[..INPUT_TEXT_LIMIT];
+        let html = Flavor::new(HTML, format!("<p><b>{full}</b></p>").into_bytes());
+        let mut a = app_holding(&[Flavor::text(&full), html]);
+        a.run("edit.paste", json!({"pasteEventText": cut})).unwrap();
+        let pasted = first_para(&a);
+        assert_eq!(pasted.chars().count(), INPUT_TEXT_LIMIT + 10);
+        assert_eq!(pasted, full);
+        assert!(bold_at(&a, 0));
+        assert!(bold_at(&a, INPUT_TEXT_LIMIT + 5));
+
+        // If the live clipboard changed to a different long document, the stale branch still runs.
+        let other = "b".repeat(INPUT_TEXT_LIMIT + 10);
+        let other_html = Flavor::new(HTML, format!("<p><b>{other}</b></p>").into_bytes());
+        let mut stale = app_holding(&[Flavor::text(&other), other_html]);
+        stale.run("edit.paste", json!({"pasteEventText": cut})).unwrap();
+        let stale_pasted = first_para(&stale);
+        assert_eq!(stale_pasted.chars().count(), INPUT_TEXT_LIMIT);
+        assert_eq!(stale_pasted, cut);
+        assert!(!bold_at(&stale, 0));
     }
 }

@@ -15,10 +15,12 @@ mod unicode;
 
 use autoformat::insert;
 pub(crate) use autoformat::smart_quote;
+pub(super) use delete::delete_text_selection_effect;
 use delete::{backspace, delete, delete_sentence_back, delete_word_back, delete_word_fwd};
 pub use enter_tab::MAX_TYPED_PARAGRAPHS;
 use enter_tab::{back_tab, line_break, new_paragraph, tab};
-use unicode::{ins_char, insert_break, insert_code, page_break, toggle_unicode};
+pub(super) use unicode::page_break;
+use unicode::{ins_char, insert_break, insert_code, toggle_unicode};
 pub use unicode::{oem_code_page, system_code_pages, system_oem_code_page};
 
 /// The text-entry commands: typing, Enter, breaks, Tab, deleting and typed symbols.
