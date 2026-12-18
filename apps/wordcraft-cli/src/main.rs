@@ -670,6 +670,16 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
     if rest.iter().any(|a| a == "--update-fields") {
         update_fields(&mut s)?;
     }
+    // The engine's refusal names its own parameters; say which flag does the job here.
+    if !flatten_radios && !to_png && wordcraft_engine::cmd::file::radio_export_warning(&s.doc, &o, &json!({"path": o})).is_err() {
+        return Err(if wordcraft_engine::io::is_word_package(extension) {
+            "convert: Word files cannot keep editable radio groups. Convert to ODT, or add --flatten-radio-controls to write locked radio labels"
+                .into()
+        } else {
+            "convert: an .xml file cannot keep editable radio groups. Convert to ODT, or to a .docx with --flatten-radio-controls to write locked radio labels"
+                .into()
+        });
+    }
     let r = if to_png {
         s.run("file.exportPng", &json!({"path": o, "page": 1, "markup": markup, "strict": strict}))
     } else {
