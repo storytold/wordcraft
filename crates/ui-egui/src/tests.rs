@@ -1864,6 +1864,16 @@ fn a_local_document_view_survives_switch_close_and_reopen_without_replacing_anot
         .clone();
     assert!(first_view.offset[1] > 0.0, "the saved viewport is below the first page");
 
+    h.state_mut().session.view.mode = wordcraft_layout::ViewMode::Draft;
+    h.state_mut().canvas.view.go_to(1);
+    h.run_steps(2);
+    assert_eq!(
+        h.state().ui.document_views.iter().find(|view| view.path == first_view.path),
+        Some(&first_view),
+        "a non-Print view does not replace the saved Print Layout location"
+    );
+    h.state_mut().session.view.mode = wordcraft_layout::ViewMode::Print;
+
     h.state_mut().run("text.insert", json!({"text": " unsaved edit"})).unwrap();
     h.state_mut().canvas.view.go_to(3);
     h.run_steps(2);
@@ -1885,6 +1895,12 @@ fn a_local_document_view_survives_switch_close_and_reopen_without_replacing_anot
     );
 
     h.state_mut().run("file.closeDocument", json!({"id": first, "force": true})).unwrap();
+    h.state_mut().session.view.mode = wordcraft_layout::ViewMode::Draft;
+    h.state_mut().run("file.open", json!({"path": first_path.to_string_lossy()})).unwrap();
+    assert!(h.state().canvas.pending_saved_view.is_none(), "a non-Print reopen does not schedule a saved Print Layout viewport");
+    let draft = h.state().session.document_id();
+    h.state_mut().run("file.closeDocument", json!({"id": draft, "force": true})).unwrap();
+    h.state_mut().session.view.mode = wordcraft_layout::ViewMode::Print;
     h.state_mut().run("file.open", json!({"path": first_path.to_string_lossy()})).unwrap();
     assert!(h.state().canvas.pending_saved_view.is_some(), "a same-run reopen finds the live per-file record");
     h.run_steps(4);

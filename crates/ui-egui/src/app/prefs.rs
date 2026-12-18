@@ -54,6 +54,7 @@ impl WordApp {
         if self.browser_saves()
             || self.session.dirty
             || self.session.view.read_mode
+            || self.session.view.mode != wordcraft_layout::ViewMode::Print
             || !self.session.sel.is_collapsed()
             || !matches!(self.session.sel.focus.story, wordcraft_doc::StoryRef::Body)
             || self.canvas.pending_saved_view.is_some()

@@ -893,6 +893,8 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     sync_view_state(app, &mut state);
     if let Some(pending) = app.canvas.pending_saved_view.take()
         && pending.document == app.session.document_id()
+        && !app.session.view.read_mode
+        && app.session.view.mode == wordcraft_layout::ViewMode::Print
         && matches!(pending.saved.caret.story, StoryRef::Body)
         && app.session.doc.clamp(&pending.saved.caret) == pending.saved.caret
         && app.session.sel == pending.selection

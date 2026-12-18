@@ -583,6 +583,7 @@ impl WordApp {
             self.canvas.pending_saved_view = None;
             if self.read_from.as_ref() == self.session.path.as_ref()
                 && !self.session.view.read_mode
+                && self.session.view.mode == wordcraft_layout::ViewMode::Print
                 && let (Some(path), Some(stamp)) = (self.session.path.as_ref(), self.session.disk_stamp)
                 && let Some(revision) = crate::prefs::SavedFileRevision::from_stamp(stamp)
             {
