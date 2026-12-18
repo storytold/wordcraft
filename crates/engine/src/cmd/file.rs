@@ -132,7 +132,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("file.printPdf", "Print to PDF", "File › Print", crate::print::print_pdf_to_file)
             .params(
-                r#"{"path": string, "pagesPerSheet"?: 1 | 2 | 4 | 6 | 9 | 16 | "booklet" | "bookletReverse", "range"?: "all" | "current" | "selection" (the pages the selection touches) | "custom", "pages"?: "1-3,5" (implies custom), "parity"?: "all" | "odd" | "even", "copies"?: 1-999, "collate"?: bool (default true), "paper"?: "none" | "Letter" | "Legal" | "A4" | … (a Layout › Size name: scale every page to this paper, centred; the document keeps its size), "compress"?: bool (default true: compress the PDF's content streams; false writes the same pages uncompressed, which is larger)"#,
+                r#"{"path": string, "pagesPerSheet"?: 1 | 2 | 4 | 6 | 9 | 16 | "booklet" | "bookletReverse", "range"?: "all" | "current" | "selection" (the pages the selection touches) | "custom", "pages"?: "1-3,5" (implies custom), "parity"?: "all" | "odd" | "even", "copies"?: 1-999, "collate"?: bool (default true), "paper"?: "none" | Layout › Size name | [width,height] in points (scale every page to this paper, centred; the document keeps its size), "compress"?: bool (default true: compress the PDF's content streams; false writes the same pages uncompressed, which is larger)"#,
             )
             .pure(),
         CommandSpec::new("file.print", "Print", "File", |s, _| {
@@ -185,7 +185,11 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"text": s.doc.final_text(story)}))
         })
         .pure(),
-        CommandSpec::new("document.paragraph", "Paragraph Details", "Agents", paragraph).params(r#"{"path": [n], "story"?: Story}"#).pure(),
+        CommandSpec::new("document.paragraph", "Paragraph Details", "Agents", paragraph)
+            .params(
+                r#"{"path": [n], "story"?: Story} → {"paragraph": Paragraph, "resolved": ResolvedPara, "revisionSpans"?: [{"start": byte, "end": byte, "ins"?: revision ID, "del"?: revision ID}]} — offsets are zero-based, half-open UTF-8 byte ranges in stored paragraph.text, including three bytes per inline object placeholder"#,
+            )
+            .pure(),
         CommandSpec::new("document.selection", "Selection", "Agents", |s, _| {
             let mut r = sel_result(s)?;
             if let Some(o) = r.as_object_mut() {
@@ -261,6 +265,10 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(z) = s.doc.settings.zoom {
         super::view::restore_zoom(s, z);
+    } else if s.view.fit.is_empty() {
+        // Plain text and DOCX saved at 100% have no zoom entry. Unless a fit mode is
+        // active, open them at 100% regardless of the previous page layout.
+        super::view::restore_zoom(s, wordcraft_doc::Zoom { percent: 100, fit: None });
     }
     s.path = Some(path.into());
     s.disk_stamp = disk_stamp;
@@ -381,7 +389,9 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
             s.clear_recovery_before_password()?;
         }
         s.password = password;
-        s.dirty = true;
+        // Counted, not only `dirty`: the password is part of what a save writes, so a save tells
+        // whether it has it (#8349 review). Not a new text revision: other windows keep their selections.
+        s.note_password_change();
     }
     Ok(json!({"encrypted": s.password.is_some()}))
 }
@@ -923,7 +933,25 @@ fn paragraph(s: &mut Session, v: &Value) -> CmdResult {
     let story = super::story_param(s, v);
     let p = s.doc.para(story, &wordcraft_doc::Path(path)).ok_or_else(|| CmdError::Params("no paragraph there".into()))?;
     let resolved = s.doc.styles.resolve_para(&p.props);
-    Ok(json!({"paragraph": p, "resolved": resolved}))
+    let mut result = json!({"paragraph": p, "resolved": resolved});
+    let spans: Vec<_> = p
+        .run_ranges()
+        .filter(|(range, props)| !range.is_empty() && (props.ins.is_some() || props.del.is_some()))
+        .map(|(range, props)| {
+            let mut span = json!({"start": range.start, "end": range.end});
+            if let Some(id) = props.ins {
+                span["ins"] = json!(id);
+            }
+            if let Some(id) = props.del {
+                span["del"] = json!(id);
+            }
+            span
+        })
+        .collect();
+    if !spans.is_empty() {
+        result["revisionSpans"] = json!(spans);
+    }
+    Ok(result)
 }
 
 fn layout_summary(s: &mut Session, _: &Value) -> CmdResult {

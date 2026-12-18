@@ -1281,6 +1281,70 @@ fn percent_encoded_target_resolves() {
     assert!(!has(&report, "REL-DANGLING"), "{:?}", report.findings);
 }
 
+fn image_doc(entry: &str, target: &str) -> Doc {
+    let mut d = Doc::minimal();
+    d.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
+    d.set(entry, b"\x89PNG\r\n\x1a\npng body".to_vec());
+    d.set_doc_rels(&format!(
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="{target}"/>"#
+    ));
+    d
+}
+
+#[test]
+fn percent_encoded_entry_name_matches_encoded_target() {
+    let encoded = validate(&image_doc("word/media/my%20image.png", "media/my%20image.png"));
+    assert!(!has(&encoded, "REL-DANGLING"), "{:?}", encoded.findings);
+}
+
+#[test]
+fn unescaped_target_does_not_match_encoded_entry() {
+    let report = validate(&image_doc("word/media/my%20image.png", "media/my image.png"));
+    assert_finding(&report, "REL-DANGLING", Some("word/_rels/document.xml.rels"));
+}
+
+#[test]
+fn percent_encoded_entry_name_is_not_an_orphan_or_untyped() {
+    let mut d = image_doc("word/media/my%20image.png", "media/my%20image.png");
+    d.set("[Content_Types].xml", content_types_xml(&[], &[("/word/media/my%20image.png", "image/png")]));
+    let report = validate(&d);
+    assert!(!has(&report, "REL-DANGLING"), "{:?}", report.findings);
+    assert!(!has(&report, "CT-UNDECLARED"), "{:?}", report.findings);
+    assert!(!report.findings.iter().any(|f| f.part.as_deref() == Some("word/media/my%20image.png")), "{:?}", report.findings);
+}
+
+#[test]
+fn missing_percent_encoded_target_still_dangles() {
+    let report = validate(&image_doc("word/media/other%20image.png", "media/my%20image.png"));
+    assert_finding(&report, "REL-DANGLING", Some("word/_rels/document.xml.rels"));
+}
+
+#[test]
+fn lossy_target_spelled_like_its_entry_does_not_dangle() {
+    // An escape that is not valid UTF-8, or that encodes a separator, still names the entry spelled the same.
+    for name in ["caf%E9.png", "a%2Fb.png", "a%5Cb.png"] {
+        let report = validate(&image_doc(&format!("word/media/{name}"), &format!("media/{name}")));
+        assert!(!has(&report, "REL-DANGLING"), "{name}: {:?}", report.findings);
+    }
+}
+
+#[test]
+fn missing_lossy_target_still_dangles() {
+    for (entry, target) in [("caf%E8.png", "caf%E9.png"), ("a%2Fc.png", "a%2Fb.png"), ("a%5Cc.png", "a%5Cb.png")] {
+        let report = validate(&image_doc(&format!("word/media/{entry}"), &format!("media/{target}")));
+        assert_eq!(report.verdict, Verdict::Fail, "{target}");
+        assert_finding(&report, "REL-DANGLING", Some("word/_rels/document.xml.rels"));
+    }
+}
+
+#[test]
+fn encoded_separator_in_entry_name_is_not_a_path_separator() {
+    for entry in ["word/media%2Fimage1.png", "word/media%2fimage1.png", "word/media%5Cimage1.png", "word/media%5cimage1.png"] {
+        let report = validate(&image_doc(entry, "media/image1.png"));
+        assert_finding(&report, "REL-DANGLING", Some("word/_rels/document.xml.rels"));
+    }
+}
+
 #[test]
 fn target_with_query_and_fragment_resolves() {
     let mut d = Doc::minimal();
@@ -1582,6 +1646,114 @@ fn notes_embedded_altchunk_package_with_a_non_main_xml_content_type() {
     let report = validate(&d);
     assert!(!has(&report, "XML-MALFORMED"), "{report:?}");
     assert!(report.coverage_notes.iter().any(|n| n.contains("word/afchunk.bin") && n.contains("not examined")), "{report:?}");
+}
+
+/// A document whose only aFChunk relationship lives in an orphan relationships part (its owner
+/// part `word/ghost.xml` does not exist) targeting a ZIP part named `word/blob.rels`. The ZIP's
+/// `.rels` suffix would otherwise XML-classify it, so the loader excludes it from XML
+/// examination; that exclusion does not depend on the manifest.
+fn orphan_altchunk_blob_doc() -> Doc {
+    orphan_altchunk_blob_doc_with_target("blob.rels")
+}
+
+/// As `orphan_altchunk_blob_doc`, but with the aFChunk relationship's target spelled `target`.
+fn orphan_altchunk_blob_doc_with_target(target: &str) -> Doc {
+    let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut d = Doc::minimal();
+    d.set("word/blob.rels", Doc::minimal().build());
+    d.set("word/_rels/ghost.xml.rels", rels_xml(&format!(r#"<Relationship Id="rChunk" Type="{rel_ns}/aFChunk" Target="{target}"/>"#)));
+    d
+}
+
+/// The altChunk exclusion note is recorded even when `[Content_Types].xml` is missing:
+/// `check_content_types` bails before `CT-DUP-MAIN`, but the loader exclusion that the note
+/// reports never depended on the manifest.
+#[test]
+fn altchunk_embedded_note_present_when_manifest_is_missing() {
+    let mut d = orphan_altchunk_blob_doc();
+    d.remove("[Content_Types].xml");
+    let report = validate(&d);
+    assert_finding(&report, "PKG-NO-CONTENT-TYPES", None);
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/blob.rels is a package embedded through an altChunk relationship; its contents were not examined"),
+        "{report:?}"
+    );
+    assert!(!report.checks_run.contains(&"CT-DUP-MAIN"), "the note is a coverage note, not a check result: {:?}", report.checks_run);
+}
+
+/// The altChunk exclusion note is recorded even when `[Content_Types].xml` is present but its
+/// content cannot be read, the other manifest bail path in `check_content_types`.
+#[test]
+fn altchunk_embedded_note_present_when_manifest_is_undecodable() {
+    let d = orphan_altchunk_blob_doc();
+    // Claim an unsupported compression method for the manifest, the established way to make its
+    // content unavailable (see `unreadable_content_types_does_not_fire_undeclared`).
+    let zip = claim_entry_method(&d.build(), "[Content_Types].xml", 12);
+    let report = validate_bytes(&zip);
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/blob.rels is a package embedded through an altChunk relationship; its contents were not examined"),
+        "{report:?}"
+    );
+    assert!(!report.checks_run.contains(&"CT-DUP-MAIN"), "the note is a coverage note, not a check result: {:?}", report.checks_run);
+}
+
+/// Control: with a readable manifest the same package emits the same note through the normal
+/// `CT-DUP-MAIN` path, even with the ZIP typed `application/octet-stream` (the note reaches it
+/// through its `.rels` suffix, not an XML content type).
+#[test]
+fn altchunk_embedded_note_present_with_readable_manifest() {
+    let mut d = orphan_altchunk_blob_doc();
+    d.add_with_override("word/blob.rels", "application/octet-stream", Doc::minimal().build());
+    let report = validate(&d);
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/blob.rels is a package embedded through an altChunk relationship; its contents were not examined"),
+        "{report:?}"
+    );
+    assert!(report.checks_run.contains(&"CT-DUP-MAIN"), "{report:?}");
+}
+
+/// The encoded spelling `/%2Fword/blob.rels` segment-decodes to `/word/blob.rels`; the loader
+/// trims leading slashes before comparing, so it still excludes `word/blob.rels`, and the note
+/// must follow on the missing-manifest bail path too.
+#[test]
+fn altchunk_embedded_note_present_for_encoded_target_when_manifest_is_missing() {
+    let mut d = orphan_altchunk_blob_doc_with_target("/%2Fword/blob.rels");
+    d.remove("[Content_Types].xml");
+    let report = validate(&d);
+    assert_finding(&report, "PKG-NO-CONTENT-TYPES", None);
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/blob.rels is a package embedded through an altChunk relationship; its contents were not examined"),
+        "{report:?}"
+    );
+    assert!(!report.checks_run.contains(&"CT-DUP-MAIN"), "the note is a coverage note, not a check result: {:?}", report.checks_run);
+}
+
+/// The same encoded-target exclusion is noted on the normal path with a readable manifest.
+#[test]
+fn altchunk_embedded_note_present_for_encoded_target_with_readable_manifest() {
+    let mut d = orphan_altchunk_blob_doc_with_target("/%2Fword/blob.rels");
+    d.add_with_override("word/blob.rels", "application/octet-stream", Doc::minimal().build());
+    let report = validate(&d);
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/blob.rels is a package embedded through an altChunk relationship; its contents were not examined"),
+        "{report:?}"
+    );
+    assert!(report.checks_run.contains(&"CT-DUP-MAIN"), "{report:?}");
 }
 
 /// When a relationships part is unreadable, XML-role membership is unknown, so a zip in an
@@ -2241,6 +2413,187 @@ fn fld_unbalanced() {
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Fail);
     assert_finding(&report, "FLD-UNBALANCED", Some("word/document.xml"));
+}
+
+/// A field begin held in both branches of an mc:AlternateContent is balanced by an end after it (#10684):
+/// the skipped begin is unseen, so the end must not be called extra; the field pairing is left undecided.
+#[test]
+fn fld_end_after_alternate_content_is_not_unbalanced() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"begin\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"begin\"/></mc:Fallback>",
+        "</mc:AlternateContent></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(!has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+}
+
+/// An extra field end that precedes any mc:AlternateContent is still unbalanced.
+#[test]
+fn fld_end_before_alternate_content_is_still_unbalanced() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+        "<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"w\"><w:t/></mc:Choice>",
+        "<mc:Fallback><w:t/></mc:Fallback></mc:AlternateContent></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+}
+
+/// Only one branch of an mc:AlternateContent is ever used, so a begin in each branch excuses one end, not two:
+/// the second field end after the block is extra whichever branch is chosen.
+#[test]
+fn fld_ends_beyond_skipped_begins_are_still_unbalanced() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"begin\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"begin\"/></mc:Fallback>",
+        "</mc:AlternateContent></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+}
+
+/// A nested mc:AlternateContent hands its enclosing branch the largest open count of its own branches, not their
+/// sum: a begin in each inner branch excuses one end after the outer block, and a second end is extra.
+#[test]
+fn fld_ends_beyond_nested_skipped_begins_are_still_unbalanced() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"w\"><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"begin\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"begin\"/></mc:Fallback>",
+        "</mc:AlternateContent></mc:Choice><mc:Fallback><w:t/></mc:Fallback></mc:AlternateContent></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+}
+
+/// A nested mc:AlternateContent starts each alternative from the incoming open count and can lower it: an outer
+/// begin closed by an end in both inner alternatives leaves nothing open, so the visible end after the block is
+/// extra whichever branch is chosen.
+#[test]
+fn fld_end_after_nested_block_that_closes_the_outer_begin_in_every_alternative_is_unbalanced() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"begin\"/>",
+        "<mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"end\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"end\"/></mc:Fallback>",
+        "</mc:AlternateContent></mc:Choice><mc:Fallback><w:t/></mc:Fallback></mc:AlternateContent></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+}
+
+/// When only one inner alternative closes the outer begin, the other leaves it open, so the end after the block
+/// stays excused (no FLD-UNBALANCED; the verdict is Incomplete, not Fail).
+#[test]
+fn fld_end_after_nested_block_that_closes_the_outer_begin_in_one_alternative_is_excused() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"begin\"/>",
+        "<mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"end\"/></mc:Choice>",
+        "<mc:Fallback><w:t/></mc:Fallback>",
+        "</mc:AlternateContent></mc:Choice><mc:Fallback><w:t/></mc:Fallback></mc:AlternateContent></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(!has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+}
+
+/// A field complete inside each branch of an mc:AlternateContent (a text box with a page number, say) leaves no
+/// begin open when its branch closes, so it cannot excuse a stray field end after the block.
+#[test]
+fn fld_end_after_alternate_content_with_complete_fields_is_still_unbalanced() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"begin\"/><w:fldChar w:fldCharType=\"separate\"/>",
+        "<w:fldChar w:fldCharType=\"end\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"begin\"/><w:fldChar w:fldCharType=\"separate\"/>",
+        "<w:fldChar w:fldCharType=\"end\"/></mc:Fallback>",
+        "</mc:AlternateContent></w:r></w:p>",
+        "<w:p><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+}
+
+/// An end in a later mc:AlternateContent closes the begin an earlier block left open, so the begin cannot also
+/// excuse a stray field end after both blocks.
+#[test]
+fn fld_end_in_later_alternate_content_closes_earlier_begin_so_stray_end_is_unbalanced() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"begin\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"begin\"/></mc:Fallback>",
+        "</mc:AlternateContent></w:r></w:p>",
+        "<w:p><w:r><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"end\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"end\"/></mc:Fallback>",
+        "</mc:AlternateContent></w:r></w:p>",
+        "<w:p><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+}
+
+/// A block with only an mc:Choice may render nothing, so its end cannot close the begin an earlier block left open:
+/// the later visible end may be that begin's end, and the verdict is Incomplete, not Fail.
+#[test]
+fn fld_end_in_choice_only_alternate_content_does_not_close_earlier_begin() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"begin\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"begin\"/></mc:Fallback>",
+        "</mc:AlternateContent></w:r></w:p>",
+        "<w:p><w:r><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"end\"/></mc:Choice>",
+        "</mc:AlternateContent></w:r></w:p>",
+        "<w:p><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(!has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+}
+
+/// An mc:AlternateContent that holds no field cannot hide a begin: a stray field end after it is still unbalanced.
+#[test]
+fn fld_end_after_alternate_content_without_field_is_still_unbalanced() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"w\"><w:t/></mc:Choice>",
+        "<mc:Fallback><w:t/></mc:Fallback></mc:AlternateContent></w:r></w:p>",
+        "<w:p><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
 }
 
 // Original in-memory fixtures derived from the spelling observations in #8850.
@@ -8563,4 +8916,157 @@ fn dml_coordinate_profile_branch_decision_table() {
             }
         }
     }
+}
+
+#[test]
+fn alternate_content_coverage_note_names_skipping_checks() {
+    let mut doc = Doc::minimal();
+    doc.set_document(
+        r#"<w:p><mc:AlternateContent><mc:Choice Requires="w"><w:r><w:t>a</w:t></w:r></mc:Choice><mc:Fallback><w:r><w:t>b</w:t></w:r></mc:Fallback></mc:AlternateContent></w:p>"#,
+    );
+    let report = validate(&doc);
+    assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
+    let expected = "word/document.xml contains an element treated as mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
+    assert!(
+        report.coverage_notes.iter().any(|note| note == expected),
+        "expected scoped AlternateContent coverage note, got: {:?}",
+        report.coverage_notes
+    );
+    assert!(
+        !report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")),
+        "coverage note must not claim contents were skipped wholesale: {:?}",
+        report.coverage_notes
+    );
+}
+
+#[test]
+fn dml_coordinate_fallback_finding_and_alternate_content_note_agree() {
+    let expected_note = "word/document.xml contains an element treated as mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
+
+    // Leading mc:Fallback carrying fractional DML geometry produces DML-COORDINATE Error findings
+    // from the branch contents alongside the scoped coverage note.
+    let mut leading_fallback = Doc::minimal();
+    leading_fallback.set(
+        "word/document.xml",
+        document_xml(
+            r#"<w:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:r><mc:AlternateContent><mc:Fallback><w:drawing><wp:inline><wp:extent cx="100" cy="100"/><wp:docPr id="1" name="Shape"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="407.666666666667" hR="407.666666666667" stAng="0" swAng="cd4"/></a:path></a:pathLst></a:custGeom></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Fallback></mc:AlternateContent></w:r></w:p>"#,
+        ),
+    );
+    let leading_report = validate(&leading_fallback);
+    assert_eq!(leading_report.verdict, Verdict::Fail, "{:?}", leading_report.findings);
+    let leading_dml: Vec<_> =
+        leading_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE" && f.part.as_deref() == Some("word/document.xml")).collect();
+    assert_eq!(leading_dml.len(), 2, "{leading_dml:?}");
+    assert!(leading_dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{leading_dml:?}");
+    assert!(leading_report.coverage_notes.iter().any(|note| note == expected_note), "{:?}", leading_report.coverage_notes);
+    assert!(!leading_report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")), "{:?}", leading_report.coverage_notes);
+
+    // Calibration fixture 29 (fractional DML geometry in mc:Fallback behind a supported mc:Choice)
+    // likewise emits DML-COORDINATE findings alongside the scoped coverage note.
+    let fixture_report = validate_bytes(include_bytes!("../../corpus/calibration/29-dml-fallback-fractional.docx"));
+    assert_eq!(fixture_report.verdict, Verdict::Pass, "{:?}", fixture_report.findings);
+    let fixture_dml: Vec<_> =
+        fixture_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE" && f.part.as_deref() == Some("word/document.xml")).collect();
+    assert_eq!(fixture_dml.len(), 2, "{fixture_dml:?}");
+    assert!(fixture_dml.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::Observed), "{fixture_dml:?}");
+    assert!(fixture_report.coverage_notes.iter().any(|note| note == expected_note), "{:?}", fixture_report.coverage_notes);
+    assert!(!fixture_report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")), "{:?}", fixture_report.coverage_notes);
+}
+
+#[test]
+fn entity_mc_namespace_style_num_id_and_alternate_content_note_coexist() {
+    let build_doc = |mc_binding: &str| {
+        let mut d = Doc::minimal();
+        d.set("[Content_Types].xml", content_types_xml(&[], &[("/word/numbering.xml", CT_NUMBERING), ("/word/styles.xml", CT_STYLES)]));
+        d.set(
+            "word/numbering.xml",
+            format!(
+                r#"<?xml version="1.0"?><w:numbering xmlns:w="{W_NS}"><w:abstractNum w:abstractNumId="0"/><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+            ),
+        );
+        d.set(
+            "word/styles.xml",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:styles [<!ENTITY mcns "{MC_NS}">]><w:styles xmlns:w="{W_NS}" xmlns:mc="{mc_binding}"><w:style w:type="paragraph" w:styleId="List"><w:pPr><mc:AlternateContent><mc:Choice Requires="w"><w:numPr><w:numId w:val="99"/></w:numPr></mc:Choice></mc:AlternateContent><w:numPr><w:numId w:val="98"/></w:numPr></w:pPr></w:style></w:styles>"#
+            ),
+        );
+        d.set_doc_rels(concat!(
+            r#"<Relationship Id="rN" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>"#,
+            r#"<Relationship Id="rS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+        ));
+        d
+    };
+
+    // Entity-valued xmlns:mc="&mcns;" is unresolved for the auxiliary styles parser, so
+    // NUM-DANGLING reports both the post-block reference (98) and the branch-only reference (99).
+    let entity_report = validate(&build_doc("&mcns;"));
+    let entity_num: Vec<&Finding> =
+        entity_report.findings.iter().filter(|f| f.rule == "NUM-DANGLING" && f.part.as_deref() == Some("word/styles.xml")).collect();
+    assert_eq!(entity_num.len(), 2, "auxiliary styles parser reports both 98 and branch-only 99: {:?}", entity_report.findings);
+    assert!(entity_num.iter().any(|f| f.message.contains("98")), "{entity_num:?}");
+    assert!(entity_num.iter().any(|f| f.message.contains("99")), "{entity_num:?}");
+
+    // Control with the literal MC URI binding: auxiliary styles parser suppresses the resolved
+    // mc:AlternateContent branch, so NUM-DANGLING reports only 98.
+    let literal_report = validate(&build_doc(MC_NS));
+    let literal_num: Vec<&Finding> =
+        literal_report.findings.iter().filter(|f| f.rule == "NUM-DANGLING" && f.part.as_deref() == Some("word/styles.xml")).collect();
+    assert_eq!(literal_num.len(), 1, "literal MC URI binding suppresses branch-only 99: {:?}", literal_report.findings);
+    assert!(literal_num[0].message.contains("98"), "{}", literal_num[0].message);
+    assert!(!literal_num.iter().any(|f| f.message.contains("99")), "{literal_num:?}");
+
+    // The main-scan-scoped coverage note coexists with the auxiliary NUM-DANGLING finding without
+    // contradicting it.
+    let expected_note = "word/styles.xml contains an element treated as mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
+    assert!(
+        entity_report.coverage_notes.iter().any(|note| note == expected_note),
+        "entity binding expected main-scan-scoped note, got: {:?}",
+        entity_report.coverage_notes
+    );
+    assert!(
+        literal_report.coverage_notes.iter().any(|note| note == expected_note),
+        "literal binding expected main-scan-scoped note, got: {:?}",
+        literal_report.coverage_notes
+    );
+    assert!(!entity_report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")), "{:?}", entity_report.coverage_notes);
+    assert!(!literal_report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")), "{:?}", literal_report.coverage_notes);
+}
+
+#[test]
+fn unresolved_non_mc_alternate_content_note_uses_treated_as_wording() {
+    let build_doc = |x_binding: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY ns "urn:other">]><w:document xmlns:w="{W_NS}" xmlns:x="{x_binding}"><w:body><w:p><x:AlternateContent><w:r><w:t>a</w:t></w:r></x:AlternateContent></w:p></w:body></w:document>"#
+            ),
+        );
+        d
+    };
+
+    // Control with the literal non-MC URI: the resolved namespace is not MC, so no
+    // AlternateContent coverage note fires.
+    let literal_report = validate(&build_doc("urn:other"));
+    assert!(
+        !literal_report.coverage_notes.iter().any(|note| note.contains("AlternateContent")),
+        "literal non-MC URI must not emit an AlternateContent note, got: {:?}",
+        literal_report.coverage_notes
+    );
+
+    // Entity-valued xmlns:x="&ns;" leaves the namespace unresolved even though &ns; expands to
+    // non-MC "urn:other". The main scan conservatively treats x:AlternateContent as MC and emits
+    // the note with the "an element treated as mc:AlternateContent" wording.
+    let entity_report = validate(&build_doc("&ns;"));
+    let expected_note = "word/document.xml contains an element treated as mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
+    assert!(
+        entity_report.coverage_notes.iter().any(|note| note == expected_note),
+        "unresolved non-MC AlternateContent expected treated-as note, got: {:?}",
+        entity_report.coverage_notes
+    );
+    assert!(
+        !entity_report.coverage_notes.iter().any(|note| note.contains("contains mc:AlternateContent")),
+        "coverage note must not overstate unresolved non-MC element as mc:AlternateContent: {:?}",
+        entity_report.coverage_notes
+    );
 }
