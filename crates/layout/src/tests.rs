@@ -14634,7 +14634,7 @@ fn balanced_columns_do_not_keep_a_section_closing_tail_with_the_next_section() {
 }
 
 /// #9208: when the next paragraph's `space_before` is dropped by contextual spacing, `kept_tail_end`
-/// must not count it on top of `gap_after`.
+/// must not count it in the room the next paragraph needs.
 #[test]
 fn balanced_columns_keep_a_continued_tail_without_dropped_space_before() {
     crate::test_fonts();
@@ -22158,6 +22158,77 @@ fn a_keep_with_next_chain_after_a_kept_page_break_is_measured_from_the_break() {
     let l = lay(&d);
     let pages: Vec<usize> = (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect();
     assert_eq!(pages, vec![0, 1, 1, 1, 1, 1, 2], "the chain after the break fills its page and breaks at the bottom");
+}
+
+/// #6593 review: a kept paragraph in a frame placed at its page position is out of the flow, so a
+/// short kept chain after it moves to the next page whole, as it does when the frame isn't kept.
+#[test]
+fn a_kept_page_positioned_frame_takes_no_room_in_a_keep_with_next_chain() {
+    use wordcraft_doc::props::{LineSpacing, TextFrame};
+    crate::test_fonts();
+    let pages = |frame_kept: bool| -> Vec<usize> {
+        let mut d = Document::new();
+        d.last_section.margin_top = 50.0;
+        d.last_section.margin_bottom = 50.0;
+        d.last_section.page_h = 200.0; // 100 pt of room: five of the 20 pt paragraphs
+        let para = |text: &str, props: ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = props;
+            wordcraft_doc::para_block(x)
+        };
+        let plain =
+            |h: f32| ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(h)), ..Default::default() };
+        let kept = ParaProps { keep_next: Some(true), ..plain(20.0) };
+        // Taller than the page, in front of the text, so it takes no room from the body.
+        let frame = TextFrame { y: 5.0, w: Some(40.0), h_anchor: "page".into(), v_anchor: "page".into(), wrap: "none".into(), ..Default::default() };
+        let framed = ParaProps { frame: Some(frame), keep_next: Some(frame_kept), ..plain(150.0) };
+        // 40 pt left below the filler: not enough for the 80 pt chain, which fits on a page.
+        d.body = vec![para("Filler", plain(60.0)), para("Frame", framed)];
+        d.body.extend((0..3).map(|k| para(&format!("Kept {k}"), kept.clone())));
+        d.body.push(para("Last", plain(20.0)));
+        let l = lay(&d);
+        (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect()
+    };
+    let unkept = pages(false);
+    assert!(unkept[2] > unkept[0], "the chain moves to the next page: {unkept:?}");
+    assert_eq!(pages(true), unkept, "the frame's keep with next doesn't count it in the chain");
+}
+
+/// #6593 review: a page break in hidden text doesn't break the page, so it doesn't end a
+/// keep-with-next chain either: a chain too long for a page breaks at the page bottom, as it does
+/// without the break, instead of leaving its first paragraph alone there.
+#[test]
+fn a_hidden_page_break_does_not_end_a_keep_with_next_chain() {
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    let pages = |hidden_break: bool| -> Vec<usize> {
+        let mut d = Document::new();
+        d.last_section.margin_top = 50.0;
+        d.last_section.margin_bottom = 50.0;
+        d.last_section.page_h = 200.0; // 100 pt of room: five of the 20 pt paragraphs
+        let para = |text: &str, props: ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = props;
+            x
+        };
+        let plain =
+            |h: f32| ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(h)), ..Default::default() };
+        let kept = ParaProps { keep_next: Some(true), ..plain(20.0) };
+        let mut first = para("Kept 0", kept.clone());
+        if hidden_break {
+            let hidden = wordcraft_doc::CharProps { hidden: Some(true), ..Default::default() };
+            first.insert_text(first.len(), &wordcraft_doc::para::PAGE_BREAK.to_string(), &hidden).unwrap();
+        }
+        // Six kept paragraphs and the one ending the chain: 140 pt, more than a page.
+        d.body = vec![wordcraft_doc::para_block(para("Filler", plain(40.0))), wordcraft_doc::para_block(first)];
+        d.body.extend((1..6).map(|k| wordcraft_doc::para_block(para(&format!("Kept {k}"), kept.clone()))));
+        d.body.push(wordcraft_doc::para_block(para("Last", plain(20.0))));
+        let l = lay(&d);
+        (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect()
+    };
+    let plain = pages(false);
+    assert_eq!(plain[2], plain[1], "without the break the chain breaks at the page bottom: {plain:?}");
+    assert_eq!(pages(true), plain, "the hidden break leaves the chain as it is");
 }
 
 /// #6567: when a wrapping float (such as a page-tall `wrapTopAndBottom` frame) pushes its anchor

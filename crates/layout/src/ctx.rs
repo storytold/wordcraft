@@ -12,6 +12,9 @@ use super::{
 const LINE_NUMBER_STYLE: &str = "LineNumber";
 const LINE_NUMBER_STYLE_NAME: &str = "line number";
 
+/// The page-field state a page-dependent layout depends on ([`FieldCtx::page_key`]).
+pub(crate) type PageKey = (u32, u32, u32, u32, u64, wordcraft_doc::section::NumFormat);
+
 /// A layout pass: finished, or to be done again with the page totals it found, or with the
 /// floats placed above their anchors it found ([`EarlyFloats`]).
 pub(crate) enum Pass {
@@ -32,9 +35,9 @@ pub(crate) struct Ctx<'a> {
     /// paragraphs the labels they were placed with (#6593).
     pub(crate) chain_start: Option<(usize, Counters)>,
     /// The room the table ending that chain needs to start, measured once for all its paragraphs:
-    /// the table's block, the width, the look-ahead's list counters and equation count it was
-    /// measured with, and the room.
-    pub(crate) chain_table: Option<(usize, u32, Counters, u32, f32)>,
+    /// the table's block, the width, the look-ahead's list counters, and the equation count and
+    /// page-field state it was measured with, and the room.
+    pub(crate) chain_table: Option<(usize, u32, Counters, (u32, PageKey), f32)>,
     pub(crate) fields: FieldCtx,
     pub(crate) notes_hash: u64,
     pub(crate) numbers: HashMap<u32, Arc<ParaLayout>>,
