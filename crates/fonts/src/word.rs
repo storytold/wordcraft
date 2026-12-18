@@ -150,6 +150,16 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
         "DejaVu Serif",
         "Source Serif 4",
     ];
+    // Hebrew document fonts with serifs (David, Narkisim, Frank Ruehl): a Hebrew face with serifs,
+    // then the others, so the text stays Hebrew.
+    const HEBREW_SERIF: &[&str] =
+        &["Noto Serif Hebrew", "David Libre", "Frank Ruehl CLM", "David", "Times New Roman", "Noto Sans Hebrew", "Arial", "DejaVu Sans"];
+    // Devanagari document fonts: a face with serifs for Kokila and Aparajita, a sans one for
+    // Mangal, Nirmala UI and the others, open ones first, then the other kind.
+    const DEVANAGARI_SERIF: &[&str] =
+        &["Noto Serif Devanagari", "Tiro Devanagari Hindi", "Kokila", "Aparajita", "Noto Sans Devanagari", "Nirmala UI", "Mangal"];
+    const DEVANAGARI: &[&str] =
+        &["Noto Sans Devanagari", "Nirmala UI", "Mangal", "Kohinoor Devanagari", "Devanagari Sangam MN", "Noto Serif Devanagari"];
     let f = family.to_ascii_lowercase();
     if is_thai_serif(&f) {
         return (THAI_SERIF, true);
@@ -157,8 +167,17 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
     if is_thai(&f) {
         return (THAI, true);
     }
+    if is_hebrew_serif(&f) {
+        return (HEBREW_SERIF, true);
+    }
     if is_hebrew(&f) {
         return (HEBREW, true);
+    }
+    if is_devanagari_serif(&f) {
+        return (DEVANAGARI_SERIF, true);
+    }
+    if is_devanagari(&f) {
+        return (DEVANAGARI, true);
     }
     if is_khmer(&f) {
         return (KHMER, true);
@@ -558,6 +577,22 @@ fn is_khmer(f: &str) -> bool {
         || matches!(f, "daunpenh" | "moolboran" | "limon" | "battambang" | "bokor" | "content" | "dangrek" | "angkor")
 }
 
+/// Hebrew document fonts with serifs. Matched by name.
+fn is_hebrew_serif(f: &str) -> bool {
+    matches!(f, "david" | "david libre" | "david clm" | "narkisim" | "frank ruehl" | "frank ruehl clm" | "frankruehl")
+        || (f.contains("hebrew") && f.contains("serif"))
+}
+
+/// Devanagari document fonts with serifs (Kokila, Aparajita). Matched by name.
+fn is_devanagari_serif(f: &str) -> bool {
+    matches!(f, "kokila" | "aparajita" | "tiro devanagari hindi") || (f.contains("devanagari") && f.contains("serif"))
+}
+
+/// Devanagari document fonts without serifs (Mangal, Nirmala UI, Utsaah…). Matched by name.
+fn is_devanagari(f: &str) -> bool {
+    matches!(f, "mangal" | "nirmala ui" | "nirmala text" | "utsaah") || f.contains("devanagari")
+}
+
 /// Hebrew document fonts.
 fn is_hebrew(f: &str) -> bool {
     const NAMES: &[&str] = &["david", "miriam", "noto sans hebrew", "arial hebrew", "calibri hebrew"];
@@ -596,6 +631,121 @@ pub const CORE_METRIC_FONTS: [&str; 5] = ["Times New Roman", "Arial", "Courier N
 pub fn core_metric_font(family: &str) -> Option<&'static str> {
     let family = charset_base_family(family.trim());
     CORE_METRIC_FONTS.iter().copied().find(|word| word.eq_ignore_ascii_case(family))
+}
+
+/// A Chinese, Japanese or Korean font's language and kind, by what its name says: `(language,
+/// serif)`, the language being `"ko"`, `"ja"`, `"zh-Hans"` or `"zh-Hant"`, serif for the Batang,
+/// Myeongjo, Mincho, Song, Ming and Kai families. `f` is lowercase.
+fn east_asian_kind(f: &str) -> Option<(&'static str, bool)> {
+    let any = |names: &[&str]| names.iter().any(|n| f.contains(n));
+    // A name ending in a region's letters ("Noto Sans SC") as a word, not the start of a longer one
+    // ("Noto Sans Script").
+    let ends = |names: &[&str]| names.iter().any(|n| f.match_indices(n).any(|(i, _)| f[i + n.len()..].chars().next().is_none_or(|c| c == ' ')));
+    // Traditional Chinese before Simplified: "Songti TC", "Kaiti TC", "PingFang TC" and "Heiti TC"
+    // name both.
+    if any(&["細明", "明體", "標楷", "mingliu", "dfkai", "biaukai", "kaiu", "lisong"]) || ends(&["songti tc", "kaiti tc", "serif tc", "serif cjk tc"])
+    {
+        Some(("zh-Hant", true))
+    } else if any(&["正黑", "黑體", "jhenghei"]) || ends(&["pingfang tc", "pingfang hk", "heiti tc", "sans tc", "sans cjk tc"]) {
+        Some(("zh-Hant", false))
+    } else if any(&["宋体", "仿宋", "楷体", "simsun", "fangsong", "kaiti", "stsong", "songti"]) || ends(&["serif sc", "serif cjk sc"]) {
+        Some(("zh-Hans", true))
+    } else if any(&["黑体", "雅黑", "等线", "simhei", "yahei", "dengxian", "pingfang", "heiti", "hiragino sans gb"])
+        || ends(&["sans sc", "sans cjk sc"])
+    {
+        Some(("zh-Hans", false))
+    } else if any(&["明朝", "mincho"]) || ends(&["serif jp", "serif cjk jp"]) {
+        Some(("ja", true))
+    } else if any(&[
+        "ゴシック",
+        "ｺﾞｼｯｸ",
+        "メイリオ",
+        "meiryo",
+        "ms gothic",
+        "ms pgothic",
+        "ms ui gothic",
+        "yu gothic",
+        "yugothic",
+        "hiragino kaku",
+        "hiragino sans",
+        "biz ud",
+        "ipagothic",
+        "ipaexgothic",
+    ]) || ends(&["sans jp", "sans cjk jp"])
+    {
+        Some(("ja", false))
+    } else if any(&["바탕", "명조", "궁서", "batang", "myeongjo", "myungjo", "gungsuh"]) || ends(&["serif kr", "serif cjk kr", "han serif k"]) {
+        Some(("ko", true))
+    } else if any(&["고딕", "굴림", "돋움", "gulim", "dotum", "malgun", "nanum gothic", "nanumgothic", "apple sd gothic"])
+        || ends(&["sans kr", "sans cjk kr", "han sans k"])
+    {
+        Some(("ko", false))
+    } else {
+        None
+    }
+}
+
+/// Faces of one Chinese, Japanese or Korean language and kind ([`east_asian_kind`]), open ones
+/// first, then the systems' own.
+fn east_asian_substitutes((language, serif): (&str, bool)) -> &'static [&'static str] {
+    match (language, serif) {
+        ("ko", true) => &["Noto Serif KR", "Noto Serif CJK KR", "Source Han Serif K", "NanumMyeongjo", "Nanum Myeongjo", "AppleMyungjo", "Batang"],
+        ("ko", false) => {
+            &["Noto Sans KR", "Noto Sans CJK KR", "Source Han Sans K", "NanumGothic", "Nanum Gothic", "Apple SD Gothic Neo", "Malgun Gothic"]
+        }
+        ("ja", true) => &[
+            "Noto Serif JP",
+            "Noto Serif CJK JP",
+            "Source Han Serif",
+            "BIZ UDMincho",
+            "Shippori Mincho",
+            "Hiragino Mincho ProN",
+            "Yu Mincho",
+            "MS Mincho",
+            "IPAexMincho",
+            "IPAMincho",
+        ],
+        ("ja", false) => &[
+            "Noto Sans JP",
+            "Noto Sans CJK JP",
+            "Source Han Sans",
+            "BIZ UDPGothic",
+            "BIZ UDGothic",
+            "Hiragino Sans",
+            "Hiragino Kaku Gothic ProN",
+            "Yu Gothic",
+            "Meiryo",
+            "MS Gothic",
+            "IPAexGothic",
+        ],
+        ("zh-Hans", true) => &["Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun"],
+        ("zh-Hans", false) => &["Noto Sans SC", "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", "SimHei"],
+        ("zh-Hant", true) => &["Noto Serif TC", "Noto Serif CJK TC", "Source Han Serif TC", "Songti TC", "PMingLiU", "MingLiU"],
+        _ => &["Noto Sans TC", "Noto Sans CJK TC", "Source Han Sans TC", "PingFang TC", "Microsoft JhengHei"],
+    }
+}
+
+/// The installed face Chinese, Japanese and Korean text set in `family` is drawn in when `family`
+/// is missing: one of the language and kind its name says ([`east_asian_kind`]), so text in a
+/// Mincho, Song or Batang font keeps its serifs beside text in a Gothic or Hei one instead of both
+/// coming out in whichever face fallback finds first. `None` when `family` isn't such a font or no
+/// face of its kind is installed. Only East Asian text takes it: the run's other text is drawn in
+/// its own font's substitute ([`resolve`]).
+pub fn east_asian_stand_in(family: &str, bold: bool, italic: bool) -> Option<Resolved> {
+    let db = FontDb::global();
+    let kind = family.split(';').find_map(|f| east_asian_kind(&charset_base_family(f.trim()).to_lowercase()))?;
+    // A cataloged face that doesn't load comes back as the generic fallback: try the next one.
+    let face = east_asian_substitutes(kind).iter().copied().filter(|s| db.has_family(s)).find_map(|s| {
+        let face = db.face(s, style_name(bold, italic));
+        face.named(s).then_some(face)
+    })?;
+    Some(Resolved {
+        synth_bold: bold && face.weight < 600.0,
+        synth_italic: italic && !face.italic,
+        substituted: true,
+        substituted_core: None,
+        face: FaceRef::of(&face),
+    })
 }
 
 fn style_name(bold: bool, italic: bool) -> &'static str {
@@ -905,6 +1055,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn east_asian_fonts_by_their_kind() {
+        for (font, kind) in [
+            ("ＭＳ 明朝", ("ja", true)),
+            ("游明朝", ("ja", true)),
+            ("BIZ UDMincho", ("ja", true)),
+            ("ＭＳ Ｐゴシック", ("ja", false)),
+            ("Meiryo UI", ("ja", false)),
+            ("Yu Gothic", ("ja", false)),
+            ("宋体", ("zh-Hans", true)),
+            ("仿宋", ("zh-Hans", true)),
+            ("微软雅黑", ("zh-Hans", false)),
+            ("DengXian", ("zh-Hans", false)),
+            ("新細明體", ("zh-Hant", true)),
+            ("PMingLiU", ("zh-Hant", true)),
+            ("Songti TC", ("zh-Hant", true)),
+            ("微軟正黑體", ("zh-Hant", false)),
+            ("PingFang TC", ("zh-Hant", false)),
+            ("바탕", ("ko", true)),
+            ("함초롬바탕", ("ko", true)),
+            ("HY신명조", ("ko", true)),
+            ("맑은 고딕", ("ko", false)),
+            ("Malgun Gothic", ("ko", false)),
+            ("굴림", ("ko", false)),
+            ("Source Han Serif K", ("ko", true)),
+            ("Source Han Sans K", ("ko", false)),
+            ("Hiragino Sans GB", ("zh-Hans", false)),
+            ("Hiragino Sans", ("ja", false)),
+        ] {
+            assert_eq!(east_asian_kind(&font.to_lowercase()), Some(kind), "{font}");
+        }
+        for font in ["Century Gothic", "Franklin Gothic Book", "Calibri", "Times New Roman", "Noto Sans Script", "Traditional Arabic"] {
+            assert_eq!(east_asian_kind(&font.to_lowercase()), None, "{font}");
+        }
+    }
+
+    #[test]
     fn the_line_gap_goes_above_the_ascent() {
         // Times New Roman (hhea 1825 / -443, gap 87), and a font with a large gap: Word puts the
         // first baseline the ascent plus the whole gap below the line top.
@@ -1125,6 +1311,19 @@ mod tests {
         }
         // Generic names with "Hebrew" in them also get Hebrew substitutions
         assert!(substitutes("SomeFont Hebrew").contains(&"Noto Sans Hebrew"));
+    }
+
+    #[test]
+    fn hebrew_and_devanagari_fonts_by_their_kind() {
+        for f in ["David", "Narkisim", "Frank Ruehl"] {
+            assert_eq!(substitutes(f)[0], "Noto Serif Hebrew", "{f}");
+        }
+        for f in ["Kokila", "Aparajita"] {
+            assert_eq!(substitutes(f)[0], "Noto Serif Devanagari", "{f}");
+        }
+        for f in ["Mangal", "Nirmala UI"] {
+            assert_eq!(substitutes(f)[0], "Noto Sans Devanagari", "{f}");
+        }
     }
 
     #[test]

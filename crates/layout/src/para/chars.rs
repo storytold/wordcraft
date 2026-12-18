@@ -169,6 +169,13 @@ pub(super) fn lookup_script_family<'f>(doc: &'f Document, font: &'f str) -> &'f 
     lookup(doc, font, false)
 }
 
+/// Whether `family`, the family `font` was looked up as, is the alternate the document's font
+/// table names for `font`: an installed alternate draws it, where the generic stand-ins of a
+/// missing roman or sans font don't (a Mincho is roman in Word's font tables).
+pub(super) fn is_font_table_alternate(doc: &Document, font: &str, family: &str) -> bool {
+    doc.settings.font_alt_names.iter().any(|(f, alt)| f.eq_ignore_ascii_case(font) && alt.trim().eq_ignore_ascii_case(family))
+}
+
 fn lookup<'f>(doc: &'f Document, font: &'f str, run_font: bool) -> &'f str {
     let settings = &doc.settings;
     // A fallback list (`Liberation Serif;Times New Roman`) is in a class when one of its
@@ -302,11 +309,18 @@ pub(super) fn east_asian_font<'a>(doc: &'a Document, rc: &'a ResolvedChar) -> Op
 /// The face Chinese, Japanese and Korean text is drawn in when its East Asian font (`w:eastAsia`)
 /// `font_ea` isn't installed and the run's font is `font`; `None` when `font_ea` is installed. As
 /// layout draws it: an East Asian font is looked up by name alone (the roman-font rule of
-/// [`substitute_face`] is for the run's font), and the text goes to the run's font when it has the
-/// characters, else to the first fallback face that does.
+/// [`substitute_face`] is for the run's font), and the text goes to a face of its language and kind
+/// standing in for it ([`wordcraft_fonts::word::east_asian_stand_in`]) when one is installed, else
+/// to the run's font when it has the characters, else to the first fallback face that does.
 pub fn east_asian_substitute_face(doc: &Document, font_ea: &str, font: &str) -> Option<FaceRef> {
     if font_ea.trim().is_empty() || !wordcraft_fonts::word::resolve(font_ea, false, false).substituted {
         return None;
+    }
+    // Not where the font table's alternate for it is drawn instead: layout draws that one.
+    if !is_font_table_alternate(doc, font_ea, lookup_script_family(doc, font_ea))
+        && let Some(stand_in) = wordcraft_fonts::word::east_asian_stand_in(font_ea, false, false)
+    {
+        return Some(stand_in.face);
     }
     // 日: one ideograph stands for the text, which isn't known yet.
     const IDEOGRAPH: char = '\u{65E5}';
