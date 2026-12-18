@@ -383,7 +383,7 @@ mod tests {
         assert!(h.state_mut().run("ui.dialog", args.clone()).is_err());
         h.state_mut().open_system_information();
         assert!(first.as_ref().zip(h.state().dialog_host.get::<PreviewDialog>().map(|dialog| &dialog.state)).is_some_and(|(a, b)| Arc::ptr_eq(a, b)));
-        h.get_by_label("Close").click();
+        h.key_press(egui::Key::Escape);
         for _ in 0..3 {
             crate::test_harness::frame(&mut h);
         }
@@ -403,7 +403,7 @@ mod tests {
             crate::test_harness::frame(&mut h);
         }
         assert_eq!(clip.read_text().ok().flatten().as_deref(), Some(report.as_str()));
-        h.get_by_label("Close").click();
+        h.key_press(egui::Key::Escape);
         for _ in 0..3 {
             crate::test_harness::frame(&mut h);
         }
@@ -455,7 +455,7 @@ mod tests {
             crate::test_harness::frame(&mut h);
             assert!(outputs(h.output()).is_empty());
         }
-        h.get_by_label("Close").click();
+        h.key_press(egui::Key::Escape);
         for _ in 0..3 {
             crate::test_harness::frame(&mut h);
             assert!(outputs(h.output()).is_empty());
