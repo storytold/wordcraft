@@ -1314,7 +1314,6 @@ mod tests {
                 Draw::Image {
                     rect,
                     media: key.to_string(),
-                    link: None,
                     crop: [0.0; 4],
                     alpha: 1.0,
                     alt: String::new(),
@@ -1424,16 +1423,8 @@ mod tests {
         let before = decodes(src);
         pixmap_for(&doc, key, Default::default(), (16.0, 16.0)).unwrap();
         let rect = wordcraft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
-        let draw = Draw::Image {
-            rect,
-            media: key.to_string(),
-            link: None,
-            crop: [0.0; 4],
-            alpha: 1.0,
-            alt: String::new(),
-            fx: Default::default(),
-            decorative: false,
-        };
+        let draw =
+            Draw::Image { rect, media: key.to_string(), crop: [0.0; 4], alpha: 1.0, alt: String::new(), fx: Default::default(), decorative: false };
         let _held = prefetch_with_threads(&doc, &[(1.0, vec![draw])], Affine::IDENTITY, &kurbo_rect(&rect), 2, wordcraft_geom::MAX_DECODED_BYTES);
         {
             // Evict only this picture's entries to avoid disturbing independent render tests.
