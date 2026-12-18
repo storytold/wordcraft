@@ -133,14 +133,18 @@ pub(crate) fn tick_paste_wait(app: &mut WordApp, ctx: &egui::Context) {
     }
 }
 
-fn mod_shift_v_pressed_this_frame(ctx: &egui::Context) -> bool {
+/// Whether a Mod+Shift+V key press event arrived in `ctx` this frame.
+pub(crate) fn mod_shift_v_key_pressed(ctx: &egui::Context) -> bool {
     let mac = craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac;
-    let chord_pressed = ctx.input(|i| {
+    ctx.input(|i| {
         i.events.iter().any(|ev| {
             matches!(ev, egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.command && modifiers.shift && !modifiers.alt && (!mac || !modifiers.ctrl))
         })
-    });
-    if !chord_pressed {
+    })
+}
+
+fn mod_shift_v_pressed_this_frame(ctx: &egui::Context) -> bool {
+    if !mod_shift_v_key_pressed(ctx) {
         return false;
     }
     craft::keymap::Chord::parse("Mod+Shift+V").ok().is_some_and(|chord| {
@@ -152,6 +156,9 @@ fn mod_shift_v_pressed_this_frame(ctx: &egui::Context) -> bool {
 /// keystroke: ignored before an equation or document paste can take it (#5616).
 fn ignored_paste(app: &mut WordApp, ctx: &egui::Context, e: &EditorInput) -> bool {
     if !matches!(e, EditorInput::Edit(EditCommand::Paste)) {
+        return false;
+    }
+    if app.canvas.pending_paste_variant.is_some() {
         return false;
     }
     if std::mem::take(&mut app.canvas.ignore_next_paste) {
@@ -334,7 +341,15 @@ fn equation_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &E
             true
         }
         EditorInput::Edit(EditCommand::Paste) => {
-            if let Ok(Some(t)) = ClipboardHandle::of(ctx).read_text()
+            if let Some(variant) = app.canvas.pending_paste_variant.take() {
+                let _ = app.run(variant, json!({"text": pass.pasted.as_deref().unwrap_or_default()}));
+                return true;
+            }
+            // Prefer the paste event's text over the live clipboard, which an external tool may
+            // have already restored (#10991).
+            let text =
+                pass.pasted.as_deref().filter(|t| !t.is_empty()).map(str::to_owned).or_else(|| ClipboardHandle::of(ctx).read_text().ok().flatten());
+            if let Some(t) = text
                 && app.run("equation.type", json!({"text": t})).is_err()
             {
                 app.canvas.ime_interrupt_now = true;
@@ -599,7 +614,7 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
             }
         }
         EditorInput::Cancel => cancel(app, ctx),
-        EditorInput::Edit(cmd) => edit_command(app, ctx, *cmd),
+        EditorInput::Edit(cmd) => edit_command(app, ctx, *cmd, pass.pasted.as_deref()),
         _ => {}
     }
 }
@@ -616,7 +631,11 @@ fn move_input(app: &mut WordApp, mv: NavMove, m: MoveMods) {
     }
 }
 
-fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
+/// `pasted` is the text of the platform's paste event (`ToolPass::pasted`). It goes to `fill` under the
+/// internal `pasteEventText` key, only so `fill` can tell a clipboard changed since the event (X11
+/// external-tool paste) from the one it captured (#6940); it is not explicit paste content, so pictures
+/// and rich formats on a matching clipboard still win over the text.
+fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand, pasted: Option<&str>) {
     match cmd {
         // The chord runs only what the greyed button would (`command_enabled`): with nothing selected, and for Cut
         // also where protection or Markdown Source greys the button, it does nothing, silently, rather than put
@@ -634,7 +653,14 @@ fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
             }
         }
         EditCommand::Paste => {
-            let _ = app.run("edit.paste", json!({}));
+            if let Some(variant) = app.canvas.pending_paste_variant.take() {
+                // An empty platform response records `""`, so the variant reports an empty
+                // clipboard instead of pasting a stale internal copy (#10255).
+                let _ = app.run(variant, json!({"text": pasted.unwrap_or_default()}));
+            } else {
+                let params = pasted.filter(|t| !t.is_empty()).map_or_else(|| json!({}), |t| json!({crate::system_clipboard::PASTE_EVENT_TEXT: t}));
+                let _ = app.run("edit.paste", params);
+            }
         }
         EditCommand::SelectAll => {
             let _ = app.run("select.all", json!({}));
@@ -828,7 +854,7 @@ mod tests {
         assert!(app.session.sel.is_collapsed());
         let ctx = egui::Context::default();
         for cmd in [EditCommand::Copy, EditCommand::Cut] {
-            edit_command(&mut app, &ctx, cmd);
+            edit_command(&mut app, &ctx, cmd, None);
             assert!(app.status.is_none(), "{cmd:?}: nothing selected, nothing said");
             assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire clay", "{cmd:?}: the text is untouched");
         }

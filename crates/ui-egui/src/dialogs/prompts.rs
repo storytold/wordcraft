@@ -1,10 +1,11 @@
-//! The small questions: a protected file's password, the password a document is saved with, and
-//! discarding a recovery copy.
+//! The small questions: a protected file's password, the password a document is saved with,
+//! discarding a recovery copy, and what to do with an embedded object's file.
 
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, PromptChoice, StackDialog, StandardPrompt, dialog_id};
 use craft::ui::patterns::form_dialogs::{PasswordDialog, PasswordPurpose, Secret};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
+use wordcraft_engine::cmd::objects::EmbeddedFile;
 
 use super::host::{DialogHooks, Keyed, Settle, open_with};
 use crate::WordApp;
@@ -177,6 +178,48 @@ fn settle_discard(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Sett
         && let Err(e) = app.execute("file.recover", json!({"discard": recovery}))
     {
         app.status(e);
+    }
+    Settle::Done
+}
+
+/// What a double-click on an embedded object asks (#8823): open its file in an app the user picks
+/// in the system's chooser, or save a copy. The file is taken now, so the answer acts on this
+/// object even if the selection moves while the question is open.
+pub(crate) fn open_embedded_file(app: &mut WordApp, file: EmbeddedFile) -> DialogId {
+    let name = file.name.clone();
+    let mut prompt = StandardPrompt::custom(crate::i18n::fmt(tl!("This object holds {name}."), &[("name", &name)])).title(tl!("Embedded file"));
+    prompt = if !crate::open_with::AVAILABLE {
+        prompt
+            .paragraph(tl!("Opening embedded files isn't available on this system yet. You can save a copy."))
+            .default_choice(PromptChoice::Alternate)
+    } else if !crate::open_with::openable(&name, &file.bytes) {
+        prompt.paragraph(tl!("This kind of file can only be saved, not opened from the document.")).default_choice(PromptChoice::Alternate)
+    } else {
+        prompt
+            .paragraph(tl!("Open With shows your system's list of apps to choose from. Save As saves a copy."))
+            .button(PromptChoice::Proceed, tl!("Open With…"))
+    };
+    let prompt = prompt.button(PromptChoice::Alternate, tl!("Save As…")).button(PromptChoice::Cancel, tl!("Cancel")).tag(file);
+    open_with(app, None, Keyed::new("embeddedFile", prompt), DialogHooks { prepare: None, settle: settle_embedded })
+}
+
+/// The open embedded-file question, for `ui.embeddedFile {answer}` to answer through the host.
+pub(crate) fn pending_embedded_file(app: &WordApp) -> Option<DialogId> {
+    app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("embeddedFile")).map(|d| d.id)
+}
+
+fn settle_embedded(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+    let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
+        return Settle::Keep;
+    };
+    let DialogResult::Ok(mut answer) = result else { return Settle::Done };
+    let Some(file) = answer.take_tag::<EmbeddedFile>() else { return Settle::Done };
+    match answer.choice {
+        PromptChoice::Proceed => {
+            let _ = app.open_embedded_with(file);
+        }
+        PromptChoice::Alternate => app.save_embedded_file_dialog(file),
+        _ => {}
     }
     Settle::Done
 }
