@@ -61,9 +61,15 @@ fn is_macro_free_package(bytes: &[u8]) -> bool {
 }
 
 /// Text, not a binary file with a text name: no NUL bytes (every older binary Office file and zip
-/// has them), except in UTF-16 text, which starts with its byte order mark.
+/// has them), except in UTF-16 text, which starts with its byte order mark. Nor SYLK, a text
+/// spreadsheet format that can hold macro formulas and that a spreadsheet app reads by its
+/// content, whatever the name: it starts with `ID;`.
 fn is_plain_text(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) || !bytes.contains(&0)
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return true;
+    }
+    let start = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes).trim_ascii_start();
+    !bytes.contains(&0) && !start.get(..3).is_some_and(|s| s.eq_ignore_ascii_case(b"ID;"))
 }
 
 /// Why Open With… can't open `file` here, or `None` when it can: no chooser on this system, a kind
@@ -295,6 +301,8 @@ mod tests {
         assert!(openable("notes.txt", b"plain text"));
         assert!(openable("list.csv", b"a,b\n1,2\n"));
         assert!(openable("wide.txt", b"\xFF\xFEh\0i\0"));
+        // A CSV that starts with an "ID" column is still text; SYLK (`ID;`) is not offered.
+        assert!(openable("ids.csv", b"ID,name\n1,a\n"));
         assert!(openable("letter.rtf", b"{\\rtf1\\ansi hello}"));
         // Formats that can hold macros or scripts are only saved (#8823 review).
         for no in ["macros.xlsm", "old.xls", "old.doc", "old.ppt", "calc.ods", "text.odt", "notes.pdf"] {
@@ -319,6 +327,9 @@ mod tests {
         assert!(!openable("data.rtf", PACKAGE));
         assert!(!openable("data.docx", b"just text"));
         assert!(!openable("data.pdf", b"%PDF-1.7"));
+        for sylk in [&b"ID;PWXL;N;E\nC;X1;Y1;K\"x\"\nE\n"[..], b"\xEF\xBB\xBFid;P\n", b"\n ID;P\n"] {
+            assert!(!openable("data.csv", sylk) && !openable("data.txt", sylk));
+        }
     }
 
     #[test]
