@@ -31,7 +31,7 @@ const MAX_LEN: f32 = 1584.0;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec::new("table.resizeDrag", "Resize Table by Dragging", "Table Layout › Cell Size", resize_drag).params(
-        r#"{"page": n, "x": pt, "y": pt, "toX": pt, "toY": pt, "shift"?: bool, "ctrl"?: bool, "reach"?: pt} (a mouse drag in page points, 0-based page, starting on a table border or the resize handle: a column border moves (the column to its right gives or takes the difference, so the table keeps its width; with ctrl the columns right of it share it in proportion; with shift, or on the table's right edge, only the column left of it changes); the table's left edge moves a left-aligned table's indent, the first column making up the difference (a centred or right-aligned table keeps its alignment: only the first column changes); with cells of the table selected, a border of theirs moves only in their rows; a row's bottom border sets that row's height; the handle just outside the bottom-right corner scales every column and the rows on that page. A right-to-left table's are mirrored: its right edge is its start, the column left of a border makes up the difference, and the handle is past its bottom-left corner. `reach` (default 3) is how near the start has to be.)"#,
+        r#"{"page": n, "x": pt, "y": pt, "toX": pt, "toY": pt, "shift"?: bool, "ctrl"?: bool, "reach"?: pt, "story"?: StoryRef} (a mouse drag in page points, 0-based page, starting on a table border or the resize handle: a column border moves (the column to its right gives or takes the difference, so the table keeps its width; with ctrl the columns right of it share it in proportion; with shift, or on the table's right edge, only the column left of it changes); the table's left edge moves a left-aligned table's indent, the first column making up the difference (a centred or right-aligned table keeps its alignment: only the first column changes); with cells of the table selected, a border of theirs moves only in their rows; a row's bottom border sets that row's height; the handle just outside the bottom-right corner scales every column and the rows on that page. An optional story selects the body or paired header/footer pointer context; omitting it targets the body. A right-to-left table's are mirrored: its right edge is its start, the column left of a border makes up the difference, and the handle is past its bottom-left corner. `reach` (default 3) is how near the start has to be.)"#,
     )]
 }
 
@@ -383,16 +383,53 @@ pub(crate) struct CellBox {
     pub(crate) cell: usize,
 }
 
-pub(crate) fn cell_boxes(l: &DocLayout, page: usize) -> Vec<CellBox> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Body,
+    HeaderFooter,
+}
+
+impl Reach {
+    /// A text box shares the pointer context of its host, including a grouped host.
+    pub fn of(l: &DocLayout, doc: &Document, editing: StoryRef, page: usize) -> Self {
+        let kind = |story| match story {
+            StoryRef::Part(id) => doc.parts.get(&id).map(|p| p.kind),
+            StoryRef::Body => None,
+        };
+        let host = match editing {
+            StoryRef::Part(id) if kind(editing) == Some(wordcraft_doc::PartKind::TextBox) => l.text_box_story(id, page).unwrap_or(editing),
+            _ => editing,
+        };
+        if matches!(kind(host), Some(wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer)) { Self::HeaderFooter } else { Self::Body }
+    }
+}
+
+fn cell_box(it: &Placed) -> Option<CellBox> {
+    match it {
+        Placed::Cell { rect, table, row, cell, story, .. } => {
+            Some(CellBox { rect: *rect, table: table.clone(), story: *story, row: *row, cell: *cell })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn cell_boxes_in(l: &DocLayout, page: usize, reach: Reach) -> Vec<CellBox> {
+    let Some(pg) = l.pages.get(page) else { return Vec::new() };
+    match reach {
+        Reach::Body => pg.items.iter().filter_map(cell_box).collect(),
+        Reach::HeaderFooter => pg.header.iter().chain(pg.footer.iter()).filter_map(cell_box).collect(),
+    }
+}
+
+/// The geometry for a known story, including a repeated header or footer.
+pub(crate) fn story_cell_boxes(l: &DocLayout, page: usize, story: StoryRef) -> Vec<CellBox> {
     let Some(pg) = l.pages.get(page) else { return Vec::new() };
     pg.items
         .iter()
-        .filter_map(|it| match it {
-            Placed::Cell { rect, table, row, cell, story, .. } => {
-                Some(CellBox { rect: *rect, table: table.clone(), story: *story, row: *row, cell: *cell })
-            }
-            _ => None,
-        })
+        .chain(pg.header.iter())
+        .chain(pg.footer.iter())
+        .filter(|it| matches!(it, Placed::Cell { story: s, .. } if *s == story))
+        .filter_map(cell_box)
         .collect()
 }
 
@@ -467,8 +504,13 @@ fn geometry(t: &Table, boxes: &[&CellBox]) -> Option<(Vec<f32>, Vec<DrawnRow>)> 
 }
 
 /// Every table drawn on a page, with its geometry there (`edge` is a placeholder).
+#[cfg(test)]
 pub(crate) fn tables_on(l: &DocLayout, doc: &Document, page: usize) -> Vec<ResizeTarget> {
-    let boxes = cell_boxes(l, page);
+    tables_on_in(l, doc, page, Reach::Body)
+}
+
+pub(crate) fn tables_on_in(l: &DocLayout, doc: &Document, page: usize, reach: Reach) -> Vec<ResizeTarget> {
+    let boxes = cell_boxes_in(l, page, reach);
     let mut tables: Vec<(StoryRef, &Path)> = Vec::new();
     for b in &boxes {
         if !tables.iter().any(|(s, p)| *s == b.story && **p == b.table) {
@@ -499,8 +541,15 @@ pub fn table_under(l: &DocLayout, doc: &Document, page: usize, x: f32, y: f32, r
     if !x.is_finite() || !y.is_finite() {
         return None;
     }
-    let reach = if reach.is_finite() { reach.clamp(0.5, 24.0) } else { REACH };
-    tables_on(l, doc, page)
+    table_under_in(l, doc, page, x, y, reach, Reach::Body)
+}
+
+pub fn table_under_in(l: &DocLayout, doc: &Document, page: usize, x: f32, y: f32, reach: f32, tables: Reach) -> Option<ResizeTarget> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let reach = clean_reach(reach);
+    tables_on_in(l, doc, page, tables)
         .into_iter()
         .filter(|t| t.ends_here && ((x >= t.left() && x <= t.right() && y >= t.top() && y <= t.bottom()) || on_handle(t, x, y, reach)))
         .max_by_key(|t| t.table.0.len())
@@ -520,9 +569,13 @@ pub(crate) fn clean_reach(reach: f32) -> f32 {
 /// it, the left edge's lies outside the table), each with the table's geometry and the border as its `edge`. The one
 /// rule [`resize_target`] answers from, so the app can declare a part per strip.
 pub fn borders(l: &DocLayout, doc: &Document, page: usize, reach: f32) -> Vec<(Rect, ResizeTarget)> {
+    borders_in(l, doc, page, reach, Reach::Body)
+}
+
+pub fn borders_in(l: &DocLayout, doc: &Document, page: usize, reach: f32, tables: Reach) -> Vec<(Rect, ResizeTarget)> {
     let reach = clean_reach(reach);
     let mut out = Vec::new();
-    for target in tables_on(l, doc, page) {
+    for target in tables_on_in(l, doc, page, tables) {
         let mut add = |area: Rect, edge: Edge| {
             let mut t = target.clone();
             t.edge = edge;
@@ -572,12 +625,16 @@ fn border_distance(t: &ResizeTarget, x: f32, y: f32) -> f32 {
 /// The table border or resize handle within `reach` points of page point (`x`, `y`): the
 /// nearest, and of nested tables the innermost.
 pub fn resize_target(l: &DocLayout, doc: &Document, page: usize, x: f32, y: f32, reach: f32) -> Option<ResizeTarget> {
+    resize_target_in(l, doc, page, x, y, reach, Reach::Body)
+}
+
+pub fn resize_target_in(l: &DocLayout, doc: &Document, page: usize, x: f32, y: f32, reach: f32, tables: Reach) -> Option<ResizeTarget> {
     if !x.is_finite() || !y.is_finite() {
         return None;
     }
     let reach = clean_reach(reach);
     let mut best: Option<(f32, usize, ResizeTarget)> = None;
-    for (area, target) in borders(l, doc, page, reach) {
+    for (area, target) in borders_in(l, doc, page, reach, tables) {
         if x < area.x || x > area.right() || y < area.y || y > area.bottom() {
             continue;
         }
@@ -587,6 +644,19 @@ pub fn resize_target(l: &DocLayout, doc: &Document, page: usize, x: f32, y: f32,
         }
     }
     best.map(|b| b.2)
+}
+
+/// Coordinate-only commands historically target body tables. An explicit story opts into
+/// header/footer geometry, using the same host classification as pointer selection.
+pub(crate) fn pointer_reach(l: &DocLayout, doc: &Document, v: &Value, page: usize) -> Result<Reach, CmdError> {
+    let Some(story) = v.get("story") else { return Ok(Reach::Body) };
+    let story: StoryRef = serde_json::from_value(story.clone()).map_err(|_| CmdError::Params("invalid story".into()))?;
+    if let StoryRef::Part(id) = story
+        && !doc.parts.contains_key(&id)
+    {
+        return Err(CmdError::Params("unknown story".into()));
+    }
+    Ok(Reach::of(l, doc, story, page))
 }
 
 fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
@@ -601,8 +671,8 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
     if l.pages.get(page).is_none() {
         return Err(CmdError::Params(format!("no page {page}")));
     }
-    let mut target =
-        resize_target(&l, &s.doc, page, x, y, reach).ok_or_else(|| CmdError::Failed("there's no table border or resize handle there".into()))?;
+    let mut target = resize_target_in(&l, &s.doc, page, x, y, reach, pointer_reach(&l, &s.doc, v, page)?)
+        .ok_or_else(|| CmdError::Failed("there's no table border or resize handle there".into()))?;
     target.limit_to_selection(s, y);
     let plan = target.plan(to_x - x, to_y - y, share);
     if plan.widths.is_none() && plan.heights.is_empty() && plan.cells.is_empty() {
@@ -797,7 +867,7 @@ pub(crate) fn keep_start_edge(s: &mut Session, page: usize, target: &ResizeTarge
 
 /// How wide `target`'s table is drawn now, on `page` or the page a change moved it to.
 fn drawn_width(l: &DocLayout, page: usize, target: &ResizeTarget) -> Option<f32> {
-    let boxes = cell_boxes(l, drawn_page(l, page, target));
+    let boxes = story_cell_boxes(l, drawn_page(l, page, target), target.story);
     let mine: Vec<_> = boxes.iter().filter(|b| b.story == target.story && b.table == target.table).collect();
     let left = mine.iter().map(|b| b.rect.x).min_by(f32::total_cmp)?;
     let right = mine.iter().map(|b| b.rect.right()).max_by(f32::total_cmp)?;
@@ -807,7 +877,7 @@ fn drawn_width(l: &DocLayout, page: usize, target: &ResizeTarget) -> Option<f32>
 /// The page the table `target` was drawn on at `page` is drawn on now: that page, or when a
 /// change moved it off there (a taller row that no longer fits), the nearest one it's on.
 fn drawn_page(l: &DocLayout, page: usize, target: &ResizeTarget) -> usize {
-    let on = |p: usize| cell_boxes(l, p).iter().any(|b| b.story == target.story && b.table == target.table);
+    let on = |p: usize| story_cell_boxes(l, p, target.story).iter().any(|b| b.story == target.story && b.table == target.table);
     if on(page) {
         return page;
     }
@@ -822,7 +892,7 @@ fn drawn_page(l: &DocLayout, page: usize, target: &ResizeTarget) -> usize {
 /// How far in from where `target` had it the table's start edge (left, or a right-to-left
 /// table's right) is drawn now: on `page`, or the page the change moved it to.
 fn drawn_start_in(l: &DocLayout, page: usize, target: &ResizeTarget) -> Option<f32> {
-    let boxes = cell_boxes(l, drawn_page(l, page, target));
+    let boxes = story_cell_boxes(l, drawn_page(l, page, target), target.story);
     let mine = boxes.iter().filter(|b| b.story == target.story && b.table == target.table);
     if target.rtl {
         mine.map(|b| b.rect.right()).max_by(f32::total_cmp).map(|right| target.right() - right)
@@ -845,7 +915,7 @@ pub(crate) fn set_widths(t: &mut Table, widths: Vec<f32>) {
 /// The drawn height of each of the target table's rows on `page`, or the page a change moved
 /// the table to.
 fn drawn_heights(l: &DocLayout, doc: &Document, page: usize, target: &ResizeTarget) -> Vec<(usize, f32)> {
-    tables_on(l, doc, drawn_page(l, page, target))
+    tables_on_in(l, doc, drawn_page(l, page, target), Reach::of(l, doc, target.story, page))
         .into_iter()
         .find(|t| t.story == target.story && t.table == target.table)
         .map(|t| t.rows.iter().map(|r| (r.row, r.bottom - r.top)).collect())

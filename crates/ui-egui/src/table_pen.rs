@@ -135,15 +135,16 @@ impl CanvasTool for TablePenCanvasTool<'_> {
         self.drag(pointer, cx);
         let Some(st) = self.app.canvas.table_stroke.take() else { return };
         let Some(tool) = self.app.canvas.table_tool else { return };
+        let story = self.app.session.sel.focus.story;
         let params = match tool {
             TableTool::Draw => {
                 // A click without a drag draws nothing.
                 if (st.to.0 - st.from.0).abs() < 2.0 && (st.to.1 - st.from.1).abs() < 2.0 {
                     return;
                 }
-                json!({"page": st.page, "x0": st.from.0, "y0": st.from.1, "x1": st.to.0, "y1": st.to.1})
+                json!({"page": st.page, "x0": st.from.0, "y0": st.from.1, "x1": st.to.0, "y1": st.to.1, "story": story})
             }
-            TableTool::Erase => json!({"page": st.page, "x": st.to.0, "y": st.to.1}),
+            TableTool::Erase => json!({"page": st.page, "x": st.to.0, "y": st.to.1, "story": story}),
         };
         if let Err(e) = self.app.run(tool.id(), params) {
             self.app.status(e);
@@ -170,7 +171,15 @@ impl CanvasTool for TablePenCanvasTool<'_> {
             }
         };
         match (tool, self.app.canvas.table_stroke) {
-            (TableTool::Draw, Some(st)) => match table_draw::stroke(layout, st.page, st.from.0, st.from.1, st.to.0, st.to.1) {
+            (TableTool::Draw, Some(st)) => match table_draw::stroke_in(
+                layout,
+                st.page,
+                crate::table_resize::table_reach(self.app, layout),
+                st.from.0,
+                st.from.1,
+                st.to.0,
+                st.to.1,
+            ) {
                 Some(Kind::Rect(r)) => {
                     let corners = [(r.x, r.y), (r.right(), r.y), (r.right(), r.bottom()), (r.x, r.bottom()), (r.x, r.y)];
                     let pts: Option<Vec<Pos2>> = corners.iter().map(|(x, y)| screen(st.page, *x, *y)).collect();
@@ -194,7 +203,7 @@ impl CanvasTool for TablePenCanvasTool<'_> {
                     && let Some(pg) = page_under(self.body.pages, p)
                 {
                     let [x, y] = page_xy(pg, p);
-                    if let Some(e) = table_draw::erase_target(layout, pg.page, x, y) {
+                    if let Some(e) = table_draw::erase_target_in(layout, pg.page, crate::table_resize::table_reach(self.app, layout), x, y) {
                         line(
                             screen(pg.page, e.from.0, e.from.1),
                             screen(pg.page, e.to.0, e.to.1),

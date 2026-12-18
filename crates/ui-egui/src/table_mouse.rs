@@ -111,10 +111,9 @@ fn available(app: &WordApp) -> bool {
 }
 
 /// Whether the selection's anchor (or its selected cells) is in the table at `tp`.
-fn in_table(app: &WordApp, tp: &wordcraft_doc::Path) -> bool {
-    let body = |story| story == wordcraft_doc::StoryRef::Body;
-    app.session.cell_range().is_some_and(|c| body(c.story) && &c.table == tp)
-        || (body(app.session.sel.anchor.story) && app.session.sel.anchor.path.cell().is_some_and(|(t, ..)| &t == tp))
+fn in_table(app: &WordApp, story: wordcraft_doc::StoryRef, tp: &wordcraft_doc::Path) -> bool {
+    app.session.cell_range().is_some_and(|c| c.story == story && &c.table == tp)
+        || (app.session.sel.anchor.story == story && app.session.sel.anchor.path.cell().is_some_and(|(t, ..)| &t == tp))
 }
 
 /// The part kind of a spot.
@@ -236,7 +235,8 @@ impl<'a> TableMouse<'a> {
         let Some(target) = table_mouse::target_at(self.layout, &self.app.session.doc, story, page, x, y, reach) else { return };
         if let Spot::Row(r) = target.spot
             && mods.shift
-            && !in_table(self.app, &target.geom.table)
+            && story == target.geom.story
+            && !in_table(self.app, target.geom.story, &target.geom.table)
         {
             self.extend_into(&target, r);
             return;
@@ -245,6 +245,13 @@ impl<'a> TableMouse<'a> {
         // Word: a triple-click or Ctrl/Cmd+click beside a row selects the whole document, as in the body's
         // selection bar.
         if matches!(target.spot, Spot::Row(_)) && !mods.shift && (clicks >= 3 || mods.cmd) {
+            if (story != target.geom.story
+                || crate::table_resize::table_reach(self.app, self.layout) == wordcraft_engine::cmd::table_resize::Reach::HeaderFooter)
+                && let Err(e) = self.app.run_keep_view("table.selectAt", json!({"page": placed.page, "x": x, "y": y, "reach": reach}))
+            {
+                self.app.status(e);
+                return;
+            }
             if let Err(e) = self.app.run("select.all", json!({"whole": true})) {
                 self.app.status(e);
             }
@@ -264,7 +271,7 @@ impl<'a> TableMouse<'a> {
             });
             return;
         }
-        let extend = matches!(target.spot, Spot::Row(_)) && mods.shift;
+        let extend = matches!(target.spot, Spot::Row(_)) && mods.shift && story == target.geom.story;
         let anchor = match target.spot {
             Spot::Row(r) if extend => Some(table_mouse::anchor_row(&self.app.session, &target.geom.table, r)),
             _ => None,

@@ -140,7 +140,7 @@ pub(crate) fn ruler_row(app: &WordApp, layout: &DocLayout, page: usize) -> Optio
     }
     let rtl_columns = table.props.bidi_visual.then(|| table.cols());
     let mut drawn = Vec::new();
-    for item in &page.items {
+    for item in page.items.iter().chain(page.header.iter()).chain(page.footer.iter()) {
         let wordcraft_layout::Placed::Cell { rect, table: drawn_table, row: r, cell, story, .. } = item else { continue };
         if *story != focus.story || *drawn_table != path || *r != row {
             continue;
@@ -333,11 +333,11 @@ impl<'a> TableBorders<'a> {
             let share = d.share(mods);
             let params = json!({
                 "page": d.page, "x": d.from.0, "y": d.from.1, "toX": d.to.0, "toY": d.to.1,
-                "shift": share == Share::LeftOnly, "ctrl": share == Share::Proportional, "reach": reach,
+                "shift": share == Share::LeftOnly, "ctrl": share == Share::Proportional, "reach": reach, "story": d.target.story,
             });
             ("table.resizeDrag", params)
         } else if clicks == 2 && matches!(d.target.edge, Edge::Column(_)) {
-            ("table.fitColumn", json!({"page": d.page, "x": d.from.0, "y": d.from.1, "reach": reach}))
+            ("table.fitColumn", json!({"page": d.page, "x": d.from.0, "y": d.from.1, "reach": reach, "story": d.target.story}))
         } else {
             return;
         };
@@ -405,9 +405,10 @@ impl Component for TableBorders<'_> {
             return;
         }
         let mut index = 0u64;
+        let tables = table_reach(self.app, self.layout);
         for placed in self.pages {
             let reach = reach_on(self.pages, placed.page);
-            for (area, target) in table_resize::borders(self.layout, &self.app.session.doc, placed.page, reach) {
+            for (area, target) in table_resize::borders_in(self.layout, &self.app.session.doc, placed.page, reach, tables) {
                 let at = index;
                 index += 1;
                 let Some(shape) = screen_area(placed, &area) else { continue };
@@ -498,7 +499,15 @@ impl Component for TableBorders<'_> {
         let Some(p) = self.pointer else { return };
         let Some(placed) = page_at(self.pages, p) else { return };
         let (x, y) = page_point(placed, p);
-        let Some(tg) = table_resize::table_under(self.layout, &self.app.session.doc, placed.page, x, y, REACH_PX / placed.scale as f32) else {
+        let Some(tg) = table_resize::table_under_in(
+            self.layout,
+            &self.app.session.doc,
+            placed.page,
+            x,
+            y,
+            REACH_PX / placed.scale as f32,
+            table_reach(self.app, self.layout),
+        ) else {
             return;
         };
         let h = tg.handle();
@@ -532,17 +541,18 @@ pub(crate) fn ruler_params(
     to: (f32, f32),
     mods: Mods,
 ) -> Option<Value> {
-    let mut target = table_resize::resize_target(layout, &app.session.doc, page, at.0, at.1, 1.0)?;
+    let mut target = table_resize::resize_target_in(layout, &app.session.doc, page, at.0, at.1, 1.0, table_reach(app, layout))?;
     if target.edge != edge {
         return None;
     }
     target.limit_to_selection(&app.session, at.1);
     let drag = ResizeDrag { page, from: at, to, target, ruler: true };
     let share = drag.share(mods);
+    let story = drag.target.story;
     app.canvas.table_resize = Some(drag);
     Some(json!({
         "page": page, "x": at.0, "y": at.1, "toX": to.0, "toY": to.1,
-        "shift": share == Share::LeftOnly, "ctrl": share == Share::Proportional, "reach": 1.0,
+        "shift": share == Share::LeftOnly, "ctrl": share == Share::Proportional, "reach": 1.0, "story": story,
     }))
 }
 
@@ -555,8 +565,10 @@ pub(crate) fn caret_handles(
 ) -> Vec<(usize, Option<wordcraft_geom::Rect>, Option<wordcraft_geom::Rect>)> {
     let focus = &app.session.sel.focus;
     let Some((tp, _, _)) = focus.path.cell() else { return Vec::new() };
+    let tables = table_reach(app, layout);
     pages
         .iter()
+        .filter(|placed| tables != table_resize::Reach::HeaderFooter || placed.page == app.session.page_hint)
         .map(|placed| {
             let (m, z) = wordcraft_engine::cmd::table_mouse::caret_handles(layout, &app.session.doc, focus.story, &tp, placed.page);
             (placed.page, m, z)
@@ -567,3 +579,8 @@ pub(crate) fn caret_handles(
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// The pointer context follows the caret's story, including a grouped text box's host.
+pub(crate) fn table_reach(app: &WordApp, layout: &DocLayout) -> table_resize::Reach {
+    table_resize::Reach::of(layout, &app.session.doc, app.session.sel.focus.story, app.session.page_hint)
+}
