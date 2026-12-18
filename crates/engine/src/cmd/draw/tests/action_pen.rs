@@ -316,6 +316,27 @@ fn a_join_across_rows_keeps_the_text_between_the_words() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), before, "xy is not deleted");
 }
 
+/// A join curve across a soft-wrapped line of one paragraph must not delete the text on the
+/// wrapped row between the two words.
+#[test]
+fn a_join_across_a_soft_wrap_keeps_the_text_between_the_words() {
+    let mut s = one_paragraph("alpha xy g");
+    s.run("layout.margins", &json!({"left": 280.0, "right": 280.0})).unwrap();
+    s.run("select.all", &json!({})).unwrap();
+    s.run("format.size", &json!({"size": 16})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    let map = text_map(&mut s);
+    let rows: Vec<String> = map.rows.iter().map(|r| r.cells.iter().map(|c| c.ch).collect()).collect();
+    assert_eq!(map.rows.len(), 2, "one soft-wrapped paragraph on two rows: {rows:?}");
+    assert_eq!(map.rows[0].path, map.rows[1].path, "both rows belong to the same paragraph");
+    assert_eq!(rows, vec!["alpha ".to_string(), "xy g".to_string()], "the wrap falls after \"alpha \"");
+    let pts = curve_between_rows(&map, 'g');
+    let before = s.doc.plain_text(StoryRef::Body);
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("ink"), "an ambiguous join stays ink: {out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), before, "xy is not deleted");
+}
+
 /// A join curve across a manual line break within one paragraph still joins the two words: the
 /// break itself is mapped as whitespace so the gap is covered.
 #[test]

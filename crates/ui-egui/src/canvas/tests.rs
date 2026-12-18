@@ -3157,6 +3157,53 @@ fn the_action_pen_drops_a_stroke_when_the_layout_changes_mid_stroke() {
     assert_eq!(body_ink(h.state()), 0, "the dropped stroke commits no ink");
 }
 
+/// Draw › Pens › Action Pen (#5984): a queued synchronized scroll moves the placed page while
+/// the stroke is held without changing the layout or document; the screen-to-page mapping
+/// changed, so the stroke is dropped and a stationary press and release commits no ink or edit.
+#[test]
+fn the_action_pen_drops_a_stroke_when_the_page_moves_mid_stroke() {
+    use egui::{Event, PointerButton};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("document.setText", json!({"text": "alpha beta gamma"})).unwrap();
+    a.run("draw.actionPen", json!({"value": true})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let cells = {
+        let layout = h.state_mut().session.layout();
+        let map = wordcraft_engine::cmd::draw::action_pen::page_text(&h.state().session, &layout, 0);
+        map.rows.first().map(|r| r.cells.iter().map(|c| c.rect).collect::<Vec<_>>()).unwrap_or_default()
+    };
+    assert_eq!(cells.len(), 16, "the first line \"alpha beta gamma\" is laid out");
+    let row_h = cells[0].h.max(1.0);
+    let delta = (row_h * 0.8).clamp(11.0, row_h * 2.0);
+    let middle = cells[0].y + row_h / 2.0;
+    // Press inside "beta" and release at the same screen point after the page scrolls under
+    // it: the two points would be one vertical stroke through the word under the old mapping.
+    let x = (cells[7].x + cells[7].right()) / 2.0;
+    let start = page_to_screen(h.state_mut(), 0, x, middle - delta / 2.0).expect("on screen");
+    h.event(Event::PointerMoved(start));
+    h.app_frame();
+    h.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    h.state_mut().canvas.sync_in = delta;
+    h.app_frame();
+    h.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "alpha beta gamma", "the stale stroke is dropped, not applied to a shifted page");
+    assert_eq!(body_ink(h.state()), 0, "the dropped stroke commits no ink");
+}
+
 /// Ink strokes in the body.
 fn body_ink(a: &WordApp) -> usize {
     a.session
