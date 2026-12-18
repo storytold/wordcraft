@@ -515,7 +515,9 @@ fn serialized_len<T: Serialize>(v: &T) -> usize {
 /// be shared across many undo records and needs to be walked only once.
 pub fn document_radio_form_ids<'a>(documents: impl Iterator<Item = &'a Document>) -> BTreeSet<u32> {
     let mut seen = HashSet::new();
-    let stories = documents.flat_map(|doc| std::iter::once(&doc.body).chain(doc.parts.values().map(|part| &part.blocks)));
+    let stories = documents.flat_map(|doc| {
+        std::iter::once(&doc.body).chain(doc.parts.values().map(|part| &part.blocks)).chain(doc.glossary.iter().map(|entry| &entry.blocks))
+    });
     let blocks = stories.flatten().filter(|block| seen.insert(Arc::as_ptr(block)));
     radio_form_ids(blocks.map(Arc::as_ref))
 }

@@ -528,9 +528,11 @@ impl Document {
         std::iter::once(StoryRef::Body).chain(self.parts.keys().map(|k| StoryRef::Part(*k))).collect()
     }
 
-    /// Whether saving as a Word package would lose editable radio controls.
+    /// Whether saving as a Word package would lose editable radio controls, in the body, the
+    /// parts or a building block kept in the document.
     pub fn has_radio_controls(&self) -> bool {
-        self.control_stories().into_iter().filter_map(|story| self.story(story)).any(|blocks| {
+        let stories = self.control_stories().into_iter().filter_map(|story| self.story(story));
+        stories.chain(self.glossary.iter().map(|entry| &entry.blocks)).any(|blocks| {
             let mut found = false;
             walk_controls(blocks, &mut |control| found |= control.radio_state().is_some());
             found
