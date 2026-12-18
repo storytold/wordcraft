@@ -306,4 +306,49 @@ mod tests {
         assert!(h.state_mut().run("edit.undo", json!({})).is_err(), "the engine refuses Undo while the pane is open");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// Verifies that arrow keys and Page Up/Down move the caret in Markdown Source without altering text.
+    #[test]
+    fn arrow_keys_and_page_keys_move_the_caret() {
+        let (mut a, dir) = opened("caret_nav");
+        let lines = (0..200).map(|i| format!("Line {i:03} content")).collect::<Vec<_>>().join("\n");
+        let path = dir.join("long.md");
+        std::fs::write(&path, format!("{lines}\n")).unwrap();
+        a.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+        a.run("view.markdownSource", json!({})).unwrap();
+        let mut h = harness(a);
+        crate::test_harness::frames(&mut h, 2);
+
+        let text_len = h.state().session.md_source.as_ref().unwrap().text.len();
+        let first_line_end = h.state().session.md_source.as_ref().unwrap().text.find('\n').unwrap();
+        assert_eq!(h.state().session.md_source.as_ref().unwrap().caret, 0);
+
+        h.key_press(egui::Key::ArrowRight);
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(h.state().session.md_source.as_ref().unwrap().caret, 1, "ArrowRight moves caret forward");
+
+        h.key_press(egui::Key::ArrowLeft);
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(h.state().session.md_source.as_ref().unwrap().caret, 0, "ArrowLeft moves caret back");
+
+        h.key_press(egui::Key::ArrowDown);
+        crate::test_harness::frames(&mut h, 2);
+        let after_down = h.state().session.md_source.as_ref().unwrap().caret;
+        assert!(after_down > first_line_end, "ArrowDown moves caret to next line (got {after_down}, first_line_end {first_line_end})");
+
+        h.key_press(egui::Key::ArrowUp);
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(h.state().session.md_source.as_ref().unwrap().caret, 0, "ArrowUp moves caret back to first line");
+
+        h.key_press(egui::Key::PageDown);
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(h.state().session.md_source.as_ref().unwrap().caret, text_len, "PageDown moves caret to end");
+
+        h.key_press(egui::Key::PageUp);
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(h.state().session.md_source.as_ref().unwrap().caret, 0, "PageUp moves caret to start");
+
+        assert!(!h.state().session.dirty, "navigation keys must not mark the document dirty");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
