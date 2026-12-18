@@ -199,7 +199,7 @@ config works across the suite) keep the agent to the folders you give it:
   file was opened through a link (#3736).
 - Every file a command writes must lie inside the **write root**: `save_document`, `file.save`,
   `file.saveAs`, `file.rename` (the file and its new name), `file.exportPdf`, `file.exportPng`, `file.printPdf`,
-  `file.saveTemplate`, and `mailings.finish` with a `path`. `font.add` and `font.remove` change the
+  `file.saveTemplate`, `mailings.finish` with a `path`, and `object.saveEmbedded` with a `path`. `font.add` and `font.remove` change the
   user font folder, so they are refused when it is outside the write root (#3692), and so are
   `proof.installPack` and `proof.removePack`, which change the font store's `language-packs`
   folder. A save replaces
@@ -230,7 +230,7 @@ What the roots do not cover: commands that take no path (`text.insert`, `execute
 works on the open document) can still read and change that document, and `get_text` and
 `inspect_document` return it. The Zotero commands talk to a local Zotero over a socket, not to files.
 Anything that reads or writes a path goes through one place in the engine (`io::open_path_with`,
-`io::save_path_with`, `io::read_file`, `io::write_file`); a test keeps command modules from
+`io::save_path_with`, `io::read_file`, `io::write_file`, `io::write_file_beside_open`); a test keeps command modules from
 touching the file system on their own.
 
 The checks hold for every thread of the server process. A path is checked, then opened: another
