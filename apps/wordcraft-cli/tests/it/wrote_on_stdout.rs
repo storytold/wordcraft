@@ -13,12 +13,43 @@ fn dir(name: &str) -> PathBuf {
     d
 }
 
+/// Escape an expected path the same way `wordcraft-cli` formats `wrote <path>` confirmations.
+fn escape_expected_path(s: &str) -> String {
+    let backslash = !cfg!(windows);
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' if backslash => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}'
+                        | '\u{e0000}'..='\u{e007f}'
+                ) =>
+            {
+                out.extend(c.escape_unicode())
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The confirmation is on stdout and not on stderr, and the file is there.
 fn assert_wrote_on_stdout(run: &Output, out: &Path) {
     let (stdout, stderr) = (String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
     assert!(run.status.success(), "status {:?}, stderr: {stderr}", run.status);
     assert!(out.is_file(), "{} was not written", out.display());
-    let line = format!("wrote {}", out.display());
+    let line = format!("wrote {}", escape_expected_path(&out.display().to_string()));
     assert!(stdout.lines().any(|l| l == line), "stdout lacks `{line}`: {stdout:?}");
     assert!(!stderr.contains("wrote "), "the confirmation is on stderr too: {stderr:?}");
 }
@@ -67,4 +98,34 @@ fn run_keeps_saving_after_stdout_closes() {
         assert!(d.join(out).is_file(), "{out} was not written; stderr: {stderr}");
     }
     let _ = std::fs::remove_dir_all(&d);
+}
+#[cfg(unix)]
+#[test]
+fn wrote_confirmation_escapes_newlines_and_control_chars_in_paths() {
+    let d = dir("escape").join("sub\x1bdir");
+    std::fs::create_dir_all(&d).unwrap();
+    let dir_prefix = escape_expected_path(&d.display().to_string());
+
+    let out_ctrl = d.join("evil\nline\x1b\u{180e}.docx");
+    let run_ctrl = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli"))
+        .args(["run", "--template", "blank", "--cmd", r#"text.insert={"text":"x"}"#, "--save"])
+        .arg(&out_ctrl)
+        .output()
+        .unwrap();
+    assert_wrote_on_stdout(&run_ctrl, &out_ctrl);
+    let expected_ctrl = format!("wrote {dir_prefix}/evil\\nline\\u{{1b}}\\u{{180e}}.docx");
+    assert_eq!(String::from_utf8_lossy(&run_ctrl.stdout).lines().collect::<Vec<_>>(), vec![expected_ctrl.as_str()]);
+
+    let out_backslash = d.join("evil\\nline.docx");
+    let run_backslash = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli"))
+        .args(["run", "--template", "blank", "--cmd", r#"text.insert={"text":"x"}"#, "--save"])
+        .arg(&out_backslash)
+        .output()
+        .unwrap();
+    assert_wrote_on_stdout(&run_backslash, &out_backslash);
+    let expected_backslash = format!("wrote {dir_prefix}/evil\\\\nline.docx");
+    assert_eq!(String::from_utf8_lossy(&run_backslash.stdout).lines().collect::<Vec<_>>(), vec![expected_backslash.as_str()]);
+    assert_ne!(expected_ctrl, expected_backslash);
+
+    let _ = std::fs::remove_dir_all(d.parent().unwrap());
 }

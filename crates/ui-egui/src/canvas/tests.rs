@@ -355,6 +355,44 @@ fn read_mode_pager_is_at_the_bottom_right() {
     }
 }
 
+/// Read Mode keeps its reading size and the column turned to from frame to frame: the body's measuring run, offered
+/// less room than the real one, settles nothing, so the columns aren't laid out again for another height each frame
+/// and the view doesn't slide back a column at a time. Each frame here measures the page 24 points shorter first, as
+/// the shell measures its slots.
+#[test]
+fn read_mode_keeps_its_place_from_frame_to_frame() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(&"Reading pages. ".repeat(2000))), Default::default());
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            let mut shorter = ui.available_rect_before_wrap();
+            shorter.max.y -= 24.0;
+            ui.scope_builder(egui::UiBuilder::new().sizing_pass().max_rect(shorter), |ui| super::show(app, ui));
+            app.ui(ui);
+        },
+        a,
+    );
+    h.run_steps(6);
+    let size = |h: &mut H| (h.state().session.view.read_width, h.state().session.view.read_height);
+    let settled = size(&mut h);
+    let fresh = wordcraft_engine::ViewState::default();
+    assert_ne!(settled, (fresh.read_width, fresh.read_height), "the window settled the reading size");
+    {
+        let app = h.state_mut();
+        let laid = app.session.layout();
+        assert!(reading::reading_page_start(&laid, 12).is_some(), "the text runs past column 12");
+        app.canvas.reading.column = 12;
+        app.canvas.read_first_visible = reading::reading_page_start(&laid, 12);
+    }
+    for _ in 0..6 {
+        h.run_steps(1);
+        assert_eq!(size(&mut h), settled, "the reading size holds");
+        assert_eq!(h.state().canvas.reading.column, 12, "the column turned to holds");
+    }
+}
+
 /// #299: the caret's colour is worked out only when the caret is drawn: with text selected
 /// there is no caret, so the page's draw list isn't built for it.
 #[test]
@@ -734,6 +772,31 @@ fn an_armed_format_painter_changes_the_pointer() {
     h.state_mut().run("edit.formatPainter", json!({})).unwrap();
     let bar = cursor_after(&mut h, None, over_bar);
     assert!(matches!(bar, None | Some(Cursor::System(CursorIcon::Default))), "the selection bar keeps its arrow: {bar:?}");
+
+    // A held drag keeps the pointer it started with when it leaves the paper (#8434).
+    let beside = page_to_screen(h.state_mut(), c.page, -40.0, c.top + c.height / 2.0).expect("beside the page");
+    let drag_off = |h: &mut H, from: Pos2| {
+        use crate::table_resize::tests::button;
+        h.event(egui::Event::PointerMoved(from));
+        h.app_frame();
+        button(h, from, true);
+        h.app_frame();
+        let held = cursor_after(h, None, beside);
+        assert!(h.state().canvas.drag_selecting());
+        button(h, beside, false);
+        h.app_frame();
+        assert!(!h.state().canvas.drag_selecting());
+        held
+    };
+    assert_eq!(drag_off(&mut h, over_text), Some(Cursor::System(CursorIcon::Copy)));
+    for armed in [false, true] {
+        if armed {
+            h.state_mut().run("edit.formatPainter", json!({})).unwrap();
+        }
+        assert_eq!(h.state().session.painter.is_some(), armed);
+        let line = drag_off(&mut h, over_bar);
+        assert!(matches!(line, None | Some(Cursor::System(CursorIcon::Default))), "selection bar drag, armed={armed}: {line:?}");
+    }
 }
 
 /// The text pointer shows over the paper only: the grey beside a page keeps the arrow.
@@ -856,6 +919,179 @@ fn double_clicking_a_word_with_the_format_painter_paints_it() {
     assert_eq!(para.props_of_char("Bold source then t".len()).bold, Some(true), "the double-clicked word is painted");
     assert_ne!(para.props_of_char("Bold source ".len()).bold, Some(true), "the other words are not");
     assert!(s.painter.is_none(), "the painter is used up");
+}
+
+/// #1455: a multi-click with no matching unit drag (Shift+double-click, Shift+triple-click: the
+/// press with Shift starts none) completes in `handle_completed_click`'s `select.word` /
+/// `select.paragraph` fallbacks, which paint with the armed Format Painter and use it up too.
+#[test]
+fn shift_multi_click_with_the_format_painter_paints_the_word_or_paragraph() {
+    use egui::{Event, Modifiers, PointerButton};
+    for (clicks, whole_paragraph) in [(2, false), (3, true)] {
+        let text = "Bold source then target words";
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("text.insert", json!({"text": text})).unwrap();
+        a.run("view.commentsPane", json!({"value": false})).unwrap();
+        a.run("select.text", json!({"text": "Bold"})).unwrap();
+        a.run("format.bold", json!({})).unwrap();
+        a.run("edit.formatPainter", json!({})).unwrap();
+        let brush = a.session.painter.clone();
+        // The caret is where the Shift clicks land, so they extend nothing.
+        a.session.set_selection(wordcraft_engine::Selection::caret(Pos::body(0, "Bold source then ".len() + 2)));
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        for _ in 0..6 {
+            h.app_frame();
+        }
+        let word_off = "Bold source then ".len() + 2;
+        let c = h.state_mut().session.layout().caret(&Pos::body(0, word_off)).expect("caret");
+        let at = page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).expect("on screen");
+        let shift = Modifiers::SHIFT;
+        h.event(Event::PointerMoved(at));
+        h.event(Event::ModifiersChanged(shift));
+        h.app_frame();
+        for click in 1..=clicks {
+            if click == clicks {
+                // The earlier clicks paint (and spend) the one-use brush; arm it again so only the
+                // click that completes the multi-click is under test.
+                h.state_mut().session.painter = brush.clone();
+                assert!(h.state().session.painter.is_some());
+            }
+            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: shift });
+            h.app_frame();
+            assert!(h.state().canvas.unit_drag.is_none(), "Shift starts no unit drag, click {click}");
+            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: shift });
+            h.app_frame();
+        }
+        h.event(Event::ModifiersChanged(Modifiers::NONE));
+        for _ in 0..3 {
+            h.app_frame();
+        }
+        let s = &h.state().session;
+        let para = s.doc.para_at(&Pos::body(0, 0)).expect("paragraph");
+        let bold = |off: usize| para.props_of_char(off).bold == Some(true);
+        assert!(bold("Bold source then t".len()), "{clicks} clicks: the clicked word is painted");
+        assert_eq!(bold("Bold source ".len()), whole_paragraph, "{clicks} clicks: other words are painted only with the paragraph");
+        assert!(s.painter.is_none(), "{clicks} clicks: the painter is used up");
+    }
+}
+
+/// #6290: in a footnote or an endnote, a double-click selects the word and a triple-click the
+/// paragraph, as in the body, whether the caret was in the note or in the body; it stays in the
+/// note instead of going back to the body.
+#[test]
+fn double_and_triple_click_select_in_a_note() {
+    use egui::{Event, PointerButton};
+    for command in ["references.footnote", "references.endnote"] {
+        for from_body in [false, true] {
+            let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+            a.run("text.insert", json!({"text": "Body text"})).unwrap();
+            a.run("view.commentsPane", json!({"value": false})).unwrap();
+            a.run(command, json!({"text": "Alpha bravo charlie"})).unwrap();
+            let note = a.session.sel.focus.story;
+            assert!(matches!(part_kind(&a, note), Some(PartKind::Footnote | PartKind::Endnote)), "{command}");
+            // A second paragraph in the note: the triple-click selects the first one only.
+            a.run("text.newParagraph", json!({})).unwrap();
+            a.run("text.insert", json!({"text": "Delta echo"})).unwrap();
+            if from_body {
+                a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 2));
+            }
+            let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 2200.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+                |ui, app: &mut WordApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                a,
+            );
+            for _ in 0..6 {
+                h.app_frame();
+            }
+            let clicks = |h: &mut egui_kittest::Harness<'_, WordApp>, at: Pos2, n: usize| {
+                h.event(Event::PointerMoved(at));
+                for _ in 0..n {
+                    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+                    h.app_frame();
+                    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+                    h.app_frame();
+                }
+                // Let the click time pass before the next clicks.
+                for _ in 0..40 {
+                    h.app_frame();
+                }
+            };
+            let start = Pos::new(note, wordcraft_doc::Path::top(0), 0);
+            let bravo = h.state().session.doc.para_at(&start).and_then(|p| p.text.find("bravo")).expect("the note's word") + 2;
+            let c = h.state_mut().session.layout().caret(&Pos { off: bravo, ..start.clone() }).expect("caret in the note");
+            let at = page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).expect("note on screen");
+            let case = format!("{command}, from the body: {from_body}");
+            clicks(&mut h, at, 2);
+            assert_eq!(h.state().session.sel.focus.story, note, "{case}: the double-click stays in the note");
+            assert_eq!(h.state().session.selected_text().trim_end(), "bravo", "{case}: the word is selected");
+            // The double-click left the caret in the note: the triple-click starts from the body
+            // again when the case says so.
+            if from_body {
+                h.state_mut().session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 2));
+            }
+            clicks(&mut h, at, 3);
+            assert_eq!(h.state().session.sel.focus.story, note, "{case}: the triple-click stays in the note");
+            let paragraph = h.state().session.selected_text();
+            assert!(
+                paragraph.contains("Alpha bravo charlie") && !paragraph.contains("Delta"),
+                "{case}: the first paragraph is selected: {paragraph:?}"
+            );
+            // With the caret in a footnote, a double-click on the page's blank space between the
+            // body text and the footnote (on no story's text) is the body's: the caret leaves
+            // the note, as it did before the note kept its double-clicks.
+            if command == "references.footnote" {
+                let end = h.state_mut().session.layout().caret(&Pos::body(0, "Body text".len())).expect("caret in the body");
+                let top = h.state_mut().session.layout().caret(&start).expect("caret in the note").top;
+                let y = (end.top + end.height + top) / 2.0;
+                assert!(top - (end.top + end.height) > 100.0, "the footnote stands well below the body text");
+                assert_eq!(h.state_mut().session.layout().story_at(end.page, end.x, y), None, "{case}: on no story's text");
+                let blank = page_to_screen(h.state_mut(), end.page, end.x, y).expect("blank space on screen");
+                clicks(&mut h, blank, 2);
+                assert_eq!(h.state().session.sel.focus.story, StoryRef::Body, "{case}: the double-click on blank body space leaves the note");
+            }
+        }
+    }
+}
+
+/// #9876: Tab in the page types a tab and leaves the keyboard on the page.
+#[test]
+fn tab_in_the_page_types_a_tab_and_keeps_the_focus() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    h.key_press(egui::Key::Tab);
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.focused(&ctx), "Tab leaves the keyboard on the page");
+    assert!(h.state().session.doc.plain_text(StoryRef::Body).ends_with('\t'), "Tab typed a tab");
+    h.key_press(egui::Key::F6);
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert!(!h.state().canvas.focused(&ctx), "F6 still takes the keyboard out of the page: Tab is no trap");
 }
 
 /// A typed character is laid out and painted in the frame that delivers the key, not the next
@@ -1303,9 +1539,9 @@ fn holding_command_over_a_link_shows_the_hand_cursor() {
 fn hiding_white_space_stacks_page_bands_and_keeps_hit_testing() {
     use egui::{Event, PointerButton};
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    // Page breaks inside one paragraph, as an opened file can have them; a typed one gets a paragraph of its own (#3403).
     for _ in 0..2 {
-        a.run("text.insert", json!({"text": "Page text"})).unwrap();
-        a.run("layout.break", json!({"kind": "page"})).unwrap();
+        a.run("text.insert", json!({"text": "Page text\u{000C}"})).unwrap();
     }
     a.run("text.insert", json!({"text": "Last page"})).unwrap();
     a.run("view.commentsPane", json!({"value": false})).unwrap();
@@ -2951,6 +3187,101 @@ fn clicking_inside_a_text_box_opens_shape_format_and_keeps_typing_in_the_box() {
 }
 
 #[test]
+fn shape_wrap_menu_marks_the_floating_text_box_at_the_caret() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use wordcraft_doc::para::{Wrap, WrapText};
+
+    let mut source = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Ordinary body text"));
+    source.run("caret.docEnd", &json!({})).unwrap();
+    source.run("insert.textBox", &json!({"text": "Inside the box", "width": 170, "height": 75})).unwrap();
+    source.run("arrange.position", &json!({"x": 185.0, "y": 45.0})).unwrap();
+    source.run("arrange.wrapText", &json!({"side": "left"})).unwrap();
+    let bytes = wordcraft_engine::io::save_bytes("floating.docx", &source.doc).unwrap();
+    let doc = wordcraft_engine::io::open_bytes("floating.docx", &bytes).unwrap();
+    let body = doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let (offset, story) = body
+        .objects_with_offsets()
+        .find_map(|(offset, object)| match object {
+            wordcraft_doc::InlineObject::Shape { story: Some(story), .. } => Some((offset, StoryRef::Part(*story))),
+            _ => None,
+        })
+        .expect("the imported floating text box");
+    let body_text = body.text.clone();
+    let anchor = Pos::body(0, offset);
+    let box_wrap = |h: &H| {
+        let object = h.state().session.doc.para_at(&anchor).unwrap().object_at(anchor.off).unwrap();
+        let (_, _, float) = object.frame().unwrap();
+        (float.wrap, float.wrap_text)
+    };
+
+    let app = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    steps(&mut h, 6);
+    assert_eq!(box_wrap(&h), (Wrap::Square, WrapText::Left));
+    let layout = h.state_mut().session.layout();
+    let caret = layout.caret(&Pos::new(story, wordcraft_doc::Path::top(0), 3)).expect("caret in the imported text box");
+    let rect = layout.find_object(caret.page, |o| o.text_box.is_some()).expect("laid-out text box").rect;
+    let inside = page_to_screen(h.state_mut(), caret.page, caret.x, caret.top + caret.height / 2.0).unwrap();
+    let border = page_to_screen(h.state_mut(), caret.page, rect.x + rect.w / 2.0, rect.y).unwrap();
+
+    let click = |h: &mut H, at| {
+        h.event(egui::Event::PointerMoved(at));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.app_frame();
+        }
+        steps(h, 3);
+    };
+    let open_wrap = |h: &mut H| {
+        h.query_by_role_and_label(Role::Button, "Wrap\nText").unwrap_or_else(|| h.get_by_role_and_label(Role::Button, "Wrap Text")).click();
+        steps(h, 3);
+    };
+    let marked = |h: &H, name: &str| h.get_by_role_and_label(Role::MenuItemRadio, name).accesskit_node().toggled() == Some(Toggled::True);
+
+    click(&mut h, border);
+    assert_eq!(wordcraft_engine::cmd::objects::selected(&h.state().session).unwrap().0, anchor);
+    h.get_by_role_and_label(Role::Tab, "Shape Format").click();
+    steps(&mut h, 3);
+    open_wrap(&mut h);
+    assert!(marked(&h, "Square"), "the ordinary object selection reports its wrap");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+
+    click(&mut h, inside);
+    assert_eq!(h.state().session.sel.focus.story, story);
+    assert!(h.state().session.sel.is_collapsed());
+    assert!(wordcraft_engine::cmd::objects::selected(&h.state().session).is_none());
+    open_wrap(&mut h);
+    assert!(marked(&h, "Square"), "the caret inside the box reports the box's wrap");
+    assert!(!marked(&h, "In Line with Text"));
+    h.get_by_role_and_label(Role::MenuItem, "Wrap Text Sides").hover();
+    steps(&mut h, 3);
+    assert!(marked(&h, "Left Only"));
+    assert!(!marked(&h, "Both Sides"));
+
+    h.get_by_role_and_label(Role::MenuItemRadio, "In Line with Text").click();
+    steps(&mut h, 3);
+    assert_eq!(box_wrap(&h).0, Wrap::Inline, "the ribbon command changes the same text box");
+    open_wrap(&mut h);
+    assert!(marked(&h, "In Line with Text"));
+    assert!(!marked(&h, "Square"));
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(box_wrap(&h), (Wrap::Square, WrapText::Left));
+    assert_eq!(h.state().session.doc.plain_text(story), "Inside the box");
+    assert_eq!(h.state().session.doc.para_at(&anchor).unwrap().text, body_text);
+}
+
+#[test]
 fn entering_a_text_box_beside_an_inline_picture_keeps_review_open() {
     use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
@@ -3810,4 +4141,187 @@ fn context_menu_spelling_suggestion_returns_focus_when_opened_unfocused() {
         "a character typed in the frame after the click lands in the document"
     );
     assert!(h.state().canvas.focused(&h.ctx), "canvas takes focus after applying a spelling suggestion even when opened unfocused");
+}
+
+/// Deliberately renamed and updated from pre-#7101
+/// `ibeam::tests::the_drawn_i_beam_takes_the_canvas_colour_off_the_page` (#7317, #7751): post-#7101,
+/// `PageTextTool::cursor` delegates painted I-beam colour and rasterisation to `craft`, and
+/// `craft::ui::runtime::cursor::current` exposes only `Option<Cursor>` (not the drawn colour).
+/// Deliberately expects `Cursor::System(CursorIcon::Default)` (arrow) off the page: on native
+/// Windows, hovering text on a dark page selects `PaintedCursor::IBeam`, while hovering off the
+/// page (in the gap between pages or outside the page edge, with Hide White Space off or on)
+/// falls back to the default arrow.
+#[test]
+fn i_beam_over_page_and_arrow_off_page() {
+    use craft::behavior::cursor::{Cursor, CursorIcon as BehaviorCursorIcon, PaintedCursor};
+    use craft::host::target::{Os, Runtime, ShellInfo};
+    use craft::ui::InstallSpec;
+    use std::sync::Arc;
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    app.run("text.insert", json!({"text": "Page one"})).unwrap();
+    app.run("layout.break", json!({"kind": "page"})).unwrap();
+    app.run("text.insert", json!({"text": "Page two"})).unwrap();
+    app.session.view.zoom = 0.4;
+    app.run("view.commentsPane", json!({"value": false})).unwrap();
+
+    let mut h = crate::test_harness::builder_with(move || {
+        InstallSpec::new(ShellInfo::default().os(Os::Windows).runtime(Runtime::Native), Arc::new(craft::ui::testing::windows::NoWindows))
+    })
+    .with_size(egui::vec2(500.0, 1000.0))
+    .with_step_dt(1.0 / 60.0)
+    .build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.app_frame();
+
+    let cursor_at = |h: &mut H, at: Pos2| -> Option<Cursor> {
+        h.event(egui::Event::PointerMoved(at));
+        h.app_frame();
+        craft::ui::runtime::cursor::current(&h.ctx)
+    };
+
+    // Native Windows selects the painted I-beam over the page and the default arrow off the page.
+    let shown = h.state().canvas.shown.pages.clone();
+    assert!(shown.len() > 1, "two pages shown");
+    let (p0, p1) = (&shown[0], &shown[1]);
+    assert!(p1.rect.min.y > p0.rect.max.y, "pages are stacked vertically with a gap between them");
+    assert_eq!(cursor_at(&mut h, p0.rect.center()), Some(Cursor::Painted(PaintedCursor::IBeam)), "on the dark page");
+
+    let gap = egui::pos2(p0.rect.center().x, (p0.rect.max.y + p1.rect.min.y) / 2.0);
+    assert!(!shown.iter().any(|p| p.rect.contains(gap)), "gap point lies outside every page rect");
+    assert_eq!(cursor_at(&mut h, gap), Some(Cursor::System(BehaviorCursorIcon::Default)), "between the pages");
+
+    let off_left = egui::pos2(p0.rect.min.x - 20.0, p0.rect.center().y);
+    assert_eq!(cursor_at(&mut h, off_left), Some(Cursor::System(BehaviorCursorIcon::Default)), "off the page edge");
+
+    // With Hide White Space on, page rects overlap across the cut margins (eliminating the
+    // inter-page rect gap, leaving only a thin seam between visible bands). Hovering page 1's
+    // text band or the hairline seam keeps the painted I-beam, while hovering off the page edge
+    // falls back to the default arrow.
+    assert!(h.state_mut().run("view.hideWhiteSpace", json!({"value": true})).is_ok());
+    h.app_frame();
+    let layout = h.state_mut().session.layout();
+    let shown = h.state().canvas.shown.pages.clone();
+    assert!(shown.len() > 1, "two pages shown with Hide White Space");
+    let (p0, p1) = (&shown[0], &shown[1]);
+    assert!(p1.rect.min.y < p0.rect.max.y, "Hide White Space collapses the inter-page rect gap");
+    let band0_bottom = p0.rect.min.y + p0.band.1;
+    let band1_top = p1.rect.min.y + p1.band.0;
+    assert!(band1_top > band0_bottom, "visible page bands meet across a hairline seam");
+    let seam = egui::pos2(p0.rect.center().x, (band0_bottom + band1_top) / 2.0);
+    assert!(p0.rect.contains(seam) && p1.rect.contains(seam), "seam lies inside overlapping page rects");
+    let body0 = layout.pages[0].body;
+    let on_body = p0.to_screen(craft::behavior::kurbo::Point::new(f64::from(body0.x + body0.w / 2.0), f64::from(body0.bottom() - 20.0)));
+    assert_eq!(cursor_at(&mut h, on_body), Some(Cursor::Painted(PaintedCursor::IBeam)), "on page 1's text area");
+    assert_eq!(cursor_at(&mut h, seam), Some(Cursor::Painted(PaintedCursor::IBeam)), "on the hairline seam between cut margins");
+    let off_page = egui::pos2(p0.rect.min.x - 20.0, p0.rect.center().y);
+    assert_eq!(cursor_at(&mut h, off_page), Some(Cursor::System(BehaviorCursorIcon::Default)), "off the page edge with Hide White Space");
+}
+
+#[test]
+fn text_cursor_by_shell_uses_painted_ibeam_only_on_native_windows() {
+    use craft::behavior::cursor::{Cursor, CursorIcon as BehaviorCursorIcon, PaintedCursor};
+    use craft::host::target::{Os, Runtime, ShellInfo};
+
+    assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Native)), Cursor::Painted(PaintedCursor::IBeam));
+    assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Linux).runtime(Runtime::Native)), Cursor::System(BehaviorCursorIcon::Text));
+    assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Web)), Cursor::System(BehaviorCursorIcon::Text));
+}
+
+/// #7802: on native Windows the system crosshair is a monochrome XOR cursor that turns white over a
+/// white page, so every Draw tool that draws or erases on the page shows a painted pointer there.
+#[test]
+fn draw_tools_show_a_painted_pointer_over_the_page_on_windows() {
+    use craft::behavior::cursor::Cursor;
+    use craft::host::target::{Os, Runtime, ShellInfo};
+    use craft::ui::InstallSpec;
+    use std::sync::Arc;
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Page one")), Default::default());
+    app.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = crate::test_harness::builder_with(move || {
+        InstallSpec::new(ShellInfo::default().os(Os::Windows).runtime(Runtime::Native), Arc::new(craft::ui::testing::windows::NoWindows))
+    })
+    .with_size(egui::vec2(800.0, 1000.0))
+    .with_step_dt(1.0 / 60.0)
+    .build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.app_frame();
+    let on_page = h.state().canvas.shown.pages[0].rect.center();
+
+    for tool in ["draw.pen", "draw.pencil", "draw.highlighter", "draw.eraser", "draw.lasso"] {
+        h.state_mut().run(tool, json!({})).unwrap();
+        h.app_frame();
+        h.event(egui::Event::PointerMoved(on_page));
+        h.app_frame();
+        let cursor = craft::ui::runtime::cursor::current(&h.ctx);
+        assert!(matches!(cursor, Some(Cursor::Painted(_))), "{tool} over the page shows {cursor:?}, not a painted pointer");
+    }
+}
+
+/// #1455 (web): a browser can deliver a quick click, or a short drag, in one frame after a slow
+/// frame. With the Format Painter armed, the press and the release arriving together still paint
+/// the target and use the painter up. (Press and release in separate frames are covered by
+/// `format_painter_single_click_formats_the_target_word_and_finishes` and
+/// `format_painter_double_click_drag_and_copy_paste_preserve_target_scope`.)
+#[test]
+fn format_painter_click_or_drag_delivered_in_one_frame_paints_the_target() {
+    use egui::{Event, PointerButton};
+    for drag in [false, true] {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("text.insert", json!({"text": "ORIGEM formatada e DESTINO comum"})).unwrap();
+        a.run("view.commentsPane", json!({"value": false})).unwrap();
+        a.run("select.text", json!({"text": "ORIGEM"})).unwrap();
+        a.run("format.bold", json!({})).unwrap();
+        a.run("edit.formatPainter", json!({})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        for _ in 0..6 {
+            h.app_frame();
+        }
+        let start = "ORIGEM formatada e ".len();
+        let c0 = h.state_mut().session.layout().caret(&Pos::body(0, start + 1)).expect("caret");
+        let at = page_to_screen(h.state_mut(), c0.page, c0.x, c0.top + c0.height / 2.0).expect("on screen");
+        let c1 = h.state_mut().session.layout().caret(&Pos::body(0, start + 6)).expect("caret");
+        let end = page_to_screen(h.state_mut(), c1.page, c1.x, c1.top + c1.height / 2.0).expect("on screen");
+        let (from, to) =
+            if drag { (page_to_screen(h.state_mut(), c0.page, c0.x - 8.0, c0.top + c0.height / 2.0).expect("on screen"), end) } else { (at, at) };
+        h.event(Event::PointerMoved(from));
+        h.app_frame();
+        // Press, (move,) release: all delivered in a single raw-input frame.
+        {
+            let events = &mut h.input_mut().events;
+            events.push(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+            if drag {
+                events.push(Event::PointerMoved(to));
+            }
+            events.push(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+        }
+        for _ in 0..4 {
+            h.app_frame();
+        }
+        let s = &h.state().session;
+        let para = s.doc.para_at(&Pos::body(0, 0)).expect("paragraph");
+        assert_eq!(para.props_of_char(start + 2).bold, Some(true), "drag={drag}: the target is painted");
+        assert_ne!(para.props_of_char(start - 2).bold, Some(true), "drag={drag}: text before the target is not painted");
+        assert!(s.painter.is_none(), "drag={drag}: the painter is used up");
+    }
 }

@@ -8,7 +8,9 @@ use craft::ui::list::ThumbAspect;
 use craft::ui::menu::MenuItem;
 use craft::ui::primitives::{ContentPainterCx, FacePaint};
 
-use super::common::{menu_button, object_readout_size, size_field, two_rows};
+use wordcraft_engine::cmd::objects::drawn_frame_size;
+
+use super::common::{menu_button, size_field, two_rows};
 use super::{WordApp, json};
 
 /// Chart Design and SmartArt Design › Size: the selected graphic's height and width in points. A
@@ -16,7 +18,7 @@ use super::{WordApp, json};
 fn graphic_size(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     row.group(RibbonGroup::new("size", tl!("Size").to_string(), IconId::new("size").into()), |ui| {
         let (w0, h0) = wordcraft_engine::cmd::objects::selected(&app.session)
-            .and_then(|(at, object)| object.frame().map(|frame| object_readout_size(&mut app.session, &at, frame)))
+            .and_then(|(at, object)| object.frame().map(|frame| drawn_frame_size(&mut app.session, &at, frame)))
             .unwrap_or_default();
         // Two rows of fields spread over the ribbon's height, as Home's Font and Paragraph (`two_rows`).
         two_rows(ui, |ui, at| {

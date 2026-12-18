@@ -250,7 +250,7 @@ fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft
         // Plain text goes through the formats importer: BOMs, unmarked UTF-16, Windows-1252.
         "txt" | "text" => wordcraft_formats::txt::import_on(bytes, page),
         "json" => {
-            let mut d = serde_json::from_slice::<Document>(bytes).map_err(|e| format!("{name}: {e}"))?;
+            let mut d = read_native(bytes).map_err(|e| format!("{name}: {e}"))?;
             d.normalize_runs();
             d
         }
@@ -261,6 +261,105 @@ fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft
     };
     opened(&mut doc);
     Ok((doc, false))
+}
+
+/// Nested JSON containers a native `.json` file may hold. serde_json's own limit (128) is below
+/// what a save can write: Word files open with tables 24 deep (six containers each) and
+/// equations 64 deep, so a save of one went past it and could not be reopened (#10209). Reading
+/// recurses once per level, and files open on the UI thread, whose stack is 1 MB on Windows and
+/// in the web build. The test build overflowed 1 MB at about 260 levels of nested tables, so the
+/// bound sits below that: above the roughly 150 levels of 24 nested tables, and short of what
+/// the smallest stack holds, so a deeper file is an error and not a crash.
+pub(crate) const NATIVE_MAX_DEPTH: usize = 192;
+
+#[derive(Default)]
+struct JsonDepth {
+    depth: usize,
+    deepest: usize,
+    in_str: bool,
+    escaped: bool,
+}
+impl JsonDepth {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.in_str {
+                match b {
+                    _ if self.escaped => self.escaped = false,
+                    b'\\' => self.escaped = true,
+                    b'"' => self.in_str = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_str = true,
+                b'[' | b'{' => {
+                    self.depth += 1;
+                    self.deepest = self.deepest.max(self.depth);
+                }
+                b']' | b'}' => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The deepest nesting of arrays and objects in `bytes`, read without recursion; strings skipped.
+pub(crate) fn json_depth(bytes: &[u8]) -> usize {
+    let mut scan = JsonDepth::default();
+    scan.feed(bytes);
+    scan.deepest
+}
+
+/// A native `.json` document, nested at most [`NATIVE_MAX_DEPTH`] deep.
+fn read_native(bytes: &[u8]) -> Result<Document, String> {
+    use serde::Deserialize;
+    if json_depth(bytes) > NATIVE_MAX_DEPTH {
+        return Err(format!("nested more than {NATIVE_MAX_DEPTH} levels deep"));
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    // The scan above bounds the depth serde_json would otherwise cap at 128.
+    de.disable_recursion_limit();
+    let doc = Document::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(doc)
+}
+
+/// Read JSON from `file` (at most `max_bytes` bytes) nested at most `max_depth` levels deep.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_json_file_bounded<T: serde::de::DeserializeOwned>(
+    file: &mut std::fs::File,
+    max_bytes: u64,
+    max_depth: usize,
+) -> Result<T, String> {
+    use std::io::{BufReader, Read, Seek};
+    let mut scan = JsonDepth::default();
+    let mut total = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    {
+        let mut limited = file.by_ref().take(max_bytes + 1);
+        loop {
+            let n = limited.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > max_bytes {
+                return Err(format!("file exceeds {max_bytes} bytes"));
+            }
+            scan.feed(&buf[..n]);
+        }
+    }
+    if scan.deepest > max_depth {
+        return Err(format!("nested more than {max_depth} levels deep"));
+    }
+    file.rewind().map_err(|e| e.to_string())?;
+    let mut de = serde_json::Deserializer::from_reader(BufReader::new(file.take(max_bytes + 1)));
+    // The scan above bounds the depth serde_json would otherwise cap at 128.
+    de.disable_recursion_limit();
+    let value = T::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(value)
 }
 
 /// Read a Word package (decrypted with `password` if it is encrypted), bringing in its
@@ -508,7 +607,6 @@ pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wor
 }
 
 /// Largest document file opened by path.
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_DOCUMENT: u64 = 2u64 << 30;
 
 /// The bytes of the document at `path`, read as `file.open` reads a path: inside the automation
@@ -688,7 +786,7 @@ fn read_bounded(file: std::fs::File, meta: &std::fs::Metadata, limit: u64) -> st
 
 /// Largest file [`read_file`] reads whole — the same 2 GB ceiling [`open_path_with`] gives a
 /// document.
-pub const MAX_READ_FILE: u64 = 2 << 30;
+pub const MAX_READ_FILE: u64 = MAX_DOCUMENT;
 
 /// The bytes of the file at `path`, for commands that take a path (pictures, mail-merge data).
 /// Every such read goes through here so the automation read root applies ([`crate::file_access`]).
@@ -901,15 +999,18 @@ impl FileStamp {
 }
 
 /// Why a save that may write only over an unchanged file ([`save_path_checked`]) wrote nothing.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct ChangedOnDisk(String);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Display for ChangedOnDisk {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} was changed or removed by another program after it was opened or saved here", self.0)
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl std::error::Error for ChangedOnDisk {}
 
 /// Write `bytes` to `path` as [`save_path_with`] does, and return the written file's stamp. With
@@ -968,6 +1069,38 @@ fn only_case_differs(source: &std::path::Path, destination: &std::path::Path) ->
     std::fs::read_dir(dir).is_ok_and(|entries| entries.filter_map(Result::ok).all(|entry| entry.file_name() != to))
 }
 
+/// The app's own file at `path` (the Normal template): `Ok(None)` when there is none, an error
+/// for anything but a regular file of at most `limit` bytes. Not for paths a command was given:
+/// those go through [`read_file`] and the automation read root.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_app_file(path: &std::path::Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(_) => {}
+    }
+    read_regular_file_within(path, limit).map(Some).ok_or_else(|| format!("{}: not a readable file of at most {limit} bytes", path.display()))
+}
+
+/// Replace the app's own file at `path` with `bytes`, making its folder first; the old file is
+/// replaced only once the new bytes are fully written.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_app_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    safe_save::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Delete the app's own file at `path`; a missing one is not an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn remove_app_file(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", path.display())),
+        _ => Ok(()),
+    }
+}
+
 /// Write `bytes` to the file at `path`, inside the automation write root when there is one.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
@@ -979,6 +1112,53 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
 #[cfg(target_arch = "wasm32")]
 pub fn write_file(path: &str, _bytes: &[u8]) -> Result<(), String> {
     Err(format!("{path}: files are saved through the browser on the web"))
+}
+
+/// What [`write_file_beside_open`] refuses with when `path` is an open document's file.
+pub const OPEN_DOCUMENT_FILE: &str = "that is an open document's file; choose another name";
+
+/// [`write_file`], refused when `path` is the file of an open document (`open`, their paths):
+/// that document would go on showing text its file no longer holds (#8823). The files are
+/// compared by the file system's identity for them, whatever the spelling, and whatever the
+/// automation roots allow reading. When the identity of a file that exists can't be read, the
+/// write is refused rather than risked. A path where no file exists yet replaces nothing.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_file_beside_open(path: &str, bytes: &[u8], open: &[std::path::PathBuf]) -> Result<(), String> {
+    crate::file_access::check_write(path)?;
+    if is_an_open_file(std::path::Path::new(path), open)? {
+        return Err(OPEN_DOCUMENT_FILE.into());
+    }
+    safe_save::write(std::path::Path::new(path), bytes).map_err(|e| format!("{path}: {e}"))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn write_file_beside_open(path: &str, bytes: &[u8], _open: &[std::path::PathBuf]) -> Result<(), String> {
+    write_file(path, bytes)
+}
+
+/// Whether `path` names one of the files `open`, by identity; an error when that can't be told.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_an_open_file(path: &std::path::Path, open: &[std::path::PathBuf]) -> Result<bool, String> {
+    use std::io::ErrorKind::NotFound;
+    let unknown = |p: &std::path::Path, e: std::io::Error| format!("{}: can't tell whether this is an open document's file: {e}", p.display());
+    if open.iter().any(|p| p == path) {
+        return Ok(true);
+    }
+    let wanted = match crate::file_access::file_identity(path) {
+        Ok(id) => id,
+        Err(e) if e.kind() == NotFound => return Ok(false),
+        Err(e) => return Err(unknown(path, e)),
+    };
+    for p in open {
+        match crate::file_access::file_identity(p) {
+            Ok(id) if id == wanted => return Ok(true),
+            Ok(_) => {}
+            // An open document whose file is gone can't be the file at `path`, which exists.
+            Err(e) if e.kind() == NotFound => {}
+            Err(e) => return Err(unknown(p, e)),
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -35,6 +35,11 @@ pub fn selected_member(s: &Session) -> Option<(Pos, usize, &InlineObject)> {
     Some((pos, m.index, &c.obj))
 }
 
+/// Refuse to replace the canvas while one of its members is picked on its own.
+pub(crate) fn check_member_replacement(s: &Session) -> Result<(), CmdError> {
+    if selected_member(s).is_some() { Err(CmdError::Disabled("a shape inside a drawing canvas is selected".into())) } else { Ok(()) }
+}
+
 /// The canvas member whose text box story the caret is in (when no inner object is selected):
 /// the canvas's position, the member's index and the member.
 pub fn text_box_member(s: &Session) -> Option<(Pos, usize, &InlineObject)> {
@@ -661,13 +666,24 @@ mod tests {
 
         // Commands that replace the selection (the whole canvas) are refused too.
         s.run("select.member", &json!({"index": 0})).unwrap();
+        let before_doc = s.doc.clone();
+        let before_sel = s.sel.clone();
+        let before_members = members(&canvas(&s));
+        let undo_depth = s.undo_depth();
+        for id in ["insert.pageBreak", "insert.blankPage"] {
+            assert!(matches!(s.run(id, &json!({})), Err(CmdError::Disabled(_))), "{id}");
+            assert_eq!(s.doc, before_doc, "{id}: the canvas document stays intact");
+            assert_eq!(s.sel, before_sel, "{id}: the canvas stays selected in text");
+            assert_eq!(members(&canvas(&s)), before_members, "{id}: member geometry stays intact");
+            assert_eq!(selected_member(&s).map(|(_, i, _)| i), Some(0), "{id}: the same member stays picked");
+            assert_eq!(s.undo_depth(), undo_depth, "{id}: refusal adds no undo step");
+        }
         for (id, v) in [
             ("insert.table", json!({"rows": 1, "cols": 1})),
             ("table.quick", json!({})),
             ("insert.equation", json!({})),
             ("insert.symbol", json!({"char": "§"})),
             ("insert.field", json!({"instr": "AUTHOR"})),
-            ("insert.pageBreak", json!({})),
         ] {
             assert!(s.run(id, &v).is_err(), "{id}");
             assert_eq!(members(&canvas(&s)).len(), 2, "{id}: the canvas and its members stay");
