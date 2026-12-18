@@ -133,15 +133,27 @@ pub fn specs() -> Vec<CommandSpec> {
             // A .dotm keeps its name (#2852); anything else becomes a .dotx.
             let path = if crate::cmd::user_templates::is_template_name(path) { path.to_string() } else { format!("{path}.dotx") };
             let written = std::path::Path::new(&path);
-            let stamp = crate::io::save_path_checked(written, &s.doc, None, &Default::default(), None).map_err(CmdError::Failed)?;
+            let warning = crate::cmd::file::radio_export_warning(&s.doc, &path, v).map_err(CmdError::Params)?;
+            if warning.is_some() {
+                crate::file_access::check_write(&path).map_err(CmdError::Params)?;
+                if s.path.as_deref().is_some_and(|open| crate::cmd::file::radio_copy_is_open_file(open, written)) {
+                    return Err(CmdError::Params("Export the radio choices to a separate file.".into()));
+                }
+            }
+            let opts = crate::io::ExportOptions { flatten_radio_controls: warning.is_some(), ..Default::default() };
+            let stamp = crate::io::save_path_checked(written, &s.doc, None, &opts, None).map_err(CmdError::Failed)?;
             // A template over the document's own file is the file now: what AutoSave checks against
             // (#9865), as for a copy saved there.
             if s.path.as_deref() == Some(written) {
                 s.disk_stamp = Some(stamp);
             }
-            Ok(json!({"path": path}))
+            let mut result = json!({"path": path});
+            if let Some(warning) = warning {
+                result["warning"] = json!(warning);
+            }
+            Ok(result)
         })
-        .params(r#"{"path": string}"#)
+        .params(r#"{"path": string, "copy"?: bool, "flattenRadioControls"?: bool (for documents with editable radio groups, both must be true to save a separate template with locked labels)}"#)
         .pure(),
         CommandSpec::new("file.autosave", "AutoSave", "Quick Access Toolbar", |s, v| {
             s.autosave = p::bool(v, "value").unwrap_or(!s.autosave);
