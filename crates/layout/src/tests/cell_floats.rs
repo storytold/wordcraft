@@ -771,7 +771,7 @@ fn the_border_opening_a_cell_at_a_page_top_stays_at_its_top_when_the_row_splits(
     let media = d.add_media(vec![0u8; 8], "png");
     let image = |y: f32, h: f32| Placed::Image {
         rect: Rect::new(10.0, y, 50.0, h),
-        media: media.clone(),
+        media: media.to_string(),
         crop: [0.0; 4],
         story: StoryRef::Body,
         path: Path::top(0),
@@ -955,4 +955,94 @@ fn the_border_closing_a_split_last_row_paints_on_the_page() {
     assert!(lowest <= bottom + 0.01, "the closing border at {line} paints down to {lowest}, past the page's text area at {bottom}");
     let text = l.pages[0].items.iter().filter_map(|it| if let Placed::Lines { y, .. } = it { Some(*y) } else { None }).fold(f32::MIN, f32::max);
     assert!(text < line, "the text stays above the border");
+}
+
+/// The pictures in each clip of `items` whose images show `media`: the clip's area and its images' areas.
+fn clips_showing(items: &[Placed], media: &str) -> Vec<(Rect, Vec<Rect>)> {
+    items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Clip { rect, items, .. } => {
+                let images: Vec<Rect> = items
+                    .iter()
+                    .filter_map(|i| if let Placed::Image { rect, media: m, .. } = i { (m.as_str() == media).then_some(*rect) } else { None })
+                    .collect();
+                (!images.is_empty()).then_some((*rect, images))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_canvas_over_a_cells_width_keeps_its_picture_where_the_row_is_cut_short() {
+    // A zero-margin cell 200 pt wide with background picture A, `lines` 20 pt lines and, in front of them, a drawing
+    // canvas 200 pt wide and `canvas` pt tall holding picture B: the canvas's clip has the cell's x and width. Where the
+    // part of the row left on a page ends above the canvas's bottom, only the cell's background is laid out again.
+    use crate::table::{CellBackground, CellPart, MergeEdges, RowLayout, kept_to_page, split_row};
+    use wordcraft_doc::props::{CellPicture, LineSpacing, PictureRepeat};
+    let mut d = Document::from_text("");
+    let a = d.add_media(vec![1u8; 8], "png");
+    let b = d.add_media(vec![2u8; 8], "png");
+    // The lines, laid out on a page tall enough for all of them.
+    let mut text = Document::from_text("");
+    text.last_section.page_h = 3000.0;
+    text.body = (0..50)
+        .map(|i| {
+            let mut p = Paragraph::with_text(&format!("line {i}"), Default::default());
+            p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+            p.props.space_before = Some(0.0);
+            p.props.space_after = Some(0.0);
+            wordcraft_doc::para_block(p)
+        })
+        .collect();
+    let laid = lay(&text);
+    let lines: Vec<Placed> = laid.pages[0].items.iter().filter(|it| matches!(it, Placed::Lines { .. })).cloned().collect();
+    let first = lines.iter().find_map(|it| if let Placed::Lines { y, .. } = it { Some(*y) } else { None }).expect("lines");
+    let image = |media: &str, rect: Rect| Placed::Image {
+        rect,
+        media: media.to_string(),
+        crop: [0.0; 4],
+        story: StoryRef::Body,
+        path: Path::top(0),
+        off: usize::MAX,
+        spin: Default::default(),
+        fx: Default::default(),
+    };
+    let row = |height: f32, count: usize, canvas: f32| {
+        let area = Rect::new(0.0, 0.0, 200.0, height);
+        let mut items = vec![Placed::Clip { rect: area, spin: Default::default(), items: vec![image(&a, area)] }];
+        items.extend(lines.iter().take(count).map(|it| {
+            let mut it = it.clone();
+            it.translate(0.0, -first);
+            it
+        }));
+        let at = Rect::new(0.0, 0.0, 200.0, canvas);
+        items.push(Placed::Clip { rect: at, spin: Default::default(), items: vec![image(&b, at)] });
+        let content = 1..items.len();
+        items.push(Placed::Cell { rect: area, covered: false, table: Path::top(0), row: 0, cell: 0, story: StoryRef::Body, clip: false });
+        let picture = CellPicture { media: a.clone(), size: [30.0, 20.0], repeat: PictureRepeat::Stretch, align: [0.0; 2] };
+        RowLayout {
+            edge: 0.0,
+            height,
+            bottom: 0.0,
+            cells: vec![CellPart { top: 0.0, items: 0..items.len(), content, end: Some(count as f32 * 20.0), align: None }],
+            items,
+            merge: MergeEdges { pictures: vec![CellBackground::new(0.0, 200.0, picture)], ..Default::default() },
+        }
+    };
+    // Split at 648 pt: the part keeps 32 lines and ends under the last, at 640 pt; the 648 pt canvas stays with it.
+    let (part, _) = split_row(&row(1000.0, 50, 648.0), 648.0).expect("splits");
+    assert!((part.height - 640.0).abs() < 0.01, "{}", part.height);
+    assert_eq!(clips_showing(&part.items, &b), vec![(Rect::new(0.0, 0.0, 200.0, 648.0), vec![Rect::new(0.0, 0.0, 200.0, 648.0)])], "the canvas");
+    let area = Rect::new(0.0, 0.0, 200.0, 640.0);
+    assert_eq!(clips_showing(&part.items, &a), vec![(area, vec![area])], "the cell's background, laid out in the part");
+    // A row of at least 700 pt with 30 lines, cut to a 648 pt page: the canvas runs to the row's bottom.
+    let mut least = row(700.0, 30, 700.0);
+    least.merge.least = 700.0;
+    let kept = kept_to_page(&least, 648.0).expect("cut to the page");
+    let canvas = Rect::new(0.0, 0.0, 200.0, 700.0);
+    assert_eq!(clips_showing(&kept.items, &b), vec![(canvas, vec![canvas])], "the canvas");
+    let area = Rect::new(0.0, 0.0, 200.0, 648.0);
+    assert_eq!(clips_showing(&kept.items, &a), vec![(area, vec![area])], "the cell's background, laid out in the part");
 }

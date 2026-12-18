@@ -79,6 +79,12 @@ impl CellBackground {
         all.extend(picture.map(|p| CellBackground { x, w, in_merge, picture: p.clone() }));
     }
 
+    /// The background `picture` of a cell at `x`, `w` wide, in a row's items.
+    #[cfg(test)]
+    pub(crate) fn new(x: f32, w: f32, picture: wordcraft_doc::props::CellPicture) -> Self {
+        Self { x, w, in_merge: false, picture }
+    }
+
     /// The background of the cell `area` covers, as a clip in a row's items (`in_merge` false) or a merge's.
     fn of<'a>(all: &'a [CellBackground], area: &Rect, in_merge: bool) -> Option<&'a CellBackground> {
         all.iter().find(|b| b.in_merge == in_merge && (b.x - area.x).abs() < 0.01 && (b.w - area.w).abs() < 0.01)
@@ -1937,16 +1943,29 @@ fn rest_height(row: &RowLayout, cut: f32, ends: &[Option<f32>], moved: &[f32], s
     need.clamp(4.0, if merged { full } else { full.max(least) })
 }
 
+/// The indices in `row`'s items of its cells' background pictures: a clip over a cell's area among the cell's own
+/// items, outside its content ([`CellPart::content`]).
+fn background_clips(row: &RowLayout) -> Vec<usize> {
+    let areas: Vec<Rect> =
+        row.items.iter().filter_map(|it| if let Placed::Cell { rect, covered: false, .. } = it { Some(*rect) } else { None }).collect();
+    row.cells
+        .iter()
+        .flat_map(|c| c.items.clone().filter(|i| !c.content.contains(i)))
+        .filter(|&i| matches!(row.items.get(i), Some(Placed::Clip { rect, .. }) if areas.contains(rect)))
+        .collect()
+}
+
 /// Moves what ends at `from` in a row's `items` (its cells, shading and borders) up to `to`. A cell's background
-/// picture is laid out again in what is left of the cell from its picture in `pictures`, as LibreOffice Writer draws
-/// the part of a cell on a page.
-fn end_at(items: &mut [Placed], from: f32, to: f32, pictures: &[CellBackground]) {
+/// picture, the clip at each of `backgrounds` in `items`, is laid out again in what is left of the cell from its
+/// picture in `pictures`, as LibreOffice Writer draws the part of a cell on a page. Any other clip (a drawing canvas
+/// in the cell's content) is the cell's content and keeps its area and what it holds.
+fn end_at(items: &mut [Placed], from: f32, to: f32, pictures: &[CellBackground], backgrounds: &[usize]) {
     let to = to.min(from);
     let ends = |y: f32| (y - from).abs() < 0.01;
-    for it in items {
+    for (i, it) in items.iter_mut().enumerate() {
         match it {
             // Laid out again where the part ends at `from` too.
-            Placed::Clip { rect, items: images, .. } if ends(rect.bottom()) => {
+            Placed::Clip { rect, items: images, .. } if backgrounds.contains(&i) && ends(rect.bottom()) => {
                 rect.h = (to - rect.y).max(0.0);
                 let source =
                     images.iter().find_map(|p| if let Placed::Image { story, path, .. } = p { Some((*story, path.0.clone())) } else { None });
@@ -1984,7 +2003,7 @@ pub(crate) fn kept_to_page(row: &RowLayout, room: f32) -> Option<RowLayout> {
         return None;
     }
     let mut items = row.items.clone();
-    end_at(&mut items, row.height, to, &row.merge.pictures);
+    end_at(&mut items, row.height, to, &row.merge.pictures, &background_clips(row));
     Some(RowLayout {
         height: to,
         items,
@@ -2210,6 +2229,8 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     let rest = (row.height - height).max(0.0);
     let geo_shift = |bottom: f32, shift: f32| if bottom >= row.height - 0.01 { rest } else { shift };
     let (mut a, mut b) = (Vec::new(), Vec::new());
+    // The cells' background pictures in `a`, told from a clip in a cell's content over the same area.
+    let mut backgrounds = Vec::new();
     let mut parts = Vec::with_capacity(cells.len());
     for ((((c, items), splits), &shift), end) in row.cells.iter().zip(&cells).zip(&splits).zip(&shifts).zip(&ends) {
         let start = b.len();
@@ -2222,7 +2243,10 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 && background(it)
             {
                 let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
-                a.extend(above.map(|rect| Placed::Clip { rect, spin: *spin, items: pictures.clone() }));
+                if let Some(rect) = above {
+                    backgrounds.push(a.len());
+                    a.push(Placed::Clip { rect, spin: *spin, items: pictures.clone() });
+                }
                 b.extend(below.map(|r| {
                     let mut pictures = pictures.clone();
                     for p in &mut pictures {
@@ -2329,7 +2353,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
         parts.push(CellPart { top: c.top, items: start..b.len(), content, end: end.map(|e| e - shift), align: None });
     }
     // What ran to the cut ends with the part.
-    end_at(&mut a, cut, part, &row.merge.pictures);
+    end_at(&mut a, cut, part, &row.merge.pictures, &backgrounds);
     // The part left on the page is placed and never split again.
     Some((
         RowLayout {
