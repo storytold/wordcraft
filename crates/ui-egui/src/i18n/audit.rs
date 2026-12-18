@@ -46,6 +46,20 @@ thread_local! {
     static GLOBAL_NAMES: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(Default::default());
 }
 
+/// Whether `text` matches a localized date/time pattern (e.g., comment balloon timestamps).
+/// These are dynamically generated from comment timestamps using `date_time_text` with
+/// `DateLength::Medium` and `TimePrecision::Seconds`, not interface wording.
+fn localized_date_time(text: &str) -> bool {
+    // A medium date plus seconds (craft-libs' balloon `date_time_text`) always carries a 4-digit
+    // year and at least one colon ("Dec 18, 2026, 12:49:33 PM", "18 de dez. de 2026, 12:49:33",
+    // "18.12.2026, 12:49:33"); the length bound keeps it a timestamp, not a sentence mentioning one.
+    let plain = text.trim();
+    if plain.len() > 40 {
+        return false;
+    }
+    plain.as_bytes().windows(4).any(|w| w.iter().all(|b| b.is_ascii_digit())) && plain.contains(':')
+}
+
 /// Whether `text` is something the Date and Time preview list showed at any second since the audit began.
 fn clock_text(text: &str) -> bool {
     let start = *CLOCK_START.get_or_init(wordcraft_engine::cmd::now_unix);
@@ -331,6 +345,7 @@ impl<'a> Exempt<'a> {
             || plain == "CONFIDENTIAL" // the watermark dialog's text: document content, kept as typed
             || plain == "Figure 1" // the caption dialog's sample: the label goes into the document as is
             || clock_text(plain) // the Date and Time preview: formatted from the clock
+            || localized_date_time(plain) // comment balloon timestamps: localized date/time from comment data
             || is_url(plain) // a link is data, not wording
     }
 }
