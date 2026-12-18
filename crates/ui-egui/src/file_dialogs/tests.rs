@@ -9,6 +9,12 @@ use wordcraft_engine::Session;
 
 const UNSAVED: &str = "My unsaved novel chapter";
 
+#[test]
+fn browser_pdf_copy_name_skips_active_parked_and_numbered_name_collisions() {
+    assert_eq!(available_pdf_name("Report", ["Report.docx".into(), "Report (1).pdf".into(), "Report (2).PDF".into()]), "Report (3).pdf");
+    assert_eq!(available_pdf_name("Report", ["Other.docx".into()]), "Report.pdf");
+}
+
 /// Original Word 97 compound file: one compressed text piece, built from MS-DOC's FIB/Clx.
 fn legacy_word_bytes() -> Vec<u8> {
     use std::io::{Cursor, Write};

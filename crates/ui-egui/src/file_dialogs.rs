@@ -27,6 +27,24 @@ pub const PICTURES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif
 const DOCUMENTS: &[&str] =
     &["docx", "docm", "dotx", "dotm", "doc", "dot", "odt", "ott", "fodt", "rtf", "txt", "md", "html", "htm", "mht", "mhtml", "tex", "json", "xml"];
 
+/// Whether `name` is already the basename of any open document, including parked documents.
+pub(super) fn open_document_name_exists(session: &wordcraft_engine::Session, name: &str) -> bool {
+    session.documents().iter().filter_map(|doc| doc.path.as_deref()).filter_map(std::path::Path::file_name)
+        .filter_map(std::ffi::OsStr::to_str).any(|open| open.eq_ignore_ascii_case(name))
+}
+
+/// Choose a non-conflicting download name without touching the host filesystem.
+fn available_pdf_name(stem: &str, names: impl IntoIterator<Item = String>) -> String {
+    let used: std::collections::HashSet<String> = names.into_iter().map(|n| n.to_lowercase()).collect();
+    let first = format!("{stem}.pdf");
+    if !used.contains(&first.to_lowercase()) { return first; }
+    (1u32..).map(|n| format!("{stem} ({n}).pdf")).find(|name| !used.contains(&name.to_lowercase())).unwrap()
+}
+
+fn open_document_names(session: &wordcraft_engine::Session) -> impl Iterator<Item = String> + '_ {
+    session.documents().into_iter().filter_map(|doc| doc.path).filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+}
+
 /// The file types Open offers, as (label, extensions; `*` is any file): pictures for Insert/Change
 /// Picture, recipient lists for Select Recipients › Use an Existing List…, documents otherwise.
 pub fn open_filters(purpose: &str) -> &'static [(&'static str, &'static [&'static str])] {
@@ -249,11 +267,7 @@ impl WordApp {
         // Keep this in the user's gesture so the host can start the download immediately.
         if self.browser_saves() && matches!(after, AfterPick::PrintPdf { .. }) {
             let stem = self.title_stem();
-            let mut name = format!("{stem}.pdf");
-            let opened = self.session.path.as_deref().and_then(std::path::Path::file_name).and_then(std::ffi::OsStr::to_str);
-            if opened.is_some_and(|opened| opened.eq_ignore_ascii_case(&name)) {
-                name = format!("{stem} (1).pdf");
-            }
+            let name = available_pdf_name(&stem, open_document_names(&self.session));
             return Asked::Done(self.finish_pick(after, Some(name)));
         }
         #[cfg(not(target_arch = "wasm32"))]
