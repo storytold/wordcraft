@@ -532,18 +532,20 @@ fn remember_dismissal(app: &mut WordApp, dismissal: crate::prefs::ProofingPackDi
     app.packs_rt.missing = None;
 }
 
-/// Clear only the matching offer acknowledgement when an explicit app command retries a pack or
-/// list operation. The engine still decides whether that command is authorized and can proceed.
-pub(crate) fn before_explicit_retry(app: &mut WordApp, id: &str, params: &serde_json::Value) {
-    let locale = match id {
+/// Identify the exact offer scope for an explicit app command that may retry a pack or list
+/// operation. The acknowledgement is cleared only after the engine accepts the command.
+pub(crate) fn explicit_retry_locale(id: &str, params: &serde_json::Value) -> Option<String> {
+    match id {
         "proof.installPack" => params.get("locale").and_then(serde_json::Value::as_str).and_then(|raw| packs::parse_locale(raw).ok()),
         "proof.packs" if params.get("refresh").and_then(serde_json::Value::as_bool) == Some(true) => Some(String::new()),
         _ => None,
-    };
-    if let Some(locale) = locale {
-        forget_error_acknowledgement(app, &locale);
-        app.packs_rt.errors.remove(&locale);
     }
+}
+
+/// Clear the matching offer acknowledgement after an explicit retry was accepted or completed.
+pub(crate) fn complete_explicit_retry(app: &mut WordApp, locale: &str) {
+    forget_error_acknowledgement(app, locale);
+    app.packs_rt.errors.remove(locale);
 }
 
 fn exact_pack_dismissed(app: &WordApp, locale: &str) -> bool {
@@ -2143,7 +2145,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_app_retry_clears_only_its_acknowledgement_before_a_same_text_failure() {
+    fn explicit_app_retry_clears_only_its_acknowledgement_after_acceptance() {
         let _guard = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         struct Reset;
         impl Drop for Reset {
@@ -2154,43 +2156,53 @@ mod tests {
         }
         let _reset = Reset;
         packs::set_background(None);
-        let inner = FixedBackend::sample();
-        inner.network.store(true, Ordering::Relaxed);
-        let backend = std::sync::Arc::new(Hostile { inner, message: "repeat failure".into() });
+        let backend = std::sync::Arc::new(FixedBackend::sample());
+        backend.network.store(true, Ordering::Relaxed);
         packs::set_backend(Some(backend as std::sync::Arc<dyn Backend>));
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
-        packs::start_install("nl").unwrap_err();
-        let old_pack_failure = super::offer_error_of(&app, "nl").unwrap();
+        let old_pack_failure = "repeat failure".to_string();
+        app.packs_rt.errors.insert("nl".into(), old_pack_failure.clone());
         app.packs_rt.acknowledged_errors.insert(("nl".into(), old_pack_failure.clone()));
         app.packs_rt.acknowledged_errors.insert(("fr".into(), "unrelated failure".into()));
         assert_eq!(super::offer_error_of(&app, "nl"), None);
-        let _ = app.execute("proof.installPack", json!({"locale":"NL"}));
+        assert!(app.execute("proof.installPack", json!({"locale":"NL"})).is_ok());
         assert!(!app.packs_rt.acknowledged_errors.contains(&("nl".into(), old_pack_failure.clone())));
         assert!(app.packs_rt.acknowledged_errors.contains(&("fr".into(), "unrelated failure".into())));
-        assert!(!app.packs_rt.errors.contains_key("nl"), "the retry cannot leave a stale window error masking its result");
-        assert_eq!(super::offer_error_of(&app, "nl").as_deref(), Some(old_pack_failure.as_str()), "an identical new failure remains visible");
+        assert!(!app.packs_rt.errors.contains_key("nl"), "an accepted retry clears the stale window error");
+        app.packs_rt.errors.insert("nl".into(), old_pack_failure.clone());
+        assert_eq!(super::offer_error_of(&app, "nl").as_deref(), Some(old_pack_failure.as_str()), "a later identical failure remains visible");
 
-        packs::start_refresh().unwrap_err();
         app.packs_rt.asked = true;
-        let old_catalog_failure = super::offer_error_of(&app, "").unwrap();
+        let old_catalog_failure = "catalog failure".to_string();
+        app.packs_rt.errors.insert("".into(), old_catalog_failure.clone());
         app.packs_rt.acknowledged_errors.insert(("".into(), old_catalog_failure.clone()));
         assert_eq!(super::unlisted_offer_error(&app), None);
-        assert!(app.execute("proof.packs", json!({"refresh":true})).is_err());
+        assert!(app.execute("proof.packs", json!({"refresh":true})).is_ok());
         assert!(!app.packs_rt.acknowledged_errors.contains(&("".into(), old_catalog_failure.clone())));
         assert!(app.packs_rt.acknowledged_errors.contains(&("fr".into(), "unrelated failure".into())));
-        assert_eq!(
-            super::unlisted_offer_error(&app).as_deref(),
-            Some(old_catalog_failure.as_str()),
-            "the same explicit retry error is visible again"
-        );
+        assert!(!app.packs_rt.errors.contains_key(""), "an accepted refresh clears the stale window error");
+        app.packs_rt.errors.insert("".into(), old_catalog_failure.clone());
+        assert_eq!(super::unlisted_offer_error(&app).as_deref(), Some(old_catalog_failure.as_str()), "a later identical failure is visible again");
         super::reset_dismissals(&mut app);
         assert!(app.packs_rt.acknowledged_errors.is_empty(), "Language Options reset clears scoped acknowledgements too");
 
-        let recovered = FixedBackend::sample();
-        recovered.network.store(true, Ordering::Relaxed);
-        packs::set_backend(Some(std::sync::Arc::new(recovered) as std::sync::Arc<dyn Backend>));
-        packs::start_install("nl").unwrap();
-        packs::start_refresh().unwrap();
+        let refused = FixedBackend::sample();
+        refused.network.store(false, Ordering::Relaxed);
+        packs::set_backend(Some(std::sync::Arc::new(refused) as std::sync::Arc<dyn Backend>));
+        app.packs_rt.errors.insert("".into(), "old catalog failure".into());
+        app.packs_rt.acknowledged_errors.insert(("".into(), "old catalog failure".into()));
+        assert!(app.execute("proof.packs", json!({"refresh":true})).is_err());
+        assert!(
+            app.packs_rt.acknowledged_errors.contains(&("".into(), "old catalog failure".into())),
+            "a refused refresh retains its acknowledgement"
+        );
+        assert_eq!(
+            app.packs_rt.errors.get("").map(String::as_str),
+            Some("old catalog failure"),
+            "a refused refresh retains the window-owned diagnostic"
+        );
+        assert_eq!(super::error_of(&app, "").as_deref(), Some("old catalog failure"), "Language Options still shows the original diagnostic");
+
         assert!(packs::error("nl").is_none() && packs::error("").is_none(), "cleanup process-wide failures for other tests");
 
         let mut refused = FixedBackend::sample();
