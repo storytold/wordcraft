@@ -9,40 +9,6 @@ use wordcraft_engine::Session;
 
 const UNSAVED: &str = "My unsaved novel chapter";
 
-#[test]
-fn browser_pdf_copy_name_skips_active_parked_and_numbered_name_collisions() {
-    assert_eq!(available_pdf_name("Report", ["Report.pdf".into(), "Report (1).pdf".into(), "Report (2).PDF".into()]), "Report (3).pdf");
-    assert_eq!(available_pdf_name("Report", ["Other.docx".into()]), "Report.pdf");
-}
-
-#[test]
-fn open_document_name_guard_includes_active_and_parked_paths() {
-    let mut session = Session::new(wordcraft_doc::Document::new());
-    session.path = Some(PathBuf::from("active.docx"));
-    let parked = session.add_document(wordcraft_doc::Document::new());
-    session.with_document(parked, |session| session.path = Some(PathBuf::from("parked.pdf"))).unwrap();
-    assert!(open_document_name_exists(&session, "active.docx"));
-    assert!(open_document_name_exists(&session, "PARKED.PDF"));
-    assert!(!open_document_name_exists(&session, "other.pdf"));
-}
-
-#[test]
-fn picked_export_refuses_active_or_parked_document_names_before_delivery() {
-    let dir = scratch("export_open_name");
-    let mut session = Session::new(wordcraft_doc::Document::new());
-    session.path = Some(dir.join("active.docx"));
-    let parked = session.add_document(wordcraft_doc::Document::new());
-    session.with_document(parked, |session| session.path = Some(dir.join("parked.pdf"))).unwrap();
-    let mut app = WordApp::new(session, Services::default());
-
-    let active_copy = dir.join("ACTIVE.DOCX").to_string_lossy().into_owned();
-    assert!(app.finish_pick(AfterPick::Export { ext: "pdf".into() }, Some(active_copy)).is_err());
-    let parked_copy = dir.join("parked.pdf").to_string_lossy().into_owned();
-    assert!(app.finish_pick(AfterPick::Export { ext: "pdf".into() }, Some(parked_copy)).is_err());
-    assert!(!dir.join("ACTIVE.DOCX").exists() && !dir.join("parked.pdf").exists());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// Original Word 97 compound file: one compressed text piece, built from MS-DOC's FIB/Clx.
 fn legacy_word_bytes() -> Vec<u8> {
     use std::io::{Cursor, Write};

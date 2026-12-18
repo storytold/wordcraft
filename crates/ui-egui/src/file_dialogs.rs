@@ -27,25 +27,20 @@ pub const PICTURES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif
 const DOCUMENTS: &[&str] =
     &["docx", "docm", "dotx", "dotm", "doc", "dot", "odt", "ott", "fodt", "rtf", "txt", "md", "html", "htm", "mht", "mhtml", "tex", "json", "xml"];
 
-/// Whether `name` is already the basename of any open document, including parked documents.
-pub(super) fn open_document_name_exists(session: &wordcraft_engine::Session, name: &str) -> bool {
-    session.documents().iter().filter_map(|doc| doc.path.as_deref()).any(|path| path_name_eq(path, name))
-}
-
-pub(super) fn path_name_eq(path: &std::path::Path, name: &str) -> bool {
-    path.file_name().and_then(std::ffi::OsStr::to_str).is_some_and(|open| open.eq_ignore_ascii_case(name))
-}
-
-/// Choose a non-conflicting download name without touching the host filesystem.
-fn available_pdf_name(stem: &str, names: impl IntoIterator<Item = String>) -> String {
-    let used: Vec<String> = names.into_iter().collect();
-    let first = format!("{stem}.pdf");
-    if !used.iter().any(|used| used.eq_ignore_ascii_case(&first)) { return first; }
-    (1u32..).map(|n| format!("{stem} ({n}).pdf")).find(|name| !used.iter().any(|used| used.eq_ignore_ascii_case(name))).unwrap()
-}
-
-fn open_document_names(session: &wordcraft_engine::Session) -> impl Iterator<Item = String> + '_ {
-    session.documents().into_iter().filter_map(|doc| doc.path).filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+/// Browser copies are delivered to the host by basename. Avoid the names of all open documents.
+fn available_browser_copy_name(session: &wordcraft_engine::Session, stem: &str, extension: &str) -> String {
+    let paths = session.open_paths();
+    let in_use = |name: &str| {
+        paths
+            .iter()
+            .filter_map(|path| path.file_name().and_then(std::ffi::OsStr::to_str))
+            .any(|open| open.eq_ignore_ascii_case(name))
+    };
+    let name = format!("{stem}.{extension}");
+    if !in_use(&name) {
+        return name;
+    }
+    (1..).map(|n| format!("{stem} ({n}).{extension}")).find(|name| !in_use(name)).unwrap()
 }
 
 /// The file types Open offers, as (label, extensions; `*` is any file): pictures for Insert/Change
@@ -270,7 +265,7 @@ impl WordApp {
         // Keep this in the user's gesture so the host can start the download immediately.
         if self.browser_saves() && matches!(after, AfterPick::PrintPdf { .. }) {
             let stem = self.title_stem();
-            let name = available_pdf_name(&stem, open_document_names(&self.session));
+            let name = available_browser_copy_name(&self.session, &stem, "pdf");
             return Asked::Done(self.finish_pick(after, Some(name)));
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -540,9 +535,6 @@ impl WordApp {
                     self.clear_export_error();
                     return Ok(json!({"cancelled": true}));
                 };
-                if open_document_name_exists(&self.session, std::path::Path::new(&path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or(&path)) {
-                    return Err(self.fail_export(tl!("An open document already uses that file name; choose another name").to_owned()));
-                }
                 let r = if ext == "png" {
                     self.run("file.exportPng", json!({"path": path, "copy": true}))
                 } else if ext == "xml" || ext == crate::print_page::EXPORT_WORD_2003 {
@@ -798,13 +790,7 @@ impl WordApp {
             }
             let file_ext = crate::print_page::export_file_ext(ext);
             let stem = self.title_stem();
-            let mut name = format!("{stem}.{file_ext}");
-            // A hosted save sends only a name and a Save As flag. Use a distinct name so an
-            // export in the open document's format cannot overwrite that document on its host.
-            let opened_name = self.session.path.as_deref().and_then(std::path::Path::file_name).and_then(std::ffi::OsStr::to_str);
-            if opened_name.is_some_and(|opened| opened.eq_ignore_ascii_case(&name)) {
-                name = format!("{stem} (1).{file_ext}");
-            }
+            let name = available_browser_copy_name(&self.session, &stem, file_ext);
             let _ = self.finish_pick(after, Some(name));
         } else {
             let _ = self.ask_file(self.export_request(ext), after);

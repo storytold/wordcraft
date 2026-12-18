@@ -1132,6 +1132,30 @@ fn web_print_pdf_delivers_selected_sheets_once_without_saving_the_document() {
     assert!(!app.export_error.is_empty());
 }
 
+#[test]
+fn browser_print_and_export_avoid_open_document_names() {
+    let files = Arc::new(ScriptedFiles::new().in_browser().saving_suggested());
+    let mut app = app_with_files(&files);
+    app.session.path = Some("Report.docx".into());
+    app.run("text.insert", json!({"text": "Print and export as separate copies"})).unwrap();
+    for name in ["Report.pdf", "report (1).PDF"] {
+        let parked = app.session.add_document(wordcraft_doc::Document::new());
+        app.session.with_document(parked, |session| session.path = Some(name.into())).unwrap();
+    }
+
+    app.print_pdf_dialog();
+    app.settle_saves();
+    app.export_dialog("pdf");
+
+    let requests = files.requests();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert_eq!(request.file_name.as_deref(), Some("Report (2).pdf"));
+        assert!(!request.save_as);
+    }
+    assert_eq!(app.session.path.as_deref(), Some(std::path::Path::new("Report.docx")));
+}
+
 /// Browser Print PDF includes pending Markdown Source edits without changing file association.
 #[test]
 fn web_print_pdf_applies_pending_markdown_source_before_rendering() {
