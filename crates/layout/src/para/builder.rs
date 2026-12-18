@@ -75,12 +75,12 @@ impl MetricRun {
 
 /// Warn about the family that required a substitution, using its primary face, not the
 /// character fallback for a glyph the primary does not cover.
-fn metric_notice(font: &str, lookup: &str, resolved: word::Resolved, missing: bool) -> MetricNotice {
+fn metric_notice(db: &wordcraft_fonts::FontDb, font: &str, lookup: &str, resolved: word::Resolved, missing: bool) -> MetricNotice {
     if !missing {
         return None;
     }
     let core = if font.contains(';') {
-        let choice = if font == lookup { resolved } else { word::resolve(font, false, false) };
+        let choice = if font == lookup { resolved } else { word::resolve_in(db, font, false, false) };
         choice.substituted_core
     } else {
         word::core_metric_font(font)
@@ -471,7 +471,7 @@ impl<'a> Builder<'a> {
             let family = lookup_script_family_in(self.db, self.env.doc, &r.font);
             let resolved = wordcraft_fonts::word::resolve_in(self.db, family, r.bold, r.italic);
             let missing = resolved.substituted || !family.eq_ignore_ascii_case(&r.font);
-            (resolved.face, missing, metric_notice(&r.font, family, resolved, missing))
+            (resolved.face, missing, metric_notice(self.db, &r.font, family, resolved, missing))
         });
         let primary_cs = resolved_cs.map(|(face, _, _)| face);
         // Chinese, Japanese and Korean characters use the run's East Asian font (`w:eastAsiaTheme`
@@ -482,7 +482,7 @@ impl<'a> Builder<'a> {
                 let family = lookup_script_family_in(self.db, self.env.doc, f);
                 let resolved = wordcraft_fonts::word::resolve_in(self.db, family, rc.bold, rc.italic);
                 let missing = resolved.substituted || !family.eq_ignore_ascii_case(f);
-                (f, resolved, missing, metric_notice(f, family, resolved, missing))
+                (f, resolved, missing, metric_notice(self.db, f, family, resolved, missing))
             });
         let primary_ea = wanted_ea.filter(|(_, r, _, _)| !r.substituted).map(|(_, r, _, _)| r.face);
         // The levels by byte of `text`, from `lbase` on.
@@ -534,7 +534,7 @@ impl<'a> Builder<'a> {
             names_east_asian: wanted_ea.is_some(),
         };
         let metric = MetricRun {
-            latin: metric_notice(&rc.font, family, resolved, requested_missing),
+            latin: metric_notice(self.db, &rc.font, family, resolved, requested_missing),
             complex: resolved_cs.and_then(|(_, _, notice)| notice),
             east_asian: wanted_ea.and_then(|(_, _, _, notice)| notice),
             names_east_asian: wanted_ea.is_some(),

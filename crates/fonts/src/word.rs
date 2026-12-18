@@ -642,8 +642,11 @@ fn family_list_key(family: &str) -> (u64, usize) {
     (h.finish(), family.len())
 }
 
-/// Whether `cand` is an installed family in `db`, using the memoised family set and bounded
-/// direct catalog probes so long fallback lists do not rescan the font catalog for every candidate.
+/// Whether `cand` is an installed family in `db`. For the global database (`local_families` is
+/// `None`) it uses the shared memoised family set and memoised, bounded direct catalog probes, so
+/// long fallback lists do not rescan the font catalog for every candidate. For a private database
+/// it checks `local_families`, `db`'s own cached family set, and loaded faces, then makes bounded
+/// direct probes that it does not memoise, and never touches the shared cache.
 fn candidate_has_family(db: &FontDb, local_families: Option<&std::collections::HashSet<String>>, cand: &str, direct_probes: &mut usize) -> bool {
     let cand = cand.trim();
     if cand.is_empty() || cand.len() > FAMILY_KEY_MAX {
@@ -736,9 +739,8 @@ fn resolve_family(db: &FontDb, family: &str) -> FamilyResolution {
         }
     }
 
-    let local_families =
-        (!use_cache).then(|| db.families().into_iter().map(|f| f.to_ascii_lowercase()).collect::<std::collections::HashSet<String>>());
-    let result = resolve_fallback_list(db, family, |candidate, probes| candidate_has_family(db, local_families.as_ref(), candidate, probes));
+    let local_families = (!use_cache).then(|| db.family_set());
+    let result = resolve_fallback_list(db, family, |candidate, probes| candidate_has_family(db, local_families.as_deref(), candidate, probes));
     remember_list_resolution(db, generation, list_key, family, result)
 }
 
