@@ -3750,6 +3750,40 @@ fn cleanup_languages_preserves_marker_only_props_and_refuses_untracked_default_c
 }
 
 #[test]
+fn cleanup_languages_cleans_glossary_and_note_separator_stories_or_refuses_them_atomically_when_tracked() {
+    use wordcraft_doc::{Block, BuildingBlock, CharProps, NoteSeparators, Paragraph};
+    let de = || CharProps { lang: Some("de-DE".into()), ..Default::default() };
+    let blocks = || vec![Arc::new(Block::Para(Paragraph::with_text("Special", de())))];
+    let mut s = Session::new(Document::from_text("Body"));
+    s.doc.glossary.push(BuildingBlock { name: "Quick Part".into(), blocks: blocks(), ..Default::default() });
+    s.doc.footnote_separators =
+        NoteSeparators { separator: Some(blocks()), continuation_separator: Some(blocks()), continuation_notice: Some(blocks()) };
+    s.doc.endnote_separators =
+        NoteSeparators { separator: Some(blocks()), continuation_separator: Some(blocks()), continuation_notice: Some(blocks()) };
+
+    let out = s.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":[]})).unwrap();
+    assert_eq!(out["changedRuns"], 7, "glossary and six note-separator stories");
+    let language = |blocks: &wordcraft_doc::Blocks| blocks[0].as_para().unwrap().runs[0].props.lang.as_deref();
+    assert_eq!(language(&s.doc.glossary[0].blocks), Some("en-US"));
+    for separators in [&s.doc.footnote_separators, &s.doc.endnote_separators] {
+        for blocks in [&separators.separator, &separators.continuation_separator, &separators.continuation_notice].into_iter().flatten() {
+            assert_eq!(language(blocks), Some("en-US"));
+        }
+    }
+
+    let mut tracked = Session::new(Document::from_text("Body"));
+    tracked.doc.glossary.push(BuildingBlock { name: "Quick Part".into(), blocks: blocks(), ..Default::default() });
+    tracked.doc.footnote_separators.separator = Some(blocks());
+    tracked.doc.settings.track_changes = true;
+    tracked.prefs.markup.track_formatting = true;
+    let permitted = tracked.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":["de-DE"]}));
+    assert!(permitted.is_ok(), "tracked cleanup may proceed when special-story tags are all retained");
+    let before = tracked.doc.clone();
+    assert!(tracked.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":[]})).is_err());
+    assert!(tracked.doc == before, "off-story refusal must happen before any body or special-story mutation");
+}
+
+#[test]
 fn language_scope_document_no_proof_and_pending() {
     let mut s = multi_story_doc();
     s.run("review.language", &json!({"noProof": true, "scope": "document"})).unwrap();
