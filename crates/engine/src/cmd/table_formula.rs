@@ -40,13 +40,22 @@ pub fn evaluate_with(
     c: usize,
     formula: &str,
 ) -> Result<f64, CmdError> {
-    evaluate_with_bookmarks(t, doc, default_lang, r, c, formula, &FormulaBookmarks::default())
+    evaluate_with_bookmarks(t, doc, Langs { default: default_lang, operand: None }, r, c, formula, &FormulaBookmarks::default())
+}
+
+/// The languages numbers are read in: `operand` is the language every operand is read in, ahead of
+/// the cells' own (see [`picture_operand_lang`]); `None` reads each cell in its own language, or
+/// else in `default`.
+#[derive(Clone, Copy)]
+struct Langs<'a> {
+    default: Option<&'a str>,
+    operand: Option<&'a str>,
 }
 
 fn evaluate_with_bookmarks(
     t: &Table,
     doc: Option<&Document>,
-    default_lang: Option<&str>,
+    langs: Langs,
     r: usize,
     c: usize,
     formula: &str,
@@ -62,7 +71,7 @@ fn evaluate_with_bookmarks(
     if parser.pos != parser.toks.len() {
         return Err(syntax("unexpected text after the formula".into()));
     }
-    let here = Here { t, doc, default_lang, r, c, g: t.grid_col(r, c), visits: std::cell::Cell::new(0), bookmarks };
+    let here = Here { t, doc, langs, r, c, g: t.grid_col(r, c), visits: std::cell::Cell::new(0), bookmarks };
     match eval(&expr, &here)? {
         Val::Num(x) => finite(x),
         Val::List(_) => Err(syntax("a range or ABOVE/LEFT/RIGHT/BELOW needs a function, such as SUM".into())),
@@ -102,8 +111,10 @@ pub(crate) fn evaluate_field_with_bookmarks(
     bookmarks: &FormulaBookmarks,
 ) -> Result<String, CmdError> {
     let (formula, switch) = split_switch(instr);
-    let value = evaluate_with_bookmarks(t, doc, default_lang, r, c, formula, bookmarks)?;
-    let text = match switch.and_then(picture_of) {
+    let picture = switch.and_then(picture_of);
+    let operand_lang = picture.as_deref().and_then(picture_operand_lang);
+    let value = evaluate_with_bookmarks(t, doc, Langs { default: default_lang, operand: operand_lang }, r, c, formula, bookmarks)?;
+    let text = match picture {
         Some(picture) => format_picture(value, &picture),
         None => {
             let out_lang = doc
@@ -191,11 +202,64 @@ fn picture_of(switch: &str) -> Option<String> {
     (!picture.is_empty()).then_some(picture)
 }
 
+/// The characters a picture's number is made of.
+const NUMBER: [char; 5] = ['#', '0', 'x', ',', '.'];
+
+/// Where the number starts in a picture section's `items` and how many items it spans (its core:
+/// the unquoted run of `#0x,.`), or `None` when the section has no number.
+fn number_span(items: &[(char, bool)]) -> Option<(usize, usize)> {
+    let unquoted = |i: usize, set: &[char]| matches!(items.get(i), Some(&(c, false)) if set.contains(&c));
+    // An `x` is a placeholder beside the number's other items or on its own (`x`, `$x`), and a
+    // letter in a word such as `Tax`.
+    let beside_number = |i: usize| unquoted(i + 1, &NUMBER) || i.checked_sub(1).is_some_and(|j| unquoted(j, &NUMBER));
+    let letter = |i: usize| matches!(items.get(i), Some(&(c, false)) if c.is_alphabetic());
+    let in_word = |i: usize| letter(i + 1) || i.checked_sub(1).is_some_and(letter);
+    let placeholder = |i: usize| unquoted(i, &['#', '0']) || (unquoted(i, &['x']) && (beside_number(i) || !in_word(i)));
+    // A `.` starts the number only when no letter comes right before it: the period in `Rs.#,##0.00`
+    // or `No.0` ends the text.
+    let after_letter = |i: usize| i.checked_sub(1).and_then(|j| items.get(j)).is_some_and(|&(c, _)| c.is_alphabetic());
+    let starts = |i: usize| placeholder(i) || (unquoted(i, &['.']) && !after_letter(i) && placeholder(i + 1));
+    let start = (0..items.len()).find(|&i| starts(i))?;
+    let len = items.iter().skip(start).take_while(|&&(c, quoted)| !quoted && NUMBER.contains(&c)).count();
+    Some((start, len))
+}
+
+/// The decimal separator a picture states unambiguously, from the core of its first section:
+/// with both `,` and `.` the last of them is the decimal separator (`#.##0,00` is `,`,
+/// `#,##0.00` is `.`); with only `,` it is the decimal separator unless exactly three
+/// placeholders follow the last one (`0,00` and `#,#` are decimal, `#,##0` is grouping). A
+/// picture with only `.`, with no separator, or with no number is ambiguous: `None`.
+fn picture_decimal(picture: &str) -> Option<char> {
+    let sections = split_unquoted(picture, ';');
+    let items = picture_items(sections.first().copied().unwrap_or_default());
+    let (start, len) = number_span(&items)?;
+    let core: String = items.iter().skip(start).take(len).map(|&(c, _)| c).collect();
+    match (core.rfind(','), core.rfind('.')) {
+        (Some(comma), Some(point)) => Some(if comma > point { ',' } else { '.' }),
+        (Some(comma), None) => {
+            let after = &core[comma + 1..];
+            (!(after.chars().count() == 3 && after.chars().all(|c| matches!(c, '#' | '0' | 'x')))).then_some(',')
+        }
+        _ => None,
+    }
+}
+
+/// The language operands are read in when a picture states its decimal separator (see
+/// [`picture_decimal`]): the picture's separators win over the cell's proofing language, as in
+/// Word. `de` reads `,` as the decimal separator and `.` as grouping, `en` the other way round.
+/// `None` for an ambiguous picture, which leaves each cell to its own language.
+fn picture_operand_lang(picture: &str) -> Option<&'static str> {
+    picture_decimal(picture).map(|d| if d == ',' { "de" } else { "en" })
+}
+
 /// The text of `value` under a numeric picture, as Word's `\#` pictures read (ECMA-376 Part 1,
 /// §17.16.4.2): `0` is a digit that always shows, `#` one that shows when it has a value, `x` (beside
 /// the number's other items, or not part of a word) one that drops the digits on its left, or in
 /// the decimals one the result is rounded at, `,` groups thousands, `.` marks the decimals, `%`
-/// multiplies by 100, text in single quotes shows without them, and anything else shows as it is. Sections split by `;` give the positive, negative
+/// multiplies by 100, text in single quotes shows without them, and anything else shows as it is.
+/// A picture whose number states its decimal separator as a comma (`#.##0,00`, `0,00`; see
+/// [`picture_decimal`]) swaps the two roles in the number only: `.` groups and `,` marks the
+/// decimals, so `1234.5` under `#.##0,00` is `1.234,50`. Sections split by `;` give the positive, negative
 /// and zero forms. In the first section a `-` before the number shows a minus for a negative result
 /// and a space otherwise, and a `+` a plus, a minus, or a space for zero; without either, a negative
 /// result there takes a `-` in front.
@@ -210,23 +274,16 @@ pub fn format_picture(value: f64, picture: &str) -> String {
         (section_at(0), value.abs(), true)
     };
     let items = picture_items(section);
-    const NUMBER: [char; 5] = ['#', '0', 'x', ',', '.'];
-    let unquoted = |i: usize, set: &[char]| matches!(items.get(i), Some(&(c, false)) if set.contains(&c));
-    // An `x` is a placeholder beside the number's other items or on its own (`x`, `$x`), and a
-    // letter in a word such as `Tax`.
-    let beside_number = |i: usize| unquoted(i + 1, &NUMBER) || i.checked_sub(1).is_some_and(|j| unquoted(j, &NUMBER));
-    let letter = |i: usize| matches!(items.get(i), Some(&(c, false)) if c.is_alphabetic());
-    let in_word = |i: usize| letter(i + 1) || i.checked_sub(1).is_some_and(letter);
-    let placeholder = |i: usize| unquoted(i, &['#', '0']) || (unquoted(i, &['x']) && (beside_number(i) || !in_word(i)));
-    // A `.` starts the number only when no letter comes right before it: the period in `Rs.#,##0.00`
-    // or `No.0` ends the text.
-    let after_letter = |i: usize| i.checked_sub(1).and_then(|j| items.get(j)).is_some_and(|&(c, _)| c.is_alphabetic());
-    let starts = |i: usize| placeholder(i) || (unquoted(i, &['.']) && !after_letter(i) && placeholder(i + 1));
-    let Some(start) = (0..items.len()).find(|&i| starts(i)) else { return items.iter().map(|&(c, _)| c).collect() };
-    let len = items.iter().skip(start).take_while(|&&(c, quoted)| !quoted && NUMBER.contains(&c)).count();
+    let Some((start, len)) = number_span(&items) else { return items.iter().map(|&(c, _)| c).collect() };
     let (prefix, rest) = items.split_at(start);
     let (core, suffix) = rest.split_at(len.min(rest.len()));
-    let core: String = core.iter().map(|&(c, _)| c).collect();
+    let mut core: String = core.iter().map(|&(c, _)| c).collect();
+    // A comma-decimal picture reads as the ECMA one with `,` and `.` swapped in its number only;
+    // the body built below is swapped back.
+    let comma_decimal = picture_decimal(picture) == Some(',');
+    if comma_decimal {
+        core = swap_separators(&core);
+    }
     let x = if items.iter().any(|&(c, quoted)| c == '%' && !quoted) { x * 100.0 } else { x };
     let (int_pic, frac_pic) = match core.split_once('.') {
         Some((int_pic, frac_pic)) => (int_pic, Some(frac_pic)),
@@ -291,7 +348,7 @@ pub fn format_picture(value: f64, picture: &str) -> String {
     if negative && !signed {
         out.insert(0, '-');
     }
-    out.push_str(&body);
+    out.push_str(&if comma_decimal { swap_separators(&body) } else { body });
     out.extend(suffix.iter().map(|&(c, _)| c));
     out
 }
@@ -325,6 +382,17 @@ fn picture_items(section: &str) -> Vec<(char, bool)> {
             } else {
                 Some((c, quoted))
             }
+        })
+        .collect()
+}
+
+/// `text` with each `,` as `.` and each `.` as `,`.
+fn swap_separators(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            ',' => '.',
+            '.' => ',',
+            c => c,
         })
         .collect()
 }
@@ -729,7 +797,7 @@ fn bookmark_operand_lang(doc: &Document, para: &wordcraft_doc::Paragraph) -> Opt
 struct Here<'a> {
     t: &'a Table,
     doc: Option<&'a wordcraft_doc::Document>,
-    default_lang: Option<&'a str>,
+    langs: Langs<'a>,
     r: usize,
     c: usize,
     g: usize,
@@ -747,10 +815,13 @@ impl Here<'_> {
     }
 
     fn cell_lang(&self, c: &Cell) -> Option<String> {
+        if let Some(lang) = self.langs.operand {
+            return Some(lang.to_string());
+        }
         let para_lang = self.doc.and_then(|doc| {
             c.blocks.iter().filter_map(|b| b.as_para()).find(|p| !p.plain_text().trim().is_empty()).and_then(|p| super::para_lang(doc, p))
         });
-        para_lang.or_else(|| self.default_lang.map(str::to_string))
+        para_lang.or_else(|| self.langs.default.map(str::to_string))
     }
 
     fn cell_number(&self, c: &Cell) -> Option<f64> {
@@ -783,7 +854,8 @@ impl Here<'_> {
         let to = Pos::new(StoryRef::Body, path.clone(), end);
         let marked = doc.copy_range(&from, &to);
         let lang = marked.blocks.first().and_then(wordcraft_doc::Block::as_para).and_then(|p| bookmark_operand_lang(doc, p));
-        parse_number(&marked.plain_text(), lang.as_deref().or(self.default_lang))
+        let lang = self.langs.operand.or(lang.as_deref()).or(self.langs.default);
+        parse_number(&marked.plain_text(), lang)
     }
 
     /// The number in the cell covering grid column `g` of row `r`, counted against the budget.
@@ -1477,6 +1549,36 @@ mod tests {
         assert_eq!(format_picture(0.0, "0.00;-;zero"), "zero");
         assert_eq!(format_picture(7.0, "000"), "007");
         assert_eq!(format_picture(-0.001, "0.00"), "0.00", "a rounded zero has no sign");
+    }
+
+    #[test]
+    fn a_comma_decimal_picture_swaps_the_separators_in_its_number_only() {
+        assert_eq!(format_picture(190.0, "#.##0,00"), "190,00");
+        assert_eq!(format_picture(998.0, "#.##0,00"), "998,00");
+        assert_eq!(format_picture(1234.5, "#.##0,00"), "1.234,50");
+        assert_eq!(format_picture(-1234567.891, "#.##0,00"), "-1.234.567,89");
+        assert_eq!(format_picture(3.5, "0,00"), "3,50");
+        assert_eq!(format_picture(1234.5, "0,00"), "1234,50");
+        assert_eq!(format_picture(1234.5, "'Rs.' #.##0,00 'a,b.'"), "Rs. 1.234,50 a,b.");
+        assert_eq!(format_picture(1234.5, "No. #.##0,00"), "No. 1.234,50");
+        // ECMA pictures are unchanged.
+        assert_eq!(format_picture(1234.5, "#,##0"), "1,235");
+        assert_eq!(format_picture(1234.5, "#,##0.00"), "1,234.50");
+        assert_eq!(format_picture(1234.5, "0.00"), "1234.50");
+        assert_eq!(format_picture(1234.5, "Rs.#,##0.00"), "Rs.1,234.50");
+    }
+
+    #[test]
+    fn a_picture_states_its_decimal_separator_only_when_unambiguous() {
+        assert_eq!(picture_decimal("#.##0,00"), Some(','));
+        assert_eq!(picture_decimal("#,##0.00"), Some('.'));
+        assert_eq!(picture_decimal("0,00"), Some(','));
+        assert_eq!(picture_decimal("#,#"), Some(','));
+        assert_eq!(picture_decimal("'Rs.' #.##0,00"), Some(','));
+        assert_eq!(picture_decimal("#,##0"), None);
+        assert_eq!(picture_decimal("0.00"), None);
+        assert_eq!(picture_decimal("0"), None);
+        assert_eq!(picture_decimal("'1,5'"), None);
     }
 
     /// ECMA-376 Part 1 §17.16.4.2 and its examples.
