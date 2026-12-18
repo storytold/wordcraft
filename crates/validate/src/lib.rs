@@ -11468,6 +11468,20 @@ mod entity_spelling_8183_tests {
     }
 
     #[test]
+    fn case1_foreign_entity_namespace_comment_element_keeps_dangling_parent_warning() {
+        // A non-skipped `q:commentEx` whose namespace is provably foreign (`urn:other` + entity) cannot be a
+        // commentEx definition, so it must not make the set incomplete and hide the genuine dangling parent.
+        let ext = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY x "y">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000009"/><q:commentEx xmlns:q="urn:other&x;"/></w15:commentsEx>"#
+        );
+        let report = doc_check(&commentex_package(&ext, None));
+        assert!(
+            report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("00000009")),
+            "foreign entity-spelled namespace must not withhold a proven dangling parent: {report:?}"
+        );
+    }
+
+    #[test]
     fn case2_cell_literal_and_empty_controls() {
         // Control 1: literal <w:p/> passes cleanly.
         let literal_pass = doc_check(&table_cell_package("", "<w:p/>"));

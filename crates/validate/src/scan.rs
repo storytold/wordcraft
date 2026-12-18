@@ -474,7 +474,12 @@ pub(crate) struct PartScan {
     pub skipped_alt_comment_ids: bool,
     /// All XML events and story facts were examined; absence joins may use this part.
     pub facts_complete: bool,
-    /// XML events completed independently of individual fact/reference allocation caps.
+    /// XML events completed independently of individual fact/reference allocation caps, and no content
+    /// general entity reference was left unexamined: a content reference whose replacement text may
+    /// deliver markup, or any content reference under an unresolvable DOCTYPE subset (the entity could
+    /// deliver anything), makes this `false`. That invalidates every story-fact category of the part
+    /// and leaves its field state unknown, so absence-based findings that rely on the part (for
+    /// example extra `w:fldChar` ends, pairing and join absences) are withheld.
     pub syntax_complete: bool,
 }
 
@@ -1145,6 +1150,10 @@ enum TargetUri {
 }
 
 impl TargetUri {
+    fn from_ns(ns: &str) -> Option<Self> {
+        [Self::Mc, Self::W15, Self::W16Cid, Self::W14].into_iter().find(|t| t.as_str() == ns)
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Self::Mc => NS_MC,
@@ -6166,8 +6175,19 @@ fn aux_open_with<'a>(
     if alt.open(is_alt, empty) {
         return Some(AuxOpen::Skip(id));
     }
-    let watched_local = guard.watch.iter().any(|&(_, local)| local == id.local);
-    guard.unresolved |= id.unknown.is_some() && watched_local;
+    // An element of unresolved namespace with a watched local name may be a definition. With a bounded MC
+    // scope (the comment parsers), a binding provably foreign to every watched namespace of that local name
+    // cannot be one, exactly as for a skipped element.
+    if id.unknown.is_some() {
+        let watch = guard.watch;
+        guard.unresolved |= watch.iter().filter(|&&(_, local)| local == id.local).any(|&(ns, _)| match mc.as_mut() {
+            Some((scope, decls)) => match TargetUri::from_ns(ns) {
+                Some(target) => scope.elem_could_be(&id, target, decls),
+                None => true,
+            },
+            None => true,
+        });
+    }
     let attrs = attrs_of(e)?;
     // The identifier of a `w:` definition is a join input: one this parse cannot read (an unresolved prefix, or a
     // value spelled through an entity) is an unknown definition, never an absent one. Extension parsers (`w15`,
@@ -7240,6 +7260,29 @@ mod tests {
         let report2 = acc2.finish();
         let f = report2.findings.iter().find(|f| f.rule == "FLD-UNBALANCED").expect("earlier extra end survives");
         assert!(f.message.contains("1 w:fldChar end(s)"), "unexpected count: {f:?}");
+    }
+
+    #[test]
+    fn content_reference_under_unresolvable_subset_withholds_later_extra_field_end() {
+        let doc = |subset: &str, reference: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [{subset}]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>{reference}<w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#
+            )
+        };
+        // Control: the same stray end with no unexamined reference is a proven FLD-UNBALANCED.
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let control = scan_part("word/document.xml", &doc("", ""), PartRole::Main, &mut acc);
+        assert!(control.syntax_complete);
+        assert!(acc.finish().findings.iter().any(|f| f.rule == "FLD-UNBALANCED"));
+
+        // A content reference whose subset cannot be resolved could deliver the matching begin.
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let unresolved = doc(r#"<!ENTITY % pe "<!ENTITY para '<w:p/>'>">%pe;"#, "&para;");
+        let scan = scan_part("word/document.xml", &unresolved, PartRole::Main, &mut acc);
+        assert!(!scan.syntax_complete);
+        let report = acc.finish();
+        assert!(!report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "{report:?}");
+        assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
     }
 
     #[test]
