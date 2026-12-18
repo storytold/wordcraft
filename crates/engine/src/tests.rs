@@ -2622,6 +2622,48 @@ fn paste_merge_keeps_emphasis_on_note_marks_and_generated_fields() {
 }
 
 #[test]
+fn paste_merge_keeps_emphasis_on_document_property_fields() {
+    // #11451: with no stored result, TITLE, AUTHOR and FILENAME show the document's title,
+    // author and file name, so a run made only of one keeps the emphasis that text shows.
+    let both = json!({"bold": true, "italic": true});
+    let complex_italic = json!({"bold": true, "boldCs": false, "italic": false, "italicCs": true});
+    for (label, instr, title, props, expected) in [
+        ("FILENAME", "FILENAME", "", both.clone(), (true, true)),
+        ("TITLE", "TITLE", "Report", both.clone(), (true, true)),
+        ("AUTHOR", "AUTHOR", "", both.clone(), (true, true)),
+        ("TITLE with no title", "TITLE", "", both.clone(), (false, false)),
+        ("Arabic TITLE", "TITLE", "عنوان", complex_italic, (false, true)),
+    ] {
+        let mut doc = wordcraft_doc::Document::from_text("Source \nTarget Z");
+        doc.core.title = title.into();
+        doc.core.creator = if label == "AUTHOR" { "Ada".into() } else { String::new() };
+        let mut s = Session::new(doc);
+        let start = "Source ".len();
+        let field = wordcraft_doc::InlineObject::Field {
+            instr: instr.into(),
+            result: String::new(),
+            locked: true,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        s.doc.insert_object(&Pos::body(0, start), field, &wordcraft_doc::CharProps::default()).unwrap();
+        let end = start + wordcraft_doc::para::OBJ.len_utf8();
+        let selection = json!({"anchor": Pos::body(0, start), "focus": Pos::body(0, end)});
+        run(&mut s, "select.range", selection.clone());
+        run(&mut s, "format.set", json!({"props": props}));
+        run(&mut s, "select.range", selection);
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.pasteMerge", json!({}));
+
+        let target = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+        let pasted = target.props_of_char("Target Z".len());
+        assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), expected, "{label}");
+    }
+}
+
+#[test]
 fn paste_merge_uses_the_copied_documents_paragraph_style() {
     use wordcraft_doc::styles::{Style, StyleKind};
     use wordcraft_doc::{CharProps, Document, Path};
