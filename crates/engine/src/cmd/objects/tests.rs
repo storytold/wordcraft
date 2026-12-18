@@ -3308,3 +3308,41 @@ fn column_paste_of_copied_linked_box_preserves_chain() {
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]]);
 }
+
+/// Typing over a column-selected linked box that triggers AutoFormat repairs the link before
+/// AutoFormat captures its intermediate undo snapshot.
+#[test]
+fn column_autoformat_typing_repairs_intermediate_undo_link() {
+    let obj = wordcraft_doc::para::OBJ.len_utf8();
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("caret.set", &json!({"pos": Pos::body(0, obj)})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "*"})).unwrap();
+    let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+
+    let start = Pos::body(1, 1);
+    let end = Pos::body(1, 1 + obj);
+    let sel = crate::Selection { anchor: start.clone(), focus: end.clone() };
+    s.sel = sel.clone();
+    s.column = Some(crate::ColumnBlock { sel, anchor_x: 0.0, focus_x: 1.0, segments: vec![(start, end)], cells: None });
+    s.run("text.insert", &json!({"text": " "})).unwrap();
+    assert!(!s.doc.parts.contains_key(&b));
+    assert!(s.doc.parts[&a].body.next.is_none());
+
+    // First undo reverts the AutoFormat bullet conversion to the typed "* " state, which must
+    // also have A's link cleared (not pointing at removed follower B).
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.doc.parts[&a].body.next.is_none(), "intermediate AutoFormat undo snapshot kept stale link to B");
+    assert!(s.doc.text_box_chains().is_empty(), "intermediate AutoFormat undo snapshot kept stale chain");
+    let mut pruned = s.doc.clone();
+    pruned.prune_text_boxes();
+    assert!(!pruned.parts.contains_key(&b), "intermediate AutoFormat undo snapshot retained removed follower B after pruning");
+
+    // Second undo restores the original A -> B chain.
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+}

@@ -199,11 +199,18 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column" => run(s, v),
         // Pasting formatting (the format painter) leaves the text alone.
         _ if mutates && (id.starts_with("text.") || (id.starts_with("edit.paste") && id != "edit.pasteFormat")) => {
+            let is_paste = id.starts_with("edit.paste");
             // A paste that replaces a block of words keeps what is around them, as it does for
             // an ordinary selection (#6931): the text is gone once deleted, so decide first.
-            let replaces_word = id.starts_with("edit.paste") && super::paste::block_starts_with_word(s, &segs);
-            let before = super::anchored_text_boxes_before_delete(s);
-            delete(s, &segs)?;
+            let replaces_word = is_paste && super::paste::block_starts_with_word(s, &segs);
+            let before = if is_paste {
+                let before = super::anchored_text_boxes_before_delete(s);
+                delete(s, &segs)?;
+                before
+            } else {
+                delete_and_repair(s, &segs)?;
+                None
+            };
             let adjusts = s.prefs.paste_adjusts_spacing;
             s.prefs.paste_adjusts_spacing = adjusts && !replaces_word;
             let r = run(s, v);
