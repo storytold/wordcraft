@@ -267,7 +267,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
         collections: "field.bytes*1,field.entries*1";
-        scope: "original prolog of every XML and relationships part, independent of profile; measured-adverse grading is gated on part establishment (consumption-scoped per #9197: Word refuses a DOCTYPE-bearing established part but opens the same DOCTYPE in an unreferenced orphan part) — a part is established when it is in pkg.reachable, is the main part, or is _rels/.rels; a relationships part is established when its owner exists and is established; unestablished parts receive the generic XML_DOCTYPE_UNMEASURED Warning/ByConstruction treatment; grading otherwise resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
+        scope: "original prolog of every XML and relationships part, independent of profile; measured-adverse grading is gated on part establishment (consumption-scoped per #9197: Word refuses a DOCTYPE-bearing established part but opens the same DOCTYPE in an unreferenced orphan part) — a part is established when it is in pkg.reachable (however its target was spelled), is the main part, or is _rels/.rels; a relationships part is established when its owner exists and is established; while relationship or entry discovery is incomplete every part counts as established and keeps the cell grade; unestablished parts receive the generic XML_DOCTYPE_UNMEASURED Warning/ByConstruction treatment; grading otherwise resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
         fallback: "The probed matrix in DOCTYPE_CELLS contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md), plus 7 unmeasured matrix cells. The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations on established parts retain Error severity with ByConstruction evidence pending complete attestations; on unestablished parts they route through XML_DOCTYPE_UNMEASURED as Warning with ByConstruction evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
@@ -277,6 +277,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     let mut roles = None;
     let mut alt_chunk_targets = None;
     let mut custom_xml_targets = None;
+    let mut incomplete = None;
     for entry in pkg.entries.iter().filter(|entry| !entry.is_dir && package::is_xml_part(pkg, &entry.name)) {
         let declared = match entry.decoded.as_deref() {
             Some(text) => scan::doctype_in_prolog(text),
@@ -290,7 +291,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             let message = format!("{} contains a DOCTYPE declaration", entry.name);
             match resolve_doctype_cell(DOCTYPE_CELLS, role, form) {
                 Some(cell) if cell.disposition() == DoctypeDisposition::MeasuredAdverse => {
-                    if doctype_part_established(pkg, &entry.name) {
+                    if doctype_part_established(pkg, *incomplete.get_or_insert_with(|| discovery_incomplete(pkg)), &entry.name) {
                         acc.add_doctype_cell(cell, Some(entry.name.clone()), format!("{message}; see corpus/EVIDENCE.md for measured outcomes"));
                     } else {
                         acc.add_graded(&XML_DOCTYPE_UNMEASURED, Some(entry.name.clone()), message);
@@ -307,6 +308,52 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     }
 }
 
+/// Whether the part `name` (any case, any leading `/`) is in `pkg.reachable`. The loader keeps a
+/// reachable spelling as resolved, so a target such as `/%2Fword/header1.xml` is stored with a
+/// leading slash; the part is the same part, so the comparison ignores leading slashes.
+fn part_reached(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.reachable*2";
+        scope: "membership of a part in the relationship-reachable set, however its target was spelled";
+        loss: "archive entry cap or incomplete relationship discovery";
+        fallback: "positive membership only; absence from an incomplete set is not negative membership";
+        package_loss: "independent";
+    }
+
+    let lower = name.trim_start_matches('/').to_ascii_lowercase();
+    pkg.reachable.contains(&lower) || pkg.reachable.iter().any(|reached| reached.trim_start_matches('/') == lower)
+}
+
+/// Whether `name` is the resolved main document part.
+fn is_resolved_main(pkg: &Package, name: &str) -> bool {
+    matches!(&pkg.main, Resolution::One(main) if main.eq_ignore_ascii_case(name))
+}
+
+/// Whether relationship or entry discovery was incomplete: the entry list is a prefix, an
+/// unreadable entry has no identity, or a relationships part that could extend reachability
+/// (`_rels/.rels`, or one whose owner is reachable or the main part) was not fully read. A part
+/// missing from `pkg.reachable` is then not proven unreached.
+fn discovery_incomplete(pkg: &Package) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.incomplete*1,field.rels*1";
+        scope: "completeness of relationship and entry discovery for establishment checks";
+        loss: "archive entry cap or incomplete relationship discovery";
+        fallback: "incomplete discovery keeps the cell grade; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if pkg.identity_incomplete || pkg.entries_truncated {
+        return true;
+    }
+    pkg.rels.iter().any(|rp| {
+        rp.incomplete
+            && (rp.name.eq_ignore_ascii_case("_rels/.rels")
+                || rels_owner_name(&rp.name).is_some_and(|owner| part_reached(pkg, &owner) || is_resolved_main(pkg, &owner)))
+    })
+}
+
 /// Whether a relationships part is established: `_rels/.rels` itself, or a canonical
 /// part-relationships part whose owning non-directory entry exists in `pkg.entries`
 /// and is in `pkg.reachable` or is the resolved main document part. The resolved-main
@@ -314,13 +361,15 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
 /// `pkg.reachable` in a form the loader canonicalises away (e.g. `/%2Fword/document.xml`
 /// resolves to `/word/document.xml` in `pkg.reachable` while `pkg.main` resolves to
 /// `word/document.xml`): the main part is established however its target was spelled.
-fn rels_part_established(pkg: &Package, rels_name: &str) -> bool {
+/// While relationship or entry discovery is incomplete, a canonical relationships part counts
+/// as established, because its owner may be reached through a declaration that was not read.
+fn rels_part_established(pkg: &Package, incomplete: bool, rels_name: &str) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*1,field.reachable*1";
+        collections: "field.entry_names*1";
         scope: "positive establishment of a relationships source from package root or reachable owner";
         loss: "archive entry cap or incomplete relationship discovery";
-        fallback: "positive establishment only; unestablished or orphan relationships parts return false";
+        fallback: "positive establishment, or establishment kept while discovery is incomplete; orphan relationships parts return false only after complete discovery";
         package_loss: "independent";
     }
 
@@ -331,8 +380,7 @@ fn rels_part_established(pkg: &Package, rels_name: &str) -> bool {
         return false;
     };
     rels_name.eq_ignore_ascii_case(&rels_part_name(&owner))
-        && (pkg.reachable.contains(&owner.to_ascii_lowercase()) || matches!(&pkg.main, Resolution::One(main) if main.eq_ignore_ascii_case(&owner)))
-        && pkg.entries.iter().any(|entry| !entry.is_dir && entry.name.eq_ignore_ascii_case(&owner))
+        && (incomplete || ((part_reached(pkg, &owner) || is_resolved_main(pkg, &owner)) && pkg.entry_names.contains(&owner.to_ascii_lowercase())))
 }
 
 /// Whether a part is established for measured-adverse `XML-DOCTYPE` grading (#8244 Cases 1–2,
@@ -340,23 +388,25 @@ fn rels_part_established(pkg: &Package, rels_name: &str) -> bool {
 /// part is established iff its owning non-directory entry exists and is in `pkg.reachable`
 /// or is the resolved main document part; any
 /// other part is established iff it is in `pkg.reachable` or is the resolved main document part.
-fn doctype_part_established(pkg: &Package, entry_name: &str) -> bool {
+/// While relationship or entry discovery is incomplete every part is established, so the cell's
+/// grade is kept rather than downgraded on a part that may be reached through an unread declaration.
+fn doctype_part_established(pkg: &Package, incomplete: bool, entry_name: &str) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.reachable*1";
+        collections: "-";
         scope: "positive establishment of an XML or relationships part for measured-adverse XML-DOCTYPE grading";
         loss: "archive entry cap or incomplete relationship discovery";
-        fallback: "positive establishment only; unestablished parts return false and route through XML_DOCTYPE_UNMEASURED";
+        fallback: "positive establishment, or establishment kept while discovery is incomplete; unestablished parts return false only after complete discovery and route through XML_DOCTYPE_UNMEASURED";
         package_loss: "independent";
     }
 
-    if entry_name.eq_ignore_ascii_case("_rels/.rels") {
+    if entry_name.eq_ignore_ascii_case("_rels/.rels") || incomplete {
         return true;
     }
     if rels_owner_name(entry_name).is_some_and(|owner| entry_name.eq_ignore_ascii_case(&rels_part_name(&owner))) {
-        return rels_part_established(pkg, entry_name);
+        return rels_part_established(pkg, incomplete, entry_name);
     }
-    pkg.reachable.contains(&entry_name.to_ascii_lowercase()) || matches!(&pkg.main, Resolution::One(main) if main.eq_ignore_ascii_case(entry_name))
+    part_reached(pkg, entry_name) || is_resolved_main(pkg, entry_name)
 }
 
 /// Map a scanned [`scan::DoctypeForm`] to its key in [`DOCTYPE_CELLS`], returning `None` for
@@ -4643,8 +4693,9 @@ fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
     }
 
     let mut set = HashSet::new();
+    let incomplete = discovery_incomplete(pkg);
     for rp in &pkg.rels {
-        if !rels_part_established(pkg, &rp.name) {
+        if !rels_part_established(pkg, incomplete, &rp.name) {
             continue;
         }
         for r in &rp.rels {
@@ -4662,8 +4713,9 @@ fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
 /// relationships part, without the establishment gate [`relationship_targets`] applies.
 ///
 /// This mirrors the loader's `classified_xml_parts` exclusion (see `package.rs`), which
-/// collects `aFChunk` targets from all relationships parts — its only guard is
-/// `exclusion_sound` — when deciding which parts to exclude from XML examination. It exists
+/// collects `aFChunk` targets from all relationships parts, without a guard, and excludes a part
+/// from XML examination only when `exclusion_sound` and its other conditions hold (it is not an
+/// office document or role target, and it is a zip package). It exists
 /// solely for `check_dup_main`'s coverage reporting: a part the loader excluded on the
 /// strength of an orphan relationships part must still receive its "contents were not
 /// examined" note, even though that relationships part is not established. The set feeds

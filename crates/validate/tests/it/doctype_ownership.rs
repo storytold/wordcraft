@@ -1,6 +1,5 @@
 //! Regression tests for #8244 Cases 1–2: DOCTYPE measured-adverse grading is gated on
 //! part establishment/ownership (consumption-scoped per #9197).
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::common::{
     CT_CHART, CT_COMMENTS, CT_COMMENTS_EXT, CT_COMMENTS_IDS, CT_ENDNOTES, CT_FONT_TABLE, CT_FOOTER, CT_FOOTNOTES, CT_GLOSSARY, CT_HEADER,
@@ -357,7 +356,7 @@ fn main_document_doctype_grading_unchanged() {
 
 #[test]
 fn main_rels_doctype_stays_established_for_encoded_root_target() {
-    // CR 4902776008: root officeDocument target `/%2Fword/document.xml` percent-decodes
+    // A root officeDocument target `/%2Fword/document.xml` percent-decodes
     // during resolution to a leading-slash spelling (`/word/document.xml`) in
     // pkg.reachable, while the loader resolves the main part as `word/document.xml`.
     // The main document's relationships part must stay established, so its
@@ -402,4 +401,105 @@ fn main_rels_doctype_stays_established_for_encoded_root_target() {
         "encoded target must keep the resolved main's rels established (Error/ByConstruction): {report:?}"
     );
     assert!(f.message.contains("see corpus/EVIDENCE.md"), "encoded target: {f:?}");
+}
+
+fn doctype_finding(report: &wordcraft_validate::Report, part: &str) -> wordcraft_validate::Finding {
+    report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
+        .unwrap_or_else(|| panic!("expected XML-DOCTYPE on {part}: {report:?}"))
+        .clone()
+}
+
+fn header_with_doctype() -> String {
+    format!(r#"<?xml version="1.0"?><!DOCTYPE w:hdr [<!ENTITY g "hi">]><w:hdr xmlns:w="{W_NS}"><w:p/></w:hdr>"#)
+}
+
+#[test]
+fn encoded_leading_slash_target_keeps_the_measured_grade_of_the_part_and_its_rels() {
+    let rels_doctype = r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ENTITY g "hi">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+    for target in ["header1.xml", "/%2Fword/header1.xml"] {
+        let mut doc = Doc::minimal();
+        doc.add_with_override("word/header1.xml", CT_HEADER, header_with_doctype());
+        doc.set("word/_rels/header1.xml.rels", rels_doctype);
+        doc.set_doc_rels(&format!(r#"<Relationship Id="r1" Type="{R_NS}/header" Target="{target}"/>"#));
+        let report = validate_bytes(&doc.build());
+        assert_eq!(report.verdict, Verdict::Fail, "{target}: {report:?}");
+        for part in ["word/header1.xml", "word/_rels/header1.xml.rels"] {
+            let f = doctype_finding(&report, part);
+            assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::ByConstruction), "{target} {part}: {report:?}");
+            assert!(f.message.contains("see corpus/EVIDENCE.md"), "{target} {part}: {f:?}");
+        }
+    }
+}
+
+#[test]
+fn incomplete_relationship_discovery_keeps_the_measured_grade() {
+    // A mismatched end tag leaves the document relationships only partly read, so the header
+    // relationship after it is unseen: the header is not proven unreached.
+    let mut doc = Doc::minimal();
+    doc.add_with_override("word/header1.xml", CT_HEADER, header_with_doctype());
+    doc.set_doc_rels(&format!(r#"</bad><Relationship Id="r1" Type="{R_NS}/header" Target="header1.xml"/>"#));
+    let report = validate_bytes(&doc.build());
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    let f = doctype_finding(&report, "word/header1.xml");
+    assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::ByConstruction), "{report:?}");
+
+    // Control: the same package with complete discovery and no relationship stays unestablished.
+    let mut orphan = Doc::minimal();
+    orphan.add_with_override("word/header1.xml", CT_HEADER, header_with_doctype());
+    let orphan_report = validate_bytes(&orphan.build());
+    assert_eq!(orphan_report.verdict, Verdict::Pass, "{orphan_report:?}");
+    assert_eq!(doctype_finding(&orphan_report, "word/header1.xml").severity, Severity::Warning);
+}
+
+#[test]
+fn orphan_rels_cannot_opt_a_part_into_media_magic() {
+    let not_png = b"this is not a png file at all".to_vec();
+    let image_rel = format!(r#"<Relationship Id="rI" Type="{R_NS}/image" Target="other/pic.png"/>"#);
+    let media_magic_on_pic = |report: &wordcraft_validate::Report| {
+        report.findings.iter().any(|f| f.rule == "MEDIA-MAGIC" && f.part.as_deref() == Some("word/other/pic.png"))
+    };
+    let build = |orphan: bool| {
+        let mut doc = Doc::minimal();
+        doc.set("[Content_Types].xml", crate::common::content_types_xml(&[("png", "image/png")], &[]));
+        doc.set("word/other/pic.png", not_png.clone());
+        if orphan {
+            doc.set("word/_rels/unreached.xml.rels", rels_xml(&image_rel));
+        } else {
+            doc.set_doc_rels(&image_rel);
+        }
+        validate_bytes(&doc.build())
+    };
+
+    // Positive control: an image relationship of the main document selects a part outside word/media/.
+    let reached = build(false);
+    assert!(media_magic_on_pic(&reached), "{reached:?}");
+    // A relationships part whose owner is not in the package confers nothing.
+    let orphan = build(true);
+    assert!(!media_magic_on_pic(&orphan), "{orphan:?}");
+}
+
+#[test]
+fn orphan_rels_cannot_confer_the_alt_chunk_role() {
+    // An XHTML part reached as customXml and, for the external-SYSTEM form, also named by an aFChunk
+    // relationship. Established aFChunk wins the role (unmeasured, Warning); an orphan one must not,
+    // leaving the measured-adverse customXml grade.
+    let xhtml = r#"<?xml version="1.0"?><!DOCTYPE html SYSTEM "x.dtd"><html/>"#;
+    let custom = format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="chunk.xhtml"/>"#);
+    let chunk = format!(r#"<Relationship Id="rA" Type="{R_NS}/aFChunk" Target="chunk.xhtml"/>"#);
+
+    let mut established = Doc::minimal();
+    established.add_with_override("word/chunk.xhtml", "application/xhtml+xml", xhtml);
+    established.set_doc_rels(&format!("{custom}{chunk}"));
+    let established_report = validate_bytes(&established.build());
+    assert_eq!(doctype_finding(&established_report, "word/chunk.xhtml").severity, Severity::Warning, "{established_report:?}");
+
+    let mut orphan = Doc::minimal();
+    orphan.add_with_override("word/chunk.xhtml", "application/xhtml+xml", xhtml);
+    orphan.set_doc_rels(&custom);
+    orphan.set("word/_rels/unreached.xml.rels", rels_xml(&chunk));
+    let orphan_report = validate_bytes(&orphan.build());
+    assert_eq!(doctype_finding(&orphan_report, "word/chunk.xhtml").severity, Severity::Error, "{orphan_report:?}");
 }
