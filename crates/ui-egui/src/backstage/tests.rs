@@ -1097,20 +1097,24 @@ fn web_export_reports_delivery_failure_on_the_file_page() {
 fn web_print_pdf_delivers_selected_sheets_once_without_saving_the_document() {
     let files = Arc::new(ScriptedFiles::new().in_browser().saving_suggested());
     let mut app = app_with_files(&files);
-    app.run("text.insert", json!({"text": "Synthetic print example"})).unwrap();
+    app.run("text.insert", json!({"text": "First print page"})).unwrap();
+    app.run("insert.pageBreak", json!({})).unwrap();
+    app.run("text.insert", json!({"text": "Second print page"})).unwrap();
     // Keep PDF metadata deterministic across the two renderings.
     app.session.doc.core.created = "2020-01-01T00:00:00Z".into();
     let path = app.session.path.clone();
     let stamps = app.session.doc.core.clone();
     let rev = crate::save_state(&app.session);
-    app.print.settings.range = "current".into();
+    app.print.settings.range = "custom".into();
+    app.print.settings.pages = "2".into();
     app.print.settings.copies = 2;
     let settings = app.print.settings.params();
     let (expected, plan) = app.session.print_pdf(&settings).unwrap();
-    assert_eq!(plan.pages.len(), 2);
+    assert_eq!(plan.pages, [1, 1]);
     app.print_pdf_dialog();
     let requests = files.requests();
     assert_eq!(requests.len(), 1);
+    assert!(!requests[0].save_as, "the host receives a copy, not a request to rename the open document");
     let name = requests[0].file_name.as_ref().unwrap();
     assert_eq!(files.file(std::path::Path::new(name)).unwrap(), expected);
     app.print_pdf_dialog();

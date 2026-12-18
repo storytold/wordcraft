@@ -1,0 +1,1 @@
+- 2026-12-18 · In the browser, File › Print › Save these pages as PDF sends a copy of the selected print sheets through the browser save service and reports delivery errors on the Print page (#10291).

@@ -604,7 +604,7 @@ impl WordApp {
         // the refusal notice, just as the native command does.
         let refused = crate::panes::flush_comment_drafts(self).err();
         let (bytes, _) = self.session.print_pdf(&settings).map_err(|error| error.to_string())?;
-        let request = PickRequest::save("export").file_name(name.to_owned());
+        let request = PickRequest::save("export").file_name(name.to_owned()).save_as(false);
         let ticket = self.host.files().save(request, bytes);
         self.saves_in_flight.push(SaveInFlight {
             ticket,
