@@ -118,7 +118,11 @@ pub(super) fn distribute_columns(s: &mut Session, _: &Value) -> CmdResult {
         }
         sync_cell_widths(&mut t);
     }
-    with_table(s, |x| *x = t.clone())
+    let story = s.sel.focus.story;
+    with_table(s, |x| *x = t.clone())?;
+    // The grid's columns may be new ones: the same cells stay selected.
+    super::keep_selected_cells(s, story, &tp, &cells)?;
+    sel_result(s)
 }
 
 /// The cell widths (points, in cell order) of every row with more than one selected cell, its

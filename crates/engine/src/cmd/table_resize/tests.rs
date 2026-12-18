@@ -661,3 +661,42 @@ fn triple_click_selects_a_cell_only_on_its_last_paragraph() {
         assert_eq!(moved, !last, "last paragraph {last}: the column moves only without a cell selection");
     }
 }
+
+/// Dragging a selected cell's left border to the right splits a grid column, so the cell starts
+/// at a new grid column: it is still the cell selected (not its left neighbour), so the next
+/// command acts on it.
+#[test]
+fn a_selected_cell_stays_selected_when_its_border_splits_a_column() {
+    let mut s = table_session(3, 3);
+    select_one_cell(&mut s, "cell", 1, 1);
+    let b = cell_rect(&mut s, 1, 1);
+    let y = b.y + b.h / 2.0;
+    s.run("table.resizeDrag", &json!({"page": 0, "x": b.x, "y": y, "toX": b.x + 20.0, "toY": y})).unwrap();
+    let t = first_table(&s);
+    assert_eq!(t.grid.len(), 4, "{:?}", t.grid);
+    let range = s.cell_range().expect("still a cell selected").clone();
+    assert_eq!(range.cells(&t), vec![(1, 1)], "{range:?}");
+}
+
+/// A row that leaves the table's last grid column empty (`w:gridAfter`) still leaves the rest
+/// of the table empty when a selected cell's border in another row splits that column.
+#[test]
+fn a_row_with_empty_last_columns_keeps_them_when_a_selected_border_moves() {
+    let mut s = table_session(2, 3);
+    let i = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap();
+    let wordcraft_doc::Block::Table(t) = std::sync::Arc::make_mut(&mut s.doc.body[i]) else { panic!("no table") };
+    t.grid = vec![100.0; 3];
+    t.rows[0].cells.pop();
+    t.rows[0].props.grid_after = 1;
+    crate::cmd::table::sync_cell_widths(t);
+    s.touch();
+    let (a, b) = (cell_rect(&mut s, 0, 1), cell_rect(&mut s, 1, 1));
+    select_one_cell(&mut s, "cell", 1, 1);
+    let y = b.y + b.h / 2.0;
+    s.run("table.resizeDrag", &json!({"page": 0, "x": b.right(), "y": y, "toX": b.right() + 50.0, "toY": y})).unwrap();
+    let t = first_table(&s);
+    assert_eq!(t.grid.len(), 4, "{:?}", t.grid);
+    assert_eq!(t.rows[0].props.grid_after, 2, "the first row still ends where it did, with the table's last two columns empty");
+    let a1 = cell_rect(&mut s, 0, 1);
+    assert!((a1.x - a.x).abs() < 0.5 && (a1.w - a.w).abs() < 0.5, "{a:?} → {a1:?}");
+}

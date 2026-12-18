@@ -608,6 +608,12 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
     if plan.widths.is_none() && plan.heights.is_empty() && plan.cells.is_empty() {
         return sel_result(s);
     }
+    // The whole cells selected, which stay selected once the grid changes under them.
+    let picked = s
+        .cell_range()
+        .filter(|r| r.story == target.story && r.table == target.table)
+        .and_then(|r| Some(r.cells(s.doc.table(target.story, &target.table)?)))
+        .unwrap_or_default();
     let t = s.doc.table_mut(target.story, &target.table)?;
     // A floating table placed at an offset keeps its start edge where it is when only its width
     // changes; the offset places its left edge, so a right-to-left table's has to move.
@@ -628,6 +634,9 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
         regrid(t, &target.start_cols(), &plan.cells)?;
     }
     touch(s, &target)?;
+    if !plan.cells.is_empty() {
+        crate::cmd::table::keep_selected_cells(s, target.story, &target.table, &picked)?;
+    }
     // Where a moved start edge lands isn't always its indent or offset alone (a floating table's
     // anchor): measure how far in it came and put it right once.
     if moved
@@ -740,8 +749,10 @@ pub(super) fn regrid(t: &mut Table, cols: &[f32], rows: &[(usize, Vec<f32>)]) ->
         })
         .collect();
     let mut lines: Vec<f32> = borders.iter().flatten().copied().collect();
-    // The grid starts at the table's start edge, even when every row skips its first column.
+    // The grid starts at the table's start edge, even when every row skips its first column,
+    // and ends at its end edge, even when every row leaves its last column empty (`gridAfter`).
     lines.push(0.0);
+    lines.push(cols.last().copied().unwrap_or(left) - left);
     lines.sort_by(f32::total_cmp);
     lines.dedup_by(|a, b| (*a - *b).abs() < 0.01);
     if lines.len() > MAX_COLS + 1 {
@@ -758,8 +769,14 @@ pub(super) fn regrid(t: &mut Table, cols: &[f32], rows: &[(usize, Vec<f32>)]) ->
         spans.push((at.first().copied().unwrap_or(0) as u32, row));
     }
     t.grid = lines.windows(2).map(|x| x[1] - x[0]).collect();
+    let n = t.grid.len();
     for (row, (before, row_spans)) in t.rows.iter_mut().zip(spans) {
         row.props.grid_before = before;
+        // A row that leaves the table's last columns empty still does, however many there now are.
+        if row.props.grid_after > 0 {
+            let end = (before as usize).saturating_add(row_spans.iter().map(|x| *x as usize).sum::<usize>());
+            row.props.grid_after = u32::try_from(n.saturating_sub(end)).unwrap_or(u32::MAX);
+        }
         for (cell, span) in row.cells.iter_mut().zip(row_spans) {
             cell.props.span = span;
         }

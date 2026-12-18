@@ -106,6 +106,48 @@ pub(crate) fn select_range(s: &mut Session, story: StoryRef, tp: &Path, rows: (u
     sel_result(s)
 }
 
+/// After a command rebuilt the grid of table `tp` (a line split a column, or columns were
+/// joined), keep its selected cells `picked` (row, cell) selected when they are selected whole:
+/// a `CellRange` counts grid columns, and those have moved. The grid columns that pick just those
+/// cells, when there are some; otherwise (the cells' borders no longer line up across their
+/// rows) the columns from the leftmost to the rightmost of them, so none of them drops out.
+pub(crate) fn keep_selected_cells(s: &mut Session, story: StoryRef, tp: &Path, picked: &[(usize, usize)]) -> Result<(), CmdError> {
+    let Some(range) = s.cell_range().filter(|r| r.story == story && r.table == *tp).cloned() else { return Ok(()) };
+    let Some(t) = s.doc.table(range.story, &range.table) else { return Ok(()) };
+    let mut want = picked.to_vec();
+    want.sort_unstable();
+    want.dedup();
+    let picks = |cols: (usize, usize)| {
+        let mut got = crate::CellRange { cols, ..range.clone() }.cells(t);
+        got.sort_unstable();
+        got == want
+    };
+    if want.is_empty() || picks(range.cols) {
+        return Ok(());
+    }
+    // Each row's picked cells: the grid column the first starts in and the last ends in.
+    // (`want` is sorted, so a row's cells come in order.)
+    let rows: Vec<(usize, usize)> = want
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter_map(|cs| {
+            let (&(r, first), &(_, last)) = (cs.first()?, cs.last()?);
+            Some((grid_cols(t, r, first).0, grid_cols(t, r, last).1))
+        })
+        .collect();
+    // The narrowest band that still reaches each row's picked cells: the only one that can leave
+    // their neighbours out.
+    let exact = (rows.iter().map(|x| x.0).max().unwrap_or(0), rows.iter().map(|x| x.1).min().unwrap_or(0));
+    if exact.0 <= exact.1 && picks(exact) {
+        // The same cells: the selection's text and its corners stay as they are.
+        if let Some(c) = s.column.as_mut().and_then(|b| b.cells.as_mut()) {
+            c.cols = exact;
+        }
+        return Ok(());
+    }
+    let cover = (rows.iter().map(|x| x.0).min().unwrap_or(0), rows.iter().map(|x| x.1).max().unwrap_or(0));
+    select_range(s, story, tp, range.rows, cover).map(|_| ())
+}
+
 /// Extend the selection from its anchor to `to` the way Word does around tables: from one cell
 /// into another of the same table it takes whole cells, the rectangle between them; between a
 /// table's cell and text outside the table, whole rows, from the cell's row out to the table's
