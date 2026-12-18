@@ -2,8 +2,8 @@
 //! builder shows for a field, a note reference, an opaque object and a ruby
 //! (`paragraph::Shaped::object`), shared with the accessibility checker, which judges that text.
 
-use super::builder::{enclosed_text_format, enclosed_text_size};
-use super::{CharProps, Document, FIELD_SHADING, FieldCtx, InlineObject, NoteKind, ResolvedChar, field_code_text, field_text_on};
+use super::builder::{enclosed_text_format, enclosed_text_size, widest_atomic_alone};
+use super::{CharProps, Document, FIELD_SHADING, FieldCtx, InlineObject, NoteKind, NumeralMode, ResolvedChar, field_code_text, field_text_on};
 
 /// What a field shows, with View › Field Codes `field_codes` ([`field_shows`]).
 pub enum FieldShows<'o> {
@@ -78,67 +78,90 @@ pub fn ruby_format(mut rr: ResolvedChar, rc: &ResolvedChar, size: f32) -> Resolv
 }
 
 /// What layout takes an object's text from: the document, the fields' context (page numbers,
-/// note numbers, the title…) and View › Field Codes.
+/// note numbers, the title…), View › Field Codes and how digits are shown.
 #[derive(Clone, Copy)]
 pub struct ObjectEnv<'a> {
     pub doc: &'a Document,
     pub fields: &'a FieldCtx,
     pub field_codes: bool,
+    pub numeral: NumeralMode,
+}
+
+/// A text an inline object draws ([`object_texts`]).
+#[derive(Clone, Debug)]
+pub struct ObjectText {
+    pub text: String,
+    /// The formatting it is drawn in.
+    pub format: ResolvedChar,
+    /// Laid out as an isolate in the paragraph's bidi (`Builder::shape_atomic`): its direction is
+    /// its first strong letter's, else the text's around the object, and Numeral › Context shows
+    /// its digits by its own bidi levels (`isolate_levels`). Else it is shaped on its own with no
+    /// bidi levels, so Context shows Western digits: a ruby's annotation (`Builder::ruby`).
+    pub isolate: bool,
+}
+
+impl ObjectText {
+    fn isolate(text: String, format: ResolvedChar) -> ObjectText {
+        ObjectText { text, format, isolate: true }
+    }
 }
 
 /// The text inline object `o` draws, each piece with the formatting it is drawn in, as layout
 /// lays it out in a run formatted `rc` whose direct formatting is `props` (`resolve` resolves
-/// direct formatting as the run's is): a field's drop-down entry, code or result
-/// ([`field_shows`]), a note reference's mark, an opaque object's text, a ruby's base text and
-/// its annotation. An `EQ \o` field draws each of its texts, inside an enclosing shape at the size
-/// that fits it (its width taken from the font's advances, without shaping). Drawings, check
-/// boxes, equations (laid out by `crate::math`), note separators, tabs and markers draw no text.
+/// direct formatting as the run's is), with the text around the object right to left when
+/// `around_rtl`: a field's drop-down entry, code or result ([`field_shows`]), a note reference's
+/// mark, an opaque object's text, a ruby's base text and its annotation. An `EQ \o` field draws
+/// each of its texts, inside an enclosing shape at the size that fits the text as layout shapes
+/// it (`builder::overstrike`). Drawings, check boxes, equations (laid out by `crate::math`), note
+/// separators, tabs and markers draw no text.
 pub fn object_texts(
     o: &InlineObject,
     rc: &ResolvedChar,
     (props, resolve): (&CharProps, &dyn Fn(&CharProps) -> ResolvedChar),
     env: ObjectEnv,
-) -> Vec<(String, ResolvedChar)> {
+    around_rtl: bool,
+) -> Vec<ObjectText> {
     if o.is_drawing() {
         return Vec::new();
     }
     match o {
         InlineObject::Field { instr, result, .. } => match field_shows(o, env.field_codes) {
-            Some(FieldShows::Entry(text)) => vec![(text, rc.clone())],
-            Some(FieldShows::Code(text)) => vec![(text, field_code_format(rc))],
-            Some(FieldShows::Locked(text)) => vec![(text.to_owned(), rc.clone())],
+            Some(FieldShows::Entry(text)) => vec![ObjectText::isolate(text, rc.clone())],
+            Some(FieldShows::Code(text)) => vec![ObjectText::isolate(text, field_code_format(rc))],
+            Some(FieldShows::Locked(text)) => vec![ObjectText::isolate(text.to_owned(), rc.clone())],
             Some(FieldShows::Result) => match wordcraft_doc::eq::parse_overstrike(instr) {
-                Some(over) => overstruck_texts(env.doc, &over, instr, rc),
-                None => vec![(field_text_on(instr, result, env.fields, env.fields.page).0, rc.clone())],
+                Some(over) => overstruck_texts(env, &over, instr, rc, around_rtl),
+                None => vec![ObjectText::isolate(field_text_on(instr, result, env.fields, env.fields.page).0, rc.clone())],
             },
             Some(FieldShows::CheckBox(_)) | None => Vec::new(),
         },
-        InlineObject::NoteRef { kind, id, custom } => vec![(note_mark(env.doc, env.fields, (*kind, *id, custom)), note_mark_format(rc))],
-        InlineObject::Opaque { text, .. } => vec![(text.clone(), rc.clone())],
+        InlineObject::NoteRef { kind, id, custom } => {
+            vec![ObjectText::isolate(note_mark(env.doc, env.fields, (*kind, *id, custom)), note_mark_format(rc))]
+        }
+        InlineObject::Opaque { text, .. } => vec![ObjectText::isolate(text.clone(), rc.clone())],
         InlineObject::Ruby { base, ruby, size, props: ruby_props, .. } => {
             let rr = ruby_format(resolve(&props.clone().overlaid(ruby_props)), rc, *size);
-            vec![(base.clone(), rc.clone()), (ruby.clone(), rr)]
+            vec![ObjectText::isolate(base.clone(), rc.clone()), ObjectText { text: ruby.clone(), format: rr, isolate: false }]
         }
         _ => Vec::new(),
     }
 }
 
 /// The texts of an `EQ \o` field `over` (code `instr`) in a run formatted `rc`, each in the
-/// formatting `builder::overstrike` draws it in.
-fn overstruck_texts(doc: &Document, over: &wordcraft_doc::eq::Overstrike, instr: &str, rc: &ResolvedChar) -> Vec<(String, ResolvedChar)> {
+/// formatting `builder::overstrike` draws it in: inside an enclosure, at the size that fits the
+/// widest text as layout shapes it ([`widest_atomic_alone`]), with the text around it right to
+/// left when `around_rtl`.
+fn overstruck_texts(env: ObjectEnv, over: &wordcraft_doc::eq::Overstrike, instr: &str, rc: &ResolvedChar, around_rtl: bool) -> Vec<ObjectText> {
     use wordcraft_doc::eq::{EncloseShape, Enclosure};
     let texts: Vec<&str> = over.args.iter().filter(|a| !a.is_empty() && EncloseShape::from_symbol(a).is_none()).map(String::as_str).collect();
     let trc = match over.args.iter().find_map(|a| EncloseShape::from_symbol(a)) {
         Some(shape) => {
             let style = Enclosure::parse(instr).map(|e| e.style).unwrap_or_default();
             let s = rc.size.clamp(1.0, 1638.0);
-            let face = wordcraft_fonts::word::resolve(super::chars::lookup_family(doc, &rc.font), rc.bold, rc.italic).face;
-            let k = s / face.upem.max(1.0) as f32;
-            let width = |t: &str| t.chars().map(|c| face.advance(face.glyph_for(c)) as f32 * k).sum::<f32>();
-            let w0 = texts.iter().map(|t| width(t)).fold(0.0f32, f32::max);
+            let w0 = widest_atomic_alone(env, &texts, rc, around_rtl);
             enclosed_text_format(rc, enclosed_text_size(shape, style, s, w0).2)
         }
         None => rc.clone(),
     };
-    texts.into_iter().map(|t| (t.to_owned(), trc.clone())).collect()
+    texts.into_iter().map(|t| ObjectText::isolate(t.to_owned(), trc.clone())).collect()
 }

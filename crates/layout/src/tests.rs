@@ -25624,3 +25624,39 @@ fn bare_code_wingdings_bullet_draws_its_square() {
     // own glyph at the private-use code, keeping Word's line height) or not.
     assert_eq!(label.text, "\u{25AA}");
 }
+
+/// The accessibility checker judges an enclosure's text (`para::object_texts`) at the size layout
+/// draws it at: layout fits the text in the enclosure as it shapes it, character spacing and
+/// scale included, so 100 pt of spacing or a 300% scale shrinks an "i" in a Shrink circle further
+/// than its glyph's advance alone would.
+#[test]
+fn object_texts_give_an_enclosures_text_the_size_layout_draws_it_at() {
+    crate::test_fonts();
+    use wordcraft_doc::eq::{EncloseShape, EncloseStyle, Enclosure};
+    use wordcraft_doc::{CharProps, Paragraph};
+    let e = Enclosure { shape: EncloseShape::Circle, style: EncloseStyle::Shrink, text: "i".into() };
+    let field = InlineObject::Field { instr: e.instr(), result: "i".into(), locked: false, dirty: false, code: false, form: String::new() };
+    for (spacing, scale) in [(None, None), (Some(100.0), None), (None, Some(300.0))] {
+        let run = CharProps { size: Some(40.0), spacing, scale, ..Default::default() };
+        let mut d = Document::from_text("");
+        let mut p = Paragraph::with_text("a", CharProps::default());
+        p.insert_object(1, field.clone(), &run).unwrap();
+        d.body[0] = wordcraft_doc::para_block(p);
+        let l = lay(&d);
+        let items = display::page_display(&d, &l.pages[0], &Default::default());
+        let drawn = items
+            .iter()
+            .find_map(|i| match i {
+                display::Draw::Glyphs { text, size, ranges, .. } if ranges.iter().any(|r| text.get(r.clone()) == Some("i")) => Some(*size),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no i: {items:?}"));
+        let rc = d.styles.resolve_char(None, &run);
+        let fields = crate::fields::FieldCtx::default();
+        let env = crate::para::ObjectEnv { doc: &d, fields: &fields, field_codes: false, numeral: Default::default() };
+        let texts = crate::para::object_texts(&field, &rc, (&run, &|c: &CharProps| d.styles.resolve_char(None, c)), env, false);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        let judged = texts[0].format.draw_size();
+        assert!((judged - drawn).abs() < 0.01, "spacing {spacing:?}, scale {scale:?}: judged at {judged}, drawn at {drawn}");
+    }
+}

@@ -55,6 +55,12 @@ impl Session {
         let height = if self.view.read_mode { self.view.read_height } else { 0.0 };
         LayoutOptions { view: mode, web_width: width, read_height: height, ..LayoutOptions::default() }
     }
+    /// Whether [`Session::layout`] draws hidden text: with Show/Hide ¶ on, or File › Options ›
+    /// Display › Hidden text.
+    pub(crate) fn shows_hidden(&self) -> bool {
+        self.view.marks || self.prefs.marks.hidden
+    }
+
     /// [`Session::layout`] with `typing` as the word being typed.
     fn layout_with(&mut self, typing: Option<wordcraft_layout::TypingWord>) -> Arc<DocLayout> {
         let LayoutOptions { view: mode, web_width: width, read_height: height, .. } = self.view_layout_options();
@@ -64,7 +70,7 @@ impl Session {
         let revisions = self.revision_layout_options();
         let deleted = (revisions.hide_deleted, revisions.hide_marked, revisions.deletions_in_balloons);
         let outline = (mode == ViewMode::Outline).then(|| self.view.outline.view());
-        let shown = (self.view.marks || self.prefs.marks.hidden, self.view.field_codes);
+        let shown = (self.shows_hidden(), self.view.field_codes);
         // A dictionary or Language pack installed, removed or edited (in this document's window or
         // any other) proofs it again, open or parked.
         let rev = (self.rev, wordcraft_proof::dictionary_generation());

@@ -1118,14 +1118,7 @@ pub(super) fn overstrike(
     let style = Enclosure::parse(instr).map(|e| e.style).unwrap_or_default();
     let s = rc.size.clamp(1.0, 1638.0);
     // The widest text at the run's own size.
-    let (c0, g0, s0) = (b.clusters.len(), b.glyphs.len(), b.shown.len());
-    for t in &texts {
-        b.shape_atomic(t, start, end, rc);
-    }
-    let w0 = b.clusters.get(c0..).map(|cs| cs.iter().map(|c| c.adv).fold(0.0f32, f32::max)).unwrap_or(0.0).max(0.0);
-    b.clusters.truncate(c0);
-    b.glyphs.truncate(g0);
-    b.shown.truncate(s0);
+    let w0 = b.widest_atomic(&texts, (start, end), rc);
     // The shape's box (`bw` × `bh`, centred `cy` above the baseline) and the text's size.
     let cy = s * 0.34;
     let (bw, bh, size) = enclosed_text_size(shape, style, s, w0);
@@ -1143,6 +1136,64 @@ pub(super) fn overstrike(
     };
     let stroke = (s * 0.06).clamp(0.4, 4.0);
     enclosures.push((k, Enclosed { kind, x: (adv - bw) / 2.0, top: cy + bh / 2.0, w: bw, h: bh, stroke }));
+}
+
+impl Builder<'_> {
+    /// How wide the widest of `texts` is laid out as an object's text at `start..end`
+    /// ([`Builder::shape_atomic`]) in `rc`: character spacing, scale and shaping included. Nothing
+    /// is added to the paragraph.
+    fn widest_atomic(&mut self, texts: &[&str], (start, end): (usize, usize), rc: &Arc<ResolvedChar>) -> f32 {
+        let (c0, g0, s0) = (self.clusters.len(), self.glyphs.len(), self.shown.len());
+        for t in texts {
+            self.shape_atomic(t, start, end, rc);
+        }
+        let w0 = self.clusters.get(c0..).map(|cs| cs.iter().map(|c| c.adv).fold(0.0f32, f32::max)).unwrap_or(0.0).max(0.0);
+        self.clusters.truncate(c0);
+        self.glyphs.truncate(g0);
+        self.shown.truncate(s0);
+        w0
+    }
+}
+
+/// [`Builder::widest_atomic`] of `texts` in a run formatted `rc` of a paragraph laid out in `env`
+/// ([`super::ObjectEnv`]), with the text around them right to left when `around_rtl`: how wide
+/// layout makes them, for the accessibility checker, which has no paragraph layout to read.
+pub(super) fn widest_atomic_alone(env: super::ObjectEnv, texts: &[&str], rc: &ResolvedChar, around_rtl: bool) -> f32 {
+    let para_env = ParaEnv {
+        doc: env.doc,
+        fields: env.fields,
+        width: 0.0,
+        label: None,
+        show_hidden: false,
+        hide_deleted: Default::default(),
+        table: None,
+        proofing: None,
+        typing_word: None,
+        field_codes: env.field_codes,
+        grid: Default::default(),
+        exclusions: &[],
+        space_before: 0.0,
+        eq_number: 0,
+        numeral: env.numeral,
+        read_line_spacing: None,
+        fit_objects: false,
+        fitted: &[],
+        joined: false,
+    };
+    let mut b = Builder {
+        env: &para_env,
+        db: wordcraft_fonts::FontDb::global(),
+        styles: Vec::new(),
+        style_index: Default::default(),
+        glyphs: Vec::new(),
+        clusters: Vec::new(),
+        // The object stands at byte 0, between text of this direction.
+        levels: if around_rtl { vec![1] } else { Vec::new() },
+        shown: Vec::new(),
+        substituted: Vec::new(),
+        font_notices: Default::default(),
+    };
+    b.widest_atomic(texts, (0, OBJ.len_utf8()), &Arc::new(rc.clone()))
 }
 
 impl Builder<'_> {

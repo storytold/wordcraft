@@ -246,10 +246,10 @@ pub struct Session {
     /// Custom keyboard shortcuts (`tools.customizeKeyboard`) over the registry's keys; the front
     /// end saves them too. Read with [`Session::keymap`].
     keymap: craft_keymap::Overrides,
-    /// The Accessibility checker's findings and the `(document_id, rev)` and way of showing the
-    /// document they were made for, so the pane reading them every frame runs the checker only
-    /// after a change.
-    findings: Option<((u64, u64, crate::cmd::accessibility::Shown), Vec<Value>)>,
+    /// The Accessibility checker's findings and the `(document_id, rev)`, way of showing the
+    /// document and font generation ([`wordcraft_fonts::FontDb::generation`]) they were made for,
+    /// so the pane reading them every frame runs the checker only after a change.
+    findings: Option<((u64, u64, crate::cmd::accessibility::Shown, u64), Vec<Value>)>,
     /// Custom ribbon and Quick Access Toolbar (`tools.customizeRibbon`); the front end saves it too.
     pub ribbon: crate::RibbonLayout,
     /// The language new blank documents (and opened plain text) are written in, a BCP 47 tag;
@@ -320,19 +320,33 @@ impl Session {
     /// ([`crate::cmd::accessibility::check_shown`]). The checker runs again only when the document
     /// changed: an edit bumps [`Session::rev`], a replacement changes [`Session::document_id`]; or
     /// when the document is shown another way: digits (File › Options › Numeral), which can change
-    /// the size they are drawn at, or field codes (View › Field Codes), drawn in place of results.
+    /// the size they are drawn at, field codes (View › Field Codes), drawn in place of results,
+    /// hidden text shown, or the file name FILENAME fields show; or when fonts are added or
+    /// removed.
     pub fn accessibility_findings(&mut self) -> &[Value] {
         let shown = self.accessibility_shown();
-        let stamp = (self.document_id, self.rev, shown);
+        // Fonts added or removed change what layout draws (which face a symbol font's text is
+        // shown in, how wide text is), and so what the checker reads: the font database the
+        // layout and the checker both use counts those changes.
+        let stamp = (self.document_id, self.rev, shown, wordcraft_fonts::FontDb::global().generation());
         if self.findings.as_ref().is_none_or(|(made_for, _)| *made_for != stamp) {
-            self.findings = Some((stamp, crate::cmd::accessibility::check_shown(&self.doc, shown)));
+            let findings = crate::cmd::accessibility::check_shown(&self.doc, &stamp.2);
+            self.findings = Some((stamp, findings));
         }
         self.findings.as_ref().map_or(&[], |(_, findings)| findings.as_slice())
     }
 
-    /// How the document is shown, as the Accessibility checker reads it.
+    /// How the document is shown, as the Accessibility checker reads it: as [`Session::layout`]
+    /// lays it out.
     pub(crate) fn accessibility_shown(&self) -> crate::cmd::accessibility::Shown {
-        crate::cmd::accessibility::Shown { numeral: self.view.numeral.resolve(crate::locale::system_locale()), field_codes: self.view.field_codes }
+        let (filename, filepath) = self.resolved_filenames();
+        crate::cmd::accessibility::Shown {
+            numeral: self.view.numeral.resolve(crate::locale::system_locale()),
+            field_codes: self.view.field_codes,
+            show_hidden: self.shows_hidden(),
+            filename: filename.into(),
+            filepath: filepath.into(),
+        }
     }
 
     /// Update `page_hint` and, when editing a header or footer, keep `hf_section` aligned

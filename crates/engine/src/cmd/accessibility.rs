@@ -7,7 +7,7 @@
 //! "params"}`) that fixes it, run with the caret at `pos` (or the object selected). The rules and
 //! their wording are our own; the contrast rule uses the WCAG 2 contrast ratio.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
 use wordcraft_doc::fill::Fill;
@@ -30,25 +30,39 @@ const BLANK_RUN: usize = 3;
 /// The checker's findings for `doc` shown with Western digits ([`NumeralMode::Arabic`]) and field
 /// results; see [`check_shown`].
 pub fn check(doc: &Document) -> Vec<Value> {
-    check_shown(doc, Shown { numeral: NumeralMode::Arabic, field_codes: false })
+    check_shown(doc, &Shown::default())
 }
 
 /// How the document is shown, as far as the checker's findings depend on it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Shown {
     /// How layout shows digits (File › Options › Numeral, resolved: never `System`).
     pub numeral: NumeralMode,
     /// View › Field Codes: fields show their codes, on field shading, in place of their results.
     pub field_codes: bool,
+    /// Hidden text is drawn (Show/Hide ¶, or File › Options › Display › Hidden text), so it is
+    /// read too.
+    pub show_hidden: bool,
+    /// The document's file name and its full path, which FILENAME fields show; empty for none
+    /// (the fields then show "Document1").
+    pub filename: std::sync::Arc<str>,
+    pub filepath: std::sync::Arc<str>,
+}
+
+impl Default for Shown {
+    /// Western digits, field results, hidden text not drawn, no file name.
+    fn default() -> Shown {
+        Shown { numeral: NumeralMode::Arabic, field_codes: false, show_hidden: false, filename: "".into(), filepath: "".into() }
+    }
 }
 
 /// The checker's findings for `doc`, errors first, then warnings, then tips, with the document
 /// shown as `shown` says: a digit layout shows as an Arabic-Indic digit in a run with
 /// complex-script text is drawn in the complex-script size, and a field shows its code or its
 /// result.
-pub fn check_shown(doc: &Document, shown: Shown) -> Vec<Value> {
+pub fn check_shown(doc: &Document, shown: &Shown) -> Vec<Value> {
     // The fields' context before pagination, as layout's first pass has it: the stored results,
-    // page 1 of 1, the document's title and author.
+    // page 1 of 1, the document's title, author and file name.
     let fields = wordcraft_layout::fields::FieldCtx {
         page: 1,
         pages: 1,
@@ -56,9 +70,18 @@ pub fn check_shown(doc: &Document, shown: Shown) -> Vec<Value> {
         section: 1,
         title: doc.core.title.as_str().into(),
         author: doc.core.creator.as_str().into(),
+        filename: shown.filename.clone(),
+        filepath: shown.filepath.clone(),
         ..Default::default()
     };
-    let mut c = Checker { doc, numeral: shown.numeral, field_codes: shown.field_codes, fields, issues: [Vec::new(), Vec::new(), Vec::new()] };
+    let mut c = Checker {
+        doc,
+        numeral: shown.numeral,
+        field_codes: shown.field_codes,
+        show_hidden: shown.show_hidden,
+        fields,
+        issues: [Vec::new(), Vec::new(), Vec::new()],
+    };
     c.document_language();
     c.run();
     c.visual_headings();
@@ -73,6 +96,8 @@ struct Checker<'a> {
     numeral: NumeralMode,
     /// View › Field Codes.
     field_codes: bool,
+    /// Hidden text is drawn ([`Shown::show_hidden`]).
+    show_hidden: bool,
     /// What layout computes field results from ([`check_shown`]).
     fields: wordcraft_layout::fields::FieldCtx,
     /// Findings by severity: errors, warnings, tips.
@@ -183,16 +208,22 @@ impl Checker<'_> {
         let doc = self.doc;
         let mut last_level = None;
         let mut tables = Vec::new();
+        let mut seen_tables = HashSet::new();
         let mut blank = Vec::new();
-        // What each table's style gives its cells, resolved once per table.
+        // What each table's style gives its cells, resolved once per table, and only for a table
+        // with text to judge.
         let mut cell_styles: HashMap<Path, Option<CellStyle>> = HashMap::new();
         for path in doc.para_paths(story) {
             let Some(p) = doc.para(story, &path) else { continue };
-            let cell = path.cell().and_then(|(tp, r, c)| {
-                let style = cell_styles.entry(tp).or_insert_with_key(|tp| {
-                    tables.push(tp.clone());
-                    doc.table(story, tp).map(|t| CellStyle::new(doc, t))
-                });
+            let in_cell = path.cell();
+            if let Some((tp, _, _)) = &in_cell
+                && !seen_tables.contains(tp)
+            {
+                seen_tables.insert(tp.clone());
+                tables.push(tp.clone());
+            }
+            let cell = in_cell.filter(|_| !p.text.is_empty()).and_then(|(tp, r, c)| {
+                let style = cell_styles.entry(tp).or_insert_with_key(|tp| doc.table(story, tp).map(|t| CellStyle::new(doc, t)));
                 style.as_ref().map(|s| (s, r, c))
             });
             self.objects(story, &path, p);
@@ -307,21 +338,24 @@ impl Checker<'_> {
         // table style's included), else on the cell's (its own, else its table style's, else the
         // table's), else on the page or text box.
         let under = rp.shading.or_else(|| cell.and_then(|(s, r, c)| s.fill(r, c).or(s.table().props.shading))).unwrap_or(background);
-        // Numeral › Context shows a digit as Hindi by the bidi levels of the paragraph's text
-        // around it, as layout computes them (`layout_para`).
-        let levels = if self.numeral == NumeralMode::Context { bidi_levels(&p.text, rp.bidi) } else { Vec::new() };
+        // The bidi levels of the paragraph's text, as layout computes them (`layout_para`): an
+        // object's text is laid out in the direction around it, and Numeral › Context shows a
+        // digit as Hindi by the levels around it.
+        let levels = bidi_levels(&p.text, rp.bidi);
+        let digit_levels: &[u8] = if self.numeral == NumeralMode::Context { &levels } else { &[] };
         let objects: Vec<(usize, &InlineObject)> = p.objects_with_offsets().collect();
         let mut start = 0usize;
         for r in &p.runs {
             let range = start..start.saturating_add(r.len);
             start = range.end;
             let rc = doc.styles.resolve_char_in(p.props.style.as_deref(), table_chr, &r.props);
-            // Hidden text isn't drawn (`left_out`), nor are the objects in it.
-            if rc.hidden {
+            // Hidden text isn't drawn (`left_out`), nor are the objects in it, unless hidden text
+            // is shown.
+            if rc.hidden && !self.show_hidden {
                 continue;
             }
             // A run that draws nothing (zero-width spaces, bidi marks) has no colour to read.
-            let own = self.drawn_large_run(p, &rp, &levels, &rc, range.clone());
+            let own = self.drawn_large_run(p, &rp, digit_levels, &rc, range.clone());
             let in_run = &objects[objects.partition_point(|(off, _)| *off < range.start)..objects.partition_point(|(off, _)| *off < range.end)];
             let drawn = self.drawn_objects(in_run, &levels, (&rc, &r.props, (p.props.style.as_deref(), table_chr)));
             let texts = own.map(|large| (&rc, large)).into_iter().chain(drawn.iter().map(|(rc, large)| (rc, *large)));
@@ -336,11 +370,11 @@ impl Checker<'_> {
 
     /// The text the objects `objects` (at their offsets) in a run draw (`para::object_texts`),
     /// each with the formatting it is drawn in and whether it is all large text
-    /// ([`Checker::drawn_large_text`]); an equation by the sizes its glyphs are drawn at
-    /// ([`equation_large`]). `run` is the run's formatting and its direct formatting, and the
-    /// paragraph's style and table style text formatting it is resolved in; `levels` the
-    /// paragraph's bidi levels (empty unless digits follow their context). Text an object draws
-    /// is laid out on its own, as an isolate (`para::isolate_levels`).
+    /// ([`Checker::drawn_large_text`]); an equation's glyphs each in its own colour, size and
+    /// weight ([`equation_texts`]). `run` is the run's formatting and its direct formatting, and
+    /// the paragraph's style and table style text formatting it is resolved in; `levels` the
+    /// paragraph's bidi levels. Text an object draws is laid out on its own: as an isolate
+    /// (`para::isolate_levels`), or with no bidi levels, as a ruby's annotation is.
     fn drawn_objects(
         &self,
         objects: &[(usize, &InlineObject)],
@@ -349,19 +383,19 @@ impl Checker<'_> {
     ) -> Vec<(ResolvedChar, bool)> {
         let doc = self.doc;
         let resolve = |c: &CharProps| doc.styles.resolve_char_in(style, table_chr, c);
-        let env = ObjectEnv { doc, fields: &self.fields, field_codes: self.field_codes };
+        let env = ObjectEnv { doc, fields: &self.fields, field_codes: self.field_codes, numeral: self.numeral };
         let mut out = Vec::new();
         for &(off, o) in objects {
             if let InlineObject::Equation { linear, display, math } = o {
-                out.extend(equation_large(doc, rc, (linear, *display, math)).map(|large| (rc.clone(), large)));
+                out.extend(equation_texts(doc, rc, (linear, *display, math)));
                 continue;
             }
             let around = levels.get(off).is_some_and(|l| l % 2 == 1);
-            for (text, trc) in object_texts(o, rc, (props, &resolve), env) {
-                let own_levels = if self.numeral == NumeralMode::Context { isolate_levels(&text, around) } else { Vec::new() };
-                let context = if own_levels.is_empty() { Vec::new() } else { context_digit_dirs(&text, &own_levels, 0) };
-                if let Some(large) = self.drawn_large_text(&trc, &text, &context) {
-                    out.push((trc, large));
+            for t in object_texts(o, rc, (props, &resolve), env, around) {
+                let own_levels = if self.numeral == NumeralMode::Context && t.isolate { isolate_levels(&t.text, around) } else { Vec::new() };
+                let context = if own_levels.is_empty() { Vec::new() } else { context_digit_dirs(&t.text, &own_levels, 0) };
+                if let Some(large) = self.drawn_large_text(&t.format, &t.text, &context) {
+                    out.push((t.format, large));
                 }
             }
         }
@@ -531,21 +565,33 @@ fn contrast_issue(rc: &ResolvedChar, large: bool, under: Rgb, pos: Pos) -> Optio
     })
 }
 
-/// Whether an equation (`linear`, on a line of its own when `display`) in a run formatted `rc`
-/// is all large text (WCAG 2: 18 pt, or 14 pt bold) as `math::layout_equation` draws it: each of
-/// its glyphs at its own size, smaller in scripts and limits. `None` when it draws no glyph.
-fn equation_large(doc: &Document, rc: &ResolvedChar, (linear, display, math): (&str, bool, &wordcraft_doc::math::Math)) -> Option<bool> {
+/// The glyphs an equation (`linear`, on a line of its own when `display`) in a run formatted `rc`
+/// draws, as `math::layout_equation` lays them out, each in the formatting it is drawn in (`rc`
+/// in the glyphs' own colour, automatic where it is the equation's) and whether it is large text
+/// (WCAG 2: 18 pt, or 14 pt drawn bold, [`MItem::drawn_bold`]) at its own size, smaller in scripts
+/// and limits. Glyphs of characters that draw nothing (`para::draws_something`) have no colour
+/// to read; a glyph picked by id (a stretched delimiter) is drawn.
+///
+/// [`MItem::drawn_bold`]: wordcraft_layout::math::MItem::drawn_bold
+fn equation_texts(doc: &Document, rc: &ResolvedChar, (linear, display, math): (&str, bool, &wordcraft_doc::math::Math)) -> Vec<(ResolvedChar, bool)> {
     use wordcraft_layout::math::MItem;
     let props = doc.settings.math.clone().unwrap_or_default();
     // Only the width wrapping takes from the line: the glyphs' sizes don't depend on it.
     let ml = wordcraft_layout::math::layout_equation(math, linear, rc, display, 1e5, &props, &mut 0);
-    let mut sizes = ml.items.iter().filter_map(|item| match item {
-        MItem::Glyphs { size, synth_bold, glyphs, .. } if !glyphs.is_empty() => Some((*size, *synth_bold)),
-        _ => None,
-    });
-    let first = sizes.next()?;
-    let large = |(size, bold): (f32, bool)| size >= 18.0 || (bold && size >= 14.0);
-    Some(large(first) && sizes.all(large))
+    let own = wordcraft_layout::math::equation_color(rc);
+    ml.items
+        .iter()
+        .filter_map(|item| match item {
+            MItem::Glyphs { size, color, glyphs, text, .. } if !glyphs.is_empty() && (text.is_empty() || text.chars().any(draws_something)) => {
+                let mut format = rc.clone();
+                if !(matches!(rc.color, TextColor::Auto) && *color == own) {
+                    format.color = TextColor::Rgb(*color);
+                }
+                Some((format, *size >= 18.0 || (item.drawn_bold() && *size >= 14.0)))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether every character of `text`, a run formatted `rc`, is large text (WCAG 2: 18 pt, or 14 pt
@@ -933,7 +979,7 @@ mod tests {
         d.body.push(para_block(Paragraph::with_text("\u{628} 12", cs.clone())));
         d.body.push(para_block(Paragraph::with_text("12", cs)));
         let reported = |numeral| {
-            let issues = super::check_shown(&d, super::Shown { numeral, field_codes: false });
+            let issues = super::check_shown(&d, &super::Shown { numeral, ..Default::default() });
             let mut w: Vec<u64> = issues.iter().filter(|i| i["rule"] == "contrast").filter_map(|i| i["where"][0].as_u64()).collect();
             w.sort_unstable();
             w
@@ -965,7 +1011,7 @@ mod tests {
             for text in texts {
                 d.body.push(para_block(Paragraph::with_text(text, cs.clone())));
             }
-            let mut w: Vec<u64> = super::check_shown(&d, super::Shown { numeral, field_codes: false })
+            let mut w: Vec<u64> = super::check_shown(&d, &super::Shown { numeral, ..Default::default() })
                 .iter()
                 .filter(|i| i["rule"] == "contrast")
                 .filter_map(|i| i["where"][0].as_u64())
@@ -993,7 +1039,7 @@ mod tests {
             t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text(text, run))];
             d.body.push(std::sync::Arc::new(Block::Table(t)));
             std::sync::Arc::make_mut(&mut d.styles).upsert(style);
-            super::check_shown(&d, super::Shown { numeral: NumeralMode::Context, field_codes: false }).iter().any(|i| i["rule"] == "contrast")
+            super::check_shown(&d, &super::Shown { numeral: NumeralMode::Context, ..Default::default() }).iter().any(|i| i["rule"] == "contrast")
         };
         let table_style = |id: &str| Style { id: id.into(), name: id.into(), kind: StyleKind::Table, ..Default::default() };
         let cs = grey(CharProps { size: Some(11.0), size_cs: Some(20.0), ..Default::default() });
@@ -1136,7 +1182,6 @@ mod tests {
     #[test]
     fn contrast_judges_equations_and_field_codes_as_drawn() {
         use wordcraft_doc::para::InlineObject;
-        use wordcraft_layout::NumeralMode;
         let run = grey(CharProps { size: Some(20.0), ..Default::default() });
         let eq = |linear: &str| InlineObject::Equation { linear: linear.into(), display: false, math: Default::default() };
         let field =
@@ -1149,9 +1194,9 @@ mod tests {
             d.body.push(para_block(p));
         }
         let reported = |field_codes| {
-            let shown = super::Shown { numeral: NumeralMode::Arabic, field_codes };
+            let shown = super::Shown { field_codes, ..Default::default() };
             let mut w: Vec<u64> =
-                super::check_shown(&d, shown).iter().filter(|i| i["rule"] == "contrast").filter_map(|i| i["where"][0].as_u64()).collect();
+                super::check_shown(&d, &shown).iter().filter(|i| i["rule"] == "contrast").filter_map(|i| i["where"][0].as_u64()).collect();
             w.sort_unstable();
             w
         };
@@ -1163,6 +1208,172 @@ mod tests {
         assert_eq!(contrast(&mut s), 1);
         s.view.field_codes = true;
         assert_eq!(contrast(&mut s), 2);
+    }
+
+    /// The paragraphs, each holding one object in a run formatted `run`, that the contrast rule
+    /// reports with the document shown as `shown`, by index.
+    fn contrast_objects(run: &CharProps, objects: Vec<wordcraft_doc::para::InlineObject>, shown: &super::Shown) -> Vec<usize> {
+        let mut d = Document::from_text("Intro");
+        d.core.title = "T".into();
+        for o in objects {
+            let mut p = Paragraph::with_text("", run.clone());
+            p.insert_object(0, o, run).unwrap();
+            d.body.push(para_block(p));
+        }
+        let mut w: Vec<usize> = super::check_shown(&d, shown)
+            .iter()
+            .filter(|i| i["rule"] == "contrast")
+            .filter_map(|i| i["where"][0].as_u64())
+            .map(|w| w as usize - 1)
+            .collect();
+        w.sort_unstable();
+        w
+    }
+
+    /// An equation of `nodes`.
+    fn equation(nodes: Vec<wordcraft_doc::math::MNode>) -> wordcraft_doc::para::InlineObject {
+        let math = wordcraft_doc::math::Math { nodes, ..Default::default() };
+        wordcraft_doc::para::InlineObject::Equation { linear: String::new(), display: false, math }
+    }
+
+    /// Hidden text is drawn, and read, while Show/Hide ¶ (or Options › Display › Hidden text)
+    /// shows it: a grey 11 pt hidden run is reported then, and not otherwise.
+    #[test]
+    fn contrast_judges_hidden_text_while_it_is_shown() {
+        let mut d = Document::from_text("Intro");
+        d.core.title = "T".into();
+        d.body.push(para_block(Paragraph::with_text("Some text", grey(CharProps { hidden: Some(true), ..Default::default() }))));
+        let reported =
+            |show_hidden| super::check_shown(&d, &super::Shown { show_hidden, ..Default::default() }).iter().any(|i| i["rule"] == "contrast");
+        assert!(!reported(false), "hidden text isn't drawn");
+        assert!(reported(true), "shown hidden text is drawn");
+        // The pane's findings follow Show/Hide ¶ and the option.
+        let mut s = Session::new(d);
+        let contrast = |s: &mut Session| s.accessibility_findings().iter().filter(|i| i["rule"] == "contrast").count();
+        assert_eq!(contrast(&mut s), 0);
+        s.view.marks = true;
+        assert_eq!(contrast(&mut s), 1);
+        s.view.marks = false;
+        s.prefs.marks.hidden = true;
+        assert_eq!(contrast(&mut s), 1);
+    }
+
+    /// A FILENAME field with no saved result shows the document's file name, as layout draws it:
+    /// in grey 20 pt Small Caps, "REPORT.DOCX" is all capitals, large text; "Document1", shown
+    /// without a file name, has 16 pt small capitals.
+    #[test]
+    fn contrast_reads_the_file_name_a_filename_field_shows() {
+        use wordcraft_doc::para::InlineObject;
+        let run = grey(CharProps { size: Some(20.0), small_caps: Some(true), ..Default::default() });
+        let field =
+            || InlineObject::Field { instr: "FILENAME".into(), result: String::new(), locked: false, dirty: false, code: false, form: String::new() };
+        let named = super::Shown { filename: "REPORT.DOCX".into(), filepath: "C:\\DOCS\\REPORT.DOCX".into(), ..Default::default() };
+        assert_eq!(contrast_objects(&run, vec![field()], &named), Vec::<usize>::new(), "REPORT.DOCX");
+        assert_eq!(contrast_objects(&run, vec![field()], &super::Shown::default()), [0], "Document1");
+        // The pane reads the session's file name.
+        let mut d = Document::from_text("Intro");
+        d.core.title = "T".into();
+        let mut p = Paragraph::with_text("", run.clone());
+        p.insert_object(0, field(), &run).unwrap();
+        d.body.push(para_block(p));
+        let mut s = Session::new(d);
+        let contrast = |s: &mut Session| s.accessibility_findings().iter().filter(|i| i["rule"] == "contrast").count();
+        s.file_name = Some("document.docx".into());
+        assert_eq!(contrast(&mut s), 1);
+        s.file_name = Some("REPORT.DOCX".into());
+        assert_eq!(contrast(&mut s), 0);
+    }
+
+    /// Each glyph of an equation is judged in the colour it is drawn in, at its size: in a grey
+    /// 20 pt run, a black 11 pt "y" beside a grey 20 pt "x" reads well; a grey 11 pt "y" doesn't.
+    #[test]
+    fn contrast_judges_each_equation_glyph_in_its_own_colour() {
+        use wordcraft_doc::math::{MNode, MRun};
+        let run = grey(CharProps { size: Some(20.0), ..Default::default() });
+        let small = |color| MNode::Run(MRun { text: "y".into(), size: Some(11.0), color, ..Default::default() });
+        let equations =
+            vec![equation(vec![MNode::Run(MRun::new("x")), small(Some(Rgb::BLACK))]), equation(vec![MNode::Run(MRun::new("x")), small(None)])];
+        assert_eq!(contrast_objects(&run, equations, &super::Shown::default()), [1]);
+    }
+
+    /// A character an equation draws nothing for (U+200C) has no size to judge: in a grey 20 pt
+    /// run, an 11 pt U+200C beside a 20 pt "x" leaves large text, and an equation of nothing
+    /// else has nothing to read, even in a faint colour.
+    #[test]
+    fn contrast_skips_equation_glyphs_that_draw_nothing() {
+        use wordcraft_doc::math::{MNode, MRun};
+        let run = grey(CharProps { size: Some(20.0), ..Default::default() });
+        let small = |text: &str| MNode::Run(MRun { text: text.into(), size: Some(11.0), ..Default::default() });
+        let equations = vec![equation(vec![MNode::Run(MRun::new("x")), small("\u{200c}")]), equation(vec![MNode::Run(MRun::new("x")), small("z")])];
+        assert_eq!(contrast_objects(&run, equations, &super::Shown::default()), [1]);
+        let faint = CharProps { color: Some(TextColor::Rgb(Rgb(0xDD, 0xDD, 0xDD))), ..Default::default() };
+        let equations = vec![equation(vec![MNode::Run(MRun::new("\u{200c}"))]), equation(vec![MNode::Run(MRun::new("x"))])];
+        assert_eq!(contrast_objects(&faint, equations, &super::Shown::default()), [1]);
+    }
+
+    /// An equation's glyph drawn bold is large text from 14 pt, however it is made bold: a bold
+    /// math letter (𝐱, U+1D431, where the math font has it), normal text in a font's own bold
+    /// face, or emboldened. A plain 14 pt "x" is normal text.
+    #[test]
+    fn contrast_takes_the_weight_an_equation_glyph_is_drawn_in() {
+        use wordcraft_doc::math::{MNode, MRun, MSty};
+        let run = grey(CharProps { size: Some(14.0), ..Default::default() });
+        let font = Document::new().styles.resolve_char(None, &run).font;
+        let (math_face, _) = wordcraft_fonts::math::resolve_math("Cambria Math");
+        let math_bold = math_face.covers('\u{1d431}');
+        let text_bold = wordcraft_fonts::word::resolve(&font, true, false);
+        let normal_bold = text_bold.synth_bold || text_bold.face.get().weight >= 600.0;
+        let equations = vec![
+            equation(vec![MNode::Run(MRun { text: "x".into(), sty: Some(MSty::Bold), ..Default::default() })]),
+            equation(vec![MNode::Run(MRun { text: "x".into(), sty: Some(MSty::Bold), nor: true, ..Default::default() })]),
+            equation(vec![MNode::Run(MRun::new("x"))]),
+        ];
+        let expected: Vec<usize> = [(0, !math_bold), (1, !normal_bold), (2, true)].into_iter().filter(|(_, r)| *r).map(|(i, _)| i).collect();
+        assert_eq!(contrast_objects(&run, equations, &super::Shown::default()), expected, "math bold {math_bold}, {font} bold {normal_bold}");
+    }
+
+    /// A ruby's annotation is shaped on its own, with no bidi levels, so Numeral › Context shows
+    /// its digits as Western digits, as layout does, at the annotation's Latin size and weight:
+    /// "\u{61c}1" at 16 pt bold (not bold complex script) is large text; "\u{628}12" at 14 pt,
+    /// bold only in complex script, has 14 pt regular digits.
+    #[test]
+    fn contrast_judges_a_ruby_annotation_as_layout_shapes_it() {
+        use wordcraft_doc::para::InlineObject;
+        use wordcraft_layout::NumeralMode;
+        let ruby = |text: &str, size: f32| InlineObject::Ruby {
+            base: "\u{6f22}\u{5b57}".into(),
+            ruby: text.into(),
+            align: Default::default(),
+            size,
+            raise: 20.0,
+            base_size: 20.0,
+            lang: String::new(),
+            props: Box::default(),
+        };
+        let context = super::Shown { numeral: NumeralMode::Context, ..Default::default() };
+        let bold = grey(CharProps { size: Some(20.0), bold: Some(true), bold_cs: Some(false), ..Default::default() });
+        assert_eq!(contrast_objects(&bold, vec![ruby("\u{61c}1", 16.0)], &context), Vec::<usize>::new(), "a bold Western 1");
+        let bold_cs = grey(CharProps { size: Some(20.0), bold: Some(false), bold_cs: Some(true), ..Default::default() });
+        assert_eq!(contrast_objects(&bold_cs, vec![ruby("\u{628}12", 14.0)], &context), [0], "regular Western 12");
+    }
+
+    /// The pane's findings follow the fonts: a font added or removed changes what is drawn
+    /// (which face a symbol font's text is shown in, how wide an enclosure's text is), so the
+    /// checker runs again, as layout does. A change of the fonts' generation with no edit stands
+    /// in for one here, over a document changed behind the session's back; system fallback is
+    /// on in this process already, so turning it on again only moves the generation.
+    #[test]
+    fn accessibility_findings_follow_font_changes() {
+        let mut d = Document::from_text("Intro");
+        d.core.title = "T".into();
+        d.body.push(para_block(Paragraph::with_text("Some text", grey(CharProps::default()))));
+        let mut s = Session::new(d);
+        let contrast = |s: &mut Session| s.accessibility_findings().iter().filter(|i| i["rule"] == "contrast").count();
+        assert_eq!(contrast(&mut s), 1);
+        s.doc.body.pop();
+        assert_eq!(contrast(&mut s), 1, "no edit, no new findings");
+        wordcraft_fonts::FontDb::global().set_system_fallback(true);
+        assert_eq!(contrast(&mut s), 0, "the fonts changed");
     }
     const PROSE: &str = "The class will read the chapter before the first meeting and bring one question for discussion.";
 
