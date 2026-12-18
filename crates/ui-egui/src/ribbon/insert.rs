@@ -206,12 +206,19 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             crate::tl!("Page Number"),
             Some("insert.pageNumber"),
             |ui, _| {
-                for (label, params) in [
-                    ("Top of Page", json!({"position": "top", "align": "right"})),
-                    ("Bottom of Page", json!({"position": "bottom", "align": "center"})),
-                    ("Page X of Y", json!({"position": "bottom", "format": "x of y"})),
-                    ("Current Position", json!({"position": "current"})),
-                ] {
+                // Top and Bottom of Page each open a submenu to choose the alignment (#7192).
+                for (label, position) in [("Top of Page", "top"), ("Bottom of Page", "bottom")] {
+                    Menu::submenu_row(ui, crate::tl!(label).to_string(), |ui, _| {
+                        for (align_label, align) in [("Left", "left"), ("Center", "center"), ("Right", "right")] {
+                            MenuItem::command(CommandRef::with_params("insert.pageNumber", json!({"position": position, "align": align})))
+                                .label(crate::tl!(align_label))
+                                .show(ui);
+                        }
+                    });
+                }
+                for (label, params) in
+                    [("Page X of Y", json!({"position": "bottom", "format": "x of y"})), ("Current Position", json!({"position": "current"}))]
+                {
                     MenuItem::command(CommandRef::with_params("insert.pageNumber", params)).label(crate::tl!(label)).show(ui);
                 }
                 MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "pageNumbers"})))
