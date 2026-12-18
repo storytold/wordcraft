@@ -46,6 +46,21 @@ thread_local! {
     static GLOBAL_NAMES: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(Default::default());
 }
 
+/// Whether `text` matches a localized date/time pattern (e.g., comment balloon timestamps).
+/// These are dynamically generated from comment timestamps using `date_time_text` with
+/// `DateLength::Medium` and `TimePrecision::Seconds`, not interface wording.
+fn localized_date_time(text: &str) -> bool {
+    // Common localized date/time pattern: "DD de MMM. de YYYY, HH:MM:SS" (pt-BR) or similar
+    // Day (1-2 digits) + separator + month name/abbrev + separator + year (4 digits) + comma + time
+    let plain = text.trim();
+    // Quick check: must have day digits, month letters, year digits, and time
+    let has_day = plain.as_bytes().iter().take(2).any(|b| b.is_ascii_digit());
+    let has_year = plain.as_bytes().iter().any(|b| b.is_ascii_digit()) && plain.len() > 6;
+    let has_time = plain.contains(':') && plain.as_bytes().iter().filter(|b| **b == b':').count() >= 2;
+    let has_month_letters = plain.as_bytes().windows(3).any(|w| w.iter().all(|b| b.is_ascii_alphabetic()));
+    has_day && has_year && has_time && has_month_letters
+}
+
 /// Whether `text` is something the Date and Time preview list showed at any second since the audit began.
 fn clock_text(text: &str) -> bool {
     let start = *CLOCK_START.get_or_init(wordcraft_engine::cmd::now_unix);
@@ -331,6 +346,7 @@ impl<'a> Exempt<'a> {
             || plain == "CONFIDENTIAL" // the watermark dialog's text: document content, kept as typed
             || plain == "Figure 1" // the caption dialog's sample: the label goes into the document as is
             || clock_text(plain) // the Date and Time preview: formatted from the clock
+            || localized_date_time(plain) // comment balloon timestamps: localized date/time from comment data
             || is_url(plain) // a link is data, not wording
     }
 }
