@@ -118,8 +118,8 @@ struct Offers {
     packs: Vec<Pack>,
     /// Languages it asks for while there is no list yet ([`packs::unlisted`]).
     unlisted: Vec<String>,
-    /// Source tags still eligible after per-tag dismissal, before packs are deduplicated.
-    undismissed_tags: Vec<String>,
+    /// When any tag was dismissed, the packs still requested by an eligible original tag.
+    packs_from_undismissed_tags: Option<HashSet<String>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -328,10 +328,12 @@ fn missing(app: &mut WordApp, now: f64) -> Offers {
     {
         return m.clone();
     }
-    let undismissed_tags = packs::wanted_languages(&app.session).into_iter().filter(|tag| !unlisted_tag_dismissed(app, tag)).collect();
     let packs = packs::missing(&app.session);
     let unlisted = if packs.is_empty() { packs::unlisted(&app.session) } else { Vec::new() };
-    let m = Offers { packs, unlisted, undismissed_tags };
+    let packs_from_undismissed_tags = (!packs.is_empty()
+        && app.ui.proofing_pack_dismissals.iter().any(|saved| matches!(saved, crate::prefs::ProofingPackDismissal::Tag(_))))
+    .then(|| packs_from_undismissed_tags(app, &packs::available()));
+    let m = Offers { packs, unlisted, packs_from_undismissed_tags };
     app.packs_rt.missing = Some((key, now, m.clone()));
     m
 }
@@ -372,12 +374,11 @@ fn shown_bar(app: &mut WordApp) -> Option<Bar> {
     let document = app.session.document_id();
     let offers = missing(app, now);
     // The whole list, for a tag closed before it was known (only then: it is a copy).
-    let has_tag_dismissals = app.ui.proofing_pack_dismissals.iter().any(|saved| matches!(saved, crate::prefs::ProofingPackDismissal::Tag(_)));
-    let index = if app.packs_rt.dismissed_tags.is_empty() && !has_tag_dismissals { Vec::new() } else { packs::available() };
-    let Offers { packs: pack_offers, unlisted, undismissed_tags } = offers;
+    let index = if app.packs_rt.dismissed_tags.is_empty() { Vec::new() } else { packs::available() };
+    let Offers { packs: pack_offers, unlisted, packs_from_undismissed_tags } = offers;
     if let Some(pack) = pack_offers.into_iter().find(|p| {
         !dismissed(app, document, p, &index)
-            && ((!exact_pack_dismissed(app, &p.locale) && (!has_tag_dismissals || has_source_tag_for_pack(&undismissed_tags, &p.locale, &index)))
+            && ((!exact_pack_dismissed(app, &p.locale) && packs_from_undismissed_tags.as_ref().is_none_or(|locales| locales.contains(&p.locale)))
                 || progress(&p.locale).is_some()
                 || error_of(app, &p.locale).is_some())
     }) {
@@ -385,7 +386,7 @@ fn shown_bar(app: &mut WordApp) -> Option<Bar> {
     }
     let tag = unlisted.into_iter().find(|t| {
         !app.packs_rt.dismissed_tags.contains(&(document, t.clone()))
-            && (!unlisted_tag_dismissed(app, t) || packs::fetching() || app.packs_rt.errors.contains_key(""))
+            && (!unlisted_tag_dismissed(app, t) || packs::fetching() || (app.packs_rt.asked && error_of(app, "").is_some()))
     })?;
     if packs::fetching() && !app.packs_rt.asked {
         return None;
@@ -512,7 +513,6 @@ fn remember_dismissal(app: &mut WordApp, dismissal: crate::prefs::ProofingPackDi
     if let Some(message) = error_of(app, error_locale) {
         app.packs_rt.acknowledged_errors.insert((error_locale.to_string(), message));
     }
-    app.packs_rt.errors.remove(error_locale);
     if !app.ui.proofing_pack_dismissals.contains(&dismissal) {
         app.ui.proofing_pack_dismissals.push(dismissal);
         if let Some(Err(error)) = app.flush_prefs() {
@@ -529,8 +529,12 @@ fn exact_pack_dismissed(app: &WordApp, locale: &str) -> bool {
         .any(|saved| matches!(saved, crate::prefs::ProofingPackDismissal::Pack(id) if id.eq_ignore_ascii_case(locale)))
 }
 
-fn has_source_tag_for_pack(tags: &[String], locale: &str, index: &[Pack]) -> bool {
-    tags.iter().any(|tag| packs::pack_for_tag(tag, index).is_some_and(|pack| pack.locale.eq_ignore_ascii_case(locale)))
+fn packs_from_undismissed_tags(app: &WordApp, index: &[Pack]) -> HashSet<String> {
+    packs::wanted_languages(&app.session)
+        .into_iter()
+        .filter(|tag| packs::proofable(tag) && !unlisted_tag_dismissed(app, tag))
+        .filter_map(|tag| packs::pack_for_tag(&tag, index).map(|pack| pack.locale.clone()))
+        .collect()
 }
 
 fn reset_dismissals(app: &mut WordApp) {
@@ -2045,17 +2049,11 @@ mod tests {
         let index = vec![generic.clone()];
         assert!(packs::pack_for_tag("de-CH", &index).is_some());
         assert!(packs::pack_for_tag("de-AT", &index).is_some());
-        let source_tags =
-            packs::wanted_languages(&app.session).into_iter().filter(|tag| !super::unlisted_tag_dismissed(&app, tag)).collect::<Vec<_>>();
-        assert!(super::has_source_tag_for_pack(&source_tags, &generic.locale, &index), "no saved choice leaves ordinary offers available");
+        assert!(super::packs_from_undismissed_tags(&app, &index).contains(&generic.locale), "no saved choice leaves ordinary offers available");
         super::remember_dismissal(&mut app, crate::prefs::ProofingPackDismissal::Tag("de_ch".into()));
-        let source_tags =
-            packs::wanted_languages(&app.session).into_iter().filter(|tag| !super::unlisted_tag_dismissed(&app, tag)).collect::<Vec<_>>();
-        assert!(super::has_source_tag_for_pack(&source_tags, &generic.locale, &index), "the undismissed regional alias keeps the offer");
+        assert!(super::packs_from_undismissed_tags(&app, &index).contains(&generic.locale), "the undismissed regional alias keeps the offer");
         super::remember_dismissal(&mut app, crate::prefs::ProofingPackDismissal::Tag("de_at".into()));
-        let source_tags =
-            packs::wanted_languages(&app.session).into_iter().filter(|tag| !super::unlisted_tag_dismissed(&app, tag)).collect::<Vec<_>>();
-        assert!(!super::has_source_tag_for_pack(&source_tags, &generic.locale, &index));
+        assert!(!super::packs_from_undismissed_tags(&app, &index).contains(&generic.locale));
     }
 
     #[test]
