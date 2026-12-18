@@ -668,16 +668,40 @@ fn curved(p: &[[f32; 2]]) -> bool {
 fn join_gap(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
     let (Some(first), Some(last)) = (p.first(), p.last()) else { return None };
     let (w0, w1) = (text.word_at_point(*first)?, text.word_at_point(*last)?);
-    if w0.0.path != w1.0.path || w0.0.off == w1.0.off {
+    if w0.0.story != w1.0.story || w0.0.path != w1.0.path || w0.0.off == w1.0.off {
         return None;
     }
     let (a, b) = if w0.1.off <= w1.0.off { (w0.1, w1.0) } else { (w1.1, w0.0) };
     if a.off >= b.off {
         return None;
     }
-    let row = text.row_at(&a)?;
-    let between: Vec<&CharBox> = row.cells.iter().filter(|c| c.pos.off >= a.off && c.end <= b.off).collect();
-    if between.is_empty() || !between.iter().all(|c| c.ch.is_whitespace()) {
+    // The gap can span rows of the paragraph (a wrap or a manual line break): every mapped
+    // character in the whole range must be whitespace, and the map must cover the range without
+    // gaps, so a join never deletes text between the words that the curve did not touch.
+    let mut covered: Vec<(usize, usize)> = Vec::new();
+    for row in &text.rows {
+        if row.story != a.story || row.path != a.path {
+            continue;
+        }
+        for c in &row.cells {
+            if c.end <= a.off || c.pos.off >= b.off {
+                continue;
+            }
+            if c.pos.off < a.off || c.end > b.off || !c.ch.is_whitespace() {
+                return None;
+            }
+            covered.push((c.pos.off, c.end));
+        }
+    }
+    covered.sort_unstable();
+    let mut cursor = a.off;
+    for (start, end) in covered {
+        if start > cursor {
+            return None;
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor != b.off {
         return None;
     }
     Some((a, b))

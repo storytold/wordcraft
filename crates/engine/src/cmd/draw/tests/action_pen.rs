@@ -272,6 +272,31 @@ fn a_stroke_drawn_out_and_back_over_text_deletes_what_it_crosses() {
     gesture_deletes(pts, " beta gamma", "out-and-back");
 }
 
+/// A join curve from a word on one row of a paragraph to a word on a later row must not delete
+/// the non-whitespace text between them.
+#[test]
+fn a_join_across_rows_keeps_the_text_between_the_words() {
+    let mut s = session("alpha \nxy gamma");
+    let map = text_map(&mut s);
+    assert_eq!(map.rows.len(), 2, "one paragraph on two rows");
+    let (row0, row1) = (&map.rows[0], &map.rows[1]);
+    let a = row0.cells.iter().rev().find(|c| c.ch.is_alphanumeric()).expect("alpha's last character");
+    let g = row1.cells.iter().find(|c| c.ch == 'g').expect("gamma's first character");
+    let start = [a.rect.right() - 1.0, row0.bottom];
+    let end = [g.rect.x + 5.0, row1.top - 1.0];
+    let pts: Vec<[f32; 2]> = (0..=20)
+        .map(|i| {
+            let t = i as f32 / 20.0;
+            let bulge = (t * std::f32::consts::PI).sin();
+            [start[0] + (end[0] - start[0]) * t - bulge * 24.0, start[1] + (end[1] - start[1]) * t + bulge * 3.0]
+        })
+        .collect();
+    let before = s.doc.plain_text(StoryRef::Body);
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("ink"), "an ambiguous join stays ink: {out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), before, "xy is not deleted");
+}
+
 /// A backwards L over a content control follows Enter's rules: a one-line text control takes
 /// no paragraph break, and a locked control refuses the edit.
 #[test]
