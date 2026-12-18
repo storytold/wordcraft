@@ -191,7 +191,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         }
         "formatted" => {
             let frag = s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?;
-            insert_with(s, frag, false, false)?;
+            insert_with(s, frag, true, false)?;
             let mut r = sel_result(s)?;
             r["pastedAs"] = json!(fmt);
             return Ok(r);
@@ -742,6 +742,12 @@ pub(super) fn insert_fragment(s: &mut Session, mut frag: Fragment, spaced: bool,
     super::controls::prepare_edit(s)?;
     let space = spaced && wants_space(s, first_char(&frag));
     let mut at = delete_selection(s)?;
+    // Normalizing flattens tables that nest too deep, which must not turn a single copied table
+    // into several paragraphs for the check below: read the first paragraph's properties first.
+    let first_props = match frag.blocks.first() {
+        Some(Block::Para(first)) if frag.blocks.len() > 1 => Some(first.props.clone()),
+        _ => None,
+    };
     if normalize_contrast {
         super::paste_contrast::normalize_fragment(&s.doc, &at, &mut frag);
     }
@@ -774,11 +780,9 @@ pub(super) fn insert_fragment(s: &mut Session, mut frag: Fragment, spaced: bool,
     // Cut from this document, a text box comes back linked as it was (#10051); a copy stands alone.
     let end = if frag.source == Some(s.document_id()) { s.doc.insert_fragment_linked(&at, &frag)? } else { s.doc.insert_fragment(&at, &frag)? };
     // The first of several pasted paragraphs brings its paragraph mark and formatting.
-    if frag.blocks.len() > 1
-        && let Some(Block::Para(first)) = frag.blocks.first()
-    {
+    if let Some(first_props) = first_props {
         let p = s.doc.para_mut(at.story, &at.path)?;
-        p.props = first.props.clone();
+        p.props = first_props;
         if let Some(before) = &before_props {
             // Tracked: the destination's own revisions stay, and the change below records the rest.
             p.props.fmt_change = before.fmt_change.clone();

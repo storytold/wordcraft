@@ -6,8 +6,10 @@
 //! paragraph or table cell), those theme-dependent colours become invisible. This module checks
 //! each pasted run's resolved colour against the effective background it lands on and resets
 //! unreadable colours to automatic (`None`, or `TextColor::Auto` when an inherited style forces
-//! an unreadable colour), while preserving intentional colours and light text over preserved dark
-//! backgrounds.
+//! an unreadable colour). Where the automatic colour would itself be unreadable on that
+//! background (for example a text box story that forces a colour), it writes an explicit
+//! black or white instead, whichever contrasts more. Intentional colours and light text over
+//! preserved dark backgrounds are kept.
 //!
 //! Two rules decide what is unreadable, depending on where the background came from and what the
 //! pasted content shows:
@@ -37,13 +39,13 @@ const MAX_DEPTH: usize = 64;
 /// Minimum WCAG 2 contrast ratio for any foreground colour regardless of hue, and the only limit
 /// used for backgrounds that came from the source with the text or when the fragment shows no
 /// dark source. Catches white/off-white and very pale theme colours on white (e.g. `#FFFFFF`
-/// 1.00, `#ECECEC` 1.18, `#D4D4D4` 1.49, `#C9D1D9` 1.54, `#C0CAF5` 1.60) as well as black-on-black.
+/// 1.00, `#ECECEC` 1.18, `#D4D4D4` 1.48, `#C9D1D9` 1.54, `#C0CAF5` 1.61) as well as black-on-black.
 const MIN_ANY_CONTRAST: f64 = 1.8;
 
 /// Minimum WCAG 2 contrast ratio for near-neutral colours (whites, greys, low-chroma slate) on a
 /// destination-supplied background, applied only when the fragment contains a dark background.
-/// Catches muted Dark Mode text such as `#B4B4B4` (2.08), `#A9B1D6` (2.09), `#9CA3AF` (2.54)
-/// while preserving intentional saturated accents such as `#FFA500` (1.97) or `#58A6FF` (2.50).
+/// Catches muted Dark Mode text such as `#B4B4B4` (2.07), `#A9B1D6` (2.11), `#9CA3AF` (2.54)
+/// while preserving intentional saturated accents such as `#FFA500` (1.97) or `#58A6FF` (2.53).
 /// Light-page greys such as `#999999` (2.85) and `#A6A6A6` (2.43) are kept without that evidence.
 const MIN_NEUTRAL_CONTRAST: f64 = 3.0;
 
@@ -410,6 +412,10 @@ fn story_background_rgb(doc: &Document, story: StoryRef) -> Option<Rgb> {
     let page = page_background(doc);
     let StoryRef::Part(id) = story else { return page };
     let part = doc.parts.get(&id)?;
+    // A comment is read on its balloon, not on the page; text boxes in comments assume the same.
+    if part.kind == PartKind::Comment {
+        return Some(Rgb::WHITE);
+    }
     if part.kind != PartKind::TextBox {
         return page;
     }
@@ -451,12 +457,14 @@ fn table_style_chr(doc: &Document, pos: &Pos) -> Option<CharProps> {
     wordcraft_layout::CellLook::new(doc, t).chr(ri, ci)
 }
 
-/// Normalize unreadable run and paragraph-mark colours in `p` against `para_bg`.
+/// Normalize unreadable run and paragraph-mark colours in `p` against `para_bg`. `table_chr` is
+/// the table style's character formatting for the cell; `chr_from_source` says that table style
+/// belongs to the pasted content (a pasted table) rather than the destination.
 fn normalize_para(
     styles: &wordcraft_doc::styles::StyleSheet,
     p: &mut Paragraph,
     para_style: Option<&str>,
-    table_chr: Option<&CharProps>,
+    (table_chr, chr_from_source): (Option<&CharProps>, bool),
     para_bg: Option<Bg>,
     ctx: Ctx,
 ) {
@@ -467,7 +475,7 @@ fn normalize_para(
         // A highlight or shading of the run came with the text, unless only the destination
         // table style supplies it.
         let run_bg = rc.highlight.or(rc.shading).map(|rgb| {
-            let source = table_chr.is_none() || {
+            let source = table_chr.is_none() || chr_from_source || {
                 let own = styles.resolve_char_in(para_style, None, &run.props);
                 own.highlight.or(own.shading).is_some()
             };
@@ -524,7 +532,7 @@ fn normalize_blocks(doc: &Document, blocks: &mut [Block], enclosing_bg: Option<B
             Block::Para(p) => {
                 let para_bg = para_shading(&doc.styles, &p.props, None, false).or(enclosing_bg);
                 let style = p.props.style.clone();
-                normalize_para(&doc.styles, p, style.as_deref(), None, para_bg, ctx);
+                normalize_para(&doc.styles, p, style.as_deref(), (None, false), para_bg, ctx);
             }
             Block::Table(t) => normalize_table(doc, t, enclosing_bg, ctx, 0),
         }
@@ -565,7 +573,7 @@ fn normalize_table(doc: &Document, t: &mut Table, enclosing_bg: Option<Bg>, ctx:
                     Block::Para(p) => {
                         let para_bg = para_shading(&doc.styles, &p.props, t_para.as_ref(), true).or(*cell_bg);
                         let style = p.props.style.clone();
-                        normalize_para(&doc.styles, p, style.as_deref(), cell_chr.as_ref(), para_bg, ctx);
+                        normalize_para(&doc.styles, p, style.as_deref(), (cell_chr.as_ref(), true), para_bg, ctx);
                     }
                     Block::Table(nested) => normalize_table(doc, nested, *cell_bg, ctx, depth + 1),
                 }
@@ -601,10 +609,11 @@ fn object_has_dark_fill(obj: &InlineObject) -> bool {
     false
 }
 
-fn block_has_dark_background(styles: &wordcraft_doc::styles::StyleSheet, block: &Block, depth: usize) -> bool {
+fn block_has_dark_background(doc: &Document, block: &Block, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
+    let styles = &doc.styles;
     match block {
         Block::Para(p) => {
             styles.resolve_para(&p.props).shading.is_some_and(is_dark)
@@ -614,25 +623,28 @@ fn block_has_dark_background(styles: &wordcraft_doc::styles::StyleSheet, block: 
                 })
                 || p.objects.iter().any(object_has_dark_fill)
         }
-        Block::Table(t) => t.rows.iter().any(|row| {
-            row.cells.iter().any(|c| c.props.shading.is_some_and(is_dark) || c.blocks.iter().any(|b| block_has_dark_background(styles, b, depth + 1)))
-        }),
+        Block::Table(t) => {
+            let look = wordcraft_layout::CellLook::new(doc, t);
+            t.rows.iter().enumerate().any(|(ri, row)| {
+                row.cells
+                    .iter()
+                    .enumerate()
+                    .any(|(ci, c)| look.fill(ri, ci).is_some_and(is_dark) || c.blocks.iter().any(|b| block_has_dark_background(doc, b, depth + 1)))
+            })
+        }
     }
 }
 
 /// Whether the pasted `blocks` (and `parts`, the text box stories they show) carry a dark
-/// background: any paragraph shading, run highlight or shading, table cell fill, or text box or
-/// shape solid fill that is dark, meaning white contrasts with it at least as well as black.
+/// background: any paragraph shading, run highlight or shading, table cell fill (its own shading
+/// or its table style's), or text box or shape solid fill that is dark, meaning white contrasts
+/// with it at least as well as black. A fill that is half transparent or more does not count.
 /// Such a background shows the content came from a dark source, so near-neutral text is held to
 /// [`MIN_NEUTRAL_CONTRAST`] on a destination background. A [`Fragment`] carries no page
 /// background, so there is nothing else to check.
-fn fragment_has_dark_background<'a>(
-    styles: &wordcraft_doc::styles::StyleSheet,
-    blocks: impl IntoIterator<Item = &'a Block>,
-    parts: impl IntoIterator<Item = &'a Part>,
-) -> bool {
+fn fragment_has_dark_background<'a>(doc: &Document, blocks: impl IntoIterator<Item = &'a Block>, parts: impl IntoIterator<Item = &'a Part>) -> bool {
     let part_blocks = parts.into_iter().flat_map(|p| p.blocks.iter().map(|b| &**b));
-    blocks.into_iter().chain(part_blocks).any(|b| block_has_dark_background(styles, b, 0))
+    blocks.into_iter().chain(part_blocks).any(|b| block_has_dark_background(doc, b, 0))
 }
 
 struct FragPartScan<'a> {
@@ -664,13 +676,17 @@ fn resolve_frag_part_bg(
     id: u32,
     visiting: &mut HashSet<u32>,
     cache: &mut HashMap<u32, Option<Bg>>,
+    budget: &mut usize,
 ) -> (Option<Option<Bg>>, bool) {
     if let Some(&cached) = cache.get(&id) {
         return (Some(cached), false);
     }
-    if !visiting.insert(id) {
+    // Like `resolve_doc_text_box`: results that hit a cycle are not cached, so the number of
+    // parts resolved per paste is bounded instead.
+    if *budget == 0 || visiting.len() >= MAX_DEPTH || !visiting.insert(id) {
         return (Some(None), true);
     }
+    *budget -= 1;
     let auto_color = ctx.frag.parts.get(&id).and_then(|p| p.body.auto_color);
     let mut targets = BoxTargets::new([(id, auto_color)]);
     scan_frag_blocks_for_parts(ctx, &mut targets);
@@ -679,7 +695,7 @@ fn resolve_frag_part_bg(
         if !blocks_have_target(&p.blocks, Some(*pid), &targets, 0) {
             continue;
         }
-        let (parent_res, cycled) = resolve_frag_part_bg(ctx, *pid, visiting, cache);
+        let (parent_res, cycled) = resolve_frag_part_bg(ctx, *pid, visiting, cache, budget);
         hit_cycle |= cycled;
         let parent_bg = parent_res.flatten();
         let bg = Backdrop { inline: parent_bg, float: if parent_bg == ctx.dest_enclosing_bg { ctx.dest_enclosing_bg } else { None } };
@@ -704,7 +720,7 @@ pub(super) fn normalize_fragment(doc: &Document, at: &Pos, frag: &mut Fragment) 
     let table_chr = table_style_chr(doc, at);
     let dest_para = doc.para_at(at);
     let dest_para_shading = dest_para.and_then(|p| para_shading(&doc.styles, &p.props, table_para.as_ref(), false).map(|b| Bg::dest(b.rgb)));
-    let dark_source = fragment_has_dark_background(&doc.styles, frag.blocks.iter(), frag.parts.values());
+    let dark_source = fragment_has_dark_background(doc, frag.blocks.iter(), frag.parts.values());
     let ctx = Ctx { story_auto, dark_source };
     let is_dest_empty = dest_para.is_some_and(Paragraph::is_empty);
     let dest_style = dest_para.and_then(|p| p.props.style.clone());
@@ -722,12 +738,12 @@ pub(super) fn normalize_fragment(doc: &Document, at: &Pos, frag: &mut Fragment) 
                 let effective_shading = if is_dest_empty && dest_para_shading.is_none() { src_shading } else { dest_para_shading };
                 let para_bg = effective_shading.or(dest_enclosing_bg);
                 first_para_bg = para_bg;
-                normalize_para(&doc.styles, p, dest_style.as_deref(), table_chr.as_ref(), para_bg, ctx);
+                normalize_para(&doc.styles, p, dest_style.as_deref(), (table_chr.as_ref(), false), para_bg, ctx);
             }
             Block::Para(p) => {
                 let para_bg = para_shading(&doc.styles, &p.props, table_para.as_ref(), false).or(dest_enclosing_bg);
                 let style = p.props.style.clone();
-                normalize_para(&doc.styles, p, style.as_deref(), table_chr.as_ref(), para_bg, ctx);
+                normalize_para(&doc.styles, p, style.as_deref(), (table_chr.as_ref(), false), para_bg, ctx);
             }
             Block::Table(t) => normalize_table(doc, t, dest_enclosing_bg, ctx, 0),
         }
@@ -742,8 +758,9 @@ pub(super) fn normalize_fragment(doc: &Document, at: &Pos, frag: &mut Fragment) 
         if !nested_sources.is_empty() {
             let mut visiting = HashSet::new();
             let mut cache = HashMap::new();
+            let mut budget = 64;
             for pid in nested_sources {
-                let (parent_res, _) = resolve_frag_part_bg(&scan_ctx, pid, &mut visiting, &mut cache);
+                let (parent_res, _) = resolve_frag_part_bg(&scan_ctx, pid, &mut visiting, &mut cache, &mut budget);
                 let parent_bg = parent_res.flatten();
                 let bg = Backdrop { inline: parent_bg, float: if parent_bg == dest_enclosing_bg { dest_enclosing_bg } else { None } };
                 if let Some(part) = frag.parts.get(&pid) {
@@ -801,60 +818,60 @@ pub(super) fn normalize_table_cells(doc: &mut Document, story: StoryRef, tp: &Pa
         }
         (t_para, info)
     };
-    let styles = doc.styles.clone();
     let dark_source = doc.table(story, tp).is_some_and(|t| {
         rows.clone().any(|ri| {
             t.rows.get(ri).is_some_and(|row| {
                 cols.clone().any(|ci| {
                     row.cells
                         .get(ci)
-                        .is_some_and(|c| c.props.shading.is_some_and(is_dark) || c.blocks.iter().any(|b| block_has_dark_background(&styles, b, 0)))
+                        .is_some_and(|c| c.props.shading.is_some_and(is_dark) || c.blocks.iter().any(|b| block_has_dark_background(doc, b, 0)))
                 })
             })
         })
     });
     let ctx = Ctx { story_auto, dark_source };
-    let Ok(t) = doc.table_mut(story, tp) else { return };
-    for (r_idx, ri) in rows.enumerate() {
-        let Some(row) = t.rows.get_mut(ri) else { break };
-        for (c_idx, ci) in cols.clone().enumerate() {
-            let Some(cell) = row.cells.get_mut(ci) else { break };
-            let (cell_bg, cell_chr) = &cell_info[r_idx][c_idx];
-            for cb in &mut cell.blocks {
-                normalize_cell_block(&styles, cb, t_para.as_ref(), cell_chr.as_ref(), *cell_bg, ctx, 0);
+    // Normalize copies of the cells' blocks while the document is only read (a nested table
+    // resolves its style through it), then write the result back.
+    let mut normalized = Vec::new();
+    if let Some(t) = doc.table(story, tp) {
+        for (r_idx, ri) in rows.enumerate() {
+            let Some(row) = t.rows.get(ri) else { break };
+            for (c_idx, ci) in cols.clone().enumerate() {
+                let Some(cell) = row.cells.get(ci) else { break };
+                let (cell_bg, cell_chr) = &cell_info[r_idx][c_idx];
+                let mut blocks = cell.blocks.clone();
+                for cb in &mut blocks {
+                    normalize_cell_block(doc, cb, t_para.as_ref(), cell_chr.as_ref(), *cell_bg, ctx);
+                }
+                normalized.push((ri, ci, blocks));
             }
+        }
+    }
+    let Ok(t) = doc.table_mut(story, tp) else { return };
+    for (ri, ci, blocks) in normalized {
+        if let Some(cell) = t.rows.get_mut(ri).and_then(|row| row.cells.get_mut(ci)) {
+            cell.blocks = blocks;
         }
     }
 }
 
+/// Normalize one block of a destination cell that took the pasted cell's content. A nested table
+/// is part of that content, so it is handled like a table of a pasted fragment.
 fn normalize_cell_block(
-    styles: &wordcraft_doc::StyleSheet,
+    doc: &Document,
     block: &mut Arc<Block>,
     t_para: Option<&ParaProps>,
     cell_chr: Option<&CharProps>,
     cell_bg: Option<Bg>,
     ctx: Ctx,
-    depth: usize,
 ) {
-    if depth > MAX_DEPTH {
-        return;
-    }
     match Arc::make_mut(block) {
         Block::Para(p) => {
-            let para_bg = para_shading(styles, &p.props, t_para, false).or(cell_bg);
+            let para_bg = para_shading(&doc.styles, &p.props, t_para, false).or(cell_bg);
             let pstyle = p.props.style.clone();
-            normalize_para(styles, p, pstyle.as_deref(), cell_chr, para_bg, ctx);
+            normalize_para(&doc.styles, p, pstyle.as_deref(), (cell_chr, false), para_bg, ctx);
         }
-        Block::Table(t) => {
-            for row in &mut t.rows {
-                for cell in &mut row.cells {
-                    let nested_bg = if cell.props.picture.is_some() { None } else { cell.props.shading.map(Bg::src).or(cell_bg) };
-                    for cb in &mut cell.blocks {
-                        normalize_cell_block(styles, cb, None, None, nested_bg, ctx, depth + 1);
-                    }
-                }
-            }
-        }
+        Block::Table(t) => normalize_table(doc, t, cell_bg, ctx, 1),
     }
 }
 
@@ -863,6 +880,63 @@ mod tests {
     use super::*;
     use wordcraft_doc::para::{OBJ, ShapeKind};
     use wordcraft_doc::{Part, Table, para_block};
+
+    /// A nested table of a pasted cell is judged on its own style's fill, not on the light
+    /// destination cell around it: white text on a dark style fill stays white.
+    #[test]
+    fn cell_overwrite_judges_a_nested_table_on_its_style_fill() {
+        use wordcraft_doc::styles::{PartFormat, Style, StyleKind, TablePart};
+        let mut style = Style { id: "DarkHdr".into(), name: "DarkHdr".into(), kind: StyleKind::Table, ..Default::default() };
+        style.set_table_part(TablePart::FirstRow, PartFormat { fill: Some(Rgb::BLACK), ..Default::default() });
+        let mut doc = Document::default();
+        Arc::make_mut(&mut doc.styles).styles.push(style);
+        let white = CharProps { color: Some(TextColor::Rgb(Rgb::WHITE)), ..Default::default() };
+        let mut nested = Table::new(2, 1, 100.0);
+        nested.props.style = Some("DarkHdr".into());
+        nested.props.look.header_row = true;
+        nested.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("Head", white))];
+        let mut outer = Table::new(1, 1, 400.0);
+        outer.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(nested))];
+        doc.body = vec![Arc::new(Block::Table(outer))];
+
+        normalize_table_cells(&mut doc, StoryRef::Body, &Path::top(0), 0..1, 0..1);
+
+        let outer = doc.table(StoryRef::Body, &Path::top(0)).unwrap();
+        let nested = outer.rows[0].cells[0].blocks[0].as_table().unwrap();
+        let para = nested.rows[0].cells[0].blocks[0].as_para().unwrap();
+        assert_eq!(para.props_of_char(0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+    }
+
+    /// A shading that the pasted table's own style gives its text came with the text, so it is
+    /// judged by the 1.8 limit only, even when the paste shows a dark source elsewhere.
+    #[test]
+    fn pasted_table_style_shading_is_a_source_background() {
+        use wordcraft_doc::styles::{PartFormat, Style, StyleKind, TablePart};
+        let mut style = Style { id: "HlHdr".into(), name: "HlHdr".into(), kind: StyleKind::Table, ..Default::default() };
+        style.set_table_part(
+            TablePart::FirstRow,
+            PartFormat { chr: CharProps { shading: Some(Rgb::WHITE), ..Default::default() }, ..Default::default() },
+        );
+        let mut doc = Document::default();
+        Arc::make_mut(&mut doc.styles).styles.push(style);
+        let grey = Rgb(0x99, 0x99, 0x99);
+        let mut t = Table::new(2, 1, 100.0);
+        t.props.style = Some("HlHdr".into());
+        t.props.look.header_row = true;
+        t.rows[0].cells[0].blocks =
+            vec![para_block(Paragraph::with_text("Grey", CharProps { color: Some(TextColor::Rgb(grey)), ..Default::default() }))];
+        let mut dark = Paragraph::with_text("Dark", CharProps::default());
+        dark.props.shading = Some(Rgb::BLACK);
+        let mut frag = Fragment::default();
+        frag.blocks = vec![Block::Table(t), Block::Para(dark)];
+        let at = Pos { story: StoryRef::Body, path: Path::top(0), off: 0 };
+
+        normalize_fragment(&doc, &at, &mut frag);
+
+        let t = frag.blocks[0].as_table().unwrap();
+        let para = t.rows[0].cells[0].blocks[0].as_para().unwrap();
+        assert_eq!(para.props_of_char(0).color, Some(TextColor::Rgb(grey)));
+    }
 
     #[test]
     fn fragment_no_fill_textbox_uses_destination_cell_shading_and_keeps_solid_fill() {

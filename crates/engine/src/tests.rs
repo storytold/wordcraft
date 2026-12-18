@@ -3029,6 +3029,25 @@ fn paste_keeps_white_text_on_its_own_coloured_fill() {
     assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color, white, "black on black fixed");
 }
 
+/// Paste Special › Keep formatting adds the space after sentence punctuation that a plain paste
+/// adds (#8207 review).
+#[test]
+fn paste_special_keep_formatting_adds_the_space_after_sentence_punctuation() {
+    let mut texts = Vec::new();
+    for cmd in ["edit.paste", "edit.pasteSpecial"] {
+        let mut s = self::s();
+        run(&mut s, "document.setText", json!({"text": "alpha"}));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "document.setText", json!({"text": "alpha Done."}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, cmd, if cmd == "edit.paste" { json!({}) } else { json!({"as": "formatted"}) });
+        texts.push(text(&s));
+    }
+    assert_eq!(texts[0], "alpha Done. alpha");
+    assert_eq!(texts[1], texts[0], "Keep formatting spaces the paste like Paste does");
+}
+
 /// Intentional colours with adequate contrast and dark-mode text inside a preserved dark
 /// container are kept, while white text merged into an existing unshaded paragraph is cleared (#8207).
 #[test]
@@ -3166,7 +3185,11 @@ fn rtf_paste_special_dark_destinations_and_internal_copy_contrast() {
             _ => None,
         })
         .collect();
-    assert_eq!(drawn_colors, vec![("White", wordcraft_doc::Rgb::WHITE), ("Black", wordcraft_doc::Rgb::WHITE)]);
+    assert_eq!(drawn_colors.iter().map(|(t, _)| *t).collect::<Vec<_>>(), ["White", "Black"]);
+    for (word, color) in &drawn_colors {
+        let ratio = cmd::accessibility::contrast_ratio(*color, wordcraft_doc::Rgb::BLACK);
+        assert!(ratio >= 4.5, "{word} is drawn {color:?} on the black page: {ratio:.2}:1");
+    }
 
     // Unshaded white page keeps automatic (`None`) drawing black for cleared white text.
     let mut s = self::s();
@@ -3181,7 +3204,11 @@ fn rtf_paste_special_dark_destinations_and_internal_copy_contrast() {
             _ => None,
         })
         .collect();
-    assert_eq!(white_page_colors, vec![wordcraft_doc::Rgb::BLACK]);
+    assert!(!white_page_colors.is_empty());
+    for color in white_page_colors {
+        let ratio = cmd::accessibility::contrast_ratio(color, wordcraft_doc::Rgb::WHITE);
+        assert!(ratio >= 4.5, "the pasted text is drawn {color:?} on the white page: {ratio:.2}:1");
+    }
 
     // Dark-filled text box preserves white text.
     let mut s = self::s();
@@ -3227,7 +3254,11 @@ fn rtf_paste_special_dark_destinations_and_internal_copy_contrast() {
             _ => None,
         })
         .collect();
-    assert_eq!(box_colors, vec![wordcraft_doc::Rgb::BLACK]);
+    assert!(!box_colors.is_empty());
+    for color in box_colors {
+        let ratio = cmd::accessibility::contrast_ratio(color, wordcraft_doc::Rgb::WHITE);
+        assert!(ratio >= 4.5, "the pasted text is drawn {color:?} in the white text box: {ratio:.2}:1");
+    }
 
     // Pasting a dark HTML table into an unshaded WordCraft table keeps the copied cell's dark shading
     // (#10266), so its white text stays readable on the fill it lands on; Paste as Nested Table keeps both too.
@@ -3265,12 +3296,31 @@ fn rtf_paste_special_dark_destinations_and_internal_copy_contrast() {
     assert_eq!(props_at(&s, 4).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
 }
 
+/// Every glyph run on the first page that contains `word` is drawn with at least 4.5:1 contrast
+/// against `backdrop`.
+fn assert_drawn_readable(s: &mut Session, word: &str, backdrop: wordcraft_doc::Rgb) {
+    let layout = s.layout();
+    let draws = wordcraft_layout::display::page_display(&s.doc, &layout.pages[0], &Default::default());
+    let colors: Vec<wordcraft_doc::Rgb> = draws
+        .iter()
+        .filter_map(|d| match d {
+            wordcraft_layout::display::Draw::Glyphs { text, color, .. } if text.contains(word) => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert!(!colors.is_empty(), "{word} is drawn");
+    for color in colors {
+        let ratio = cmd::accessibility::contrast_ratio(color, backdrop);
+        assert!(ratio >= 4.5, "{word} is drawn {color:?} on {backdrop:?}: {ratio:.2}:1");
+    }
+}
+
 /// Edge cases for paste contrast normalisation (#8207 review):
 /// - inherited character shading from destination paragraph style keeps white text readable;
 /// - linked text boxes with disagreeing fills do not clear white text using only the first box;
 /// - non-collapsed selection resolves destination paragraph properties after deleting selection;
-/// - per-cell table-region style overrides direct white to `Auto` on an unshaded cell;
-/// - cell overwrite / row insertion defers normalisation until destination cells are kept;
+/// - per-cell table-region style keeps direct white text from drawing white on an unshaded cell;
+/// - a table pasted over a cell (cell overwrite) is normalised after the destination cells are kept;
 /// - table-wide `t.props.shading` (not drawn by layout) is ignored so dark text stays intact.
 #[test]
 fn paste_contrast_edge_cases_match_layout_and_selection_deletion() {
@@ -3348,9 +3398,7 @@ fn paste_contrast_edge_cases_match_layout_and_selection_deletion() {
     }
     run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
     run(&mut s, "edit.paste", json!({"text": "Hdr", "html": r#"<span style="color:#ffffff">Hdr</span>"#}));
-    let t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
-    let hdr_p = t.rows[0].cells[0].blocks[0].as_para().unwrap();
-    assert_eq!(hdr_p.props_of_char(0).color, Some(TextColor::Auto), "must override FirstRow white style with Auto");
+    assert_drawn_readable(&mut s, "Hdr", Rgb::WHITE);
 
     // 4b. Post-overwrite pass also uses FirstRow conditional style when overwriting a table cell.
     run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
@@ -3362,9 +3410,7 @@ fn paste_contrast_edge_cases_match_layout_and_selection_deletion() {
             "html": r#"<table><tr><td style="color:#ffffff">Over</td></tr></table>"#,
         }),
     );
-    let t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
-    let hdr_p = t.rows[0].cells[0].blocks[0].as_para().unwrap();
-    assert_eq!(hdr_p.props_of_char(0).color, Some(TextColor::Auto), "post-overwrite must override FirstRow white style with Auto");
+    assert_drawn_readable(&mut s, "Over", Rgb::WHITE);
 
     // 5a/5b. A pasted cell keeps the copied cell's shading (#10266), so contrast is judged against that fill,
     // not against the destination cell's old shading.
@@ -3465,6 +3511,47 @@ fn paste_contrast_edge_cases_match_layout_and_selection_deletion() {
     }
     let flat_p = leaf.rows[0].cells[0].blocks[0].as_para().unwrap();
     assert_eq!(flat_p.props_of_char(0).color, None, "flattened cell text on white page clears white color");
+}
+
+/// A copied table too deep to nest becomes its paragraphs; as one pasted block it still leaves the
+/// destination paragraph's own formatting alone, as an internal copy does (#8207 review).
+#[test]
+fn pasting_a_table_too_deep_to_nest_keeps_the_destination_paragraph_formatting() {
+    let mut s = self::s();
+    let max_depth = wordcraft_doc::table::MAX_TABLE_DEPTH;
+    for depth in 0..max_depth {
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+        let path: Vec<usize> = std::iter::repeat_n([0usize, 0, 0], depth + 1).flatten().chain([0]).collect();
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": path, "off": 0}}));
+    }
+    let leaf_align = |s: &Session| {
+        let mut t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        for _ in 0..max_depth - 1 {
+            t = t.rows[0].cells[0].blocks[0].as_table().unwrap();
+        }
+        t.rows[0].cells[0].blocks[0].as_para().unwrap().props.align
+    };
+    // A destination paragraph with formatting of its own keeps it; an empty one would adopt the
+    // pasted paragraph's.
+    {
+        let mut t = s.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        for _ in 0..max_depth - 1 {
+            t = match std::sync::Arc::make_mut(&mut t.rows[0].cells[0].blocks[0]) {
+                wordcraft_doc::Block::Table(inner) => inner,
+                _ => panic!("expected a nested table"),
+            };
+        }
+        let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut t.rows[0].cells[0].blocks[0]) else { panic!("expected a paragraph") };
+        p.props.align = Some(wordcraft_doc::Align::Right);
+    }
+    let before = leaf_align(&s);
+    assert!(before.is_some());
+    run(
+        &mut s,
+        "edit.pasteNestedTable",
+        json!({"text": "Deep", "html": r#"<table><tr><td><p style="text-align:center">Deep</p></td></tr></table>"#}),
+    );
+    assert_eq!(leaf_align(&s), before, "the destination paragraph keeps its alignment");
 }
 
 /// Drawing Canvas fills propagate to no-fill members, inline nested text boxes inherit their

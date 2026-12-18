@@ -526,7 +526,8 @@ pub fn cell_borders(doc: &wordcraft_doc::Document, t: &Table, ri: usize, ci: usi
 }
 
 /// The background fill colour of cell `ci` of row `ri`: the cell's own shading, else the table
-/// style's conditional part shading (matching what layout draws). For many cells of one table,
+/// style's conditional part shading (matching what layout draws; a vertically merged continuation
+/// cell takes its restart cell's). For many cells of one table,
 /// [`CellLook`] resolves the table's style and grid width once.
 pub fn cell_fill(doc: &wordcraft_doc::Document, t: &Table, ri: usize, ci: usize) -> Option<Rgb> {
     CellLook::new(doc, t).fill(ri, ci)
@@ -556,8 +557,28 @@ impl<'a> CellLook<'a> {
         Some(region_of(self.t, Some(st), ri, self.t.grid_col(ri, ci), cell.span(), ncols))
     }
 
-    /// Background fill colour of cell `ci` of row `ri`, matching the fill passed to `Placed::Fill`.
+    /// Background fill colour of cell `ci` of row `ri`, matching the fill layout draws there. A
+    /// vertically merged continuation cell draws the fill of the restart cell above it in its grid
+    /// column, not its own.
     pub fn fill(&self, ri: usize, ci: usize) -> Option<Rgb> {
+        let cell = self.t.rows.get(ri)?.cells.get(ci)?;
+        if cell.props.vmerge != VMerge::Continue {
+            return self.own_fill(ri, ci);
+        }
+        let g = self.t.grid_col(ri, ci);
+        for k in (0..ri).rev() {
+            let above = self.t.cell_at_grid(k, g).filter(|&c| self.t.grid_col(k, c) == g)?;
+            match self.t.rows.get(k)?.cells.get(above)?.props.vmerge {
+                VMerge::Continue => {}
+                VMerge::Restart => return self.own_fill(k, above),
+                VMerge::None => return None,
+            }
+        }
+        None
+    }
+
+    /// The fill of cell `ci` of row `ri` from its own shading, else its region of the table style.
+    fn own_fill(&self, ri: usize, ci: usize) -> Option<Rgb> {
         let cell = self.t.rows.get(ri)?.cells.get(ci)?;
         if let Some(shading) = cell.props.shading {
             return Some(shading);
@@ -2572,6 +2593,24 @@ mod merged_min_height_tests {
             row.props.height = Some(height);
         }
         table
+    }
+
+    /// Layout paints the restart cell's fill over the whole merge, so a continuation cell's fill
+    /// is the restart's, whatever shading the continuation itself carries.
+    #[test]
+    fn continuation_cell_fill_is_the_restart_cells() {
+        let doc = wordcraft_doc::Document::default();
+        let mut table = three_row_merge();
+        table.rows[0].cells[1].props.shading = Some(Rgb(0x10, 0x20, 0x30));
+        table.rows[1].cells[1].props.shading = Some(Rgb::WHITE);
+        table.rows[3].cells[1].props.shading = Some(Rgb(0x40, 0x50, 0x60));
+        let look = CellLook::new(&doc, &table);
+        assert_eq!(look.fill(0, 1), Some(Rgb(0x10, 0x20, 0x30)));
+        assert_eq!(look.fill(1, 1), Some(Rgb(0x10, 0x20, 0x30)), "continuation shows the restart's fill");
+        assert_eq!(look.fill(2, 1), Some(Rgb(0x10, 0x20, 0x30)), "so does a later continuation");
+        assert_eq!(look.fill(3, 1), Some(Rgb(0x40, 0x50, 0x60)), "a cell outside the merge keeps its own");
+        table.rows[0].cells[1].props.shading = None;
+        assert_eq!(CellLook::new(&doc, &table).fill(2, 1), None, "an unshaded restart leaves the merge unfilled");
     }
 
     #[test]
