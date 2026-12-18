@@ -3268,3 +3268,43 @@ fn column_replacement_reconnects_linked_text_box() {
         assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]], "{command}");
     }
 }
+
+/// Copying a linked box's anchor and pasting it over the same column selection preserves A -> B' -> C.
+#[test]
+fn column_paste_of_copied_linked_box_preserves_chain() {
+    let obj = wordcraft_doc::para::OBJ.len_utf8();
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("caret.set", &json!({"pos": Pos::body(0, obj)})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("caret.set", &json!({"pos": Pos::body(1, obj)})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    let c = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("shape.link", &json!({"target": 2})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]]);
+
+    let start = Pos::body(1, 0);
+    let end = Pos::body(1, obj);
+    let sel = crate::Selection { anchor: start.clone(), focus: end.clone() };
+    s.sel = sel.clone();
+    s.column = Some(crate::ColumnBlock { sel, anchor_x: 0.0, focus_x: 1.0, segments: vec![(start, end)], cells: None });
+    let copied = s.run("edit.copy", &json!({})).unwrap();
+    let text = copied["text"].as_str().unwrap().to_owned();
+    s.run("edit.paste", &json!({"text": text})).unwrap();
+
+    let chains = s.doc.text_box_chains();
+    assert_eq!(chains.len(), 1, "expected a single A -> B' -> C chain: {chains:?}");
+    assert_eq!(chains[0].len(), 3, "expected A -> B' -> C: {chains:?}");
+    assert_eq!(chains[0][0], a);
+    assert_eq!(chains[0][2], c);
+    let b_prime = chains[0][1];
+    assert_eq!(s.doc.parts[&a].body.next, Some(b_prime));
+    assert_eq!(s.doc.parts[&b_prime].body.next, Some(c));
+
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]]);
+}

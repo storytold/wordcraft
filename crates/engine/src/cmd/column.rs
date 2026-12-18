@@ -202,11 +202,17 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             // A paste that replaces a block of words keeps what is around them, as it does for
             // an ordinary selection (#6931): the text is gone once deleted, so decide first.
             let replaces_word = id.starts_with("edit.paste") && super::paste::block_starts_with_word(s, &segs);
-            delete_and_repair(s, &segs)?;
+            let before = super::anchored_text_boxes_before_delete(s);
+            delete(s, &segs)?;
             let adjusts = s.prefs.paste_adjusts_spacing;
             s.prefs.paste_adjusts_spacing = adjusts && !replaces_word;
             let r = run(s, v);
             s.prefs.paste_adjusts_spacing = adjusts;
+            if r.is_ok()
+                && let Some(before) = before
+            {
+                super::repair_deleted_text_boxes(s, &before);
+            }
             r
         }
         _ if mutates => {
