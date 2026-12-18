@@ -988,9 +988,9 @@ mod tests {
             host.form_mut().regions[part_index(TablePart::WholeTable)].size = other_size.clone();
         }
         steps(&mut h);
-        h.get_by_label("Apply formatting to:").click();
+        h.get_by_label(tl!("Apply formatting to:")).click();
         steps(&mut h);
-        h.get_by_label("Header Row").click();
+        h.get_by_label(tl!("Header Row")).click();
         steps(&mut h);
         h.get_by_role_and_label(Role::ComboBox, "Size:").click();
         steps(&mut h);
@@ -1051,8 +1051,8 @@ mod tests {
             let font = h.get_by_role_and_label(Role::ComboBox, "Font:").rect();
             let size = h.get_by_role_and_label(Role::ComboBox, "Size:").rect();
             let underline = h.get_by_role_and_label(Role::Button, "Underline").rect();
-            let font_color = h.query_all_by_label("Font color: No Color").next().expect("font color field").rect();
-            let fill = h.query_all_by_label("Fill color: No Color").next().expect("fill color field").rect();
+            let font_color = h.query_all_by_label(tl!("Font color: No Color")).next().expect("font color field").rect();
+            let fill = h.query_all_by_label(tl!("Fill color: No Color")).next().expect("fill color field").rect();
             let borders = h.get_by_role_and_label(Role::Button, "Borders:").rect();
             let align = h.get_by_role_and_label(Role::Button, "Alignment: Auto").rect();
             assert!(size.width() < font.width(), "Size box should be narrower than Font box: size={size:?} font={font:?}");
@@ -1100,9 +1100,9 @@ mod tests {
         app.ui.tab = "Insert".into();
         let mut h = harness(app);
         steps(&mut h);
-        h.get_by_label("Apply formatting to:").click();
+        h.get_by_label(tl!("Apply formatting to:")).click();
         steps(&mut h);
-        h.get_by_label("Even Banded Rows").click();
+        h.get_by_label(tl!("Even Banded Rows")).click();
         steps(&mut h);
         for label in ["Bold", "Italic", "Underline"] {
             // An off toggle button reports no toggled state; only an on one says `True`.
@@ -1184,14 +1184,14 @@ mod tests {
         app.ui.tab = "Insert".into();
         let mut h = harness(app);
         steps(&mut h);
-        h.get_by_label("Apply formatting to:").click();
+        h.get_by_label(tl!("Apply formatting to:")).click();
         steps(&mut h);
-        h.get_by_label("Header Row").click();
+        h.get_by_label(tl!("Header Row")).click();
         steps(&mut h);
         // The Borders: field names its button by the field's label.
-        h.get_by_label("Borders:").click();
+        h.get_by_label(tl!("Borders:")).click();
         steps(&mut h);
-        h.get_by_label("No Border").click();
+        h.get_by_label(tl!("No Border")).click();
         steps(&mut h);
         h.get_by_label("OK").click();
         steps(&mut h);

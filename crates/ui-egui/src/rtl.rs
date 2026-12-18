@@ -365,7 +365,7 @@ mod tests {
                 root(ui, |ui| {
                     Table::new("t").columns(2).show(ui, |t| {
                         t.row(|r| {
-                            let label = r.cell(|ui| ui.label("Label:"));
+                            let label = r.cell(|ui| ui.label(tl!("Label:")));
                             let field = r.cell(|ui| ui.add(egui::TextEdit::singleline(&mut String::new()).desired_width(80.0)));
                             centres = (label.rect.center().x, field.rect.center().x);
                         });

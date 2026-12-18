@@ -77,7 +77,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut WordApp) {
     let ctx = ui.ctx().clone();
     heading(ui, "New");
     let mut query = std::mem::take(&mut app.backstage_state.query);
-    let _ = TextField::search(label("Search for templates"), Bind::bound(&mut query)).placeholder(label("Search for templates")).show(ui);
+    let _ = TextField::search(label(tl!("Search for templates")), Bind::bound(&mut query)).placeholder(label(tl!("Search for templates"))).show(ui);
     app.backstage_state.query = query.clone();
     let _ = Stack::new().gap(Gap::Section).fill_width().show(ui, |ui, cx| {
         let key = (app.session.prefs.user_templates_folder.clone(), app.services.templates_dir.clone());
@@ -92,7 +92,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut WordApp) {
         let found = matching_templates(&query);
         let personal_found = matching_personal(&query, &personal);
         if found.is_empty() && personal_found.is_empty() {
-            let _ = Notice::new(Tone::Neutral, label("No templates match your search.")).show(ui);
+            let _ = Notice::new(Tone::Neutral, label(tl!("No templates match your search."))).show(ui);
             return;
         }
         let store = thumbs::store(&ctx);
@@ -103,7 +103,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut WordApp) {
             let (store, source) = (&store, &source);
             let cards = template_cards(&found);
             let items = keyed(&cards, |t: &Template| t.id.clone()).with_text(|t| Cow::Borrowed(t.name.as_str()));
-            let out = grid(label("Templates"), wide, high).show_items(ui, &items, &mut |id, _| {
+            let out = grid(label(tl!("Templates")), wide, high).show_items(ui, &items, &mut |id, _| {
                 let Some(card) = cards.iter().find(|c| &c.id == id) else { return Tile::new(Label::Empty) };
                 let thumb = ThumbKey::Template(card.id.clone());
                 Tile::new(Label::from(card.name.clone()))
@@ -121,14 +121,14 @@ pub(super) fn show(ui: &mut Ui, app: &mut WordApp) {
             return;
         }
         subheading(ui, "Personal");
-        if clicked(&Button::new(label("Refresh")).id_salt("personal-refresh").tooltip(folder.to_string_lossy().into_owned()).show(ui)) {
+        if clicked(&Button::new(label(tl!("Refresh"))).id_salt("personal-refresh").tooltip(folder.to_string_lossy().into_owned()).show(ui)) {
             app.backstage_state.personal = Some(read_listing(app));
         }
         if let Some(error) = app.backstage_state.personal_error.clone() {
             super::error_line(ui, &error);
         }
         if personal.is_empty() {
-            let _ = Notice::new(Tone::Neutral, label("Templates you save in your templates folder show up here.")).show(ui);
+            let _ = Notice::new(Tone::Neutral, label(tl!("Templates you save in your templates folder show up here."))).show(ui);
             let _ = Notice::new(Tone::Neutral, folder.to_string_lossy().into_owned()).show(ui);
             return;
         }
@@ -141,7 +141,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut WordApp) {
         for category in categories {
             let tiles: Vec<&PersonalTemplate> = personal_found.iter().filter(|p| p.category == category).collect();
             let items = keyed(&tiles, |p: &&PersonalTemplate| p.path.clone()).with_text(|p| Cow::Borrowed(p.label.as_str()));
-            let name = if category.is_empty() { label("Personal templates") } else { Label::from(category.to_owned()) };
+            let name = if category.is_empty() { label(tl!("Personal templates")) } else { Label::from(category.to_owned()) };
             let out = grid(name, PAGE_WIDE, PAGE_HIGH).id_salt(("personal-templates", category.to_owned())).show_items(ui, &items, &mut |path, _| {
                 let Some(p) = tiles.iter().find(|p| &p.path == path) else { return Tile::new(Label::Empty) };
                 Tile::new(Label::from(p.label.clone())).thumb(ThumbAspect::new(PAGE_WIDE, PAGE_HIGH), paint_personal_card).tooltip(p.path.clone())

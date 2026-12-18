@@ -342,7 +342,7 @@ mod tests {
         h.run_steps(3);
         set(&mut h, id, "align", json!("center"));
         h.run_steps(2);
-        h.get_by_label("Symbol…").click();
+        h.get_by_label(tl!("Symbol…")).click();
         h.run_steps(3);
         assert!(h.state().dialog_host.shows_modal(), "the bullet's Symbol dialog is modal");
         let open = h.state().dialog_host.open_dialogs();
@@ -368,7 +368,7 @@ mod tests {
         h.run_steps(3);
         set(&mut h, id, "align", json!("center"));
         h.run_steps(2);
-        h.get_by_label("Symbol…").click();
+        h.get_by_label(tl!("Symbol…")).click();
         h.run_steps(3);
         let symbol = h.state().dialog_host.open_dialogs().last().unwrap().id;
         let ctx = h.ctx.clone();

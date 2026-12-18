@@ -139,14 +139,14 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
 /// Open: Browse for a file, then the recent documents.
 pub(super) fn open(ui: &mut Ui, app: &mut WordApp) {
     heading(ui, "Open");
-    if clicked(&Button::new(label("Browse…")).id_salt("open-browse").show(ui)) {
+    if clicked(&Button::new(label(tl!("Browse…"))).id_salt("open-browse").show(ui)) {
         let _ = app.run("ui.openFileDialog", json!({}));
     }
     // Linux and the BSDs (#576): the system dialog needs a file chooser portal or zenity; when it
     // doesn't show up, WordCraft's own browser is always one click away.
     #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
     if clicked(
-        &Button::new(label("Browse in WordCraft…"))
+        &Button::new(label(tl!("Browse in WordCraft…")))
             .id_salt("open-browse-own")
             .tooltip(tl!("Open a file with WordCraft's own browser when the system file dialog doesn't appear.").to_owned())
             .show(ui),
@@ -154,7 +154,7 @@ pub(super) fn open(ui: &mut Ui, app: &mut WordApp) {
         let _ = app.run("ui.fileBrowser", json!({"purpose": "open"}));
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
-    if app.object_pick_pending() && clicked(&Button::new(label("Continue Insert Object…")).id_salt("open-recover-object").show(ui)) {
+    if app.object_pick_pending() && clicked(&Button::new(label(tl!("Continue Insert Object…"))).id_salt("open-recover-object").show(ui)) {
         let _ = app.run("ui.fileBrowser", json!({"purpose": "object"}));
     }
     if let Some(error) = app.backstage_state.open_error.clone() {
@@ -186,7 +186,7 @@ fn recent_headers(ui: &mut Ui, date_width: f32, modified: &Label) {
     let height = env.tokens.typography.label.line_height;
     let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), height));
     let (date, name) = Flow::new(rect, env.direction.is_rtl()).take_end(date_width);
-    for (text, cell) in [(label("Name"), name.rect()), (modified.clone(), date)] {
+    for (text, cell) in [(label(tl!("Name")), name.rect()), (modified.clone(), date)] {
         let inset = env.tokens.space.gap.inline.min(cell.width() * 0.5);
         let caption = Text::new(text).role(super::TypeRole::Label).shade(Shade::Muted).elide(Elide::End);
         let response = caption.show_at(ui, cell.shrink2(egui::vec2(inset, 0.0)));
@@ -202,13 +202,13 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
     let env = Env::of(ui);
     let words = env.words::<ShellWords>();
     // A single collection has a label, not a tab switcher.
-    let mut badge = Badge::new(label("Recent")).variant(Variant::look(Emphasis::Solid, Tone::Accent));
+    let mut badge = Badge::new(label(tl!("Recent"))).variant(Variant::look(Emphasis::Solid, Tone::Accent));
     let gap = env.tokens.space.gap.inline;
     let size = badge.measure_in(ui, Proposal::Ideal) + egui::vec2(2.0 * gap, gap);
     let (_, rect) = ui.allocate_space(egui::vec2(size.x.min(ui.available_width()), size.y));
     let _ = badge.show_at(ui, rect);
     if recent.is_empty() {
-        let empty = if app.ui.backstage_page == "open" { label("Documents you open will show up here.") } else { words.no_recent.clone() };
+        let empty = if app.ui.backstage_page == "open" { label(tl!("Documents you open will show up here.")) } else { words.no_recent.clone() };
         let _ = Text::new(empty).shade(Shade::Muted).show(ui);
         return Vec::new();
     }
@@ -223,18 +223,18 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
         }
     }
 
-    let modified = label("Last Modified");
+    let modified = label(tl!("Last Modified"));
     // Reserve the same row height independently of the decorative file type icon.
     let row_height = ThumbSize::Custom(ThumbPoints::new(env.tokens.size.thumb.lg.round() as u16));
     let control = env.tokens.size.control.md;
     let date_width = control * if ui.available_width() >= 14.0 * control { 5.0 } else { 4.5 };
     recent_headers(ui, date_width, &modified);
     let columns = vec![
-        ColumnSpec::new(NAME, label("Name"), ColumnWidth::fill(1.0)),
+        ColumnSpec::new(NAME, label(tl!("Name")), ColumnWidth::fill(1.0)),
         ColumnSpec::new(MODIFIED, modified.clone(), ColumnWidth::Fixed(date_width)),
     ];
     let files = keyed(&recent, |file: &RecentFile| file.path.clone()).with_text(|file| Cow::Borrowed(file.name.as_str()));
-    let table = Table::<PathBuf>::new(label("Recent"), columns)
+    let table = Table::<PathBuf>::new(label(tl!("Recent")), columns)
         .header(false)
         .select(SelectMode::Single)
         .deletable(true)

@@ -340,6 +340,8 @@ impl OrganizerDialog {
                 ) {
                     self.requests.push(Request::Export);
                 }
+                // 主操作（转移样式）与次级操作（删除/重命名）之间留白分组。
+                ui.add_space(12.0);
                 if action(
                     ui,
                     "delete",

@@ -238,7 +238,7 @@ mod tests {
         let mut h = harness(app);
         h.run_steps(4);
         assert!(h.state().session.read_aloud.open, "the player is open");
-        let close = h.query_all(By::new().role(Role::Button).label("Close")).next().expect("close button on player");
+        let close = h.query_all(By::new().role(Role::Button).label(tl!("Close"))).next().expect("close button on player");
         close.click();
         h.run_steps(3);
         assert!(!h.state().session.read_aloud.open, "the player stops and closes");

@@ -347,7 +347,7 @@ mod tests {
         h.run_steps(3);
         assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), format!("The quick {replacement} fox."));
         assert!(form(h.state()).done());
-        h.get_by_label("Close").click();
+        h.get_by_label(tl!("Close")).click();
         h.run_steps(2);
         assert!(h.state().spelling_review.is_none());
         h.state_mut().run("edit.undo", json!({})).unwrap();
@@ -359,15 +359,15 @@ mod tests {
         let text = "The brwn fox and brwn dog.";
         let mut h = harness(text);
         let first = h.state().session.sel.clone();
-        h.get_by_label("Ignore Once").click();
+        h.get_by_label(tl!("Ignore Once")).click();
         h.run_steps(3);
         assert_ne!(h.state().session.sel, first);
         assert_eq!(form(h.state()).issue["text"], "brwn");
-        h.get_by_label("Ignore Once").click();
+        h.get_by_label(tl!("Ignore Once")).click();
         h.run_steps(3);
         assert!(form(h.state()).done());
         assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), text);
-        h.get_by_label("Check Again").click();
+        h.get_by_label(tl!("Check Again")).click();
         h.run_steps(3);
         assert_eq!(h.state().session.sel, first, "Ignore Once never adds a word to the dictionary");
     }
@@ -426,9 +426,9 @@ mod tests {
         let mut h = harness("The quick brown fox.");
         assert!(form(h.state()).done());
         // A notice is named by its text on more than one node (the notice and its message), so ask for any.
-        let notice = egui_kittest::kittest::By::new().label("The spelling and grammar check is complete.");
+        let notice = egui_kittest::kittest::By::new().label(tl!("The spelling and grammar check is complete."));
         assert!(h.query_all(notice).next().is_some(), "the completion notice shows");
-        h.get_by_label("Close").click();
+        h.get_by_label(tl!("Close")).click();
         h.run_steps(2);
         assert!(h.state().spelling_review.is_none());
     }

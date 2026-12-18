@@ -252,7 +252,7 @@ mod tests {
         let mut shapes = Vec::new();
         collect_shapes(&h.output().shapes, &mut shapes);
 
-        let adjust_rect = h.query_all(By::new().label("Adjust")).next().expect("missing Adjust group").rect();
+        let adjust_rect = h.query_all(By::new().label(tl!("Adjust"))).next().expect("missing Adjust group").rect();
 
         let mut seen = HashSet::new();
         for (label, in_adjust) in

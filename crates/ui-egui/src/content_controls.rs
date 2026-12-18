@@ -443,7 +443,7 @@ mod tests {
 
     /// Whether the page has the keyboard, for the framework and in the access tree a screen reader reads.
     fn page_focused(h: &egui_kittest::Harness<'static, WordApp>) -> bool {
-        let document = egui_kittest::kittest::By::new().role(egui::accesskit::Role::Canvas).label("Document");
+        let document = egui_kittest::kittest::By::new().role(egui::accesskit::Role::Canvas).label(tl!("Document"));
         h.state().canvas.focused(&h.ctx) && h.query_all(document).any(|n| n.is_focused())
     }
 
@@ -452,7 +452,7 @@ mod tests {
     #[test]
     fn pressing_the_list_button_keeps_the_caret_in_the_control() {
         let mut h = dropdown_harness();
-        h.get_by_label("Choose item").click();
+        h.get_by_label(tl!("Choose item")).click();
         for _ in 0..3 {
             h.step();
         }
@@ -466,7 +466,7 @@ mod tests {
     #[test]
     fn the_draw_table_tool_starts_a_stroke_over_the_list_button() {
         let mut h = dropdown_harness();
-        let at = h.get_by_label("Choose item").rect().center();
+        let at = h.get_by_label(tl!("Choose item")).rect().center();
         h.state_mut().canvas.table_tool = Some(crate::table_pen::TableTool::Draw);
         h.step();
         let depth = h.state().session.undo_depth();
@@ -499,7 +499,7 @@ mod tests {
 
     fn assert_list_close_returns_focus_to_page(h: &mut egui_kittest::Harness<'static, WordApp>) {
         let caret = h.state().session.sel.focus.clone();
-        let button = h.get_by_label("Choose item").rect().center();
+        let button = h.get_by_label(tl!("Choose item")).rect().center();
         click_at(h, button);
         assert!(popup_open(h.state()), "the list is open");
         assert_eq!(h.state().session.sel.focus, caret, "the list button leaves the caret in place");
@@ -566,7 +566,7 @@ mod tests {
             let story = wordcraft_doc::StoryRef::Body;
             let original = h.state().session.doc.plain_text(story);
             let caret_before = h.state().session.sel.focus.clone();
-            let button = h.get_by_label("Choose item").rect().center();
+            let button = h.get_by_label(tl!("Choose item")).rect().center();
             click_at(&mut h, button);
             assert!(popup_open(h.state()), "the list is open");
             assert_eq!(h.state().session.sel.focus, caret_before, "opening the list leaves the caret in place");
@@ -596,11 +596,11 @@ mod tests {
         let mut h = harness(app);
         focus_font_size(&mut h);
         let story = wordcraft_doc::StoryRef::Body;
-        let opener = h.get_by_label("Choose item").rect().center();
+        let opener = h.get_by_label(tl!("Choose item")).rect().center();
         click_at(&mut h, opener);
         assert!(popup_open(h.state()), "the calendar is open");
         assert_eq!(h.state().session.doc.plain_text(story), "2000-01-15tail text", "the date starts at the fixture value");
-        let today_button = h.get_by_label("Today").rect().center();
+        let today_button = h.get_by_label(tl!("Today")).rect().center();
         let text_for_today = || {
             let (year, month, day) = today();
             format!("{year:04}-{month:02}-{day:02}tail text")

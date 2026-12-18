@@ -702,7 +702,7 @@ mod tests {
             crate::test_harness::cjk_stand_in(&h.ctx);
             crate::test_harness::frames(&mut h, 6);
             if collapsed {
-                assert!(h.query_all(By::new().role(Role::Button).label("Bullets")).next().is_none(), "narrow Paragraph starts collapsed");
+                assert!(h.query_all(By::new().role(Role::Button).label(tl!("Bullets"))).next().is_none(), "narrow Paragraph starts collapsed");
                 h.get_by_role_and_label(Role::Button, "Paragraph").click();
                 crate::test_harness::frames(&mut h, 4);
             }
@@ -758,7 +758,7 @@ mod tests {
 
         let tooltip_visible = |h: &egui_kittest::Harness<'static, WordApp>| h.query_all_by_label_contains("Home › Font").count() > 0;
 
-        let bold = h.query_all(By::new().role(Role::Button).label("Bold")).next().expect("ribbon Bold button");
+        let bold = h.query_all(By::new().role(Role::Button).label(tl!("Bold"))).next().expect("ribbon Bold button");
         bold.focus();
         h.app_frame();
         h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
@@ -773,7 +773,7 @@ mod tests {
         }
         assert!(tooltip_visible(&h), "focused ribbon control should show its hint after tooltip delay");
 
-        let case_btn = h.query_all(By::new().role(Role::Button).label("Change Case")).next().expect("ribbon Change Case button");
+        let case_btn = h.query_all(By::new().role(Role::Button).label(tl!("Change Case"))).next().expect("ribbon Change Case button");
         case_btn.click();
         crate::test_harness::frames(&mut h, 3);
         assert!(!tooltip_visible(&h), "hint must not remain visible over an open ribbon menu");

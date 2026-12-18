@@ -811,7 +811,7 @@ mod tests {
         fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
             // The dialog body runs more than once a frame (measure, then draw): a framework component
             // keeps its identity across the passes, where a bare egui label clashes with itself.
-            craft::ui::display::Text::new("Body").show(ui);
+            craft::ui::display::Text::new(tl!("Body")).show(ui);
             true
         }
         fn commands(&self) -> Vec<(String, Value)> {
@@ -832,7 +832,7 @@ mod tests {
         let mut h = testing::harness(app);
         open_form(h.state_mut(), None, Closing::default());
         h.run_steps(4);
-        h.get_by_label("Remove").click();
+        h.get_by_label(tl!("Remove")).click();
         h.run_steps(4);
         let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
         assert!(text.contains("gone"), "the button's command ran: {text:?}");

@@ -17,39 +17,39 @@ use crate::WordApp;
 /// Recovery is a separate copy. Leaving this page never discards it.
 pub(super) fn recovery(ui: &mut Ui, app: &mut WordApp) {
     heading(ui, "Recover documents");
-    let _ = Text::new(label("Restore opens an unsaved copy. Your original file stays unchanged.")).show(ui);
+    let _ = Text::new(label(tl!("Restore opens an unsaved copy. Your original file stays unchanged."))).show(ui);
     if app.session.password.is_some() {
-        let _ = Text::new(label("Recovery is disabled while this document has a password.")).show(ui);
+        let _ = Text::new(label(tl!("Recovery is disabled while this document has a password."))).show(ui);
     }
     if let Some(error) = app.session.recovery_error() {
         error_line(ui, error);
     }
     if !app.session.recovery_ready() {
-        let _ = Text::new(label("Local recovery is unavailable or still loading.")).show(ui);
+        let _ = Text::new(label(tl!("Local recovery is unavailable or still loading."))).show(ui);
     }
     let documents = app.session.recovery_documents();
     if documents.is_empty() && app.session.recovery_ready() {
-        let _ = Text::new(label("No recovery copies.")).show(ui);
+        let _ = Text::new(label(tl!("No recovery copies."))).show(ui);
     }
     let busy = app.session.recovery_busy();
     for (at, doc) in documents.iter().enumerate() {
         let _ = Row::new().gap(Gap::Section).show(ui, |ui, _| {
             let _ = Text::new(doc.name.clone()).show(ui);
             let _ = Text::new(doc.saved_at.clone()).show(ui);
-            if clicked(&Button::new(label("Restore")).id_salt(("restore", at)).enabled(!busy).show(ui)) {
+            if clicked(&Button::new(label(tl!("Restore"))).id_salt(("restore", at)).enabled(!busy).show(ui)) {
                 let _ = app.run("file.recover", json!({"restore": doc.id}));
             }
-            if clicked(&Button::new(label("Discard…")).id_salt(("discard", at)).enabled(!busy).show(ui)) {
+            if clicked(&Button::new(label(tl!("Discard…"))).id_salt(("discard", at)).enabled(!busy).show(ui)) {
                 let _ = app.run("ui.recoveryDiscard", json!({"id": doc.id}));
             }
         });
     }
     let _ = Row::new().gap(Gap::Tight).show(ui, |ui, _| {
-        if clicked(&Button::new(label("Continue without restoring")).id_salt("recover-continue").show(ui)) {
+        if clicked(&Button::new(label(tl!("Continue without restoring"))).id_salt("recover-continue").show(ui)) {
             let _ = app.run("ui.backstage", json!({"value": false}));
             app.canvas.focus_page_after_pass();
         }
-        if clicked(&Button::new(label("Refresh")).id_salt("recover-refresh").enabled(!busy && app.session.recovery_ready()).show(ui)) {
+        if clicked(&Button::new(label(tl!("Refresh"))).id_salt("recover-refresh").enabled(!busy && app.session.recovery_ready()).show(ui)) {
             let _ = app.run("file.recover", json!({"refresh": true}));
         }
     });
@@ -62,17 +62,17 @@ pub(super) fn save_as(ui: &mut Ui, app: &mut WordApp) {
     if let Some(error) = app.backstage_state.save_as_error.clone() {
         error_line(ui, &error);
     }
-    if clicked(&Button::new(label("Browse…")).id_salt("save-as-browse").show(ui)) {
+    if clicked(&Button::new(label(tl!("Browse…"))).id_salt("save-as-browse").show(ui)) {
         app.save_as_dialog();
     }
     // Linux and the BSDs (#3535): WordCraft's own browser when the system dialog doesn't appear.
     #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
-    if clicked(&Button::new(label("Browse in WordCraft…")).id_salt("save-as-browse-own").show(ui)) {
+    if clicked(&Button::new(label(tl!("Browse in WordCraft…"))).id_salt("save-as-browse-own").show(ui)) {
         let _ = app.run("ui.fileBrowser", json!({"purpose": "save"}));
     }
     // A Word template in the user templates folder, which File › New lists under Personal (#2852).
     if clicked(
-        &Button::new(label("Save as Word Template…"))
+        &Button::new(label(tl!("Save as Word Template…")))
             .id_salt("save-as-template")
             .tooltip(tl!("Saves a .dotx template in your templates folder. It shows up in File › New under Personal.").to_owned())
             .show(ui),
@@ -111,7 +111,7 @@ fn properties(ui: &mut Ui, app: &mut WordApp, _info: &serde_json::Value) {
     let mut join = false;
     // PLAN: the `info_editing` field of `WordApp`/`WindowUi` (lib.rs, window_ui.rs, app.rs; app-hub) is unused now and goes.
     // Each field shows its name beside it, the names in one column so the fields line up (production's two-column table).
-    let _ = FieldGroup::new(label("Properties")).show(ui, |ui, _| {
+    let _ = FieldGroup::new(label(tl!("Properties"))).show(ui, |ui, _| {
         for (name, value) in [
             ("Title", &mut props.title),
             ("Subject", &mut props.subject),
@@ -139,7 +139,7 @@ fn properties(ui: &mut Ui, app: &mut WordApp, _info: &serde_json::Value) {
     }
     // Advanced Properties › Custom (#2982): view and edit the document's custom properties.
     if clicked(
-        &Button::new(label("Advanced Properties…"))
+        &Button::new(label(tl!("Advanced Properties…")))
             .id_salt("info-advanced")
             // Across the column, as production's button in its justified column.
             .sizing(Sizing::FillWidth)
@@ -162,11 +162,11 @@ fn protect(ui: &mut Ui, app: &mut WordApp, info: &serde_json::Value) {
     })
     .show(ui);
     let _ = Row::new().gap(Gap::Tight).show(ui, |ui, _| {
-        let name = if encrypted { label("Change Password…") } else { label("Encrypt with Password…") };
+        let name = if encrypted { label(tl!("Change Password…")) } else { label(tl!("Encrypt with Password…")) };
         if clicked(&Button::new(name).id_salt("info-encrypt").show(ui)) {
             let _ = app.run("file.encrypt", json!({}));
         }
-        if encrypted && clicked(&Button::new(label("Remove Password")).id_salt("info-unencrypt").show(ui)) {
+        if encrypted && clicked(&Button::new(label(tl!("Remove Password"))).id_salt("info-unencrypt").show(ui)) {
             let _ = app.run("file.encrypt", json!({"password": null}));
         }
     });
@@ -194,7 +194,7 @@ pub(super) fn export(ui: &mut Ui, app: &mut WordApp) {
         // Print Markup (a print setting, as in Word): the comments beside each page.
         let mut markup = app.session.prefs.print_markup;
         let out = Checkbox::new(Bind::bound(&mut markup))
-            .label(label("Print Markup"))
+            .label(label(tl!("Print Markup")))
             .tooltip(
                 tl!("Comments beside each page and tracked changes in PDFs, prints and images; a comment list at the end of web pages, Markdown and text.")
                     .to_owned(),

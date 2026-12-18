@@ -767,7 +767,7 @@ mod tests {
         assert!(h.query_all_by_role_and_label(Role::Button, "Color: Automatic").next().is_some(), "the Changed lines colour speaks its colour");
         // The first "By author" picker is the Insertions colour row's.
         let picker = h.query_all_by_role_and_label(Role::Button, "Color: By author").next().expect("the Insertions colour").rect().min.x;
-        let mark = h.get_by_label("Insertions:").rect().min.x;
+        let mark = h.get_by_label(tl!("Insertions:")).rect().min.x;
         assert!((picker - mark).abs() < 1.0, "the Insertions colour picker starts at {picker}, its drop-down at {mark}");
     }
 
@@ -907,10 +907,10 @@ mod tests {
         // The Insertions row's colour field, at By author.
         // The first node named "Color: By author" is the field's body, or its arrow once the row's `Field` names the body
         // "Color:" (#7525); the field is every part of either name in that row.
-        let first = h.query_all_by_label("Color: By author").next().expect("a By author colour field").rect();
+        let first = h.query_all_by_label(tl!("Color: By author")).next().expect("a By author colour field").rect();
         let field = h
-            .query_all_by_label("Color: By author")
-            .chain(h.query_all_by_label("Color:"))
+            .query_all_by_label(tl!("Color: By author"))
+            .chain(h.query_all_by_label(tl!("Color:")))
             .map(|node| node.rect())
             .filter(|rect| (rect.center().y - first.center().y).abs() < 1.0)
             .fold(first, |all, rect| all.union(rect));

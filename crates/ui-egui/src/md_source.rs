@@ -164,7 +164,7 @@ mod tests {
         let mut h = harness(a);
         crate::test_harness::frames(&mut h, 1);
         crate::test_harness::frames(&mut h, 1);
-        let field = h.get_by_label("Markdown Source");
+        let field = h.get_by_label(tl!("Markdown Source"));
         assert!(field.value().is_some_and(|v| v.contains("# Heading\n\nSome text.")), "the Markdown is shown");
         assert!(field.is_focused(), "the field has the keyboard");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -206,11 +206,11 @@ mod tests {
         let typed = h.state().session.md_source.as_ref().unwrap().text.clone();
         assert!(typed.contains("Typed. "), "{typed}");
         assert!(enabled(&h.ctx, "edit.undo"));
-        h.get_by_label("Undo").click();
+        h.get_by_label(tl!("Undo")).click();
         crate::test_harness::frames(&mut h, 3);
         assert_eq!(h.state().session.md_source.as_ref().unwrap().text, "# Heading\n\nSome text.\n", "Undo takes the typing back");
         assert!(h.state().session.md_source.is_some(), "and stays in the pane");
-        h.get_by_label("Redo").click();
+        h.get_by_label(tl!("Redo")).click();
         crate::test_harness::frames(&mut h, 3);
         assert_eq!(h.state().session.md_source.as_ref().unwrap().text, typed, "Redo puts it back");
         assert!(!enabled(&h.ctx, "edit.redo"), "nothing more to redo");

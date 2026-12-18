@@ -146,13 +146,17 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
             let _ = app.run("format.clear", json!({}));
         }
     });
-    ui.add_space(4.0);
-    if Button::new(tl!("Manage Styles…").to_owned()).show(ui).clicked() {
-        let _ = app.run("styles.manage", json!({}));
-    }
-    if clicked(&ToggleButton::new(tl!("Style Inspector").to_owned(), Bind::given(app.session.view.style_inspector)).show(ui).response) {
-        let _ = app.run("styles.inspector", json!({}));
-    }
+    ui.add_space(6.0);
+    // The management row: Manage Styles and the Style Inspector toggle together.
+    Row::new().show(ui, |ui, _| {
+        if Button::new(tl!("Manage Styles…").to_owned()).show(ui).clicked() {
+            let _ = app.run("styles.manage", json!({}));
+        }
+        ui.add_space(8.0);
+        if clicked(&ToggleButton::new(tl!("Style Inspector").to_owned(), Bind::given(app.session.view.style_inspector)).show(ui).response) {
+            let _ = app.run("styles.inspector", json!({}));
+        }
+    });
     ui.add_space(6.0);
     // The same Show filter as Manage Styles, kept between runs. Used styles by default: an
     // unreferenced linked character twin ("标题 7 字符") stays out of this pane too. Drawn as a

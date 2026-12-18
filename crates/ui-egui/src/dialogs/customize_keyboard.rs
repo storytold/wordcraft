@@ -500,7 +500,7 @@ mod tests {
             h.state_mut().dialog_host.set_json_field(&ctx, dlg, field, json!(value)).expect("dialog field");
             h.run_steps(2);
         };
-        let copies = |h: &egui_kittest::Harness<'_, WordApp>| h.query_all(By::new().role(Role::ListItem).label("Copy")).count();
+        let copies = |h: &egui_kittest::Harness<'_, WordApp>| h.query_all(By::new().role(Role::ListItem).label(tl!("Copy"))).count();
         set(&mut h, "search", "Copy");
         set(&mut h, "area", "Home");
         assert_eq!(copies(&h), 1, "Home shows exactly one Copy row in the dialog");

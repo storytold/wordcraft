@@ -717,11 +717,11 @@ mod tests {
         for _ in 0..4 {
             h.step();
         }
-        h.get_by_label("AutoFormat As You Type").click();
+        h.get_by_label(tl!("AutoFormat As You Type")).click();
         for _ in 0..3 {
             h.step();
         }
-        h.get_by_label("Add a period with double-space").click();
+        h.get_by_label(tl!("Add a period with double-space")).click();
         for _ in 0..3 {
             h.step();
         }
@@ -802,7 +802,7 @@ mod tests {
         h.run_steps(4);
         h.get_by_label("More >>").click();
         h.run_steps(4);
-        let one_line = h.get_by_label("New document").rect().height();
+        let one_line = h.get_by_label(tl!("New document")).rect().height();
         for label in ["Word level", "Character level"] {
             let r = h.get_by_label(label).rect();
             assert!(r.height() <= one_line + 1.0, "{label} wraps: {r:?}, one line is {one_line}");
@@ -817,7 +817,7 @@ mod tests {
         let galley = h.output().shapes.iter().find_map(|s| find_galley(&s.shape, "Show changes at:")).expect("Show changes at: text galley");
         assert_eq!(galley.rows.len(), 1, "Show changes at: must be on one line, but has {} rows", galley.rows.len());
         // The next column starts after the widest of them.
-        let (left, right) = (h.get_by_label("Character level").rect(), h.get_by_label("Show changes in:").rect());
+        let (left, right) = (h.get_by_label(tl!("Character level")).rect(), h.get_by_label(tl!("Show changes in:")).rect());
         assert!(right.left() >= left.right(), "the columns overlap: {left:?} {right:?}");
     }
 

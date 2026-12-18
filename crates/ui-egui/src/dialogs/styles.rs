@@ -14,6 +14,7 @@ use craft::ui::list::{List, ListRow};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::textures::Revision;
 use craft::ui::runtime::env::{Env, Label};
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::sections::{DialogRole, FooterButton};
 use egui::{ColorImage, Context, Ui, Vec2, vec2};
 use serde_json::{Value, json};
@@ -221,51 +222,64 @@ impl ManageStylesDialog {
         if self.styles.is_empty() {
             Text::new(label(tl!("No styles match this filter."))).shade(Shade::Muted).show(ui);
         }
-        // Import/Export opens the Organizer from a file path; it does not need a current style.
-        // Keep it available even when the active filter has no matching rows.
-        if action(ui, "import_export", label(tl!("Import/Export…")), true, None) {
-            self.requests.push(Request::ImportExport);
-        }
-        // New Style must stay reachable when the active filter has no rows: that is how the
-        // first custom style gets created. With no selected row, base it on Normal (#10124 review).
+        // Header tools: New Style stays reachable with no rows (that is how the first custom
+        // style gets created, based on Normal; #10124 review); Import/Export opens the Organizer
+        // and needs no current style, so it sits at the header's right (#10131 user report).
         let based_on = self.current()
             .map(|st| text_of(st, "name").to_owned())
             .unwrap_or_else(|| "Normal".to_owned());
-        if action(ui, "new", label(tl!("New Style…")), true, None) {
-            self.requests.push(Request::New(based_on));
-        }
+        Row::new().show(ui, |ui, _| {
+            if action(ui, "new", label(tl!("New Style…")), true, Some(label(tl!("Creates a style based on the current selection or Normal.")))) {
+                self.requests.push(Request::New(based_on.clone()));
+            }
+            ui.add_space(16.0);
+            if action(ui, "import_export", label(tl!("Import/Export…")), true, None) {
+                self.requests.push(Request::ImportExport);
+            }
+        });
+        ui.add_space(8.0);
+        // Info card: the selected style's preview, description and its two visibility checkboxes
+        // as one block, so they read as the style's details instead of loose rows.
         let Some(cur) = self.current().cloned() else { return };
         let ty = text_of(&cur, "type");
-        let lines = if ty == "table" { 3.0 } else { 2.0 };
-        let room = vec2(ui.available_width(), lines * ui.text_style_height(&egui::TextStyle::Body));
-        self.room = Some((room, Env::of(ui).view().mode()));
-        if let Some((key, image)) = &self.preview {
-            let image = image.clone();
-            let make = move || image.clone();
-            Picture::new(label(tl!("Preview")), self.made, &make).revision(key.styles).extent(PictureSize::DevicePixels).show(ui);
-        }
-        Text::new(label(describe(&cur))).shade(Shade::Muted).show(ui);
-        let style = self.selected.clone();
-        if ty != "table" {
-            let gallery = flag(&cur, "inGallery", false);
-            if let Some(on) =
-                Checkbox::new(Bind::given(gallery)).label(label(tl!("Show in the Styles gallery"))).id_salt("gallery").show(ui).value().copied()
-            {
-                self.requests.push(Request::Visibility { style: style.clone(), gallery: Some(on), hidden: None });
+        Stack::new().show(ui, |ui, _| {
+            let lines = if ty == "table" { 3.0 } else { 2.0 };
+            let room = vec2(ui.available_width(), lines * ui.text_style_height(&egui::TextStyle::Body));
+            self.room = Some((room, Env::of(ui).view().mode()));
+            if let Some((key, image)) = &self.preview {
+                let image = image.clone();
+                let make = move || image.clone();
+                Picture::new(label(tl!("Preview")), self.made, &make).revision(key.styles).extent(PictureSize::DevicePixels).show(ui);
             }
-        }
-        let hidden = flag(&cur, "hidden", false);
-        if let Some(on) = Checkbox::new(Bind::given(hidden)).label(label(tl!("Hide from style lists"))).id_salt("hidden").show(ui).value().copied() {
-            self.requests.push(Request::Visibility { style: style.clone(), gallery: None, hidden: Some(on) });
-        }
+            Text::new(label(describe(&cur))).shade(Shade::Muted).show(ui);
+            ui.add_space(4.0);
+            let style = self.selected.clone();
+            if ty != "table" {
+                let gallery = flag(&cur, "inGallery", false);
+                if let Some(on) =
+                    Checkbox::new(Bind::given(gallery)).label(label(tl!("Show in the Styles gallery"))).id_salt("gallery").show(ui).value().copied()
+                {
+                    self.requests.push(Request::Visibility { style: style.clone(), gallery: Some(on), hidden: None });
+                }
+            }
+            let hidden = flag(&cur, "hidden", false);
+            if let Some(on) = Checkbox::new(Bind::given(hidden)).label(label(tl!("Hide from style lists"))).id_salt("hidden").show(ui).value().copied() {
+                self.requests.push(Request::Visibility { style: style.clone(), gallery: None, hidden: Some(on) });
+            }
+        });
+        ui.add_space(8.0);
+        // Bottom action bar: the destructive Delete apart from the main actions.
         let builtin = flag(&cur, "builtIn", true);
         let table = ty == "table";
-        if action(ui, "modify", label(tl!("Modify…")), !table, Some(label(tl!("Table styles are edited from Table Design.")))) {
-            self.requests.push(Request::Modify(style.clone()));
-        }
-        if action(ui, "delete", label(tl!("Delete")), !builtin, Some(label(tl!("Built-in styles can't be deleted.")))) {
-            self.requests.push(Request::Delete(style));
-        }
+        Row::new().show(ui, |ui, _| {
+            if action(ui, "delete", label(tl!("Delete")), !builtin, Some(label(tl!("Built-in styles can't be deleted.")))) {
+                self.requests.push(Request::Delete(self.selected.clone()));
+            }
+            ui.add_space(16.0);
+            if action(ui, "modify", label(tl!("Modify…")), !table, Some(label(tl!("Table styles are edited from Table Design.")))) {
+                self.requests.push(Request::Modify(self.selected.clone()));
+            }
+        });
     }
 }
 

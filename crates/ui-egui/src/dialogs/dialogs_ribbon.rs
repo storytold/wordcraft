@@ -858,10 +858,10 @@ mod tests {
         assert_ne!(shown, "Home", "a hidden tab isn't shown");
         assert!(h.state().session.ribbon.tabs().iter().any(|t| t.name == shown && !t.hidden), "the ribbon falls back to a visible tab");
 
-        h.get_by_label("Mine").click();
+        h.get_by_label(tl!("Mine")).click();
         crate::test_harness::frames(&mut h, 3);
         assert_eq!(h.state().ui.tab, "Mine");
-        h.get_by_label("Ruler").click();
+        h.get_by_label(tl!("Ruler")).click();
         crate::test_harness::frames(&mut h, 3);
         assert_ne!(h.state().session.view.ruler, ruler, "the custom group's button runs its command");
     }

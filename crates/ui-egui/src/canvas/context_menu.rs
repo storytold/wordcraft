@@ -440,6 +440,7 @@ mod tests {
             focus_x: 0.0,
             segments: Vec::new(),
             cells: Some(CellRange { story, table, rows: (0, 0), cols: (0, 1), stream: true }),
+            table_paragraphs: false,
         });
         assert_eq!(table_pick(&s), TablePick::Cells, "partial-row cell range");
 

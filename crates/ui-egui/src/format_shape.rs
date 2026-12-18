@@ -747,7 +747,7 @@ mod tests {
         h.state_mut().run("view.formatShapePane", json!({"value": true})).unwrap();
         h.run_steps(3);
         let depth = h.state().session.undo_depth();
-        h.get_by_label("Solid fill").click();
+        h.get_by_label(tl!("Solid fill")).click();
         h.run_steps(3);
         assert!(matches!(fill(h.state()), Some(Fill::Solid { .. })));
         // One drag of the Transparency slider across several frames is one undo step.
@@ -763,7 +763,7 @@ mod tests {
         h.drop_at(at(0.8));
         h.run_steps(3);
         assert_eq!(h.state().session.undo_depth(), before_drag + 1, "a drag is one undo step");
-        h.get_by_label("No fill").click();
+        h.get_by_label(tl!("No fill")).click();
         h.run_steps(3);
         assert_eq!(fill(h.state()), None);
         assert_eq!(h.state().session.undo_depth(), depth + 4 - 1, "two picks and one drag");
@@ -781,7 +781,7 @@ mod tests {
         a.run("view.formatShapePane", json!({"value": true})).unwrap();
         let mut h = harness(a);
         h.run_steps(6);
-        assert!(h.query_by_label("Angle").is_some(), "the pane shows the gradient's fields");
+        assert!(h.query_by_label(tl!("Angle")).is_some(), "the pane shows the gradient's fields");
         let Some(Fill::Gradient(g)) = fill(h.state()) else { panic!("{:?}", fill(h.state())) };
         assert_eq!(g.kind, wordcraft_doc::fill::GradientKind::Linear { angle: 359.95, scaled: false });
         assert!(h.state().session.doc == doc);
@@ -807,12 +807,12 @@ mod tests {
         assert_eq!(stroke(h.state()), Some(wordcraft_doc::Rgb::BLACK), "default textbox has black frame");
 
         // Click "No line" in the Format Shape pane:
-        h.get_by_label("No line").click();
+        h.get_by_label(tl!("No line")).click();
         h.run_steps(3);
         assert_eq!(stroke(h.state()), None, "No line removes the frame");
 
         // Click "Solid line" in the Format Shape pane:
-        h.get_by_label("Solid line").click();
+        h.get_by_label(tl!("Solid line")).click();
         h.run_steps(3);
         assert!(stroke(h.state()).is_some(), "Solid line restores the frame");
     }
@@ -827,8 +827,8 @@ mod tests {
         h.run_steps(4);
         assert!(h.query_by_role_and_label(egui::accesskit::Role::Heading, "Layout & Properties").is_some());
         assert!(h.query_by_role_and_label(egui::accesskit::Role::Heading, "Text Box").is_some());
-        assert!(h.query_by_label("Vertical alignment").is_some());
-        assert!(h.query_by_label("Text direction").is_some());
+        assert!(h.query_by_label(tl!("Vertical alignment")).is_some());
+        assert!(h.query_by_label(tl!("Text direction")).is_some());
     }
 
     /// Showing the pane leaves a shape with dimensions outside the NumberField range alone.
@@ -854,9 +854,9 @@ mod tests {
         let mut h = harness(a);
         h.run_steps(4);
         assert!(h.query_by_role_and_label(egui::accesskit::Role::Heading, "Line").is_some());
-        assert!(h.query_by_label("Solid line").is_some());
-        assert!(h.query_by_label("Dash type").is_none(), "canvas does not show dash type");
-        assert!(h.query_by_label("Cap type").is_none(), "canvas does not show cap type");
+        assert!(h.query_by_label(tl!("Solid line")).is_some());
+        assert!(h.query_by_label(tl!("Dash type")).is_none(), "canvas does not show dash type");
+        assert!(h.query_by_label(tl!("Cap type")).is_none(), "canvas does not show cap type");
     }
 
     /// System dash presets and custom dashes are preserved and displayed correctly.
@@ -892,11 +892,11 @@ mod tests {
         a.run("view.formatShapePane", json!({"value": true})).unwrap();
         let mut h = harness(a);
         h.run_steps(4);
-        assert!(h.query_by_label("Dash type").is_some(), "member text box shows Dash type");
-        assert!(h.query_by_label("Cap type").is_some(), "member text box shows Cap type");
+        assert!(h.query_by_label(tl!("Dash type")).is_some(), "member text box shows Dash type");
+        assert!(h.query_by_label(tl!("Cap type")).is_some(), "member text box shows Cap type");
         assert!(h.query_by_role_and_label(egui::accesskit::Role::Heading, "Text Box").is_some(), "member text box shows Text Box section");
 
-        h.get_by_label("No line").click();
+        h.get_by_label(tl!("No line")).click();
         h.run_steps(3);
         let canvas = h.state().session.doc.body.first().and_then(|b| b.as_para()).and_then(|p| p.objects.first()).unwrap();
         assert_eq!(canvas.canvas_style().and_then(|st| st.stroke), Some(wordcraft_doc::Rgb(0x1F, 0x4E, 0x79)));
@@ -928,7 +928,7 @@ mod tests {
         assert!(h.query_by_role_and_label(egui::accesskit::Role::Heading, "Text Box").is_some(), "Text Box controls shown for added text box");
 
         // Primary shape has no line, second shape has an outline: clicking "No line" clears both.
-        h.get_by_label("No line").click();
+        h.get_by_label(tl!("No line")).click();
         h.run_steps(3);
         let para = h.state().session.doc.body.first().and_then(|b| b.as_para()).unwrap();
         for (i, off) in para.object_offsets().into_iter().enumerate() {
@@ -1041,7 +1041,7 @@ mod tests {
 
         let mut h = harness(a);
         h.run_steps(4);
-        h.get_by_label("No fill").click();
+        h.get_by_label(tl!("No fill")).click();
         h.run_steps(3);
         let para = h.state().session.doc.body.first().and_then(|b| b.as_para()).unwrap();
         for (i, off) in para.object_offsets().into_iter().enumerate() {
@@ -1062,7 +1062,7 @@ mod tests {
 
         h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Color #000000").last().expect("line color field").click();
         h.run_steps(3);
-        h.get_by_label("More Colors…").click();
+        h.get_by_label(tl!("More Colors…")).click();
         h.run_steps(3);
 
         let dialog = h.state_mut().dialog_host.get_mut::<craft::color_ui::ui::ColorPickerDialog>().expect("Colors dialog opened");
@@ -1086,7 +1086,7 @@ mod tests {
 
         h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Color #112233").last().expect("solid fill color field").click();
         h.run_steps(3);
-        h.get_by_label("More Colors…").click();
+        h.get_by_label(tl!("More Colors…")).click();
         h.run_steps(3);
 
         let dialog = h.state_mut().dialog_host.get_mut::<craft::color_ui::ui::ColorPickerDialog>().expect("Colors dialog opened");
@@ -1110,11 +1110,11 @@ mod tests {
         let mut h = harness(a);
         h.run_steps(4);
 
-        h.get_by_label("Color stop 2 of 2").click();
+        h.get_by_label(tl!("Color stop 2 of 2")).click();
         h.run_steps(3);
         h.key_press(egui::Key::Enter);
         h.run_steps(3);
-        h.get_by_label("More Colors…").click();
+        h.get_by_label(tl!("More Colors…")).click();
         h.run_steps(3);
 
         let dialog = h.state_mut().dialog_host.get_mut::<craft::color_ui::ui::ColorPickerDialog>().expect("Colors dialog opened");

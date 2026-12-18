@@ -84,5 +84,5 @@ fn metrics(column_gap: f32, nav_bar: f32, measure: ReadingMeasure) -> ReadingMet
 
 /// The reading metrics under the current theme, or `None` when the probe did not measure this pass.
 pub(super) fn read(ui: &mut Ui) -> Option<ReadingMetrics> {
-    ReadingProbe { common: Common::new(), measured: None }.label("Reading metrics").show(ui).metrics
+    ReadingProbe { common: Common::new(), measured: None }.label(tl!("Reading metrics")).show(ui).metrics
 }

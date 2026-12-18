@@ -699,9 +699,9 @@ mod tests {
         let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
         app.ui.nav_tab = "headings".into();
         let mut h = nav_harness(app);
-        let parent = h.get_by_label("Parent heading").rect();
-        let child = h.get_by_label("Child heading").rect();
-        let leaf = h.get_by_label("Leaf heading").rect();
+        let parent = h.get_by_label(tl!("Parent heading")).rect();
+        let child = h.get_by_label(tl!("Child heading")).rect();
+        let leaf = h.get_by_label(tl!("Leaf heading")).rect();
         let disclosure = h.get_by_role_and_label(egui::accesskit::Role::Button, "Collapse Parent heading").rect();
 
         // The tree nodes' accessibility rects span the whole row, so read the drawn text's first
@@ -752,9 +752,9 @@ mod tests {
         let mut app = WordApp::new(wordcraft_engine::Session::new(shifted_outline_doc()), crate::Services::default());
         app.ui.nav_tab = "headings".into();
         let mut h = nav_harness(app);
-        let parent = h.get_by_label("Parent heading").rect();
-        let child = h.get_by_label("Child heading").rect();
-        let leaf = h.get_by_label("Leaf heading").rect();
+        let parent = h.get_by_label(tl!("Parent heading")).rect();
+        let child = h.get_by_label(tl!("Child heading")).rect();
+        let leaf = h.get_by_label(tl!("Leaf heading")).rect();
         let disclosure = h.get_by_role_and_label(egui::accesskit::Role::Button, "Collapse Parent heading").rect();
         let img = h.render().expect("the navigation pane renders");
         let first_ink = |row: egui::Rect, from: f32| -> u32 {
@@ -802,10 +802,10 @@ mod tests {
         app.ui.nav_tab = "headings".into();
         let mut h = nav_harness(app);
 
-        let clicked_at = h.get_by_label("Parent heading").rect().center();
-        h.get_by_label("Parent heading").click_secondary();
+        let clicked_at = h.get_by_label(tl!("Parent heading")).rect().center();
+        h.get_by_label(tl!("Parent heading")).click_secondary();
         h.run_steps(3);
-        assert!(h.query_by_label("Select Section").is_some(), "right-clicking a heading opens its menu");
+        assert!(h.query_by_label(tl!("Select Section")).is_some(), "right-clicking a heading opens its menu");
         let menu_rect = h.get_by_role(egui::accesskit::Role::Menu).rect();
         assert!(
             menu_rect.left_top().distance(clicked_at) < 24.0,
@@ -814,22 +814,22 @@ mod tests {
             clicked_at
         );
 
-        h.get_by_label("Select Section").click();
+        h.get_by_label(tl!("Select Section")).click();
         h.run_steps(3);
-        assert!(h.query_by_label("Select Section").is_none(), "choosing a row closes the menu");
+        assert!(h.query_by_label(tl!("Select Section")).is_none(), "choosing a row closes the menu");
         assert!(h.state().session.selected_text().contains("Parent heading"), "the menu row still runs nav.select");
 
-        h.get_by_label("Parent heading").click_secondary();
+        h.get_by_label(tl!("Parent heading")).click_secondary();
         h.run_steps(3);
-        assert!(h.query_by_label("Select Section").is_some(), "the menu reopens");
-        let outside = h.get_by_label("Parent heading").rect().center() - egui::vec2(20.0, 20.0);
+        assert!(h.query_by_label(tl!("Select Section")).is_some(), "the menu reopens");
+        let outside = h.get_by_label(tl!("Parent heading")).rect().center() - egui::vec2(20.0, 20.0);
         h.event(egui::Event::PointerMoved(outside));
         for pressed in [true, false] {
             h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
             h.run_steps(1);
         }
         h.run_steps(2);
-        assert!(h.query_by_label("Select Section").is_none(), "a left click outside the menu closes it");
+        assert!(h.query_by_label(tl!("Select Section")).is_none(), "a left click outside the menu closes it");
     }
 
     /// A coalesced primary press and release used to be mistaken for a click on a menu row and
@@ -842,10 +842,10 @@ mod tests {
         let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
         app.ui.nav_tab = "headings".into();
         let mut h = nav_harness(app);
-        let at = h.get_by_label("Parent heading").rect().center();
-        h.get_by_label("Parent heading").click_secondary();
+        let at = h.get_by_label(tl!("Parent heading")).rect().center();
+        h.get_by_label(tl!("Parent heading")).click_secondary();
         h.run_steps(3);
-        assert!(h.query_by_label("Select Section").is_some(), "right-clicking opens the menu");
+        assert!(h.query_by_label(tl!("Select Section")).is_some(), "right-clicking opens the menu");
 
         let outside = at - egui::vec2(20.0, 20.0);
         h.event(egui::Event::PointerMoved(outside));
@@ -854,7 +854,7 @@ mod tests {
             h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
         }
         h.run_steps(3);
-        assert!(h.query_by_label("Select Section").is_none(), "a coalesced left click outside closes the nav menu");
+        assert!(h.query_by_label(tl!("Select Section")).is_none(), "a coalesced left click outside closes the nav menu");
     }
 
     /// A second right click must move the navigation menu to the new row even while the first
@@ -869,16 +869,16 @@ mod tests {
         app.ui.nav_tab = "headings".into();
         let mut h = nav_harness(app);
 
-        let first = h.get_by_label("Parent heading").rect().center();
-        h.get_by_label("Parent heading").click_secondary();
+        let first = h.get_by_label(tl!("Parent heading")).rect().center();
+        h.get_by_label(tl!("Parent heading")).click_secondary();
         h.run_steps(3);
-        assert!(h.query_by_label("Select Section").is_some(), "the first right click opens the menu");
+        assert!(h.query_by_label(tl!("Select Section")).is_some(), "the first right click opens the menu");
         let first_rect = h.get_by_role(egui::accesskit::Role::Menu).rect();
         assert!(first_rect.left_top().distance(first) < 24.0, "first menu at {first_rect:?}, click {first:?}");
 
         // The first menu covers the rows below it, so use the left edge of the same row: that
         // point is inside the row but outside the open menu.
-        let second = h.get_by_label("Parent heading").rect().left_center() + egui::vec2(8.0, 0.0);
+        let second = h.get_by_label(tl!("Parent heading")).rect().left_center() + egui::vec2(8.0, 0.0);
         h.event(egui::Event::PointerMoved(second));
         h.run_steps(1);
         for pressed in [true, false] {
@@ -886,7 +886,7 @@ mod tests {
             h.run_steps(1);
         }
         h.run_steps(3);
-        assert!(h.query_by_label("Select Section").is_some(), "the menu stays open for the second row");
+        assert!(h.query_by_label(tl!("Select Section")).is_some(), "the menu stays open for the second row");
         let second_rect = h.get_by_role(egui::accesskit::Role::Menu).rect();
         assert!(
             second_rect.left_top().distance(second) < 24.0,
@@ -926,13 +926,13 @@ mod tests {
             app,
         );
 
-        h.get_by_label("Parent heading").click_secondary();
+        h.get_by_label(tl!("Parent heading")).click_secondary();
         h.run_steps(3);
-        assert!(h.query_by_label("Select Section").is_some(), "the first right click opens the Section menu");
+        assert!(h.query_by_label(tl!("Select Section")).is_some(), "the first right click opens the Section menu");
         let first = h.get_by_role(egui::accesskit::Role::Menu).rect();
 
         // Use the row's left edge: the open menu covers the middle of the rows below it.
-        let second = h.get_by_label("Leaf heading").rect().left_center() + egui::vec2(8.0, 0.0);
+        let second = h.get_by_label(tl!("Leaf heading")).rect().left_center() + egui::vec2(8.0, 0.0);
         h.event(egui::Event::PointerMoved(second));
         h.run_steps(1);
         h.event(egui::Event::PointerButton { pos: second, button: egui::PointerButton::Secondary, pressed: true, modifiers: Default::default() });
@@ -941,7 +941,7 @@ mod tests {
         h.event(egui::Event::PointerButton { pos: second, button: egui::PointerButton::Secondary, pressed: false, modifiers: Default::default() });
         h.run_steps(3);
 
-        assert!(h.query_by_label("Select Section").is_some(), "the Section menu stays open");
+        assert!(h.query_by_label(tl!("Select Section")).is_some(), "the Section menu stays open");
         let moved = h.get_by_role(egui::accesskit::Role::Menu).rect();
         assert!(
             moved.left_top().distance(second) < 24.0 && moved.left_top().distance(first.left_top()) > 8.0,
@@ -960,9 +960,9 @@ mod tests {
         let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
         app.ui.nav_tab = "headings".into();
         let mut h = nav_harness(app);
-        let search = h.get_by_label("Search document").rect().center();
-        let heading = h.get_by_label("Parent heading").rect().center();
-        assert!(h.query_by_label("Select Section").is_none(), "no Section menu is open yet");
+        let search = h.get_by_label(tl!("Search document")).rect().center();
+        let heading = h.get_by_label(tl!("Parent heading")).rect().center();
+        assert!(h.query_by_label(tl!("Select Section")).is_none(), "no Section menu is open yet");
 
         h.event(egui::Event::PointerMoved(search));
         h.run_steps(1);
@@ -970,7 +970,7 @@ mod tests {
         h.event(egui::Event::PointerButton { pos: heading, button: egui::PointerButton::Secondary, pressed: false, modifiers: Default::default() });
         h.run_steps(3);
 
-        assert!(h.query_by_label("Select Section").is_none(), "a drag from outside the heading list must not open a Section menu");
+        assert!(h.query_by_label(tl!("Select Section")).is_none(), "a drag from outside the heading list must not open a Section menu");
     }
 
     /// A menu opened on one outline must not survive an edit that renumbers or removes headings:
@@ -983,9 +983,9 @@ mod tests {
         let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
         app.ui.nav_tab = "headings".into();
         let mut h = nav_harness(app);
-        h.get_by_label("Leaf heading").click_secondary();
+        h.get_by_label(tl!("Leaf heading")).click_secondary();
         h.run_steps(3);
-        assert!(h.query_by_label("Select Section").is_some(), "right-clicking opens the menu");
+        assert!(h.query_by_label(tl!("Select Section")).is_some(), "right-clicking opens the menu");
 
         // Edit the existing document in place so only the outline changes. Replacing the Session
         // also changes document_id, which the sibling test covers, and would hide a regression
@@ -995,7 +995,7 @@ mod tests {
         h.state_mut().session.relayout();
         assert_eq!(h.state().session.document_id(), id_before, "an in-place edit keeps the document id");
         h.run_steps(3);
-        assert!(h.query_by_label("Select Section").is_none(), "an outline change dismisses the stale section menu");
+        assert!(h.query_by_label(tl!("Select Section")).is_none(), "an outline change dismisses the stale section menu");
     }
 
     /// A whole-section move shifts the paths of the headings it passes. Collapse state is stored
@@ -1172,9 +1172,9 @@ mod tests {
         let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
         app.ui.nav_tab = "headings".into();
         let mut h = nav_harness(app);
-        h.get_by_label("Leaf heading").click_secondary();
+        h.get_by_label(tl!("Leaf heading")).click_secondary();
         h.run_steps(3);
-        assert!(h.query_by_label("Select Section").is_some(), "right-clicking opens the menu");
+        assert!(h.query_by_label(tl!("Select Section")).is_some(), "right-clicking opens the menu");
 
         let old_id = h.state().session.document_id();
         // Same outline, new document id: only the document identity can tell them apart.
@@ -1184,7 +1184,7 @@ mod tests {
         // must invalidate the menu before the replacement document is drawn (#10132 re-review).
         h.state_mut().sync_document();
         h.run_steps(3);
-        assert!(h.query_by_label("Select Section").is_none(), "a document switch dismisses the stale section menu");
+        assert!(h.query_by_label(tl!("Select Section")).is_none(), "a document switch dismisses the stale section menu");
     }
 
     /// The app releases stale menus outside `nav`'s own frame; it must use the same typed key as
