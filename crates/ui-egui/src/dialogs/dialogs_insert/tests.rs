@@ -604,8 +604,7 @@ fn date_time_dialog_controls_insert_portuguese_fixed_text() {
 
 #[test]
 fn date_time_open_restores_custom_default_and_inserts_the_picture() {
-    let picture = "'Day 'dd/MM/yyyy";
-    let expected = wordcraft_engine::cmd::insert::format_date_in(picture, None);
+    let picture = "'Saved custom date'";
     let mut a = app();
     a.ui.date_time_format = picture.into();
     let mut h = testing::harness(a);
@@ -614,7 +613,7 @@ fn date_time_open_restores_custom_default_and_inserts_the_picture() {
     let host = h.state().dialog_host.get_by_id::<FormHost<DateTimeForm>>(id).expect("form host");
     assert_eq!(host.form().format, picture, "the ordinary open path restores a valid saved picture");
     testing::confirm(&mut h, id);
-    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), expected);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Saved custom date");
 }
 
 /// An invalid picture is refused with the engine's message: the dialog stays open and the document
