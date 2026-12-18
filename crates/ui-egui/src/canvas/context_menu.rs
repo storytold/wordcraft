@@ -225,6 +225,14 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
         item(app, ui, "Reset Picture", "picture.reset", json!({}));
         item(app, ui, "Size and Crop…", "ui.tab", json!({"tab": "Picture Format"}));
         item(app, ui, "Crop", "ui.crop", json!({}));
+        // A picture that shows an embedded object: open the file it holds in an app the user
+        // picks, where this system has a chooser and the file is a document, or save it (#8823).
+        if let Ok(file) = wordcraft_engine::cmd::objects::embedded_file(&app.session) {
+            if crate::open_with::AVAILABLE && crate::open_with::openable(&file.name, &file.bytes) {
+                item(app, ui, "Open Embedded File With…", "ui.openEmbeddedWith", json!({}));
+            }
+            item(app, ui, "Save Embedded File As…", "object.saveEmbedded", json!({}));
+        }
     }
     if picture || object {
         // A numbered caption under (or over) the picture, shape, text box or chart (#1230).
@@ -315,5 +323,56 @@ fn table_pick(s: &wordcraft_engine::Session) -> TablePick {
     match (s.sel.anchor.path.cell(), s.sel.focus.path.cell()) {
         (Some((ta, ra, ca)), Some((tb, rb, cb))) if ta == tb && (ra, ca) != (rb, cb) => TablePick::Cells,
         _ => TablePick::Cell,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wordcraft_doc::{Document, Path, Pos};
+    use wordcraft_engine::{CellRange, ColumnBlock, Selection, Session};
+
+    fn table_session() -> Session {
+        let mut s = Session::new(Document::new());
+        s.run("insert.table", &json!({"rows": 2, "cols": 3})).unwrap();
+        s
+    }
+
+    #[test]
+    fn table_pick_follows_selection() {
+        let mut s = table_session();
+        assert_eq!(table_pick(&s), TablePick::Cell, "caret in a cell");
+
+        let table = s.sel.focus.path.cell().unwrap().0;
+        let story = s.sel.focus.story;
+        let t_idx = table.0[0];
+
+        s.run("table.selectCell", &json!({})).unwrap();
+        assert_eq!(table_pick(&s), TablePick::Cell, "single-cell selection");
+
+        s.column = Some(ColumnBlock {
+            sel: s.sel.clone(),
+            anchor_x: 0.0,
+            focus_x: 0.0,
+            segments: Vec::new(),
+            cells: Some(CellRange { story, table, rows: (0, 0), cols: (0, 1), stream: true }),
+        });
+        assert_eq!(table_pick(&s), TablePick::Cells, "partial-row cell range");
+
+        s.run("table.selectRow", &json!({})).unwrap();
+        assert_eq!(table_pick(&s), TablePick::Rows, "whole row selected");
+
+        s.column = None;
+        s.sel = Selection::caret(Pos::new(story, Path(vec![t_idx, 0, 0, 0]), 0));
+        s.run("table.selectColumn", &json!({})).unwrap();
+        assert_eq!(table_pick(&s), TablePick::Columns, "whole column selected");
+
+        s.run("table.selectTable", &json!({})).unwrap();
+        assert_eq!(table_pick(&s), TablePick::Table, "whole table selected");
+
+        s.column = None;
+        s.sel = Selection { anchor: Pos::new(story, Path(vec![t_idx, 0, 0, 0]), 0), focus: Pos::new(story, Path(vec![t_idx, 1, 2, 0]), 0) };
+        assert_eq!(table_pick(&s), TablePick::Cells, "cross-cell text selection");
     }
 }

@@ -2,6 +2,29 @@ use wordcraft_doc::numbering::OriginalIndex;
 
 use super::{CmdError, CmdResult, InlineObject, Paragraph, Pos, Selection, Session, StoryRef, Value, fmt_revisions, json, p, pos_json, sel_result};
 
+#[derive(Clone, Copy)]
+enum Resolution<'a> {
+    AcceptSelection(&'a std::collections::BTreeSet<u32>),
+    AcceptAll,
+    Reject,
+}
+
+impl Resolution<'_> {
+    fn accepts(self) -> bool {
+        !matches!(self, Self::Reject)
+    }
+
+    fn removes(self, inserted: bool, deletion: Option<u32>) -> bool {
+        match self {
+            // The Reviewing Pane lists a doubly marked range as an insertion.
+            // A move source must still go away when its destination is accepted.
+            Self::AcceptSelection(moves) => deletion.is_some_and(|id| !inserted || moves.contains(&id)),
+            Self::AcceptAll => deletion.is_some(),
+            Self::Reject => inserted,
+        }
+    }
+}
+
 /// Accept or reject the tracked formatting and text of `from..to` in one paragraph (not its mark).
 ///
 /// `restored` is what rejecting the paragraph's numbering change puts back (see
@@ -12,23 +35,24 @@ fn resolve_runs(
     from: usize,
     to: usize,
     props: bool,
-    accept: bool,
+    resolution: Resolution<'_>,
     restored: Option<Option<wordcraft_doc::props::NumRef>>,
 ) -> Result<bool, CmdError> {
+    let accept = resolution.accepts();
     let mut resolved = true;
     if props && (para.props.fmt_change.is_some() || para.props.num_change.is_some()) {
         resolved = fmt_revisions::resolve_para(&mut para.props, accept, restored);
         para.touch();
     }
-    let ranges: Vec<(usize, usize, bool, bool, bool)> = para
+    let ranges: Vec<(usize, usize, bool, Option<u32>, bool)> = para
         .run_ranges()
         .filter(|(r, _)| r.end > from && r.start < to)
-        .map(|(r, c)| (r.start.max(from), r.end.min(to), c.ins.is_some(), c.del.is_some(), c.fmt_change.is_some()))
+        .map(|(r, c)| (r.start.max(from), r.end.min(to), c.ins.is_some(), c.del, c.fmt_change.is_some()))
         .collect();
     for (a, b, ins, del, fmt) in ranges.into_iter().rev() {
-        if (del && accept) || (ins && !accept) {
+        if resolution.removes(ins, del) {
             para.delete(a, b)?;
-        } else if ins || del || fmt {
+        } else if ins || del.is_some() || fmt {
             para.format(a, b, &|c| {
                 c.ins = None;
                 c.del = None;
@@ -65,12 +89,13 @@ fn resolve_para(
     path: &wordcraft_doc::Path,
     (from, to): (usize, usize),
     (mark, props): (bool, bool),
-    accept: bool,
+    resolution: Resolution<'_>,
     index: &mut Option<OriginalIndex>,
 ) -> Result<Option<usize>, CmdError> {
+    let accept = resolution.accepts();
     let restored = if props && !accept { restored_numbering(s, story, path, index) } else { None };
     let para = s.doc.para_mut(story, path)?;
-    if !resolve_runs(para, from, to, props, accept, restored)? {
+    if !resolve_runs(para, from, to, props, resolution, restored)? {
         s.status =
             "A tracked list change could not be rejected: the file does not say which list the paragraph was in, so it keeps its current list."
                 .into();
@@ -97,7 +122,7 @@ fn resolve_para(
     // instead when one is left over (see `remove_trailing_para`). An empty paragraph whose mark
     // carries a section break goes whole too: its section joins the following one, as when the
     // break is deleted (#5667). Joining instead gave the next paragraph its properties.
-    if (del.is_some() && accept) || (ins.is_some() && !accept) {
+    if resolution.removes(ins.is_some(), del) {
         let sectioned = story == StoryRef::Body
             && path.0.len() == 1
             && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some())
@@ -349,11 +374,12 @@ pub fn move_changes(s: &Session) -> Vec<(Pos, String, bool)> {
 
 /// Accept or reject the tracked text and paragraph marks of the top-level paragraphs in a block
 /// list that is not a story (a note separator).
-fn resolve_loose_blocks(blocks: &mut wordcraft_doc::Blocks, accept: bool) -> Result<(), CmdError> {
+fn resolve_loose_blocks(blocks: &mut wordcraft_doc::Blocks, resolution: Resolution<'_>) -> Result<(), CmdError> {
+    let accept = resolution.accepts();
     for b in blocks.iter_mut() {
         let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b) else { continue };
         let len = p.len();
-        resolve_runs(p, 0, len, true, accept, None)?;
+        resolve_runs(p, 0, len, true, resolution, None)?;
         if p.mark.fmt_change.is_some() || p.section.as_ref().is_some_and(|x| x.fmt_change.is_some()) {
             fmt_revisions::resolve_char(&mut p.mark, accept);
             if let Some(sec) = p.section.as_deref_mut() {
@@ -370,11 +396,11 @@ fn resolve_loose_blocks(blocks: &mut wordcraft_doc::Blocks, accept: bool) -> Res
 }
 
 /// Byte offset after resolving the runs in the endpoint's original paragraph.
-fn resolved_offset(s: &Session, end: &Pos, accept: bool) -> usize {
+fn resolved_offset(s: &Session, end: &Pos, resolution: Resolution<'_>) -> usize {
     let Some(para) = s.doc.para_at(end) else { return end.off };
     let removed: usize = para
         .run_ranges()
-        .filter(|(_, c)| if accept { c.del.is_some() } else { c.ins.is_some() })
+        .filter(|(_, c)| resolution.removes(c.ins.is_some(), c.del))
         .map(|(range, _)| end.off.min(range.end).saturating_sub(range.start))
         .sum();
     end.off - removed
@@ -410,7 +436,8 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
 }
 
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
-    let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, accept));
+    let resolution = if accept { Resolution::AcceptAll } else { Resolution::Reject };
+    let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, resolution));
     s.sel.anchor.off = offsets[0];
     s.sel.focus.off = offsets[1];
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
@@ -421,9 +448,9 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             // the paragraph with it (there is no follower for `resolve_para` to join). A paragraph
             // followed by a table is not the end: removing it could make two tables adjacent.
             let is_last = s.doc.block(st, &path.with_last(path.last().saturating_add(1))).is_none();
-            let trailing = is_last && s.doc.para(st, &path).is_some_and(|p| (p.mark.del.is_some() && accept) || (p.mark.ins.is_some() && !accept));
+            let trailing = is_last && s.doc.para(st, &path).is_some_and(|p| resolution.removes(p.mark.ins.is_some(), p.mark.del));
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
-            let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), accept, &mut index)?;
+            let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), resolution, &mut index)?;
             if trailing && remove_trailing_para(s, st, &path)? {
                 // Selection ends in the removed paragraph go to the end of the one before it;
                 // keep that offset through any later remapping when earlier edits resolve.
@@ -454,7 +481,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     // revisions that are about to be dropped.
     for sep in [&mut s.doc.footnote_separators, &mut s.doc.endnote_separators] {
         for blocks in [&mut sep.separator, &mut sep.continuation_separator, &mut sep.continuation_notice].into_iter().flatten() {
-            resolve_loose_blocks(blocks, accept)?;
+            resolve_loose_blocks(blocks, resolution)?;
         }
     }
     // Keep revision entries still referenced by surviving stories or metadata (e.g., Ruby or
@@ -1136,7 +1163,8 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         (a, b)
     };
     // Moves with an end in the range: their other ends go with them.
-    let moves = crate::cmd::moves::names_in(s, &a, &b, caret_mark.as_ref());
+    let (moves, move_revisions) = crate::cmd::moves::selected_moves(s, &a, &b, caret_mark.as_ref());
+    let resolution = if accept { Resolution::AcceptSelection(&move_revisions) } else { Resolution::Reject };
     let mut index = None;
     for path in s.doc.paths_between(&a, &b).into_iter().rev() {
         let len = s.doc.para(a.story, &path).map(|p| p.len()).unwrap_or(0);
@@ -1145,7 +1173,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         // A paragraph's mark is in the selection when the selection goes on past it.
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
         let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
-        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), accept, &mut index)?;
+        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), resolution, &mut index)?;
         if ranged {
             resolve_cell(s, a.story, &path, accept)?;
         }
@@ -1254,14 +1282,15 @@ fn changes(s: &Session) -> Vec<Change> {
     out
 }
 
-/// The formatting changes in the body, for balloons: (position, author, properties set).
-pub fn format_changes(s: &Session) -> Vec<(Pos, String, Vec<Value>)> {
+/// The formatting changes in the body, for balloons: (position, author, properties set, style id).
+/// Style identity is presentation metadata; the serialized revision properties remain unchanged.
+pub fn format_changes(s: &Session) -> Vec<(Pos, String, Vec<Value>, Option<String>)> {
     changes(s)
         .into_iter()
         .filter(|c| c.kind == "format")
         .map(|c| {
             let author = c.rev.and_then(|r| s.doc.revisions.get(r as usize)).map(|r| r.author.clone()).unwrap_or_default();
-            (c.a, author, c.props)
+            (c.a, author, c.props, c.style)
         })
         .collect()
 }

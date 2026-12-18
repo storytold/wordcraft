@@ -10,7 +10,7 @@
 
 use craft::behavior::kurbo::{BezPath, Point};
 use craft::behavior::overlay::{Align, Side};
-use craft::behavior::{CancelReason, Cursor, CursorIcon, IconId, Metrics, Sense};
+use craft::behavior::{CancelReason, Cursor, CursorIcon, IconId, Metrics, PaintedCursor, Sense};
 use craft::pages::ui::{PageBody, PlacedPage};
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::IconButton;
@@ -298,11 +298,13 @@ impl CanvasTool for InkCanvasTool<'_> {
         }
     }
 
+    /// A painted crosshair, as the table pen has: the system one on Windows is a monochrome XOR
+    /// cursor that turns white, and so vanishes, over a white page (#7802).
     fn cursor(&self, _cx: &ToolContext<'_>) -> Cursor {
         if matches!(self.app.canvas.ink_ui.lasso, Some(LassoDrag::Move { .. })) {
             Cursor::System(CursorIcon::Grabbing)
         } else {
-            Cursor::System(CursorIcon::Crosshair)
+            Cursor::Painted(PaintedCursor::Crosshair)
         }
     }
 

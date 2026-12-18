@@ -237,6 +237,63 @@ fn the_rulers_span_the_caret_page_in_multiple_pages() {
     assert!(!within_y(&h, rects[0]), "page 1 is in the row above");
 }
 
+/// #10908: scrolling the caret's page out of view keeps the rulers shown over the visible page
+/// instead of leaving the ruler strips blank.
+#[test]
+fn rulers_stay_shown_when_caret_page_is_scrolled_out_of_view() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "One"})).unwrap();
+    for text in ["Two", "Three"] {
+        a.run("insert.pageBreak", json!({})).unwrap();
+        a.run("text.insert", json!({"text": text})).unwrap();
+    }
+    a.run("view.ruler", json!({"value": true})).unwrap();
+    a.run("edit.goto", json!({"page": 1})).unwrap();
+    let mut h = window(a);
+    h.run_steps(4);
+    assert_eq!(h.state().session.page_hint, 0);
+    assert!(h.query_by_label("Left Margin").is_some(), "rulers show initially on page 1");
+
+    // Scroll down until page 1 is no longer in `shown.pages`, leaving the caret on page 1.
+    let page_h = h.state().canvas.shown.pages[0].rect.height();
+    h.state_mut().canvas.view.offset.1 += f64::from(page_h) * 1.5;
+    h.run_steps(4);
+    assert_eq!(h.state().session.page_hint, 0, "caret remains on page 1");
+    assert!(h.state().canvas.shown.pages.iter().all(|p| p.page != 0), "page 1 is scrolled out of view");
+
+    let visible = h.state().canvas.shown.pages[0].rect;
+    let left = h.query_by_label("Left Margin").expect("left margin handle stays shown").rect().center().x;
+    let right = h.query_by_label("Right Margin").expect("right margin handle stays shown").rect().center().x;
+    assert!(visible.min.x <= left && left < right && right <= visible.max.x, "rulers align with the visible page");
+}
+
+/// The margin handles over a page of another section than the caret's are disabled, as `layout.margins` edits the
+/// caret's section: a drag there would follow the pointer and change nothing.
+#[test]
+fn margin_handles_of_another_sections_page_are_disabled() {
+    use egui_kittest::kittest::NodeT;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "One"})).unwrap();
+    a.run("layout.break", json!({"kind": "nextPage"})).unwrap();
+    a.run("text.insert", json!({"text": "Two"})).unwrap();
+    a.run("view.ruler", json!({"value": true})).unwrap();
+    a.run("edit.goto", json!({"page": 1})).unwrap();
+    let mut h = window(a);
+    h.run_steps(4);
+    assert_eq!(h.state().session.page_hint, 0);
+    assert!(!h.get_by_label("Left Margin").accesskit_node().is_disabled(), "the caret's own page edits its margins");
+
+    // Scroll to the second page, which is the next section, leaving the caret in the first.
+    let page_h = h.state().canvas.shown.pages[0].rect.height();
+    h.state_mut().canvas.view.offset.1 += f64::from(page_h) * 1.5;
+    h.run_steps(4);
+    assert_eq!(h.state().session.page_hint, 0, "caret remains on page 1");
+    assert!(h.state().canvas.shown.pages.iter().all(|p| p.page != 0), "page 1 is scrolled out of view");
+    let layout_sections: Vec<usize> = h.state_mut().session.layout().pages.iter().map(|p| p.section).collect();
+    assert_ne!(layout_sections[0], layout_sections[1], "the pages are in different sections");
+    assert!(h.get_by_label("Left Margin").accesskit_node().is_disabled(), "another section's margins are not editable");
+}
+
 /// Tab stops on the ruler: the corner selector picks the kind, a click sets a stop, dragging
 /// moves it, dragging it off clears it, and each gesture is one undo step.
 #[test]
@@ -435,6 +492,118 @@ fn selecting_a_balloon_emphasizes_its_own_commented_range() {
     assert!(ordinary.iter().all(|(rect, _)| !has_outline(&h, (0, *rect))));
 }
 
+/// #10108: with the Comments pane open, clicking into a card's text or its Go to picks that comment, so its range,
+/// and not its neighbour's on the same line, is outlined, and a live region says which text it is on. Clicking into a
+/// card leaves the caret alone; a click on the page drops the outline.
+#[test]
+fn picking_a_comment_in_the_pane_emphasizes_its_own_commented_range() {
+    use egui::accesskit::{Live, Role};
+    use egui_kittest::kittest::NodeT;
+
+    let words = ["Amber", "Violet"];
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Amber and Violet")), Default::default());
+    for word in words {
+        app.run("select.text", json!({"text": word})).unwrap();
+        app.run("review.newComment", json!({"text": format!("Note {word}")})).unwrap();
+    }
+    app.run("view.commentsPane", json!({"value": true})).unwrap();
+    app.session.set_selection(wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 0)));
+    let mut h = window(app);
+    let marks = |h: &mut H| {
+        let layout = h.state_mut().session.layout();
+        comment_mark::ranges(h.state(), &layout)
+    };
+    let heard = |h: &H| h.query_by(|n| n.role() == Role::Label && n.data().live() == Some(Live::Polite)).and_then(|n| n.accesskit_node().value());
+    assert!(marks(&mut h).is_empty(), "no comment is picked yet");
+    let caret = h.state().session.sel.clone();
+
+    let mut picked = Vec::new();
+    for word in words {
+        let field = h
+            .query_all_by_role_and_label(Role::MultilineTextInput, "Comment")
+            .chain(h.query_all_by_role_and_label(Role::TextInput, "Comment"))
+            .find(|n| n.value().is_some_and(|v| v.ends_with(word)))
+            .map(|n| n.rect().center())
+            .expect("the comment's card has its text field");
+        click_at(&mut h, field);
+        h.app_frame();
+        assert_eq!(h.state().session.sel, caret, "clicking into a card leaves the caret where it was");
+        let mark = marks(&mut h);
+        assert_eq!(mark.len(), 1, "the picked comment's range is outlined: {word}");
+        assert!(heard(&h).is_some_and(|said| said.contains(word)), "the live region names {word}: {:?}", heard(&h));
+        picked.push(mark[0]);
+    }
+    let (amber, violet) = (picked[0].1, picked[1].1);
+    assert!(amber.x + amber.w <= violet.x, "each pick outlines only its own word: {amber:?} then {violet:?}");
+
+    let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
+    click_at(&mut h, page);
+    h.app_frame();
+    assert!(marks(&mut h).is_empty(), "a click on the page drops the outline");
+
+    h.get_all_by_label("Go to").min_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y)).expect("the first card's Go to").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(marks(&mut h), vec![picked[0]], "Go to picks the first comment again");
+}
+
+/// #10108: each arrival of the focus at a picked comment's card, and each Go to, says again which text it is on, though
+/// the comment was already picked; the frames the focus stays in the card say nothing more.
+#[test]
+fn returning_to_a_picked_comment_announces_it_again() {
+    use egui::accesskit::{Live, Role};
+    use egui_kittest::kittest::NodeT;
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Amber and Violet")), Default::default());
+    app.run("select.text", json!({"text": "Amber"})).unwrap();
+    app.run("review.newComment", json!({"text": "Note Amber"})).unwrap();
+    app.run("view.commentsPane", json!({"value": true})).unwrap();
+    let mut h = window(app);
+    let heard = |h: &H| h.query_by(|n| n.role() == Role::Label && n.data().live() == Some(Live::Polite)).and_then(|n| n.accesskit_node().value());
+    let field = |h: &H| {
+        h.query_all_by_role_and_label(Role::MultilineTextInput, "Comment")
+            .chain(h.query_all_by_role_and_label(Role::TextInput, "Comment"))
+            .find(|n| n.value().is_some_and(|v| v.ends_with("Amber")))
+            .map(|n| n.rect().center())
+            .expect("the comment's card has its text field")
+    };
+    let at = field(&h);
+    click_at(&mut h, at);
+    h.app_frame();
+    assert!(heard(&h).is_some_and(|said| said.contains("Amber")), "the first visit is announced: {:?}", heard(&h));
+    h.state_mut().announcement = None;
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.state().announcement.is_none(), "the focus staying in the card says nothing more");
+
+    h.get_by_label("Go to").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(heard(&h).is_some_and(|said| said.contains("Amber")), "Go to on the picked comment says it again: {:?}", heard(&h));
+    h.state_mut().announcement = None;
+
+    let at = field(&h);
+    click_at(&mut h, at);
+    h.app_frame();
+    assert!(heard(&h).is_some_and(|said| said.contains("Amber")), "a return to the card says it again: {:?}", heard(&h));
+}
+
+/// #10108: Go to on a reply, which has no markers of its own, goes to the text of the comment it answers and outlines it.
+#[test]
+fn go_to_on_a_reply_goes_to_the_text_it_answers() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Amber and Violet")), Default::default());
+    app.run("select.text", json!({"text": "Violet"})).unwrap();
+    let root = app.run("review.newComment", json!({"text": "Note Violet"})).unwrap()["id"].clone();
+    app.run("review.reply", json!({"id": root, "text": "A reply"})).unwrap();
+    app.run("view.commentsPane", json!({"value": true})).unwrap();
+    app.session.set_selection(wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 0)));
+    let caret = app.session.sel.clone();
+    let mut h = window(app);
+    let reply = h.get_all_by_label("Go to").max_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y)).expect("the reply's Go to");
+    reply.click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_ne!(h.state().session.sel, caret, "Go to moved the caret");
+    let layout = h.state_mut().session.layout();
+    assert_eq!(comment_mark::ranges(h.state(), &layout).len(), 1, "the text the reply answers is outlined");
+}
+
 /// Types `text` into the field that has the keyboard.
 fn type_in(h: &mut H, text: &str) {
     h.event(egui::Event::Text(text.into()));
@@ -464,6 +633,10 @@ fn frame_paints_text(h: &H, text: &str, visible: impl Fn(Rect, Rect) -> bool) ->
         match shape {
             egui::Shape::Text(t) => t.galley.text().contains(text) && visible(clip, shape.visual_bounding_rect()),
             egui::Shape::Vec(children) => children.iter().any(|child| walk(child, clip, text, visible)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().any(|child| {
+                let child_clip = clip.intersect(child.clip_rect);
+                child_clip.is_positive() && walk(&child.shape, child_clip, text, visible)
+            }),
             _ => false,
         }
     }
@@ -485,6 +658,10 @@ fn paints_whole(h: &H, text: &str) -> bool {
         match shape {
             egui::Shape::Text(t) => t.galley.text() == text && clip.expand(1.0).contains_rect(shape.visual_bounding_rect()),
             egui::Shape::Vec(children) => children.iter().any(|child| walk(child, clip, text)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().any(|child| {
+                let child_clip = clip.intersect(child.clip_rect);
+                child_clip.is_positive() && walk(&child.shape, child_clip, text)
+            }),
             _ => false,
         }
     }
@@ -1387,8 +1564,11 @@ fn assert_ordinary_resolved_comment_is_read_only(h: &mut H) {
     h.state_mut().run("view.commentsPane", json!({"value": true})).unwrap();
     steps(h, 3);
     assert_no_kept_draft_guidance(h);
-    assert!(pane_comment_field(h, "Original").accesskit_node().is_disabled(), "an ordinary resolved comment is read-only");
-    assert!(!pane_comment_field(h, "Unrelated").accesskit_node().is_disabled(), "an ordinary resolved comment does not block edits elsewhere");
+    assert!(pane_comment_field(h, "Original").accesskit_node().is_read_only(), "an ordinary resolved comment is read-only");
+    assert!(
+        !pane_comment_field(h, "Unrelated").accesskit_node().is_read_only_or_disabled(),
+        "an ordinary resolved comment does not block edits elsewhere"
+    );
     h.state_mut().run("view.commentsPane", json!({"value": false})).unwrap();
 }
 
@@ -1405,8 +1585,8 @@ fn reopen_kept_draft_from_the_pane(h: &mut H, id: u32, unrelated: u32, draft: &s
     assert!(note.bottom() <= owner.rect().top() && owner.rect().top() - note.bottom() < owner.rect().height(), "only the draft's card has the note");
     assert_eq!(h.query_all_by_label(KEPT_DRAFT_CARD_NOTE).count(), 1);
     assert!(paints_inside(h, Rect::EVERYTHING, KEPT_DRAFT_CARD_NOTE));
-    assert!(owner.accesskit_node().is_disabled());
-    assert!(pane_comment_field(h, "Unrelated").accesskit_node().is_disabled(), "the unrelated field is still blocked");
+    assert!(owner.accesskit_node().is_read_only());
+    assert!(pane_comment_field(h, "Unrelated").accesskit_node().is_read_only(), "the unrelated field is still blocked");
     assert!(!h.state().session.doc.comments[&unrelated].resolved);
     let owner = pane_comment_field(h, "Original").rect();
     let reopen = h
@@ -1418,8 +1598,8 @@ fn reopen_kept_draft_from_the_pane(h: &mut H, id: u32, unrelated: u32, draft: &s
     steps(h, 2);
     assert!(!h.state().session.doc.comments[&id].resolved);
     assert_no_kept_draft_guidance(h);
-    assert!(!pane_comment_field(h, draft).accesskit_node().is_disabled(), "Reopen restores the original draft editor");
-    assert!(!pane_comment_field(h, "Unrelated").accesskit_node().is_disabled());
+    assert!(!pane_comment_field(h, draft).accesskit_node().is_read_only_or_disabled(), "Reopen restores the original draft editor");
+    assert!(!pane_comment_field(h, "Unrelated").accesskit_node().is_read_only_or_disabled());
     assert_eq!(comment_text(h.state(), unrelated), "Unrelated");
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert!(h.state().session.doc.comments[&id].resolved, "Undo still returns the draft to its waiting state");
@@ -1618,4 +1798,82 @@ fn rtl_odf_indent_drag_keeps_asymmetric_padding_on_the_correct_side() {
         assert_eq!((para.props.indent_left, para.props.indent_right), (Some(start), Some(end)), "{label}");
         assert!((marker(&h, label).x - to.x).abs() < 2.0, "{label} jumps after release");
     }
+}
+
+/// #10923: comment balloons paint visible leader lines (not clipped to a 0-height rect after `PageView`),
+/// paint a shaded markup column beside the page, and inset the card within that column.
+#[test]
+fn comment_balloons_paint_visible_leaders_and_markup_column_beside_page() {
+    fn has_visible_leader(shape: &egui::Shape, clip: Rect, page: Rect, card: Rect) -> bool {
+        match shape {
+            egui::Shape::Vec(children) => children.iter().any(|child| has_visible_leader(child, clip, page, card)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().any(|child| has_visible_leader(&child.shape, clip, page, card)),
+            egui::Shape::LineSegment { points: [a, b], .. } => {
+                let bounds = Rect::from_two_pos(*a, *b);
+                clip.expand(1.0).contains_rect(bounds)
+                    && (a.y - b.y).abs() < 1.0
+                    && a.y >= page.min.y
+                    && a.y <= card.max.y
+                    && a.x >= page.min.x
+                    && b.x <= card.min.x + 1.0
+                    && b.x > a.x
+            }
+            _ => false,
+        }
+    }
+    fn has_markup_column(shape: &egui::Shape, clip: Rect, page: Rect, col_w: f32) -> bool {
+        match shape {
+            egui::Shape::Vec(children) => children.iter().any(|child| has_markup_column(child, clip, page, col_w)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().any(|child| has_markup_column(&child.shape, clip, page, col_w)),
+            egui::Shape::Rect(r) => {
+                r.fill != Color32::TRANSPARENT
+                    && clip.intersects(r.rect)
+                    && (r.rect.min.x - page.max.x).abs() < 1.5
+                    && (r.rect.width() - col_w).abs() < 2.0
+                    && r.rect.height() > page.height() * 0.5
+            }
+            _ => false,
+        }
+    }
+
+    let (h, id) = comment_harness();
+    let page = h.state().canvas.shown.pages.first().expect("a placed page");
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    let mw = super::super::geometry::markup_width(h.state());
+    let col_w = mw * page.scale as f32;
+    assert!(card.width() < col_w, "the balloon card is inset inside the markup column: {} vs {col_w}", card.width());
+    assert!(
+        h.output().shapes.iter().any(|clipped| has_visible_leader(&clipped.shape, clipped.clip_rect, page.rect, card)),
+        "comment balloon paints visible leader segments inside the canvas clip"
+    );
+    assert!(
+        h.output().shapes.iter().any(|clipped| has_markup_column(&clipped.shape, clipped.clip_rect, page.rect, col_w)),
+        "comment markup column background is painted beside the page"
+    );
+}
+
+/// #10923: a dated comment from the past does not permanently show "Just now" in its balloon.
+#[test]
+fn old_comment_balloon_does_not_show_just_now() {
+    let (mut h, id) = comment_harness();
+    let comment = h.state_mut().session.doc.comments.get_mut(&id).expect("the comment");
+    comment.date = "2020-01-15T10:30:00Z".into();
+    comment.date_utc = Some("2020-01-15T10:30:00Z".into());
+    h.app_frame();
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    assert!(paints_inside(&h, card, "Original"), "the balloon paints its comment text");
+    assert!(!paints_inside(&h, card, "Just now"), "an old comment must not show 'Just now'");
+}
+
+/// #10923: at a low zoom the markup column is narrow, and the balloon card still ends inside it rather than running on
+/// towards the next page.
+#[test]
+fn comment_balloon_card_stays_inside_narrow_markup_column() {
+    let (mut h, id) = comment_harness();
+    h.state_mut().run("view.zoom", json!({"value": 25})).unwrap();
+    h.run_steps(6);
+    let page = h.state().canvas.shown.pages.first().expect("a placed page");
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    let column_right = page.rect.max.x + super::super::geometry::markup_width(h.state()) * page.scale as f32;
+    assert!(card.max.x <= column_right + 0.5, "the card ends inside the markup column: {} vs {column_right}", card.max.x);
 }
