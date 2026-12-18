@@ -30,7 +30,7 @@ use host::Content;
 pub(crate) use host::apply;
 pub(crate) use host::dock_command;
 pub use host::show;
-pub(crate) use inspector::describe_props;
+pub(crate) use inspector::describe_format_change;
 use inspector::inspector;
 use nav::nav;
 pub(crate) use nav::results_match;

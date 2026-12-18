@@ -569,8 +569,34 @@ mod comment_wrapping {
         assert_eq!(h.state().session.undo_depth(), depth + 1, "as one undo step");
     }
 
+    /// #11351: copying part of a comment should work even when its text cannot be changed.
+    #[test]
+    fn copy_a_selection_from_a_resolved_comment_card() {
+        let text = "Keep this note.";
+        let mut h = pane(&[text.to_owned()]);
+        let resolve = h.get_by_role_and_label(Role::Button, "Resolve").rect().center();
+        click_at(&mut h, resolve);
+        let field = field_lines(&h, "Comment", text).0;
+        click_at(&mut h, field.center());
+        press_key(&mut h, egui::Key::End);
+        for _ in "note.".chars() {
+            h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowLeft);
+            crate::test_harness::frame(&mut h);
+        }
+        // A key release runs another frame in kittest. Inspect the Copy frame's own platform output.
+        h.event(egui::Event::Copy);
+        crate::test_harness::frame(&mut h);
+        let copied = h.output().platform_output.commands.iter().find_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        });
+        assert_eq!(copied, Some("note."));
+        assert!(!crate::panes::has_comment_drafts(h.state()));
+    }
+
     #[test]
     fn a_resolved_comment_card_stays_read_only_until_reopened() {
+        use egui_kittest::kittest::NodeT;
         use serde_json::json;
         use wordcraft_doc::StoryRef;
 
@@ -582,13 +608,15 @@ mod comment_wrapping {
             let doc = &h.state().session.doc;
             doc.plain_text(StoryRef::Part(doc.comments[&id].part))
         };
-        let attempt_edit = |h: &mut H, text, editable| {
+        let attempt_edit = |h: &mut H, text, editable: bool| {
             let field = field_lines(h, "Comment", text).0.center();
             click_at(h, field);
-            let focused = [Role::TextInput, Role::MultilineTextInput]
+            let field = [Role::TextInput, Role::MultilineTextInput]
                 .into_iter()
-                .any(|role| h.query_all_by_role_and_label(role, "Comment").any(|node| node.value().as_deref() == Some(text) && node.is_focused()));
-            assert_eq!(focused, editable, "focus for {text:?}");
+                .find_map(|role| h.query_all_by_role_and_label(role, "Comment").find(|node| node.value().as_deref() == Some(text)))
+                .expect("the comment field");
+            assert!(field.is_focused(), "focus for copying {text:?}");
+            assert_eq!(field.accesskit_node().is_read_only(), !editable, "editing state for {text:?}");
             press_key(h, egui::Key::End);
             type_text(h, " Edited.");
             let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
