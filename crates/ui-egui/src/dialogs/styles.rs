@@ -172,6 +172,9 @@ impl ManageStylesDialog {
         if let Some(alphabetical) = picked {
             self.alphabetical = alphabetical;
         }
+        // A band between the filter row and the list, so the dropdowns read as the dialog's
+        // controls and the rows as the content (#10131 user report).
+        ui.add_space(8.0);
         let reveal = (self.revealed != self.selected).then(|| self.selected.clone());
         self.revealed = self.selected.clone();
         let mut selection = Selection::single(self.selected.clone());

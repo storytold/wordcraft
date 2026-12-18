@@ -344,7 +344,7 @@ fn apply_to_mark(
             // An empty paragraph's mark takes the formatting too (so it shows the new size).
             // Text-only shading has an exact text range, never this caret branch; keep the
             // empty-paragraph behaviour unchanged for the ordinary writer.
-            let fpos = s.sel.focus.clone();
+            let fpos = if s.sel.anchor != s.sel.focus { s.sel.anchor.clone() } else { s.sel.focus.clone() };
             if write_mark
                 && s.doc.para_at(&fpos).is_some_and(|p| p.is_empty())
                 && let Ok(para) = s.doc.para_mut(fpos.story, &fpos.path)
@@ -1083,7 +1083,12 @@ fn compute_state(s: &Session) -> Value {
         if all.iter().all(|r| f(r) == v0) { v0 } else { Value::Null }
     };
     // A selected text box shows its own (first) paragraph's style, like its text's formatting.
-    let at = selected_text_box(s).map_or_else(|| s.sel.focus.clone(), |(a, _)| a);
+    // A non-collapsed selection shows its FIRST paragraph's style: reading the focus (the
+    // selection's end) resolves the paragraph AFTER the selection, so double-clicking a whole
+    // paragraph highlighted the next paragraph's style (#10131 user report).
+    let at = selected_text_box(s).map_or_else(|| {
+        if s.sel.anchor != s.sel.focus { s.sel.anchor.clone() } else { s.sel.focus.clone() }
+    }, |(a, _)| a);
     let style = s.doc.para_at(&at).and_then(|p| p.props.style.clone()).unwrap_or_else(|| "Normal".into());
     let style_name = s.doc.styles.get(&style).map(|st| st.name.clone()).unwrap_or(style.clone());
     let font = same(&|r| json!(r.font));
@@ -1285,5 +1290,27 @@ mod tests {
         let e = super::cached_state(&s);
         assert!(!Arc::ptr_eq(&d, &e), "selection change updates format state");
         assert_eq!(e["bold"], json!(false));
+    }
+
+    /// A selection covering a whole paragraph (its focus sits at the NEXT paragraph's start)
+    /// reports the FIRST selected paragraph's style, not the following one's (#10131 user report:
+    /// double-clicking a paragraph highlighted the next paragraph's style in the Styles pane).
+    #[test]
+    fn selection_style_reads_the_anchor_paragraph() {
+        use serde_json::json;
+        use wordcraft_doc::{Path, Pos, StoryRef};
+
+        let mut s = crate::Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "Alpha\nBeta"})).unwrap();
+        s.run("para.style", &json!({"style": "Heading2"})).unwrap();
+        // Move the caret to the second paragraph, then select the whole first paragraph
+        // (anchor at its start, focus at the second paragraph's start).
+        s.run("caret.docEnd", &json!({})).unwrap();
+        let anchor = Pos { story: StoryRef::Body, path: Path::top(0), off: 0 };
+        let focus = Pos { story: StoryRef::Body, path: Path::top(1), off: 0 };
+        s.run("select.range", &json!({"anchor": anchor, "focus": focus})).unwrap();
+        let st = super::cached_state(&s);
+        assert_eq!(st["style"], json!("Heading2"), "a whole-paragraph selection shows its own style");
+        assert_eq!(st["styleName"], json!("Heading 2"));
     }
 }

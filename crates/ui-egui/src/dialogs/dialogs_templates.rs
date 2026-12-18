@@ -313,18 +313,50 @@ impl OrganizerDialog {
                     }
                 }
             });
+            // The middle column's actions name their direction: the left list is this document,
+            // the right list is the other file. Copy/Delete/Rename act on the document's list, so
+            // they are disabled unless that list has the selection - selecting a template style
+            // must not delete or rename the document's (#10131 user report).
+            let tooltip_copied = tl!("Copies the selected style of the other file into this document").to_string();
+            let tooltip_exported = tl!("Copies the selected style of this document into the other file").to_string();
+            let tooltip_deleted = tl!("Deletes the selected style from this document").to_string();
+            let tooltip_renamed = tl!("Renames the selected style in this document").to_string();
             Stack::new().show(ui, |ui, _| {
-                if action(ui, "copy", label(tl!("Copy")), !self.right.is_empty(), None) {
+                if action(
+                    ui,
+                    "copy",
+                    label(tl!("Copy to Document")),
+                    !self.right.is_empty(),
+                    Some(label(tooltip_copied.as_str())),
+                ) {
                     self.requests.push(Request::Copy);
                 }
-                if action(ui, "export", label(tl!("Export")), !self.left.is_empty() && !self.file.is_empty(), None) {
+                if action(
+                    ui,
+                    "export",
+                    label(tl!("Copy to Template")),
+                    !self.left.is_empty() && !self.file.is_empty(),
+                    Some(label(tooltip_exported.as_str())),
+                ) {
                     self.requests.push(Request::Export);
                 }
-                if action(ui, "delete", label(tl!("Delete")), !self.left_builtin(), None) {
+                if action(
+                    ui,
+                    "delete",
+                    label(tl!("Delete (Document)")),
+                    !self.left.is_empty() && !self.left_builtin(),
+                    Some(label(tooltip_deleted.as_str())),
+                ) {
                     self.requests.push(Request::Delete(self.left.clone()));
                 }
                 // The list's own rename field takes the name in place.
-                if action(ui, "rename", label(tl!("Rename…")), !self.left_builtin(), None) {
+                if action(
+                    ui,
+                    "rename",
+                    label(tl!("Rename (Document)…")),
+                    !self.left.is_empty() && !self.left_builtin(),
+                    Some(label(tooltip_renamed.as_str())),
+                ) {
                     request_rename(ui.ctx(), mine_id, &self.left);
                 }
             });

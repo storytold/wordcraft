@@ -130,7 +130,10 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         .get(&cur)
         .map(crate::i18n::style_name)
         .unwrap_or_else(|| st.get("styleName").and_then(Value::as_str).unwrap_or("").to_string());
+    // The pane's header: the current style, then the actions in one wrapped row, then the
+    // filter - separated so the blocks read as groups instead of one dense strip (#10131 user report).
     Text::new(crate::i18n::fmt(tl!("Current style: {style}"), &[("style", &current_name)])).show(ui);
+    ui.add_space(4.0);
     Row::new().wrap(true).show(ui, |ui, _| {
         if Button::new(tl!("New Style…").to_owned()).show(ui).clicked() {
             // PLAN: assumed `dialogs::open(app, name, &Value) -> Option<DialogId>` (dg.A2, dialogs-w13)
@@ -143,14 +146,17 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
             let _ = app.run("format.clear", json!({}));
         }
     });
+    ui.add_space(4.0);
     if Button::new(tl!("Manage Styles…").to_owned()).show(ui).clicked() {
         let _ = app.run("styles.manage", json!({}));
     }
     if clicked(&ToggleButton::new(tl!("Style Inspector").to_owned(), Bind::given(app.session.view.style_inspector)).show(ui).response) {
         let _ = app.run("styles.inspector", json!({}));
     }
+    ui.add_space(6.0);
     // The same Show filter as Manage Styles, kept between runs. Used styles by default: an
-    // unreferenced linked character twin ("标题 7 字符") stays out of this pane too.
+    // unreferenced linked character twin ("标题 7 字符") stays out of this pane too. Drawn as a
+    // normal select (not quiet) so the filter is findable at a glance.
     let mut filter = app.ui.styles_pane_filter;
     let options: Vec<Entry<StyleFilter>> = [StyleFilter::InUse, StyleFilter::All, StyleFilter::Custom]
         .into_iter()
@@ -158,10 +164,10 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         .collect();
     let _ = Select::new(tl!("Show:").to_owned(), Bind::bound(&mut filter), &options)
         .id_salt("styles_pane_filter")
-        .look(SelectLook::Quiet)
         .sizing(Sizing::Content)
         .show(ui);
     app.ui.styles_pane_filter = filter;
+    ui.add_space(6.0);
     // One source of truth with Manage Styles: `manage_list` folds a linked pair into its
     // paragraph half, marks `inUse`/`custom` for the filter, and carries `useCount`.
     let all = wordcraft_engine::cmd::para::manage_list(&app.session, false);
