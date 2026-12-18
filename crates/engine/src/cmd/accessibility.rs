@@ -13,7 +13,6 @@ use serde_json::{Value, json};
 use wordcraft_doc::fill::Fill;
 use wordcraft_doc::para::{COLUMN_BREAK, InlineObject, OBJ, PAGE_BREAK, ShapeKind};
 use wordcraft_doc::props::{CharProps, ParaProps, Rgb, TextColor, VMerge};
-use wordcraft_doc::resolve::ResolvedChar;
 use wordcraft_doc::styles::{PartSet, TableStyleProps};
 use wordcraft_doc::table::Table;
 use wordcraft_doc::{Block, Document, Paragraph, PartKind, Path, Pos, StoryRef};
@@ -335,7 +334,10 @@ impl Checker<'_> {
             let TextColor::Rgb(fg) = rc.color else { continue };
             let bg = rc.highlight.or(rc.shading).or(para_shading).or(cell).unwrap_or(background);
             let ratio = contrast_ratio(fg, bg);
-            let need = if drawn_large(&rc, text) { 3.0 } else { 4.5 };
+            // Large text is judged by the size it is drawn at: superscript and subscript are smaller.
+            let size = rc.draw_size();
+            let large = size >= 18.0 || (rc.bold && size >= 14.0);
+            let need = if large { 3.0 } else { 4.5 };
             if ratio < need {
                 let kind = if ratio < 3.0 { "warning" } else { "tip" };
                 self.push(json!({"kind": kind, "rule": "contrast", "issue": format!("Text is hard to read: contrast {:.1}:1, {need}:1 needed", ratio), "where": path.0, "pos": at(story, path, 0), "fix": "Use a darker or lighter text colour, or change the shading behind it"}));
@@ -387,31 +389,6 @@ impl Checker<'_> {
             self.push(json!({"kind": "tip", "rule": "mergedCells", "issue": "Table has merged cells, which screen readers can lose track of", "where": tp.0, "pos": cell_pos(0, 0), "fix": "Split the merged cells (Table Layout › Merge)"}));
         }
     }
-}
-
-/// Whether every character of `text`, a run formatted `rc`, is large text (WCAG 2: 18 pt, or 14 pt
-/// bold) at the size and weight the layout draws it with (`para::builder`, `segment_keys` and
-/// `style`): complex-script characters (Arabic, Hebrew, Indic, Thai, Lao, every character of an
-/// `rtl`/`cs` run) in the complex-script size and bold; superscript and subscript at their smaller
-/// size; lowercase letters in Small Caps at a further 80%. A mark goes with the character it is
-/// typed after. A run mixing these is judged by its smallest text, which is what is hardest to read.
-fn drawn_large(rc: &ResolvedChar, text: &str) -> bool {
-    let cs = rc.complex();
-    // Complex script and small capitals of the character the marks after it belong to.
-    let mut base: Option<(bool, bool)> = None;
-    text.chars().all(|c| {
-        let (complex, small) = match base {
-            Some(k) if wordcraft_doc::bidi::attaches_to_previous(c) => k,
-            _ => (rc.uses_complex(c), rc.small_caps && !rc.caps && c.is_lowercase()),
-        };
-        base = Some((complex, small));
-        if c.is_whitespace() {
-            return true;
-        }
-        let f = if complex { &cs } else { rc };
-        let size = if small { (f.draw_size() * 0.8 * 2.0).round() / 2.0 } else { f.draw_size() };
-        size >= 18.0 || (f.bold && size >= 14.0)
-    })
 }
 
 /// Flag a bare image file name, while allowing descriptions that mention one.
@@ -1227,11 +1204,6 @@ mod tests {
     /// The cells of a 2×2 table in a style whose text formatting is `style_chr`, each holding text
     /// with the direct formatting given, that the contrast rule reports, as (row, column).
     fn contrast_cells(style_chr: CharProps, runs: [CharProps; 4]) -> Vec<(u64, u64)> {
-        contrast_texts(style_chr, runs.map(|run| ("Some text", run)))
-    }
-
-    /// As [`contrast_cells`], with each cell's text given as well.
-    fn contrast_texts(style_chr: CharProps, runs: [(&str, CharProps); 4]) -> Vec<(u64, u64)> {
         let mut d = Document::from_text("Intro");
         d.core.title = "T".into();
         std::sync::Arc::make_mut(&mut d.styles).upsert(wordcraft_doc::Style {
@@ -1244,8 +1216,8 @@ mod tests {
         });
         let mut t = Table::new(2, 2, 300.0);
         t.props.style = Some("Probe".into());
-        for (i, (text, run)) in runs.into_iter().enumerate() {
-            t.rows[i / 2].cells[i % 2].blocks = vec![para_block(Paragraph::with_text(text, run))];
+        for (i, run) in runs.into_iter().enumerate() {
+            t.rows[i / 2].cells[i % 2].blocks = vec![para_block(Paragraph::with_text("Some text", run))];
         }
         d.body.push(std::sync::Arc::new(wordcraft_doc::Block::Table(t)));
         let v = Session::new(d).run("file.accessibility", &json!({})).unwrap();
@@ -1265,6 +1237,8 @@ mod tests {
     #[test]
     fn contrast_uses_the_drawn_size_of_superscript_text() {
         use wordcraft_doc::props::VertAlign;
+        // #888888 on white is about 3.5:1: enough for large text, not for normal text.
+        let grey = |c: CharProps| CharProps { color: Some(TextColor::Rgb(Rgb(0x88, 0x88, 0x88))), ..c };
         let style = CharProps { size: Some(20.0), vert_align: Some(VertAlign::Superscript), ..Default::default() };
         let runs = [
             grey(CharProps::default()),
@@ -1274,46 +1248,6 @@ mod tests {
             grey(CharProps { vert_align: Some(VertAlign::Subscript), ..Default::default() }),
         ];
         assert_eq!(contrast_cells(style, runs), [(0, 0), (1, 1)]);
-    }
-
-    /// #888888 text (about 3.5:1 on white: enough for large text, not for normal text) with
-    /// direct formatting `c`.
-    fn grey(c: CharProps) -> CharProps {
-        CharProps { color: Some(TextColor::Rgb(Rgb(0x88, 0x88, 0x88))), ..c }
-    }
-
-    /// Small Caps draws lowercase letters at 80% of the size: in a table style's 20 pt Small Caps,
-    /// lowercase is drawn at 16 pt and needs 4.5:1, while capitals and digits stay 20 pt.
-    #[test]
-    fn contrast_uses_the_small_caps_size_of_lowercase_text() {
-        let style = CharProps { size: Some(20.0), small_caps: Some(true), ..Default::default() };
-        let plain = grey(CharProps::default());
-        let runs = [("text", plain.clone()), ("TEXT", plain.clone()), ("Text", plain.clone()), ("2026", plain)];
-        assert_eq!(contrast_texts(style.clone(), runs), [(0, 0), (1, 0)]);
-        // All Caps draws every letter as a full capital.
-        let caps = grey(CharProps { caps: Some(true), ..Default::default() });
-        let runs = [("text", caps.clone()), ("TEXT", caps.clone()), ("Text", caps.clone()), ("2026", caps)];
-        assert_eq!(contrast_texts(style, runs), Vec::<(u64, u64)>::new());
-    }
-
-    /// Complex-script text (Hebrew, Thai, any text of an `rtl` or `cs` run) is drawn in the
-    /// complex-script size and bold: a table style's 20 pt with an 11 pt complex-script size
-    /// makes Hebrew and Thai normal text, and a run mixing Latin and Thai is judged by its Thai.
-    #[test]
-    fn contrast_uses_the_complex_script_size_and_bold() {
-        let plain = grey(CharProps::default());
-        let style = CharProps { size: Some(20.0), size_cs: Some(11.0), ..Default::default() };
-        let runs = [("שלום", plain.clone()), ("สวัสดี", plain.clone()), ("Some text", plain.clone()), ("Some สวัสดี", plain)];
-        assert_eq!(contrast_texts(style, runs), [(0, 0), (0, 1), (1, 1)]);
-        // 14 pt bold is large, but not where the complex-script bold is off.
-        let style = CharProps { size: Some(14.0), bold: Some(true), bold_cs: Some(false), ..Default::default() };
-        let runs = [
-            ("Some text", grey(CharProps::default())),
-            ("สวัสดี", grey(CharProps::default())),
-            ("Some text", grey(CharProps { rtl: Some(true), ..Default::default() })),
-            ("Some text", grey(CharProps { cs: Some(true), ..Default::default() })),
-        ];
-        assert_eq!(contrast_texts(style, runs), [(0, 1), (1, 0), (1, 1)]);
     }
 
     /// Text hidden by its table style isn't drawn, so its contrast isn't checked; text the
