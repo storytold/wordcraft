@@ -97,8 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .key("Mod+S / Shift+F12 / Alt+Shift+F2")
             .params(r#"{"path"?: string (required with `copy`), "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "metricFontNotices"?: bool (for a native PDF save, include the output's [core family, drawn family] pairs in the result), "copy"?: bool (write a copy at `path`, as File › Export does: the document keeps its own file, unsaved changes and save stamps; not with `password`), "confirmDamaged"?: bool (when true
  allow overwriting the originally damaged DOCX source; otherwise a save to that source returns confirmationRequired: damagedDocx), "ifUnchanged"?: bool (AutoSave: refuse, writing nothing, if the document's own file was changed or removed by another program since it was opened or saved here)}"#)
-            .pure(),
-        CommandSpec::new("file.saveAs", "Save As", "File", save_as).key(super::mac_or("F12 / Mod+Shift+S", "F12 / Alt+F2")).params(r#"{"path": string, "password"?: string, "markup"?: bool, "format"?: string (as file.save), "strict"?: bool (as file.save), "copy"?: bool (as file.save), "confirmDamaged"?: bool (as file.save: allow overwriting the originally damaged DOCX source; otherwise a save to that source returns confirmationRequired: damagedDocx)}"#).pure(),
+        CommandSpec::new("file.saveAs", "Save As", "File", save_as).key(super::mac_or("F12 / Mod+Shift+S", "F12 / Alt+F2")).params(r#"{"path": string, "password"?: string, "markup"?: bool, "format"?: string (as file.save), "strict"?: bool (as file.save), "copy"?: bool (as file.save), "confirmDamaged"?: bool (as file.save: allow overwriting the originally damaged DOCX source; otherwise a save to that source returns confirmationRequired: damagedDocx), "flattenRadioControls"?: bool (as file.save: needed with `copy` to save radio groups as locked labels)}"#).pure(),
         // Pure: the password must not land in Repeat or a recorded macro, and it isn't an edit
         // to undo; it marks the document as changed itself.
         CommandSpec::new("file.encrypt", "Encrypt with Password", "File › Info › Protect Document", encrypt)
@@ -470,6 +469,13 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         return Ok(json!({"saved": false, "confirmationRequired": "damagedDocx", "skippedParts": skipped_parts}));
     }
     check_strict_output(p::bool(v, "strict").unwrap_or(false), &path.to_string_lossy())?;
+    let radio_warning = radio_export_warning(&s.doc, &path.to_string_lossy(), v).map_err(CmdError::Params)?;
+    if radio_warning.is_some() {
+        crate::file_access::check_write(&path.to_string_lossy()).map_err(CmdError::Params)?;
+        if p::bool(v, "ifUnchanged") == Some(true) || s.path.as_deref().is_some_and(|open| radio_copy_is_open_file(open, &path)) {
+            return Err(CmdError::Params("Export the radio choices to a separate file.".into()));
+        }
+    }
     // AutoSave (`ifUnchanged`) never writes over the document's own file once another program has
     // changed it since the document was read from it or last saved to it: that program's changes
     // would be lost without a word (#7069). Checked again just before the new bytes replace the
@@ -550,6 +556,9 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     }
     let stamp = written.map_err(CmdError::Failed)?;
     let mut result = json!({"saved": true, "path": path.to_string_lossy(), "encrypted": encrypted});
+    if let Some(warning) = radio_warning {
+        result["warning"] = json!(warning);
+    }
     if let Some(notices) = metric_font_notices {
         result["metricFontNotices"] = json!(notices);
     }
@@ -606,6 +615,35 @@ fn save_as(s: &mut Session, v: &Value) -> CmdResult {
     save(s, v)
 }
 
+fn radio_copy_is_open_file(open: &std::path::Path, output: &std::path::Path) -> bool {
+    if open == output {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Ok(open), Ok(output)) = (open.canonicalize(), output.canonicalize()) {
+        return open == output;
+    }
+    false
+}
+
+/// Guard a radio conversion before either the native or browser save mutates session state.
+pub fn radio_export_warning(doc: &wordcraft_doc::Document, name: &str, params: &Value) -> Result<Option<&'static str>, String> {
+    let ext = std::path::Path::new(name).extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+    let word_package = crate::io::is_word_package(&ext);
+    if !(word_package || ext == "xml") || !doc.has_radio_controls() {
+        return Ok(None);
+    }
+    if !word_package || p::bool(params, "copy") != Some(true) || p::bool(params, "flattenRadioControls") != Some(true) {
+        let advice = if word_package {
+            "Save as ODT, or use File › Export to make a Word copy with locked radio choices (automation: set `copy` and `flattenRadioControls`)."
+        } else {
+            "Save as ODT, or use File › Export to make a .docx copy with locked radio choices instead (automation: set `copy` and `flattenRadioControls`); an .xml file cannot hold them."
+        };
+        return Err(format!("Word files cannot keep editable radio groups. {advice}"));
+    }
+    Ok(Some("Radio choices in the Word copy are locked labels. Save as ODT to keep editable groups."))
+}
+
 /// How a copy is written: Print Markup from the command's `markup`, else the File › Print
 /// setting (`file.printMarkup`); comments and revision marks/colours as Track Changes Options show them;
 /// digits as the Numeral setting shows them on screen.
@@ -615,6 +653,7 @@ pub fn export_options(s: &Session, v: &Value) -> crate::io::ExportOptions {
         markup,
         comments: markup && s.prefs.markup.comments,
         word2003: p::str(v, "format") == Some(FORMAT_WORD_2003),
+        flatten_radio_controls: p::bool(v, "flattenRadioControls") == Some(true),
         numeral: s.view.numeral.resolve(crate::session::system_locale()),
         revisions: s.prefs.markup.clone(),
         strict: p::bool(v, "strict").unwrap_or(false),

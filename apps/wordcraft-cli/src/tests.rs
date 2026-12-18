@@ -544,6 +544,43 @@ fn run_saves_script_and_cli_outputs() {
     }
 }
 
+/// An ODT with two radio choices in one group, as a file `run --file` can open.
+fn odt_with_radios(path: &Path) {
+    let content = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+        xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:form="urn:oasis:names:tc:opendocument:xmlns:form:1.0"
+        xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" office:version="1.3"><office:body><office:text>
+        <office:forms><form:form form:name="A">
+        <form:radio form:id="North" form:name="Direction" form:label="North" form:selected="true" form:current-selected="false"/>
+        <form:radio form:id="South" form:name="Direction" form:label="South" form:selected="false" form:current-selected="true"/>
+        </form:form></office:forms>
+        <text:p><draw:control text:anchor-type="as-char" draw:control="North"/></text:p>
+        <text:p><draw:control text:anchor-type="as-char" draw:control="South"/></text:p>
+        </office:text></office:body></office:document-content>"#;
+    let mut zip = craft_zip::Writer::new();
+    zip.add("mimetype", b"application/vnd.oasis.opendocument.text", craft_zip::Compression::Stored).unwrap();
+    zip.add("content.xml", content.as_bytes(), craft_zip::Compression::Stored).unwrap();
+    std::fs::write(path, zip.finish().unwrap()).unwrap();
+}
+
+/// `run --save` to a Word file refuses ODT radio groups in words of the command line, writing nothing, and
+/// `--flatten-radio-controls` writes the locked-label copy.
+#[test]
+fn run_save_refuses_radio_groups_in_a_word_file_unless_flattened() {
+    let dir = script_dir("radio-save");
+    let input = dir.join("in.odt");
+    odt_with_radios(&input);
+    let (input_path, docx, odt) = (input.to_string_lossy(), dir.join("out.docx"), dir.join("out.odt"));
+    let (docx_path, odt_path) = (docx.to_string_lossy(), odt.to_string_lossy());
+
+    let e = run(&args(&["run", "--file", &input_path, "--save", &odt_path, "--save", &docx_path])).unwrap_err();
+    assert_eq!(e.code, 1);
+    assert!(e.text.contains("--flatten-radio-controls") && !e.text.contains("WriteOptions"), "{e}");
+    assert!(!docx.exists() && !odt.exists(), "a refusal writes nothing");
+
+    run(&args(&["run", "--file", &input_path, "--flatten-radio-controls", "--save", &odt_path, "--save", &docx_path])).unwrap();
+    assert!(docx.is_file() && odt.is_file());
+}
+
 /// A `--save` with no path, or one that is empty, is a usage error before any output is written.
 #[test]
 fn run_rejects_a_missing_or_empty_save_path_before_writing() {
