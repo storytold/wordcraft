@@ -231,11 +231,13 @@ impl Bridge {
             }
             "Document_cursorInField" => {
                 let (from, to) = s.sel.ordered();
-                let at = if s.sel.is_collapsed() { s.doc.past_field_ends(&s.sel.focus) } else { from };
+                let collapsed = s.sel.is_collapsed();
+                let snapped = collapsed.then(|| s.doc.past_field_ends(&s.sel.focus));
+                let at = snapped.as_ref().unwrap_or(&from);
                 let list = self.fields(s);
                 // The innermost field holding the caret: the last one starting before it.
-                let hit = list.iter().enumerate().rfind(|(_, f)| f.contains(&at)).or_else(|| {
-                    if s.sel.is_collapsed() {
+                let hit = list.iter().enumerate().rfind(|(_, f)| f.contains(at)).or_else(|| {
+                    if collapsed {
                         None
                     } else {
                         list.iter().enumerate().rfind(|(_, f)| f.content_start() < f.end && from == f.start && (to == f.end || to == f.after()))
