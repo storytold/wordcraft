@@ -1143,14 +1143,11 @@ fn undo_and_redo_restore_shared_footer_page_routing() {
     s.run("text.insert", &json!({"text": "Second section body"})).unwrap();
     let sections = s.doc.sections();
     assert_eq!(sections.len(), 2);
-    let footer_id = [footer]
-        .into_iter()
-        .filter_map(|story| match story {
-            StoryRef::Part(id) => Some(id),
-            StoryRef::Body => None,
-        })
-        .next()
-        .expect("the fixture provides a footer part");
+    let footer_id = match footer {
+        StoryRef::Part(id) => Some(id),
+        StoryRef::Body => None,
+    }
+    .expect("the fixture provides a footer part");
     assert_eq!(sections[0].1.footers.default, Some(footer_id));
     assert_eq!(sections[1].1.footers.default, Some(footer_id));
     s.sel = Selection::caret(s.doc.start_of(footer));
