@@ -749,7 +749,8 @@ fn overshoot(target: (f32, f32), view: (f32, f32)) -> f64 {
 }
 
 /// Runs the one page tool of this pass: the ink or table pen while one is on, else the text tool.
-fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &PageBody<'_>, pass: &ToolPass) -> ToolHostResponse {
+/// `laid_rev` is the document revision the pass's pages were laid out for.
+fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &PageBody<'_>, pass: &ToolPass, laid_rev: u64) -> ToolHostResponse {
     // Page keys reach the page in every tool mode, once per pass, before the host runs.
     // PLAN: assumed `keys::page_input(app: &mut WordApp, input: &[EditorInput], pass: &ToolPass, ctx: &egui::Context)` (canvas-w10).
     crate::keys::page_input(app, &pass.editor_input, pass, ui.ctx());
@@ -758,7 +759,7 @@ fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &Pag
     // stroke goes.
     crate::ink::drop_stroke_after_edit(app);
     let host = ToolHost::new().enabled(!app.modal_open());
-    if let Some(mut tool) = crate::ink::active_tool(app, body, layout) {
+    if let Some(mut tool) = crate::ink::active_tool(app, body, layout, laid_rev) {
         return host.run(ui, pass, &mut tool);
     }
     if let Some(mut tool) = crate::table_pen::active_tool(app, body) {
@@ -832,8 +833,10 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
 
 /// The page view and everything shown over it.
 fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rect) {
-    // The document's layout the pages are drawn from: the pass's keys and press run inside the page view, after the
-    // pages took it.
+    // The document's layout the pages are drawn from is the document at this revision: the pass's keys and press
+    // run inside the page view, after the pages took it, so a press mapped through these pages belongs to this
+    // revision even when the page's own input edits the document later in the pass.
+    let laid_rev = app.session.rev();
     let laid_before = app.session.layout();
     let mut state = std::mem::take(&mut app.canvas.view);
     sync_view_state(app, &mut state);
@@ -923,7 +926,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             crate::dialogs_smart_art::frame_button(app, ui, body.pages, layout);
             if let Some(pass) = body.pass {
                 ran = true;
-                let response = run_page_tool(app, ui, layout, body, pass);
+                let response = run_page_tool(app, ui, layout, body, pass, laid_rev);
                 // A right click the page tool left asks for the menu: what it clicked becomes the selection first, so
                 // the menu acts on it (the page tool takes the primary button only).
                 if let Some(request) = response.context.filter(|r| !matches!(r.source, ContextSource::Key)) {

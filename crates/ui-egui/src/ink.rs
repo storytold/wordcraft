@@ -157,12 +157,15 @@ pub(crate) struct InkCanvasTool<'a> {
     body: &'a PageBody<'a>,
     /// This pass's layout, which the Action Pen reads its live feedback from.
     layout: &'a DocLayout,
+    /// The document revision this pass's pages were laid out for: a press takes it so the stroke
+    /// belongs to the geometry it was mapped through, not to an edit later in the same pass.
+    laid_rev: u64,
 }
 
 /// The ink tool for this pass while a pen, the Action Pen, the eraser or the lasso is in use;
 /// `body` is this pass's page body and `layout` its layout.
-pub(crate) fn active_tool<'a>(app: &'a mut WordApp, body: &'a PageBody<'a>, layout: &'a DocLayout) -> Option<InkCanvasTool<'a>> {
-    (app.session.view.draw.mode != DrawMode::Select).then_some(InkCanvasTool { app, body, layout })
+pub(crate) fn active_tool<'a>(app: &'a mut WordApp, body: &'a PageBody<'a>, layout: &'a DocLayout, laid_rev: u64) -> Option<InkCanvasTool<'a>> {
+    (app.session.view.draw.mode != DrawMode::Select).then_some(InkCanvasTool { app, body, layout, laid_rev })
 }
 
 impl InkCanvasTool<'_> {
@@ -192,7 +195,10 @@ impl CanvasTool for InkCanvasTool<'_> {
     fn press(&mut self, pointer: &ToolPointer, _cx: &mut ToolContext<'_>) -> ToolAction {
         let Some(pg) = page_under(self.body.pages, pointer.pos) else { return ToolAction::Ignored };
         let (page, at) = (pg.page, page_xy(pg, pointer.pos));
-        let rev = self.app.session.rev();
+        // The stroke belongs to the pages it is mapped through: if page input edited the
+        // document earlier in this pass, release and the next pass drop it rather than act on
+        // text the preview never showed.
+        let rev = self.laid_rev;
         match self.app.session.view.draw.mode {
             DrawMode::Pen(tool) => self.app.canvas.ink = Some(InkDrag { page, tool, pts: vec![at], action: false, rev }),
             // The Action Pen draws like the pen; its release is read as a gesture.
