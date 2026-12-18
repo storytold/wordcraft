@@ -35,10 +35,10 @@ pub(super) fn open_document_name_exists(session: &wordcraft_engine::Session, nam
 
 /// Choose a non-conflicting download name without touching the host filesystem.
 fn available_pdf_name(stem: &str, names: impl IntoIterator<Item = String>) -> String {
-    let used: std::collections::HashSet<String> = names.into_iter().map(|n| n.to_lowercase()).collect();
+    let used: Vec<String> = names.into_iter().collect();
     let first = format!("{stem}.pdf");
-    if !used.contains(&first.to_lowercase()) { return first; }
-    (1u32..).map(|n| format!("{stem} ({n}).pdf")).find(|name| !used.contains(&name.to_lowercase())).unwrap()
+    if !used.iter().any(|used| used.eq_ignore_ascii_case(&first)) { return first; }
+    (1u32..).map(|n| format!("{stem} ({n}).pdf")).find(|name| !used.iter().any(|used| used.eq_ignore_ascii_case(name))).unwrap()
 }
 
 fn open_document_names(session: &wordcraft_engine::Session) -> impl Iterator<Item = String> + '_ {

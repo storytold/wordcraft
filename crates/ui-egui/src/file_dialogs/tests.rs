@@ -11,8 +11,19 @@ const UNSAVED: &str = "My unsaved novel chapter";
 
 #[test]
 fn browser_pdf_copy_name_skips_active_parked_and_numbered_name_collisions() {
-    assert_eq!(available_pdf_name("Report", ["Report.docx".into(), "Report (1).pdf".into(), "Report (2).PDF".into()]), "Report (3).pdf");
+    assert_eq!(available_pdf_name("Report", ["Report.pdf".into(), "Report (1).pdf".into(), "Report (2).PDF".into()]), "Report (3).pdf");
     assert_eq!(available_pdf_name("Report", ["Other.docx".into()]), "Report.pdf");
+}
+
+#[test]
+fn open_document_name_guard_includes_active_and_parked_paths() {
+    let mut session = Session::new(wordcraft_doc::Document::new());
+    session.path = Some(PathBuf::from("active.docx"));
+    let parked = session.add_document(wordcraft_doc::Document::new());
+    session.with_document(parked, |session| session.path = Some(PathBuf::from("parked.pdf"))).unwrap();
+    assert!(open_document_name_exists(&session, "active.docx"));
+    assert!(open_document_name_exists(&session, "PARKED.PDF"));
+    assert!(!open_document_name_exists(&session, "other.pdf"));
 }
 
 /// Original Word 97 compound file: one compressed text piece, built from MS-DOC's FIB/Clx.
