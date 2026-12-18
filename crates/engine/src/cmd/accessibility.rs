@@ -392,6 +392,30 @@ mod tests {
     }
 
     #[test]
+    fn accessibility_findings_follow_a_view_layout_change() {
+        let mut s = Session::new(Document::from_text("Intro"));
+        s.doc.core.title = "T".into();
+        s.run("select.all", &json!({})).unwrap();
+        s.run("format.color", &json!({"color": "000000"})).unwrap();
+        // The page runs white except for a black band 3–4% from the left. In Print Layout the
+        // text starts at the 72 pt margin (about 12% across the 612 pt page), clear of the band;
+        // in Draft the 800 pt page puts the text at about 2–5%, behind the band.
+        s.run(
+            "design.pageFill",
+            &json!({"fill": "gradient", "angle": 0, "stops": [
+                {"pos": 0, "color": "FFFFFF"}, {"pos": 3, "color": "FFFFFF"},
+                {"pos": 3.5, "color": "000000"}, {"pos": 4, "color": "FFFFFF"},
+                {"pos": 100, "color": "FFFFFF"}]}),
+        )
+        .unwrap();
+        assert!(!rules(&mut s).iter().any(|(_, r)| r == "contrast"), "{:?}", rules(&mut s));
+        s.run("view.draft", &json!({})).unwrap();
+        assert!(rules(&mut s).iter().any(|(_, r)| r == "contrast"), "the draft layout puts the text over the dark band: {:?}", rules(&mut s));
+        s.run("view.printLayout", &json!({})).unwrap();
+        assert!(!rules(&mut s).iter().any(|(_, r)| r == "contrast"), "back in Print Layout the text is clear: {:?}", rules(&mut s));
+    }
+
+    #[test]
     fn contrast_counts_only_the_gradient_behind_the_paragraph() {
         let mut s = Session::new(Document::from_text("Intro"));
         s.doc.core.title = "T".into();

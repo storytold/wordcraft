@@ -75,12 +75,16 @@ impl Session {
         };
         if !fits(&self.layout[0]) && fits(&self.layout[1]) {
             self.layout.swap(0, 1);
+            self.findings = None;
         }
         if fits(&self.layout[0])
             && let Some(e) = &self.layout[0]
         {
             return e.5.clone();
         }
+        // The layout changed (a view or document change): anything read from the previous one,
+        // such as the accessibility findings checked against its pages, is stale.
+        self.findings = None;
         let (fn_name, fn_path) = self.resolved_filenames();
         let (filename, filepath): (Option<Arc<str>>, Option<Arc<str>>) = (Some(Arc::from(fn_name.as_str())), Some(Arc::from(fn_path.as_str())));
         let opts = LayoutOptions {

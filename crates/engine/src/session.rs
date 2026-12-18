@@ -297,12 +297,13 @@ impl Session {
     }
 
     /// The Accessibility checker's findings for the open document as it is now
-    /// ([`crate::cmd::accessibility::check`]). The checker runs again only when the document
-    /// changed: an edit bumps [`Session::rev`], a replacement changes [`Session::document_id`].
+    /// ([`crate::cmd::accessibility::check`]). The checker runs again when the document or its
+    /// layout changed: an edit bumps [`Session::rev`], a replacement changes
+    /// [`Session::document_id`], and a view or font change lays the pages out again.
     pub fn accessibility_findings(&mut self) -> &[Value] {
+        let layout = self.layout();
         let stamp = (self.document_id, self.rev);
         if self.findings.as_ref().is_none_or(|(made_for, _)| *made_for != stamp) {
-            let layout = self.layout();
             self.findings = Some((stamp, crate::cmd::accessibility::check_with_layout(&self.doc, &layout)));
         }
         self.findings.as_ref().map_or(&[], |(_, findings)| findings.as_slice())
