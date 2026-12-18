@@ -495,6 +495,17 @@ fn lin_arg(a: &[MNode], s: &mut String, depth: usize) {
         return;
     }
     for (i, n) in a.iter().enumerate() {
+        // A script right after an item is that item's, so a pre-script is written after a space unless
+        // it opens the argument or follows an operator, as the parser reads it (`a _1^n▒Y`, `)
+        // _1^n▒Y`; `+_1^n▒Y`).
+        if matches!(n, MNode::Script { kind: ScriptKind::Pre, .. })
+            && i > 0
+            && !matches!(&a[i - 1], MNode::Run(r) if r.text.chars().next_back().is_some_and(|c| {
+                crate::math_linear::is_boundary(c) && c != '#' && !crate::math_linear::is_closer(c)
+            }))
+        {
+            s.push(' ');
+        }
         lin_node(n, s, depth + 1);
         // A bare script or limit ends at a space: a letter, digit or period after it is its own item.
         if matches!(n, MNode::Script { kind, .. } if *kind != ScriptKind::Pre) || matches!(n, MNode::Lim { .. }) {

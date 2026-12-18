@@ -133,3 +133,15 @@ fn invisible_brackets_group_a_script_base_inside_an_operand() {
     // A lone grouped operand without a script still loses its brackets.
     assert_eq!(rad_e("√〖a+b〗"), a("a+b"));
 }
+
+#[test]
+fn a_pre_script_after_an_item_stays_on_its_own_base() {
+    // A script right after an item is that item's, so a pre-script after anything but an operator
+    // is written after a space: `)_1^n▒Y` read back as a script on `)` and a bare `Y`.
+    for t in [") _1^n▒Y", "a _1^n▒Y", "(a) _1^n▒Y", "x^2 _1^n▒Y", "a/b _1^n▒Y", "+_1^n▒Y", "_1^n▒Y"] {
+        let n = parse_linear(t);
+        assert!(matches!(n.last(), Some(MNode::Script { kind: ScriptKind::Pre, .. })), "{t}: {n:?}");
+        let linear = to_linear(&n);
+        assert_eq!(parse_linear(&linear), n, "{t}: {linear}");
+    }
+}
