@@ -43,6 +43,18 @@ fn the_style_revision_follows_the_font_generation() {
 }
 
 #[test]
+fn changing_a_list_marker_refreshes_the_style_picture() {
+    let mut doc = Document::new();
+    let num = Arc::make_mut(&mut doc.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    Arc::make_mut(&mut doc.styles).get_mut("Heading1").unwrap().para.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+    let mut previews = Previews::default();
+    let before = previews.styles_key(&doc, 1);
+    assert_eq!(before, previews.styles_key(&doc, 2), "unrelated edits keep the picture");
+    Arc::make_mut(&mut doc.numbering).abstracts[0].levels[0].text = "%1)".into();
+    assert_ne!(before, previews.styles_key(&doc, 3), "the style now shows a different marker");
+}
+
+#[test]
 fn font_sample_shows_small_caps_and_the_script_mark() {
     let white = wordcraft_doc::Rgb(255, 255, 255);
     let plain = CharProps { size: Some(20.0), ..Default::default() };

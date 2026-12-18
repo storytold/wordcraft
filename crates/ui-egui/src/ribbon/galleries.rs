@@ -87,7 +87,7 @@ fn fit_style_sample(img: ColorImage, ppp: f32) -> ColorImage {
     img.region_by_pixels([x, y], [width, height])
 }
 
-/// The gallery shows the style's character formatting on plain paper. Paragraph
+/// The gallery shows the style's letters and list marker on plain paper. Paragraph
 /// borders, shading and indents must not affect the size or position of the letters.
 pub(crate) fn style_tile_image(doc: &Document, id: &str, ppp: f32, dark_page: bool, dark: bool) -> ColorImage {
     let mut sample = doc.styles.default_chr.clone();
@@ -107,12 +107,25 @@ pub(crate) fn style_tile_image(doc: &Document, id: &str, ppp: f32, dark_page: bo
     let text = tl!("AaBbCcDd");
     let letters = wordcraft_doc::cluster::cluster_starts(text).get(5).and_then(|&end| text.get(..end)).unwrap_or(text);
     let mut p = Paragraph::with_text(letters, sample);
+    // Keep the effective list, including a parent style's marker or a child's cancellation.
+    // Only the list definitions belong on the blank page. Override the list level's indents
+    // so even a deeply nested heading starts inside the sample.
+    let mut preview = Document::new();
+    if doc.styles.get(id).is_some_and(|s| s.kind == wordcraft_doc::StyleKind::Paragraph)
+        && let Some(list) = doc.styles.para_style_props(id).0.numbering.filter(|n| n.num != 0)
+    {
+        preview.numbering = doc.numbering.clone();
+        p.props.numbering = Some(list);
+        p.props.indent_left = Some(0.0);
+        p.props.indent_first = Some(0.0);
+    }
     p.props.align = Some(wordcraft_doc::Align::Center);
     p.props.space_before = Some(0.0);
     // Exact and at-least spacing put the extra room above the text, which would push the small sample off the tile.
     p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Multiple(1.0));
-    // Leave paper around the line so the crop can centre on the ink in either direction.
-    let Some(img) = style_snippet(&Document::new(), p, 220.0, 40.0, ppp, 12.0, dark_page) else { return blank_image() };
+    // Leave room for the label and its following tab before centring on the whole line's ink.
+    let width = if p.props.numbering.is_some() { 300.0 } else { 220.0 };
+    let Some(img) = style_snippet(&preview, p, width, 40.0, ppp, 12.0, dark_page) else { return blank_image() };
     let mut img = fit_style_sample(img, ppp);
     if dark && !dark_page {
         dim(&mut img);
@@ -498,6 +511,32 @@ mod tests {
         let shaded = style_tile_image(&doc, "Normal", 1.0, false, false);
         assert_eq!(shaded.size, plain.size);
         assert!(shaded.pixels == plain.pixels);
+    }
+
+    #[test]
+    fn style_tiles_show_inherited_bullets_and_numbers_unless_switched_off() {
+        use wordcraft_doc::props::NumRef;
+        use wordcraft_doc::{ListKind, Rgb, TextColor};
+
+        let tile = |doc: &Document| style_tile_image(doc, "Heading1", 1.5, false, false);
+        let plain = tile(&Document::new());
+        for kind in [ListKind::Bullet, ListKind::Numbered] {
+            let mut doc = Document::new();
+            let lists = Arc::make_mut(&mut doc.numbering);
+            let num = lists.add_list(kind);
+            let level = &mut lists.abstracts[0].levels[0];
+            level.chr.color = Some(TextColor::Rgb(Rgb(255, 0, 0)));
+            level.indent = 400.0;
+            let normal = Arc::make_mut(&mut doc.styles).get_mut("Normal").unwrap();
+            normal.para.numbering = Some(NumRef { num, level: 0 });
+            let marked = tile(&doc);
+            assert!(marked.pixels.iter().any(|px| px.r() > px.b()), "missing red list marker");
+            assert!(marked.pixels.iter().any(|px| px.b() > px.r()), "the list indent hid the blue heading");
+
+            let heading = Arc::make_mut(&mut doc.styles).get_mut("Heading1").unwrap();
+            heading.para.numbering = Some(NumRef { num: 0, level: 0 });
+            assert!(tile(&doc).pixels == plain.pixels, "the heading cancels its inherited list");
+        }
     }
 
     #[test]
