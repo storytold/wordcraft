@@ -242,6 +242,41 @@ fn page_thumbnails_are_kept_near_the_view_and_dropped_when_the_tab_closes() {
     assert_eq!(crate::canvas::page_thumbs::held(&h.ctx), 0, "closing the pane drops them");
 }
 
+/// Closing the Navigation pane or switching to Headings while Markdown Source is active still drops thumbnails and
+/// the layout their fingerprints hold.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn page_thumbnails_are_dropped_in_markdown_source_when_tab_or_pane_closes() {
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+    app.session.path = Some("doc.md".into());
+    app.run("view.navigationPane", serde_json::json!({"value": true})).unwrap();
+    app.ui.nav_tab = "pages".into();
+    let mut h = pane_harness(app);
+    h.run_steps(6);
+    assert!(crate::canvas::page_thumbs::held(&h.ctx) > 0);
+    assert!(h.state().canvas.thumb_keys.layout.is_some());
+
+    h.state_mut().run("view.markdownSource", serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().session.md_source.is_some());
+    assert!(crate::canvas::page_thumbs::held(&h.ctx) > 0);
+
+    h.state_mut().ui.nav_tab = "headings".into();
+    h.run_steps(3);
+    assert_eq!(crate::canvas::page_thumbs::held(&h.ctx), 0, "the Headings tab drops them in Markdown Source");
+    assert!(h.state().canvas.thumb_keys.layout.is_none(), "and the layout their fingerprints were taken from");
+
+    h.state_mut().ui.nav_tab = "pages".into();
+    h.run_steps(6);
+    assert!(crate::canvas::page_thumbs::held(&h.ctx) > 0);
+    assert!(h.state().canvas.thumb_keys.layout.is_some());
+
+    h.state_mut().run("view.navigationPane", serde_json::json!({"value": false})).unwrap();
+    h.run_steps(3);
+    assert_eq!(crate::canvas::page_thumbs::held(&h.ctx), 0, "closing the pane drops them in Markdown Source");
+    assert!(h.state().canvas.thumb_keys.layout.is_none());
+}
+
 /// Switching to a document whose Navigation pane is closed drops the old document's page pictures.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]

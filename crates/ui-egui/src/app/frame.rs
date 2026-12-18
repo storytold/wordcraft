@@ -140,6 +140,7 @@ impl WordApp {
                     return;
                 }
                 panes::show(app, ui, |ui, _cx, app| {
+                    canvas::settle_page_thumbs(app, ui.ctx());
                     if app.session.md_source.is_some() {
                         crate::md_source::show(app, ui);
                     } else {
