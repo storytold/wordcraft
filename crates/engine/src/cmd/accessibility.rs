@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use wordcraft_doc::fill::Fill;
 use wordcraft_doc::para::{COLUMN_BREAK, InlineObject, OBJ, PAGE_BREAK, ShapeKind};
 use wordcraft_doc::props::{Rgb, TextColor, VMerge};
+use wordcraft_doc::resolve::ResolvedChar;
 use wordcraft_doc::table::Table;
 use wordcraft_doc::{Block, Document, Paragraph, PartKind, Path, Pos, StoryRef};
 
@@ -264,8 +265,7 @@ impl Checker<'_> {
             let TextColor::Rgb(fg) = rc.color else { continue };
             let bg = rc.highlight.or(rc.shading).or(para_shading).or(cell).unwrap_or(background);
             let ratio = contrast_ratio(fg, bg);
-            let large = rc.size >= 18.0 || (rc.bold && rc.size >= 14.0);
-            let need = if large { 3.0 } else { 4.5 };
+            let need = if drawn_large(&rc, text) { 3.0 } else { 4.5 };
             if ratio < need {
                 let kind = if ratio < 3.0 { "warning" } else { "tip" };
                 self.push(json!({"kind": kind, "rule": "contrast", "issue": format!("Text is hard to read: contrast {:.1}:1, {need}:1 needed", ratio), "where": path.0, "pos": at(story, path, 0), "fix": "Use a darker or lighter text colour, or change the shading behind it"}));
@@ -379,6 +379,31 @@ pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
     let (la, lb) = (luminance(a), luminance(b));
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
     (hi + 0.05) / (lo + 0.05)
+}
+
+/// Whether every character of `text`, a run formatted `rc`, is large text (WCAG 2: 18 pt, or 14 pt
+/// bold) at the size and weight the layout draws it with (`para::builder`, `segment_keys` and
+/// `style`): complex-script characters (Arabic, Hebrew, Indic, Thai, Lao, every character of an
+/// `rtl`/`cs` run) in the complex-script size and bold; superscript and subscript at their smaller
+/// size; lowercase letters in Small Caps at a further 80%. A mark goes with the character it is
+/// typed after. A run mixing these is judged by its smallest text, which is what is hardest to read.
+fn drawn_large(rc: &ResolvedChar, text: &str) -> bool {
+    let cs = rc.complex();
+    // Complex script and small capitals of the character the marks after it belong to.
+    let mut base: Option<(bool, bool)> = None;
+    text.chars().all(|c| {
+        let (complex, small) = match base {
+            Some(k) if wordcraft_doc::bidi::attaches_to_previous(c) => k,
+            _ => (rc.uses_complex(c), rc.small_caps && !rc.caps && c.is_lowercase()),
+        };
+        base = Some((complex, small));
+        if c.is_whitespace() {
+            return true;
+        }
+        let f = if complex { &cs } else { rc };
+        let size = if small { (f.draw_size() * 0.8 * 2.0).round() / 2.0 } else { f.draw_size() };
+        size >= 18.0 || (f.bold && size >= 14.0)
+    })
 }
 
 /// The longest label, and the length (in visible characters) a paragraph must pass to count as
@@ -591,6 +616,61 @@ mod tests {
     fn contrast_ratio_matches_wcag() {
         assert!((super::contrast_ratio(Rgb::BLACK, Rgb::WHITE) - 21.0).abs() < 0.01);
         assert!((super::contrast_ratio(Rgb(0x77, 0x77, 0x77), Rgb::WHITE) - 4.48).abs() < 0.01);
+    }
+
+    /// #888888 text (about 3.5:1 on white: enough for large text, not for normal text) with
+    /// direct formatting `c`.
+    fn grey(c: CharProps) -> CharProps {
+        CharProps { color: Some(TextColor::Rgb(Rgb(0x88, 0x88, 0x88))), ..c }
+    }
+
+    /// Which of the paragraphs, each holding one run of text with the formatting given, the
+    /// contrast rule reports, by index.
+    fn contrast_texts(runs: &[(&str, CharProps)]) -> Vec<usize> {
+        let mut d = Document::from_text("Intro");
+        d.core.title = "T".into();
+        for (text, run) in runs {
+            d.body.push(para_block(Paragraph::with_text(text, run.clone())));
+        }
+        let issues = super::check(&d);
+        let mut reported: Vec<usize> =
+            issues.iter().filter(|i| i["rule"] == "contrast").filter_map(|i| i["where"][0].as_u64()).map(|w| w as usize - 1).collect();
+        reported.sort_unstable();
+        reported
+    }
+
+    /// Small Caps draws lowercase letters at 80% of the size: in 20 pt Small Caps, lowercase is
+    /// drawn at 16 pt and needs 4.5:1, while capitals and digits stay 20 pt. Superscript is drawn
+    /// smaller too.
+    #[test]
+    fn contrast_uses_the_small_caps_size_of_lowercase_text() {
+        let sc = grey(CharProps { size: Some(20.0), small_caps: Some(true), ..Default::default() });
+        let sup = grey(CharProps { size: Some(20.0), vert_align: Some(wordcraft_doc::props::VertAlign::Superscript), ..Default::default() });
+        let runs = [("text", sc.clone()), ("TEXT", sc.clone()), ("Text", sc.clone()), ("2026", sc), ("TEXT", sup)];
+        assert_eq!(contrast_texts(&runs), [0, 2, 4]);
+        // All Caps draws every letter as a full capital.
+        let caps = grey(CharProps { size: Some(20.0), small_caps: Some(true), caps: Some(true), ..Default::default() });
+        let runs = [("text", caps.clone()), ("TEXT", caps.clone()), ("Text", caps.clone()), ("2026", caps)];
+        assert_eq!(contrast_texts(&runs), Vec::<usize>::new());
+    }
+
+    /// Complex-script text (Hebrew, Thai, any text of an `rtl` or `cs` run) is drawn in the
+    /// complex-script size and bold: 20 pt with an 11 pt complex-script size makes Hebrew and
+    /// Thai normal text, and a run mixing Latin and Thai is judged by its Thai.
+    #[test]
+    fn contrast_uses_the_complex_script_size_and_bold() {
+        let big = grey(CharProps { size: Some(20.0), size_cs: Some(11.0), ..Default::default() });
+        let runs = [("שלום", big.clone()), ("สวัสดี", big.clone()), ("Some text", big.clone()), ("Some สวัสดี", big)];
+        assert_eq!(contrast_texts(&runs), [0, 1, 3]);
+        // 14 pt bold is large, but not where the complex-script bold is off.
+        let bold = CharProps { size: Some(14.0), size_cs: Some(14.0), bold: Some(true), bold_cs: Some(false), ..Default::default() };
+        let runs = [
+            ("Some text", grey(bold.clone())),
+            ("สวัสดี", grey(bold.clone())),
+            ("Some text", grey(CharProps { rtl: Some(true), ..bold.clone() })),
+            ("Some text", grey(CharProps { cs: Some(true), ..bold })),
+        ];
+        assert_eq!(contrast_texts(&runs), [1, 2, 3]);
     }
 
     const PROSE: &str = "The class will read the chapter before the first meeting and bring one question for discussion.";
