@@ -86,7 +86,7 @@ impl WordPages {
         // instead of `source.doc()` while composing, so it still describes the real document.
         let doc = if let Some(p) = &app.canvas.ime_preview {
             Arc::new(p.doc.clone())
-        } else if let Some((_, preview, _, _)) = &app.canvas.table_preview_layout {
+        } else if let Some((preview, _, _)) = app.canvas.shown_preview() {
             Arc::new(preview.clone())
         } else {
             let key = (app.session.document_id(), app.session.rev());

@@ -3,13 +3,18 @@ use super::parts::PartKind;
 use super::position::Path;
 use super::{InlineObject, Numbering, numbering, para, section, styles};
 
-/// Words in `s`, as Word counts them: tokens separated by whitespace that contain at least one
-/// alphanumeric char, plus each Han ideograph and kana as a word of its own (Chinese and Japanese
+/// Words in `s`, as Word counts them: tokens separated by whitespace or an em or en dash
+/// (U+2014, U+2013: "stopped—then" and "pages 10–12" are two and three words, #7223) that contain
+/// at least one alphanumeric char (a hyphen-minus, non-breaking hyphen or apostrophe doesn't
+/// separate), plus each Han ideograph and kana as a word of its own (Chinese and Japanese
 /// are written without spaces, #4547; Korean is spaced, so Hangul counts by tokens).
 pub fn count_words(s: &str) -> usize {
     // The half-width voiced sound marks belong to the kana before them, not a word of their own.
     let word_char = |c: char| c.is_alphanumeric() && !matches!(c, '\u{FF9E}' | '\u{FF9F}');
-    let tokens = s.split(|c: char| c.is_whitespace() || c == para::OBJ || is_cjk_word(c)).filter(|w| w.chars().any(word_char)).count();
+    let tokens = s
+        .split(|c: char| c.is_whitespace() || matches!(c, '\u{2014}' | '\u{2013}') || c == para::OBJ || is_cjk_word(c))
+        .filter(|w| w.chars().any(word_char))
+        .count();
     tokens.saturating_add(s.chars().filter(|c| is_cjk_word(*c)).count())
 }
 
