@@ -1564,8 +1564,11 @@ fn assert_ordinary_resolved_comment_is_read_only(h: &mut H) {
     h.state_mut().run("view.commentsPane", json!({"value": true})).unwrap();
     steps(h, 3);
     assert_no_kept_draft_guidance(h);
-    assert!(pane_comment_field(h, "Original").accesskit_node().is_disabled(), "an ordinary resolved comment is read-only");
-    assert!(!pane_comment_field(h, "Unrelated").accesskit_node().is_disabled(), "an ordinary resolved comment does not block edits elsewhere");
+    assert!(pane_comment_field(h, "Original").accesskit_node().is_read_only(), "an ordinary resolved comment is read-only");
+    assert!(
+        !pane_comment_field(h, "Unrelated").accesskit_node().is_read_only_or_disabled(),
+        "an ordinary resolved comment does not block edits elsewhere"
+    );
     h.state_mut().run("view.commentsPane", json!({"value": false})).unwrap();
 }
 
@@ -1582,8 +1585,8 @@ fn reopen_kept_draft_from_the_pane(h: &mut H, id: u32, unrelated: u32, draft: &s
     assert!(note.bottom() <= owner.rect().top() && owner.rect().top() - note.bottom() < owner.rect().height(), "only the draft's card has the note");
     assert_eq!(h.query_all_by_label(KEPT_DRAFT_CARD_NOTE).count(), 1);
     assert!(paints_inside(h, Rect::EVERYTHING, KEPT_DRAFT_CARD_NOTE));
-    assert!(owner.accesskit_node().is_disabled());
-    assert!(pane_comment_field(h, "Unrelated").accesskit_node().is_disabled(), "the unrelated field is still blocked");
+    assert!(owner.accesskit_node().is_read_only());
+    assert!(pane_comment_field(h, "Unrelated").accesskit_node().is_read_only(), "the unrelated field is still blocked");
     assert!(!h.state().session.doc.comments[&unrelated].resolved);
     let owner = pane_comment_field(h, "Original").rect();
     let reopen = h
@@ -1595,8 +1598,8 @@ fn reopen_kept_draft_from_the_pane(h: &mut H, id: u32, unrelated: u32, draft: &s
     steps(h, 2);
     assert!(!h.state().session.doc.comments[&id].resolved);
     assert_no_kept_draft_guidance(h);
-    assert!(!pane_comment_field(h, draft).accesskit_node().is_disabled(), "Reopen restores the original draft editor");
-    assert!(!pane_comment_field(h, "Unrelated").accesskit_node().is_disabled());
+    assert!(!pane_comment_field(h, draft).accesskit_node().is_read_only_or_disabled(), "Reopen restores the original draft editor");
+    assert!(!pane_comment_field(h, "Unrelated").accesskit_node().is_read_only_or_disabled());
     assert_eq!(comment_text(h.state(), unrelated), "Unrelated");
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert!(h.state().session.doc.comments[&id].resolved, "Undo still returns the draft to its waiting state");

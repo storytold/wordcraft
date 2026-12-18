@@ -8,6 +8,8 @@
 
 > **Pagination update** · 2026-12-17 · Gap 4 narrowed. A dropped initial now keeps following body paragraphs clear of the letter and its gap (#7934).
 
+> **Comments pane** · 2026-12-18 · Text in a read-only comment card can be copied. Margin balloons retain their existing selection behavior (#11351).
+
 > **View windows update** · 2026-12-11 · Gap 27 now distinguishes monitor-edge wrapping from fitting above the taskbar (#8943).
 
 > **Equation preservation update:** 2026-10-28 · The equation editor refuses newly excessive nesting before save (#3618), including typed build-up and build-up on caret movement. Empty and hidden arguments count toward a reader-safe budget, with room for native matrix/list containers and enclosing table cells. Existing deeper trees can be reduced. This does not change table/content-control import limits or readiness estimates.
@@ -299,6 +301,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-03 | trivial | Navigation result refresh integrated with current engine tests and language packs (#4891); original search behavior retained |
 | 2026-10-29 | trivial | Navigation search results follow document edits without moving the caret or adding an undo step (#4891); readiness estimates unchanged |
 | 2026-10-27 | trivial | Tracked multi-paragraph replacements keep inserted paragraph breaks on Accept All and original marks on Reject All (#4530) |
+| 2026-12-18 | trivial | Copy works in the Comments pane even when the document disallows edits (#11351). |
 | 2026-12-11 | trivial | Updated Picture Format, Cell Size, revision acceptance and font download feedback. Accept removes tracked move sources (#10076). |
 | 2026-11-23 | trivial | #17: in top-to-bottom text the symbols whose Unicode vertical orientation is upright (UAX #50 `U`/`Tu`: ▲ ★ ※ ① Ⅳ ℃, emoji) stand upright instead of lying with the line (#6059); no ranked gap changed |
 | 2026-11-18 | trivial | Gap 4: under at-least spacing off the document grid, a line of only pictures without a list label takes no descent below them (#7006) |
