@@ -117,3 +117,19 @@ fn a_comma_between_digits_in_brackets_joins_them() {
     assert_eq!(f.text, "f");
     assert_eq!(elems, &vec![vec![sup("1,2", "3")]]);
 }
+
+#[test]
+fn a_structure_ending_in_an_operand_is_not_continued_by_what_follows() {
+    // Build-up writes the equation back as text and reads it again, so what follows a fraction,
+    // radical, n-ary operator, function or bar must not join its last operand: `a/2` then `3` was
+    // written `a/23`, which reads back as a over 23.
+    for base in ["a/2", "√2", "∑_i▒2", "sin 2", "lim┬(n→∞) 2", "▭2", "□2", "¯2", "▁2", "⏞2", "_i^2▒x", "x^2"] {
+        for after in ["3", ".5", ",3", "x"] {
+            let mut n = parse_linear(base);
+            assert_eq!(n.len(), 1, "{base}");
+            n.push(r(after));
+            let linear = to_linear(&n);
+            assert_eq!(parse_linear(&linear), n, "{base} + {after}: {linear}");
+        }
+    }
+}
