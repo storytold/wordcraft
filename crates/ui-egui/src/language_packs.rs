@@ -2260,7 +2260,7 @@ mod tests {
     }
 
     #[test]
-    fn an_accepted_refresh_clears_the_old_acknowledgement_and_shows_a_later_failure() {
+    fn raw_refresh_keeps_an_unrequested_error_off_the_bar_and_bar_retry_clears_acknowledgement() {
         let _guard = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         struct DrainRefresh(u64);
         impl DrainRefresh {
@@ -2287,20 +2287,39 @@ mod tests {
         packs::set_backend(Some(backend as std::sync::Arc<dyn Backend>));
         assert!(packs::start_refresh().is_err(), "the synchronous attempt records its failure");
 
-        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
-        app.packs_rt.asked = true;
-        let old_notice = super::error_of(&app, "").unwrap();
-        app.packs_rt.acknowledged_errors.insert((String::new(), old_notice.clone()));
-        assert_eq!(super::unlisted_offer_error(&app).as_deref(), None);
+        let mut raw = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let old_notice = super::error_of(&raw, "").unwrap();
+        assert!(!raw.packs_rt.asked, "a raw command has no prior user opt-in");
+        assert_eq!(super::error_of(&raw, "").as_deref(), Some(old_notice.as_str()), "Language Options can read the underlying error");
+        assert_eq!(super::unlisted_offer_error(&raw), None, "an unsolicited engine error stays off the bar");
 
         packs::set_background(Some(std::sync::Arc::new(|| {})));
         let drain = DrainRefresh(packs::finished());
-        assert!(app.execute("proof.packs", json!({"refresh": true})).is_ok(), "the accepted background request returns status");
-        assert!(!app.packs_rt.acknowledged_errors.contains(&(String::new(), old_notice.clone())));
-        assert!(drain.wait(), "the background refresh finished");
-        let status = app.execute("proof.packs", json!({})).unwrap();
+        assert!(raw.execute("proof.packs", json!({"refresh": true})).is_ok(), "an accepted raw refresh returns status");
+        assert!(!raw.packs_rt.asked, "a raw refresh does not opt the bar in");
+        assert!(drain.wait(), "the raw background refresh finished");
+        let status = raw.execute("proof.packs", json!({})).unwrap();
         assert_eq!(status["errors"][""], "catalog failure", "the later failure remains in command status");
-        assert_eq!(super::unlisted_offer_error(&app).as_deref(), Some(old_notice.as_str()), "the same failure is visible in the bar again");
+        assert_eq!(super::error_of(&raw, "").as_deref(), Some(old_notice.as_str()));
+        assert_eq!(super::unlisted_offer_error(&raw), None, "the error remains off the bar without prior opt-in");
+
+        let mut eligible = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let ctx = egui::Context::default();
+        let drain = DrainRefresh(packs::finished());
+        super::start_get(&mut eligible, &ctx, "kl-GL");
+        assert!(eligible.packs_rt.asked, "the real bar start_get path makes the notice eligible");
+        assert!(drain.wait(), "the bar request's background refresh finished");
+        let displayed = super::unlisted_offer_error(&eligible).expect("an eligible requested failure appears");
+        eligible.packs_rt.acknowledged_errors.insert((String::new(), displayed.clone()));
+        assert_eq!(super::unlisted_offer_error(&eligible), None, "the existing scoped acknowledgement hides that failure");
+
+        let drain = DrainRefresh(packs::finished());
+        assert!(eligible.execute("proof.packs", json!({"refresh": true})).is_ok(), "the accepted app retry returns status");
+        assert!(!eligible.packs_rt.acknowledged_errors.contains(&(String::new(), displayed.clone())));
+        assert!(drain.wait(), "the retry's background refresh finished");
+        let status = eligible.execute("proof.packs", json!({})).unwrap();
+        assert_eq!(status["errors"][""], "catalog failure");
+        assert_eq!(super::unlisted_offer_error(&eligible).as_deref(), Some(displayed.as_str()), "the same requested failure is visible again");
     }
 
     /// Martin's test: a spelling issue's context menu heading is in the interface language, not
