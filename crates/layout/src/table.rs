@@ -911,7 +911,10 @@ impl TableLayout {
                         cpath.extend([ri as u32, ci as u32]);
                         let text = self.cell_text.iter().find(|(r, _)| *r == tn.region).map(|(_, c)| c);
                         let now = (std::mem::replace(&mut ctx.counters, tn.snap.0.clone()), std::mem::replace(&mut ctx.eq_count, tn.snap.1));
+                        // In place of the row's own layout, whose text boxes are counted already.
+                        let boxes = ctx.boxes.counts();
                         let mut b = layout_box(ctx, BoxInput::cell(StoryRef::Body, &cell.blocks, &cpath, new_len, text, 1));
+                        ctx.boxes.restore_counts(boxes);
                         let across = b.height.max(b.floats_bottom);
                         (ctx.counters, ctx.eq_count) = now;
                         place_turned(&mut b.items, tn.frame, new_len, across);

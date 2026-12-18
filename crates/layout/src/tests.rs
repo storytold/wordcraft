@@ -4659,6 +4659,47 @@ fn a_vertical_merge_keeps_center_bottom_and_turned_text_in_first_page_body() {
     }
 }
 
+/// #11411 review: turned text in a vertical merge running past the page bottom is laid out again
+/// for the room left on the page, in place of its first layout: its text box counts once.
+#[test]
+fn turned_text_laid_out_again_for_a_page_counts_its_text_boxes_once() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{HeightRule, VMerge};
+    let mut d = Document::from_text("before");
+    let inner = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::with_text("X", Default::default()))]);
+    let shape = InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w: 12.0,
+        h: 12.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: Some(inner),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let mut label = Paragraph::with_text("MERGED LABEL", Default::default());
+    label.insert_object(0, shape, &Default::default()).unwrap();
+    let mut t = Table::new(60, 2, 468.0);
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.props.height = Some(40.0);
+        row.props.height_rule = HeightRule::Exact;
+        row.cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("row", Default::default()))];
+        row.cells[0].props.vmerge = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+    }
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(label)];
+    t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+    d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    assert!(
+        l.pages[0].items.iter().any(|it| matches!(it, Placed::Lines { story, .. } if *story == StoryRef::Part(inner))),
+        "the text box shows on the first page"
+    );
+    assert_eq!(l.text_boxes, 1, "one text box laid out");
+}
+
 /// #11328: next to a drawing, a fitting row whose own merge's content overflows the band moves on
 /// (`defer_merge`). An earlier merge spanning that row must stop its `merge_room` before it so its
 /// bottom/center-aligned text stays inside the rows actually placed in the band.
