@@ -1092,6 +1092,92 @@ fn highlighter_highlights_shift_click_over_behind_text_image() {
     assert_eq!(h.state().canvas.highlighter.as_deref(), Some("yellow"));
 }
 
+/// #6461 review: in highlighter mode a Shift+double-click highlights the word it selects, a drag
+/// held off the page keeps the pen (not the I-beam), and an armed Format Painter takes the
+/// release alone.
+#[test]
+fn highlighter_mode_covers_shift_double_click_off_page_drags_and_the_painter() {
+    use craft::behavior::cursor::{Cursor, PaintedCursor};
+    use egui::{Event, Modifiers, PointerButton};
+    use wordcraft_doc::props::Highlight;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let text = "Alpha Beta Gamma";
+    a.run("text.insert", json!({"text": text})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let at = |h: &mut egui_kittest::Harness<'_, WordApp>, off: usize| {
+        let c = h.state_mut().session.layout().caret(&Pos::body(0, off)).expect("caret");
+        page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).expect("on screen")
+    };
+    let hl = |h: &egui_kittest::Harness<'_, WordApp>, off: usize| {
+        h.state().session.doc.para_at(&Pos::body(0, 0)).expect("paragraph").props_of_char(off).highlight
+    };
+    let press = |h: &mut egui_kittest::Harness<'_, WordApp>, pos: egui::Pos2, pressed: bool, modifiers: Modifiers| {
+        h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers });
+        h.app_frame();
+    };
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, "Alpha B".len())})).unwrap();
+    h.state_mut().run("ui.highlighter", json!({"value": true})).unwrap();
+    h.app_frame();
+
+    // Shift+double-click on Beta: the word it selects is highlighted, to its last letter.
+    let beta = at(&mut h, "Alpha Be".len());
+    h.event(Event::PointerMoved(beta));
+    h.event(Event::ModifiersChanged(Modifiers::SHIFT));
+    h.app_frame();
+    for pressed in [true, false, true, false] {
+        press(&mut h, beta, pressed, Modifiers::SHIFT);
+    }
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert_eq!(hl(&h, "Alpha Beta".len() - 1), Some(Highlight::Yellow), "Shift+double-click highlights the word");
+    assert_eq!(hl(&h, 0), None);
+
+    // With the Format Painter armed, a drag across Gamma pastes the format and highlights nothing.
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, 1)})).unwrap();
+    h.state_mut().run("edit.formatPainter", json!({})).unwrap();
+    let (from, to) = (at(&mut h, "Alpha Beta ".len()), at(&mut h, text.len()));
+    h.event(Event::PointerMoved(from));
+    h.app_frame();
+    press(&mut h, from, true, Modifiers::NONE);
+    for i in 1..=4 {
+        h.event(Event::PointerMoved(from + (to - from) * (i as f32 / 4.0)));
+        h.app_frame();
+    }
+    press(&mut h, to, false, Modifiers::NONE);
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert_eq!(hl(&h, text.len() - 1), None, "the painter, not the highlighter, took the release");
+    assert!(h.state().canvas.highlighter.is_some(), "the mode is still on");
+
+    // A drag held off the page keeps the drawn pen.
+    let from = at(&mut h, "Alpha Beta ".len());
+    h.event(Event::PointerMoved(from));
+    h.app_frame();
+    press(&mut h, from, true, Modifiers::NONE);
+    let page = h.state_mut().session.layout().pages[0].clone();
+    let page_left = page_to_screen(h.state_mut(), 0, 0.0, page.body.y).expect("page edge on screen");
+    let off = egui::pos2(page_left.x - 20.0, from.y);
+    assert!(h.state().canvas.view_rect().expect("canvas view").contains(off), "off the page, inside the canvas");
+    h.event(Event::PointerMoved(off));
+    h.app_frame();
+    assert_eq!(craft::ui::runtime::cursor::current(&h.ctx), Some(Cursor::Painted(PaintedCursor::Hidden)), "the pen, not the I-beam");
+    press(&mut h, off, false, Modifiers::NONE);
+}
+
 /// #6461: the Format Painter and highlighter mode can both be on; one Escape turns off both,
 /// rather than leaving highlighter mode on for a second press.
 #[test]
@@ -1143,8 +1229,40 @@ fn the_highlighter_command_highlights_a_selection_and_refuses_junk() {
     assert_eq!(a.run("ui.highlighter", json!({"value": true})).unwrap()["active"], json!(true));
     assert_eq!(a.canvas.highlighter.as_deref(), Some("yellow"), "the remembered colour");
     assert!(a.run("ui.highlighter", json!({"color": "plaid"})).is_err());
-    assert!(a.run("ui.highlighter", json!({"color": 7})).is_ok(), "a non-string colour falls back to the remembered one");
+    assert!(a.run("ui.highlighter", json!({"color": 7})).is_err(), "a non-string colour is refused");
+    assert!(a.run("ui.highlighter", json!({"value": "true"})).is_err(), "a non-boolean value is refused");
+    assert!(a.canvas.highlighter.is_some(), "a refused value leaves the mode as it was");
     assert_eq!(a.run("ui.highlighter", json!({"color": "plaid", "value": false})).unwrap()["active"], json!(false), "off needs no colour");
+    assert_eq!(a.canvas.highlighter, None);
+    // The names format.highlight takes: display names and variants as well as OOXML.
+    for name in ["Turquoise", "brightGreen", "gray25"] {
+        a.run("ui.highlighter", json!({"color": name, "value": true})).unwrap();
+        assert_ne!(a.canvas.highlighter.as_deref(), Some("yellow"), "{name} is a colour of its own");
+        a.run("ui.highlighter", json!({"value": false})).unwrap();
+    }
+    // The ribbon is redrawn when the mode changes, so the button's pressed state follows it.
+    let before = a.ribbon_slot_version();
+    a.run("ui.highlighter", json!({"value": true})).unwrap();
+    assert_ne!(a.ribbon_slot_version(), before, "turning the mode on changes the ribbon");
+}
+
+/// #6461: where highlighting is refused, the mode doesn't turn on; and if it is on when
+/// highlighting becomes refused, a stroke turns it off rather than silently highlighting nothing,
+/// and the button stays live so it can turn the mode off.
+#[test]
+fn highlighter_mode_never_draws_a_pen_that_cannot_highlight() {
+    use crate::app::command_board::command_enabled;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Alpha Beta"})).unwrap();
+    a.run("ui.highlighter", json!({"value": true})).unwrap();
+    a.run("review.restrict", json!({"mode": "readOnly"})).unwrap();
+    assert!(!command_enabled(&a, "format.highlight"), "read only refuses highlighting");
+    assert!(command_enabled(&a, "ui.highlighter"), "the button can still turn the mode off");
+    a.run("select.text", json!({"text": "Beta"})).unwrap();
+    super::input::apply_highlighter(&mut a);
+    assert_eq!(a.canvas.highlighter, None, "a refused stroke turns the mode off");
+    assert!(a.status_message().is_some(), "and says so");
+    assert!(a.run("ui.highlighter", json!({"value": true})).is_err(), "the mode won't turn on where it can't highlight");
     assert_eq!(a.canvas.highlighter, None);
 }
 

@@ -719,6 +719,36 @@ impl WordApp {
         log::warn!("dropped a request for document {document}, which no window shows: {req}");
     }
 
+    /// `ui.highlighter {"color"?, "value"?}` (#6461).
+    fn highlighter_command(&mut self, p: &Value) -> Result<Value, String> {
+        let value = match p.get("value") {
+            None => None,
+            Some(v) => Some(v.as_bool().ok_or("`value` must be a boolean")?),
+        };
+        // `value: false` needs no colour, so an unknown one doesn't keep the mode on.
+        if value == Some(false) {
+            self.canvas.highlighter = None;
+            return Ok(json!({"active": false}));
+        }
+        let name = match p.get("color") {
+            None => self.canvas.last_highlight.clone(),
+            Some(v) => v.as_str().ok_or("`color` must be a string")?.to_string(),
+        };
+        let h = colors::highlight_named(&name).ok_or_else(|| format!("unknown highlight colour `{name}`"))?;
+        if value.is_none() && self.canvas.highlighter.is_some() {
+            self.canvas.highlighter = None;
+        } else if !command_enabled(self, "format.highlight") {
+            // Highlighting is refused here (a protected document, say): the mode would only draw
+            // a pen that highlights nothing.
+            return Err("Text Highlight Color is not available here".into());
+        } else if value.is_none() && !self.session.sel.is_collapsed() {
+            self.run("format.highlight", json!({"color": h.ooxml()}))?;
+        } else {
+            self.canvas.highlighter = Some(h.ooxml().to_string());
+        }
+        Ok(json!({"active": self.canvas.highlighter.is_some()}))
+    }
+
     /// Commands that live in the UI layer.
     pub(crate) fn ui_command(&mut self, id: &str, p: &Value) -> Option<Result<Value, String>> {
         let s = |k: &str| p.get(k).and_then(Value::as_str);
@@ -730,28 +760,7 @@ impl WordApp {
             // The ribbon's Text Highlight Color button (#6461): with text selected it highlights
             // it; with a caret it turns highlighter mode on, and a second click (or Esc) turns it
             // off, as in Word. `value` turns the mode on or off whatever is selected.
-            "ui.highlighter" => {
-                let value = p.get("value").and_then(Value::as_bool);
-                // `value: false` needs no colour, so an unknown one doesn't keep the mode on.
-                if value == Some(false) {
-                    self.canvas.highlighter = None;
-                    return Some(Ok(json!({"active": false})));
-                }
-                let name = s("color").unwrap_or(&self.canvas.last_highlight).to_string();
-                let Some(h) = wordcraft_doc::props::Highlight::ALL.iter().find(|h| h.ooxml().eq_ignore_ascii_case(&name)) else {
-                    return Some(Err(format!("unknown highlight colour `{name}`")));
-                };
-                if value.is_none() && self.canvas.highlighter.is_some() {
-                    self.canvas.highlighter = None;
-                } else if value.is_none() && !self.session.sel.is_collapsed() {
-                    if let Err(e) = self.run("format.highlight", json!({"color": h.ooxml()})) {
-                        return Some(Err(e));
-                    }
-                } else {
-                    self.canvas.highlighter = Some(h.ooxml().to_string());
-                }
-                json!({"active": self.canvas.highlighter.is_some()})
-            }
+            "ui.highlighter" => return Some(self.highlighter_command(p)),
             "ui.tab" => {
                 let tab = s("tab").unwrap_or("Home").to_string();
                 if tab == "File" {

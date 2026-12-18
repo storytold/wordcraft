@@ -631,6 +631,15 @@ fn highlight_body(ui: &mut Ui, app: &mut WordApp, cx: &mut BodyCx<'_>) -> (Color
     (ColorPick { response: out.response, picked, preview, hover: Hover::default() }, empty_hovered)
 }
 
+/// The highlight colour a name means, by the names `format.highlight` takes: OOXML (`cyan`), the
+/// display name (`Turquoise`) or the variant (`BrightGreen`).
+pub(crate) fn highlight_named(name: &str) -> Option<wordcraft_doc::props::Highlight> {
+    let bare = |s: &str| s.replace(['-', ' ', '%'], "");
+    wordcraft_doc::props::Highlight::ALL.iter().copied().find(|h| {
+        h.ooxml().eq_ignore_ascii_case(name) || bare(h.name()).eq_ignore_ascii_case(&bare(name)) || format!("{h:?}").eq_ignore_ascii_case(name)
+    })
+}
+
 fn highlight_split_with(ui: &mut Ui, app: &mut WordApp, label: Label, cmd: &str, selected: bool) -> ColorPick {
     let (icon_name, bar, ooxml) = highlight_button_appearance(&app.canvas.last_highlight);
     // PLAN: assumed `for_command("format.highlightNoColor")` names the No Color icon (ribbon-w13 icons).

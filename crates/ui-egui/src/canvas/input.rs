@@ -53,17 +53,31 @@ impl CanvasState {
 /// Paint the selection with the Format Painter's formatting, when it is armed and something is
 /// selected.
 fn apply_format_painter(app: &mut WordApp, selected: bool) {
+    // An armed painter takes the release alone: its pointer is the one showing, not the pen.
     if app.session.painter.is_some() {
         let _ = app.run("edit.pasteFormat", json!({}));
+        return;
     }
     // Highlighter mode highlights what the pointer selected and stays on, as in Word (#6461):
     // only when this press and release ran a text selection, so a click that leaves an earlier
     // selection alone (one in the header or footer band) highlights nothing.
-    if selected
-        && let Some(color) = app.canvas.highlighter.clone()
-        && !app.session.sel.is_collapsed()
-    {
-        let _ = app.run("format.highlight", json!({"color": color}));
+    if selected {
+        apply_highlighter(app);
+    }
+}
+
+/// In highlighter mode, highlights the selection the pointer just made (#6461). When highlighting
+/// is refused there, the mode goes off and says why, so the pen doesn't go on doing nothing.
+pub(super) fn apply_highlighter(app: &mut WordApp) {
+    let Some(color) = app.canvas.highlighter.clone() else { return };
+    if app.session.sel.is_collapsed() || app.session.painter.is_some() {
+        return;
+    }
+    if let Err(e) = app.run("format.highlight", json!({"color": color})) {
+        app.canvas.highlighter = None;
+        let msg = crate::i18n::fmt(crate::tl!("Highlighter off: {error}"), &[("error", &e)]);
+        app.status(msg.clone());
+        crate::announce::say(app, msg);
     }
 }
 
@@ -214,7 +228,11 @@ impl<'a> PageTextTool<'a> {
         {
             return None;
         }
-        let (page, x, y) = page_of(self.body.pages, pointer.pos)?;
+        // Off the paper the pen still follows a drag that began on the page.
+        let Some((page, x, y)) = page_of(self.body.pages, pointer.pos) else {
+            let held = self.app.canvas.dragging || self.app.canvas.unit_drag.is_some();
+            return held.then_some((name, pointer.pos));
+        };
         if self.app.session.sel.focus.story == StoryRef::Body && !pointer.mods.alt && self.layout.selection_bar_at(page, x, y).is_some() {
             return None;
         }
@@ -223,9 +241,9 @@ impl<'a> PageTextTool<'a> {
 }
 
 /// In highlighter mode (#6461), draws a highlighter pen leaning up and right from its tip at `p`,
-/// its nib in the mode's colour (white for No Color).
+/// its nib in the mode's colour (the theme's halo for No Color).
 fn paint_highlighter_pen(draw: &Draw<'_>, p: Pos2, name: &str) {
-    let nib = wordcraft_doc::props::Highlight::from_ooxml(name).rgb().map_or(egui::Color32::WHITE, |c| egui::Color32::from_rgb(c.0, c.1, c.2));
+    let nib = wordcraft_doc::props::Highlight::from_ooxml(name).rgb().map(|c| egui::Color32::from_rgb(c.0, c.1, c.2));
     let at = |pts: &[(f32, f32)]| pts.iter().map(|&(x, y)| egui::pos2(p.x + x * 1.2, p.y + y * 1.2)).collect::<Vec<_>>();
     let body = PaintShape::Polygon(at(&[(1.5, -3.0), (7.5, -11.0), (10.5, -8.0), (4.5, 0.0)]));
     let tip = PaintShape::Polygon(at(&[(0.0, 0.0), (1.5, -3.0), (4.5, 0.0)]));
@@ -233,7 +251,10 @@ fn paint_highlighter_pen(draw: &Draw<'_>, p: Pos2, name: &str) {
     let halo = draw.role(|c| c.overlay.halo);
     draw.fill(&body, pen);
     draw.stroke(&body, StrokeWidth::Thin, halo);
-    draw.data_fill(&tip, DataColor::new(nib));
+    match nib {
+        Some(c) => draw.data_fill(&tip, DataColor::new(c)),
+        None => draw.fill(&tip, halo),
+    }
     draw.stroke(&tip, StrokeWidth::Thin, pen);
 }
 
@@ -351,7 +372,11 @@ impl CanvasTool for PageTextTool<'_> {
         // Off the paper the arrow shows, except while a drag that began on the page is still held.
         let Some((page, x, y)) = page_of(self.body.pages, pointer.pos) else {
             let held = self.app.canvas.dragging || self.app.canvas.unit_drag.is_some();
-            return if held { text() } else { Cursor::System(CursorIcon::Default) };
+            if !held {
+                return Cursor::System(CursorIcon::Default);
+            }
+            // A highlighter stroke keeps its drawn pen.
+            return if self.highlighter_at(&pointer).is_some() { Cursor::Painted(PaintedCursor::Hidden) } else { text() };
         };
         // The selection bar keeps its arrow.
         if self.app.session.sel.focus.story == StoryRef::Body && !pointer.mods.alt && self.layout.selection_bar_at(page, x, y).is_some() {
@@ -643,10 +668,13 @@ fn handle_completed_click(app: &mut WordApp, pointer: &PagePointer<'_>) -> bool 
             return true;
         }
         let _ = app.run("select.word", json!({}));
+        // Shift+double-click made no unit drag above, but it selected a word all the same.
+        apply_highlighter(app);
         return true;
     }
     if clicks >= 3 {
         let _ = app.run("select.paragraph", json!({"cell": true}));
+        apply_highlighter(app);
         return true;
     }
     false

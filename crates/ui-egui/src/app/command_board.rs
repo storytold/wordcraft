@@ -45,7 +45,8 @@ fn gate(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
         None if id.starts_with("ui.zotero.") => (app.zotero.busy.is_none() && !cfg!(target_arch = "wasm32"), None),
         None if id == "ui.linkTextBox" => (command_enabled(app, "shape.link"), None),
         None if id == "ui.crop" => (crate::crop::can_toggle(app), None),
-        None if id == "ui.highlighter" => (command_enabled(app, "format.highlight"), None),
+        // While the mode is on the button stays live, so it can always turn the mode off.
+        None if id == "ui.highlighter" => (app.canvas.highlighter.is_some() || command_enabled(app, "format.highlight"), None),
         None => (id.starts_with("ui."), None),
     }
 }
