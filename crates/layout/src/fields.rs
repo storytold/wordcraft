@@ -1,6 +1,6 @@
 //! Field results computed at layout time (page numbers) and note numbering.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use wordcraft_doc::section::NumFormat;
@@ -31,6 +31,17 @@ pub struct FieldCtx {
     pub bookmark_pages: Arc<BookmarkPages>,
     /// A key for caches standing for `bookmark_pages` (0 when it's empty).
     pub bookmarks_key: u64,
+    /// Output ([`crate::LayoutOptions::output_page_refs`]) with `bookmark_pages` found for the
+    /// whole document: a `PAGEREF` to a bookmark that is neither there nor in `bookmarks` shows
+    /// `bookmark_error` instead of its result. Off while the pages aren't known yet (the first
+    /// pass shows the stored results, the closest guess).
+    pub output: bool,
+    /// The names of all the document's bookmarks, for output (see `output`): one in a story that
+    /// `bookmark_pages` doesn't place (a header, a comment) keeps the field's result.
+    pub bookmarks: Arc<HashSet<String>>,
+    /// What output shows for a `PAGEREF` to a missing bookmark ([`BOOKMARK_NOT_DEFINED`] when
+    /// empty).
+    pub bookmark_error: Arc<str>,
     /// Where a paragraph runs onto later pages: from text offset `.0` on, its fields are on page
     /// `.1` (ascending offsets). Empty except during the layout of a body paragraph split across
     /// pages, for its later pages (#1352); nothing else laid out meanwhile sees it.
@@ -89,10 +100,10 @@ pub fn field_name(instr: &str) -> String {
     instr.split_whitespace().next().unwrap_or("").trim_start_matches('=').to_ascii_uppercase()
 }
 
-/// REF's hyperlink switch links its cached result without updating that result.
+/// REF and PAGEREF use the hyperlink switch to link their displayed text to the bookmark.
 pub(crate) fn reference_link(instr: &str) -> Option<String> {
     let (name, args) = instr.trim_start().split_once(char::is_whitespace)?;
-    if !name.eq_ignore_ascii_case("REF") {
+    if !name.eq_ignore_ascii_case("REF") && !name.eq_ignore_ascii_case("PAGEREF") {
         return None;
     }
     let args = args.trim_start();
@@ -166,15 +177,15 @@ enum CaseSwitch {
     FirstCap,
 }
 
-/// The capitalization switches in a field code, in the order they appear. Quoted text in the code
-/// is not a switch.
+/// The capitalization switches in a field code, in the order they appear. Quoted text and
+/// doubled backslashes cannot start a switch.
 fn case_switches(instr: &str) -> Vec<CaseSwitch> {
     let mut chars = instr.chars().peekable();
     let mut quoted = false;
     let mut cases = Vec::new();
     while let Some(c) = chars.next() {
         match c {
-            '\\' if quoted => {
+            '\\' if quoted || chars.peek() == Some(&'\\') => {
                 chars.next();
             }
             '"' => quoted = !quoted,
@@ -295,6 +306,15 @@ pub fn field_text_on(instr: &str, result: &str, ctx: &FieldCtx, page: u32) -> (S
         "SECTION" => (field_number(instr, fmt.unwrap_or(NumFormat::Decimal), ctx.section), true),
         "PAGEREF" => match pageref_page(instr, ctx) {
             Some((n, page_format)) => (field_number(instr, fmt.unwrap_or(page_format), n), true),
+            // Printed or exported, a reference to a bookmark the document lacks shows Word's
+            // error (measured in Word for Windows).
+            None if ctx.output
+                && !has_switch(instr, 'p')
+                && pageref_target(instr).is_some_and(|t| !ctx.bookmark_pages.contains_key(t) && !ctx.bookmarks.contains(t)) =>
+            {
+                let text = if ctx.bookmark_error.is_empty() { BOOKMARK_NOT_DEFINED } else { &ctx.bookmark_error };
+                (text.to_string(), true)
+            }
             None => (result.to_string(), false),
         },
         "TITLE" if result.is_empty() => (apply_case_switch(instr, ctx.title.to_string()), false),
@@ -318,6 +338,10 @@ pub fn field_text_on(instr: &str, result: &str, ctx: &FieldCtx, page: u32) -> (S
         _ => (result.to_string(), false),
     }
 }
+
+/// What Word prints for a `PAGEREF` to a bookmark the document doesn't have, in English (Word
+/// prints it in its interface language: see [`crate::LayoutOptions::bookmark_error`]).
+pub const BOOKMARK_NOT_DEFINED: &str = "Error! Bookmark not defined.";
 
 /// Extract the bookmark target from a `PAGEREF` instruction.
 fn pageref_target(instr: &str) -> Option<&str> {
@@ -423,6 +447,8 @@ mod tests {
         assert_eq!(text(r"PAGE \* roman \* upper"), "XXI");
         assert_eq!(text(r"TITLE \* FirstCap \* MERGEFORMAT"), "Weekly report on sales");
         assert_eq!(text(r"TITLE \*Caps"), "Weekly Report On Sales");
+        assert_eq!(text(r"TITLE \\*Upper"), "weekly report on sales");
+        assert_eq!(text(r"TITLE \\\*Upper"), "WEEKLY REPORT ON SALES");
         assert_eq!(text(r"FILENAME \* Lower"), "weekly sales report.doc");
         assert_eq!(text(r"AUTHOR \* Upper"), "");
         for (title, caps, first_cap) in [
