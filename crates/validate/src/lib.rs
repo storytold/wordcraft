@@ -3180,8 +3180,10 @@ fn check_name_dups(entry: &package::Entry, cap: usize, acc: &mut Acc, fonts: boo
     }
 }
 
-/// The part whose effective content type is `ct`, if any. Supporting parts are found by type, not
-/// by their conventional file name or folder.
+/// The part whose content-type declarations all agree on `ct`, if any. Supporting parts are found
+/// by type, not by their conventional file name or folder. A part whose declarations conflict, one
+/// of them being `ct`, is not counted; it makes the result `Unknown` instead, even when another
+/// part is established. Two or more established parts are `Ambiguous`.
 fn find_by_type<'a>(pkg: &'a Package, ct: &str) -> Resolution<&'a package::Entry> {
     observation_contract! {
         rules: "-";

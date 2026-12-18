@@ -1690,9 +1690,6 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
     Some(attrs)
 }
 
-/// Handle an `mc:AlternateContent` opening tag: bump the suppression depth, note it once per part,
-/// and stop the immediately enclosing `w:tc` from being reported empty (its block content is in a
-/// branch we deliberately do not read).
 /// Whether an `AlternateContent` wrapper whose namespace stayed unresolved is open and no
 /// markup-compatibility wrapper is: content under it is skipped without being examined.
 fn in_unresolved_alt(state: &State) -> bool {
@@ -1708,6 +1705,9 @@ fn in_unresolved_alt(state: &State) -> bool {
     state.alt_stack.iter().any(|c| !c.is_mc) && !state.alt_stack.iter().any(|c| c.is_mc)
 }
 
+/// Handle an `mc:AlternateContent` opening tag: bump the suppression depth, note it once per part,
+/// and stop the immediately enclosing `w:tc` from being reported empty (its block content is in a
+/// branch we deliberately do not read).
 fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "-";
@@ -4503,10 +4503,7 @@ fn deliberately_expand_ignorable_entities(raw: &[u8], decls: &BTreeMap<String, S
                     // cannot fit yields no value whatever its content, so
                     // neither the plain-text scan below nor the copy is
                     // spent on it, only to be rejected by the length check
-                    // after the loop. The sum is compared, not the
-                    // difference: with an empty output the saturating
-                    // difference of an oversized replacement is zero, and
-                    // 0 > 0 let the copy through.
+                    // below, after the match.
                     if out.len().saturating_add(replacement.len()) > 8192 {
                         return None;
                     }
@@ -6437,8 +6434,7 @@ mod tests {
 
         // The return value cannot distinguish a guard that runs before the
         // copy from one that copies and only then rejects: both return
-        // None (with an empty output the old guard compared 0 > 0 and still
-        // appended an oversized replacement). The pin is therefore the
+        // None. The pin is therefore the
         // codebase's timing idiom: with an 8 MiB replacement, a
         // copy-then-reject path moves 32 GiB over 4,000 calls, while the
         // pre-copy guard returns immediately.
