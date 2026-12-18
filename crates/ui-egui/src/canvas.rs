@@ -900,7 +900,6 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         && app.session.sel == pending.selection
     {
         app.session.sel = wordcraft_engine::Selection::caret(pending.saved.caret);
-        app.session.page_hint = None;
         let same_geometry = (state.zoom - pending.saved.zoom).abs() < 0.005
             && app.session.view.fit == pending.saved.fit
             && (full.width() - pending.saved.viewport[0]).abs() < 2.0
