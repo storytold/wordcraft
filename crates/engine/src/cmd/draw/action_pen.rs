@@ -981,9 +981,21 @@ fn ink_points(v: &Value, pts: &[[f32; 2]]) -> Value {
     v
 }
 
-/// `draw.actionPenStroke`: classify the stroke and carry the gesture out through the ordinary
-/// edit, selection and revision paths (one undo step for the command). A stroke that makes no
-/// gesture is drawn as ink with `draw.stroke`, exactly as a pen would.
+/// A stroke that made no gesture stays ink — ink only, so Ink to Shape can't turn the fallback
+/// into a shape while the result says "ink". One undo step with the stroke.
+fn ink_fallback(s: &mut Session, v: &Value, pts: &[[f32; 2]]) -> CmdResult {
+    let mut out = super::stroke_ink(s, &ink_points(v, pts))?;
+    if let Some(o) = out.as_object_mut() {
+        o.insert("gesture".into(), Value::from("ink"));
+    }
+    Ok(out)
+}
+
+/// A recorded stroke (`gesture` param, passed by the canvas) keeps the classification it was
+/// drawn as: an ink stroke replays as ink, and a gesture replays only against the revision it
+/// was drawn on and while its points still read as the same gesture. Repeat and macro playback
+/// carry the same params, so a saved page-point stroke cannot turn from ink into a text edit
+/// under a layout that moved.
 pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
     let (page, layout) = super::page_param(s, v)?;
     let pg = layout.pages.get(page).ok_or_else(|| CmdError::Params(format!("no page {page}")))?;
@@ -992,17 +1004,21 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
     // the pointer collected, so release must too, or a stroke whose first points close a loop
     // while the rest carries on would select on release and show nothing live.
     let pts = super::points_param(v, MAX_GESTURE_POINTS.saturating_mul(8), pw, ph)?;
+    let recorded = p::str(v, "gesture");
+    if recorded == Some("ink") {
+        return ink_fallback(s, v, &pts);
+    }
+    if recorded.is_some() && p::u64(v, "rev").is_some_and(|rev| rev != s.rev()) {
+        return Ok(json!({"gesture": "dropped"}));
+    }
     let text = text_for_stroke(s, &layout, page, &pts);
     let Some(gesture) = classify_in(s, &pts, &text) else {
-        // Unrecognised (or too small): it stays ink — ink only, so Ink to Shape can't turn the
-        // fallback into a shape while the result says "ink". One undo step with the stroke.
-        let mut out = super::stroke_ink(s, &ink_points(v, &pts))?;
-        if let Some(o) = out.as_object_mut() {
-            o.insert("gesture".into(), Value::from("ink"));
-        }
-        return Ok(out);
+        return if recorded.is_some() { Ok(json!({"gesture": "dropped"})) } else { ink_fallback(s, v, &pts) };
     };
     let name = gesture.name();
+    if recorded.is_some_and(|want| want != name) {
+        return Ok(json!({"gesture": "dropped"}));
+    }
     match gesture {
         Gesture::Select { a, b } => {
             s.sel = Selection { anchor: a.clone(), focus: b.clone() };

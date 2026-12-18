@@ -281,8 +281,18 @@ impl CanvasTool for InkCanvasTool<'_> {
             // ink, all in one command and one undo step. It acts only on the document it was
             // previewed on: if the text under the points changed, the stroke goes instead.
             if !d.action || (d.rev == self.app.session.rev() && Arc::ptr_eq(&d.layout, self.layout)) {
-                let cmd = if d.action { "draw.actionPenStroke" } else { "draw.stroke" };
-                let _ = self.app.run(cmd, json!({"page": d.page, "points": d.pts, "tool": d.tool.name()}));
+                if d.action {
+                    // Carry the classification and revision the preview used, so Repeat and
+                    // macro playback cannot re-read the saved page points as a later gesture.
+                    let gesture =
+                        wordcraft_engine::cmd::draw::action_pen::preview(&self.app.session, self.layout, d.page, &d.pts).map_or("ink", |g| g.name());
+                    let _ = self.app.run(
+                        "draw.actionPenStroke",
+                        json!({"page": d.page, "points": d.pts, "tool": d.tool.name(), "gesture": gesture, "rev": d.rev}),
+                    );
+                } else {
+                    let _ = self.app.run("draw.stroke", json!({"page": d.page, "points": d.pts, "tool": d.tool.name()}));
+                }
             }
         }
         self.app.canvas.erasing = None;

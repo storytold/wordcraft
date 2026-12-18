@@ -235,7 +235,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"value"?: bool}  (no value: toggle the Action Pen; on, a stroke is read as a gesture)"#)
         .pure(),
         CommandSpec::new("draw.actionPenStroke", "Action Pen Stroke", "Draw › Pens", action_pen::perform).params(
-            r#"{"page": n, "points": [[x, y], …], "text"?: string}  (a gesture edits the text; an unrecognised or too-small stroke stays ink; text: typed in after a caret gesture)"#,
+            r#"{"page": n, "points": [[x, y], …], "text"?: string, "gesture"?: "ink|select|delete|join|split|insert|newLine", "rev"?: n}  (a gesture edits the text; an unrecognised or too-small stroke stays ink; text: typed in after a caret gesture; gesture and rev: a recorded stroke keeps the classification and revision it was drawn on — ink replays as ink, a gesture is dropped after another edit or when it now reads as a different gesture)"#,
         ),
         CommandSpec::new("draw.addPen", "Add Pen", "Draw › Pens", add_pen)
             .params(r#"{"kind"?: "pen|pencil|highlighter", "color"?: "RRGGBB", "width"?: pt}  (adds the pen to the gallery and picks it up)"#)

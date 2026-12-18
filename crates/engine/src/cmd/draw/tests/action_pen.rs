@@ -688,3 +688,61 @@ fn an_unrecognised_action_pen_stroke_stays_ink_even_with_ink_to_shape_on() {
     assert_eq!(out["gesture"], json!("ink"), "{out}");
     assert_eq!(super::ink(&s).len(), 1, "the stroke is ink, not a converted shape");
 }
+
+/// A recorded Action Pen stroke keeps the ink it was drawn as: replayed through a macro after
+/// text has moved under its page points, it still draws ink and never becomes a cross-out.
+#[test]
+fn a_replayed_ink_stroke_stays_ink_after_text_moves_under_its_points() {
+    let mut s = session_at_size("alpha", 16.0);
+    let map = text_map(&mut s);
+    let first = map.rows.first().expect("the first line");
+    let first_rect = first.cells[0].rect;
+    let last_rect = first.cells.last().expect("the word's cells").rect;
+    let y = first_rect.y + first_rect.h / 2.0;
+    let x0 = last_rect.right() + 60.0;
+    let pts = across(x0, x0 + 60.0, y);
+    assert!(x0 + 60.0 < map.w, "the stroke fits on the page");
+    let layout = s.layout();
+    let gesture = action_pen::preview(&s, &layout, 0, &pts).map_or("ink", |g| g.name());
+    assert_eq!(gesture, "ink", "the stroke starts over no text");
+    let rev = s.rev();
+    s.run("tools.recordMacro", &json!({"name": "pen"})).unwrap();
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts, "gesture": gesture, "rev": rev})).unwrap();
+    assert_eq!(out["gesture"], json!("ink"), "{out}");
+    s.run("tools.recordMacro", &json!({})).unwrap();
+    assert_eq!(super::ink(&s).len(), 1, "the recorded stroke drew ink");
+    // Typed text now runs under the saved page points; the ink stroke stays on the page.
+    let typed = "a".repeat(160);
+    s.run("text.insert", &json!({"text": typed})).unwrap();
+    let after = format!("{typed}alpha");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), after);
+    let out = s.run("tools.macros", &json!({"run": "pen"})).unwrap();
+    assert_eq!(out["ran"], json!("pen"), "{out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), after, "the replayed ink stroke deletes nothing");
+    assert_eq!(super::ink(&s).len(), 2, "it draws a second ink stroke");
+}
+
+/// A recorded Action Pen gesture is bound to the revision it was drawn on: replayed after the
+/// document changed, it is dropped instead of editing the new text under its points.
+#[test]
+fn a_replayed_gesture_is_dropped_after_the_document_changed() {
+    let mut s = session("alpha beta gamma");
+    let r = word_box(&text_map(&mut s), 0, 5);
+    let pts = across(r.x, r.right(), r.y + r.h / 2.0);
+    let before = s.doc.plain_text(StoryRef::Body);
+    let layout = s.layout();
+    let gesture = action_pen::preview(&s, &layout, 0, &pts).map_or("ink", |g| g.name());
+    assert_eq!(gesture, "delete", "the stroke crosses the word");
+    let rev = s.rev();
+    s.run("tools.recordMacro", &json!({"name": "cross"})).unwrap();
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts, "gesture": gesture, "rev": rev})).unwrap();
+    assert_eq!(out["gesture"], json!("delete"), "{out}");
+    s.run("tools.recordMacro", &json!({})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), before);
+    s.run("document.setText", &json!({"text": "different words here"})).unwrap();
+    let out = s.run("tools.macros", &json!({"run": "cross"})).unwrap();
+    assert_eq!(out["ran"], json!("cross"), "{out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "different words here", "the replayed gesture edits nothing");
+    assert!(super::ink(&s).is_empty(), "a dropped gesture adds no ink");
+}

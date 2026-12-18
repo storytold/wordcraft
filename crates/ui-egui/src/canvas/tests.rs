@@ -3282,6 +3282,57 @@ fn a_layout_reflow_during_an_action_pen_stroke_drops_the_stroke() {
     assert_eq!(body_ink(h.state()), 0, "the dropped stroke leaves no ink");
 }
 
+/// Draw › Pens › Action Pen (#5984): the recorded stroke carries the classification and revision
+/// the release was read against, so Repeat and macro playback replay the ink it was drawn as.
+#[test]
+fn an_action_pen_ink_stroke_records_its_classification_and_revision() {
+    use egui::{Event, PointerButton};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("document.setText", json!({"text": "alpha beta gamma\nsecond line"})).unwrap();
+    a.run("draw.actionPen", json!({"value": true})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let bottom = {
+        let layout = h.state_mut().session.layout();
+        let map = wordcraft_engine::cmd::draw::action_pen::page_text(&h.state().session, &layout, 0);
+        map.rows.last().and_then(|r| r.cells.last()).map(|c| c.rect.bottom()).expect("the text is laid out")
+    };
+    let y = bottom + 60.0;
+    let (x0, x1) = (100.0, 160.0);
+    let rev = h.state().session.rev();
+    let screen = |h: &mut H, x: f32, y: f32| page_to_screen(h.state_mut(), 0, x, y).expect("on screen");
+    let start = screen(&mut h, x0, y);
+    h.event(Event::PointerMoved(start));
+    h.app_frame();
+    h.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    for i in 1..=10 {
+        let at = screen(&mut h, x0 + (x1 - x0) * i as f32 / 10.0, y);
+        h.event(Event::PointerMoved(at));
+        h.app_frame();
+    }
+    let end = screen(&mut h, x1, y);
+    h.event(Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "alpha beta gamma\nsecond line", "blank space stays untouched");
+    assert_eq!(body_ink(h.state()), 1, "the stroke is ink");
+    let (id, params) = h.state().session.last_command.clone().expect("the stroke was recorded");
+    assert_eq!(id, "draw.actionPenStroke");
+    assert_eq!(params["gesture"], json!("ink"), "the recorded stroke keeps its classification: {params}");
+    assert_eq!(params["rev"], json!(rev), "and the revision it was drawn on: {params}");
+}
+
 /// Ink strokes in the body.
 fn body_ink(a: &WordApp) -> usize {
     a.session
