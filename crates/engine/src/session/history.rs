@@ -19,6 +19,8 @@ impl Session {
             pending_at: self.pending_at.clone(),
             math_bold: self.math.as_ref().and_then(|m| Some((m.at.clone(), m.bold?))),
             column: self.column.clone(),
+            page_hint: self.page_hint,
+            hf_section: self.hf_section,
             edit_before: Some(self.sel.clone()),
             edit_after: None,
             replaces_body: false,
@@ -80,6 +82,8 @@ impl Session {
             pending_at: self.pending_at.clone(),
             math_bold: self.math.as_ref().and_then(|m| Some((m.at.clone(), m.bold?))),
             column: None,
+            page_hint: self.page_hint,
+            hf_section: self.hf_section,
         }));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
@@ -264,7 +268,7 @@ impl Session {
     }
 
     /// Undoes the newest step: closes typing, records an AutoCorrect exception when the undone step
-    /// was its automatic capital, swaps the document, selection, pending formatting and column with
+    /// was its automatic capital, swaps the document, selection, pending formatting, column and page routing with
     /// the redo snapshot, replaces the body identity, refreshes equation editing and touches layout.
     pub fn undo(&mut self) -> bool {
         self.typing_open = false;
@@ -284,6 +288,8 @@ impl Session {
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
             math_bold: self.swap_math_bold(u.math_bold),
             column: std::mem::replace(&mut self.column, u.column),
+            page_hint: std::mem::replace(&mut self.page_hint, u.page_hint),
+            hf_section: std::mem::replace(&mut self.hf_section, u.hf_section),
             edit_before: u.edit_after,
             edit_after: u.edit_before,
             replaces_body: u.replaces_body,
@@ -321,6 +327,8 @@ impl Session {
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
             math_bold: self.swap_math_bold(u.math_bold),
             column: std::mem::replace(&mut self.column, u.column),
+            page_hint: std::mem::replace(&mut self.page_hint, u.page_hint),
+            hf_section: std::mem::replace(&mut self.hf_section, u.hf_section),
             edit_before: u.edit_after,
             edit_after: u.edit_before,
             replaces_body: u.replaces_body,
