@@ -625,6 +625,13 @@ fn hold_scroll_for_preview(app: &mut WordApp, offset: &mut (f64, f64)) -> bool {
     true
 }
 
+/// The explicit command step is a fraction of the available viewport. Only an unavailable or
+/// invalid viewport uses the conventional fallback height.
+fn command_scroll_delta(viewport_height: f32, steps: i32) -> f64 {
+    let height = if viewport_height.is_finite() && viewport_height > 0.0 { viewport_height } else { 480.0 };
+    f64::from(steps) * f64::from(height * 0.8)
+}
+
 /// The selection's rects by page, in page points, from the layout `layout` is of (the preview's while one shows).
 fn selection_page_rects(app: &mut WordApp, layout: &DocLayout) -> Vec<(usize, wordcraft_geom::Rect)> {
     if let Some(sel) = preview_sel(app) {
@@ -896,16 +903,21 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let scale = state.zoom * f64::from(PX_PER_PT);
     let synced = f64::from(std::mem::take(&mut app.canvas.sync_in)) * scale;
     state.offset.1 += synced;
+    let held = hold_scroll_for_preview(app, &mut state.offset);
+    // Establish the outgoing sync baseline after incoming sync, but before this window's
+    // explicit command. This forwards the clamped command movement without echoing sync_in.
+    let started_at = state.offset.1;
     let steps = std::mem::take(&mut app.canvas.pending_scroll);
     if steps != 0 {
-        // Move less than a full view so the adjacent context stays visible. A command invoked
-        // before the first settled pass still gets a useful page-sized step.
-        let height = app.canvas.shown.rect.height().max(480.0);
-        state.offset.1 += f64::from(steps) * f64::from(height * 0.8);
+        // Move less than a full view so adjacent context stays visible. A preview pins its
+        // reference offset while text reflows, so include this explicit user step in that pin.
+        let delta = command_scroll_delta(app.canvas.shown.rect.height(), steps);
+        state.offset.1 += delta;
+        if let Some(preview_offset) = app.canvas.preview_scroll.as_mut() {
+            preview_offset.1 += delta;
+        }
         app.canvas.scroll_to_caret = false;
     }
-    let held = hold_scroll_for_preview(app, &mut state.offset);
-    let started_at = state.offset.1;
 
     let caret = layout.caret_on(&preview_sel(app).unwrap_or(app.session.sel_ends()).focus, app.session.page_hint);
     if let Some(c) = &caret

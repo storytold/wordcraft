@@ -591,6 +591,14 @@ fn scroll_commands_move_the_view_without_moving_the_selection() {
     assert_eq!((&h.state().session.doc, h.state().session.rev(), &h.state().session.sel), (&doc, rev, &sel));
 }
 
+#[test]
+fn command_scroll_uses_small_viewports_and_falls_back_only_when_unavailable() {
+    assert_eq!(command_scroll_delta(100.0, 1), 80.0);
+    assert_eq!(command_scroll_delta(100.0, -2), -160.0);
+    assert_eq!(command_scroll_delta(0.0, 1), 384.0);
+    assert_eq!(command_scroll_delta(f32::NAN, 1), 384.0);
+}
+
 /// `viewed_page`: the caret's page while any of its line is on screen, else the window's top page.
 #[test]
 fn the_page_in_view_follows_the_caret_while_it_is_on_screen() {
