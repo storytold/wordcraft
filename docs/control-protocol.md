@@ -1,6 +1,6 @@
 # Control protocol
 
-> **Last updated:** 2026-12-09 · with the suite's `AI-MCP` flag `wordcraft-cli mcp` sends no `agentRoots`; a request without them is confined to the agent folders. Earlier: `wordcraft-cli mcp` reaches the agent link with the agent folders as both roots; the agent link serves without the suite's `AI-MCP` flag while File › Options › Agents › Let AI agents use this window is on; agents are set up with `wordcraft-cli mcp` ([MCP server](mcp.md)). Earlier: the window's agent link (#8415); `--connect` is deprecated. Earlier: The methods as the control channel answers them since the craft framework port (#7101): `ui.type`, `ui.click` with `hold`, `ui.release`, the `command` modifier, wheel units `points` and `lines`, the screenshot reply's `base64`, the methods the table was missing, and an idle connection closing after 30 s. Earlier: `wordcraft-cli mcp --connect` was refused (#7124). Earlier: The control channel authenticates once per connection with a token (`auth`), replacing the per-request key. Earlier: Correct the force-close request envelope and document the optional command search parameter; command behavior unchanged. #6146: scroll speed preferences (`ui.scrollSpeed`, `ui.touchpadScrollSpeed`); #6159: refuse ui.screenshot on secondary document windows and support root window selection with view.switchWindows.
+> **Last updated:** 2026-12-10 · `file.saveBytes` preserves retained Markdown source and documents the first-page PNG limit (#8347). Earlier: `file.saveBytes` returns the current document as an in-memory copy (#8347). Earlier: with the suite's `AI-MCP` flag `wordcraft-cli mcp` sends no `agentRoots`; a request without them is confined to the agent folders. Earlier: `wordcraft-cli mcp` reaches the agent link with the agent folders as both roots; the agent link serves without the suite's `AI-MCP` flag while File › Options › Agents › Let AI agents use this window is on; agents are set up with `wordcraft-cli mcp` ([MCP server](mcp.md)). Earlier: the window's agent link (#8415); `--connect` is deprecated. Earlier: The methods as the control channel answers them since the craft framework port (#7101): `ui.type`, `ui.click` with `hold`, `ui.release`, the `command` modifier, wheel units `points` and `lines`, the screenshot reply's `base64`, the methods the table was missing, and an idle connection closing after 30 s. Earlier: `wordcraft-cli mcp --connect` was refused (#7124). Earlier: The control channel authenticates once per connection with a token (`auth`), replacing the per-request key. Earlier: Correct the force-close request envelope and document the optional command search parameter; command behavior unchanged. #6146: scroll speed preferences (`ui.scrollSpeed`, `ui.touchpadScrollSpeed`); #6159: refuse ui.screenshot on secondary document windows and support root window selection with view.switchWindows.
 
 Start the app with a control port: `wordcraft --control 7981` (or `WORDCRAFT_CONTROL_PORT=7981`).
 A missing or invalid port after `--control` (not 1–65535) prints an error and exits with status 2.
@@ -199,6 +199,23 @@ they never turn it on, and neither does a `ui.click` or `ui.key` on the app's In
 language… or Refresh buttons. An install or a refresh runs in the background
 (`"started": true`); `proof.packs` reports its progress, then the result.
 `ui.dialog {"name": "languageData"}` opens About › Language data.
+
+### Get document bytes
+
+Use `file.saveBytes` through `engine.execute` to serialize the active document in memory.
+The optional `format` is an output extension and defaults to `docx`. The command also
+accepts `markup` and supports `strict` for PDF and PNG.
+
+```json
+{"id":1,"method":"engine.execute","params":{"command":"file.saveBytes","params":{"format":"docx"}}}
+```
+
+The result contains base64 `data` and the decoded byte count in `bytes`. In the browser,
+call `window.wordcraft.execute("file.saveBytes", {format: "docx"})` to get the same result
+directly, without a download or host-save message. The document's save state is preserved.
+
+PNG returns only the first page. Markdown returns the retained source when it still
+represents the document and markup is off.
 
 ### Open documents
 
