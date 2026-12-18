@@ -111,8 +111,34 @@ pub(super) fn edit_comment(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"id": id}))
 }
 
-/// The innermost comment whose range holds the caret.
+/// Whether a comment has a start marker in any story the reader sees.
+fn has_start_marker(s: &Session, id: u32) -> bool {
+    s.doc.shown_stories().into_iter().any(|story| {
+        s.doc.para_paths(story).iter().any(|path| {
+            s.doc.para(story, path).is_some_and(|p| {
+                p.object_offsets().into_iter().any(|o| matches!(p.object_at(o), Some(InlineObject::CommentStart { id: x }) if *x == id))
+            })
+        })
+    })
+}
+
+/// The comment whose end marker, with no start marker anywhere, sits at the caret: the spot
+/// Next and Previous Comment land on for a comment attached to a single point.
+fn lone_end_at_caret(s: &Session) -> Option<u32> {
+    let f = &s.sel.focus;
+    let p = s.doc.para_at(f)?;
+    p.object_offsets().into_iter().filter(|o| *o == f.off).find_map(|o| match p.object_at(o) {
+        Some(InlineObject::CommentEnd { id }) if s.doc.comments.contains_key(id) && !has_start_marker(s, *id) => Some(*id),
+        _ => None,
+    })
+}
+
+/// The comment the caret is on: the lone reference mark at the caret, else the innermost
+/// comment whose range holds the caret.
 pub fn comment_range_at_caret(s: &Session) -> Option<u32> {
+    if let Some(id) = lone_end_at_caret(s) {
+        return Some(id);
+    }
     let f = &s.sel.focus;
     let p = s.doc.para_at(f)?;
     let mut open: Vec<u32> = Vec::new();
@@ -257,30 +283,58 @@ pub(super) fn delete_comment(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 /// Comments in reading order with their anchors: every story the reader sees, in
-/// `Document::shown_stories` order (#2289). A comment anchored only in a story nothing shows
-/// (a removed header) has no anchor.
+/// `Document::shown_stories` order (#2289). A comment with no start marker hangs from its end
+/// marker, the reference mark a file gives it alone (ISO/IEC 29500-1 §17.13.4.3, §17.13.4.5) or
+/// an edit leaves behind, and takes that marker's place in the order. A comment anchored only in
+/// a story nothing shows (a removed header) has no anchor and comes last.
 pub fn comment_list(s: &Session) -> Vec<(u32, Option<Pos>)> {
     let mut found: Vec<(u32, Option<Pos>)> = Vec::new();
     // The balloons ask every frame; most documents have no comments.
     if s.doc.comments.is_empty() {
         return found;
     }
-    for story in s.doc.shown_stories() {
+    let shown = s.doc.shown_stories();
+    let mut ends: BTreeMap<u32, Pos> = BTreeMap::new();
+    for story in shown.iter().copied() {
         for path in s.doc.para_paths(story) {
             let Some(p) = s.doc.para(story, &path) else { continue };
             for o in p.object_offsets() {
-                if let Some(InlineObject::CommentStart { id }) = p.object_at(o) {
-                    found.push((*id, Some(Pos { story, path: path.clone(), off: o })));
+                let at = || Pos { story, path: path.clone(), off: o };
+                match p.object_at(o) {
+                    Some(InlineObject::CommentStart { id }) => found.push((*id, Some(at()))),
+                    Some(InlineObject::CommentEnd { id }) => {
+                        ends.entry(*id).or_insert_with(at);
+                    }
+                    _ => {}
                 }
             }
         }
     }
+    let mut by_end = false;
     for id in s.doc.comments.keys() {
         if !found.iter().any(|(x, _)| x == id) {
-            found.push((*id, None));
+            let at = ends.get(id).cloned();
+            by_end |= at.is_some();
+            found.push((*id, at));
         }
     }
+    if by_end {
+        // The list stays in reading order, which Next and Previous Comment rely on.
+        let rank: BTreeMap<StoryRef, usize> = shown.into_iter().enumerate().map(|(i, story)| (story, i)).collect();
+        found.sort_by(|a, b| match (&a.1, &b.1) {
+            (Some(x), Some(y)) => reading_order(&rank, x, y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+    }
     found
+}
+
+/// Where `x` comes against `y` in reading order: the story's place in `Document::shown_stories`,
+/// then the place in the story.
+fn reading_order(rank: &BTreeMap<StoryRef, usize>, x: &Pos, y: &Pos) -> std::cmp::Ordering {
+    (rank.get(&x.story), &x.path, x.off).cmp(&(rank.get(&y.story), &y.path, y.off))
 }
 
 pub(super) fn list_comments(s: &mut Session, _: &Value) -> CmdResult {

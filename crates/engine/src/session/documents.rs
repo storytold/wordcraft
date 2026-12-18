@@ -685,6 +685,12 @@ impl Session {
         })
     }
 
+    /// The files of all open documents, the active one included, for a write that must not
+    /// replace any of them ([`crate::io::write_file_beside_open`]).
+    pub fn open_paths(&self) -> Vec<std::path::PathBuf> {
+        self.path.iter().cloned().chain(self.others.iter().filter_map(|d| d.path.clone())).collect()
+    }
+
     /// Stop a Read Aloud reading of a document that isn't the active one (it highlights its
     /// sentences in the document shown).
     fn stop_reading_elsewhere(&mut self) {
