@@ -328,7 +328,10 @@ mod tests {
             |ui, app: &mut WordApp| {
                 let ctx = ui.ctx().clone();
                 app.logic(&ctx);
-                app.ui(ui);
+                // The non-native `WordApp::ui` branch draws `window_ui` directly, so it does not
+                // cross the `draw_entry` seam that forwards scroll to a paired window. Exercise
+                // that same window entry point here so this regression observes the real handoff.
+                app.draw_entry(ui, shown);
             },
             app,
         );
