@@ -19,6 +19,7 @@
   ],
   "package.rs::load": [
     "producer entries_truncated = zip . len () > limits . entries",
+    "entries_truncated && ! prefix_ct_collision",
     "entries_truncated",
     "producer mut unknown_unreadable = false",
     "unknown_unreadable = true",

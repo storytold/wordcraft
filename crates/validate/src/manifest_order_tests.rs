@@ -109,7 +109,8 @@ fn withheld_note(name: &str) -> String {
 
 /// Compare every order to the multiset oracle, including manifest inputs to the merge and
 /// effective types. The report goes through the public validator with the test entry limit.
-fn assert_manifest_orbit(label: &str, records: Vec<Record>, manifests: &[ManifestRecord], fixed: usize, cap: usize) -> (usize, usize) {
+fn assert_manifest_orbit(label: &str, orbit: &ManifestOrbit, manifests: &[ManifestRecord], fixed: usize, cap: usize) -> (usize, usize) {
+    let record_count = (orbit.bytes.len() - orbit.start - 22) / orbit.width;
     let mut identities = BTreeMap::<_, Vec<_>>::new();
     for &manifest in manifests {
         identities.entry(manifest.key()).or_default().push(manifest.body());
@@ -127,9 +128,8 @@ fn assert_manifest_orbit(label: &str, records: Vec<Record>, manifests: &[Manifes
     .collect();
 
     let limits = crate::Limits { entries: cap, ..crate::Limits::default() };
-    let orbit = ManifestOrbit::new(&records);
     let mut bytes = orbit.bytes.clone();
-    let mut order: Vec<_> = (0..records.len() - fixed).collect();
+    let mut order: Vec<_> = (0..record_count - fixed).collect();
     let mut baseline = None;
     let mut orders = 0;
     let mut pad_duplicates = 0;
@@ -151,7 +151,7 @@ fn assert_manifest_orbit(label: &str, records: Vec<Record>, manifests: &[Manifes
             .coverage_notes
             .iter()
             .filter(|note| {
-                note.strip_prefix(WITHHELD)
+                note.as_str() == COUNT_FAILED || note.strip_prefix(WITHHELD)
                     .and_then(|rest| rest.strip_suffix(": its reader-retained body was not examined"))
                     .is_some_and(|name| name.trim_start_matches('/').eq_ignore_ascii_case(MANIFEST_A))
             })
@@ -205,8 +205,8 @@ fn assert_manifest_orbit(label: &str, records: Vec<Record>, manifests: &[Manifes
             break;
         }
     }
-    assert_eq!(orders, (1..=records.len() - fixed).product::<usize>(), "{label}");
-    eprintln!("{label}: {} records, {orders} orders, {pad_duplicates} with the pad1/ duplicate finding", records.len());
+    assert_eq!(orders, (1..=record_count - fixed).product::<usize>(), "{label}");
+    eprintln!("{label}: {record_count} records, {orders} orders, {pad_duplicates} with the pad1/ duplicate finding");
     (orders, pad_duplicates)
 }
 
@@ -222,8 +222,8 @@ fn collided_manifest_exact_multiplicity_small_orbits() {
         ("reader prefix excludes a manifest", &[A, BDup2, Slash], &["pad1/", "pad1/", "pad1/", "pad2/", "pad3/"]),
     ];
     for (label, manifests, pads) in cases {
-        let records = manifests.iter().map(|m| m.record()).chain(pads.iter().map(|p| Record::new(p, 0, b""))).collect();
-        let (orders, pad_duplicates) = assert_manifest_orbit(label, records, manifests, 0, 4);
+        let records: Vec<_> = manifests.iter().map(|m| m.record()).chain(pads.iter().map(|p| Record::new(p, 0, b""))).collect();
+        let (orders, pad_duplicates) = assert_manifest_orbit(label, &ManifestOrbit::new(&records), manifests, 0, 4);
         if label == "padding straddles cap" {
             assert!((1..orders).contains(&pad_duplicates), "PKG-DUP-ENTRY must still change when the padding repeat crosses the cap");
         }
@@ -240,7 +240,6 @@ fn collided_manifest_exact_multiplicity_real_cap_tails() {
         ("R3-I and R3-II", 19_999, None, &[None, None, Some(BDup), None, None], &["pad0/", "pad1/", "", "new0/", "new0/"]),
         ("R3 forced first appearance", 20_000, None, &[None, Some(BDup), None], &["new0/", "", "new0/"]),
         ("R3 control with repeated B / T1", 20_000, None, &[None, Some(BClean), Some(BDup), None], &["pad1/", "", "", "pad2/"]),
-        ("R3 control with padded pad2 / T2", 20_000, None, &[None, None, Some(BDup), None], &["pad1/", "pad2/", "", "pad2/"]),
         ("R1 no repeats", 19_999, None, &[None, Some(BDup), None], &["new0/", "", "new1/"]),
     ];
     for (label, fixed, prefix_twin, tail, pads) in cases {
@@ -267,6 +266,202 @@ fn collided_manifest_exact_multiplicity_real_cap_tails() {
                 records.push(Record::new(pad, 0, b""));
             }
         }
-        assert_manifest_orbit(label, records, &manifests, fixed, 20_000);
+        let orbit = ManifestOrbit::new(&records);
+        assert_manifest_orbit(label, &orbit, &manifests, fixed, 20_000);
+        if label == "R3 control with repeated B / T1" {
+            let pad2 = records[..fixed].iter().position(|record| record.name == b"pad2/").unwrap();
+            let source = orbit.start + orbit.width * pad2;
+            let target = orbit.start + orbit.width * (fixed + 1);
+            let mut t2 = ManifestOrbit { bytes: orbit.bytes.clone(), ..orbit };
+            // Replace only the central record in slot two. Its padded prefix counterpart
+            // already refers to the local pad2/ header, so no local bytes or offsets move.
+            t2.bytes.copy_within(source..source + orbit.width, target);
+            assert_retained_witness_pair(&orbit.bytes, &t2.bytes, fixed);
+            assert_manifest_orbit("R3 control with padded pad2 / T2", &t2, &[A, BDup], fixed, 20_000);
+        }
     }
+}
+
+/// The unpermuted T1 and T2 rows have the same bounded observations. The
+/// exact count must distinguish a change hidden by the reader's last survivor.
+fn assert_retained_witness_pair(t1: &[u8], t2: &[u8], cap: usize) {
+    let mut t1_zip = zip::ZipArchive::new(Cursor::new(t1)).unwrap();
+    let mut t2_zip = zip::ZipArchive::new(Cursor::new(t2)).unwrap();
+    let t1_dir = central_directory(t1, cap, &find_eocd(t1).unwrap()).unwrap();
+    let t2_dir = central_directory(t2, cap, &find_eocd(t2).unwrap()).unwrap();
+    assert_eq!(t1_dir.start, t2_dir.start);
+    assert_eq!(t1_zip.central_directory_start(), t2_zip.central_directory_start());
+    assert_eq!(t1_dir.examined_end, t2_dir.examined_end);
+    assert_eq!(t1_dir.total, t2_dir.total);
+    assert_eq!(t1[..t1_dir.examined_end], t2[..t2_dir.examined_end]);
+    assert!(t1_zip.file_names().eq(t2_zip.file_names()));
+    for i in 0..t1_zip.len() {
+        let left = t1_zip.by_index_raw(i).unwrap();
+        let right = t2_zip.by_index_raw(i).unwrap();
+        assert_eq!(left.name(), right.name());
+        assert_eq!((left.header_start(), left.data_start(), left.central_header_start()), (right.header_start(), right.data_start(), right.central_header_start()));
+    }
+}
+
+const MANIFEST_ENTRY_CAP: usize = 20_000;
+const COUNT_FAILED: &str = "case-colliding [Content_Types].xml records could not be counted; their bodies were not examined";
+
+fn assert_dat_duplicate(report: &crate::Report, expected: bool) {
+    assert_eq!(
+        report.findings.iter().filter(|finding| finding.rule == "CT-DUP-DEFAULT").map(|finding| finding.message.as_str()).collect::<Vec<_>>(),
+        if expected { vec!["[Content_Types].xml declares two Default entries for extension dat"] } else { vec![] },
+    );
+    assert_eq!(report.checks_run.contains(&"CT-DUP-DEFAULT"), expected);
+}
+
+fn clean_manifest_variants() -> Vec<Record> {
+    // Enumerate the 15 letter positions in byte order. The all-lowercase B sorts last.
+    (0..MANIFEST_ENTRY_CAP)
+        .map(|mask| {
+            let mut letter = 15;
+            let name: Vec<_> = MANIFEST_B
+                .bytes()
+                .map(|byte| {
+                    if !byte.is_ascii_alphabetic() {
+                        return byte;
+                    }
+                    letter -= 1;
+                    if mask & (1 << letter) == 0 { byte.to_ascii_uppercase() } else { byte }
+                })
+                .collect();
+            Record::new(name, 0, ManifestRecord::BClean.body())
+        })
+        .collect()
+}
+
+#[test]
+fn manifest_fix1_last_sorted_unique_manifest_survives_body_cap() {
+    let mut records = vec![ManifestRecord::BDup.record()];
+    records.extend(clean_manifest_variants());
+    let orbit = ManifestOrbit::new(&records);
+    let mut bytes = orbit.bytes.clone();
+    let mut order: Vec<_> = (0..records.len()).collect();
+    for _ in 0..2 {
+        orbit.permute(0, &order, &mut bytes);
+        let report = crate::validate_bytes(&bytes);
+        assert_dat_duplicate(&report, true);
+        assert!(report.coverage_notes.iter().any(|note| note.contains("unique case-colliding [Content_Types].xml") && note.contains("entry body budget")));
+        order.swap(0, records.len() - 1);
+    }
+}
+
+#[test]
+fn manifest_fix1_repeated_keys_spend_no_manifest_body_slots() {
+    let mut records = vec![ManifestRecord::BDup.record()];
+    records.extend(clean_manifest_variants());
+    records.extend(clean_manifest_variants());
+    let report = crate::validate_bytes(&build(&records));
+    assert_dat_duplicate(&report, true);
+}
+
+#[test]
+fn manifest_fix1_repeated_key_outside_body_cap_has_exact_note() {
+    let mut records = vec![ManifestRecord::BDup.record()];
+    records.extend(clean_manifest_variants());
+    records.push(ManifestRecord::BClean.record());
+    let report = crate::validate_bytes(&build(&records));
+    assert_dat_duplicate(&report, false);
+    assert!(report.coverage_notes.contains(&withheld_note(MANIFEST_B)));
+}
+
+fn short_manifest_extra_orders(repeated: bool) -> [crate::Report; 2] {
+    let mut records = vec![ManifestRecord::A.record(), ManifestRecord::BDup.record()];
+    if repeated {
+        records.push(ManifestRecord::BClean.record());
+    }
+    records.extend((records.len()..MANIFEST_ENTRY_CAP).map(|_| Record::new("pad/", 0, b"")));
+    let mut odd = Record::new("odd/", 0, b"");
+    odd.extra.push(0x58);
+    records.push(odd);
+    let orbit = ManifestOrbit::new(&records);
+    let mut bytes = orbit.bytes.clone();
+    [[0, 1], [1, 0]].map(|order| {
+        orbit.permute(MANIFEST_ENTRY_CAP - 1, &order, &mut bytes);
+        let zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        assert!(zip.file_names().any(|name| name == "odd/"));
+        crate::validate_bytes(&bytes)
+    })
+}
+
+#[test]
+fn manifest_fix1_short_extra_in_prefix_or_suffix_keeps_unique_evidence() {
+    for report in short_manifest_extra_orders(false) {
+        assert_dat_duplicate(&report, true);
+        assert!(!report.coverage_notes.iter().any(|note| note == COUNT_FAILED));
+    }
+}
+
+#[test]
+fn manifest_fix1_short_extra_keeps_the_known_prefix_repeat_note() {
+    for report in short_manifest_extra_orders(true) {
+        assert_dat_duplicate(&report, false);
+        assert!(report.coverage_notes.contains(&withheld_note(MANIFEST_B)));
+        assert!(!report.coverage_notes.iter().any(|note| note == COUNT_FAILED));
+    }
+}
+
+#[test]
+fn manifest_fix1_short_extra_keeps_earlier_unicode_path_replacement() {
+    let mut alias = ManifestRecord::Unicode.record();
+    alias.extra.push(0x58);
+    let records = [Record::new(MANIFEST_A, 0, ManifestRecord::BClean.body()), Record::new("pad/", 0, b""), alias];
+    let orbit = ManifestOrbit::new(&records);
+    let limits = crate::Limits { entries: 2, ..crate::Limits::default() };
+    for order in [[0, 1, 2], [0, 2, 1]] {
+        let mut bytes = orbit.bytes.clone();
+        orbit.permute(0, &order, &mut bytes);
+        let report = crate::validate_bytes_limited(&bytes, limits);
+        assert!(report.checks_run.contains(&"CT-DUP-OVERRIDE"));
+        assert!(report.findings.iter().any(|finding| finding.rule == "CT-DUP-OVERRIDE" && finding.message.ends_with("word/q.dat")));
+        assert!(!report.coverage_notes.iter().any(|note| note == COUNT_FAILED));
+    }
+}
+
+fn manifest_after_prefix(second: Record, last: &str, repeated: bool) -> crate::Report {
+    let mut records = vec![Record::new(MANIFEST_A, 0, ManifestRecord::BClean.body()), second];
+    records.extend((0..MANIFEST_ENTRY_CAP - 3).map(|i| Record::new(format!("p{i}/"), 0, b"")));
+    records.push(Record::new(last, 0, b"<x></y>"));
+    records.push(ManifestRecord::BDup.record());
+    if repeated {
+        records.push(ManifestRecord::BClean.record());
+    }
+    crate::validate_bytes(&build(&records))
+}
+
+#[test]
+fn manifest_fix1_withheld_suffix_preserves_last_prefix_relationships_check() {
+    let report = manifest_after_prefix(Record::new("[CONTENT_TYPES].XML", 0, ManifestRecord::BClean.body()), "test.rels", true);
+    assert!(report.findings.iter().any(|finding| finding.rule == "XML-MALFORMED" && finding.part.as_deref() == Some("test.rels")));
+    assert_dat_duplicate(&report, false);
+    assert!(report.coverage_notes.contains(&withheld_note(MANIFEST_B)));
+}
+
+#[test]
+fn manifest_fix1_withheld_suffix_preserves_last_prefix_typing_and_xml_checks() {
+    let rels = Record::new(
+        "_rels/.rels",
+        0,
+        br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="broken.xml"/></Relationships>"#,
+    );
+    let report = manifest_after_prefix(rels, "broken.xml", true);
+    assert_eq!(report.verdict, crate::Verdict::Fail);
+    for rule in ["CT-UNDECLARED", "XML-MALFORMED"] {
+        assert!(report.findings.iter().any(|finding| finding.rule == rule && finding.part.as_deref() == Some("broken.xml")), "{rule}");
+    }
+    assert_dat_duplicate(&report, false);
+    assert!(report.coverage_notes.contains(&withheld_note(MANIFEST_B)));
+}
+
+#[test]
+fn manifest_fix1_unique_suffix_displacement_has_accurate_coverage() {
+    let report = manifest_after_prefix(Record::new("[CONTENT_TYPES].XML", 0, ManifestRecord::BClean.body()), "test.rels", false);
+    assert_dat_duplicate(&report, true);
+    assert!(report.coverage_notes.iter().any(|note| note.contains("The 20000-entry body budget selected manifest bodies beyond the reader prefix (1 total)")
+        && note.contains("displaced other prefix entries (1 total)")));
+    assert!(!report.coverage_notes.iter().any(|note| note.contains("only the first 20000 were examined")));
 }

@@ -318,6 +318,8 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
         ('scan.rs', 'attr_plain', 'k'),
         ('package.rs', 'is_main_content_type', 'MAIN_CONTENT_TYPES'),
         ('package.rs', 'load', 'xml_parts'),
+        # The map contains reader indices for every collided manifest, including withheld keys.
+        ('package.rs', 'schedule_collided_manifests', 'manifests.by_index'),
         ('package.rs', 'classified_xml_parts', 'role_targets'),
         ('package.rs', 'classified_xml_parts', 'alt_chunk_targets'),
         ('package.rs', 'classified_xml_parts', 'office_document_targets'),

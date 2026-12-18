@@ -261,6 +261,8 @@ pub(crate) struct Package {
     pub case_collided_names: HashSet<String>,
     pub content_types: ContentTypes,
     pub content_types_present: bool,
+    /// Duplicate evidence from collided manifests is reported independently of ordinary typing.
+    pub manifest_twins: bool,
     /// Parsed `.rels` parts retained in archive order matching `entries`.
     pub rels: Vec<RelsPart>,
     /// Canonical diagnostic iteration order over `rels` when `case_collided_names` is non-empty;
@@ -278,9 +280,8 @@ pub(crate) struct Package {
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
-    /// The archive declared more entries than the entry budget: the
-    /// examined entry list is a prefix, so a part absent from
-    /// `entries` is not proven absent from the archive.
+    /// The reader retained more entries than the body budget. The selected
+    /// entries cannot establish the absence of a part from the archive.
     pub entries_truncated: bool,
     /// An unreadable archive entry had no recoverable identity and could be any source.
     pub identity_incomplete: bool,
@@ -331,7 +332,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*6";
+        collections: "field.by_index*3,field.bytes*1,field.dup_defaults*1,field.dup_overrides*1,field.entries*5,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*6";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -345,10 +346,6 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     };
     let limits = acc.limits;
     let entries_truncated = zip.len() > limits.entries;
-    if entries_truncated {
-        acc.note(format!("the archive declares {} entries; only the first {} were examined", zip.len(), limits.entries));
-        acc.set_incomplete();
-    }
     // Pre-inspect the central directory read-only so we know before opening entries whether any
     // ASCII case collision exists and which untrimmed reader keys were collapsed by the reader.
     // Non-colliding archives emit read-loop notes in place, preserving exact base order and cap
@@ -358,11 +355,16 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let limit = zip.len().min(limits.entries);
     let (case_collisions, mut case_collided_names) = precheck_case_collisions(directory_disagreement, cd.as_ref());
     let reader_only_collisions = extend_reader_case_collisions(directory_disagreement, cd.as_ref(), &zip, limit, &mut case_collided_names);
-    let manifests = cd
-        .as_ref()
-        .filter(|dir| dir.truncated || has_case_collision(&case_collided_names, "[content_types].xml"))
-        .and_then(|dir| collided_manifest_counts(bytes, dir, &zip, limit));
-    let ct_collided = manifests.is_some();
+    let prefix_ct_collision = has_case_collision(&case_collided_names, "[content_types].xml");
+    let manifests = cd.as_ref().filter(|dir| dir.truncated || prefix_ct_collision).and_then(|dir| collided_manifest_counts(bytes, dir, &zip));
+    // A suffix spelling whose records are all withheld adds no body to the selected view.
+    // Preserve the ordinary prefix typing checks when the prefix itself has no case collision.
+    let use_prefix_types = if entries_truncated && !prefix_ct_collision {
+        manifests.as_ref().is_some_and(|counts| counts.complete && counts.by_index.iter().all(|(&i, &count)| i < limit || count > 1))
+    } else {
+        false
+    };
+    let ct_collided = manifests.is_some() && !use_prefix_types;
     if ct_collided {
         case_collided_names.insert("[content_types].xml".to_string());
     }
@@ -371,6 +373,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let mut read_schedule = build_read_schedule(&zip, limit, &case_collided_names);
     if let Some(manifests) = &manifests {
         schedule_collided_manifests(&zip, manifests, &mut read_schedule, acc);
+    } else if entries_truncated {
+        note_entry_limit(zip.len(), limit, 0, 0, acc);
     }
     let mut loaded = Vec::with_capacity(limit);
     let mut pending_read_notes: Vec<PendingReadNote> = Vec::new();
@@ -386,16 +390,16 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         let reader_name = zip.name_for_index(i);
         let prefix_count = reader_name.and_then(|name| prefix_counts.get(name)).copied().unwrap_or(0);
         let name_parts = reader_name.map(split_leading_slashes);
-        let manifest_count = manifests.as_ref().and_then(|counts| counts.get(&i));
+        let manifest_unique = manifests.as_ref().and_then(|counts| counts.by_index.get(&i).map(|&count| counts.complete && count == 1));
         if let Some((ref n, slashes)) = name_parts
-            && match manifest_count {
-                Some(count) => *count != Some(1),
+            && match manifest_unique {
+                Some(unique) => !unique,
                 None => prefix_count > 1 && !n.ends_with('/') && has_case_collision_name(&case_collided_names, n),
             }
         {
             // Blank exact-duplicate case-colliding survivors before calling `by_index` so neither
             // body bytes nor survivor-specific open/decompress/size errors can leak archive order.
-            if manifest_count.is_none() {
+            if manifest_unique.is_none() {
                 blanked_exact_case.push(reader_key(n, slashes));
             }
             acc.set_incomplete();
@@ -509,8 +513,12 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let package_rels_collided = has_case_collision(&case_collided_names, "_rels/.rels");
     let discovery_complete = discovery_complete && !package_rels_collided;
     let entries_complete = !entries_truncated && !unknown_unreadable;
-    if ct_collided {
-        load_collided_content_types(&entries, &diagnostic_entry_order, &mut content_types, entries_complete, acc);
+    if manifests.is_some() {
+        // In the prefix typing path, the ordinary parse establishes types. Only the
+        // stricter per-twin scan supplies duplicate evidence for a collided manifest.
+        content_types.dup_defaults.clear();
+        content_types.dup_overrides.clear();
+        load_collided_content_types(&entries, &mut content_types, entries_complete, acc);
     }
     let xml_parts = classified_xml_parts(&entries, &content_types, &rels, discovery_complete);
     for e in entries.iter_mut().filter(|e| !e.is_dir) {
@@ -575,6 +583,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         case_collided_names,
         content_types,
         content_types_present,
+        manifest_twins: prefix_ct_collision || manifests.is_some(),
         rels,
         diagnostic_rels_order,
         main,
@@ -1256,18 +1265,54 @@ fn directory_residual(total: u64, unique_count: usize, excess: u64, truncated: b
 /// IEEE CRC32 for the Info-ZIP Unicode Path field (APPNOTE 4.6.9).
 /// Names and extra fields are bounded by their 16-bit central-directory lengths.
 fn name_crc32(bytes: &[u8]) -> u32 {
-    crc32(bytes.iter().copied())
+    !crc32_update(!0, bytes)
 }
 
-fn crc32(bytes: impl Iterator<Item = u8>) -> u32 {
-    let mut crc = !0u32;
-    for byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
+// Each successive table advances the CRC by one more zero byte so an eight-byte
+// block can use independent lookups instead of a serial update for every byte.
+const CRC32_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0; 256]; 8];
+    let mut index = 0;
+    while index < 256 {
+        let mut crc = index as u32;
+        let mut bits = 0;
+        while bits < 8 {
             crc = (crc >> 1) ^ (0xEDB8_8320u32 & 0u32.wrapping_sub(crc & 1));
+            bits += 1;
         }
+        tables[0][index] = crc;
+        index += 1;
     }
-    !crc
+    let mut table = 1;
+    while table < tables.len() {
+        let mut index = 0;
+        while index < 256 {
+            let prior = tables[table - 1][index];
+            tables[table][index] = (prior >> 8) ^ tables[0][(prior & 0xff) as usize];
+            index += 1;
+        }
+        table += 1;
+    }
+    tables
+};
+
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    let (blocks, tail) = bytes.as_chunks::<8>();
+    for &[a, b, c, d, e, f, g, h] in blocks {
+        let [a, b, c, d] = (crc ^ u32::from_le_bytes([a, b, c, d])).to_le_bytes();
+        crc = CRC32_TABLES[7][usize::from(a)]
+            ^ CRC32_TABLES[6][usize::from(b)]
+            ^ CRC32_TABLES[5][usize::from(c)]
+            ^ CRC32_TABLES[4][usize::from(d)]
+            ^ CRC32_TABLES[3][usize::from(e)]
+            ^ CRC32_TABLES[2][usize::from(f)]
+            ^ CRC32_TABLES[1][usize::from(g)]
+            ^ CRC32_TABLES[0][usize::from(h)];
+    }
+    for &byte in tail {
+        crc = (crc >> 8) ^ CRC32_TABLES[0][usize::from(crc as u8 ^ byte)];
+    }
+    crc
 }
 
 /// Decode a name after applying any Unicode Path extra fields and before trimming leading slashes.
@@ -1276,28 +1321,39 @@ fn decode_zip_name(raw: &[u8], utf8: bool) -> String {
 }
 
 /// Unicode Comment checks the currently decoded comment, including lossy UTF-8 and CP437.
-fn decoded_name_crc32(raw: &[u8], utf8: bool) -> u32 {
+fn decoded_comment_crc32(raw: &[u8], utf8: bool) -> u32 {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*2";
+        collections: "-";
         scope: "CRC over the decoded bytes of one central record comment";
         loss: "none; invalid UTF-8 maps to replacement characters as in the reader";
-        fallback: "stream UTF-8 chunks or individual CP437 characters without allocating";
+        fallback: "stream lossy UTF-8 chunks or bounded CP437 transcodes without allocating";
         package_loss: "independent";
     }
 
+    let mut crc = !0u32;
     if utf8 {
-        crc32(raw.utf8_chunks().flat_map(|chunk| {
-            let replacement = if chunk.invalid().is_empty() { "" } else { "�" };
-            chunk.valid().bytes().chain(replacement.bytes())
-        }))
+        for chunk in raw.utf8_chunks() {
+            crc = crc32_update(crc, chunk.valid().as_bytes());
+            if !chunk.invalid().is_empty() {
+                crc = crc32_update(crc, "�".as_bytes());
+            }
+        }
+    } else if raw.is_ascii() {
+        crc = crc32_update(crc, raw);
     } else {
-        crc32(raw.iter().copied().flat_map(|b| {
-            let mut encoded = [0; 4];
-            let len = cp437_char(b).encode_utf8(&mut encoded).len();
-            encoded.into_iter().take(len)
-        }))
+        // Every CP437 character encodes to at most three UTF-8 bytes.
+        const CHUNK: usize = 256;
+        let mut decoded = [0; 3 * CHUNK];
+        for chunk in raw.chunks(CHUNK) {
+            let mut len = 0;
+            for &byte in chunk {
+                len += cp437_char(byte).encode_utf8(&mut decoded[len..]).len();
+            }
+            crc = crc32_update(crc, &decoded[..len]);
+        }
     }
+    !crc
 }
 
 fn cp437_char(b: u8) -> char {
@@ -1351,25 +1407,28 @@ fn reader_accepts_central_record<'a>(record: &CentralRecord<'a>, directory_start
     let mut comment_crc = None;
     let mut offset = 0usize;
     'extras: while offset < extra.len() {
-        let tag = u16_at(extra, offset)?;
-        let len = u16_at(extra, offset + 2)?;
-        offset = offset.checked_add(4)?;
-        let end = offset.checked_add(usize::from(len))?;
-        let field = extra.get(offset..end)?;
+        // Extra-parser I/O errors end the extra walk. The enclosing record was
+        // already read in full, and any earlier metadata replacements remain valid.
+        let (Some(tag), Some(len)) = (u16_at(extra, offset), u16_at(extra, offset + 2)) else { break };
+        offset += 4;
+        let end = offset + usize::from(len);
         match tag {
             0x0001 => {
                 // ZIP64 consumes each sentinel field, or all three for len >= 24.
-                let mut at = 0usize;
+                let mut at = offset;
                 for value in [&mut uncompressed, &mut compressed, &mut local] {
                     if len >= 24 || *value == u64::from(u32::MAX) {
-                        // The reader ignores extra-parser I/O errors, retaining
-                        // any ZIP64 values read before the short read.
-                        let Some(next) = u64_at(extra, offset.checked_add(at)?) else { break 'extras };
+                        let Some(next) = u64_at(extra, at) else { break 'extras };
                         *value = next;
-                        at = at.checked_add(8)?;
+                        at += 8;
                     }
                 }
-                field.get(at..)?;
+                if at > end {
+                    return None;
+                }
+                if end > extra.len() {
+                    break;
+                }
             }
             0x000a => match zip::extra_fields::Ntfs::try_from_reader(&mut Cursor::new(extra.get(offset..)?), len) {
                 Ok(_) => {}
@@ -1377,45 +1436,51 @@ fn reader_accepts_central_record<'a>(record: &CentralRecord<'a>, directory_start
                 Err(_) => return None,
             },
             0x9901 => {
-                if len != 7 || u16_at(field, 2)? != 0x4541 || !matches!(u16_at(field, 0)?, 1 | 2) || !matches!(*field.get(4)?, 1..=3) {
+                if len != 7 {
+                    return None;
+                }
+                let Some(field) = extra.get(offset..end) else { break };
+                if u16_at(field, 2)? != 0x4541 || !matches!(u16_at(field, 0)?, 1 | 2) || !matches!(*field.get(4)?, 1..=3) {
                     return None;
                 }
                 aes = true;
                 method = u16_at(field, 5)?;
             }
-            0x5455 => match zip::extra_fields::ExtendedTimestamp::try_from_reader(&mut Cursor::new(extra.get(offset..)?), len) {
-                Ok(_) => {}
-                Err(zip::result::ZipError::Io(_)) => break,
-                Err(_) => return None,
-            },
-            0x6375 => {
-                // Unicode Comment checks the current decoded comment, unlike Path,
-                // which checks raw name bytes in decode_zip_name.
-                // Its version and CRC are read before the length is validated;
-                // a short read ends extra parsing without rejecting the record.
-                if extra.get(offset..offset.checked_add(5)?).is_none() {
-                    break;
+            0x5455 => {
+                let mut reader = Cursor::new(extra.get(offset..)?);
+                match zip::extra_fields::ExtendedTimestamp::try_from_reader(&mut reader, len) {
+                    Ok(_) => offset += usize::try_from(reader.position()).ok()?,
+                    Err(zip::result::ZipError::Io(_)) => break,
+                    Err(_) => return None,
                 }
-                if u32_at(field, 1)? != *comment_crc.get_or_insert_with(|| decoded_name_crc32(comment, comment_utf8)) {
+                continue;
+            }
+            0x6375 | 0x7075 => {
+                // The reader consumes the version and CRC before checking length, then
+                // reads the whole replacement before checking the CRC or the UTF-8.
+                let Some(crc) = u32_at(extra, offset + 1) else { break };
+                if len < 5 {
                     return None;
                 }
-                let replacement = field.get(5..)?;
-                std::str::from_utf8(replacement).ok()?;
-                comment_crc = Some(name_crc32(replacement));
-            }
-            0x7075 => {
-                // Unlike Unicode Comment, Unicode Path checks the current raw name bytes.
-                // The version byte is unvalidated, matching the archive reader.
-                if extra.get(offset..offset.checked_add(5)?).is_none() {
-                    break;
+                let Some(replacement) = extra.get(offset + 5..end) else { break };
+                if tag == 0x6375 {
+                    // Unicode Comment checks the decoded comment, including prior replacements.
+                    if crc != *comment_crc.get_or_insert_with(|| decoded_comment_crc32(comment, comment_utf8)) {
+                        return None;
+                    }
+                    std::str::from_utf8(replacement).ok()?;
+                    comment_crc = Some(name_crc32(replacement));
+                } else {
+                    // Unicode Path checks the current raw name bytes.
+                    if crc != name_crc32(name) {
+                        return None;
+                    }
+                    std::str::from_utf8(replacement).ok()?;
+                    name = replacement;
+                    name_utf8 = true;
                 }
-                if u32_at(field, 1)? != name_crc32(name) {
-                    return None;
-                }
-                name = field.get(5..)?;
-                std::str::from_utf8(name).ok()?;
-                name_utf8 = true;
             }
+            _ if end > extra.len() => break,
             _ => {}
         }
         offset = end;
@@ -2069,56 +2134,82 @@ fn manifest_key(name: &str) -> (&str, usize) {
     (trimmed, name.len() - trimmed.len())
 }
 
-/// Reserve entry and byte budget for the selected manifest twins before opening other bodies.
-fn schedule_collided_manifests(
-    zip: &zip::ZipArchive<Cursor<&[u8]>>,
-    manifests: &HashMap<usize, Option<usize>>,
-    read_schedule: &mut Vec<usize>,
-    acc: &mut Acc,
-) {
+struct ManifestCounts {
+    by_index: HashMap<usize, usize>,
+    complete: bool,
+}
+
+fn note_entry_limit(reader_entries: usize, limit: usize, suffix_manifests: usize, displaced: usize, acc: &mut Acc) {
+    if suffix_manifests == 0 {
+        acc.note(format!("the archive declares {reader_entries} entries; only the first {limit} were examined"));
+    } else {
+        acc.note(format!(
+            "the reader retained {reader_entries} distinct entries. The {limit}-entry body budget selected manifest bodies beyond the reader prefix ({suffix_manifests} total) and displaced other prefix entries ({displaced} total)"
+        ));
+    }
+    acc.set_incomplete();
+}
+
+/// Give proven singletons priority for entry slots and decompression. Keep withheld prefix
+/// identities as blank entries, with no body slot, and report withheld suffix keys by name.
+fn schedule_collided_manifests(zip: &zip::ZipArchive<Cursor<&[u8]>>, manifests: &ManifestCounts, read_schedule: &mut Vec<usize>, acc: &mut Acc) {
     observation_contract! {
         rules: "-";
-        collections: "type.HashMap*1,type.Vec*2";
-        scope: "reserve admitted manifest slots in the existing bounded body schedule";
-        loss: "exact repeats or uncountable manifest identities";
-        fallback: "record unavailable manifest bodies before unrelated coverage notes can use the note budget";
+        collections: "field.by_index*4,type.Vec*2";
+        scope: "prioritize proven singleton manifests in the bounded body schedule";
+        loss: "body entry cap or repeated or uncountable manifest identities";
+        fallback: "report withheld and omitted bodies and account for changes to prefix coverage";
         package_loss: "independent";
     }
 
-    emit_blanked_exact_case_notes(
-        manifests
-            .iter()
-            .filter(|(_, count)| count.is_some_and(|n| n > 1))
-            .filter_map(|(&index, _)| zip.name_for_index(index).map(str::to_string))
-            .collect(),
-        acc,
-    );
-    if manifests.values().any(Option::is_none) {
-        acc.note("case-colliding [Content_Types].xml records could not be counted; their bodies were not examined".to_string());
-    }
     let limit = read_schedule.len();
-    let first_unadmitted = (0..limit).filter(|index| manifests.get(index).is_none()).nth(limit - manifests.len()).unwrap_or(limit);
-    read_schedule.retain(|index| *index < first_unadmitted && manifests.get(index).is_none());
-    let mut manifest_order: Vec<_> = manifests.keys().copied().collect();
-    manifest_order.sort_unstable_by_key(|&i| manifest_key(zip.name_for_index(i).unwrap_or_default()));
-    read_schedule.splice(..0, manifest_order);
+    let mut unique: Vec<_> = manifests.by_index.iter().filter(|&(_, &count)| manifests.complete && count == 1).map(|(&i, _)| i).collect();
+    let omitted = unique.len().saturating_sub(limit);
+    let raw_name = |i| zip.name_for_index(i).unwrap_or_default();
+    if omitted > 0 {
+        // Give the two conventional unprefixed spellings priority when all the unique
+        // bodies cannot fit. Admit other spellings by the usual deterministic key.
+        unique.sort_unstable_by_key(|&i| {
+            let name = raw_name(i);
+            (!matches!(name, "[Content_Types].xml" | "[content_types].xml"), manifest_key(name))
+        });
+        unique.truncate(limit);
+    }
+    unique.sort_unstable_by_key(|&i| manifest_key(raw_name(i)));
+
+    let non_manifests = |index: &usize| !manifests.by_index.contains_key(index);
+    let first_displaced = (0..limit).filter(non_manifests).nth(limit - unique.len()).unwrap_or(limit);
+    if zip.len() > limit {
+        let suffix = unique.iter().filter(|&&i| i >= limit).count();
+        let displaced = (first_displaced..limit).filter(non_manifests).count();
+        note_entry_limit(zip.len(), limit, suffix, displaced, acc);
+    }
+    if omitted > 0 {
+        acc.note(format!("the {limit}-entry body budget omitted unique case-colliding [Content_Types].xml bodies ({omitted} total)"));
+        acc.set_incomplete();
+    }
+    emit_blanked_exact_case_notes(manifests.by_index.iter().filter(|&(_, &count)| count > 1).map(|(&i, _)| raw_name(i).to_string()).collect(), acc);
+    if !manifests.complete {
+        acc.note("case-colliding [Content_Types].xml records could not be counted; their bodies were not examined".to_string());
+        acc.set_incomplete();
+    }
+    read_schedule.retain(|index| match manifests.by_index.get(index) {
+        Some(&count) => !manifests.complete || count != 1,
+        None => *index < first_displaced,
+    });
+    read_schedule.splice(..0, unique);
 }
 
-/// Reserve a deterministic set of manifest twins within the body cap, then count their exact
-/// decoded spellings. All reader keys participate in collision discovery, including when the
-/// package's reader prefix would otherwise admit different manifests after a reorder.
-fn collided_manifest_counts(
-    bytes: &[u8],
-    dir: &CentralDirectory<'_>,
-    zip: &zip::ZipArchive<Cursor<&[u8]>>,
-    limit: usize,
-) -> Option<HashMap<usize, Option<usize>>> {
+/// Discover every manifest spelling in the reader's table and count its exact decoded key
+/// before considering the body budget. A stopped count can prove repeats but cannot prove
+/// that any key occurs exactly once.
+fn collided_manifest_counts(bytes: &[u8], dir: &CentralDirectory<'_>, zip: &zip::ZipArchive<Cursor<&[u8]>>) -> Option<ManifestCounts> {
     observation_contract! {
         rules: "-";
-        collections: "field.decoded_names*1,type.BTreeMap*1,type.HashMap*1";
-        scope: "deterministic admission and exact raw-record multiplicity of case-colliding manifest keys";
-        loss: "body entry cap or uncountable central record";
-        fallback: "retain counters for admitted manifest keys; an incomplete count withholds their bodies";
+        collections: "field.decoded_names*1,type.BTreeMap*1";
+        scope: "exact raw-record multiplicity of every case-colliding manifest key";
+        loss: "an uncountable central record or a reader key unaccounted for";
+        fallback: "an incomplete count withholds all bodies and retains proven repeat notes";
         package_loss: "independent";
     }
 
@@ -2132,9 +2223,6 @@ fn collided_manifest_counts(
         }
         collided |= *first.get_or_insert(key.0) != key.0;
         selected.insert(name, (index, 0));
-        if selected.len() > limit {
-            selected.pop_last();
-        }
     }
     if !collided {
         return None;
@@ -2144,8 +2232,8 @@ fn collided_manifest_counts(
             *count += 1;
         }
     }
-    let complete = count_suffix_manifests(bytes, dir, &mut selected).is_some();
-    Some(selected.into_values().map(|(index, count)| (index, (complete && count != 0).then_some(count))).collect())
+    let complete = count_suffix_manifests(bytes, dir, &mut selected).is_some() && selected.values().all(|&(_, count)| count > 0);
+    Some(ManifestCounts { by_index: selected.into_values().collect(), complete })
 }
 
 /// Walk the selected footer's remaining records without allocating or inserting a key. After
@@ -2686,24 +2774,21 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
 /// declarations without copying `Default` values per package entry. When any twin is unavailable
 /// or incomplete, or entry discovery is incomplete, no agreement is established.
 /// Duplicates found in each complete, stable twin are retained as soon as that twin finishes parsing.
-/// `content_types.incomplete` always remains `true` so manifest-dependent absence stays unestablished.
-fn load_collided_content_types(
-    entries: &[Entry],
-    diagnostic_entry_order: &[usize],
-    content_types: &mut ContentTypes,
-    entries_complete: bool,
-    acc: &mut Acc,
-) {
+/// The caller supplies ordinary prefix types only when withheld suffix repeats are the
+/// sole source of case collision. In that path discovery is incomplete, so this scan
+/// contributes duplicate evidence without merging effective types.
+fn load_collided_content_types(entries: &[Entry], content_types: &mut ContentTypes, entries_complete: bool, acc: &mut Acc) {
     observation_contract! {
         rules: "-";
-        collections: "field.dup_defaults*2,field.dup_overrides*2,field.entries*1,field.incomplete*1,parser.parse_content_types*1,type.Vec*2";
+        collections: "field.dup_defaults*2,field.dup_overrides*2,field.entries*1,field.incomplete*1,parser.parse_content_types*1,type.Vec*3";
         scope: "source-local duplicate evidence and unanimous types across bounded competing manifests";
         loss: "unavailable, malformed, or budgeted manifest twin; truncated or incomplete entry discovery";
-        fallback: "retain duplicates from complete twins and only unanimous effective types; leave content_types.incomplete true so manifest-dependent absence stays unestablished";
+        fallback: "retain duplicates from complete twins and merge effective types only on complete discovery and unanimous declarations";
         package_loss: "independent";
     }
 
-    let manifests = diagnostic_entry_order.iter().map(|&i| &entries[i]).filter(|e| !e.is_dir && e.name.eq_ignore_ascii_case("[Content_Types].xml"));
+    let mut manifests: Vec<_> = entries.iter().filter(|e| !e.is_dir && e.name.eq_ignore_ascii_case("[Content_Types].xml")).collect();
+    manifests.sort_unstable_by_key(|e| (e.name.as_str(), e.leading_slashes));
     let mut can_merge = entries_complete;
     let mut parsed: Vec<ContentTypes> = Vec::new();
     let mut remaining_cap = acc.limits.entries;

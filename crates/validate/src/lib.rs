@@ -213,7 +213,7 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
         return acc.finish();
     };
     check_doctypes(&pkg, &mut acc);
-    if package::is_case_collided_folded(&pkg, "[content_types].xml") {
+    if pkg.manifest_twins {
         // Completed manifest evidence is independent of the document's profile and owner root.
         report_content_type_duplicates(&pkg, true, &mut acc);
     }
@@ -696,7 +696,9 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
     }
     acc.ran("CT-DUP-MAIN");
     check_dup_main(pkg, acc);
-    report_content_type_duplicates(pkg, false, acc);
+    if !pkg.manifest_twins {
+        report_content_type_duplicates(pkg, false, acc);
+    }
 }
 
 fn report_content_type_duplicates(pkg: &Package, collided: bool, acc: &mut Acc) {

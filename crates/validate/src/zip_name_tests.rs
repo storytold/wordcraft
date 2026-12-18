@@ -52,3 +52,15 @@ fn directory_count_residual_is_signed_and_ignores_truncation() {
     assert_eq!(directory_residual(7, 4, 2, true), None);
     assert_eq!(directory_residual(5, 4, 2, true), None);
 }
+
+#[test]
+fn unicode_comment_crc_matches_the_decoded_reader_bytes() {
+    let raw: Vec<u8> = (0..=255).cycle().take(777).collect();
+    for utf8 in [false, true] {
+        let decoded = decode_zip_name(&raw, utf8);
+        assert_eq!(decoded_comment_crc32(&raw, utf8), raw_zip::crc32(decoded.as_bytes()));
+    }
+    for end in [0, 1, 7, 8, 9, 255, 256, 257, raw.len()] {
+        assert_eq!(name_crc32(&raw[..end]), raw_zip::crc32(&raw[..end]));
+    }
+}
