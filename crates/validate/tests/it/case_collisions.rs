@@ -49,6 +49,26 @@ fn assert_all_permutations_invariant(reports: &[Report], label: &str) {
     }
 }
 
+#[test]
+fn suffix_manifest_displacement_keeps_prefix_relationships_in_both_orders() {
+    // Exercise the production entry cap with synthetic ZIP records.
+    const PREFIX_LEN: usize = 20_000;
+    const RELS: &str = "word/_rels/document.xml.rels";
+    let mut records = vec![Record::new(RELS, 0, b"<Relationships><Relationship Id='rId1'")];
+    records.extend((0..PREFIX_LEN - 1).map(|i| Record::new(format!("word/f{i:05}.xml"), 0, b"<a/>")));
+    let types = br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#;
+    records.extend([Record::new("[Content_Types].xml", 0, types), Record::new("[content_types].xml", 0, types)]);
+
+    let first = validate_bytes(&raw_zip::build(&records));
+    records[..PREFIX_LEN].rotate_left(1);
+    let last = validate_bytes(&raw_zip::build(&records));
+
+    assert_eq!(first, last, "full report depends on the position of the relationships part in the same prefix");
+    for report in [&first, &last] {
+        assert!(report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some(RELS)));
+    }
+}
+
 /// Build a stored ZIP keeping local headers, offsets, and payloads fixed in `records` order while
 /// emitting central-directory headers in `cd_order`.
 fn build_with_cd_order(records: &[Record], cd_order: &[usize]) -> Vec<u8> {

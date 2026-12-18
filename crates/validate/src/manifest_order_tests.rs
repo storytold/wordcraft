@@ -118,7 +118,7 @@ fn assert_manifest_orbit(label: &str, orbit: &ManifestOrbit, manifests: &[Manife
     let expected_notes: Vec<_> = identities.iter().filter(|(_, bodies)| bodies.len() > 1).map(|(name, _)| withheld_note(name)).collect();
     let mut expected_inputs: Vec<_> =
         identities.iter().filter(|(_, bodies)| bodies.len() == 1).map(|(&name, bodies)| (name, bodies[0].as_str())).collect();
-    expected_inputs.sort_by_key(|(name, _)| manifest_key(name));
+    expected_inputs.sort_by_key(|(name, _)| reader_name_key(name));
     let expected_findings: Vec<_> = [
         (crate::CT_DUP_DEFAULT, DEFAULT_DAT, "[Content_Types].xml declares two Default entries for extension dat"),
         (crate::CT_DUP_OVERRIDE, OVERRIDE_DAT, "[Content_Types].xml declares two Override entries for part word/q.dat"),

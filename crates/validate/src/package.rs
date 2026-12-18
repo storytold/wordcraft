@@ -2154,7 +2154,7 @@ fn reader_prefix_counts<'a>(dir: Option<&'a CentralDirectory<'_>>) -> HashMap<&'
     counts
 }
 
-fn manifest_key(name: &str) -> (&str, usize) {
+fn reader_name_key(name: &str) -> (&str, usize) {
     let trimmed = name.trim_start_matches('/');
     (trimmed, name.len() - trimmed.len())
 }
@@ -2205,7 +2205,7 @@ fn schedule_collided_manifests(zip: &zip::ZipArchive<Cursor<&[u8]>>, manifests: 
     let limit = read_schedule.len();
     let raw_name = |i| zip.name_for_index(i).unwrap_or_default();
     let mut unique: Vec<_> =
-        manifests.by_index.iter().filter(|&(_, &count)| manifests.complete && count == 1).map(|(&i, _)| (manifest_key(raw_name(i)), i)).collect();
+        manifests.by_index.iter().filter(|&(_, &count)| manifests.complete && count == 1).map(|(&i, _)| (reader_name_key(raw_name(i)), i)).collect();
     let omitted = unique.len().saturating_sub(limit);
     let mut omitted_prefix_manifests = 0;
     if omitted > 0 {
@@ -2219,11 +2219,17 @@ fn schedule_collided_manifests(zip: &zip::ZipArchive<Cursor<&[u8]>>, manifests: 
     }
     unique.sort_unstable_by_key(|&(key, _)| key);
 
-    let non_manifests = |index: &usize| !manifests.by_index.contains_key(index);
-    let first_displaced = (0..limit).filter(non_manifests).nth(limit - unique.len()).unwrap_or(limit);
+    let mut prefix_slots = limit - unique.len();
+    let prefix_bodies = read_schedule.iter().filter(|index| !manifests.by_index.contains_key(index)).count();
+    let displaced_prefix_bodies = prefix_bodies.saturating_sub(prefix_slots);
+    if displaced_prefix_bodies > 0 {
+        // Apply the cutoff in diagnostic name order, breaking even non-colliding slash
+        // alias ties by slash count so the cutoff cannot depend on the archive order.
+        read_schedule.sort_unstable_by_key(|&i| reader_name_key(raw_name(i)));
+    }
     if zip.len() > limit {
         let suffix = unique.iter().filter(|&&(_, i)| i >= limit).count();
-        let displaced = (first_displaced..limit).filter(non_manifests).count() + omitted_prefix_manifests;
+        let displaced = displaced_prefix_bodies + omitted_prefix_manifests;
         note_entry_limit(zip.len(), limit, suffix, displaced, acc);
     }
     if omitted > 0 {
@@ -2237,7 +2243,11 @@ fn schedule_collided_manifests(zip: &zip::ZipArchive<Cursor<&[u8]>>, manifests: 
     }
     read_schedule.retain(|index| match manifests.body_is_unique(*index) {
         Some(unique) => !unique,
-        None => *index < first_displaced,
+        None => {
+            let keep = prefix_slots > 0;
+            prefix_slots = prefix_slots.saturating_sub(1);
+            keep
+        }
     });
     read_schedule.splice(..0, unique.into_iter().map(|(_, index)| index));
 }
@@ -2259,7 +2269,7 @@ fn collided_manifest_counts(bytes: &[u8], dir: &CentralDirectory<'_>, zip: &zip:
     let mut first = None;
     let mut collided = false;
     for (index, name) in zip.file_names().enumerate() {
-        let key = manifest_key(name);
+        let key = reader_name_key(name);
         if !key.0.eq_ignore_ascii_case("[Content_Types].xml") {
             continue;
         }

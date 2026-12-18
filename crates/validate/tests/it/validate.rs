@@ -1155,6 +1155,22 @@ fn xml_malformed_unreferenced_is_a_warning_and_verdict_stays_pass() {
 }
 
 #[test]
+fn per_rule_overflow_emits_one_coverage_note() {
+    use crate::raw_zip::{self, Record};
+
+    const FINDING_CAP: usize = 5_000;
+    // Synthetic package with enough malformed parts to also exceed the coverage-note budget.
+    let types = content_types_xml(&[("xml", "application/xml")], &[]);
+    let mut records = vec![Record::new("[Content_Types].xml", 0, types)];
+    records.extend((0..16_000).map(|i| Record::new(format!("word/p{i:05}.xml"), 0, b"<")));
+
+    let report = validate_bytes(&raw_zip::build(&records));
+    assert_eq!(report.findings.iter().filter(|f| f.rule == "XML-MALFORMED").count(), FINDING_CAP);
+    let overflow = format!("more than {FINDING_CAP} XML-MALFORMED findings were found; further ones were not recorded");
+    assert_eq!(report.coverage_notes.iter().filter(|note| **note == overflow).count(), 1);
+}
+
+#[test]
 fn xml_undeclared_prefix() {
     let mut d = Doc::minimal();
     d.set_document_raw(&format!(r#"<?xml version="1.0"?><w:document {}><w:body><foo:bar/></w:body></w:document>"#, ns(true, false)));
