@@ -17,7 +17,7 @@ use wordcraft_doc::resolve::{ResolvedChar, ResolvedPara};
 use wordcraft_doc::table::Table;
 use wordcraft_doc::{Block, Document, Paragraph, PartKind, Path, Pos, StoryRef};
 use wordcraft_layout::NumeralMode;
-use wordcraft_layout::para::{SymbolRun, bidi_levels, context_digit_dirs, draws_something, is_mark, shaping_pieces};
+use wordcraft_layout::para::{SymbolRun, bidi_levels, context_digit_dirs, draws_something, drop_cap_format, is_mark, shaping_pieces};
 
 /// Most issues reported (a hostile document can't make the report huge).
 const MAX_ISSUES: usize = 500;
@@ -299,16 +299,25 @@ impl Checker<'_> {
     /// ([`drawn_large`]); `None` when it draws nothing. Layout shapes the run in pieces
     /// (`para::shaping_pieces`: between tabs, breaks and objects), each on its own: a piece's
     /// characters are complex script only beside complex-script text in that piece, and
-    /// Numeral › Context looks for a digit's neighbours within it. Each character is taken as
+    /// Numeral › Context looks for a digit's neighbours within it; a drop cap letter is a piece of
+    /// its own, drawn in `para::drop_cap_format`. Each character is taken as
     /// layout shows it (`Builder::segment_keys`): a symbol font's characters as their symbols,
     /// digits as the numeral setting shows them. `rp` is the paragraph's formatting and `levels`
     /// its text's bidi levels (empty unless the digits follow their context).
     fn drawn_large_run(&self, p: &Paragraph, rp: &ResolvedPara, levels: &[u8], rc: &ResolvedChar, range: std::ops::Range<usize>) -> Option<bool> {
         let numeral = self.numeral;
-        let sym = SymbolRun::of_run(self.doc, rc);
         let (mut drawn, mut large) = (false, true);
-        for piece in shaping_pieces(p, rp, range) {
+        for (piece, drop_cap) in shaping_pieces(p, rp, range) {
             let Some(text) = p.text.get(piece.clone()) else { continue };
+            // A drop cap letter is drawn in a format of its own: larger, maybe in another font.
+            let big;
+            let rc = if drop_cap {
+                big = drop_cap_format(rc, rp);
+                &big
+            } else {
+                rc
+            };
+            let sym = SymbolRun::of_run(self.doc, rc);
             let context = if levels.is_empty() { Vec::new() } else { context_digit_dirs(text, levels, piece.start) };
             let shown = |i: usize, c: char| numeral.map(sym.map_or(c, |s| s.show(c)), context.get(i).copied().unwrap_or(false));
             if text.char_indices().any(|(i, c)| draws_something(shown(i, c))) {
@@ -883,6 +892,28 @@ mod tests {
         hidden.chr.hidden = Some(true);
         let faint = CharProps { color: Some(TextColor::Rgb(Rgb(0xDD, 0xDD, 0xDD))), ..Default::default() };
         assert!(!reported(hidden, "Some text", faint), "hidden by the table style");
+    }
+
+    /// A drop cap letter is drawn as tall as the lines it drops through, at the size layout
+    /// gives it: three lines of 10 pt text make it large text, so grey on its own run it needs
+    /// 3:1, while the same letter without the drop cap is 10 pt and needs 4.5:1.
+    #[test]
+    fn contrast_judges_a_drop_cap_at_the_size_it_is_drawn() {
+        let mut d = Document::from_text("Intro");
+        d.core.title = "T".into();
+        for drop in [Some(3), None] {
+            let mut p = Paragraph::with_text("Abc", CharProps { size: Some(10.0), ..Default::default() });
+            p.props.drop_cap = drop;
+            d.body.push(para_block(p));
+            let i = d.body.len() - 1;
+            d.format_range(&wordcraft_doc::Pos::body(i, 0), &wordcraft_doc::Pos::body(i, 1), &|c| {
+                c.color = Some(TextColor::Rgb(Rgb(0x88, 0x88, 0x88)))
+            })
+            .unwrap();
+        }
+        let mut w: Vec<u64> = super::check(&d).iter().filter(|i| i["rule"] == "contrast").filter_map(|i| i["where"][0].as_u64()).collect();
+        w.sort_unstable();
+        assert_eq!(w, [2]);
     }
     const PROSE: &str = "The class will read the chapter before the first meeting and bring one question for discussion.";
 

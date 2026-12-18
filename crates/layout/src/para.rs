@@ -50,7 +50,7 @@ pub use model::{
 pub(crate) use paragraph::glue_objects;
 #[cfg(test)]
 pub(crate) use paragraph::word_widths;
-pub use paragraph::{layout_para, shaping_pieces};
+pub use paragraph::{drop_cap_format, layout_para, shaping_pieces};
 pub use proof::{ProofRun, is_list_item, paragraph_issues, proof_runs, proof_text};
 
 /// The East Asian family requested by layout for this run, before installed-font substitution.

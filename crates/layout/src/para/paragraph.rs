@@ -102,25 +102,44 @@ fn is_special(c: char) -> bool {
 }
 
 /// The pieces of `p`'s text the visible run `range` is shaped in, as [`Shaped::visible_run`]
-/// cuts it: a drop cap letter apart, then the text between tabs, breaks and objects. `rp` is the
-/// paragraph's resolved formatting, its table style's included. Each piece is shaped on its own,
-/// so which of its characters are complex script, and which digits Numeral › Context shows as
-/// Hindi, is decided within the piece (the accessibility checker's large text).
-pub fn shaping_pieces(p: &Paragraph, rp: &ResolvedPara, range: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+/// cuts it: a drop cap letter apart (`true`: drawn in [`drop_cap_format`]), then the text
+/// between tabs, breaks and objects. `rp` is the paragraph's resolved formatting, its table
+/// style's included. Each piece is shaped on its own, so which of its characters are complex
+/// script, and which digits Numeral › Context shows as Hindi, is decided within the piece (the
+/// accessibility checker's large text).
+pub fn shaping_pieces(p: &Paragraph, rp: &ResolvedPara, range: std::ops::Range<usize>) -> Vec<(std::ops::Range<usize>, bool)> {
     let Some(text) = p.text.get(range.clone()) else { return Vec::new() };
     let mut seg = drop_cap_char(p, rp).filter(|c| range.start == 0 && text.starts_with(*c)).map_or(0, char::len_utf8);
     let mut pieces = Vec::new();
-    pieces.push(range.start..range.start + seg);
+    pieces.push((range.start..range.start + seg, true));
     for (i, c) in text.char_indices() {
         if i < seg || !is_special(c) {
             continue;
         }
-        pieces.push(range.start + seg..range.start + i);
+        pieces.push((range.start + seg..range.start + i, false));
         seg = i + c.len_utf8();
     }
-    pieces.push(range.start + seg..range.end);
-    pieces.retain(|r| !r.is_empty());
+    pieces.push((range.start + seg..range.end, false));
+    pieces.retain(|(r, _)| !r.is_empty());
     pieces
+}
+
+/// The formatting a drop cap letter of a run formatted `rc` is drawn in, in a paragraph
+/// formatted `rp`: as tall as the lines it drops through, in the drop cap's font when it has one.
+pub fn drop_cap_format(rc: &ResolvedChar, rp: &ResolvedPara) -> ResolvedChar {
+    let line_h = (rc.size * 1.2).max(1.0);
+    let lines = rp.drop_cap as f32;
+    // Capital height is ~0.7 em: the letter's cap spans from line 1's caps to line N's baseline.
+    let mut big = rc.clone();
+    // `clamp` would panic here when the text itself is larger than 1000 pt.
+    big.size = (((lines - 1.0) * line_h + rc.size * 0.7) / 0.7).min(1000.0).max(rc.size);
+    if let Some(f) = &rp.drop_cap_font {
+        big.font = f.clone();
+        big.font_cs = f.clone();
+        big.font_ea = Some(f.clone());
+        big.font_ea_theme = None;
+    }
+    big
 }
 
 /// The paragraph's formatting: its style's, the table's and the list level's indents.
@@ -333,18 +352,7 @@ impl<'a> Shaped<'a> {
         let rp = cx.rp;
         let Some(c) = cx.drop_first.filter(|_| start == 0) else { return 0 };
         let Some(first) = text.get(..c.len_utf8()) else { return 0 };
-        let line_h = (rc.size * 1.2).max(1.0);
-        let lines = rp.drop_cap as f32;
-        // Capital height is ~0.7 em: the letter's cap spans from line 1's caps to line N's baseline.
-        let mut big = (**rc).clone();
-        // `clamp` would panic here when the text itself is larger than 1000 pt.
-        big.size = (((lines - 1.0) * line_h + rc.size * 0.7) / 0.7).min(1000.0).max(rc.size);
-        if let Some(f) = &rp.drop_cap_font {
-            big.font = f.clone();
-            big.font_cs = f.clone();
-            big.font_ea = Some(f.clone());
-            big.font_ea_theme = None;
-        }
+        let big = drop_cap_format(rc, rp);
         let before = self.b.clusters.len();
         self.b.shape(first, 0, &Arc::new(big), None);
         let w: f32 = self.b.clusters.get(before..).map(|c| c.iter().map(|c| c.adv).sum()).unwrap_or(0.0);
