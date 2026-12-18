@@ -497,8 +497,9 @@ fn lin_arg(a: &[MNode], s: &mut String, depth: usize) {
     let script = |n: &MNode| matches!(n, MNode::Script { kind, .. } if *kind != ScriptKind::Pre);
     for (i, n) in a.iter().enumerate() {
         // A number base or numerator right after a digit, `.` or `,` would continue the number before
-        // it (`2` then `3²` as `23^2` reads back as `23²`), so a space keeps them apart.
-        if (script(n) || matches!(n, MNode::Frac { .. }))
+        // it (`2` then `3²` as `23^2` reads back as `23²`, `2` then `3̂` as `23̂`), so a space keeps
+        // them apart.
+        if (script(n) || matches!(n, MNode::Frac { .. } | MNode::Lim { .. } | MNode::Acc { .. }))
             && s.chars().next_back().is_some_and(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
             && first_lin_char(n).is_some_and(|c| c.is_ascii_digit() || c == '.')
         {
@@ -539,7 +540,7 @@ fn first_lin_char(n: &MNode) -> Option<char> {
         MNode::Run(r) => r.text.chars().next(),
         MNode::Func { name, .. } => name.first().and_then(first_lin_char),
         MNode::Script { kind, base, .. } if *kind != ScriptKind::Pre => base.first().and_then(first_lin_char),
-        MNode::Lim { e, .. } => e.first().and_then(first_lin_char),
+        MNode::Lim { e, .. } | MNode::Acc { e, .. } => e.first().and_then(first_lin_char),
         MNode::Frac { num, .. } => num.first().and_then(first_lin_char),
         _ => None,
     }
@@ -578,7 +579,10 @@ fn lin_script(a: &[MNode], s: &mut String, depth: usize) {
         && r.text.chars().nth(1).is_some()
     {
         let upright_name = r.sty == Some(MSty::Plain) && crate::math_linear::FUNCTION_NAMES.contains(&r.text.as_str());
-        let number = r.text.starts_with(|c: char| c.is_ascii_digit()) && r.text.chars().all(|c| c.is_alphanumeric() || c == '.');
+        // A point continues a number only before a digit: `2.` and `2..3` keep their brackets.
+        let cs: Vec<char> = r.text.chars().collect();
+        let number = cs.first().is_some_and(char::is_ascii_digit)
+            && cs.iter().enumerate().all(|(k, c)| c.is_alphanumeric() || (*c == '.' && cs.get(k + 1).is_some_and(char::is_ascii_digit)));
         let word = r.text.starts_with(char::is_alphabetic) && r.text.chars().all(char::is_alphanumeric);
         let upright_other = r.sty == Some(MSty::Plain) && !upright_name;
         if upright_other || (!number && !word) {
