@@ -386,14 +386,16 @@ pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
 /// `style`): complex-script characters (Arabic, Hebrew, Indic, Thai, Lao, every character of an
 /// `rtl`/`cs` run) in the complex-script size and bold; superscript and subscript at their smaller
 /// size; lowercase letters in Small Caps at a further 80%. A mark goes with the character it is
-/// typed after. A run mixing these is judged by its smallest text, which is what is hardest to read.
+/// typed after, by layout's rule (`para::is_mark`, bidi class NSM or BN): a spacing vowel sign such
+/// as U+093E is drawn as a character of its own. A run mixing these is judged by its smallest text,
+/// which is what is hardest to read.
 fn drawn_large(rc: &ResolvedChar, text: &str) -> bool {
     let cs = rc.complex();
     // Complex script and small capitals of the character the marks after it belong to.
     let mut base: Option<(bool, bool)> = None;
     text.chars().all(|c| {
         let (complex, small) = match base {
-            Some(k) if wordcraft_doc::bidi::attaches_to_previous(c) => k,
+            Some(k) if wordcraft_layout::para::is_mark(c) => k,
             _ => (rc.uses_complex(c), rc.small_caps && !rc.caps && c.is_lowercase()),
         };
         base = Some((complex, small));
@@ -671,6 +673,16 @@ mod tests {
             ("Some text", grey(CharProps { cs: Some(true), ..bold })),
         ];
         assert_eq!(contrast_texts(&runs), [1, 2, 3]);
+    }
+
+    /// Only a mark layout keeps with the character before it (bidi class NSM or BN) takes that
+    /// character's size: the Devanagari vowel sign U+093E after a Latin letter is drawn as
+    /// complex script, 11 pt here, while a combining acute or a Hebrew point stays 20 pt.
+    #[test]
+    fn contrast_gives_a_mark_its_letters_size_as_layout_does() {
+        let big = grey(CharProps { size: Some(20.0), size_cs: Some(11.0), ..Default::default() });
+        let runs = [("a\u{93e}", big.clone()), ("a\u{301}", big.clone()), ("a\u{5b0}", big)];
+        assert_eq!(contrast_texts(&runs), [0]);
     }
 
     const PROSE: &str = "The class will read the chapter before the first meeting and bring one question for discussion.";
