@@ -4369,3 +4369,257 @@ fn combine_preserves_overlapping_base_and_revised_pending_deletions() {
     assert_eq!(accept_all_text(&combined_ov_wd.doc, StoryRef::Body), "Epsilon");
     assert_eq!(reject_all_text(&combined_ov_wd.doc, StoryRef::Body), "Alpha Beta Gamma Delta");
 }
+
+#[test]
+fn combine_moved_inline_object_maps_base_deletions_by_visible_text_and_paired_object() {
+    let make_moved_box_doc = |box_at: usize, del_range: Option<(usize, usize)>| {
+        let mut s = Session::new(Document::from_text("abcdefgh"));
+        s.run("caret.set", &json!({"pos": Pos::body(0, box_at)})).unwrap();
+        s.run("insert.textBox", &json!({"text": "box"})).unwrap();
+        if let Some((from, to)) = del_range {
+            s.author = "Prior Author".into();
+            s.run("review.trackChanges", &json!({"value": true})).unwrap();
+            s.run("select.range", &json!({"anchor": Pos::body(0, from), "focus": Pos::body(0, to)})).unwrap();
+            s.run("text.delete", &json!({})).unwrap();
+        }
+        s.doc
+    };
+
+    // 1. Base deletes 'd' before moved [box]; revised puts [box] at offset 0.
+    let base_char = make_moved_box_doc(4, Some((3, 4)));
+    let rev_moved = make_moved_box_doc(0, None);
+    let (comb_char, _) = combine_docs(&base_char, &rev_moved, "combine-moved-box-char");
+    assert_all_revision_indices_valid(&comb_char.doc);
+    let out_p = comb_char.doc.body[0].as_para().unwrap();
+    let obj_len = wordcraft_doc::para::OBJ.len_utf8();
+    assert!(out_p.props_of_char(0).del.is_none(), "moved live text box must not be marked deleted");
+    assert_eq!(out_p.props_of_char(obj_len + 3).del, Some(0), "only 'd' must inherit base deletion");
+    for off in [obj_len, obj_len + 1, obj_len + 2, obj_len + 4, obj_len + 5, obj_len + 6, obj_len + 7] {
+        assert!(out_p.props_of_char(off).del.is_none(), "byte {off} must stay live");
+    }
+    assert_eq!(accept_all_text(&comb_char.doc, StoryRef::Body), "abcefgh");
+    assert_eq!(reject_all_text(&comb_char.doc, StoryRef::Body), "abcdefgh");
+
+    // 2. Base deletes [box] itself; revised moves [box] to offset 0 live.
+    let base_obj = make_moved_box_doc(4, Some((4, 4 + obj_len)));
+    let (comb_obj, _) = combine_docs(&base_obj, &rev_moved, "combine-moved-box-obj");
+    assert_all_revision_indices_valid(&comb_obj.doc);
+    let out_obj_p = comb_obj.doc.body[0].as_para().unwrap();
+    assert_eq!(out_obj_p.props_of_char(0).del, Some(0), "moved deleted text box must stay deleted");
+    for off in obj_len..out_obj_p.len() {
+        assert!(out_obj_p.props_of_char(off).del.is_none(), "letter at {off} must stay live");
+    }
+    let mut acc_obj = Session::new(comb_obj.doc.clone());
+    acc_obj.run("review.acceptAll", &json!({})).unwrap();
+    assert!(acc_obj.doc.body[0].as_para().unwrap().objects.is_empty());
+    assert_eq!(acc_obj.doc.plain_text(StoryRef::Body), "abcdefgh");
+    let mut rej_obj = Session::new(comb_obj.doc.clone());
+    rej_obj.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej_obj.doc.body[0].as_para().unwrap().objects.len(), 1);
+    assert_eq!(rej_obj.doc.plain_text(StoryRef::Body), "abcdefgh");
+}
+
+#[test]
+fn combine_whitespace_folding_does_not_bleed_base_deletion_into_extra_revised_whitespace() {
+    let run_combine_nowsp = |orig: &Document, rev: &Document, tag: &str| {
+        let rev_path = save_temp_docx(rev, tag);
+        let mut s = Session::new(orig.clone());
+        s.run("review.combine", &json!({"path": rev_path.to_string_lossy(), "author": "Combine Study", "showIn": "new", "whiteSpace": false}))
+            .unwrap();
+        let _ = std::fs::remove_file(&rev_path);
+        assert_all_revision_indices_valid(&s.doc);
+        s.doc
+    };
+
+    // 1. Interior extra spaces in revised (`a b` with `b` deleted vs `a   b`).
+    let base_mid = doc_with_deleted_text("a b", "b");
+    let rev_mid = Document::from_text("a   b");
+    let out_mid = run_combine_nowsp(&base_mid, &rev_mid, "combine-wsp-mid");
+    assert_eq!(accept_all_text(&out_mid, StoryRef::Body), "a   ");
+    assert_eq!(reject_all_text(&out_mid, StoryRef::Body), "a   b");
+
+    // 2. Leading and trailing extra spaces in revised (`b` deleted vs `  b  `).
+    let base_edge = doc_with_deleted_text("b", "b");
+    let rev_edge = Document::from_text("  b  ");
+    let out_edge = run_combine_nowsp(&base_edge, &rev_edge, "combine-wsp-edge");
+    assert_eq!(accept_all_text(&out_edge, StoryRef::Body), "    ");
+    assert_eq!(reject_all_text(&out_edge, StoryRef::Body), "  b  ");
+
+    // 3. word_diff emit_same_multi with extra interior tab (`a\tb old` with `b` deleted vs `a\t\tb new`).
+    let base_tab = doc_with_deleted_text("a\tb old", "b");
+    let rev_tab = Document::from_text("a\t\tb new");
+    let out_tab = run_combine_nowsp(&base_tab, &rev_tab, "combine-wsp-tab");
+    assert_eq!(accept_all_text(&out_tab, StoryRef::Body), "a\t\t new");
+    assert_eq!(reject_all_text(&out_tab, StoryRef::Body), "a\t\tb old");
+}
+
+#[test]
+fn combine_reshaped_matched_table_preserves_base_pending_deletions() {
+    let make_cell = |text: &str, del_prefix: Option<&str>, span: u32| {
+        let mut p = Paragraph::new();
+        if let Some(pref) = del_prefix {
+            p.insert_text(0, pref, &CharProps { del: Some(0), ..Default::default() }).unwrap();
+            let tail = text.strip_prefix(pref).unwrap_or("");
+            p.insert_text(pref.len(), tail, &CharProps::default()).unwrap();
+        } else {
+            p.insert_text(0, text, &CharProps::default()).unwrap();
+        }
+        let mut cell = wordcraft_doc::table::Cell::empty();
+        cell.props.span = span;
+        cell.blocks = vec![para_block(p)];
+        cell
+    };
+
+    // 1. 2x1 table (`draft A` / `B`) vs reshaped 1x2 table (`draft A` | `B`).
+    let mut base_2x1 = Document::new();
+    base_2x1.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let tbl_2x1 = wordcraft_doc::table::Table {
+        grid: vec![200.0],
+        rows: vec![
+            wordcraft_doc::table::Row { cells: vec![make_cell("draft A", Some("draft "), 1)], ..Default::default() },
+            wordcraft_doc::table::Row { cells: vec![make_cell("B", None, 1)], ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    base_2x1.body = vec![Arc::new(Block::Table(tbl_2x1)), para_block(Paragraph::new())];
+
+    let mut rev_1x2 = Document::new();
+    let tbl_1x2 = wordcraft_doc::table::Table {
+        grid: vec![100.0, 100.0],
+        rows: vec![wordcraft_doc::table::Row { cells: vec![make_cell("draft A", None, 1), make_cell("B", None, 1)], ..Default::default() }],
+        ..Default::default()
+    };
+    rev_1x2.body = vec![Arc::new(Block::Table(tbl_1x2)), para_block(Paragraph::new())];
+
+    let (comb_reshape, _) = combine_docs(&base_2x1, &rev_1x2, "combine-tbl-reshape");
+    assert_all_revision_indices_valid(&comb_reshape.doc);
+    let out_tbl = comb_reshape.doc.body[0].as_table().unwrap();
+    assert_eq!(out_tbl.rows.len(), 1);
+    assert_eq!(out_tbl.rows[0].cells.len(), 2);
+    assert_eq!(out_tbl.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).del, Some(0));
+    assert_eq!(comb_reshape.doc.revisions[0].author, "Prior Author");
+    assert_eq!(accept_all_text(&comb_reshape.doc, StoryRef::Body).trim(), "A\tB");
+    assert_eq!(reject_all_text(&comb_reshape.doc, StoryRef::Body).trim(), "draft A\tB");
+
+    // 2. Re-gridded widened cell (`grid: [200]`, `span: 1` vs `grid: [100, 100]`, `span: 2`).
+    let mut base_grid = Document::new();
+    base_grid.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let tbl_g1 = wordcraft_doc::table::Table {
+        grid: vec![200.0],
+        rows: vec![wordcraft_doc::table::Row { cells: vec![make_cell("draft leaf", Some("draft "), 1)], ..Default::default() }],
+        ..Default::default()
+    };
+    base_grid.body = vec![Arc::new(Block::Table(tbl_g1)), para_block(Paragraph::new())];
+
+    let mut rev_grid = Document::new();
+    let tbl_g2 = wordcraft_doc::table::Table {
+        grid: vec![100.0, 100.0],
+        rows: vec![wordcraft_doc::table::Row { cells: vec![make_cell("draft leaf", None, 2)], ..Default::default() }],
+        ..Default::default()
+    };
+    rev_grid.body = vec![Arc::new(Block::Table(tbl_g2)), para_block(Paragraph::new())];
+
+    let (comb_grid, _) = combine_docs(&base_grid, &rev_grid, "combine-tbl-regrid");
+    assert_all_revision_indices_valid(&comb_grid.doc);
+    let out_g = comb_grid.doc.body[0].as_table().unwrap();
+    assert_eq!(out_g.grid.len(), 2);
+    assert_eq!(out_g.rows[0].cells[0].span(), 2);
+    assert_eq!(out_g.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).del, Some(0));
+    assert_eq!(accept_all_text(&comb_grid.doc, StoryRef::Body).trim(), "leaf");
+    assert_eq!(reject_all_text(&comb_grid.doc, StoryRef::Body).trim(), "draft leaf");
+}
+
+#[test]
+fn combine_matched_para_character_diff_keeps_pending_deleted_match_between_object_edits() {
+    let solid_png = |rgba: [u8; 4]| {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
+        wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap()
+    };
+    let make_img_doc = |png: Vec<u8>, del_mid: bool| {
+        let mut d = Document::new();
+        if del_mid {
+            d.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+        }
+        let k = d.add_media(png, "png");
+        let img = || InlineObject::Image {
+            media: k.clone(),
+            w: 16.0,
+            h: 16.0,
+            alt: "img".into(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        };
+        let mut p = Paragraph::new();
+        p.insert_object(0, img(), &CharProps::default()).unwrap();
+        let x_off = p.len();
+        p.insert_text(x_off, "x", &CharProps { del: del_mid.then_some(0), ..Default::default() }).unwrap();
+        let end_off = p.len();
+        p.insert_object(end_off, img(), &CharProps::default()).unwrap();
+        d.body = vec![para_block(p)];
+        d
+    };
+
+    let red_png = solid_png([220, 20, 20, 255]);
+    let blue_png = solid_png([20, 40, 220, 255]);
+    let base = make_img_doc(red_png.clone(), true);
+    let rev = make_img_doc(blue_png.clone(), false);
+
+    let (combined, _) = combine_docs_at_level(&base, &rev, "character", "combine-char-noise-obj");
+    assert_all_revision_indices_valid(&combined.doc);
+    let p = combined.doc.body[0].as_para().unwrap();
+    let x_pos = p.text.find('x').expect("single deleted 'x' must stay in output");
+    assert_eq!(p.props_of_char(x_pos).del, Some(0));
+    assert!(p.props_of_char(x_pos).ins.is_none());
+
+    let mut acc = Session::new(combined.doc.clone());
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(acc.doc.plain_text(StoryRef::Body), "");
+    assert_eq!(acc.doc.body[0].as_para().unwrap().objects.len(), 2);
+
+    let mut rej = Session::new(combined.doc.clone());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej.doc.plain_text(StoryRef::Body), "x");
+    let rej_p = rej.doc.body[0].as_para().unwrap();
+    assert_eq!(rej_p.text, format!("{}x{}", wordcraft_doc::para::OBJ, wordcraft_doc::para::OBJ));
+    assert_eq!(rej_p.objects.len(), 2);
+}
+
+#[test]
+fn combine_replacement_paragraph_does_not_inherit_base_mark_del_from_punctuation_match() {
+    // 1. Disjoint replacement sharing only trailing '!': "North\nGone!\nSouth" vs "North\nNew!\nSouth".
+    let mut base_gone = Document::from_text("North\nGone!\nSouth");
+    base_gone.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let p1 = base_gone.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    let len1 = p1.len();
+    p1.format(0, len1, &|c| c.del = Some(0)).unwrap();
+    p1.mark.del = Some(0);
+    let rev_new = Document::from_text("North\nNew!\nSouth");
+    let (comb_gone, _) = combine_docs_at_level(&base_gone, &rev_new, "character", "combine-repl-punct-gone");
+    assert_all_revision_indices_valid(&comb_gone.doc);
+    assert_eq!(accept_all_text(&comb_gone.doc, StoryRef::Body), "North\nNew!\nSouth");
+    assert_eq!(reject_all_text(&comb_gone.doc, StoryRef::Body), "North\nGone!\nSouth");
+
+    // 2. Live text with only mark.del = Some(0) replaced by unrelated text sharing '!'.
+    let mut base_mark_only = Document::from_text("North\nOld!\nSouth");
+    base_mark_only.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    base_mark_only.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().mark.del = Some(0);
+    let (comb_mark, _) = combine_docs_at_level(&base_mark_only, &rev_new, "character", "combine-repl-punct-mark");
+    assert_all_revision_indices_valid(&comb_mark.doc);
+    assert_eq!(accept_all_text(&comb_mark.doc, StoryRef::Body), "North\nNew!\nSouth");
+    assert_eq!(reject_all_text(&comb_mark.doc, StoryRef::Body), "North\nOld!\nSouth");
+
+    // 3. Control: substantive in-place edit keeps base mark.del.
+    let mut base_edit = Document::from_text("North\nHello world\nSouth");
+    base_edit.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let pe = base_edit.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    let world_off = pe.text.find("world").unwrap();
+    pe.format(world_off, world_off + "world".len(), &|c| c.del = Some(0)).unwrap();
+    pe.mark.del = Some(0);
+    let rev_edit = Document::from_text("North\nHello brave world\nSouth");
+    let (comb_edit, _) = combine_docs_at_level(&base_edit, &rev_edit, "character", "combine-repl-substantive-mark");
+    assert_all_revision_indices_valid(&comb_edit.doc);
+    assert_eq!(accept_all_text(&comb_edit.doc, StoryRef::Body), "North\nHello brave South");
+    assert_eq!(reject_all_text(&comb_edit.doc, StoryRef::Body), "North\nHello world\nSouth");
+}
