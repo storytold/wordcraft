@@ -33,8 +33,9 @@ pub(crate) struct CustomizeKeyboardDialog {
 
 impl CustomizeKeyboardDialog {
     /// A dialog that has not shown yet.
-    pub(crate) fn new() -> Self {
-        CustomizeKeyboardDialog { keymap: None, state: DialogState::new(), sets: Vec::new(), pending: None }
+    pub(crate) fn new(command: Option<&str>) -> Self {
+        let sets = command.map(|command| vec![("command".to_string(), Value::String(command.to_string()))]).unwrap_or_default();
+        CustomizeKeyboardDialog { keymap: None, state: DialogState::new(), sets, pending: None }
     }
 
     /// The overrides to hand to `settle` now, once.
@@ -197,8 +198,9 @@ fn settle(app: &mut WordApp, _ctx: &Context, id: DialogId) -> Settle {
 }
 
 /// Opens the dialog (`customizeKeyboard`, dg.A2). It takes no parameters; a second open replaces the first.
-pub(crate) fn open(app: &mut WordApp, _name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
-    Some(open_with(app, parent, CustomizeKeyboardDialog::new(), DialogHooks { prepare: None, settle }))
+pub(crate) fn open(app: &mut WordApp, _name: &str, params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
+    let command = params.get("command").and_then(Value::as_str);
+    Some(open_with(app, parent, CustomizeKeyboardDialog::new(command), DialogHooks { prepare: None, settle }))
 }
 
 #[cfg(test)]
@@ -240,6 +242,26 @@ mod tests {
         b.apply_prefs(serde_json::from_str(&saved).unwrap());
         assert_eq!(chords(&b, "format.bold"), Some(Vec::new()));
         assert_eq!(chords(&b, "format.italic"), Some(italic));
+    }
+
+    #[test]
+    fn a_saved_macro_is_an_individual_shortcut_command() {
+        use craft::keymap::{Binding, Policy};
+
+        let mut a = app();
+        a.session.macros.insert("Reusable".into(), vec![("text.insert".into(), json!({"text": "x"}))]);
+        a.save_macro("Reusable").unwrap();
+        let command = crate::app::prefs::macro_command("Reusable");
+        super::open(&mut a, KEY, &json!({"command": command.key()}), None).expect("keyboard dialog opens");
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+        h.run_steps(2);
+
+        let keymap = craft::ui::runtime::commands::keymap(&h.ctx).expect("the dynamic macro command is in the catalog");
+        assert!(keymap.bindable(&command).is_some());
+        let mut edited = (*keymap).clone();
+        edited.assign(&command, Binding::parse("Mod+Alt+Shift+F12").unwrap(), Policy::Refuse).unwrap();
+        *h.state_mut().session.keymap_mut() = edited.overrides().clone();
+        assert!(h.state().session.keymap().get(&command.key()).is_some_and(|keys| keys.contains(&"Mod+Alt+Shift+F12".to_string())));
     }
 
     /// #1905: a command with no shortcuts shows `None` in the Current shortcuts list, whereas a
