@@ -472,6 +472,8 @@ fn a_strike_through_the_last_visible_character_of_a_wrapped_line_deletes_it() {
     let pts = across(r.x, r.right(), r.y + r.h / 2.0);
     let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
     assert_eq!(out["gesture"], json!("delete"), "{out}");
+    assert_eq!(out["anchor"], crate::cmd::pos_json(&Pos::body(0, from)), "the deletion starts at the layout cluster: {out}");
+    assert_eq!(out["focus"], crate::cmd::pos_json(&Pos::body(0, to)), "the deletion ends at the layout cluster: {out}");
     assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{}{}", &text[..from], &text[to..]), "exactly that cluster goes");
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc.plain_text(StoryRef::Body), text, "one undo step");
@@ -490,6 +492,8 @@ fn a_strike_through_the_last_visible_character_of_a_wrapped_right_to_left_line_d
     let pts = across(r.x, r.right(), r.y + r.h / 2.0);
     let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
     assert_eq!(out["gesture"], json!("delete"), "{out}");
+    assert_eq!(out["anchor"], crate::cmd::pos_json(&Pos::body(0, from)), "the deletion starts at the layout cluster: {out}");
+    assert_eq!(out["focus"], crate::cmd::pos_json(&Pos::body(0, to)), "the deletion ends at the layout cluster: {out}");
     assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{}{}", &text[..from], &text[to..]), "exactly that cluster goes");
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc.plain_text(StoryRef::Body), text, "one undo step");
