@@ -364,11 +364,19 @@ fn shown_bar(app: &mut WordApp) -> Option<Bar> {
     let document = app.session.document_id();
     let offers = missing(app, now);
     // The whole list, for a tag closed before it was known (only then: it is a copy).
-    let index = if app.packs_rt.dismissed_tags.is_empty() { Vec::new() } else { packs::available() };
-    if let Some(pack) = offers.packs.into_iter().find(|p| !dismissed(app, document, p, &index)) {
+    let index = if app.packs_rt.dismissed_tags.is_empty() && app.ui.proofing_pack_dismissals.is_empty() { Vec::new() } else { packs::available() };
+    if let Some(pack) = offers.packs.into_iter().find(|p| {
+        !dismissed(app, document, p, &index)
+            && (!permanently_dismissed(app, &p.locale, &index) || progress(&p.locale).is_some() || error_of(app, &p.locale).is_some())
+    }) {
         return Some(Bar::Pack(pack));
     }
-    let tag = offers.unlisted.into_iter().find(|t| !app.packs_rt.dismissed_tags.contains(&(document, t.clone())))?;
+    let tag = offers.unlisted.into_iter().find(|t| {
+        !app.packs_rt.dismissed_tags.contains(&(document, t.clone()))
+            && (!app.ui.proofing_pack_dismissals.iter().any(|saved| saved.eq_ignore_ascii_case(t))
+                || packs::fetching()
+                || app.packs_rt.errors.contains_key(""))
+    })?;
     if packs::fetching() && !app.packs_rt.asked {
         return None;
     }
@@ -409,19 +417,23 @@ pub(crate) fn pack_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
                     notice = notice.lines([e.clone()]);
                 }
                 let out = notice.show(ui);
+                let permanent = clicked(&Button::new(tl!("Don't ask again")).id_salt(("dont_ask", "pack", &pack.locale)).show(ui));
                 if let Some((done, total)) = running {
                     Progress::new(done.min(total) as f32 / total as f32).show(ui);
                     let pct = (done.min(total) * 100 / total).to_string();
                     Text::new(crate::i18n::fmt(tl!("Installing… {percent}%"), &[("percent", &pct)]).to_string()).show(ui);
                 }
-                (out.action, out.dismissed)
+                (out.action, out.dismissed, permanent)
             });
-            let (action, closed) = shown_bar.inner.unwrap_or((None, false));
+            let (action, closed, permanent) = shown_bar.inner.unwrap_or((None, false, false));
             if action == Some(0) {
                 start_install(app, &ctx, &pack);
             }
             if closed {
                 app.packs_rt.dismissed.insert((document, pack.locale.clone()));
+            }
+            if permanent {
+                remember_dismissal(app, &pack.locale);
             }
         }
         Bar::Unlisted(tag) => {
@@ -439,21 +451,42 @@ pub(crate) fn pack_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
                     notice = notice.lines([e.clone()]);
                 }
                 let out = notice.show(ui);
+                let permanent = clicked(&Button::new(tl!("Don't ask again")).id_salt(("dont_ask", "tag", &tag)).show(ui));
                 if fetching {
                     Spinner::new().show(ui);
                     Text::new(tl!("Getting the list of languages…").to_string()).show(ui);
                 }
-                (out.action, out.dismissed)
+                (out.action, out.dismissed, permanent)
             });
-            let (action, closed) = shown_bar.inner.unwrap_or((None, false));
+            let (action, closed, permanent) = shown_bar.inner.unwrap_or((None, false, false));
             if action == Some(0) {
                 start_get(app, &ctx, &tag);
             }
             if closed {
-                app.packs_rt.dismissed_tags.insert((document, tag));
+                app.packs_rt.dismissed_tags.insert((document, tag.clone()));
+            }
+            if permanent {
+                remember_dismissal(app, &tag);
             }
         }
     }
+}
+
+fn remember_dismissal(app: &mut WordApp, identifier: &str) {
+    let identifier = identifier.trim().replace('_', "-").to_ascii_lowercase();
+    if !app.ui.proofing_pack_dismissals.iter().any(|saved| saved.eq_ignore_ascii_case(&identifier)) {
+        app.ui.proofing_pack_dismissals.push(identifier);
+        if let Some(Err(error)) = app.flush_prefs() {
+            app.status(error);
+        }
+    }
+    app.packs_rt.missing = None;
+}
+
+fn permanently_dismissed(app: &WordApp, locale: &str, index: &[Pack]) -> bool {
+    app.ui.proofing_pack_dismissals.iter().any(|saved| {
+        saved.eq_ignore_ascii_case(locale) || packs::pack_for_tag(saved, index).is_some_and(|pack| pack.locale.eq_ignore_ascii_case(locale))
+    })
 }
 
 /// Whether the bar for `pack` was closed in `document`: for the pack itself, or for a language
@@ -622,6 +655,13 @@ fn status_text(row: &LanguageRow, running: Option<(u64, u64)>) -> String {
 /// File › Options › Language › Your languages: the languages in use and installed, each with
 /// where its proofing comes from and what can be done, and Add a language….
 pub(crate) fn your_languages(app: &mut WordApp, ui: &mut Ui) {
+    if clicked(&Button::new(tl!("Reset dismissed pack offers")).id_salt("reset_pack_dismissals").show(ui)) {
+        app.ui.proofing_pack_dismissals.clear();
+        app.packs_rt.missing = None;
+        if let Some(Err(error)) = app.flush_prefs() {
+            app.status(error);
+        }
+    }
     let env = Env::of(ui);
     let format = env.format();
     let ctx = ui.ctx().clone();
@@ -1908,6 +1948,23 @@ mod tests {
         a.packs_rt.dismissed_tags.insert((doc, "de-CH".into()));
         assert!(super::dismissed(&a, doc, &de_ch, &index));
         assert!(!super::dismissed(&a, doc, &de, &index), "a de-CH tag doesn't close German");
+    }
+
+    #[test]
+    fn permanent_language_tag_dismissal_matches_its_listed_pack_and_can_be_reset() {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let kl = packs::Pack { locale: "kl".into(), ..FixedBackend::sample().packs[0].clone() };
+        let other = packs::Pack { locale: "pt-pt".into(), ..kl.clone() };
+        let index = vec![kl.clone(), other.clone()];
+        a.ui.proofing_pack_dismissals = vec!["KL-gl".into()];
+        assert!(super::permanently_dismissed(&a, &kl.locale, &index));
+        assert!(!super::permanently_dismissed(&a, &other.locale, &index));
+        a.ui.proofing_pack_dismissals.clear();
+        assert!(!super::permanently_dismissed(&a, &kl.locale, &index), "Language Options reset restores the offer");
+        let saved = serde_json::to_string(&a.prefs()).unwrap();
+        assert_eq!(serde_json::from_str::<crate::prefs::Prefs>(&saved).unwrap().proofing_pack_dismissals, Vec::<String>::new());
+        let old = serde_json::from_str::<crate::prefs::Prefs>(r#"{"checkSpelling":true}"#).unwrap();
+        assert!(old.proofing_pack_dismissals.is_empty(), "older preferences retain defaults");
     }
 
     /// Martin's test: a spelling issue's context menu heading is in the interface language, not
