@@ -911,12 +911,11 @@ pub(super) fn reapply_style(s: &mut Session, v: &Value) -> CmdResult {
         style_names.get(&stored.to_ascii_lowercase()).cloned().unwrap_or_else(|| stored.to_string())
     };
     let count = ranges.len();
-    for inst in ranges {
+    for inst in &ranges {
         if inst.count_only {
             continue;
         }
         let para = s.doc.para_mut(inst.story, &inst.path)?;
-        let to = inst.to.min(para.len());
         if inst.paragraph_instance {
             // Reapplying a paragraph style puts the paragraph back under that style: direct
             // indent, spacing, alignment and outline overrides must not survive. Keep the style
@@ -932,14 +931,7 @@ pub(super) fn reapply_style(s: &mut Session, v: &Value) -> CmdResult {
             let list_item = para.props.list_item;
             para.props = ParaProps { style, num_change, fmt_change, list_item, ..Default::default() };
         }
-        para.format(inst.from, to, &|c| {
-            // Reapply clears direct formatting (bold, size, colour, …) but keeps a character
-            // style layered on top of the paragraph style, just as Word does.
-            *c = reapply_cleared(c);
-            if let Some(stored) = c.style.as_deref() {
-                c.style = Some(normalize(stored));
-            }
-        })?;
+
         if inst.paragraph_instance {
             // A character-style run does not use the paragraph mark: clearing the mark here would
             // remove direct bold/size/colour the mark never got from the reapplied style.
@@ -950,6 +942,31 @@ pub(super) fn reapply_style(s: &mut Session, v: &Value) -> CmdResult {
         }
         // `para.format()` returns early for an empty paragraph, so direct `props`/`mark` edits
         // above would otherwise leave the paragraph revision unchanged and reuse a stale layout.
+        para.touch();
+    }
+    // One traversal per paragraph edits every match and normalizes once, instead of
+    // rebuilding the run list per match (#10131 review).
+    let mut para_ranges: std::collections::HashMap<(StoryRef, Path), Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    for inst in &ranges {
+        if inst.count_only {
+            continue;
+        }
+        para_ranges.entry((inst.story, inst.path.clone())).or_default().push((inst.from, inst.to));
+    }
+    for ((story, path), ranges) in para_ranges {
+        let para = s.doc.para_mut(story, &path)?;
+        let bounded: Vec<(usize, usize)> =
+            ranges.iter().map(|&(a, b)| (a, b.min(para.len()))).collect();
+        para.format_many(&bounded, &|c| {
+            *c = reapply_cleared(c);
+            if let Some(stored) = c.style.as_deref() {
+                c.style = Some(normalize(stored));
+            }
+        })?;
+        // `format_many` returns early for an empty paragraph, so the direct `props`/`mark`
+        // edits above would otherwise leave the paragraph revision unchanged and reuse a
+        // stale layout.
         para.touch();
     }
     if count == 0 {

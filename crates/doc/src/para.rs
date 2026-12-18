@@ -491,6 +491,62 @@ impl Paragraph {
         Ok(())
     }
 
+    /// Apply `f` to the formatting of every `a..b` range in one traversal, normalizing once.
+    /// Many disjoint matches in one paragraph (a document-wide Reapply over alternating runs)
+    /// then cost O(runs + ranges) instead of one rebuild per match (#10131 review).
+    pub fn format_many(&mut self, ranges: &[(usize, usize)], f: &dyn Fn(&mut CharProps)) -> Result<()> {
+        // Merge overlapping/touching ranges so one segment is never edited twice.
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for &(a, b) in ranges {
+            let (a, b) = (a.min(b), a.max(b));
+            if a == b {
+                continue;
+            }
+            if let Some(last) = merged.last_mut() {
+                if a <= last.1 {
+                    last.1 = last.1.max(b);
+                    continue;
+                }
+            }
+            merged.push((a, b));
+        }
+        if merged.is_empty() {
+            return Ok(());
+        }
+        let mut out: Vec<Run> = Vec::with_capacity(self.runs.len() + merged.len());
+        let mut start = 0usize;
+        for r in self.runs.drain(..) {
+            let (rs, re) = (start, start + r.len);
+            start = re;
+            let mut cuts: Vec<usize> = vec![rs, re];
+            for &(a, b) in &merged {
+                if b > rs && a < re {
+                    cuts.push(a.max(rs));
+                    cuts.push(b.min(re));
+                }
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            let mut cursor = rs;
+            let base = r.props.clone();
+            for &cut in &cuts {
+                if cut <= cursor {
+                    continue;
+                }
+                let mut p = base.clone();
+                if merged.iter().any(|&(a, b)| cursor >= a && cut <= b) {
+                    f(&mut p);
+                }
+                out.push(Run { len: cut - cursor, props: p });
+                cursor = cut;
+            }
+        }
+        self.runs = out;
+        self.normalize();
+        self.touch();
+        Ok(())
+    }
+
     /// Apply `f` to the formatting of `a..b`.
     pub fn format(&mut self, a: usize, b: usize, f: &dyn Fn(&mut CharProps)) -> Result<()> {
         let (a, b) = (a.min(b), a.max(b));
