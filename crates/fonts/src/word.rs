@@ -190,9 +190,9 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
 /// Whether `family` names a monospace/coding font by whole word (including CamelCase boundaries
 /// such as `DejaVuSansMono`, `SourceCodePro`, and `SFMono-Regular`) or case-insensitive run suffix
 /// (`dejavusansmono`, `DEJAVUSANSMONO`, `sourcecodepro`), so `Unicode`, `Monotype`, and `Barcode`
-/// do not match `code` or `mono` (#9542, #9694, #9740).
+/// do not match `code` or `mono` (#9542, #9694, #9740, #9843).
 fn is_mono_name(family: &str) -> bool {
-    const STYLE_SUFFIXES: [&str; 15] = [
+    const STYLE_SUFFIXES: [&str; 22] = [
         "pro",
         "regular",
         "bold",
@@ -208,6 +208,13 @@ fn is_mono_name(family: &str) -> bool {
         "extrabold",
         "black",
         "thin",
+        "heavy",
+        "condensed",
+        "semicondensed",
+        "extracondensed",
+        "ultracondensed",
+        "pl",
+        "nl",
     ];
     const CODE_PREFIXES: [&str; 7] = ["fira", "source", "cascadia", "jetbrains", "maple", "lilex", "intelone"];
 
@@ -1444,6 +1451,44 @@ mod tests {
         for sans in
             ["lucidasansunicodeextralight", "monotypecorsivaultralight", "free3of9barcodesemilight", "kimonosemilight", "paperclipcodeultralight"]
         {
+            assert_eq!(substitutes(charset_base_family(sans)), SANS, "{sans} should keep SANS");
+        }
+    }
+
+    /// #9843: `heavy`, the condensed widths and the Powerline/no-ligature `pl`/`nl` variants leave the
+    /// same monospace stem; names that merely end in such a suffix stay sans.
+    #[test]
+    fn joined_mono_names_with_heavy_condensed_and_pl_nl_suffixes_use_mono() {
+        for mono in [
+            "ubuntumonoheavy",
+            "jetbrainsmonoheavyitalic",
+            "robotomonocondensed",
+            "robotomonosemicondensed",
+            "robotomonoextracondensed",
+            "robotomonoultracondensed",
+            "cascadiacodepl",
+            "cascadiamonopl",
+            "CASCADIACODEPL",
+            "jetbrainsmononl",
+            "jetbrainsmononlbold",
+            "JetBrainsMonoNL",
+            "JetBrainsMonoNLBold",
+        ] {
+            assert_eq!(substitutes(charset_base_family(mono)), MONO, "{mono} should use MONO");
+        }
+        for sans in [
+            "Kimono",
+            "kimonoheavy",
+            "Unicode",
+            "Monotype",
+            "monotypecondensed",
+            "Barcode",
+            "barcodepl",
+            "Arial Condensed",
+            "Gill Sans Heavy",
+            "helveticaneuecondensed",
+            "paperclipcodenl",
+        ] {
             assert_eq!(substitutes(charset_base_family(sans)), SANS, "{sans} should keep SANS");
         }
     }

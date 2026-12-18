@@ -356,6 +356,44 @@ fn read_mode_pager_is_at_the_bottom_right() {
     }
 }
 
+/// Read Mode keeps its reading size and the column turned to from frame to frame: the body's measuring run, offered
+/// less room than the real one, settles nothing, so the columns aren't laid out again for another height each frame
+/// and the view doesn't slide back a column at a time. Each frame here measures the page 24 points shorter first, as
+/// the shell measures its slots.
+#[test]
+fn read_mode_keeps_its_place_from_frame_to_frame() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(&"Reading pages. ".repeat(2000))), Default::default());
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            let mut shorter = ui.available_rect_before_wrap();
+            shorter.max.y -= 24.0;
+            ui.scope_builder(egui::UiBuilder::new().sizing_pass().max_rect(shorter), |ui| super::show(app, ui));
+            app.ui(ui);
+        },
+        a,
+    );
+    h.run_steps(6);
+    let size = |h: &mut H| (h.state().session.view.read_width, h.state().session.view.read_height);
+    let settled = size(&mut h);
+    let fresh = wordcraft_engine::ViewState::default();
+    assert_ne!(settled, (fresh.read_width, fresh.read_height), "the window settled the reading size");
+    {
+        let app = h.state_mut();
+        let laid = app.session.layout();
+        assert!(reading::reading_page_start(&laid, 12).is_some(), "the text runs past column 12");
+        app.canvas.reading.column = 12;
+        app.canvas.read_first_visible = reading::reading_page_start(&laid, 12);
+    }
+    for _ in 0..6 {
+        h.run_steps(1);
+        assert_eq!(size(&mut h), settled, "the reading size holds");
+        assert_eq!(h.state().canvas.reading.column, 12, "the column turned to holds");
+    }
+}
+
 /// #299: the caret's colour is worked out only when the caret is drawn: with text selected
 /// there is no caret, so the page's draw list isn't built for it.
 #[test]

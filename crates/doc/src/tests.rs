@@ -19,6 +19,20 @@ fn word_count() {
     assert_eq!(count_words(" -- "), 0);
 }
 
+/// #7223: em and en dashes separate words (without spaces too); hyphens and apostrophes don't.
+#[test]
+fn word_count_splits_at_em_and_en_dashes() {
+    assert_eq!(count_words("stopped\u{2014}then"), 2);
+    assert_eq!(count_words("pages 10\u{2013}12"), 3);
+    assert_eq!(count_words("a \u{2014} b"), 2);
+    assert_eq!(count_words("well-known"), 1);
+    assert_eq!(count_words("well\u{2011}known"), 1, "a non-breaking hyphen doesn't separate");
+    assert_eq!(count_words("don't"), 1);
+    assert_eq!(count_words("don\u{2019}t"), 1);
+    assert_eq!(count_words("\u{2014}"), 0);
+    assert_eq!(count_words("word\u{2014}\u{2014}word"), 2);
+}
+
 /// #2797: the status bar's character counts, worded like the Word Count dialog's: characters
 /// with spaces leave the paragraph breaks out, characters without spaces leave every
 /// whitespace character out.

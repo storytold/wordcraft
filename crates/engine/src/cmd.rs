@@ -159,6 +159,38 @@ pub fn selected_paths(s: &Session) -> Vec<wordcraft_doc::Path> {
     s.doc.para_paths_in(&a, &b)
 }
 
+/// Capture anchored boxes before an ordinary physical deletion. Links can keep a removed
+/// anchor's story alive, so pruning alone cannot identify the removed follower.
+pub(crate) fn anchored_text_boxes_before_delete(s: &Session) -> Option<std::collections::BTreeSet<u32>> {
+    if s.doc.settings.track_changes || !s.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox && p.body.next.is_some()) {
+        return None;
+    }
+    Some(s.doc.shown_text_boxes())
+}
+
+/// Reconnect surviving anchors across newly removed followers. Existing hidden links
+/// and aliases of still-anchored boxes remain untouched.
+pub(crate) fn repair_deleted_text_boxes(s: &mut Session, before: &std::collections::BTreeSet<u32>) {
+    let after = s.doc.shown_text_boxes();
+    for id in before.intersection(&after) {
+        let next = s.doc.parts.get(id).and_then(|p| p.body.next);
+        if let Some(next) = next.filter(|n| before.contains(n) && !after.contains(n)) {
+            let mut cursor = Some(next);
+            let mut visited = std::collections::BTreeSet::new();
+            while let Some(n) = cursor {
+                if !before.contains(&n) || after.contains(&n) || !visited.insert(n) {
+                    break;
+                }
+                cursor = s.doc.parts.get(&n).and_then(|p| p.body.next);
+            }
+            let successor = cursor.filter(|n| n != id && !visited.contains(n));
+            if let Some(part) = s.doc.parts.get_mut(id) {
+                part.body.next = successor;
+            }
+        }
+    }
+}
+
 /// What one selection deletion actually did, for IME outcome classification.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SelectionDelete {
@@ -445,7 +477,7 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>,
     // The space is judged with the placeholder gone from the text before the caret and the
     // selection still there to read, and goes in once it is deleted.
     let space = pasting.smart_space && paste::wants_space(s, text.chars().next());
-    let deletion = delete_selection_effect(s)?;
+    let deletion = text::delete_text_selection_effect(s)?;
     // Typed text is new: never deleted, and not a formatting change of the text around it.
     props.fmt_change = None;
     // Its direction comes from its own letters, as on screen, not from the run it's typed into:

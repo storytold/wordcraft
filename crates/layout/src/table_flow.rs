@@ -120,8 +120,13 @@ fn start_need_from_layout(
     }
     let (Some(row), Some(laid)) = (t.rows.get(headers), tl.rows.get(headers)) else { return head };
     // ponytail: bisection assumes starting a row gets no harder with more room.
+    // Narrowed to well inside the placement checks' 0.01 pt slack, so the need never runs past
+    // what placing the row takes (#8449); the cap stops it where f32 can't halve the range further.
     let (mut lo, mut hi) = (0.0f32, laid.height + laid.edge);
-    for _ in 0..12 {
+    for _ in 0..40 {
+        if hi - lo <= 0.004 {
+            break;
+        }
         let mid = (lo + hi) / 2.0;
         if row_can_start(doc, row, laid, mid, f32::MAX, false) {
             hi = mid;
@@ -129,7 +134,10 @@ fn start_need_from_layout(
             lo = mid;
         }
     }
-    head + hi
+    // `row_can_start` already takes the fit checks' 0.01 pt of slack, and the kept paragraph's
+    // check takes it again against this need: added back, so the paragraph stays only where the
+    // row starts under it.
+    head + hi + 0.01
 }
 
 fn row_keeps_next(row: &table::RowLayout) -> bool {
@@ -539,6 +547,32 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     }
     // For the move-on rule, the table's own header rows at the top of a page leave it empty.
     let table_at_top = pb.at_top();
+    // The room a merge starting in row `ri` has on a page with `room` left: down to the bottom of
+    // the last of its rows placed there (#8529), or to the page's bottom where a row splits. The
+    // rows placed are those that fit whole and stay with the rows they are kept with, up to a row
+    // that can't start in the room left: that row moves on whole.
+    let merge_room = |doc: &wordcraft_doc::Document, ri: usize, room: f32, page_height: f32, (web, obstructed): (bool, bool)| {
+        let mut used = 0.0f32;
+        for (rj, r) in tl.rows.iter().enumerate().skip(ri) {
+            if used + r.height + r.edge <= room + 0.01 {
+                // A fitting row kept with rows that can't start below it moves on with them,
+                // as does one whose own merge's content overflows an obstructed band.
+                let defer_kept = used > 0.0
+                    && !web
+                    && rj.checked_sub(1).and_then(|prev| kept.get(prev)).is_none_or(|&(end, _)| end < rj)
+                    && kept_next_cannot_start(rj, room - used, page_height, obstructed);
+                let defer_merge = used > 0.0 && obstructed && used + merged_content_bottom(r, true) > room + 0.01;
+                if defer_kept || defer_merge {
+                    return used;
+                }
+                used += r.height;
+                continue;
+            }
+            let starts = t.rows.get(rj).is_some_and(|next| row_can_start(doc, next, r, room - used, page_height, obstructed));
+            return if !starts && used > 0.0 { used } else { room };
+        }
+        room
+    };
     for (ri, row) in tl.rows.iter().enumerate() {
         // Word never splits a row of an exact height: it moves on whole.
         let splittable = ri >= header_rows.len() && t.rows.get(ri).is_some_and(can_split_body_row);
@@ -560,7 +594,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let bottom = pb.bottom.min(fragment_bottom);
             let obstructed = bottom < pb.bottom;
             if rest.is_none() && has_merge {
-                aligned = align_merge(ctx, ri, bottom - pb.y);
+                let room = merge_room(ctx.doc, ri, (bottom - pb.y).max(0.0), pb.bottom - body_top - repeated_height, (pb.web, obstructed));
+                aligned = align_merge(ctx, ri, room);
             }
             let cur = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
             // Move the restart row with its content if only the row box fits above the drawing.
@@ -1067,6 +1102,34 @@ mod tests {
             let mut want = 0.0;
             crate::pass::with_flow_page(&doc, |ctx, _| want = full_table_start_need(ctx, t, 1, 468.0));
             assert!((got - want).abs() < 0.001, "case {i}: got={got}, want={want}");
+        }
+    }
+
+    /// The room a first row that splits needs is the least it can start in, within the placement
+    /// checks' slack: the row starts in the room the kept paragraph's check leaves it (the need
+    /// less that check's 0.01 pt of slack), and not in a little less, so a paragraph kept with the
+    /// table goes over only when the table couldn't have started under it (#8449).
+    #[test]
+    fn table_start_need_of_split_row_is_the_least_room_it_starts_in() {
+        crate::test_fonts();
+        for words in (300..=900).step_by(60) {
+            let mut t = make_long_table(2, 0, true);
+            t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(&"word ".repeat(words), Default::default()))];
+            let mut doc = Document::new();
+            doc.body = vec![wordcraft_doc::para_block(Paragraph::with_text("Caption", Default::default())), Arc::new(wordcraft_doc::Block::Table(t))];
+            let Some(wordcraft_doc::Block::Table(t)) = doc.body.get(1).map(|b| &**b) else { panic!("no table") };
+
+            let (mut need, mut starts_at, mut starts_below) = (0.0, false, true);
+            crate::pass::with_flow_page(&doc, |ctx, _| {
+                need = table_start_need(ctx, t, 1, 468.0);
+                let tl = table::layout_table(ctx, StoryRef::Body, t, &[1], 468.0, 1, false);
+                let laid = tl.rows.first().expect("a first row");
+                assert!(need < laid.height, "{words} words: the row should split, need {need} of {}", laid.height);
+                starts_at = row_can_start(ctx.doc, &t.rows[0], laid, need - 0.01, f32::MAX, false);
+                starts_below = row_can_start(ctx.doc, &t.rows[0], laid, need - 0.015, f32::MAX, false);
+            });
+            assert!(starts_at, "{words} words: the row can't start in the room a kept paragraph leaves it, {need}");
+            assert!(!starts_below, "{words} words: the row starts in less room than its need, {need}");
         }
     }
 }
