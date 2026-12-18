@@ -909,10 +909,8 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             state.offset = (pending.saved.offset[0], pending.saved.offset[1]);
             app.canvas.scroll_to_caret = false;
             app.canvas.nav_to_caret = false;
-        } else if !view_unchanged {
-            app.canvas.scroll_to_caret = false;
         } else {
-            app.canvas.scroll_to_caret = true;
+            app.canvas.scroll_to_caret = view_unchanged;
         }
     }
     let before = (state.zoom, state.fit);
