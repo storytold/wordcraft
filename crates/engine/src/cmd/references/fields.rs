@@ -472,6 +472,9 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     if in_body {
         update_seq(s)?;
     }
+    // The pages below are laid out with what changed so far (the new numbers, the field just
+    // inserted), and as a revision of their own: a refused command must not leave them cached.
+    s.touch();
     let mut pages: std::collections::HashMap<String, (u32, NumFormat)> = Default::default();
     let formats = page_formats(s);
     let marks = s.doc.bookmarks();

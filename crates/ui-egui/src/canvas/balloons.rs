@@ -2,8 +2,14 @@
 //! the framework's `BalloonItem`s, shows `CommentBalloons` and applies the edits its cards report. The selected card
 //! and its drafts are `CanvasState::comments`, the one copy the Comments pane shares.
 
+use craft::behavior::{Input, Metrics, Sense};
+use craft::pages::ui::PlacedPage;
 use craft::review::ui::{BalloonItem, BalloonPlace, CommentBalloons, CommentEdit};
 use craft::review::{CommentAnchor, CommentMessage, CommentThread, Revision, RevisionKind, ThreadId};
+use craft::ui::contract::{Common, Component, Cx, MeasureCx, PaintUi, Role, Show};
+use craft::ui::primitives::{PaintShape, StrokeWidth};
+use craft::ui::style::{ComponentStyle, StyleColor, StyleCx};
+use egui::{CornerRadius, Rect, Response};
 
 use super::geometry::{FLOAT_WIDTH, floating_comments, markup_width, shown_comment};
 use super::{Color32, CommentDisplay, DocLayout, Env, Pos, Pos2, StoryRef, Ui, WordApp, json};
@@ -32,7 +38,7 @@ struct BalloonItems {
 /// Comment balloons in the markup area right of each page, joined to their anchors, with each comment's replies in
 /// its card. Clicking a card selects it, like Word: a double click makes its text editable in place, with Reply, Resolve and
 /// Delete (the same commands as the Comments pane).
-pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::PageViewOutput, layout: &DocLayout) {
+pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::PageViewOutput, layout: &DocLayout, view: Rect) {
     app.canvas.balloon_rects.clear();
     let mw = markup_width(app);
     let float = floating_comments(app);
@@ -44,8 +50,11 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     }
     let only_shown = app.session.prefs.markup.comment_display == CommentDisplay::Selected;
     let shown = shown_comment(app);
-    // Each author takes the next of the theme's categorical data colours.
-    let palette: Vec<Color32> = Env::of(ui).tokens.color.data.series.iter().map(|c| Color32::from_rgb(c.0[0], c.0[1], c.0[2])).collect();
+    // First author takes the app's accent blue, followed by the theme's categorical data colours.
+    let color_tokens = &Env::of(ui).tokens.color;
+    let rgb = |c: craft::theme::Rgba| Color32::from_rgb(c.0[0], c.0[1], c.0[2]);
+    let mut palette: Vec<Color32> = vec![rgb(color_tokens.accent.solid)];
+    palette.extend(color_tokens.data.series.iter().copied().map(rgb));
     let BalloonItems { cards } = collect_items(app, layout, only_shown, shown, &palette);
     let items: Vec<BalloonItem<'_>> = cards
         .iter()
@@ -55,14 +64,32 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
         })
         .collect();
     let scale = out.pages.first().map_or(1.0, |p| p.scale as f32);
-    let (place, width) = if mw > 0.0 { (BalloonPlace::Column, mw * scale) } else { (BalloonPlace::Floating, FLOAT_WIDTH * scale) };
+    // The cards start a theme gap right of the page edge (left of it in RTL); leaving the same gap at the far side keeps
+    // them inside the shaded column at every zoom, so there is no fixed minimum that could outgrow a narrow column.
+    let gap = Env::of(ui).tokens.space.gap.row;
+    let inset = |full: f32| (full - 2.0 * gap).max(gap);
+    let (place, width) = if mw > 0.0 { (BalloonPlace::Column, inset(mw * scale)) } else { (BalloonPlace::Floating, inset(FLOAT_WIDTH * scale)) };
     let editable = crate::app::command_board::command_enabled(app, "review.editComment");
     // The shared cards render an inline editor for any draft they receive. Keep a refused
     // draft off the cards until Reopen, even when selection changes to another balloon.
     crate::panes::reconcile_active_comment_draft(app);
     let blocked_edit = if crate::panes::resolved_comment_draft(app).is_some() { app.canvas.comments.editing.take() } else { None };
-    let shown =
-        CommentBalloons::new(tl!("Comments"), &out.pages, &items, &mut app.canvas.comments).place(place).width(width).read_only(!editable).show(ui);
+    // `PageView` already consumed `ui`'s vertical flow; scope the balloons to the canvas viewport so
+    // `CommentBalloons` sizes its `Leaders` clip to `view` instead of a 0-height strip at the bottom.
+    let shown = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(view), |ui| {
+            ui.set_clip_rect(view.intersect(ui.clip_rect()));
+            if mw > 0.0 {
+                MarkupColumn { common: Common::new(), pages: &out.pages, width: mw }.show_at(ui, view);
+            }
+            CommentBalloons::new(tl!("Comments"), &out.pages, &items, &mut app.canvas.comments)
+                .place(place)
+                .width(width)
+                .now(Some(now_unix_seconds()))
+                .read_only(!editable)
+                .show(ui)
+        })
+        .inner;
     if let Some(edit) = blocked_edit {
         app.canvas.comments.editing = Some(edit);
     } else {
@@ -184,6 +211,81 @@ fn message_id(app: &WordApp, id: u32, index: usize) -> Option<u32> {
     message_ids(app, id).get(index).copied()
 }
 
+/// Current Unix timestamp in seconds, used for relative comment ages.
+fn now_unix_seconds() -> i64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        chrono::Utc::now().timestamp()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        (js_sys::Date::now() / 1000.0) as i64
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, ComponentStyle)]
+struct MarkupColumnStyle {
+    #[style(metrics)]
+    metrics: Metrics,
+    area: StyleColor,
+    edge: StyleColor,
+}
+
+/// The shaded markup area beside each page and the vertical rule separating it from the paper.
+#[derive(craft::ui::contract::Component, craft::ui::contract::Props)]
+#[component(canvas_control)]
+struct MarkupColumn<'a> {
+    #[common]
+    common: Common,
+    pages: &'a [PlacedPage],
+    width: f32,
+}
+
+impl Component for MarkupColumn<'_> {
+    const ROLE: Role = Role::None;
+    const INPUT: Input = Input::Display;
+    const PARTS: bool = false;
+    const STOPS: bool = false;
+    const SHOWS_LABEL: bool = false;
+    const OVERLAYS: bool = false;
+    type Style = MarkupColumnStyle;
+    type Output = Response;
+
+    fn style(cx: &StyleCx<'_>, _: MarkupColumnStyleKey) -> MarkupColumnStyle {
+        MarkupColumnStyle { metrics: Metrics::new(), area: cx.color(cx.tokens.color.surface.chrome), edge: cx.color(cx.tokens.color.line.divider) }
+    }
+
+    fn measure(&mut self, _: &MeasureCx<'_, Self>) -> egui::Vec2 {
+        egui::Vec2::ZERO
+    }
+
+    fn sense(&self) -> Sense {
+        Sense::empty()
+    }
+
+    fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
+        let rtl = cx.env.direction().is_rtl();
+        let draw = ui.draw();
+        for page in self.pages {
+            let w = self.width * page.scale as f32;
+            let area = if rtl {
+                Rect::from_min_max(Pos2::new(page.rect.min.x - w, page.rect.min.y), Pos2::new(page.rect.min.x, page.rect.max.y))
+            } else {
+                Rect::from_min_max(Pos2::new(page.rect.max.x, page.rect.min.y), Pos2::new(page.rect.max.x + w, page.rect.max.y))
+            };
+            if area.intersects(cx.rect) {
+                draw.fill(&PaintShape::Rect(area, CornerRadius::ZERO), cx.style.area);
+                let x = if rtl { area.max.x } else { area.min.x };
+                draw.stroke(&PaintShape::Path(vec![Pos2::new(x, area.min.y), Pos2::new(x, area.max.y)]), StrokeWidth::Thin, cx.style.edge);
+            }
+        }
+    }
+
+    fn finish(self, cx: Cx<'_, Self>) -> Response {
+        cx.response.clone()
+    }
+}
+
 /// Seconds since the epoch of a comment's ISO 8601 date; a date without a zone is read as UTC, an unreadable one is 0.
 fn unix_seconds(date: &str) -> i64 {
     use chrono::{DateTime, NaiveDateTime};
@@ -255,8 +357,9 @@ fn collect_items(app: &WordApp, layout: &DocLayout, only_shown: bool, shown: Opt
         }
     };
     if markup.formatting {
-        for (pos, author, props) in wordcraft_engine::cmd::review::format_changes(&app.session).into_iter().take(MAX_REVISIONS) {
-            let what = crate::panes::describe_props(&props).join(", ");
+        for (pos, author, props, style_id) in wordcraft_engine::cmd::review::format_changes(&app.session).into_iter().take(MAX_REVISIONS) {
+            let style = style_id.as_deref().and_then(|id| app.session.doc.styles.get(id)).map(crate::i18n::style_name);
+            let what = crate::panes::describe_format_change(&props, style.as_deref()).join(", ");
             let text = if what.is_empty() { tl!("Formatted").to_string() } else { format!("{}: {what}", tl!("Formatted")) };
             revision(&mut cards, pos, RevisionKind::Changed, author, text);
         }
@@ -372,5 +475,24 @@ mod tests {
                 assert!(labels.contains(label), "missing {label} in {details}");
             }
         }
+    }
+
+    #[test]
+    fn tracked_style_formatting_balloon_names_style_and_expands_both_property_groups() {
+        let session = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A sentence."));
+        let mut app = WordApp::new(session, Default::default());
+        app.run("review.trackingOptions", json!({"formatting": true, "trackFormatting": true})).unwrap();
+        app.run("review.trackChanges", json!({"value": true})).unwrap();
+        app.run("styles.modify", json!({"style": "Normal", "chr": {"font": "Georgia"}, "para": {"align": "center"}})).unwrap();
+
+        let changes = wordcraft_engine::cmd::review::format_changes(&app.session);
+        assert_eq!(changes.len(), 1, "both property groups share the style revision");
+        assert_eq!(changes[0].3.as_deref(), Some("Normal"));
+
+        let layout = app.session.layout();
+        let items = collect_items(&app, &layout, false, None, &[]);
+        assert_eq!(items.cards.len(), 1, "one style formatting revision produces one balloon");
+        let What::Revision(revision) = &items.cards[0].what else { panic!("expected a revision card") };
+        assert_eq!(revision.details, ["Formatted: Normal — Paragraph: Alignment: Centered, Normal — Character: Font: Georgia"]);
     }
 }

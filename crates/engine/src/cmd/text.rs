@@ -15,6 +15,7 @@ mod unicode;
 
 use autoformat::insert;
 pub(crate) use autoformat::smart_quote;
+pub(super) use delete::delete_text_selection_effect;
 use delete::{backspace, delete, delete_sentence_back, delete_word_back, delete_word_fwd};
 pub use enter_tab::MAX_TYPED_PARAGRAPHS;
 use enter_tab::{back_tab, line_break, new_paragraph, tab};

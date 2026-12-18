@@ -198,7 +198,8 @@ impl Exporter<'_> {
                     g = TagGroup::with_children(Tag::Link, vec![Node::Group(g)]);
                 }
                 self.figure_links.clear();
-                let source = source.filter(|(_, p)| p.0.len() >= 4).map(|(st, p)| (st, p.clone()));
+                // A figure in a text box belongs to its section even outside a table.
+                let source = source.filter(|(st, p)| matches!(st, StoryRef::Part(_)) || p.0.len() >= 4).map(|(st, p)| (st, p.clone()));
                 self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source, at: self.at });
             }
         }

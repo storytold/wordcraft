@@ -14,6 +14,8 @@ Select Similar selects only the first matching run and returns every matching ra
 
 Recovery discovery no longer interrupts an explicitly created or opened document. Older copies remain in File › Recover, whose buttons use the interface palette. See [local recovery](recovery.md).
 
+> **Opening local files** · 2026-12-17 · In the browser, use File › Open › Browse to reopen a local document. The desktop app still offers Recent (#7338).
+
 > **Window placement update** · 2026-12-11 · New windows keep the previous window’s client size and include its frame when checking whether the next step fits on the monitor (#8943).
 
 > **Export folder update:** 2026-12-11 · Both File › Export choosers start PDF and other exports in the saved document’s folder (#7855).
@@ -21,6 +23,10 @@ Recovery discovery no longer interrupts an explicitly created or opened document
 How WordCraft looks and feels next to Word: ribbon, dialogs, panes, keyboard, mouse and touch.
 Typing behaviour has its own checklist ([`typing-parity.md`](typing-parity.md)). All assets are our
 own (`AGENTS.md`: no Microsoft iconography, ever).
+
+> **Comments pane** · 2026-12-18 · Select and copy text from a resolved comment without reopening it (#11351).
+
+> **Shape Format update** · 2026-12-17 · Shape Format › Arrange now includes the Group menu used by Layout and Picture Format (#7018).
 
 > **Editing update:** 2026-12-11 · Picture Format distinguishes Corrections, Color and Transparency with dedicated icons (#9595). Table Layout › Cell Size applies wheel steps during the gesture and uses the field’s displayed precision to recognize an unchanged value (#9394, #9593). Accept follows the Reviewing Pane’s insertion label for doubly marked text, except at the source of a tracked move (#10076). Get the Missing Fonts tells readers to check their browser after Download (#10175).
 
@@ -164,7 +170,9 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | Date | Change | Summary |
 |---|---|---|
 | 2026-12-12 | minor | Hovering Increase Font Size keeps the page and its selection toolbar in place when larger text would spill onto a second sheet (#10591). |
+| 2026-12-17 | trivial | File › Home and File › Open omit the Recent list and its empty message on the web. Templates and Browse remain available (#7338). |
 | 2026-12-12 | trivial | The Read Aloud player accepts a dragged or typed reading speed. Normal speed resets it to 1× (#10635). |
+| 2026-12-17 | trivial | The Group menu stays available after grouping shapes so the user can choose Ungroup on the same tab (#7018). |
 | 2026-11-23 | trivial | Selection: a double-click in a footnote or endnote selects the word and a triple-click the paragraph, as in the body; they were taken for leaving a header or footer, so nothing was selected and the caret went back to the body (#6290) |
 | 2026-11-17 | trivial | Review › Compare: the paragraphs taken from the revised document name the result's lists, the original's where the definitions match, instead of the ids they had in the revised document's own numbering, which named another list or none (#6900; `cmd::tools::tests::compare_stage0::a_revised_paragraph_keeps_its_list_in_the_result`) |
 | 2026-11-03 | trivial | Single replacement preserves selection-limited and cleared Navigation results (#4891); replacement movement and whole-story counts unchanged |
@@ -226,6 +234,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-04 | trivial | Table Sort refuses vertical merges before row reordering (#5535); ordinary and horizontal-merge sorting remains available. |
 | 2026-10-17 | trivial | Copy and Cut put RTF beside the text and HTML on the system clipboard, for programs that read RTF rather than HTML (Windows "Rich Text Format", macOS `public.rtf`, Wayland `text/rtf`; an X11 copy stays text and HTML, since arboard owns the selection there; a copy of only pictures puts its PNG (and HTML where the host writes it) on the clipboard, while a copy of only shapes carries no HTML or RTF, so pasting it back keeps every detail); Paste reads another program's RTF on macOS and X11 too, as on Windows and Wayland |
 | 2026-11-04 | trivial | Table Sort rejects malformed or nonexistent explicit columns before mutation; valid columns, the omitted-column default and history are retained (#5531). Readiness estimates unchanged. |
+| 2026-12-18 | trivial | Read-only comment cards accept focus and selection while blocking edits (#11351). |
 | 2026-11-03 | trivial | Comments: a long comment's card, balloon and fields stop at ten lines; the fields scroll, and a balloon that isn't selected shows the first ten lines of the comment and of each reply (#3382) |
 | 2026-11-03 | trivial | Over a turned picture, shape or text box, the pointer on a resize handle shows the arrow along which that handle resizes: turned 90°, the handle now at the top shows an up-down arrow (it showed left-right), turned 45° the middle handles show diagonal ones; also while the handle is dragged (#3932) |
 | 2026-11-03 | trivial | Shape Format › Size: the width and height show the interface unit and take a size typed in any unit (`3 cm`, `300 px`), applied once typed (Enter, Tab or a click elsewhere; Esc cancels), each side on its own, as Picture Format › Size does; in both, a field clicked and left without typing no longer resizes the object by the rounding of the size it shows (#4196) |

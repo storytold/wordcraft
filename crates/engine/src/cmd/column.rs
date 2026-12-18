@@ -192,7 +192,11 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             Ok(r)
         }
         "text.delete" | "text.backspace" | "text.deleteWordBack" | "text.deleteWordForward" => {
+            let before = super::anchored_text_boxes_before_delete(s);
             delete(s, &segs)?;
+            if let Some(before) = before {
+                super::repair_deleted_text_boxes(s, &before);
+            }
             super::sel_result(s)
         }
         "format.changeCase" | "format.clear" | "format.resetChar" => per_row(s, run, v, &segs),

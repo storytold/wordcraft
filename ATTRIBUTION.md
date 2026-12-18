@@ -495,3 +495,10 @@ The BSD notice for the standard PDF substitute fonts follows:
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## Local font picker test fixtures
+
+The profile picker tests use original CC0-1.0 synthetic TrueType and CFF OpenType
+outlines. [The test generator](apps/wordcraft/src/prefs/test_fonts.rs) builds both
+fonts in memory from the same synthetic contour. The generated fonts are used
+only in disposable test profiles.

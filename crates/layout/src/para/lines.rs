@@ -12,6 +12,8 @@ const MIN_LINE_WIDTH: f32 = 1.0;
 /// What a paragraph's lines are broken with: the paragraph's measures and the state the lines
 /// are broken in, from one to the next.
 struct Breaker<'e> {
+    /// Justified syllable gaps, indexed by the cluster before the gap. Empty for other text.
+    aksara_gaps: Vec<bool>,
     level: Option<&'e Level>,
     rp: wordcraft_doc::resolve::ResolvedPara,
     /// The space before the paragraph that the flow laid out above it, which a Top-and-Bottom
@@ -190,11 +192,11 @@ fn mirrored_exclusions(exclusions: &[Exclusion], width: f32) -> Vec<Exclusion> {
 
 /// Break a paragraph into lines, measure each line, apply the paragraph's alignment and place
 /// the list label. Fills `pl.lines`, `pl.height` and the label's position.
-pub(super) fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Option<&Level>) {
+pub(super) fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Option<&Level>, text: &str) {
     let width = env.width.max(MIN_LINE_WIDTH);
     let mirrored = pl.rp.bidi.then(|| mirrored_exclusions(env.exclusions, width));
     let exclusions = mirrored.as_deref().unwrap_or(env.exclusions);
-    let mut bk = Breaker::new(pl, (env, exclusions), mark_style, level);
+    let mut bk = Breaker::new(pl, (env, exclusions), mark_style, level, text);
     loop {
         let mut sc = bk.begin_line(pl);
         sc.scan(&mut bk, pl);
@@ -213,7 +215,13 @@ pub(super) fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, l
 impl<'e> Breaker<'e> {
     /// A breaker for `pl` in `env`: the paragraph's resolved properties, widths and the
     /// document settings that change how its lines break (space shrinking, far tabs, hyphenation).
-    fn new(pl: &ParaLayout, (env, exclusions): (&'e ParaEnv<'e>, &'e [Exclusion]), mark_style: u32, level: Option<&'e Level>) -> Self {
+    fn new(
+        pl: &mut ParaLayout,
+        (env, exclusions): (&'e ParaEnv<'e>, &'e [Exclusion]),
+        mark_style: u32,
+        level: Option<&'e Level>,
+        text: &str,
+    ) -> Self {
         let rp = pl.rp.clone();
         let width = env.width.max(MIN_LINE_WIDTH);
         let settings = &env.doc.settings;
@@ -224,6 +232,7 @@ impl<'e> Breaker<'e> {
             .unwrap_or(14.0)
             .max(1.0);
         Breaker {
+            aksara_gaps: mark_aksara_gaps(pl, text),
             level,
             mark_style,
             exclusions,
@@ -300,7 +309,7 @@ impl<'e> Breaker<'e> {
         if let Some((left, right)) = self.row_rest.pop_front() {
             return (left, right, narrowed);
         }
-        let mut guard = 0;
+        let (mut guard, mut slots) = (0, 0);
         loop {
             let lo = self.row_left(pl);
             // A Top-and-Bottom object ending in the paragraph's space before (or reaching into
@@ -340,9 +349,17 @@ impl<'e> Breaker<'e> {
                     return (a, b.max(a + MIN_LINE_WIDTH), narrowed);
                 }
                 Err(below) if below > self.top && guard < 50 => {
-                    self.top = below;
+                    if let Some((top, snapped)) = self.tight_slot(lo, below, slots) {
+                        self.top = top;
+                        // Single steps down the slots have their own budget: they don't use up
+                        // the guard the objects stacked below this one need.
+                        slots += 1;
+                        guard += usize::from(snapped);
+                    } else {
+                        self.top = below;
+                        guard += 1;
+                    }
                     self.space_band = false;
-                    guard += 1;
                 }
                 Ok((None, _)) | Err(_) => {
                     self.row_first = self.lines.len();
@@ -438,15 +455,56 @@ impl<'e> Breaker<'e> {
         self.top = if self.lines.len() > self.row_first {
             self.top + even_row(self.lines.get_mut(self.row_first..).unwrap_or_default())
         } else {
-            // Nothing on this row: go below the first object that ends, as when no span is wide enough.
+            // Nothing on this row: go below the first object that ends, as when no span is wide
+            // enough; down the line slots when only Tight or Through objects are in the way.
             self.space_band = false;
-            self.exclusions
+            let below = self
+                .exclusions
                 .iter()
                 .filter(|e| e.intersects_row(self.top, self.est_h, self.table_h, sc.row_lo, self.base_right))
                 .map(|e| e.bottom)
-                .reduce(f32::min)
-                .unwrap_or(self.top + self.est_h)
+                .reduce(f32::min);
+            match below {
+                Some(b) => self.tight_slot(sc.row_lo, b, 0).map_or(b, |t| t.0),
+                None => self.top + self.est_h,
+            }
         };
+    }
+
+    /// The pitch of the line slots below an object: the last line laid out here, else the first
+    /// line's height from the spacing (at-least spacing keeps its minimum, the document grid
+    /// rounds up to its pitch).
+    fn line_pitch(&self) -> f32 {
+        if let Some(l) = self.lines.last().filter(|l| l.height > 0.0) {
+            return l.height;
+        }
+        match (self.rp.line_spacing, self.grid.as_ref()) {
+            (LineSpacing::Exactly(v), _) => v,
+            (LineSpacing::AtLeast(v), Some(g)) => g.snap_height(self.est_h).max(v),
+            (LineSpacing::AtLeast(v), None) => self.est_h.max(v),
+            (LineSpacing::Multiple(m), Some(g)) => g.snap_height(self.est_h / m.max(f32::EPSILON)) * m,
+            (LineSpacing::Multiple(..), None) => self.est_h,
+        }
+    }
+
+    /// No room on the row beside objects that all are Tight or Through, the first ending at
+    /// `below`: Word tries each line slot down the lines above, one pitch at a time, and starts
+    /// in the first that clears them or fits (#6354), where Square and Top-and-Bottom text starts
+    /// at the object's bottom. Any other object in the way (square, a table) keeps the jump
+    /// below (`None`). `used` single steps taken so far; a tall object takes more than a small
+    /// budget of them and goes straight to its first slot at or below its bottom (`true`).
+    fn tight_slot(&self, lo: f32, below: f32, used: usize) -> Option<(f32, bool)> {
+        const STEPS: usize = 16;
+        let pitch = self.line_pitch();
+        if !(pitch > 0.0 && pitch.is_finite()) {
+            return None;
+        }
+        let mut hit = self.exclusions.iter().filter(|e| e.intersects_row(self.top, self.est_h, self.table_h, lo, self.base_right)).peekable();
+        if hit.peek().is_none() || !hit.all(|e| e.tight && !e.top_bottom && !e.table) {
+            return None;
+        }
+        let steps = ((below - self.top) / pitch - 1e-4).ceil().max(1.0);
+        if steps > STEPS.saturating_sub(used) as f32 { Some((self.top + steps * pitch, true)) } else { Some((self.top + pitch, false)) }
     }
 
     /// Finish the line scanned: lay out its clusters, measure and align it, and add it.
@@ -747,7 +805,7 @@ impl<'e> Breaker<'e> {
         if shrink {
             shrink_line_spaces(pl, &mut sc.xs, (c0, align_from), c1, content_end, slack);
         } else if justify && slack > 0.0 {
-            justify_line(pl, &mut sc.xs, (c0, c1, align_from), (content_end, slack), align == Align::Distribute);
+            justify_line(pl, &mut sc.xs, (c0, c1, align_from), (content_end, slack), align == Align::Distribute, &self.aksara_gaps);
         }
     }
 
@@ -901,9 +959,54 @@ fn content_end(pl: &ParaLayout, sc: &Scan, c1: usize) -> f32 {
     content_end
 }
 
-/// Stretch the line to its right edge: its spaces widen by `slack` between them, or all its
-/// clusters by an equal share when `distribute` (or there are no spaces).
-fn justify_line(pl: &ParaLayout, xs: &mut [f32], (c0, c1, align_from): (usize, usize, usize), (content_end, slack): (f32, f32), distribute: bool) {
+/// These scripts can run for a whole line without a space. On justified lines allow wrapping
+/// and expansion between adjacent syllables of the same script (#7869). Use the paragraph's
+/// grapheme boundaries even where a style change split the drawing of a consonant stack.
+fn mark_aksara_gaps(pl: &mut ParaLayout, text: &str) -> Vec<bool> {
+    if pl.rp.align != Align::Justify || text.is_ascii() {
+        return Vec::new();
+    }
+    let mut gaps = Vec::new();
+    let mut previous: Option<&mut Cluster> = None;
+    let mut prior_script = None;
+    for (i, c) in pl.clusters.iter_mut().enumerate() {
+        if pl.joined_cluster_starts.binary_search(&c.start).is_err() {
+            let script = match text.get(c.start..c.end).and_then(|s| s.chars().next()).map(u32::from) {
+                Some(0x1B05..=0x1B33 | 0x1B45..=0x1B4C) => Some("Balinese"),
+                Some(0xA984..=0xA9B2) => Some("Javanese"),
+                Some(0x11F02 | 0x11F04..=0x11F10 | 0x11F12..=0x11F33) => Some("Kawi"),
+                _ => None,
+            }
+            .filter(|_| c.kind == ClKind::Text);
+            // A glyphless continuation of a ligature must travel with its head.
+            if script.is_some()
+                && script == prior_script
+                && c.g1 > c.g0
+                && let Some(prev) = previous
+                && prev.kind == ClKind::Text
+                && prev.end == c.start
+            {
+                prev.break_after = true;
+                gaps.resize(i.saturating_sub(1), false);
+                gaps.push(true);
+            }
+            prior_script = script;
+        }
+        previous = Some(c);
+    }
+    gaps
+}
+
+/// Stretch spaces and eligible syllable gaps to reach the margin. Distributed alignment
+/// expands every gap between characters.
+fn justify_line(
+    pl: &ParaLayout,
+    xs: &mut [f32],
+    (c0, c1, align_from): (usize, usize, usize),
+    (content_end, slack): (f32, f32),
+    distribute: bool,
+    aksara_gaps: &[bool],
+) {
     // Spaces before the line's first character (after the last tab) keep their width, as in Word:
     // text indented with spaces stays where the spaces put it. Zero-width markers (a bookmark,
     // hidden text), floating objects' anchors and the break a line ends with don't count as a
@@ -915,11 +1018,14 @@ fn justify_line(pl: &ParaLayout, xs: &mut [f32], (c0, c1, align_from): (usize, u
         })
     };
     let text_from = (align_from..c1).find(|k| !blank(*k)).unwrap_or(c1);
-    // Spaces inside the content.
-    let spaces: Vec<usize> = (text_from..c1)
-        .filter(|k| pl.clusters.get(*k).is_some_and(|c| c.kind == ClKind::Space) && xs.get(k - c0).copied().unwrap_or(f32::MAX) < content_end - 0.01)
+    // At a wrap the gap belongs to neither line. Never expand after the last syllable.
+    let gaps: Vec<usize> = (text_from..c1)
+        .filter(|&k| {
+            (k + 1 < c1 && aksara_gaps.get(k) == Some(&true))
+                || (pl.clusters.get(k).is_some_and(|c| c.kind == ClKind::Space) && xs.get(k - c0).copied().unwrap_or(f32::MAX) < content_end - 0.01)
+        })
         .collect();
-    if distribute || spaces.is_empty() {
+    if distribute || gaps.is_empty() {
         // Distributed across the gaps between the first and last characters: spaces hanging at
         // the line's end take none, so the last character reaches the margin.
         let text_to = (text_from..c1).rev().find(|k| !blank(*k)).map_or(text_from, |k| k + 1);
@@ -933,14 +1039,14 @@ fn justify_line(pl: &ParaLayout, xs: &mut [f32], (c0, c1, align_from): (usize, u
         }
         return;
     }
-    let per = slack / spaces.len() as f32;
+    let per = slack / gaps.len() as f32;
     let mut add = 0.0;
     let mut si = 0;
     for k in text_from..c1 {
         if let Some(v) = xs.get_mut(k - c0) {
             *v += add;
         }
-        if spaces.get(si) == Some(&k) {
+        if gaps.get(si) == Some(&k) {
             add += per;
             si += 1;
         }
@@ -1393,6 +1499,21 @@ fn row_spans(
     current: bool,
 ) -> Result<VecDeque<(f32, f32)>, f32> {
     let lo = if tight_indent { tight_row_start(exclusions, (top, h, table_h), lo) } else { lo };
+    wrap_spans(exclusions, (top, h, table_h), (lo, hi), Some(current))
+}
+
+/// Spans clear for the whole height of a block. The block supplies its own required width.
+pub(crate) fn block_spans(exclusions: &[Exclusion], height: f32, bounds: (f32, f32)) -> Result<VecDeque<(f32, f32)>, f32> {
+    // Unlike a text line, a table fragment can end where another table starts.
+    wrap_spans(exclusions, (0.0, height, height.next_down()), bounds, None)
+}
+
+fn wrap_spans(
+    exclusions: &[Exclusion],
+    (top, h, table_h): (f32, f32, f32),
+    (lo, hi): (f32, f32),
+    layout_2013: Option<bool>,
+) -> Result<VecDeque<(f32, f32)>, f32> {
     let here: Vec<&Exclusion> = exclusions.iter().filter(|e| e.intersects_row(top, h, table_h, lo, hi)).collect();
     if let Some(below) = here.iter().filter(|e| e.top_bottom).map(|e| e.bottom).reduce(f32::max) {
         return Err(below);
@@ -1402,7 +1523,7 @@ fn row_spans(
     let mut taken: Vec<(f32, f32, f32, f32)> = Vec::new();
     for e in &here {
         let first = taken.len();
-        let min = min_span(e, current);
+        let min = layout_2013.map_or(0.0, |current| min_span(e, current));
         match &e.contour {
             None => taken.push((e.left, e.right, e.bottom, min)),
             Some(c) => taken.extend(c.occupied(top - e.top, top + h - e.top).into_iter().map(|(a, b)| (a + e.left, b + e.left, e.bottom, min))),

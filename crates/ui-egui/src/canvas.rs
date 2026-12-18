@@ -536,9 +536,16 @@ impl Default for CanvasState {
     }
 }
 
-/// Settles the reading size and Web Layout's width from the room, and returns the text anchor to restore after a
-/// Read Mode reflow.
-fn update_viewport(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side: f32, ctx: &egui::Context) -> Option<Pos> {
+/// Settles the reading size and Web Layout's width from the room the real run is given, and returns the text anchor to
+/// restore after a Read Mode reflow.
+fn update_viewport(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side: f32, ui: &Ui) -> Option<Pos> {
+    // A measuring run is offered less room than the real one: a size it settled was undone by the real run in the same
+    // frame. In Read Mode each undo laid the columns out again from the first text on screen, a column further back
+    // every time; in Web Layout it restarted the wait for a resize to settle.
+    if ui.is_sizing_pass() {
+        return None;
+    }
+    let ctx = ui.ctx();
     let mut reflow_anchor: Option<Pos> = None;
     if app.session.view.read_mode {
         let scale = ReadingView::screen_scale(app.session.view.read_zoom.clamp(0.75, 1.5));
@@ -582,8 +589,8 @@ fn update_viewport(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side
 }
 
 /// The layout the pass shows, after the viewport sizes are settled.
-fn prepare_layout(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side: f32, ctx: &egui::Context) -> Arc<DocLayout> {
-    let reflow_anchor = update_viewport(app, full, metrics, side, ctx);
+fn prepare_layout(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side: f32, ui: &Ui) -> Arc<DocLayout> {
+    let reflow_anchor = update_viewport(app, full, metrics, side, ui);
     let layout = shown_layout(app);
     if let Some(anchor) = reflow_anchor
         && let Some(page) = reading_anchor_page(&layout, &anchor)
@@ -855,7 +862,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
     let full = ui.available_rect_before_wrap();
     let Some(metrics) = reading_metrics::read(ui) else { return };
     let side = app.canvas.page_side.unwrap_or(0.0);
-    let layout = prepare_layout(app, full, &metrics, side, ui.ctx());
+    let layout = prepare_layout(app, full, &metrics, side, ui);
     if app.session.view.read_mode {
         show_reading(app, ui, &layout, full, &metrics);
     } else {
@@ -1131,7 +1138,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     {
         app.canvas.mini_dismissed = None;
     }
-    balloons::balloons(app, ui, &out, layout);
+    balloons::balloons(app, ui, &out, layout, view_rect);
     if show_rulers {
         rulers::page_rulers(app, ui, &out, layout);
     } else if app.canvas.table_resize.as_ref().is_some_and(crate::table_resize::ResizeDrag::on_ruler) {

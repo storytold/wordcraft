@@ -217,17 +217,18 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolve
         app.canvas.pending_comment_focus = None;
         app.canvas.focus_pending = false;
     }
+    // Read-only cards still take focus so the user can select and copy their text.
     let out = TextField::new(tl!("Comment").to_owned(), Bind::given(shown))
         .id(field)
         .lines(FIELD_LINES)
         .max_lines(COMMENT_ROWS)
         .sizing(Sizing::FillWidth)
         .placeholder(tl!("Add a comment").to_owned())
-        .enabled(editable)
+        .read_only(!editable)
         .show(ui);
     // A click or Tab into the card's text picks its comment, so its range is outlined on the page (#10108).
     pick_while_focused(app, ui, field, id);
-    if resolved || draft_blocked {
+    if !editable {
         return;
     }
     for event in out.events.iter() {
