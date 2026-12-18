@@ -20,30 +20,61 @@ use crate::WordApp;
 /// Whether this system has an app chooser to hand a file to.
 pub(crate) const AVAILABLE: bool = cfg!(any(target_os = "linux", windows));
 
-/// The kinds of file Open With… offers: documents, spreadsheets, presentations, PDF and text, in
-/// formats that can't hold macros. Programs, scripts and every format that can hold macros (the
-/// macro-enabled and older binary Office formats, OpenDocument files) are only saved, never handed
-/// on: the check is by name, and those formats may run code whatever their name says.
-const OPENABLE: [&str; 7] = ["xlsx", "docx", "pptx", "csv", "rtf", "txt", "pdf"];
+/// The kinds of file Open With… offers: documents, spreadsheets, presentations, rich text and
+/// plain text, in formats that can't hold macros. Programs, scripts and every format that can hold
+/// macros or scripts (the macro-enabled and older binary Office formats, OpenDocument files, PDF)
+/// are only saved, never handed on. The name alone doesn't decide: see [`openable`].
+const OPENABLE: [&str; 6] = ["xlsx", "docx", "pptx", "csv", "rtf", "txt"];
 
-/// Whether Open With… offers a file called `name`: a plain file name (no folder, not hidden) of
-/// a kind in [`OPENABLE`].
-pub(crate) fn openable(name: &str) -> bool {
+/// Whether Open With… offers a file called `name` holding `bytes`: a plain file name (no folder,
+/// not hidden) of a kind in [`OPENABLE`], whose content is that kind of file. The name is whatever
+/// the document's author chose, so the bytes are checked too: an older binary Office file (which
+/// can hold macros) named `data.docx`, or a zip with a macro project named `data.xlsx`, is only
+/// saved. An app that opens files by their content would otherwise open it as what it is.
+pub(crate) fn openable(name: &str, bytes: &[u8]) -> bool {
     if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', ':']) {
         return false;
     }
-    Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|ext| OPENABLE.iter().any(|ok| ok.eq_ignore_ascii_case(ext)))
+    let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let ext = ext.to_ascii_lowercase();
+    if !OPENABLE.contains(&ext.as_str()) {
+        return false;
+    }
+    match ext.as_str() {
+        "xlsx" | "docx" | "pptx" => is_macro_free_package(bytes),
+        "rtf" => bytes.starts_with(b"{\\rtf"),
+        "csv" | "txt" => is_plain_text(bytes),
+        _ => false,
+    }
 }
 
-/// Why Open With… can't open a file called `name` here, or `None` when it can: no chooser on this
-/// system, a kind of file that is only saved, or (for an agent's request) a temporary folder
-/// outside the folders it may write in. Checked when Open With is asked for, so a request that
-/// is refused says so in its result.
-pub(crate) fn open_with_refusal(name: &str) -> Option<String> {
+/// An Office Open XML package (a zip with `[Content_Types].xml`) with no macro project, Excel 4
+/// macro sheet or macro-enabled content. The names of a zip's entries are stored unencoded in its
+/// headers, so they can be looked for in the bytes without opening the archive; a package that
+/// can't be read that way is not offered.
+fn is_macro_free_package(bytes: &[u8]) -> bool {
+    const MACROS: [&[u8]; 4] = [b"vbaProject", b"vbaData", b"macrosheets", b"macroEnabled"];
+    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    bytes.starts_with(b"PK\x03\x04") && has(b"[Content_Types].xml") && !MACROS.iter().any(|m| has(m))
+}
+
+/// Text, not a binary file with a text name: no NUL bytes (every older binary Office file and zip
+/// has them), except in UTF-16 text, which starts with its byte order mark.
+fn is_plain_text(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) || !bytes.contains(&0)
+}
+
+/// Why Open With… can't open `file` here, or `None` when it can: no chooser on this system, a kind
+/// of file that is only saved, or (for an agent's request) a temporary folder outside the folders
+/// it may write in. Checked when Open With is asked for, so a request that is refused says so in
+/// its result.
+pub(crate) fn open_with_refusal(file: &EmbeddedFile) -> Option<String> {
     if !AVAILABLE {
         return Some(tl!("Opening embedded files isn't available on this system yet. Save a copy instead.").to_string());
     }
-    if !openable(name) {
+    if !openable(&file.name, &file.bytes) {
         return Some(tl!("This kind of file can only be saved, not opened from the document.").to_string());
     }
     // The copy is a write like any other: an agent's request may only write inside its folders.
@@ -203,7 +234,7 @@ impl WordApp {
             app.status(why.clone());
             Err(why)
         };
-        if let Some(why) = open_with_refusal(&file.name) {
+        if let Some(why) = open_with_refusal(&file) {
             return refuse(self, why);
         }
         let root = std::env::temp_dir();
@@ -254,18 +285,40 @@ impl WordApp {
 mod tests {
     use super::*;
 
+    const PACKAGE: &[u8] = b"PK\x03\x04 [Content_Types].xml word/document.xml";
+
     #[test]
     fn only_documents_are_offered() {
-        for ok in ["oleObject1.xlsx", "Budget.XLSX", "notes.pdf", "Report.docx"] {
-            assert!(openable(ok), "{ok}");
+        for ok in ["oleObject1.xlsx", "Budget.XLSX", "Report.docx", "deck.pptx"] {
+            assert!(openable(ok, PACKAGE), "{ok}");
         }
-        // Formats that can hold macros are only saved (#8823 review).
-        for no in ["macros.xlsm", "old.xls", "old.doc", "old.ppt", "calc.ods", "text.odt"] {
-            assert!(!openable(no), "{no}");
+        assert!(openable("notes.txt", b"plain text"));
+        assert!(openable("list.csv", b"a,b\n1,2\n"));
+        assert!(openable("wide.txt", b"\xFF\xFEh\0i\0"));
+        assert!(openable("letter.rtf", b"{\\rtf1\\ansi hello}"));
+        // Formats that can hold macros or scripts are only saved (#8823 review).
+        for no in ["macros.xlsm", "old.xls", "old.doc", "old.ppt", "calc.ods", "text.odt", "notes.pdf"] {
+            assert!(!openable(no, PACKAGE), "{no}");
         }
         for no in ["setup.exe", "run.bat", "script.sh", "noextension", ".hidden.xlsx", "../up.xlsx", "a\\b.xlsx", "C:x.xlsx", ""] {
-            assert!(!openable(no), "{no}");
+            assert!(!openable(no, PACKAGE), "{no}");
         }
+    }
+
+    /// The name is the author's choice, so the bytes decide (#8823 review): an older binary file or
+    /// a macro-enabled package under a safe name is only saved.
+    #[test]
+    fn a_file_is_offered_only_if_its_bytes_are_what_its_name_says() {
+        let binary_office = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\0\0\0\0 macros";
+        for name in ["data.docx", "data.xlsx", "data.pptx", "data.rtf", "data.txt", "data.csv"] {
+            assert!(!openable(name, binary_office), "{name}");
+        }
+        assert!(!openable("data.xlsx", b"PK\x03\x04 [Content_Types].xml xl/vbaProject.bin"));
+        assert!(!openable("data.xlsx", b"PK\x03\x04 [Content_Types].xml xl/macrosheets/sheet1.xml"));
+        assert!(!openable("data.docx", b"PK\x03\x04 no content types"));
+        assert!(!openable("data.rtf", PACKAGE));
+        assert!(!openable("data.docx", b"just text"));
+        assert!(!openable("data.pdf", b"%PDF-1.7"));
     }
 
     #[test]

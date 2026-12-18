@@ -192,7 +192,7 @@ pub(crate) fn open_embedded_file(app: &mut WordApp, file: EmbeddedFile) -> Dialo
         prompt
             .paragraph(tl!("Opening embedded files isn't available on this system yet. You can save a copy."))
             .default_choice(PromptChoice::Alternate)
-    } else if !crate::open_with::openable(&name) {
+    } else if !crate::open_with::openable(&name, &file.bytes) {
         prompt.paragraph(tl!("This kind of file can only be saved, not opened from the document.")).default_choice(PromptChoice::Alternate)
     } else {
         prompt

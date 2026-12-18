@@ -960,8 +960,9 @@ impl WordApp {
                     return Some(match wordcraft_engine::cmd::objects::embedded_file(&self.session) {
                         Ok(file) => {
                             let name = file.name.clone();
+                            let open_with = crate::open_with::open_with_refusal(&file).is_none();
                             dialogs::prompts::open_embedded_file(self, file);
-                            Ok(json!({"pending": "embeddedFile", "name": name, "openWith": crate::open_with::open_with_refusal(&name).is_none()}))
+                            Ok(json!({"pending": "embeddedFile", "name": name, "openWith": open_with}))
                         }
                         Err(why) => Err(why.into()),
                     });
@@ -992,7 +993,7 @@ impl WordApp {
                         let Some(file) = prompt.tag_as::<wordcraft_engine::cmd::objects::EmbeddedFile>() else {
                             return Some(Err("no embedded file question is open".into()));
                         };
-                        if let Some(why) = crate::open_with::open_with_refusal(&file.name) {
+                        if let Some(why) = crate::open_with::open_with_refusal(file) {
                             return Some(Err(why));
                         }
                     }
