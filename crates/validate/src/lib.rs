@@ -332,7 +332,9 @@ fn is_resolved_main(pkg: &Package, name: &str) -> bool {
 
 /// Whether relationship or entry discovery was incomplete: the entry list is a prefix, an
 /// unreadable entry has no identity, or a relationships part that could extend reachability
-/// (`_rels/.rels`, or one whose owner is reachable or the main part) was not fully read. A part
+/// (`_rels/.rels`, or one whose owner is reachable or the main part) was not fully read or is
+/// not a well-formed relationships inventory (a malformed element can swallow a relationship
+/// without marking the part incomplete). A part
 /// missing from `pkg.reachable` is then not proven unreached.
 fn discovery_incomplete(pkg: &Package) -> bool {
     observation_contract! {
@@ -348,7 +350,7 @@ fn discovery_incomplete(pkg: &Package) -> bool {
         return true;
     }
     pkg.rels.iter().any(|rp| {
-        rp.incomplete
+        (rp.incomplete || !rp.inventory_complete)
             && (rp.name.eq_ignore_ascii_case("_rels/.rels")
                 || rels_owner_name(&rp.name).is_some_and(|owner| part_reached(pkg, &owner) || is_resolved_main(pkg, &owner)))
     })

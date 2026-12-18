@@ -446,6 +446,16 @@ fn incomplete_relationship_discovery_keeps_the_measured_grade() {
     let f = doctype_finding(&report, "word/header1.xml");
     assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::ByConstruction), "{report:?}");
 
+    // A malformed element name swallows the header relationship without marking the part incomplete;
+    // the part is still not a well-formed inventory, so the header is not proven unreached.
+    let mut swallowed = Doc::minimal();
+    swallowed.add_with_override("word/header1.xml", CT_HEADER, header_with_doctype());
+    swallowed.set_doc_rels(&format!(r#"<<<bad<Relationship Id="r1" Type="{R_NS}/header" Target="header1.xml"/>"#));
+    let swallowed_report = validate_bytes(&swallowed.build());
+    assert_eq!(swallowed_report.verdict, Verdict::Fail, "{swallowed_report:?}");
+    let f = doctype_finding(&swallowed_report, "word/header1.xml");
+    assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::ByConstruction), "{swallowed_report:?}");
+
     // Control: the same package with complete discovery and no relationship stays unestablished.
     let mut orphan = Doc::minimal();
     orphan.add_with_override("word/header1.xml", CT_HEADER, header_with_doctype());
