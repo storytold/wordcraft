@@ -1,4 +1,4 @@
-use craft::ui::contract::{Bind, Props as _, Show as _};
+use craft::ui::contract::{Bind, Show as _};
 use craft::ui::patterns::form_dialogs::{FormButtons, FormCx};
 use craft::ui::runtime::env::Label;
 use craft::ui::text::TextField;
