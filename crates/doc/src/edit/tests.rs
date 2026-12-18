@@ -118,6 +118,48 @@ fn copy_paste_round_trip() {
     assert!(d.plain_text(StoryRef::Body).starts_with("XYalpha"));
 }
 
+#[test]
+fn remapped_move_groups_get_fresh_destination_names() {
+    use crate::{Revision, RevisionKind};
+
+    let mut destination = doc(&["destination"]);
+    destination.revisions.push(Revision { kind: RevisionKind::Delete, move_name: Some("move1".into()), ..Default::default() });
+    let source_revisions = [
+        Revision { kind: RevisionKind::Delete, move_name: Some("move1".into()), ..Default::default() },
+        Revision { kind: RevisionKind::Insert, move_name: Some("move1".into()), ..Default::default() },
+        Revision { kind: RevisionKind::Delete, move_name: Some("move2".into()), ..Default::default() },
+        Revision { kind: RevisionKind::Insert, move_name: Some("move2".into()), ..Default::default() },
+    ];
+    let mut fragment = Fragment::from_text("from one\nto one\nfrom two\nto two");
+    for (block, revision, kind) in
+        [(0, 0, RevisionKind::Delete), (1, 1, RevisionKind::Insert), (2, 2, RevisionKind::Delete), (3, 3, RevisionKind::Insert)]
+    {
+        let Some(Block::Para(para)) = fragment.blocks.get_mut(block) else {
+            panic!("expected paragraph");
+        };
+        match kind {
+            RevisionKind::Delete => para.runs[0].props.del = Some(revision),
+            RevisionKind::Insert => para.runs[0].props.ins = Some(revision),
+            RevisionKind::Format => panic!("unexpected format revision"),
+        }
+    }
+
+    destination.remap_fragment_revisions(&mut fragment, &source_revisions);
+
+    let names: Vec<_> = fragment
+        .blocks
+        .iter()
+        .map(|block| {
+            let Block::Para(para) = block else {
+                panic!("expected paragraph");
+            };
+            let revision = para.runs[0].props.ins.or(para.runs[0].props.del).unwrap();
+            destination.revisions[revision as usize].move_name.as_deref().unwrap()
+        })
+        .collect();
+    assert_eq!(names, ["move2", "move2", "move3", "move3"]);
+}
+
 /// Shading a pasted paragraph gets from its style is kept as direct shading on an empty unshaded destination (#6157).
 #[test]
 fn paste_keeps_source_style_shading() {

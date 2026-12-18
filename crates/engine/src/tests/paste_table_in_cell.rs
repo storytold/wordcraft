@@ -65,7 +65,7 @@ fn paste_all_keeps_tables_in_copy_order_inside_the_cell() {
         for prefix in ["first", "second"] {
             copy(&mut s, table(prefix, 1, 3));
             let frag = s.clipboard.as_ref().unwrap();
-            s.clip_history.push(frag, &frag.clipboard_text());
+            s.clip_history.push_from(frag, &frag.clipboard_text(), s.document_id(), &s.doc.revisions);
         }
         s.run("edit.pasteAllClipboard", &json!({})).unwrap();
         let pasted: Vec<_> = t0(&s).rows[1].cells[col].blocks.iter().filter_map(|b| b.as_table()).map(|t| cell_text(&t.rows[0].cells[0])).collect();
