@@ -373,7 +373,11 @@ fn shown_bar(app: &mut WordApp) -> Option<Bar> {
     }
     let tag = offers.unlisted.into_iter().find(|t| {
         !app.packs_rt.dismissed_tags.contains(&(document, t.clone()))
-            && (!app.ui.proofing_pack_dismissals.iter().any(|saved| saved.eq_ignore_ascii_case(t))
+            && (!app
+                .ui
+                .proofing_pack_dismissals
+                .iter()
+                .any(|saved| matches!(saved, crate::prefs::ProofingPackDismissal::Tag(tag) if tag.eq_ignore_ascii_case(t)))
                 || packs::fetching()
                 || app.packs_rt.errors.contains_key(""))
     })?;
@@ -417,7 +421,8 @@ pub(crate) fn pack_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
                     notice = notice.lines([e.clone()]);
                 }
                 let out = notice.show(ui);
-                let permanent = clicked(&Button::new(tl!("Don't ask again")).id_salt(("dont_ask", "pack", &pack.locale)).show(ui));
+                let already = permanently_dismissed(app, &pack.locale, &packs::available());
+                let permanent = !already && clicked(&Button::new(tl!("Don't ask again")).id_salt(("dont_ask", "pack", &pack.locale)).show(ui));
                 if let Some((done, total)) = running {
                     Progress::new(done.min(total) as f32 / total as f32).show(ui);
                     let pct = (done.min(total) * 100 / total).to_string();
@@ -433,7 +438,7 @@ pub(crate) fn pack_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
                 app.packs_rt.dismissed.insert((document, pack.locale.clone()));
             }
             if permanent {
-                remember_dismissal(app, &pack.locale);
+                remember_dismissal(app, crate::prefs::ProofingPackDismissal::Pack(pack.locale.clone()));
             }
         }
         Bar::Unlisted(tag) => {
@@ -451,7 +456,12 @@ pub(crate) fn pack_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
                     notice = notice.lines([e.clone()]);
                 }
                 let out = notice.show(ui);
-                let permanent = clicked(&Button::new(tl!("Don't ask again")).id_salt(("dont_ask", "tag", &tag)).show(ui));
+                let already = app
+                    .ui
+                    .proofing_pack_dismissals
+                    .iter()
+                    .any(|saved| matches!(saved, crate::prefs::ProofingPackDismissal::Tag(saved) if saved.eq_ignore_ascii_case(&tag)));
+                let permanent = !already && clicked(&Button::new(tl!("Don't ask again")).id_salt(("dont_ask", "tag", &tag)).show(ui));
                 if fetching {
                     Spinner::new().show(ui);
                     Text::new(tl!("Getting the list of languages…").to_string()).show(ui);
@@ -466,16 +476,19 @@ pub(crate) fn pack_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
                 app.packs_rt.dismissed_tags.insert((document, tag.clone()));
             }
             if permanent {
-                remember_dismissal(app, &tag);
+                remember_dismissal(app, crate::prefs::ProofingPackDismissal::Tag(tag.clone()));
             }
         }
     }
 }
 
-fn remember_dismissal(app: &mut WordApp, identifier: &str) {
-    let identifier = identifier.trim().replace('_', "-").to_ascii_lowercase();
-    if !app.ui.proofing_pack_dismissals.iter().any(|saved| saved.eq_ignore_ascii_case(&identifier)) {
-        app.ui.proofing_pack_dismissals.push(identifier);
+fn remember_dismissal(app: &mut WordApp, dismissal: crate::prefs::ProofingPackDismissal) {
+    let dismissal = match dismissal {
+        crate::prefs::ProofingPackDismissal::Pack(id) => crate::prefs::ProofingPackDismissal::Pack(id.trim().replace('_', "-").to_ascii_lowercase()),
+        crate::prefs::ProofingPackDismissal::Tag(id) => crate::prefs::ProofingPackDismissal::Tag(id.trim().replace('_', "-").to_ascii_lowercase()),
+    };
+    if !app.ui.proofing_pack_dismissals.contains(&dismissal) {
+        app.ui.proofing_pack_dismissals.push(dismissal);
         if let Some(Err(error)) = app.flush_prefs() {
             app.status(error);
         }
@@ -484,9 +497,18 @@ fn remember_dismissal(app: &mut WordApp, identifier: &str) {
 }
 
 fn permanently_dismissed(app: &WordApp, locale: &str, index: &[Pack]) -> bool {
-    app.ui.proofing_pack_dismissals.iter().any(|saved| {
-        saved.eq_ignore_ascii_case(locale) || packs::pack_for_tag(saved, index).is_some_and(|pack| pack.locale.eq_ignore_ascii_case(locale))
+    app.ui.proofing_pack_dismissals.iter().any(|saved| match saved {
+        crate::prefs::ProofingPackDismissal::Pack(id) => id.eq_ignore_ascii_case(locale),
+        crate::prefs::ProofingPackDismissal::Tag(tag) => packs::pack_for_tag(tag, index).is_some_and(|pack| pack.locale.eq_ignore_ascii_case(locale)),
     })
+}
+
+fn reset_dismissals(app: &mut WordApp) {
+    app.ui.proofing_pack_dismissals.clear();
+    app.packs_rt.missing = None;
+    if let Some(Err(error)) = app.flush_prefs() {
+        app.status(error);
+    }
 }
 
 /// Whether the bar for `pack` was closed in `document`: for the pack itself, or for a language
@@ -656,11 +678,7 @@ fn status_text(row: &LanguageRow, running: Option<(u64, u64)>) -> String {
 /// where its proofing comes from and what can be done, and Add a language….
 pub(crate) fn your_languages(app: &mut WordApp, ui: &mut Ui) {
     if clicked(&Button::new(tl!("Reset dismissed pack offers")).id_salt("reset_pack_dismissals").show(ui)) {
-        app.ui.proofing_pack_dismissals.clear();
-        app.packs_rt.missing = None;
-        if let Some(Err(error)) = app.flush_prefs() {
-            app.status(error);
-        }
+        reset_dismissals(app);
     }
     let env = Env::of(ui);
     let format = env.format();
@@ -1956,13 +1974,25 @@ mod tests {
         let kl = packs::Pack { locale: "kl".into(), ..FixedBackend::sample().packs[0].clone() };
         let other = packs::Pack { locale: "pt-pt".into(), ..kl.clone() };
         let index = vec![kl.clone(), other.clone()];
-        a.ui.proofing_pack_dismissals = vec!["KL-gl".into()];
+        super::remember_dismissal(&mut a, crate::prefs::ProofingPackDismissal::Tag("KL_gl".into()));
         assert!(super::permanently_dismissed(&a, &kl.locale, &index));
         assert!(!super::permanently_dismissed(&a, &other.locale, &index));
-        a.ui.proofing_pack_dismissals.clear();
-        assert!(!super::permanently_dismissed(&a, &kl.locale, &index), "Language Options reset restores the offer");
         let saved = serde_json::to_string(&a.prefs()).unwrap();
-        assert_eq!(serde_json::from_str::<crate::prefs::Prefs>(&saved).unwrap().proofing_pack_dismissals, Vec::<String>::new());
+        let prefs = serde_json::from_str::<crate::prefs::Prefs>(&saved).unwrap();
+        assert_eq!(prefs.proofing_pack_dismissals, vec![crate::prefs::ProofingPackDismissal::Tag("kl-gl".into())]);
+        let mut reloaded = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        reloaded.apply_prefs(prefs);
+        assert!(super::permanently_dismissed(&reloaded, &kl.locale, &index), "unlisted alias remains dismissed after list lookup");
+
+        super::remember_dismissal(&mut reloaded, crate::prefs::ProofingPackDismissal::Pack("pt-pt".into()));
+        assert!(
+            !super::permanently_dismissed(&reloaded, &kl.locale, std::slice::from_ref(&kl)),
+            "a missing exact pack dismissal cannot hide its sibling"
+        );
+        assert!(super::permanently_dismissed(&reloaded, &other.locale, &index));
+        super::reset_dismissals(&mut reloaded);
+        assert!(!super::permanently_dismissed(&reloaded, &kl.locale, &index), "Language Options reset restores the offer");
+        assert!(reloaded.ui.proofing_pack_dismissals.is_empty());
         let old = serde_json::from_str::<crate::prefs::Prefs>(r#"{"checkSpelling":true}"#).unwrap();
         assert!(old.proofing_pack_dismissals.is_empty(), "older preferences retain defaults");
     }
