@@ -1,8 +1,11 @@
 //! Monotonic candidate budget meter for structural validation checks (G3).
 //!
-//! Each check declares three limits matching [`crate::Limits`]: candidate count
-//! (`facts`/`entries`), retained raw bytes (`part_bytes`/`total_bytes`), and finding cap
-//! (`findings_per_rule`).
+//! Each check declares three limits: candidate count, retained raw bytes, and finding cap.
+//! Each is a running total for the whole check (across every candidate charged to the meter, and
+//! every rule whose findings are charged to it), not a per-part or per-rule cap. The
+//! [`crate::Limits`] fields `facts`/`entries`, `part_bytes`/`total_bytes`, and `findings_per_rule`
+//! are only suggested sources for the values; `part_bytes` and `findings_per_rule` are enforced
+//! per part and per rule elsewhere, so a check must choose a value that suits its own totals.
 //!
 //! # Construction boundaries and cost basis
 //!
@@ -143,10 +146,12 @@ impl Encounter<'_> {
 
 /// Monotonic resource meter for a single validation check (G3).
 ///
-/// Tracks the three limits a check declares:
-/// - candidate count (`max_candidates`, matching `Limits::facts` / `Limits::entries`),
-/// - retained raw bytes (`max_retained_bytes`, matching `Limits::part_bytes` / `Limits::total_bytes`),
-/// - finding cap (`max_findings`, matching `Limits::findings_per_rule`).
+/// Tracks the three limits a check declares, each a running total for the whole check:
+/// - candidate count (`max_candidates`; `Limits::facts` / `Limits::entries` are suggested sources),
+/// - retained raw bytes (`max_retained_bytes`; summed over every charged candidate, so
+///   `Limits::part_bytes`, a per-part cap, is not equivalent; `Limits::total_bytes` is a suggested source),
+/// - finding cap (`max_findings`; counted across all rules charged to this meter, unlike the
+///   per-rule `Limits::findings_per_rule`, which is only a suggested source).
 ///
 /// Structural invariants:
 /// - Charges append strictly in **call order** with no reorder, refund, release, decrement, or
@@ -241,7 +246,6 @@ impl CandidateBudget {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{CandidateBudget, Encounter, RawCandidate};
     use crate::package::Entry;
@@ -280,73 +284,34 @@ mod tests {
 
     #[test]
     fn charge_at_encounter_ordering_makes_withholding_neutral() {
-        // Two passes over the same stream of (raw_bytes, has_potential_finding) candidates:
-        // pass A admits candidate 0 and emits its finding; pass B withholds candidate 0,
-        // yet BOTH charge the candidate and spend its potential finding at encounter through
-        // the Encounter handle. The passes must genuinely differ in emitted output while
-        // maintaining identical meter state and identical outcomes for every later candidate.
-        let stream: &[(&[u8], bool)] = &[(b"123456", true), (b"7890", false), (b"ab", true)];
+        // The meter has no notion of admission or withholding: a finding slot is spent exactly
+        // when `charge_finding` is called on the encounter, and never otherwise. A caller that
+        // follows the adoption requirement (charge the potential finding at encounter, whether
+        // or not the candidate is later withheld) spends the slot, so the next encounter's
+        // finding is the one that crosses the cap. The type cannot force a caller to do so.
+        let mut budget = CandidateBudget::new(10, 10, 1);
+        let mut first = charge_entry(&mut budget, b"a");
+        first.charge_finding();
+        assert!(!first.exhausted());
+        assert_eq!(first.findings_charged(), 1);
+        let mut second = charge_entry(&mut budget, b"b");
+        assert!(!second.exhausted());
+        second.charge_finding();
+        assert!(second.exhausted());
+        assert_eq!((budget.candidates_charged(), budget.bytes_charged(), budget.findings_charged()), (2, 2, 2));
 
-        struct PassResult {
-            trace: Vec<(usize, u64, usize, bool)>,
-            final_state: (usize, u64, usize, bool),
-            emitted_candidates: Vec<usize>,
-            emitted_findings: Vec<usize>,
-        }
+        // A caller that skips the finding charge for the first candidate leaves the cap open for
+        // the second: the meter only reflects what was charged.
+        let mut skipped = CandidateBudget::new(10, 10, 1);
+        assert!(!charge_entry(&mut skipped, b"a").exhausted());
+        let mut second = charge_entry(&mut skipped, b"b");
+        second.charge_finding();
+        assert!(!second.exhausted());
+        assert_eq!(skipped.findings_charged(), 1);
+    }
 
-        let run = |limits: (usize, u64, usize), items: &[(&[u8], bool)], withhold_first: bool| -> PassResult {
-            let mut budget = CandidateBudget::new(limits.0, limits.1, limits.2);
-            let mut trace = Vec::new();
-            let mut emitted_candidates = Vec::new();
-            let mut emitted_findings = Vec::new();
-            for (idx, &(raw, has_finding)) in items.iter().enumerate() {
-                let mut enc = charge_entry(&mut budget, raw);
-                if has_finding {
-                    enc.charge_finding();
-                }
-                let withheld = withhold_first && idx == 0;
-                if !withheld && !enc.exhausted() {
-                    emitted_candidates.push(idx);
-                    if has_finding {
-                        emitted_findings.push(idx);
-                    }
-                }
-                trace.push((enc.candidates_charged(), enc.bytes_charged(), enc.findings_charged(), enc.exhausted()));
-            }
-            let final_state = (budget.candidates_charged(), budget.bytes_charged(), budget.findings_charged(), budget.exhausted());
-            PassResult { trace, final_state, emitted_candidates, emitted_findings }
-        };
-
-        let admitted = run((10, 10, 10), stream, false);
-        let withheld = run((10, 10, 10), stream, true);
-        assert_eq!(admitted.emitted_candidates, vec![0, 1]);
-        assert_eq!(withheld.emitted_candidates, vec![1]);
-        assert_eq!(admitted.emitted_findings, vec![0]);
-        assert!(withheld.emitted_findings.is_empty());
-        assert_eq!(admitted.trace, withheld.trace);
-        assert_eq!(admitted.final_state, withheld.final_state);
-        assert_eq!(admitted.final_state, (3, 12, 2, true));
-        assert!(!admitted.trace[0].3);
-        assert!(!admitted.trace[1].3);
-        assert!(admitted.trace[2].3);
-
-        // Binding finding-cap scenario: limits (10, 10, 1) with two 1-byte candidates each
-        // carrying a potential finding. Admitting the first vs withholding the first produces
-        // different emitted findings, yet both spend the first candidate's potential finding at
-        // encounter and end in identical meter state (2 candidates, 2 bytes, 2 findings, exhausted).
-        let binding_stream: &[(&[u8], bool)] = &[(b"a", true), (b"b", true)];
-        let binding_admitted = run((10, 10, 1), binding_stream, false);
-        let binding_withheld = run((10, 10, 1), binding_stream, true);
-        assert_eq!(binding_admitted.emitted_candidates, vec![0]);
-        assert_eq!(binding_admitted.emitted_findings, vec![0]);
-        assert!(binding_withheld.emitted_candidates.is_empty());
-        assert!(binding_withheld.emitted_findings.is_empty());
-        assert_eq!(binding_admitted.trace, binding_withheld.trace);
-        assert_eq!(binding_admitted.final_state, binding_withheld.final_state);
-        assert_eq!(binding_admitted.final_state, (2, 2, 2, true));
-        assert!(!binding_admitted.trace[0].3);
-        assert!(binding_admitted.trace[1].3);
-
+    #[test]
+    fn call_order_determines_which_encounter_observes_exhaustion() {
         // Call order determines which encounter crosses the limit: swapping a large and small
         // candidate changes which call observes exhaustion while totals after both match.
         let mut large_first = CandidateBudget::new(10, 5, 10);
