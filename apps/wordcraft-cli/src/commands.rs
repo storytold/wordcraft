@@ -67,16 +67,22 @@ fn session(doc: wordcraft_doc::Document) -> Session {
 /// The system region: locale variables, else the platform's preferred locale with the decimal
 /// mark its regional format sets (#11602).
 fn system_region() -> wordcraft_engine::Region {
-    // The platform is asked only when no locale variable names the numbers' locale; only then
-    // is its decimal mark (a customised Windows or macOS format) the one lengths use.
+    region_from(|name| std::env::var(name).ok(), sys_locale::get_locale, || craft::i18n::Region::system().decimal)
+}
+
+/// [`system_region`] from its inputs. The platform is asked only when no locale variable names
+/// the numbers' locale; only then is its decimal mark (a customised Windows or macOS format) the
+/// one lengths use.
+fn region_from(
+    var: impl Fn(&str) -> Option<String>,
+    platform: impl FnOnce() -> Option<String>,
+    system_mark: impl FnOnce() -> Option<char>,
+) -> wordcraft_engine::Region {
     let mark = std::cell::Cell::new(None);
-    let mut region = wordcraft_engine::Region::from_locale_vars(
-        |name| std::env::var(name).ok(),
-        || {
-            mark.set(craft::i18n::Region::system().decimal);
-            sys_locale::get_locale()
-        },
-    );
+    let mut region = wordcraft_engine::Region::from_locale_vars(var, || {
+        mark.set(system_mark());
+        platform()
+    });
     region.decimal_mark = mark.get();
     region
 }
