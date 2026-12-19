@@ -14,12 +14,15 @@ use craft::behavior::IconId;
 use craft::theme::Variant;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, clicked};
+use craft::ui::contract::{Bind, Pad, Props as _, Show as _, ShowContainer as _, clicked};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
-use craft::ui::display::{Badge, Icon, Shade, Text};
-use craft::ui::layout_components::Row as Line;
+use craft::ui::display::{Badge, Elide, Icon, Shade, Text};
+use craft::ui::layout::RowAlign;
+use craft::ui::layout_components::{Row as Line, Stack};
 use craft::ui::primitives::IconSpec;
-use craft::ui::sections::{DialogRole, FooterButton, GroupBox};
+use craft::ui::runtime::access::{Politeness, announce};
+use craft::ui::sections::{DialogRole, FooterButton};
+use craft::ui::style::{SurfaceKind, TypeRole};
 use egui::Ui;
 use serde::Serialize;
 
@@ -145,14 +148,21 @@ pub(crate) enum FontBoxResult {
 }
 
 /// Applies what the box asked since the last pass and runs Add Font… when the box ended with it.
-fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+fn settle(app: &mut WordApp, ctx: &egui::Context, id: DialogId) -> Settle {
     let taken = app.dialog_host.take_by_id::<FontBox>(id);
     let finished = taken.is_some();
     let added = matches!(taken, Some(DialogResult::Ok(FontBoxResult::AddFont)));
     let asks = app.dialog_host.get_mut_by_id::<FontBox>(id).map(|b| std::mem::take(&mut b.asks)).unwrap_or_default();
     for ask in asks {
         match ask {
-            Ask::Download(url) => app.canvas.open_url = Some(url),
+            Ask::Download(url) => {
+                app.canvas.open_url = Some(url);
+                if let Some(dialog) = app.dialog_host.get_mut_by_id::<FontBox>(id) {
+                    dialog.download_requested = true;
+                }
+                announce(ctx, download_notice(), Politeness::Polite);
+                ctx.request_repaint();
+            }
             Ask::OptOut(dont_show) => app.ui.font_download_notice = !dont_show,
         }
     }
@@ -160,6 +170,10 @@ fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
         let _ = app.run("font.add", serde_json::json!({}));
     }
     if finished { Settle::Done } else { Settle::Keep }
+}
+
+fn download_notice() -> &'static str {
+    tl!("Check your browser for the font download page.")
 }
 
 /// How to install a downloaded font on this system, after the files are unpacked.
@@ -221,12 +235,13 @@ pub(crate) struct FontBox {
     pub(crate) dont_show: bool,
     /// What the clicks of this pass ask of the app.
     asks: Vec<Ask>,
+    download_requested: bool,
 }
 
 impl FontBox {
     /// A box listing `fonts`, with the opt-out as `dont_show`.
     pub(crate) fn new(fonts: Vec<Row>, dont_show: bool) -> Self {
-        FontBox { fonts, dont_show, asks: Vec::new() }
+        FontBox { fonts, dont_show, asks: Vec::new(), download_requested: false }
     }
 }
 
@@ -242,7 +257,7 @@ impl StackDialog for FontBox {
     }
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<FontBoxResult>> {
-        let FontBox { fonts, dont_show, asks } = self;
+        let FontBox { fonts, dont_show, asks, download_requested } = self;
         let opted = Cell::new(None::<bool>);
         let add = Cell::new(false);
         let current = *dont_show;
@@ -272,20 +287,30 @@ impl StackDialog for FontBox {
                 .shade(Shade::Faint)
                 .show(ui);
                 for (at, g) in groups(fonts).into_iter().enumerate() {
-                    // The names are the document's own words, not interface text.
-                    GroupBox::new(g.fonts.join(", "), None).id_salt(("download", at)).show(ui, |ui, _| {
-                        let shown_as =
-                            crate::i18n::fmt(tl!("Shown as {fonts} · {publisher}"), &[("fonts", &g.shown_as.join(", ")), ("publisher", g.publisher)]);
-                        Text::new(shown_as).shade(Shade::Faint).show(ui);
-                        if g.restricted {
-                            Text::new(tl!("Its licence limits who may use it: read the terms first.")).shade(Shade::Faint).show(ui);
-                        }
-                        Line::new().show(ui, |ui, _| {
+                    // One row per download, as before the craft port: the names, what they are shown as and the licence
+                    // note stacked at the start edge, the button at the end. The names are the document's own words.
+                    Stack::new().surface(SurfaceKind::Frame).pad(Pad::Regular).fill_width().id_salt(("download_group", at)).show(ui, |ui, _| {
+                        Line::new().fill_width().align(RowAlign::SpaceBetween).id_salt(("download", at)).show(ui, |ui, _| {
+                            Stack::new().show(ui, |ui, _| {
+                                // One line cut at the end, whole in a tooltip: one unbroken name must not push the button out.
+                                Text::new(g.fonts.join(", ")).role(TypeRole::BodyStrong).elide(Elide::End).show(ui);
+                                let shown_as = crate::i18n::fmt(
+                                    tl!("Shown as {fonts} · {publisher}"),
+                                    &[("fonts", &g.shown_as.join(", ")), ("publisher", g.publisher)],
+                                );
+                                Text::new(shown_as).shade(Shade::Faint).show(ui);
+                                if g.restricted {
+                                    Text::new(tl!("Its licence limits who may use it: read the terms first.")).shade(Shade::Faint).show(ui);
+                                }
+                            });
                             if clicked(&Button::new(tl!("Download")).variant(Variant::PRIMARY).id_salt(("download_button", at)).show(ui)) {
                                 asks.push(Ask::Download(g.url.to_string()));
                             }
                         });
                     });
+                }
+                if *download_requested {
+                    Text::new(download_notice()).role(TypeRole::BodyStrong).show(ui);
                 }
                 // Whose part the licence is: WordCraft only points at the publisher's page.
                 Text::new(tl!("Fonts come with licence terms. Read the publisher's terms on the download page: following them is up to you."))

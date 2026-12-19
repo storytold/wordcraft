@@ -3,7 +3,7 @@
 # exports VERSION and NFPM_ARCH.
 #
 #   nfpm package -f packaging/linux/nfpm.yaml -p deb -t dist/release/
-name: wordcraft
+name: ${NFPM_NAME}
 arch: ${NFPM_ARCH}
 platform: linux
 version: ${VERSION}
@@ -67,27 +67,47 @@ overrides:
       - espeak-ng
 
 contents:
-  - src: ${STAGE}/usr/bin/wordcraft
-    dst: /usr/bin/wordcraft
+  - src: ${STAGE}/usr/bin/${NFPM_BIN}
+    dst: /usr/bin/${NFPM_BIN}
     file_info: { mode: 0755 }
-  - src: ${STAGE}/usr/bin/wordcraft-cli
-    dst: /usr/bin/wordcraft-cli
+  - src: ${STAGE}/usr/bin/${NFPM_CLI}
+    dst: /usr/bin/${NFPM_CLI}
     file_info: { mode: 0755 }
+  - src: ${STAGE}/usr/lib/
+    dst: /usr/lib/
+    type: tree
   # Named one by one rather than as a tree of /usr/share: a tree would also own shared directories
   # such as /usr/share/mime, which openSUSE's filesystem package owns with other modes, and RPM
   # refuses to install a package that conflicts with it.
-  - src: ${STAGE}/usr/share/applications/ai.storyteller.wordcraft.desktop
-    dst: /usr/share/applications/ai.storyteller.wordcraft.desktop
-  - src: ${STAGE}/usr/share/mime/packages/ai.storyteller.wordcraft.xml
-    dst: /usr/share/mime/packages/ai.storyteller.wordcraft.xml
-  - src: ${STAGE}/usr/share/metainfo/ai.storyteller.wordcraft.metainfo.xml
-    dst: /usr/share/metainfo/ai.storyteller.wordcraft.metainfo.xml
+  - src: ${STAGE}/usr/share/applications/${NFPM_APP_ID}.desktop
+    dst: /usr/share/applications/${NFPM_APP_ID}.desktop
+  - src: ${STAGE}/usr/share/mime/packages/${NFPM_APP_ID}.xml
+    dst: /usr/share/mime/packages/${NFPM_APP_ID}.xml
+  - src: ${STAGE}/usr/share/metainfo/${NFPM_APP_ID}.metainfo.xml
+    dst: /usr/share/metainfo/${NFPM_APP_ID}.metainfo.xml
   - src: ${STAGE}/usr/share/icons/hicolor/
     dst: /usr/share/icons/hicolor/
     type: tree
-  - src: ${STAGE}/usr/share/doc/wordcraft/
-    dst: /usr/share/doc/wordcraft/
+  - src: ${STAGE}/usr/share/doc/${NFPM_NAME}/
+    dst: /usr/share/doc/${NFPM_NAME}/
     type: tree
+
+  # wordcraft-cli's man pages and shell completions (package.sh writes them; the nightly's are renamed for its command).
+  - src: ${STAGE}/usr/share/man/man1/${NFPM_CLI}*.1
+    dst: /usr/share/man/man1/
+  - src: ${STAGE}/usr/share/bash-completion/completions/${NFPM_CLI}
+    dst: /usr/share/bash-completion/completions/${NFPM_CLI}
+  - src: ${STAGE}/usr/share/zsh/site-functions/_${NFPM_CLI}
+    dst: /usr/share/zsh/site-functions/_${NFPM_CLI}
+  - src: ${STAGE}/usr/share/fish/vendor_completions.d/${NFPM_CLI}.fish
+    dst: /usr/share/fish/vendor_completions.d/${NFPM_CLI}.fish
+
+  # Debian's zsh reads vendor-completions, not /usr/share/zsh/site-functions as Fedora's and
+  # openSUSE's do (its debian/rules sets --enable-additional-fpath).
+  - src: /usr/share/zsh/site-functions/_${NFPM_CLI}
+    dst: /usr/share/zsh/vendor-completions/_${NFPM_CLI}
+    type: symlink
+    packager: deb
 
 scripts:
   postinstall: packaging/linux/postinst.sh
