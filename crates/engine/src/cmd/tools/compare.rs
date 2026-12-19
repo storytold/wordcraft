@@ -90,6 +90,7 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
     } else {
         return Err(CmdError::Params("`path` or `text` of the revised document is required".into()));
     };
+    let is_text = plain_revised;
     let show_in = p::str(v, "showIn").unwrap_or("original");
     if !matches!(show_in, "original" | "revised" | "new") {
         return Err(CmdError::Params("`showIn` is \"original\", \"revised\" or \"new\"".into()));
@@ -115,6 +116,8 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
     let author = p::str(v, "author").map(str::trim).filter(|a| !a.is_empty()).map(str::to_string).unwrap_or_else(|| s.author.clone());
     let date = crate::cmd::now_iso();
     let mut budget = MAX_COMPARE_CELLS;
+    let mut maps = NumberingMaps::default();
+    register_shared_numbering(&s.doc.numbering, &revised.numbering, &mut maps);
     let mut revised = revised;
     if accept_deletions {
         accept_tracked_deletions(&mut s.doc);
@@ -155,7 +158,15 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
     };
     // Its paragraphs name the revised document's lists: they name the result's (the original's
     // where the definitions match), so a copied paragraph keeps its list and its number (#6900).
-    s.doc.adopt_lists(&revised.numbering, &mut new);
+    // Revised-only styles name lists too: they are planned with the paragraphs' lists so two
+    // distinct lists never merge, and the lists already shared stay reserved.
+    let mut style_nums = std::collections::BTreeSet::new();
+    if !is_text {
+        for st in revised.styles.styles.iter().filter(|st| !st.numbering_from_base && !s.doc.styles.styles.iter().any(|o| o.id == st.id)) {
+            style_nums.extend(st.para.numbering.map(|n| n.num).filter(|n| *n != 0));
+        }
+    }
+    adopt_and_record_lists(&mut s.doc, &revised.numbering, &mut new, &style_nums, &mut maps);
     let mut char_fallbacks = 0usize;
     let mut table_fallbacks = 0usize;
     let changes = {
@@ -175,13 +186,14 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
         let out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0);
         s.doc.body = out;
         if compare_notes {
-            diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut ctx);
+            diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut maps, &mut ctx);
         }
         ctx.changes
     };
     s.doc.ensure_nonempty();
     s.note_body_replaced();
     s.math = None;
+    import_revised_styles(s, &revised, is_text, &mut maps);
     if show_in != "original" || p::str(v, "original").is_some() {
         // The result is a new, untitled document: saving it never overwrites either file.
         s.path = None;
@@ -814,6 +826,121 @@ fn accept_tracked_deletions(doc: &mut Document) {
     doc.ensure_nonempty();
 }
 
+/// Import styles present only in `revised`, stripping source tracked changes and remapping
+/// explicit list numbering without importing orphan lists for inheriting styles.
+fn import_revised_styles(s: &mut Session, revised: &Document, is_text: bool, maps: &mut NumberingMaps) {
+    if is_text {
+        return;
+    }
+    let mut result_styles = (*s.doc.styles).clone();
+    let imported_start = result_styles.styles.len();
+    for new_st in &revised.styles.styles {
+        if !result_styles.styles.iter().any(|st| st.id == new_st.id) {
+            result_styles.styles.push(clone_revised_style_for_merge(&mut s.doc, &revised.numbering, new_st, maps));
+        }
+    }
+    // Clear cached inherited numbering when the merged style's base is absent, since
+    // `recompute_inherited_numbering` skips styles whose `based_on` cannot be resolved.
+    let style_ids: std::collections::HashSet<String> = result_styles.styles.iter().map(|st| st.id.clone()).collect();
+    for st in result_styles.styles.get_mut(imported_start..).unwrap_or_default() {
+        if st.numbering_from_base && st.based_on.as_deref().is_none_or(|b| !style_ids.contains(b)) {
+            st.para.numbering = None;
+        }
+    }
+    crate::cmd::fmt_revisions::recompute_inherited_numbering(&mut result_styles);
+    s.doc.styles = Arc::new(result_styles);
+}
+
+/// Clone a revised-only style into the merged stylesheet, clearing any source revisions and
+/// remapping explicit list numbering without importing an orphan list for inheriting styles.
+fn clone_revised_style_for_merge(
+    doc: &mut Document,
+    revised_numbering: &wordcraft_doc::numbering::Numbering,
+    new_st: &wordcraft_doc::Style,
+    maps: &mut NumberingMaps,
+) -> wordcraft_doc::Style {
+    let mut added = new_st.clone();
+    added.para_change = None;
+    added.chr_change = None;
+    added.para.fmt_change = None;
+    added.para.num_change = None;
+    clear_char_revisions(&mut added.chr);
+    if let Some(tbl) = &mut added.table {
+        for c in [&mut tbl.header_chr, &mut tbl.band_chr, &mut tbl.first_col_chr, &mut tbl.total_chr, &mut tbl.last_col_chr, &mut tbl.col_band_chr] {
+            clear_char_revisions(c);
+        }
+        for pf in tbl.regions.values_mut() {
+            clear_char_revisions(&mut pf.chr);
+        }
+    }
+    if !added.numbering_from_base {
+        remap_style_numbering(doc, revised_numbering, &mut added.para.numbering, maps);
+    }
+    added
+}
+
+/// Clear source tracked-change metadata from a `CharProps` while preserving its formatting.
+fn clear_char_revisions(c: &mut CharProps) {
+    c.ins = None;
+    c.del = None;
+    c.fmt_change = None;
+}
+
+/// Whether numbering `id` names the same list in both documents: the instance and the abstract
+/// definition it points at, with their overrides. Numbering IDs are document-local, so equal
+/// numbers alone don't make equal lists.
+fn same_numbering(a: &wordcraft_doc::numbering::Numbering, b: &wordcraft_doc::numbering::Numbering, id: u32) -> bool {
+    let (Some(a_abs), Some(b_abs)) = (a.abstract_of(id), b.abstract_of(id)) else {
+        // Two missing abstracts are not a shared list: nothing would define its formatting.
+        return false;
+    };
+    a.num(id) == b.num(id) && a_abs == b_abs
+}
+
+/// One numbering mapping shared by revised styles, with cached used IDs so importing many lists
+/// remains `O(doc + lists log lists)` instead of quadratic.
+#[derive(Default)]
+struct NumberingMaps {
+    num: std::collections::BTreeMap<u32, u32>,
+    abs: std::collections::BTreeMap<u32, u32>,
+    used_nums: Option<std::collections::BTreeSet<u32>>,
+    used_abs: Option<std::collections::BTreeSet<u32>>,
+}
+
+/// Register the lists both documents already hold under the same ID: counters live on the
+/// abstract list, so later imports must keep sharing it instead of cloning it.
+fn register_shared_numbering(doc: &wordcraft_doc::numbering::Numbering, revised: &wordcraft_doc::numbering::Numbering, maps: &mut NumberingMaps) {
+    for src in &revised.nums {
+        if same_numbering(doc, revised, src.id) {
+            maps.num.insert(src.id, src.id);
+            if let Some(src_abs) = revised.abstract_of(src.id) {
+                maps.abs.insert(src_abs.id, src_abs.id);
+            }
+        }
+    }
+}
+
+/// Adopt lists referenced by `blocks` and `extra` from `revised` into `doc`, recording the
+/// resulting num and abstract mappings in `maps`.
+fn adopt_and_record_lists(
+    doc: &mut Document,
+    revised: &wordcraft_doc::numbering::Numbering,
+    blocks: &mut [Arc<Block>],
+    extra: &std::collections::BTreeSet<u32>,
+    maps: &mut NumberingMaps,
+) {
+    let mapped = doc.adopt_lists_with(revised, blocks, extra, &maps.num);
+    for (src, dst) in mapped {
+        if dst == 0 {
+            continue;
+        }
+        maps.num.entry(src).or_insert(dst);
+        if let (Some(src_abs), Some(dst_abs)) = (revised.abstract_of(src), doc.numbering.abstract_of(dst)) {
+            maps.abs.entry(src_abs.id).or_insert(dst_abs.id);
+        }
+    }
+}
+
 /// Paired, inserted, and deleted footnote/endnote IDs resolved by [`prepare_notes`].
 struct NotePlan {
     paired: Vec<(u32, u32)>,
@@ -938,12 +1065,14 @@ fn diff_notes(
     raw_media: &mut BTreeMap<String, Arc<Vec<u8>>>,
     media_map: &mut BTreeMap<String, String>,
     notes: &NotePlan,
+    maps: &mut NumberingMaps,
     ctx: &mut DiffCtx<'_>,
 ) {
     for &(orig_id, rev_id) in &notes.paired {
         let orig_blocks = doc.parts.get(&orig_id).map(|p| p.blocks.clone()).unwrap_or_default();
         let rev_blocks_raw = revised.parts.get(&rev_id).map(|p| p.blocks.clone()).unwrap_or_default();
-        let rev_blocks = adopt_revised_blocks(doc, revised, raw_media, media_map, &rev_blocks_raw, ctx.preserve_del);
+        let mut rev_blocks = adopt_revised_blocks(doc, revised, raw_media, media_map, &rev_blocks_raw, ctx.preserve_del);
+        adopt_and_record_lists(doc, &revised.numbering, &mut rev_blocks, &std::collections::BTreeSet::new(), maps);
         let note_out = diff_blocks(doc, &orig_blocks, &rev_blocks, ctx, 0);
         if let Some(part) = doc.parts.get_mut(&orig_id) {
             part.blocks = note_out;
@@ -1104,6 +1233,74 @@ fn strip_arc_block_revisions(b: &Arc<Block>, preserve_del: Option<u32>) -> Arc<B
     let mut blk = (**b).clone();
     strip_block_revisions(&mut blk, preserve_del);
     Arc::new(blk)
+}
+
+/// Import any numbering definition referenced by `num_ref` from `revised` into `doc` and remap
+/// `num_ref` to the imported definition's ID, avoiding references to missing IDs or collisions.
+fn remap_style_numbering(
+    doc: &mut Document,
+    revised: &wordcraft_doc::numbering::Numbering,
+    num_ref: &mut Option<wordcraft_doc::props::NumRef>,
+    maps: &mut NumberingMaps,
+) {
+    let Some(nr) = num_ref.as_mut() else { return };
+    if nr.num == 0 {
+        return;
+    }
+    if let Some(&mapped) = maps.num.get(&nr.num) {
+        nr.num = mapped;
+        return;
+    }
+    let Some(src_num) = revised.num(nr.num) else {
+        // The revised style names a list its document doesn't have: leaving the ID would bind
+        // the style to `doc`'s unrelated list with the same number, or dangle; clearing to `None`
+        // would make it inherit its base's list instead of staying unnumbered.
+        nr.num = 0;
+        return;
+    };
+    let Some(src_abs) = revised.abstract_of(nr.num) else {
+        // An instance without its abstract list has no formatting to import; keeping its
+        // abstract ID could bind to `doc`'s unrelated definition or dangle, while `None`
+        // would inherit its base's list.
+        nr.num = 0;
+        return;
+    };
+    let used_abs = maps
+        .used_abs
+        .get_or_insert_with(|| doc.numbering.abstracts.iter().map(|a| a.id).chain(doc.numbering.nums.iter().map(|n| n.abstract_id)).collect());
+    let mapped_aid = maps.abs.get(&src_abs.id).copied();
+    let aid = match mapped_aid {
+        Some(aid) => aid,
+        None => {
+            let Some(new_aid) = wordcraft_doc::free_id(used_abs.last().copied(), used_abs.iter().copied(), 0) else {
+                // Every abstract-list identifier is in use: the list cannot be imported safely.
+                nr.num = 0;
+                return;
+            };
+            new_aid
+        }
+    };
+    let used_nums = maps.used_nums.get_or_insert_with(|| doc.referenced_num_ids());
+    let Some(new_nid) = wordcraft_doc::free_id(used_nums.last().copied(), used_nums.iter().copied(), 1) else {
+        // Every list identifier is in use: the list cannot be imported safely.
+        nr.num = 0;
+        return;
+    };
+    let target_numbering = Arc::make_mut(&mut doc.numbering);
+    if mapped_aid.is_none() {
+        let mut new_abs = src_abs.clone();
+        new_abs.id = aid;
+        target_numbering.abstracts.push(new_abs);
+        maps.abs.insert(src_abs.id, aid);
+        used_abs.insert(aid);
+    }
+    let mut new_n = src_num.clone();
+    new_n.id = new_nid;
+    new_n.abstract_id = aid;
+    target_numbering.nums.push(new_n);
+    maps.num.insert(nr.num, new_nid);
+    used_nums.insert(new_nid);
+    nr.num = new_nid;
 }
 
 /// Pushes every text box story ID referenced inside `blocks` (walking nested tables).
@@ -3887,5 +4084,27 @@ mod tests {
         assert_eq!(m[1], 1);
         assert_eq!(m[1 + n / 2], 1 + n / 2);
         assert_eq!(m[1 + n], 1 + n);
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    /// Review finding on #10420: the reference scan reads every block loading accepts, so a list
+    /// used by a paragraph nested deeper than the editing limit is still reserved.
+    #[test]
+    fn referenced_num_ids_reach_tables_nested_past_the_editing_depth() {
+        let mut p = wordcraft_doc::Paragraph::with_text("deep", Default::default());
+        p.props.numbering = Some(wordcraft_doc::props::NumRef { num: 42, level: 0 });
+        let mut block = wordcraft_doc::para_block(p);
+        for _ in 0..wordcraft_doc::table::MAX_TABLE_DEPTH + 10 {
+            let mut t = wordcraft_doc::table::Table::new(1, 1, 100.0);
+            t.rows[0].cells[0].blocks = vec![block];
+            block = Arc::new(Block::Table(t));
+        }
+        let mut doc = Document::new();
+        doc.body = vec![block];
+        assert!(doc.referenced_num_ids().contains(&42));
     }
 }

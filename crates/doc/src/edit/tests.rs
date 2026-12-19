@@ -2155,3 +2155,124 @@ fn copy_range_from_cell_into_para_after_table() {
         .collect();
     assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
 }
+
+/// Review finding on #10420: abstracts that differ only in restarting after a section break are
+/// not one definition, so the list is copied rather than shared.
+#[test]
+fn adopted_lists_with_different_section_restart_are_not_shared() {
+    use crate::numbering::{ListKind, Numbering};
+    let mut here = doc(&["a"]);
+    let mine = Arc::make_mut(&mut here.numbering).add_list(ListKind::Numbered);
+    let mut src = Numbering::default();
+    let theirs = src.add_list(ListKind::Numbered);
+    let abs = src.num(theirs).unwrap().abstract_id;
+    src.abstracts.iter_mut().find(|a| a.id == abs).unwrap().restart_after_section_break = true;
+    let mut p = Paragraph::with_text("x", Default::default());
+    p.props.numbering = Some(crate::props::NumRef { num: theirs, level: 0 });
+    let mut blocks = vec![crate::para_block(p)];
+    here.adopt_lists(&src, &mut blocks);
+    let got = blocks[0].as_para().and_then(|p| p.props.numbering).unwrap().num;
+    assert!(got != mine && got != 0, "a list of its own: {got}");
+}
+
+/// Review finding on #10420: lists used only by styles are planned with the paragraphs' lists,
+/// reserved targets are never taken by another list, and the returned mapping covers tables.
+#[test]
+fn adopted_lists_plan_style_lists_reserve_targets_and_map_tables() {
+    use crate::numbering::{ListKind, Numbering};
+    let mut here = doc(&["a"]);
+    let mine = Arc::make_mut(&mut here.numbering).add_list(ListKind::Numbered);
+    let mut src = Numbering::default();
+    let a = src.add_list(ListKind::Numbered);
+    let b = src.add_list(ListKind::Numbered);
+    let mut p = Paragraph::with_text("x", Default::default());
+    p.props.numbering = Some(crate::props::NumRef { num: a, level: 0 });
+    let mut table = Table::new(1, 1, 100.0);
+    table.rows[0].cells[0].blocks = vec![crate::para_block(p)];
+    let mut blocks = vec![Arc::new(Block::Table(table))];
+
+    // `b` is reserved onto this document's list: `a` must not merge onto it.
+    let reserved = BTreeMap::from([(b, mine)]);
+    let extra = std::collections::BTreeSet::from([b]);
+    let map = here.adopt_lists_with(&src, &mut blocks, &extra, &reserved);
+    assert_eq!(map.get(&b), Some(&mine));
+    let got_a = map[&a];
+    assert!(got_a != mine && got_a != 0, "the table's list stays apart: {got_a}");
+    let Block::Table(t) = &*blocks[0] else { panic!() };
+    assert_eq!(t.rows[0].cells[0].blocks[0].as_para().and_then(|p| p.props.numbering).map(|n| n.num), Some(got_a));
+
+    // A style-only list is planned: it takes the list here, or a copy, never nothing.
+    let mut here = doc(&["a"]);
+    Arc::make_mut(&mut here.numbering).add_list(ListKind::Numbered);
+    let map = here.adopt_lists_with(&src, &mut [], &std::collections::BTreeSet::from([a, b]), &BTreeMap::new());
+    assert!(map[&a] != 0 && map[&b] != 0 && map[&a] != map[&b], "{map:?}");
+}
+
+#[test]
+fn adopt_lists_with_reserves_undefined_num_and_dangling_abstract_ids() {
+    use crate::numbering::{ListKind, Num, Numbering};
+    // Original document has a table paragraph referencing undefined num 1, and a Num 7 pointing
+    // to missing abstract 0.
+    let mut here = doc(&["orig"]);
+    let mut cell_p = Paragraph::with_text("cell", Default::default());
+    cell_p.props.numbering = Some(crate::props::NumRef { num: 1, level: 0 });
+    let mut table = Table::new(1, 1, 100.0);
+    table.rows[0].cells[0].blocks = vec![crate::para_block(cell_p)];
+    here.body.push(Arc::new(Block::Table(table)));
+    Arc::make_mut(&mut here.numbering).nums.push(Num { id: 7, abstract_id: 0, start_overrides: Vec::new(), level_overrides: Vec::new() });
+
+    let mut src = Numbering::default();
+    let s_num = src.add_list(ListKind::Bullet);
+    assert_eq!(s_num, 1);
+
+    let map = here.adopt_lists_with(&src, &mut [], &std::collections::BTreeSet::from([s_num]), &BTreeMap::new());
+    let allocated_num = map[&s_num];
+    assert_ne!(allocated_num, 1, "must not allocate undefined referenced num 1");
+    assert_ne!(allocated_num, 7, "must not overwrite existing num 7");
+    let allocated_abs = here.numbering.num(allocated_num).expect("allocated num").abstract_id;
+    assert_ne!(allocated_abs, 0, "must not allocate dangling abstract_id 0");
+    assert!(here.numbering.abstract_of(7).is_none(), "Num 7 must stay dangling");
+}
+
+#[test]
+fn adopt_lists_with_reserves_default_para_numbering_and_preserves_distinct_abstract_counters() {
+    use crate::numbering::{Counters, ListKind, Num, Numbering};
+
+    // Undefined num1 in styles.default_para.numbering must be reserved.
+    let mut here = doc(&["orig"]);
+    Arc::make_mut(&mut here.styles).default_para.numbering = Some(crate::props::NumRef { num: 1, level: 0 });
+    assert!(here.referenced_num_ids().contains(&1));
+    let mut src = Numbering::default();
+    let s_num = src.add_list(ListKind::Numbered);
+    let map = here.adopt_lists_with(&src, &mut [], &std::collections::BTreeSet::from([s_num]), &BTreeMap::new());
+    assert_ne!(map[&s_num], 1, "must not allocate default_para's undefined num 1");
+
+    // Distinct source abstracts with identical properties stay separate destination abstracts so
+    // Counters keeps independent state (`1., 1.`), while two nums sharing one source abstract
+    // continue sharing one destination abstract.
+    let mut here = doc(&["orig"]);
+    let orig_num1 = Arc::make_mut(&mut here.numbering).add_list(ListKind::Numbered);
+    let mut src = Numbering::default();
+    let rev_num1 = src.add_list(ListKind::Numbered); // abs 0 (shared with orig_num1)
+    let rev_num2 = src.add_list(ListKind::Numbered); // abs 1 (distinct source abstract)
+    let rev_abs1 = src.num(rev_num2).unwrap().abstract_id;
+    let rev_num3 = rev_num2 + 1;
+    src.nums.push(Num { id: rev_num3, abstract_id: rev_abs1, start_overrides: Vec::new(), level_overrides: Vec::new() });
+
+    let reserved = BTreeMap::from([(rev_num1, orig_num1)]);
+    let extra = std::collections::BTreeSet::from([rev_num2, rev_num3]);
+    let map = here.adopt_lists_with(&src, &mut [], &extra, &reserved);
+    let dst1 = orig_num1;
+    let dst2 = map[&rev_num2];
+    let dst3 = map[&rev_num3];
+    let dst_abs1 = here.numbering.num(dst1).unwrap().abstract_id;
+    let dst_abs2 = here.numbering.num(dst2).unwrap().abstract_id;
+    let dst_abs3 = here.numbering.num(dst3).unwrap().abstract_id;
+    assert_ne!(dst_abs1, dst_abs2, "distinct source abstracts must keep separate destination abstracts");
+    assert_eq!(dst_abs2, dst_abs3, "lists sharing one source abstract must keep sharing one destination abstract");
+
+    let mut counters = Counters::default();
+    assert_eq!(counters.next_label(&here.numbering, dst1, 0).map(|(l, _)| l), Some("1.".into()));
+    assert_eq!(counters.next_label(&here.numbering, dst2, 0).map(|(l, _)| l), Some("1.".into()));
+    assert_eq!(counters.next_label(&here.numbering, dst3, 0).map(|(l, _)| l), Some("2.".into()));
+}
