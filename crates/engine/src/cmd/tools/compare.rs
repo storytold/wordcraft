@@ -1202,7 +1202,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     if !same_objects(&doc.parts, ctx.opts, pa, pb) {
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
-                        out.push(para_block(word_diff(doc, pa, pb, ctx)));
+                        out.push(para_block(word_diff(doc, pa, pb, ctx, true)));
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
                         let mut p = pb.clone();
@@ -1219,6 +1219,10 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                                 sa.fmt_change = Some(ch);
                                 p.touch();
                             }
+                        }
+                        if let Some(fallback_del) = ctx.preserve_del {
+                            preserve_base_para_deletions(doc, ctx.opts, pa, &mut p, fallback_del, ctx.budget);
+                            preserve_matched_para_boxes(doc, pa, &p, ctx, fallback_del);
                         }
                         out.push(para_block(p));
                     }
@@ -1242,7 +1246,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 for x in 0..dels.max(inss) {
                     let (a, b) = (if x < dels { old.get(i + x) } else { None }, if x < inss { new.get(j + x) } else { None });
                     match (a.map(|x| &**x), b.map(|x| &**x)) {
-                        (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
+                        (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx, false))),
                         _ => {
                             if let Some(x) = a {
                                 out.push(Arc::new(mark_block(x, &|c| {
@@ -2143,6 +2147,19 @@ fn diff_matched_table(
             {
                 preserve_base_table_fmt_changes(ta, t);
             }
+            if let Some(fallback_del) = ctx.preserve_del
+                && table_has_deletions_including_boxes(&doc.parts, ta)
+                && let Block::Table(t) = Arc::make_mut(&mut blk)
+                && !preserve_base_table_deletions(doc, ta, t, ctx, fallback_del)
+            {
+                if let Some(x) = a {
+                    out.push(x.clone());
+                    *ctx.table_fallbacks = ctx.table_fallbacks.saturating_add(1);
+                } else {
+                    out.push(blk);
+                }
+                return;
+            }
             out.push(blk);
         } else if let Some(x) = a {
             out.push(x.clone());
@@ -2309,6 +2326,822 @@ fn preserve_base_para_fmt_changes(base: &Paragraph, out: &mut Paragraph) {
     }
     out.normalize();
     out.touch();
+}
+
+/// Whether `p` carries a pending tracked deletion on its paragraph mark or any run.
+fn para_has_deletions(p: &Paragraph) -> bool {
+    p.mark.del.is_some() || p.runs.iter().any(|r| r.props.del.is_some())
+}
+
+/// Resolves a base-side deletion revision index, keeping valid non-move delete entries and falling
+/// back to `fallback_del` otherwise.
+fn resolve_base_del(revisions: &[wordcraft_doc::Revision], base_del: Option<u32>, fallback_del: u32) -> Option<u32> {
+    let rev = base_del?;
+    if revisions.get(rev as usize).is_some_and(|r| r.kind == RevisionKind::Delete && r.move_name.is_none()) { Some(rev) } else { Some(fallback_del) }
+}
+
+/// Appends `range` of `text` with `out_props`, applying `base_del` when present and different.
+fn apply_base_del_to_segment(
+    new_runs: &mut Vec<wordcraft_doc::para::Run>,
+    text: &str,
+    range: std::ops::Range<usize>,
+    out_props: &CharProps,
+    base_del: Option<u32>,
+) -> bool {
+    if range.is_empty() {
+        return false;
+    }
+    if let Some(del_rev) = base_del
+        && out_props.del != Some(del_rev)
+        && range.end <= text.len()
+        && text.is_char_boundary(range.start)
+        && text.is_char_boundary(range.end)
+    {
+        let mut props = out_props.clone();
+        props.del = Some(del_rev);
+        push_run_segment(new_runs, range.len(), &props);
+        true
+    } else {
+        push_run_segment(new_runs, range.len(), out_props);
+        false
+    }
+}
+
+/// Overlays base-side pending deletions onto `out.runs` when `base.text == out.text`.
+fn preserve_base_run_deletions_exact(
+    revisions: &[wordcraft_doc::Revision],
+    base: &Paragraph,
+    out: &Paragraph,
+    fallback_del: u32,
+) -> Option<Vec<wordcraft_doc::para::Run>> {
+    if base.runs.is_empty() || out.runs.is_empty() {
+        return None;
+    }
+    let mut new_runs = Vec::with_capacity(out.runs.len());
+    let mut changed = false;
+    let (mut bi, mut bx_start) = (0usize, 0usize);
+    let (mut oi, mut ox_start) = (0usize, 0usize);
+    let mut cursor = 0usize;
+    while let (Some(base_run), Some(out_run)) = (base.runs.get(bi), out.runs.get(oi)) {
+        let bx_end = bx_start.saturating_add(base_run.len);
+        let ox_end = ox_start.saturating_add(out_run.len);
+        if bx_end <= cursor {
+            bx_start = bx_end;
+            bi += 1;
+            continue;
+        }
+        if ox_end <= cursor {
+            ox_start = ox_end;
+            oi += 1;
+            continue;
+        }
+        let seg_end = bx_end.min(ox_end);
+        let base_del = resolve_base_del(revisions, base_run.props.del, fallback_del);
+        changed |= apply_base_del_to_segment(&mut new_runs, &out.text, cursor..seg_end, &out_run.props, base_del);
+        cursor = seg_end;
+        if bx_end == seg_end {
+            bx_start = bx_end;
+            bi += 1;
+        }
+        if ox_end == seg_end {
+            ox_start = ox_end;
+            oi += 1;
+        }
+    }
+    while let Some(out_run) = out.runs.get(oi) {
+        let ox_end = ox_start.saturating_add(out_run.len);
+        if ox_end > cursor {
+            push_run_segment(&mut new_runs, ox_end - cursor, &out_run.props);
+            cursor = ox_end;
+        }
+        ox_start = ox_end;
+        oi += 1;
+    }
+    changed.then_some(new_runs)
+}
+
+/// Extracts plain text (expanding inline objects by `plain_text()`), per-byte base deletions for
+/// that plain text, and per-object base deletions for `base.objects`.
+fn extract_para_plain_dels(
+    revisions: &[wordcraft_doc::Revision],
+    base: &Paragraph,
+    fallback_del: u32,
+) -> (String, Vec<Option<u32>>, Vec<Option<u32>>) {
+    let mut plain = String::with_capacity(base.text.len());
+    let mut plain_dels = Vec::with_capacity(base.text.len());
+    let mut obj_dels = Vec::with_capacity(base.objects.len());
+    let mut objects = base.objects.iter();
+    let mut runs = base.run_ranges();
+    let mut run = runs.next();
+    for (off, c) in base.text.char_indices() {
+        while matches!(&run, Some((r, _)) if off >= r.end) {
+            run = runs.next();
+        }
+        let props = match &run {
+            Some((r, props)) if off >= r.start => *props,
+            _ => &base.mark,
+        };
+        let del = resolve_base_del(revisions, props.del, fallback_del);
+        if c != OBJ {
+            plain.push(c);
+            plain_dels.resize(plain.len(), del);
+        } else {
+            obj_dels.push(del);
+            if let Some(o) = objects.next() {
+                let pt = o.plain_text();
+                if !pt.is_empty() {
+                    plain.push_str(pt);
+                    plain_dels.resize(plain.len(), del);
+                }
+            }
+        }
+    }
+    (plain, plain_dels, obj_dels)
+}
+
+/// Pairs each object index in `out.objects` with its matched index in `base.objects`.
+fn pair_para_objects(parts: &BTreeMap<u32, wordcraft_doc::Part>, base: &Paragraph, out: &Paragraph, budget: &mut u64) -> Vec<Option<usize>> {
+    let mut out_to_base = vec![None; out.objects.len()];
+    if base.objects.is_empty() || out.objects.is_empty() {
+        return out_to_base;
+    }
+    if base.objects.len() == out.objects.len() && base.objects.iter().zip(&out.objects).all(|(x, y)| x == y || obj_key(parts, x) == obj_key(parts, y))
+    {
+        for (j, slot) in out_to_base.iter_mut().enumerate() {
+            *slot = Some(j);
+        }
+        return out_to_base;
+    }
+    let ka: Vec<_> = base.objects.iter().map(|o| obj_key(parts, o)).collect();
+    let kb: Vec<_> = out.objects.iter().map(|o| obj_key(parts, o)).collect();
+    let ops = lcs_ops(&ka, &kb, budget);
+    let (mut i, mut j) = (0usize, 0usize);
+    for op in ops {
+        match op {
+            Op::Same => {
+                if let Some(slot) = out_to_base.get_mut(j) {
+                    *slot = Some(i);
+                }
+                i += 1;
+                j += 1;
+            }
+            Op::Del => i += 1,
+            Op::Ins => j += 1,
+        }
+    }
+    out_to_base
+}
+
+enum OutSpan {
+    Plain(usize),
+    Obj { idx: usize, plain_range: std::ops::Range<usize> },
+}
+
+fn collect_out_plain_spans(out: &Paragraph) -> (String, Vec<(usize, usize, OutSpan)>) {
+    let mut plain = String::with_capacity(out.text.len());
+    let mut spans = Vec::with_capacity(out.text.len());
+    let mut obj_idx = 0usize;
+    for (off, c) in out.text.char_indices() {
+        if c != OBJ {
+            let p_off = plain.len();
+            plain.push(c);
+            spans.push((off, c.len_utf8(), OutSpan::Plain(p_off)));
+        } else {
+            let idx = obj_idx;
+            obj_idx += 1;
+            let p_start = plain.len();
+            if let Some(o) = out.objects.get(idx) {
+                plain.push_str(o.plain_text());
+            }
+            let p_end = plain.len();
+            spans.push((off, OBJ.len_utf8(), OutSpan::Obj { idx, plain_range: p_start..p_end }));
+        }
+    }
+    (plain, spans)
+}
+
+fn resolve_mapped_span_del(
+    span: &OutSpan,
+    plain_b_to_a: &[Option<usize>],
+    base_plain_dels: &[Option<u32>],
+    base_obj_dels: &[Option<u32>],
+    out_to_base: &[Option<usize>],
+) -> Option<u32> {
+    match span {
+        OutSpan::Plain(p_off) => plain_b_to_a.get(*p_off).copied().flatten().and_then(|a_off| base_plain_dels.get(a_off).copied().flatten()),
+        OutSpan::Obj { idx, plain_range } => {
+            if let Some(bi) = out_to_base.get(*idx).copied().flatten() {
+                return base_obj_dels.get(bi).copied().flatten();
+            }
+            whole_range_del(plain_range, |p| plain_b_to_a.get(p).copied().flatten().and_then(|a_off| base_plain_dels.get(a_off).copied().flatten()))
+        }
+    }
+}
+
+/// The deletion of an atomic object's text only when every byte of its `plain_range` is deleted;
+/// a partly live range stays undeleted so live text is never removed with the object.
+pub(super) fn whole_range_del(plain_range: &std::ops::Range<usize>, del_at: impl Fn(usize) -> Option<u32>) -> Option<u32> {
+    if plain_range.is_empty() {
+        return None;
+    }
+    let first = del_at(plain_range.start)?;
+    plain_range.clone().all(|p| del_at(p).is_some()).then_some(first)
+}
+
+/// Overlays base-side pending deletions onto `out.runs` by aligning visible plain text and paired
+/// inline objects when `base.text != out.text` or objects moved.
+fn preserve_base_run_deletions_mapped(
+    doc: &Document,
+    opts: &CompareOptions,
+    base: &Paragraph,
+    out: &mut Paragraph,
+    fallback_del: u32,
+    budget: &mut u64,
+) -> Option<Vec<wordcraft_doc::para::Run>> {
+    if base.runs.is_empty() || out.runs.is_empty() {
+        return None;
+    }
+    let (base_plain, base_plain_dels, base_obj_dels) = extract_para_plain_dels(&doc.revisions, base, fallback_del);
+    let (out_plain, out_spans) = collect_out_plain_spans(out);
+    let plain_b_to_a = map_matched_plain_chars(&base_plain, &out_plain, opts)?;
+    let out_to_base = pair_para_objects(&doc.parts, base, out, budget);
+    let out_runs: Vec<(usize, &CharProps)> = out.runs.iter().map(|r| (r.len, &r.props)).collect();
+    let (mut idx_b, mut acc_b) = (0usize, 0usize);
+    let mut new_runs = Vec::with_capacity(out.runs.len());
+    let mut changed = false;
+    for (raw_off, raw_len, span) in out_spans {
+        let out_props = advance_run(&out_runs, &mut idx_b, &mut acc_b, raw_off, &out.mark);
+        let want_del = resolve_mapped_span_del(&span, &plain_b_to_a, &base_plain_dels, &base_obj_dels, &out_to_base);
+        changed |= apply_base_del_to_segment(&mut new_runs, &out.text, raw_off..(raw_off + raw_len), out_props, want_del);
+    }
+    changed.then_some(new_runs)
+}
+
+/// Preserves base-side pending deletions (`r.props.del` and `p.mark.del`) on a matched paragraph.
+fn preserve_base_para_deletions(doc: &Document, opts: &CompareOptions, base: &Paragraph, out: &mut Paragraph, fallback_del: u32, budget: &mut u64) {
+    if !para_has_deletions(base) {
+        return;
+    }
+    let same_raw = base.text == out.text && (base.objects.is_empty() || same_objects(&doc.parts, opts, base, out));
+    let runs = if same_raw {
+        preserve_base_run_deletions_exact(&doc.revisions, base, out, fallback_del)
+    } else {
+        preserve_base_run_deletions_mapped(doc, opts, base, out, fallback_del, budget)
+    };
+    let mark_del = resolve_base_del(&doc.revisions, base.mark.del, fallback_del).filter(|&d| out.mark.del != Some(d));
+    if runs.is_none() && mark_del.is_none() {
+        return;
+    }
+    if let Some(runs) = runs {
+        out.runs = runs;
+    }
+    if let Some(d) = mark_del {
+        out.mark.del = Some(d);
+    }
+    out.normalize();
+    out.touch();
+}
+
+/// Whether any block in `stack` (including nested table cells and reachable text boxes) carries a
+/// pending deletion.
+fn any_block_has_deletions<'a>(parts: &'a BTreeMap<u32, wordcraft_doc::Part>, mut stack: Vec<&'a Block>) -> bool {
+    let mut box_todo = Vec::new();
+    let mut seen_boxes = std::collections::HashSet::new();
+    loop {
+        while let Some(blk) = stack.pop() {
+            match blk {
+                Block::Para(p) => {
+                    if para_has_deletions(p) {
+                        return true;
+                    }
+                    for o in &p.objects {
+                        for id in o.text_boxes() {
+                            if seen_boxes.insert(id) {
+                                box_todo.push(id);
+                            }
+                        }
+                    }
+                }
+                Block::Table(t) => {
+                    for cell in t.rows.iter().flat_map(|r| r.cells.iter()) {
+                        stack.extend(cell.blocks.iter().map(|b| &**b));
+                    }
+                }
+            }
+        }
+        let Some(id) = box_todo.pop() else { break };
+        if let Some(part) = parts.get(&id).filter(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
+            stack.extend(part.blocks.iter().map(|b| &**b));
+        }
+    }
+    false
+}
+
+/// Whether `root` (or any nested table cell or reachable text box inside it) carries a deletion.
+fn blocks_have_deletions(parts: &BTreeMap<u32, wordcraft_doc::Part>, root: &[Arc<Block>]) -> bool {
+    any_block_has_deletions(parts, root.iter().map(|b| &**b).collect())
+}
+
+/// Whether `table` (or any nested table cell or reachable text box inside it) carries a deletion.
+fn table_has_deletions_including_boxes(parts: &BTreeMap<u32, wordcraft_doc::Part>, table: &wordcraft_doc::table::Table) -> bool {
+    let stack = table.rows.iter().flat_map(|r| r.cells.iter()).flat_map(|c| c.blocks.iter()).map(|b| &**b).collect();
+    any_block_has_deletions(parts, stack)
+}
+
+enum BaseDelWork<'b, 'o> {
+    Blocks(&'b [Arc<Block>], &'o mut [Arc<Block>], usize),
+    Table(&'b wordcraft_doc::table::Table, &'o mut wordcraft_doc::table::Table, usize),
+}
+
+struct BaseDelPreserver<'a> {
+    opts: &'a CompareOptions,
+    fallback_del: u32,
+    budget: &'a mut u64,
+    box_queue: Vec<(u32, u32)>,
+    visited_boxes: std::collections::HashSet<(u32, u32)>,
+    unmapped_table: bool,
+}
+
+impl<'a> BaseDelPreserver<'a> {
+    fn new(ctx: &'a mut DiffCtx<'_>, fallback_del: u32) -> Self {
+        Self {
+            opts: ctx.opts,
+            fallback_del,
+            budget: ctx.budget,
+            box_queue: Vec::new(),
+            visited_boxes: std::collections::HashSet::new(),
+            unmapped_table: false,
+        }
+    }
+
+    fn enqueue_obj_pair(&mut self, oa: &InlineObject, ob: &InlineObject) {
+        let ba = oa.text_boxes();
+        let bb = ob.text_boxes();
+        if ba.is_empty() || ba.len() != bb.len() {
+            return;
+        }
+        for (id_a, id_b) in ba.into_iter().zip(bb) {
+            if id_a != id_b && self.visited_boxes.insert((id_a, id_b)) {
+                self.box_queue.push((id_a, id_b));
+            }
+        }
+    }
+
+    fn enqueue_para_objects(&mut self, parts: &BTreeMap<u32, wordcraft_doc::Part>, pa: &Paragraph, pb: &Paragraph) {
+        if pa.objects.is_empty() || pb.objects.is_empty() {
+            return;
+        }
+        if same_objects(parts, self.opts, pa, pb) {
+            for (oa, ob) in pa.objects.iter().zip(&pb.objects) {
+                self.enqueue_obj_pair(oa, ob);
+            }
+            return;
+        }
+        let ka: Vec<_> = pa.objects.iter().map(|o| obj_key(parts, o)).collect();
+        let kb: Vec<_> = pb.objects.iter().map(|o| obj_key(parts, o)).collect();
+        let ops = lcs_ops(&ka, &kb, self.budget);
+        let (mut it_a, mut it_b) = (pa.objects.iter(), pb.objects.iter());
+        for op in ops {
+            match op {
+                Op::Same => {
+                    if let (Some(oa), Some(ob)) = (it_a.next(), it_b.next()) {
+                        self.enqueue_obj_pair(oa, ob);
+                    }
+                }
+                Op::Del => {
+                    let _ = it_a.next();
+                }
+                Op::Ins => {
+                    let _ = it_b.next();
+                }
+            }
+        }
+    }
+
+    fn block_key(&self, b: &Arc<Block>, depth: usize) -> String {
+        match &**b {
+            Block::Para(p) => self.opts.key(&p.plain_text()),
+            Block::Table(_) => format!("\u{0}table\u{0}{}", self.opts.key(&block_text(b, depth))),
+        }
+    }
+
+    fn visit_matched_block<'b, 'o>(
+        &mut self,
+        doc: &Document,
+        a: &'b Arc<Block>,
+        b: &'o mut Arc<Block>,
+        depth: usize,
+        stack: &mut Vec<BaseDelWork<'b, 'o>>,
+    ) {
+        match (&**a, &**b) {
+            (Block::Para(pa), Block::Para(_)) => {
+                if let Some(pb_ref) = b.as_para() {
+                    self.enqueue_para_objects(&doc.parts, pa, pb_ref);
+                }
+                if para_has_deletions(pa)
+                    && let Block::Para(pb) = Arc::make_mut(b)
+                {
+                    preserve_base_para_deletions(doc, self.opts, pa, pb, self.fallback_del, self.budget);
+                }
+            }
+            (Block::Table(ta), Block::Table(_)) => {
+                if table_has_deletions_including_boxes(&doc.parts, ta)
+                    && let Block::Table(tb) = Arc::make_mut(b)
+                {
+                    stack.push(BaseDelWork::Table(ta, tb, depth));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn process_blocks<'b, 'o>(
+        &mut self,
+        doc: &Document,
+        ba_slice: &'b [Arc<Block>],
+        bb_slice: &'o mut [Arc<Block>],
+        depth: usize,
+        stack: &mut Vec<BaseDelWork<'b, 'o>>,
+    ) {
+        let fast_match = ba_slice.len() == bb_slice.len()
+            && ba_slice.iter().zip(bb_slice.iter()).all(|(a, b)| self.block_key(a, depth) == self.block_key(b, depth));
+        if fast_match {
+            for (a, b) in ba_slice.iter().zip(bb_slice.iter_mut()) {
+                self.visit_matched_block(doc, a, b, depth, stack);
+            }
+            return;
+        }
+        let ka: Vec<_> = ba_slice.iter().map(|b| self.block_key(b, depth)).collect();
+        let kb: Vec<_> = bb_slice.iter().map(|b| self.block_key(b, depth)).collect();
+        let ops = lcs_ops(&ka, &kb, self.budget);
+        let (mut it_a, mut it_b) = (ba_slice.iter(), bb_slice.iter_mut());
+        for op in ops {
+            match op {
+                Op::Same => {
+                    if let (Some(a), Some(b)) = (it_a.next(), it_b.next()) {
+                        self.visit_matched_block(doc, a, b, depth, stack);
+                    }
+                }
+                Op::Del => {
+                    let _ = it_a.next();
+                }
+                Op::Ins => {
+                    let _ = it_b.next();
+                }
+            }
+        }
+    }
+
+    fn process_table<'b, 'o>(
+        &mut self,
+        doc: &Document,
+        ta: &'b wordcraft_doc::table::Table,
+        tb: &'o mut wordcraft_doc::table::Table,
+        depth: usize,
+        stack: &mut Vec<BaseDelWork<'b, 'o>>,
+    ) {
+        let cells_cover_dels = ta.rows.iter().zip(&tb.rows).all(|(ra, rb)| {
+            ra.cells.iter().zip(&rb.cells).all(|(ca, cb)| {
+                !blocks_have_deletions(&doc.parts, &ca.blocks)
+                    || (ca.blocks.len() == cb.blocks.len()
+                        && ca.blocks.iter().zip(&cb.blocks).all(|(a, b)| self.block_key(a, depth + 1) == self.block_key(b, depth + 1)))
+            })
+        });
+        if cells_cover_dels && tables_cells_align_positionally(ta, tb) {
+            for (ra, rb) in ta.rows.iter().zip(&mut tb.rows) {
+                for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
+                    if blocks_have_deletions(&doc.parts, &ca.blocks) {
+                        stack.push(BaseDelWork::Blocks(&ca.blocks, cb.blocks.as_mut_slice(), depth + 1));
+                    }
+                }
+            }
+            return;
+        }
+        self.process_reshaped_table(doc, ta, tb, depth, stack);
+    }
+
+    fn process_reshaped_table<'b, 'o>(
+        &mut self,
+        doc: &Document,
+        ta: &'b wordcraft_doc::table::Table,
+        tb: &'o mut wordcraft_doc::table::Table,
+        depth: usize,
+        stack: &mut Vec<BaseDelWork<'b, 'o>>,
+    ) {
+        let flat_a: Vec<&'b Arc<Block>> = ta.rows.iter().flat_map(|r| r.cells.iter()).flat_map(|c| c.blocks.iter()).collect();
+        let ka: Vec<_> = flat_a.iter().map(|b| self.block_key(b, depth + 1)).collect();
+        let kb: Vec<_> = tb.rows.iter().flat_map(|r| r.cells.iter()).flat_map(|c| c.blocks.iter()).map(|b| self.block_key(b, depth + 1)).collect();
+        let ops = lcs_ops(&ka, &kb, self.budget);
+        let mut it_a = flat_a.iter().copied();
+        let has_unmatched_del = ops.iter().any(|op| match op {
+            Op::Same => {
+                let _ = it_a.next();
+                false
+            }
+            Op::Del => it_a.next().is_some_and(|a_blk| any_block_has_deletions(&doc.parts, vec![&**a_blk])),
+            Op::Ins => false,
+        });
+        if has_unmatched_del && !self.map_reshaped_table_plain_deletions(doc, ta, tb, depth) {
+            self.unmapped_table = true;
+            return;
+        }
+        let mut flat_b: Vec<&'o mut Arc<Block>> = Vec::new();
+        for cell in tb.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+            flat_b.extend(cell.blocks.iter_mut());
+        }
+        let (mut it_a, mut it_b) = (flat_a.into_iter(), flat_b.into_iter());
+        for op in ops {
+            match op {
+                Op::Same => {
+                    if let (Some(a_blk), Some(b_blk)) = (it_a.next(), it_b.next()) {
+                        // Deletions were already mapped table-wide: only the objects remain.
+                        if !has_unmatched_del {
+                            self.visit_matched_block(doc, a_blk, b_blk, depth + 1, stack);
+                        } else if let (Some(pa), Some(pb)) = (a_blk.as_para(), b_blk.as_para()) {
+                            self.enqueue_para_objects(&doc.parts, pa, pb);
+                        }
+                    }
+                }
+                Op::Del => {
+                    let _ = it_a.next();
+                }
+                Op::Ins => {
+                    let _ = it_b.next();
+                }
+            }
+        }
+    }
+
+    fn map_reshaped_table_plain_deletions(
+        &self,
+        doc: &Document,
+        ta: &wordcraft_doc::table::Table,
+        tb: &mut wordcraft_doc::table::Table,
+        depth: usize,
+    ) -> bool {
+        if depth >= wordcraft_doc::table::MAX_TABLE_DEPTH {
+            return false;
+        }
+        let Some((a_text, a_dels)) = collect_table_plain_dels(doc, ta, depth, self.fallback_del) else {
+            return false;
+        };
+        let Some(b_text) = collect_table_plain_text(tb, depth) else {
+            return false;
+        };
+        let Some(b_to_a) = map_matched_plain_chars(&a_text, &b_text, self.opts) else {
+            return false;
+        };
+        apply_mapped_table_deletions(tb, depth, &b_to_a, &a_dels)
+    }
+
+    fn drain_work<'b, 'o>(&mut self, doc: &Document, mut stack: Vec<BaseDelWork<'b, 'o>>) {
+        while let Some(item) = stack.pop() {
+            match item {
+                BaseDelWork::Blocks(ba, bb, depth) => self.process_blocks(doc, ba, bb, depth, &mut stack),
+                BaseDelWork::Table(ta, tb, depth) => self.process_table(doc, ta, tb, depth, &mut stack),
+            }
+        }
+    }
+
+    fn finish_boxes(&mut self, doc: &mut Document) {
+        while let Some((id_a, id_b)) = self.box_queue.pop() {
+            let Some(base_blocks) = doc.parts.get(&id_a).filter(|p| p.kind == wordcraft_doc::PartKind::TextBox).map(|p| p.blocks.clone()) else {
+                continue;
+            };
+            if !blocks_have_deletions(&doc.parts, &base_blocks) {
+                continue;
+            }
+            let Some(mut out_blocks) =
+                doc.parts.get_mut(&id_b).filter(|p| p.kind == wordcraft_doc::PartKind::TextBox).map(|p| std::mem::take(&mut p.blocks))
+            else {
+                continue;
+            };
+            let outer_unmapped = std::mem::take(&mut self.unmapped_table);
+            self.drain_work(doc, vec![BaseDelWork::Blocks(&base_blocks, &mut out_blocks, 0)]);
+            let box_unmapped = std::mem::replace(&mut self.unmapped_table, outer_unmapped);
+            if let Some(part) = doc.parts.get_mut(&id_b) {
+                // An unmappable table keeps the base story so no base deletion is lost.
+                part.blocks = if box_unmapped { base_blocks } else { out_blocks };
+            }
+        }
+    }
+}
+
+/// Preserves base pending deletions inside text boxes anchored on a matched paragraph.
+fn preserve_matched_para_boxes(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &mut DiffCtx<'_>, fallback_del: u32) {
+    if pa.objects.is_empty() || pb.objects.is_empty() {
+        return;
+    }
+    let mut preserver = BaseDelPreserver::new(ctx, fallback_del);
+    preserver.enqueue_para_objects(&doc.parts, pa, pb);
+    preserver.finish_boxes(doc);
+}
+
+/// Preserves base pending deletions inside text boxes referenced by a matched inline object pair.
+fn preserve_matched_obj_boxes(doc: &mut Document, oa: &InlineObject, ob: &InlineObject, ctx: &mut DiffCtx<'_>, fallback_del: u32) {
+    let mut preserver = BaseDelPreserver::new(ctx, fallback_del);
+    preserver.enqueue_obj_pair(oa, ob);
+    preserver.finish_boxes(doc);
+}
+
+/// Whether two tables align 1-to-1 by row/cell shell and vertical merge extents.
+fn tables_cells_align_positionally(ta: &wordcraft_doc::table::Table, tb: &wordcraft_doc::table::Table) -> bool {
+    if ta.grid.len() != tb.grid.len() || ta.controls != tb.controls || ta.rows.len() != tb.rows.len() {
+        return false;
+    }
+    let vmerge_a = vmerge_continue_counts(ta);
+    let vmerge_b = vmerge_continue_counts(tb);
+    for ((ra, rb), (va, vb)) in ta.rows.iter().zip(&tb.rows).zip(vmerge_a.iter().zip(&vmerge_b)) {
+        if !row_shell_compatible(ra, rb) {
+            return false;
+        }
+        let (mut col_a, mut col_b) = (ra.first_grid(), rb.first_grid());
+        for ((ca, cb), (&cont_a, &cont_b)) in ra.cells.iter().zip(&rb.cells).zip(va.iter().zip(vb)) {
+            let (span_a, span_b) = (ca.span(), cb.span());
+            if col_a != col_b
+                || ca.controls != cb.controls
+                || span_a != span_b
+                || ca.props.vmerge != cb.props.vmerge
+                || (ca.props.vmerge != wordcraft_doc::props::VMerge::None && cont_a != cont_b)
+            {
+                return false;
+            }
+            col_a = col_a.saturating_add(span_a);
+            col_b = col_b.saturating_add(span_b);
+        }
+    }
+    true
+}
+
+fn collect_table_plain_dels(
+    doc: &Document,
+    table: &wordcraft_doc::table::Table,
+    depth: usize,
+    fallback_del: u32,
+) -> Option<(String, Vec<Option<u32>>)> {
+    let mut text = String::new();
+    let mut dels = Vec::new();
+    let mut first = true;
+    let mut stack: Vec<(&Block, usize)> =
+        table.rows.iter().rev().flat_map(|r| r.cells.iter().rev()).flat_map(|c| c.blocks.iter().rev().map(|b| (&**b, depth + 1))).collect();
+    while let Some((blk, d)) = stack.pop() {
+        match blk {
+            Block::Para(p) => {
+                if p.mark.del.is_some() {
+                    return None;
+                }
+                let (pt, pd, obj_dels) = extract_para_plain_dels(&doc.revisions, p, fallback_del);
+                for (o, od) in p.objects.iter().zip(obj_dels) {
+                    if od.is_some() && o.plain_text().is_empty() {
+                        return None;
+                    }
+                    if o.text_boxes().into_iter().any(|id| {
+                        doc.parts
+                            .get(&id)
+                            .is_some_and(|part| part.kind == wordcraft_doc::PartKind::TextBox && blocks_have_deletions(&doc.parts, &part.blocks))
+                    }) {
+                        return None;
+                    }
+                }
+                if !first {
+                    text.push('\t');
+                    dels.push(None);
+                }
+                first = false;
+                text.push_str(&pt);
+                dels.extend(pd);
+            }
+            Block::Table(t) => {
+                if d >= wordcraft_doc::table::MAX_TABLE_DEPTH {
+                    return None;
+                }
+                for cell in t.rows.iter().rev().flat_map(|r| r.cells.iter().rev()) {
+                    for b in cell.blocks.iter().rev() {
+                        stack.push((b, d + 1));
+                    }
+                }
+            }
+        }
+    }
+    Some((text, dels))
+}
+
+fn collect_table_plain_text(table: &wordcraft_doc::table::Table, depth: usize) -> Option<String> {
+    let mut text = String::new();
+    let mut first = true;
+    let mut stack: Vec<(&Block, usize)> =
+        table.rows.iter().rev().flat_map(|r| r.cells.iter().rev()).flat_map(|c| c.blocks.iter().rev().map(|b| (&**b, depth + 1))).collect();
+    while let Some((blk, d)) = stack.pop() {
+        match blk {
+            Block::Para(p) => {
+                if !first {
+                    text.push('\t');
+                }
+                first = false;
+                text.push_str(&p.plain_text());
+            }
+            Block::Table(t) => {
+                if d >= wordcraft_doc::table::MAX_TABLE_DEPTH {
+                    return None;
+                }
+                for cell in t.rows.iter().rev().flat_map(|r| r.cells.iter().rev()) {
+                    for b in cell.blocks.iter().rev() {
+                        stack.push((b, d + 1));
+                    }
+                }
+            }
+        }
+    }
+    Some(text)
+}
+
+fn apply_mapped_para_plain_dels(p: &mut Paragraph, b_to_a: &[Option<usize>], a_dels: &[Option<u32>], cursor: &mut usize) {
+    let (out_plain, out_spans) = collect_out_plain_spans(p);
+    let _ = out_plain;
+    let out_runs: Vec<(usize, &CharProps)> = p.runs.iter().map(|r| (r.len, &r.props)).collect();
+    let (mut idx_b, mut acc_b) = (0usize, 0usize);
+    let mut new_runs = Vec::with_capacity(p.runs.len());
+    let mut changed = false;
+    for (raw_off, raw_len, span) in out_spans {
+        let out_props = advance_run(&out_runs, &mut idx_b, &mut acc_b, raw_off, &p.mark);
+        let want_del = match span {
+            OutSpan::Plain(p_off) => {
+                b_to_a.get(cursor.saturating_add(p_off)).copied().flatten().and_then(|a_off| a_dels.get(a_off).copied().flatten())
+            }
+            OutSpan::Obj { plain_range, .. } => whole_range_del(&plain_range, |off| {
+                b_to_a.get(cursor.saturating_add(off)).copied().flatten().and_then(|a_off| a_dels.get(a_off).copied().flatten())
+            }),
+        };
+        changed |= apply_base_del_to_segment(&mut new_runs, &p.text, raw_off..(raw_off + raw_len), out_props, want_del);
+    }
+    *cursor = cursor.saturating_add(out_plain.len());
+    if changed {
+        p.runs = new_runs;
+        p.normalize();
+        p.touch();
+    }
+}
+
+fn apply_mapped_table_deletions(table: &mut wordcraft_doc::table::Table, depth: usize, b_to_a: &[Option<usize>], a_dels: &[Option<u32>]) -> bool {
+    let mut cursor = 0usize;
+    let mut first = true;
+    let mut stack: Vec<(&mut Arc<Block>, usize)> =
+        table.rows.iter_mut().rev().flat_map(|r| r.cells.iter_mut().rev()).flat_map(|c| c.blocks.iter_mut().rev().map(|b| (b, depth + 1))).collect();
+    while let Some((blk, d)) = stack.pop() {
+        match &**blk {
+            Block::Para(_) => {
+                if !first {
+                    cursor = cursor.saturating_add(1);
+                }
+                first = false;
+                if let Block::Para(p) = Arc::make_mut(blk) {
+                    apply_mapped_para_plain_dels(p, b_to_a, a_dels, &mut cursor);
+                }
+            }
+            Block::Table(_) => {
+                if d >= wordcraft_doc::table::MAX_TABLE_DEPTH {
+                    return false;
+                }
+                if let Block::Table(t) = Arc::make_mut(blk) {
+                    for cell in t.rows.iter_mut().rev().flat_map(|r| r.cells.iter_mut().rev()) {
+                        for b in cell.blocks.iter_mut().rev() {
+                            stack.push((b, d + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Preserves base pending deletions across compatible cells, nested tables, and anchored text boxes
+/// of a matched table. Returns `false` if an unmappable structural mismatch left deletions behind.
+fn preserve_base_table_deletions(
+    doc: &mut Document,
+    ta: &wordcraft_doc::table::Table,
+    tb: &mut wordcraft_doc::table::Table,
+    ctx: &mut DiffCtx<'_>,
+    fallback_del: u32,
+) -> bool {
+    let mut preserver = BaseDelPreserver::new(ctx, fallback_del);
+    preserver.drain_work(doc, vec![BaseDelWork::Table(ta, tb, 0)]);
+    preserver.finish_boxes(doc);
+    !preserver.unmapped_table
+}
+
+/// Preserves base pending deletions across `base_blocks` and `out_blocks` (including nested tables
+/// and anchored text boxes).
+fn preserve_base_blocks_deletions(
+    doc: &mut Document,
+    base_blocks: &[Arc<Block>],
+    out_blocks: &mut [Arc<Block>],
+    ctx: &mut DiffCtx<'_>,
+    fallback_del: u32,
+) {
+    let mut preserver = BaseDelPreserver::new(ctx, fallback_del);
+    preserver.drain_work(doc, vec![BaseDelWork::Blocks(base_blocks, out_blocks, 0)]);
+    preserver.finish_boxes(doc);
 }
 
 /// Whether two tables have the same structural shell (grid columns, content controls, row count)
@@ -2525,6 +3358,11 @@ fn diff_table(
                     if block_needs_revision_strip(blk, ctx.preserve_del) {
                         strip_block_revisions(Arc::make_mut(blk), ctx.preserve_del);
                     }
+                }
+                if let Some(fallback_del) = ctx.preserve_del
+                    && blocks_have_deletions(&doc.parts, &ca.blocks)
+                {
+                    preserve_base_blocks_deletions(doc, &ca.blocks, &mut cb.blocks, ctx, fallback_del);
                 }
             }
         }
@@ -2868,14 +3706,28 @@ enum Kind {
     Fold,
 }
 
+#[cfg(test)]
 pub(super) fn collapse_noise_matches(ops: &[Op]) -> Vec<Op> {
+    collapse_noise_matches_if(ops, |_, _, _| true)
+}
+
+fn collapse_noise_matches_if(ops: &[Op], mut can_fold: impl FnMut(usize, usize, usize) -> bool) -> Vec<Op> {
     let mut runs: Vec<(Op, usize, Kind)> = Vec::new();
-    let mut k = 0;
+    let (mut k, mut ia, mut ib) = (0usize, 0usize, 0usize);
     while k < ops.len() {
         let op = ops[k];
         let len = ops[k..].iter().take_while(|o| **o == op).count();
-        let kind = if op == Op::Same && k != 0 && k + len != ops.len() && len <= NOISE_MATCH_LEN { Kind::Fold } else { Kind::Keep };
+        let kind =
+            if op == Op::Same && k != 0 && k + len != ops.len() && len <= NOISE_MATCH_LEN && can_fold(ia, ib, len) { Kind::Fold } else { Kind::Keep };
         runs.push((op, len, kind));
+        match op {
+            Op::Same => {
+                ia += len;
+                ib += len;
+            }
+            Op::Del => ia += len,
+            Op::Ins => ib += len,
+        }
         k += len;
     }
     if !runs.iter().any(|(_, _, kind)| *kind == Kind::Fold) {
@@ -3227,6 +4079,90 @@ fn key_with_offsets(s: &str, opts: &CompareOptions) -> (String, Vec<usize>) {
     (key, offsets)
 }
 
+/// Maps each character in whitespace span `b_span` onto the corresponding character offset in
+/// `a_span` starting at `a_base`, leaving extra characters in `b_span` unmapped (`None`).
+fn pair_ws_chars(out_slice: &mut [Option<usize>], b_span: &str, a_span: &str, a_base: usize) {
+    let mut a_chars = a_span.char_indices().map(|(i, _)| a_base + i);
+    for (i, ch) in b_span.char_indices() {
+        let Some(mapped) = a_chars.next() else { break };
+        let end = (i + ch.len_utf8()).min(out_slice.len());
+        out_slice[i..end].fill(Some(mapped));
+    }
+}
+
+/// Maps each byte offset in `b` to its matching byte offset in `a` when `a` and `b` match under
+/// `opts.key`. Extra whitespace in `b` under `whiteSpace: false` stays `None` instead of clamping
+/// onto neighboring characters.
+fn map_matched_plain_chars(a: &str, b: &str, opts: &CompareOptions) -> Option<Vec<Option<usize>>> {
+    if a == b {
+        return Some((0..b.len()).map(Some).collect());
+    }
+    let (key_a, offsets_a) = key_with_offsets(a, opts);
+    let (key_b, offsets_b) = key_with_offsets(b, opts);
+    if key_a != key_b {
+        return None;
+    }
+    let mut out = vec![None; b.len()];
+    for (idx, ch) in key_b.chars().enumerate() {
+        if !opts.white_space && ch == ' ' {
+            if let (Some(&ws_b), Some(&next_b), Some(&ws_a), Some(&next_a)) =
+                (offsets_b.get(idx), offsets_b.get(idx + 1), offsets_a.get(idx), offsets_a.get(idx + 1))
+            {
+                let next_b = next_b.min(b.len());
+                let next_a = next_a.min(a.len());
+                if let (Some(b_ws), Some(a_ws)) = (b.get(ws_b..next_b), a.get(ws_a..next_a)) {
+                    pair_ws_chars(&mut out[ws_b..next_b], b_ws, a_ws, ws_a);
+                }
+            }
+            continue;
+        }
+        if let (Some(&b_pos), Some(&a_pos)) = (offsets_b.get(idx), offsets_a.get(idx))
+            && out.get(b_pos) == Some(&None)
+            && let Some(b_ch) = b.get(b_pos..).and_then(|s| s.chars().next())
+        {
+            let end = (b_pos + b_ch.len_utf8()).min(out.len());
+            out[b_pos..end].fill(Some(a_pos));
+        }
+    }
+    if !opts.white_space {
+        let lead_a = a.len() - a.trim_start().len();
+        let lead_b = b.len() - b.trim_start().len();
+        if let (Some(b_lead), Some(a_lead)) = (b.get(..lead_b), a.get(..lead_a)) {
+            pair_ws_chars(&mut out[..lead_b], b_lead, a_lead, 0);
+        }
+        let trail_a = a.trim_end().len();
+        let trail_b = b.trim_end().len();
+        if trail_a >= lead_a
+            && trail_b >= lead_b
+            && let (Some(b_trail), Some(a_trail)) = (b.get(trail_b..), a.get(trail_a..))
+        {
+            pair_ws_chars(&mut out[trail_b..], b_trail, a_trail, trail_a);
+        }
+    }
+    Some(out)
+}
+
+fn text_base_del_map(
+    revisions: &[wordcraft_doc::Revision],
+    opts: &CompareOptions,
+    (text_a, runs_a): (&str, &[(usize, &CharProps)]),
+    text_b: &str,
+    fallback_del: u32,
+) -> Option<Vec<Option<u32>>> {
+    let mut a_dels = Vec::with_capacity(text_a.len());
+    let mut any_del = false;
+    for &(len, props) in runs_a {
+        let del = resolve_base_del(revisions, props.del, fallback_del);
+        any_del |= del.is_some();
+        a_dels.resize(a_dels.len().saturating_add(len).min(text_a.len()), del);
+    }
+    if !any_del {
+        return None;
+    }
+    let b_to_a = map_matched_plain_chars(text_a, text_b, opts)?;
+    Some(b_to_a.into_iter().map(|m| m.and_then(|a_off| a_dels.get(a_off).copied().flatten())).collect())
+}
+
 /// Maps each character in whitespace span `a_span` onto the corresponding character offset in
 /// `b_span` (clamped to `b_end`), filling every byte of each `a_span` character in one linear pass.
 fn map_ws_span(out: &mut [usize], a_span: &str, b_span: &str, b_base: usize, b_end: usize) {
@@ -3328,9 +4264,11 @@ fn emit_same_multi(
     (text_a, runs_a): (&str, &[(usize, &CharProps)]),
     (text_b, runs_b): (&str, &[(usize, &CharProps)]),
     (fallback, fallback_b): (&CharProps, &CharProps),
-    mode: Option<RevisedDel>,
+    (mode, allow_base_del): (Option<RevisedDel>, bool),
 ) {
     let plain_revised = ctx.plain_revised;
+    let base_del_at_b =
+        allow_base_del.then_some(ctx.preserve_del).flatten().and_then(|fb| text_base_del_map(&doc.revisions, ctx.opts, (text_a, runs_a), text_b, fb));
     let map_a_to_b = map_byte_offsets(text_a, text_b, ctx.opts);
     let map_b_to_a = map_byte_offsets(text_b, text_a, ctx.opts);
     let mut splits = Vec::with_capacity(runs_a.len() + runs_b.len() + 2);
@@ -3352,6 +4290,16 @@ fn emit_same_multi(
             }
         }
     }
+    if let Some(del_map) = &base_del_at_b {
+        let mut prev_del = None;
+        for (b_off, _) in text_b.char_indices() {
+            let cur = del_map.get(b_off).copied().flatten();
+            if b_off > 0 && cur != prev_del {
+                splits.push(b_off);
+            }
+            prev_del = cur;
+        }
+    }
     splits.sort_unstable();
     splits.dedup();
     let (mut idx_a, mut acc_a, mut idx_b, mut acc_b) = (0, 0, 0, 0);
@@ -3363,8 +4311,9 @@ fn emit_same_multi(
             continue;
         }
         let a0 = map_b_to_a.get(b0).copied().unwrap_or(0);
-        let old_props = strip_char_props(advance_run(runs_a, &mut idx_a, &mut acc_a, a0, fallback));
-        let props = if plain_revised {
+        let src_a = advance_run(runs_a, &mut idx_a, &mut acc_a, a0, fallback);
+        let old_props = strip_char_props(src_a);
+        let mut props = if plain_revised {
             old_props
         } else {
             let src = advance_run(runs_b, &mut idx_b, &mut acc_b, b0, fallback_b);
@@ -3375,6 +4324,9 @@ fn emit_same_multi(
                 None => p_b,
             }
         };
+        if let Some(del_rev) = base_del_at_b.as_ref().and_then(|m| m.get(b0).copied().flatten()) {
+            props.del = Some(del_rev);
+        }
         slices.push((slice, props));
     }
     let mut text = String::with_capacity(text_b.len());
@@ -3479,12 +4431,79 @@ fn para_mostly_cjk(p: &Paragraph) -> bool {
     if p.objects.is_empty() { mostly(p.text.chars()) } else { mostly(p.plain_text().chars()) }
 }
 
+fn tok_has_deletion(t: Option<&Tok<'_>>) -> bool {
+    match t {
+        Some(Tok::Text { runs: TokRuns::Single(p), .. }) => p.del.is_some(),
+        Some(Tok::Text { runs: TokRuns::Multi(v), .. }) => v.iter().any(|(_, p)| p.del.is_some()),
+        Some(Tok::Obj(_, p)) => p.del.is_some(),
+        None => false,
+    }
+}
+
+fn tok_has_live_run(t: Option<&Tok<'_>>) -> bool {
+    match t {
+        Some(Tok::Text { runs: TokRuns::Single(p), .. }) | Some(Tok::Obj(_, p)) => p.del.is_none(),
+        Some(Tok::Text { runs: TokRuns::Multi(v), .. }) => v.iter().any(|&(len, p)| len > 0 && p.del.is_none()),
+        None => false,
+    }
+}
+
+fn tok_is_substantive_match(t: Option<&Tok<'_>>) -> bool {
+    match t {
+        Some(Tok::Text { text, .. }) => text.chars().any(char::is_alphanumeric),
+        Some(Tok::Obj(..)) => true,
+        None => false,
+    }
+}
+
+fn should_preserve_base_mark_del(a: &Paragraph, ta: &[Tok<'_>], tb: &[Tok<'_>], ops: &[Op], matched_para: bool, plain_revised: bool) -> bool {
+    if matched_para {
+        return true;
+    }
+    let has_live_base_text = a.runs.iter().any(|r| r.len > 0 && r.props.del.is_none());
+    let mut has_live_ins = false;
+    let mut matched_alnum = 0usize;
+    let (mut i, mut j) = (0usize, 0usize);
+    for &op in ops {
+        match op {
+            Op::Same => {
+                if let Some(Tok::Text { text, .. }) = ta.get(i) {
+                    matched_alnum = matched_alnum.saturating_add(text.chars().filter(|c| c.is_alphanumeric()).count());
+                }
+                i += 1;
+                j += 1;
+            }
+            Op::Del => i += 1,
+            Op::Ins => {
+                if plain_revised || tok_has_live_run(tb.get(j)) {
+                    has_live_ins = true;
+                }
+                j += 1;
+            }
+        }
+    }
+    if !has_live_base_text && has_live_ins {
+        return false;
+    }
+    let count_alnum = |toks: &[Tok<'_>]| -> usize {
+        toks.iter()
+            .filter_map(|t| match t {
+                Tok::Text { text, .. } => Some(text.chars().filter(|c| c.is_alphanumeric()).count()),
+                Tok::Obj(..) => None,
+            })
+            .sum()
+    };
+    let min_alnum = count_alnum(ta).min(count_alnum(tb));
+    let min_match = if para_mostly_cjk(a) { 1 } else { 2 };
+    min_alnum > 0 && matched_alnum >= min_match && matched_alnum.saturating_mul(2) >= min_alnum
+}
+
 /// Diffs two matched paragraphs either at word granularity or at character granularity according
 /// to `ctx.opts.characters`. When character-level diff is requested but either paragraph exceeds
 /// [`MAX_CHAR_DIFF`] characters, falls back to word-level diff and increments `ctx.char_fallbacks`
 /// so callers can discover the fallback. Paired paragraphs that are both mostly CJK also use
 /// character-level diffing when within [`MAX_CHAR_DIFF`], unless word level was asked for.
-fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> Paragraph {
+fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>, matched_para: bool) -> Paragraph {
     let chars = if ctx.opts.characters {
         if para_exceeds_char_limit(a, MAX_CHAR_DIFF) || para_exceeds_char_limit(b, MAX_CHAR_DIFF) {
             *ctx.char_fallbacks = ctx.char_fallbacks.saturating_add(1);
@@ -3508,7 +4527,15 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     // Only at character granularity: a matched whole word almost never happens by coincidence,
     // but a matched single character very often does (digits, punctuation), so only there does
     // a short interior match need folding back into its surrounding edit.
-    let ops = if chars { collapse_noise_matches(&ops) } else { ops };
+    let ops = if chars {
+        collapse_noise_matches_if(&ops, |ia, ib, len| {
+            !(matched_para
+                && ctx.preserve_del.is_some()
+                && (0..len).any(|d| tok_has_deletion(ta.get(ia + d)) || (!plain_revised && tok_has_deletion(tb.get(ib + d)))))
+        })
+    } else {
+        ops
+    };
     let mut p = Paragraph::new();
     // The revised paragraph's properties are used with its revision bookkeeping stripped, like runs
     // (`tok_props`) and the mark, because `fmt_change`/`num_change` are indices into the revised
@@ -3522,10 +4549,14 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     // text and has no mark of its own. Foreign revision bookkeeping (`ins`, `del`, `fmt_change`)
     // is cleared, except under Combine where a revised pending deletion is remapped onto
     // `revised_preserve_del`.
+    let allow_mark_del = ctx.preserve_del.is_some() && should_preserve_base_mark_del(a, &ta, &tb, &ops, matched_para, plain_revised);
+    let has_live_base_text = a.runs.iter().any(|r| r.len > 0 && r.props.del.is_none());
+    let base_mark_del =
+        ctx.preserve_del.and_then(|fallback_del| allow_mark_del.then(|| resolve_base_del(&doc.revisions, a.mark.del, fallback_del)).flatten());
     p.mark = if plain_revised {
-        CharProps { ins: None, del: None, fmt_change: None, ..a.mark.clone() }
+        CharProps { ins: None, del: base_mark_del, fmt_change: None, ..a.mark.clone() }
     } else {
-        CharProps { ins: None, del: b.mark.del.and(revised_preserve_del), fmt_change: None, ..b.mark.clone() }
+        CharProps { ins: None, del: base_mark_del.or(b.mark.del.and(revised_preserve_del)), fmt_change: None, ..b.mark.clone() }
     };
     p.mark.fmt_change = fmt_prop_change(doc, ctx, a.mark.formatting(), &p.mark.formatting());
     let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
@@ -3534,11 +4565,13 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     while let Some(&first) = ops.get(k) {
         if first == Op::Same {
             let mode = revised_preserve_del.map(|del| RevisedDel { del, keep_ins: false });
+            let allow_tok_base_del =
+                ctx.preserve_del.is_some() && (matched_para || allow_mark_del || (has_live_base_text && tok_is_substantive_match(ta.get(i))));
             if let (Some(Tok::Text { text: text_a, runs: runs_a }), Some(Tok::Text { text: text_b, runs: runs_b })) = (ta.get(i), tb.get(j))
                 && (matches!(runs_a, TokRuns::Multi(_)) || matches!(runs_b, TokRuns::Multi(_)))
             {
                 let (list_a, list_b) = (tok_run_list(text_a, runs_a), tok_run_list(text_b, runs_b));
-                emit_same_multi(doc, ctx, &mut p, (text_a, &list_a), (text_b, &list_b), (&fallback, &fallback_b), mode);
+                emit_same_multi(doc, ctx, &mut p, (text_a, &list_a), (text_b, &list_b), (&fallback, &fallback_b), (mode, allow_tok_base_del));
             } else {
                 // Equal as compared (perhaps up to case or spacing): the revised text, but the
                 // formatting of the run it stands for. For a document revised side that is the
@@ -3548,7 +4581,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 // a plain-text revised side has no runs to speak of, so the original run's
                 // formatting is kept instead.
                 let old_props = tok_props(ta.get(i), &fallback);
-                let props = if plain_revised {
+                let mut props = if plain_revised {
                     old_props
                 } else {
                     let mut p_b = tok_props(tb.get(j), &fallback_b);
@@ -3558,6 +4591,16 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                         _ => p_b,
                     }
                 };
+                if let Some(fallback_del) = ctx.preserve_del {
+                    if allow_tok_base_del
+                        && let Some(del_rev) = tok_source_props(ta.get(i)).and_then(|src_a| resolve_base_del(&doc.revisions, src_a.del, fallback_del))
+                    {
+                        props.del = Some(del_rev);
+                    }
+                    if let (Some(Tok::Obj(oa, _)), Some(Tok::Obj(ob, _))) = (ta.get(i), tb.get(j)) {
+                        preserve_matched_obj_boxes(doc, oa, ob, ctx, fallback_del);
+                    }
+                }
                 put(&mut p, tb.get(j), &props);
             }
             i += 1;
@@ -3567,7 +4610,14 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         }
         let run = ops.get(k..).unwrap_or_default();
         let hunk = run.get(..run.iter().take_while(|o| **o != Op::Same).count()).unwrap_or_default();
-        let ins_mode = revised_preserve_del.map(|del| RevisedDel { del, keep_ins: hunk.contains(&Op::Del) });
+        // A kept 1-token match splitting a replacement leaves this hunk's `Del` in its neighbour.
+        let (before, after) = (ops.get(..k).unwrap_or_default(), ops.get(k + hunk.len()..).unwrap_or_default());
+        let (sb, sa) = (before.iter().rev().take_while(|o| **o == Op::Same).count(), after.iter().take_while(|o| **o == Op::Same).count());
+        let split_del = (sb > 0
+            && sb <= NOISE_MATCH_LEN
+            && before.get(..k - sb).unwrap_or_default().iter().rev().take_while(|o| **o != Op::Same).any(|o| *o == Op::Del))
+            || (sa > 0 && sa <= NOISE_MATCH_LEN && after.get(sa..).unwrap_or_default().iter().take_while(|o| **o != Op::Same).any(|o| *o == Op::Del));
+        let ins_mode = revised_preserve_del.map(|del| RevisedDel { del, keep_ins: hunk.contains(&Op::Del) || split_del });
         for op in hunk {
             match op {
                 Op::Del => {
