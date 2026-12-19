@@ -17,11 +17,13 @@ use serde_json::Value;
 use crate::WordApp;
 use crate::dialogs::host::{DialogHooks, labelled, open_form, open_form_with};
 
+mod cleanup_language;
 mod page;
 pub(crate) mod print;
 mod table;
 mod text;
 
+pub use cleanup_language::CleanupLanguageForm;
 pub use page::{PageNumbersForm, SizeForm};
 #[cfg(test)]
 pub(crate) use print::envelope_label;
@@ -53,6 +55,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
             let form = LanguageForm::read(app);
             open_form(app, parent, form)
         }
+        "cleanupLanguages" => open_form(app, parent, CleanupLanguageForm::new()),
         "envelopes" | "labels" => return print::open(app, name, params, parent),
         "tableFormula" => {
             let form = FormulaForm::read(app)?;

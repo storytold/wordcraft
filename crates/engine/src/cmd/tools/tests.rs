@@ -3661,6 +3661,134 @@ fn language_scope_document_sets_every_story() {
 }
 
 #[test]
+fn cleanup_languages_preserves_allowed_tags_and_text_and_refuses_protection() {
+    let mut s = Session::new(Document::from_text("Keep replace"));
+    s.run("select.text", &json!({"text": "Keep"})).unwrap();
+    s.run("review.language", &json!({"lang": "fr-FR"})).unwrap();
+    s.run("select.text", &json!({"text": "replace"})).unwrap();
+    s.run("review.language", &json!({"lang": "de-DE"})).unwrap();
+    let text = s.doc.plain_text(StoryRef::Body);
+    let result = s.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":["fr-FR"]})).unwrap();
+    assert_eq!(result["changedRuns"], 1);
+    assert_eq!(result["replacedLanguages"][0], "de-DE");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), text);
+    let para = s.doc.para_at(&s.sel.focus).unwrap();
+    let start = para.text.find("Keep").unwrap();
+    let end = para.text.find("replace").unwrap();
+    assert_eq!(para.props_of_char(start).lang.as_deref(), Some("fr-FR"));
+    assert_eq!(para.props_of_char(end).lang.as_deref(), Some("en-US"));
+    s.run("edit.undo", &json!({})).unwrap();
+    let para = s.doc.para_at(&s.sel.focus).unwrap();
+    assert_eq!(para.props_of_char(end).lang.as_deref(), Some("de-DE"));
+    s.doc.settings.protection = Some("readOnly".into());
+    assert!(s.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":[]})).is_err());
+}
+
+#[test]
+fn cleanup_languages_rewrites_pending_typing_format_but_keeps_allowlisted_pending_language() {
+    let mut s = Session::new(Document::from_text("Text"));
+    s.run("caret.set", &json!({"pos":Pos::body(0, 4)})).unwrap();
+    s.run("review.language", &json!({"lang":"de-DE"})).unwrap();
+    s.run("review.cleanupLanguages", &json!({"keep":"en-US","allowed":[]})).unwrap();
+    assert_eq!(s.pending.as_ref().and_then(|p| p.lang.as_deref()), Some("en-US"));
+    s.run("text.insert", &json!({"text":"!"})).unwrap();
+    let p = s.doc.para_at(&s.sel.focus).unwrap();
+    assert_eq!(p.props_of_char(4).lang.as_deref(), Some("en-US"));
+
+    let mut allowed = Session::new(Document::from_text("Text"));
+    allowed.run("caret.set", &json!({"pos":Pos::body(0, 4)})).unwrap();
+    allowed.run("review.language", &json!({"lang":"fr-FR"})).unwrap();
+    allowed.run("review.cleanupLanguages", &json!({"keep":"en-US","allowed":["fr-FR"]})).unwrap();
+    assert_eq!(allowed.pending.as_ref().and_then(|p| p.lang.as_deref()), Some("fr-FR"));
+}
+
+#[test]
+fn cleanup_languages_cleans_parts_channels_and_style_tags() {
+    let mut s = multi_story_doc();
+    let part = *s.doc.parts.keys().next().unwrap();
+    let p = s.doc.para_mut(StoryRef::Part(part), &wordcraft_doc::Path::top(0)).unwrap();
+    p.runs[0].props.lang_bidi = Some("ar-SA".into());
+    p.runs[0].props.lang_ea = Some("ja-JP".into());
+    use wordcraft_doc::styles::{PartFormat, TablePart};
+    let styles = Arc::make_mut(&mut s.doc.styles);
+    styles.styles[0].chr.lang = Some("it-IT".into());
+    let table_style = styles.styles.iter_mut().find(|style| style.id == "TableNormal").unwrap();
+    let mut first_row = PartFormat::default();
+    first_row.chr.lang_ea = Some("ko-KR".into());
+    table_style.set_table_part(TablePart::FirstRow, first_row);
+    let run_before = s.doc.parts[&part].blocks[0].as_para().unwrap().runs[0].props.clone();
+    let result = s.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":[]})).unwrap();
+    assert_eq!(result["replacedLanguages"], json!(["ar-SA", "de-DE", "it-IT", "ja-JP", "ko-KR"]));
+    let run = &s.doc.parts[&part].blocks[0].as_para().unwrap().runs[0].props;
+    assert_eq!(run.lang_bidi.as_deref(), Some("en-US"));
+    assert_eq!(run.lang_ea.as_deref(), Some("en-US"));
+    assert_ne!(run, &run_before);
+    assert_eq!(s.doc.styles.styles[0].chr.lang.as_deref(), Some("en-US"));
+    let table_style = s.doc.styles.styles.iter().find(|style| style.id == "TableNormal").unwrap();
+    assert_eq!(table_style.table_part(TablePart::FirstRow).chr.lang_ea.as_deref(), Some("en-US"));
+}
+
+#[test]
+fn cleanup_languages_preserves_marker_only_props_and_refuses_untracked_default_channels() {
+    let mut s = Session::new(Document::from_text("marker"));
+    let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    p.text = "\u{fffc}".into();
+    let props = wordcraft_doc::CharProps { lang: Some("de-DE".into()), ..Default::default() };
+    p.runs = vec![wordcraft_doc::Run { len: p.text.len(), props }];
+    p.touch();
+    let before = p.runs[0].props.clone();
+    s.doc.settings.track_changes = true;
+    s.prefs.markup.track_formatting = true;
+    Arc::make_mut(&mut s.doc.styles).default_chr.lang_bidi = Some("ar-SA".into());
+    let doc_before = s.doc.clone();
+    assert!(s.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":[]})).is_err());
+    assert!(s.doc == doc_before, "tracked refusal must be atomic");
+    s.prefs.markup.track_formatting = false;
+    s.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":[]})).unwrap();
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.runs[0].props, before, "a marker-only run is not rewritten");
+}
+
+#[test]
+fn cleanup_languages_cleans_glossary_and_note_separator_stories_or_refuses_them_atomically_when_tracked() {
+    use wordcraft_doc::{Block, BuildingBlock, CharProps, NoteSeparators, Paragraph};
+    let de = || CharProps { lang: Some("de-DE".into()), ..Default::default() };
+    let blocks = || vec![Arc::new(Block::Para(Paragraph::with_text("Special", de())))];
+    let mut s = Session::new(Document::from_text("Body"));
+    s.doc.glossary.push(BuildingBlock { name: "Quick Part".into(), blocks: blocks(), ..Default::default() });
+    s.doc.footnote_separators =
+        NoteSeparators { separator: Some(blocks()), continuation_separator: Some(blocks()), continuation_notice: Some(blocks()) };
+    s.doc.endnote_separators =
+        NoteSeparators { separator: Some(blocks()), continuation_separator: Some(blocks()), continuation_notice: Some(blocks()) };
+
+    let before = s.doc.clone();
+    let out = s.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":[]})).unwrap();
+    assert_eq!(out["changedRuns"], 7, "glossary and six note-separator stories");
+    fn language(blocks: &wordcraft_doc::Blocks) -> Option<&str> {
+        blocks[0].as_para().unwrap().runs[0].props.lang.as_deref()
+    }
+    assert_eq!(language(&s.doc.glossary[0].blocks), Some("en-US"));
+    for separators in [&s.doc.footnote_separators, &s.doc.endnote_separators] {
+        for blocks in [&separators.separator, &separators.continuation_separator, &separators.continuation_notice].into_iter().flatten() {
+            assert_eq!(language(blocks), Some("en-US"));
+        }
+    }
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.doc == before, "one Undo restores glossary and all note-separator stories");
+
+    let mut tracked = Session::new(Document::from_text("Body"));
+    tracked.doc.glossary.push(BuildingBlock { name: "Quick Part".into(), blocks: blocks(), ..Default::default() });
+    tracked.doc.footnote_separators.separator = Some(blocks());
+    tracked.doc.settings.track_changes = true;
+    tracked.prefs.markup.track_formatting = true;
+    let permitted = tracked.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":["de-DE"]}));
+    assert!(permitted.is_ok(), "tracked cleanup may proceed when special-story tags are all retained");
+    let before = tracked.doc.clone();
+    assert!(tracked.run("review.cleanupLanguages", &json!({"keep":"en-US", "allowed":[]})).is_err());
+    assert!(tracked.doc == before, "off-story refusal must happen before any body or special-story mutation");
+}
+
+#[test]
 fn language_scope_document_no_proof_and_pending() {
     let mut s = multi_story_doc();
     s.run("review.language", &json!({"noProof": true, "scope": "document"})).unwrap();
