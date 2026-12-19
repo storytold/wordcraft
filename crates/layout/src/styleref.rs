@@ -270,7 +270,13 @@ impl StyleIndex {
                 .unwrap_or_else(|| format!("Heading{n}"));
             return Some(Target::Para(id));
         }
-        let (id, chr) = self.styles.get(&style.to_lowercase())?;
+        let (id, chr) = self.styles.get(&style.to_lowercase()).or_else(|| {
+            // Localized Word names a built-in style in the field by its display name
+            // (`Título 1`) but stores the English name (`heading 1`) and an id made of the
+            // display name's ASCII letters and digits (`Ttulo1`, `berschrift1`).
+            let squeezed: String = style.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
+            self.styles.get(&squeezed).filter(|(id, _)| id.to_lowercase() == squeezed)
+        })?;
         Some(if *chr { Target::Char(id.clone()) } else { Target::Para(id.clone()) })
     }
 
