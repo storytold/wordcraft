@@ -391,7 +391,7 @@ const SENTENCE_END: [char; 10] = ['.', '!', '?', '\u{3002}', '\u{FF01}', '\u{FF1
 const CLAUSE_END: [char; 4] = [':', ';', '\u{FF1A}', '\u{FF1B}'];
 
 fn is_visual_heading_label(text: &str) -> bool {
-    text.chars().next().is_some_and(char::is_alphabetic)
+    text.chars().next().is_some_and(|c| c.is_alphabetic() || (c.is_numeric() && text.chars().any(char::is_alphabetic)))
         && text.chars().take(VISUAL_HEADING_LENGTH + 1).count() <= VISUAL_HEADING_LENGTH
         && !text.contains(['\n', '\r', '\t', PAGE_BREAK, COLUMN_BREAK])
         && !text.ends_with(|c| SENTENCE_END.contains(&c) || CLAUSE_END.contains(&c))
@@ -627,6 +627,18 @@ mod tests {
         assert_eq!(positions, [0, 2, 4].map(|i| json!({"story": "body", "path": [i], "off": 0})));
         assert!(warnings.iter().all(|issue| issue["kind"] == "warning" && issue["action"].is_null()));
         assert_eq!(s.sel, before);
+    }
+
+    #[test]
+    fn accessibility_reports_numbered_visual_heading_labels() {
+        let mut doc = heading_fixture(&["1. Week one overview", "2. Reading list", "3 Assignment"]);
+        style_heading_labels(&mut doc, &[0, 2, 4], 20.0);
+        assert_eq!(visual_heading_paths(doc), [0, 2, 4].map(|i| json!([i])));
+
+        // Purely numeric labels (no alphabetic text) are not visual headings.
+        let mut numbers_only = heading_fixture(&["123", "456"]);
+        style_heading_labels(&mut numbers_only, &[0, 2], 20.0);
+        assert!(visual_heading_paths(numbers_only).is_empty());
     }
 
     #[test]
