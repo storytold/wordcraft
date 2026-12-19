@@ -214,6 +214,7 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 ] {
                     MenuItem::command(CommandRef::with_params("insert.pageNumber", params)).label(crate::tl!(label)).show(ui);
                 }
+                MenuItem::command(CommandRef::with_params("insert.field", json!({"instr": "NUMPAGES"}))).label(crate::tl!("Total Pages")).show(ui);
                 MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "pageNumbers"})))
                     .label(crate::tl!("Format Page Numbers…"))
                     .show(ui);
