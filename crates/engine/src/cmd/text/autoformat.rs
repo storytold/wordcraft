@@ -3,6 +3,9 @@ use super::{
     Block, Border, BorderStyle, CmdError, CmdResult, ListKind, NumRef, OBJ, Path, Pos, Selection, Session, StoryRef, Table, Value, delete_selection,
     p, sel_result, split_para, type_text_effect,
 };
+use crate::cmd::InsertEffect;
+use std::sync::Arc;
+use wordcraft_doc::cluster::{cluster_starts, is_cluster_boundary, next_cluster, prev_cluster};
 
 /// Smart quotes and AutoFormat-as-you-type (lists from "* " / "1. ", dashes).
 fn autoformat(s: &mut Session, text: &str) -> Option<String> {
@@ -16,7 +19,13 @@ fn autoformat(s: &mut Session, text: &str) -> Option<String> {
     let f = &s.sel.focus;
     let para = s.doc.para_at(f)?;
     let before = para.text.get(..f.off)?;
-    let prev = before.chars().next_back();
+    smart_quote(before.chars().next_back(), c).map(String::from)
+}
+
+/// The curly form of a straight quote `c` that follows `prev` (`None` at a paragraph's start):
+/// opening after a space, an opening bracket, a dash or the other opening quote, else closing.
+/// A quote typed in Replace with goes in by the same rule (#7307).
+pub(crate) fn smart_quote(prev: Option<char>, c: char) -> Option<&'static str> {
     let opening = prev.is_none_or(|p| {
         p.is_whitespace()
             || "([{<\u{2014}\u{2013}\u{00AB}\u{2039}\u{201E}\u{201A}".contains(p)
@@ -24,35 +33,85 @@ fn autoformat(s: &mut Session, text: &str) -> Option<String> {
             || (c == '\'' && p == '\u{201C}')
     });
     match c {
-        '"' => Some(if opening { "\u{201C}" } else { "\u{201D}" }.into()),
-        '\'' => Some(if opening { "\u{2018}" } else { "\u{2019}" }.into()),
+        '"' => Some(if opening { "\u{201C}" } else { "\u{201D}" }),
+        '\'' => Some(if opening { "\u{2018}" } else { "\u{2019}" }),
         _ => None,
     }
 }
 
 /// File › Options › Advanced before typed text goes in: with "Typing replaces selected text"
 /// off the text goes in front of the selection and leaves it; in overtype the text replaces as
-/// many characters after the caret as it has, up to the paragraph's end or an object (picture,
-/// field), which stay.
-pub(super) fn typing_options(s: &mut Session, text: &str) {
+/// many character clusters after the caret as it has, up to the paragraph's end or an object (picture,
+/// field), which stay. Returns whether an overtype range was selected.
+pub(super) fn typing_options(s: &mut Session, text: &str) -> bool {
     if !s.sel.is_collapsed() {
         if !s.prefs.typing_replaces_selection {
             let (start, _) = s.sel.ordered();
             s.sel = Selection::caret(start);
         }
-        return;
+        return false;
     }
     if !s.prefs.overtype || text.contains(['\r', '\n', '\u{2029}', '\u{000B}']) {
-        return;
+        return false;
     }
     let f = s.sel.focus.clone();
-    let Some(rest) = s.doc.para_at(&f).and_then(|p| p.text.get(f.off..)) else { return };
-    let n = text.chars().count();
-    let len: usize = rest.chars().take(n).take_while(|c| *c != OBJ).map(char::len_utf8).sum();
-    if len > 0 {
-        // The caret (focus) stays where typing happens; the characters after it are selected.
-        s.sel = Selection { anchor: Pos { off: f.off + len, ..f.clone() }, focus: f };
+    let Some(para) = s.doc.para_at(&f) else { return false };
+    // Typed text that only extends the cluster before the caret (a vowel sign, a tone mark, a
+    // virama) adds no cluster, so it replaces none.
+    let before = para.text.get(..f.off).unwrap_or_default();
+    let tail = before.get(prev_cluster(before, before.len())..).unwrap_or_default();
+    let count = if text.is_ascii() && tail.is_ascii() {
+        text.len()
+    } else {
+        let joined = format!("{tail}{text}");
+        cluster_starts(&joined).len().saturating_sub(cluster_starts(tail).len())
+    };
+    let mut end = f.off;
+    for _ in 0..count {
+        let next = next_cluster(&para.text, end);
+        let Some(replaced) = para.text.get(end..next) else { break };
+        if replaced.is_empty() || replaced.contains(OBJ) {
+            break;
+        }
+        end = next;
     }
+    if end > f.off {
+        // The caret (focus) stays where typing happens; the characters after it are selected.
+        s.sel = Selection { anchor: Pos { off: end, ..f.clone() }, focus: f };
+        return true;
+    }
+    false
+}
+
+/// Does the cluster that ends at `off` still wait for the next key, like a virama or a coeng
+/// that stacks whatever consonant follows? The caret then stays after it, so the next key
+/// completes the cluster instead of landing after an untouched letter.
+fn awaits_continuation(text: &str, off: usize) -> bool {
+    let Some(before) = text.get(..off) else { return false };
+    let tail = before.get(prev_cluster(before, before.len())..).unwrap_or_default();
+    ['\u{0915}', '\u{1F600}'].into_iter().any(|probe| {
+        let probed = format!("{tail}{probe}");
+        !is_cluster_boundary(&probed, tail.len())
+    })
+}
+
+pub(super) fn type_with_overtype_caret(s: &mut Session, text: &str, overtyped: bool) -> Result<InsertEffect, CmdError> {
+    let effect = type_text_effect(s, text)?;
+    let at = &s.sel.focus;
+    if overtyped
+        && let Some(para) = s.doc.para_at(at)
+        && !is_cluster_boundary(&para.text, at.off)
+        && !awaits_continuation(&para.text, at.off)
+    {
+        // The inserted text can join the untouched suffix. Keep the caret after the resulting
+        // cluster before AutoCorrect captures its own undo snapshot.
+        let caret = Pos { off: next_cluster(&para.text, at.off), ..at.clone() };
+        if s.pending_at.as_ref() == Some(at) {
+            s.pending_at = Some(caret.clone());
+        }
+        s.sel = Selection::caret(caret);
+    }
+    Ok(effect)
 }
 
 /// `text.insert`: type `text` at the selection as the keyboard does (AutoCorrect and
@@ -65,10 +124,10 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     if p::bool(v, "paragraphs").unwrap_or(false) {
         return insert_paragraphs(s, text);
     }
-    typing_options(s, text);
+    let overtyped = typing_options(s, text);
     let smart_quote = if raw { None } else { autoformat(s, text) };
     let was_collapsed = s.sel.is_collapsed();
-    let effect = type_text_effect(s, smart_quote.as_deref().unwrap_or(text))?;
+    let effect = type_with_overtype_caret(s, smart_quote.as_deref().unwrap_or(text), overtyped)?;
     let mut outcome = crate::ImeEditOutcome {
         classified: true,
         content_changed: effect.content_changed,
@@ -116,12 +175,12 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
             s.push_undo("AutoFormat", doc, sel);
             // Undo right after it makes the capitalised word an exception.
             let depth = s.undo_steps_so_far();
-            if let Some(c) = s.autocap.as_mut().filter(|c| c.depth == u64::MAX) {
-                c.depth = depth;
+            if let Some(c) = s.autocap.as_mut() {
+                c.commit_depth(depth);
             }
         }
     }
-    s.autocap.take_if(|c| c.depth == u64::MAX);
+    crate::cmd::tools::AutoCap::clear_uncommitted(&mut s.autocap);
     s.set_ime_edit_outcome(outcome);
     sel_result(s)
 }
@@ -164,7 +223,7 @@ fn list_autoformat(s: &mut Session) -> Result<bool, CmdError> {
     let found = if kind.is_bullet() { s.doc.numbering.find_kind(kind) } else { None };
     let num = match found {
         Some(n) => n,
-        None => s.doc.numbering.try_add_list(kind)?,
+        None => Arc::make_mut(&mut s.doc.numbering).try_add_list(kind)?,
     };
     let para = s.doc.para_mut(f.story, &f.path)?;
     para.delete(0, f.off)?;
@@ -315,10 +374,11 @@ pub(super) fn heading_line(s: &Session, at: &Pos) -> Option<u8> {
         return None;
     }
     let Some(Block::Para(prev)) = s.doc.block(at.story, &at.path.with_last(i - 1)) else { return None };
-    // Normal and outside a list, also one the style sheet gives (a numbered Normal style).
+    // Normal and outside a list, also one the style sheet gives (a numbered Normal style), with
+    // no outline level: resolving drops the body-text level 9 and above.
     let plain = |p: &wordcraft_doc::Paragraph| {
         let r = s.doc.styles.resolve_para(&p.props);
-        p.props.style.as_deref().is_none_or(|st| st == "Normal") && r.numbering.is_none_or(|n| n.num == 0) && r.outline_level.is_none_or(|l| l >= 9)
+        p.props.style.as_deref().is_none_or(|st| st == "Normal") && r.numbering.is_none_or(|n| n.num == 0) && r.outline_level.is_none()
     };
     let text = prev.text.trim_start_matches('\t');
     let tabs = prev.text.len() - text.len();
@@ -357,14 +417,8 @@ pub(super) fn apply_heading_line(s: &mut Session, at: &Pos, level: u8) -> Result
     crate::cmd::para::set_heading(s, at.story, &prev, Some(level))?;
     // Removed tabs change the text, and the formatting comparison after the command only looks
     // at paragraphs that keep theirs, so the style change is recorded here.
-    if s.doc.settings.track_changes
-        && s.prefs.markup.track_formatting
-        && s.doc.para(at.story, &prev).is_some_and(|p| p.text != before.text && p.props.fmt_change.is_none())
-    {
-        let rev = crate::cmd::new_revision(s, wordcraft_doc::RevisionKind::Format);
-        let p = s.doc.para_mut(at.story, &prev)?;
-        p.props.fmt_change = wordcraft_doc::props::PropChange::boxed(rev, before.props.formatting());
-        p.touch();
+    if s.doc.para(at.story, &prev).is_some_and(|p| p.text != before.text) {
+        crate::cmd::fmt_revisions::record_para_props(s, at.story, &prev, &before.props)?;
     }
     s.sel = Selection::caret(at.clone());
     Ok(())
@@ -398,14 +452,8 @@ pub(super) fn apply_border_line(s: &mut Session, at: &Pos, line: Border) -> Resu
             p.touch();
             // The split changes the block count, and the formatting comparison after the command
             // skips a container whose block count changed, so the border is recorded here.
-            if s.doc.settings.track_changes
-                && s.prefs.markup.track_formatting
-                && let Some(before) = before.filter(|b| b.fmt_change.is_none())
-            {
-                let rev = crate::cmd::new_revision(s, wordcraft_doc::RevisionKind::Format);
-                let p = s.doc.para_mut(at.story, &at.path)?;
-                p.props.fmt_change = wordcraft_doc::props::PropChange::boxed(rev, before.formatting());
-                p.touch();
+            if let Some(before) = before {
+                crate::cmd::fmt_revisions::record_para_props(s, at.story, &at.path, &before)?;
             }
             s.sel = Selection::caret(new);
         }

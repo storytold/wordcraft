@@ -1,7 +1,19 @@
 use super::{
     Block, CharProps, CmdError, CmdResult, Counters, FieldCode, InlineObject, LevelSuffix, NumFormat, OBJ, Paragraph, Path, Pos, Selection, Session,
-    StoryRef, TabAlign, TabLeader, TabStop, Value, delete_selection, p, sel_result,
+    StoryRef, TabAlign, TabLeader, TabStop, Value, delete_selection, p, page_at, page_formats, page_text, sel_result,
 };
+
+/// A table-of-contents title is a heading, not document body: longer titles are rejected
+/// instead of laying out megabytes of text (#3720).
+pub(super) const MAX_TOC_TITLE: usize = 1024;
+
+fn checked_title(v: &Value) -> Result<Option<&str>, CmdError> {
+    let Some(title) = p::str(v, "title") else { return Ok(None) };
+    if title.chars().count() > MAX_TOC_TITLE {
+        return Err(CmdError::Params(format!("`title` is longer than {MAX_TOC_TITLE} characters")));
+    }
+    Ok(Some(title))
+}
 
 /// A level range such as `1-3` (or one level, `2`), clamped to 1–9.
 pub fn level_range(s: &str) -> Option<(u8, u8)> {
@@ -107,8 +119,14 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
     // Every numbered paragraph advances the list counters, so an entry carries the number its
     // heading shows (`1.1`), followed by the level's separator, as Word writes it.
     let mut counters = Counters::default();
+    // The paragraph before ended a section: the lists that start over there do (#7382).
+    let mut section_ended = false;
     for path in s.doc.para_paths(StoryRef::Body) {
+        if std::mem::take(&mut section_ended) {
+            counters.section_break(&s.doc.numbering);
+        }
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+        section_ended = p.section.is_some();
         let number = p
             .props
             .numbering
@@ -182,13 +200,44 @@ pub(super) fn toc_range(s: &Session) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+/// The TOC title Word's table keeps above a section break (#4041): the TOC field's paragraph at
+/// `start` holds nothing but the field (Word's blank paragraph ending the title's one-column
+/// section, which the field moves into), and a TOC Heading paragraph of its own sits just above
+/// it. The title's block.
+fn title_above_break(s: &Session, start: usize) -> Option<usize> {
+    let field = s.doc.body.get(start)?.as_para()?;
+    let blank = field.text.chars().all(|c| c == OBJ)
+        && field.objects.iter().all(|o| match o {
+            InlineObject::Field { instr, .. } => {
+                let f = FieldCode::parse(instr);
+                f.name == "TOC" && !f.is_table_of_figures()
+            }
+            InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. } | InlineObject::ControlEnd => true,
+            _ => false,
+        });
+    if field.section.is_none() || !blank {
+        return None;
+    }
+    let i = start.checked_sub(1)?;
+    let title = s.doc.body.get(i)?.as_para()?;
+    (title.props.style.as_deref() == Some("TOCHeading") && title.section.is_none() && toc_field(title).is_none()).then_some(i)
+}
+
 /// Removes the TOC blocks `start..=end` and returns where the TOC was. A field paragraph that ends
 /// a section stays, emptied, so its section break isn't lost (#3889). A heading paragraph of its
 /// own just above the field's paragraph (Word's tables start the field after their heading) goes
-/// with the table.
+/// with the table. When that heading is above a section break that the field's otherwise blank
+/// paragraph ends (Word's table over entries in columns), the blank paragraph and its break go
+/// too, as Word's Remove Table of Contents takes everything in its control (#4041): the text
+/// before then belongs to the section after.
 pub(super) fn remove_toc(s: &mut Session, start: usize, end: usize) -> Result<usize, CmdError> {
     for i in (start + 1..=end).rev() {
         s.doc.remove_block(StoryRef::Body, &Path::top(i))?;
+    }
+    if let Some(title) = title_above_break(s, start) {
+        s.doc.remove_block(StoryRef::Body, &Path::top(start))?;
+        s.doc.remove_block(StoryRef::Body, &Path::top(title))?;
+        return Ok(title);
     }
     let at = match s.doc.para_mut(StoryRef::Body, &Path::top(start)) {
         Ok(p) if p.section.is_some() => {
@@ -344,6 +393,7 @@ pub(super) fn cached_toc_tabs(s: &Session) -> Vec<(String, Vec<TabStop>)> {
 }
 
 pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
+    let title = checked_title(v)?.unwrap_or("Contents").to_string();
     let tabs = cached_toc_tabs(s);
     range_toc_to_field(s)?;
     let replace = v.as_object().is_some_and(|m| !m.is_empty());
@@ -355,6 +405,15 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
             regenerate_toc(s, None, &tabs)?;
             return sel_result(s);
         }
+        // Word's table with its title above a section break (entries in columns): replacing it
+        // keeps that layout, as Word's Insert Table of Contents does (#4041). The title stays
+        // above the break (retitled when a title is given), the field takes the new settings in
+        // its paragraph ending the title's section, and the new entries follow in their columns.
+        Some((start, _)) if title_above_break(s, start).is_some() => {
+            replace_toc_above_break(s, v, start, &tabs)?;
+            caret_after_toc(s)?;
+            return sel_result(s);
+        }
         Some((start, end)) => {
             let start = remove_toc(s, start, end)?;
             s.doc.insert_block(StoryRef::Body, &Path::top(start), Block::Para(Paragraph::new()))?;
@@ -364,11 +423,11 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
         }
         None => delete_selection(s)?,
     };
-    let title = p::str(v, "title").unwrap_or("Contents").to_string();
     if at.story != StoryRef::Body || at.path.depth() > 0 {
         return Err(CmdError::Failed("a table of contents goes in the main text".into()));
     }
     // Title paragraph carrying the TOC field marker.
+    crate::cmd::para::ensure_builtin_style(s, "TOCHeading");
     let mut head = Paragraph::with_text(&title, CharProps::default()).styled("TOCHeading");
     head.insert_object(
         head.len(),
@@ -380,14 +439,83 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
             s.doc.remove_block(StoryRef::Body, &at.path)?;
         }
         at.path.last()
+    } else if at.off == 0 {
+        at.path.last()
     } else {
         s.doc.split_paragraph(&at)?.path.last()
     };
     s.doc.insert_block(StoryRef::Body, &Path::top(i), Block::Para(head))?;
     let leader = leader(p::str(v, "tabLeader").unwrap_or("dot"));
     regenerate_toc(s, Some(leader), &tabs)?;
-    s.clamp_selection();
+    caret_after_toc(s)?;
     sel_result(s)
+}
+
+/// Like Word, the caret lands in the paragraph right after the table, ready to keep typing — not
+/// inside the table's own title or entries, where typing (or Enter) would corrupt them. When a
+/// table (or nothing) follows, or another generated list's title/field paragraph starts there, a
+/// paragraph is added first, and the entries are rebuilt so their page numbers count it.
+fn caret_after_toc(s: &mut Session) -> Result<(), CmdError> {
+    if let Some((_, end)) = toc_range(s) {
+        let after = end + 1;
+        let next = s.doc.body.get(after);
+        let starts_list = next.and_then(|b| b.as_para()).is_some_and(crate::cmd::citations::starts_generated_list)
+            || crate::cmd::citations::wrapped_list(s, after).is_some();
+        if starts_list || !next.is_some_and(|b| b.as_para().is_some()) {
+            s.doc.insert_block(StoryRef::Body, &Path::top(after), Block::Para(Paragraph::new()))?;
+            // Rebuilt as they now are (their leader and tabs), only the page numbers can change.
+            let tabs = cached_toc_tabs(s);
+            regenerate_toc(s, None, &tabs)?;
+        }
+        if let Some((_, end)) = toc_range(s) {
+            // Past the markers the paragraph starts with (a heading's `_Toc` bookmark, which its
+            // entry links to): Delete there takes the first character, not the bookmark.
+            let off = s.doc.body.get(end + 1).and_then(|b| b.as_para()).map_or(0, |p| {
+                let mut off = 0;
+                for (at, o) in p.objects_with_offsets() {
+                    if at != off || !o.is_marker() {
+                        break;
+                    }
+                    off += OBJ.len_utf8();
+                }
+                off
+            });
+            s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(end + 1), off });
+        }
+    }
+    s.clamp_selection();
+    Ok(())
+}
+
+/// Replaces a TOC whose title sits above the section break its field's paragraph ends
+/// (`title_above_break`): the field takes `v`'s settings, the title `v`'s `title` if one is given
+/// (otherwise it is kept, as Word's Insert Table of Contents keeps it), and the entries are rebuilt.
+fn replace_toc_above_break(s: &mut Session, v: &Value, start: usize, tabs: &[(String, Vec<TabStop>)]) -> Result<(), CmdError> {
+    let new_title = checked_title(v)?;
+    let instr = toc_instr(v);
+    let field = s.doc.para_mut(StoryRef::Body, &Path::top(start))?;
+    for o in &mut field.objects {
+        if let InlineObject::Field { instr: old, result, dirty, .. } = o {
+            let f = FieldCode::parse(old);
+            if f.name == "TOC" && !f.is_table_of_figures() {
+                old.clone_from(&instr);
+                result.clear();
+                *dirty = false;
+            }
+        }
+    }
+    field.touch();
+    if let (Some(title), Some(i)) = (new_title, start.checked_sub(1)) {
+        let old = s.doc.para_mut(StoryRef::Body, &Path::top(i))?;
+        let mut head = Paragraph::with_text(title, old.props_of_char(0).clone());
+        head.props = old.props.clone();
+        head.mark = old.mark.clone();
+        *old = head;
+    }
+    let leader = leader(p::str(v, "tabLeader").unwrap_or("dot"));
+    regenerate_toc(s, Some(leader), tabs)?;
+    s.clamp_selection();
+    Ok(())
 }
 
 /// A hidden `_Toc` bookmark around the heading at body block `i` (after its leading page breaks),
@@ -453,13 +581,12 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
         p.touch();
     }
     let f = FieldCode::parse(&instr);
+    // The page numbers' leader, from the first entry with a right stop: a level without page
+    // numbers (`\n`) ends with its number's left stop instead.
     let leader = leader.unwrap_or_else(|| {
-        s.doc
-            .body
-            .get(start + 1)
-            .filter(|_| end > start)
-            .and_then(|b| b.as_para())
-            .and_then(|p| p.props.tabs.as_ref()?.last().map(|t| t.leader))
+        (start + 1..=end)
+            .filter_map(|i| s.doc.body.get(i)?.as_para())
+            .find_map(|p| p.props.tabs.as_ref()?.iter().rev().find(|t| matches!(t.align, TabAlign::Right)).map(|t| t.leader))
             .unwrap_or(TabLeader::Dot)
     });
     for i in (start + 1..=end).rev() {
@@ -473,6 +600,9 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     let column = |x: &wordcraft_doc::SectionProps| x.column_boxes().first().map_or(x.text_width(), |(_, w)| *w);
     let width = s.doc.sections().get(section).map_or_else(|| column(&crate::cmd::page::sect(s)), |(_, x)| column(x));
     let entries = toc_entries(s, &f);
+    for level in entries.iter().map(|e| e.level + 1).collect::<std::collections::BTreeSet<_>>() {
+        crate::cmd::para::ensure_builtin_style(s, &format!("TOC{level}"));
+    }
     let links: Vec<Option<String>> = if f.has('h') {
         let mut v = Vec::new();
         for e in &entries {
@@ -486,11 +616,12 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     };
     let no_pages = f.has('n').then(|| f.arg('n').and_then(level_range).unwrap_or((1, 9)));
     let sep = f.arg('p').map(str::to_string).unwrap_or_else(|| "\t".into());
+    let formats = page_formats(s);
     for pass in 0..2 {
         // Pass 1 lays out with the entries in place, so headings below the TOC sit `entries.len()`
         // blocks further down and their pages account for the TOC's own length.
         s.touch();
-        let l = s.layout();
+        let l = s.page_layout();
         if pass == 1 {
             // Replace the page numbers now that the entries exist.
             for _ in 0..entries.len() {
@@ -505,8 +636,8 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
             {
                 *top = top.saturating_add(u32::try_from(shift).unwrap_or(u32::MAX));
             }
-            let page =
-                l.caret(&Pos { story: StoryRef::Body, path: target, off: e.lead }).and_then(|c| l.pages.get(c.page)).map(|pg| pg.number).unwrap_or(1);
+            let page = page_at(&l, &formats, &Pos { story: StoryRef::Body, path: target, off: e.lead })
+                .map_or_else(|| "1".into(), |(_, n, fmt)| page_text(n, fmt));
             let show_page = no_pages.is_none_or(|(a, b)| !(a..=b).contains(&(e.level + 1)));
             let link = links.get(k).cloned().flatten();
             // With a bookmark to point at, the page number is a `PAGEREF` field, as Word writes
@@ -520,12 +651,13 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
             let props = CharProps { link, ..Default::default() };
             let mut para = Paragraph::with_text(&text, props.clone()).styled(&format!("TOC{}", e.level + 1));
             if let Some(instr) = pageref {
-                let field = InlineObject::Field { instr, result: page.to_string(), locked: false, dirty: false, code: false, form: String::new() };
+                let field = InlineObject::Field { instr, result: page.clone(), locked: false, dirty: false, code: false, form: String::new() };
                 para.insert_object(para.len(), field, &props)?;
             }
             para.mark = CharProps::default();
             if e.text.contains('\t') {
-                para.props.tabs = tabs.iter().find(|(style, _)| Some(style) == para.props.style.as_ref()).map(|(_, tabs)| tabs.clone());
+                let cached = tabs.iter().find(|(style, _)| Some(style) == para.props.style.as_ref()).map(|(_, tabs)| tabs.clone());
+                para.props.tabs = number_tab(s, &para.props, cached.as_deref().unwrap_or_default(), &e.text, width - 0.5).or(cached);
             }
             if show_page && sep.contains('\t') {
                 let right = TabStop { pos: width - 0.5, align: TabAlign::Right, leader };
@@ -536,6 +668,41 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     }
     s.touch();
     Ok(())
+}
+
+/// The tab stops of a numbered entry (`1.1<tab>Title`) whose number's tab has no stop to go to
+/// before the page-number stop at `limit`, neither in `direct` (the cached entry's stops) nor in
+/// its style, nor a hanging indent past the number: `direct` and a left stop 11 pt past the
+/// number. Without one the title goes to the page-number stop and the page number wraps
+/// (#4185). The 11 pt is
+/// measured from a Word-written TOC (a bench fixture): its 50 numbered level-2 entries have a
+/// left stop at indent + number width + 220 twips, one per number width ("4.1" and "4.10" each
+/// get their own), with the number in 10 pt Arial, so the gap is not an em of the number's font.
+fn number_tab(s: &Session, props: &wordcraft_doc::ParaProps, direct: &[TabStop], text: &str, limit: f32) -> Option<Vec<TabStop>> {
+    // Resolved with `direct`, as layout resolves the entry: a direct stop (a Clear too) replaces
+    // the style's stop at its place, and Clear stops are gone.
+    let para = wordcraft_doc::ParaProps { style: props.style.clone(), tabs: Some(direct.to_vec()), ..Default::default() };
+    let style = s.doc.styles.resolve_para(&para);
+    let number = text.split('\t').next()?;
+    let c = s.doc.styles.resolve_char(props.style.as_deref(), &CharProps::default());
+    let face = wordcraft_fonts::word::resolve(&c.font, c.bold, c.italic).face;
+    // As layout measures it: kerned only when the run's kerning covers its size, advances at the
+    // character scale, plus the character spacing after every character.
+    let kern_off = [wordcraft_fonts::feature_value(b"kern", 0)];
+    let features = if c.kerned() { &[][..] } else { &kern_off[..] };
+    let k = c.size / face.upem.max(1.0) as f32 * c.scale / 100.0;
+    let advances: f32 = wordcraft_fonts::shape(&face, number, features, |c| c).iter().map(|g| g.x_advance as f32 * k).sum();
+    let spacing = c.spacing * wordcraft_doc::cluster::cluster_starts(number).len() as f32;
+    let end = style.indent_left + style.indent_first + advances + spacing;
+    let usable = |t: &TabStop| matches!(t.align, TabAlign::Left | TabAlign::Center | TabAlign::Decimal) && t.pos > end && t.pos < limit;
+    // A hanging indent's implicit stop serves while the number ends before it.
+    let hanging = (style.indent_first < 0.0).then_some(TabStop { pos: style.indent_left, align: TabAlign::Left, leader: TabLeader::None });
+    if style.tabs.iter().chain(&hanging).any(usable) {
+        return None;
+    }
+    let mut tabs = direct.to_vec();
+    tabs.push(TabStop { pos: end + 11.0, align: TabAlign::Left, leader: TabLeader::None });
+    Some(tabs)
 }
 
 /// The tab stops of a TOC entry: the right-aligned stop for its page number, and, when the

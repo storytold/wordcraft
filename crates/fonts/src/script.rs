@@ -18,6 +18,28 @@ fn real_script(c: char) -> Option<Script> {
     }
 }
 
+/// Whether `c` belongs to a script whose letters join their neighbours (Arabic, Syriac, Mongolian…),
+/// so a letter's form depends on the text on either side of it.
+pub fn joins_cursively(c: char) -> bool {
+    c >= '\u{0600}'
+        && matches!(
+            c.script(),
+            Script::Adlam
+                | Script::Arabic
+                | Script::Chorasmian
+                | Script::Hanifi_Rohingya
+                | Script::Mandaic
+                | Script::Manichaean
+                | Script::Mongolian
+                | Script::Nko
+                | Script::Old_Uyghur
+                | Script::Phags_Pa
+                | Script::Psalter_Pahlavi
+                | Script::Sogdian
+                | Script::Syriac
+        )
+}
+
 /// Maximal single-script byte ranges of `text`. Characters of no particular script join the run
 /// before them (or, at the start, the first run), so the ranges cover `text` exactly.
 pub(crate) fn script_runs(text: &str) -> Vec<std::ops::Range<usize>> {
@@ -94,13 +116,14 @@ pub fn script_fallbacks(c: char) -> &'static [&'static str] {
 /// also cover many emoji (Windows' Segoe UI Symbol has ✅, so it drew in black and white).
 const COLOR_EMOJI: &[&str] = &["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji"];
 
-/// Characters drawn as emoji by default (Unicode `Emoji_Presentation`): the BMP ones listed in
-/// emoji-data.txt, and the pictograph blocks from U+1F000.
-// ponytail: all of U+1F000..U+1FAFF counts as emoji (a few text-default pictographs too); switch to the exact emoji-data ranges if one must draw monochrome
+/// Characters that prefer a colour emoji font. The BMP entries follow `Emoji_Presentation`
+/// in emoji-data.txt. The broader ranges U+1F000–U+1F7FF and U+1F900–U+1FAFF include some
+/// text-default pictographs. Supplemental Arrows-C (U+1F800–U+1F8FF) falls back as ordinary text.
 pub fn is_emoji(c: char) -> bool {
     matches!(
         u32::from(c),
-        0x1F000..=0x1FAFF
+        0x1F000..=0x1F7FF
+            | 0x1F900..=0x1FAFF
             | 0x231A..=0x231B
             | 0x23E9..=0x23EC
             | 0x23F0
@@ -188,8 +211,8 @@ mod tests {
             assert!(fallback_rank(c, "Segoe UI Emoji") < fallback_rank(c, "Segoe UI Symbol"), "{c}");
             assert!(fallback_rank(c, "Noto Color Emoji") < fallback_rank(c, "Noto Emoji"), "{c}");
         }
-        // Text-style symbols keep the symbol fonts.
-        for c in ['✔', '☺', '→', 'a', '1'] {
+        // Text-style symbols keep the symbol fonts, including Supplemental Arrows-C.
+        for c in ['✔', '☺', '→', '\u{1F86A}', 'a', '1'] {
             assert!(!is_emoji(c), "{c}");
         }
     }

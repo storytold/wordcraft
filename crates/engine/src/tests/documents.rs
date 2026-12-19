@@ -3,9 +3,9 @@
 //! by id lands in that document whichever one is active.
 
 use serde_json::{Value, json};
-use wordcraft_doc::StoryRef;
+use wordcraft_doc::{Document, Pos, StoryRef};
 
-use crate::Session;
+use crate::{Selection, Session};
 
 fn s() -> Session {
     Session::new(wordcraft_doc::Document::new())
@@ -214,6 +214,7 @@ fn read_aloud_belongs_to_its_document() {
     assert_eq!(s.read_aloud.document, Some(b));
 }
 
+/// Tests that `view.switchWindows` lists open documents, activates by document ID, and requests switching by window ID.
 #[test]
 fn switch_windows_lists_and_activates() {
     let mut s = s();
@@ -228,9 +229,22 @@ fn switch_windows_lists_and_activates() {
     assert!(list[0].get("path").is_some() && list[0].get("dirty").is_some());
     run(&mut s, "view.switchWindows", json!({"id": a}));
     assert_eq!(s.document_id(), a);
+    s.ui_requests.clear();
+    run(&mut s, "view.switchWindows", json!({"window": 1}));
+    assert_eq!(s.ui_requests, vec![json!({"windows": "switchWindow", "window": 1})]);
+    s.windows.available = true;
+    s.windows.current = Some(1);
+    s.windows.others = vec![crate::cmd::view::OtherWindow { id: 2, title: "Second".into() }];
+    s.ui_requests.clear();
+    run(&mut s, "view.switchWindows", json!({"window": 2}));
+    assert_eq!(s.ui_requests, vec![json!({"windows": "switchWindow", "window": 2})]);
+    assert!(s.run("view.switchWindows", &json!({"window": 3})).is_err(), "unknown window key fails when windows are available");
     for bad in [json!({"id": 0}), json!({"id": u64::MAX}), json!({"id": -5}), json!({"id": "1"}), json!({"id": 1e300}), json!({"id": {}})] {
         assert!(s.run("view.switchWindows", &bad).is_err(), "{bad}");
         assert_eq!(s.document_id(), a);
+    }
+    for bad in [json!({"window": "1"}), json!({"window": -1}), json!({"window": {}})] {
+        assert!(s.run("view.switchWindows", &bad).is_err(), "{bad}");
     }
     let junk = [json!(null), json!([]), json!({"id": null}), json!({"text": 5})];
     for id in ["view.switchWindows", "file.closeDocument", "file.new"] {
@@ -330,6 +344,61 @@ fn two_views_of_one_document_keep_their_own_caret_and_share_undo() {
     drop(b);
 }
 
+#[test]
+fn switching_back_after_a_header_or_footer_is_pruned_restores_the_body_caret() {
+    for open in ["insert.editHeader", "insert.editFooter"] {
+        for remove in ["insert.closeHeader", "edit.undo"] {
+            let mut s = Session::new(Document::from_text("Earlier\nReturnHere"));
+            let body_caret = Selection::caret(Pos::body(1, 4));
+            s.sel = body_caret.clone();
+            run(&mut s, open, json!({"page": 0}));
+            assert!(s.in_header_footer());
+            assert_eq!(s.hf_section, Some(0));
+            let story = s.sel.focus.story;
+
+            let second = s.copy_view();
+            let first = s.take_view();
+            s.put_view(second);
+            run(&mut s, remove, json!({}));
+            assert!(s.doc.story(story).is_none(), "{open}, {remove} must remove the story");
+            let _second = s.take_view();
+            s.put_view(first);
+
+            assert_eq!(s.sel, body_caret, "{open}, {remove}");
+            assert!(s.hf_return.is_none());
+            assert!(s.hf_section.is_none());
+            assert_eq!(text(&s), "Earlier\nReturnHere");
+        }
+    }
+}
+
+#[test]
+fn switching_back_to_a_surviving_header_keeps_its_selection_and_body_return() {
+    let mut s = Session::new(Document::from_text("Earlier\nReturnHere"));
+    let body_caret = Selection::caret(Pos::body(1, 4));
+    s.sel = body_caret.clone();
+    run(&mut s, "insert.editHeader", json!({"page": 0}));
+    run(&mut s, "text.insert", json!({"text": "Keep this header"}));
+    let header_selection = s.sel.clone();
+
+    let second = s.copy_view();
+    let first = s.take_view();
+    let saved_rev = s.rev();
+    s.put_view(second);
+    run(&mut s, "insert.closeHeader", json!({}));
+    s.sel = Selection::caret(Pos::body(0, 0));
+    run(&mut s, "text.insert", json!({"text": "Changed "}));
+    assert_ne!(s.rev(), saved_rev, "exercise a stale view");
+    let _second = s.take_view();
+    s.put_view(first);
+
+    assert!(s.in_header_footer());
+    assert_eq!(s.sel, header_selection);
+    assert_eq!(s.hf_section, Some(0));
+    run(&mut s, "insert.closeHeader", json!({}));
+    assert_eq!(s.sel, body_caret);
+}
+
 /// An input method's promise that the next insertion joins its replacement belongs to the
 /// window that made it: another window on the document typing at the same place gets an undo
 /// step of its own.
@@ -345,4 +414,74 @@ fn input_method_joins_stay_with_their_window() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(text(&s).trim(), "Hello", "B's typing is its own undo step");
     drop(a);
+}
+
+/// A password set in one window is no edit to the text: another window on the document comes
+/// back with its extra selections, which an edit would drop (#8349 review).
+#[test]
+fn a_password_change_keeps_another_windows_selection() {
+    for edit in [false, true] {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": "Hello world"}));
+        s.also_selected = vec![s.doc.start_of(StoryRef::Body)];
+        let b = s.take_view();
+        if edit {
+            run(&mut s, "text.insert", json!({"text": "!"}));
+        } else {
+            run(&mut s, "file.encrypt", json!({"password": "correct horse"}));
+            assert!(s.dirty, "the password isn't saved yet");
+        }
+        let a = s.take_view();
+        s.put_view(b);
+        assert_eq!(s.also_selected.is_empty(), edit, "edit: {edit}");
+        drop(a);
+    }
+}
+
+/// Check spelling as you type is one setting for the app, not one per open document (#5740):
+/// turned off (File › Options › Proofing, or Review's command) with one document active, it is off
+/// in the others too, and switching to another document doesn't turn it back on, so what is saved
+/// for the next run is what was chosen, whichever document is active then.
+#[test]
+fn check_spelling_is_one_setting_for_every_open_document() {
+    let mut s = s();
+    let a = s.document_id();
+    run(&mut s, "file.new", json!({}));
+    let b = s.document_id();
+    run(&mut s, "file.new", json!({}));
+    let c = s.document_id();
+    assert!(s.view.proofing);
+    s.activate(a).unwrap();
+    run(&mut s, "file.options", json!({"checkSpelling": false}));
+    for id in [b, c, a] {
+        s.activate(id).unwrap();
+        assert!(!s.view.proofing, "off in document {id}");
+        assert!(!s.prefs.check_spelling);
+    }
+    run(&mut s, "review.proofing", json!({"value": true}));
+    for id in [b, c] {
+        s.activate(id).unwrap();
+        assert!(s.view.proofing, "back on in document {id}");
+    }
+    // A document opened now starts with the setting as it is.
+    run(&mut s, "review.proofing", json!({"value": false}));
+    run(&mut s, "file.new", json!({}));
+    assert!(!s.view.proofing);
+}
+
+/// A window's view put back after Check spelling as you type changed in another window takes the
+/// setting as it is now, not as it was when the window's view was taken (#5740): every view made
+/// active follows the saved preference.
+#[test]
+fn a_window_view_put_back_follows_the_spelling_setting() {
+    let mut s = s();
+    assert!(s.view.proofing);
+    let held = s.take_view();
+    run(&mut s, "file.options", json!({"checkSpelling": false}));
+    s.put_view(held);
+    assert!(!s.view.proofing, "the view taken with spelling on comes back with it off");
+    let held = s.take_view();
+    run(&mut s, "review.proofing", json!({"value": true}));
+    s.put_view(held);
+    assert!(s.view.proofing);
 }
