@@ -19,6 +19,7 @@ mod build_channel;
 mod build_flavor;
 mod control_server;
 mod default_apps;
+mod graphics_diagnostics;
 mod launch_profile;
 #[cfg(any(target_os = "macos", test))]
 mod native_menu;
@@ -841,6 +842,7 @@ fn main() -> eframe::Result {
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         craft::gpu::configure(setup);
     }
+    graphics_diagnostics::watch_surface(&mut options.wgpu_options);
     let has_user_font_dir = prefs::load_user_fonts();
     // Where the root window was last, kept beside the settings; in memory when preferences are off.
     // The settings open with it: a first run imports the old `ui.json`'s window place into it.
@@ -922,7 +924,19 @@ fn main() -> eframe::Result {
     // is read by the app creator, which runs once the mode is settled.
     let windowless = Arc::new(std::sync::atomic::AtomicBool::new(!x11));
     let windowless_in_app = windowless.clone();
+    let surface_config = options.wgpu_options.surface;
     let creator: eframe::AppCreator<'static> = Box::new(move |cc| {
+        // Record the initialized graphics device before document, font and UI setup begins.
+        // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
+        let software = cc.wgpu_render_state.as_ref().map(|state| {
+            let info = state.adapter.get_info();
+            graphics_diagnostics::watch_device(state, &info, surface_config);
+            let software = info.device_type == eframe::wgpu::DeviceType::Cpu;
+            if software {
+                log::warn!("graphics: drawing in software on {} ({:?}): animations that follow the system are off", info.name, info.backend);
+            }
+            software
+        });
         let ctx = cc.egui_ctx.clone();
         let _ = repaint.set(ctx.clone());
         let wake = {
@@ -974,13 +988,7 @@ fn main() -> eframe::Result {
             app_services.refresh_user_fonts = Some(prefs::user_font_refresh(catalog, move || ctx.request_repaint()));
         }
         let mut app = WordApp::new(session, app_services).with_host(host).with_settings(settings.clone());
-        // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
-        if let Some(state) = &cc.wgpu_render_state {
-            let info = state.adapter.get_info();
-            let software = info.device_type == eframe::wgpu::DeviceType::Cpu;
-            if software {
-                log::warn!("graphics: drawing in software on {} ({:?}): animations that follow the system are off", info.name, info.backend);
-            }
+        if let Some(software) = software {
             app.set_software_drawing(software);
         }
         // PLAN: writer note 9 puts `with_settings` after `with_control`; it comes first here because
