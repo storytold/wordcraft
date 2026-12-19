@@ -176,13 +176,25 @@ pub(crate) struct Cmd {
 }
 
 fn cmd(text: &str) -> Result<Cmd, UsageError> {
-    match text.split_once('=') {
+    let (id, params) = match text.split_once('=') {
         Some((id, p)) => {
-            let params = serde_json::from_str(p).map_err(|e| UsageError::CmdJson { id: id.to_owned(), why: e.to_string() })?;
-            Ok(Cmd { id: id.to_owned(), params })
+            if id.is_empty() {
+                return Err(UsageError::CmdEmpty);
+            }
+            let params: Value = serde_json::from_str(p).map_err(|e| UsageError::CmdJson { id: id.to_owned(), why: e.to_string() })?;
+            if !params.is_object() {
+                return Err(UsageError::CmdNotObject { id: id.to_owned() });
+            }
+            (id, params)
         }
-        None => Ok(Cmd { id: text.to_owned(), params: json!({}) }),
-    }
+        None => {
+            if text.is_empty() {
+                return Err(UsageError::CmdEmpty);
+            }
+            (text, json!({}))
+        }
+    };
+    Ok(Cmd { id: id.to_owned(), params })
 }
 
 fn page(text: &str) -> Result<u64, UsageError> {
@@ -198,13 +210,19 @@ fn scale(text: &str) -> Result<f64, UsageError> {
     if n.is_finite() && n > 0.0 { Ok(n) } else { Err(UsageError::Scale(format!("invalid --scale `{text}`: scale must be a finite positive number"))) }
 }
 
+pub(crate) const TEMPLATES: &[&str] = &["blank", "sample", "letter", "resume", "report"];
+
+fn template(text: &str) -> Result<String, UsageError> {
+    if TEMPLATES.contains(&text) { Ok(text.to_owned()) } else { Err(UsageError::Template(text.to_owned())) }
+}
+
 #[derive(Args, Debug)]
 pub(crate) struct RunArgs {
     /// Open this document first
     #[arg(long, value_name = "F", conflicts_with = "template")]
     pub(crate) file: Option<PathBuf>,
-    /// Start from this template
-    #[arg(long, value_name = "T")]
+    /// Start from this template (blank, sample, letter, resume or report)
+    #[arg(long, value_name = "T", value_parser = template)]
     pub(crate) template: Option<String>,
     /// A script to run first (`-` is stdin)
     #[arg(long, value_name = "FILE")]
@@ -320,12 +338,18 @@ pub(crate) enum UsageError {
     Page(String),
     #[error("{0}")]
     Scale(String),
+    #[error("--cmd: empty command id")]
+    CmdEmpty,
     #[error("--cmd {id}: bad JSON params: {why}")]
     CmdJson { id: String, why: String },
+    #[error("--cmd {id}: params must be a JSON object")]
+    CmdNotObject { id: String },
     #[error("a folder is needed, not an empty name")]
     EmptyFolder,
     #[error("unknown Zotero command `{0}` (addEditCitation, addEditBibliography, addNote, refresh, removeCodes or setDocPrefs)")]
     Zotero(String),
+    #[error("unknown template `{0}` (blank, sample, letter, resume or report)")]
+    Template(String),
     #[error("mcp: --when-closed takes launch, headless or error")]
     WhenClosed,
 }

@@ -93,7 +93,36 @@ fn cmd_and_script_values_are_checked_by_the_parser() {
         usage(&argv);
     }
     assert!(usage(&["run", "--cmd", "text.insert={nope"]).contains("bad JSON params"));
+    assert!(usage(&["run", "--cmd", ""]).contains("empty command id"));
+    assert!(usage(&["run", "--cmd", r#"={"text":"Hi"}"#]).contains("empty command id"));
     assert_eq!(run(&args(&["run", "--cmd", "caret.docEnd", "--cmd", "caret.docStart"])), Ok(()));
+}
+
+#[test]
+fn cmd_and_script_reject_non_object_params_as_usage_error() {
+    let dir = std::env::temp_dir().join(format!("wc-cli-cmd-nonobj-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("out.docx");
+    let out_str = out.to_string_lossy().into_owned();
+
+    assert!(
+        usage(&["run", "--cmd", r#"file.open="in.docx""#, "--cmd", r#"text.insert={"text":"Hi"}"#, "--save", &out_str])
+            .contains("params must be a JSON object")
+    );
+    assert!(!out.exists(), "must write nothing on non-object --cmd params");
+
+    assert!(usage(&["run", "--cmd", r#"file.new="sample""#, "--save", &out_str]).contains("params must be a JSON object"));
+    assert!(!out.exists(), "must write nothing on non-object --cmd params");
+
+    for bad in ["file.open=123", "file.open=[]", "file.open=true", "file.open=null"] {
+        assert!(usage(&["run", "--cmd", bad]).contains("params must be a JSON object"), "{bad}");
+    }
+
+    let script_err = script::parse(r#"{"commands":[{"command":"file.new","params":"sample"}]}"#, None).unwrap_err();
+    assert!(script_err.contains("must be a JSON object"), "{script_err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -577,6 +606,12 @@ fn run_save_refuses_radio_groups_in_a_word_file_unless_flattened() {
     assert!(e.text.contains("--flatten-radio-controls") && !e.text.contains("WriteOptions"), "{e}");
     assert!(!docx.exists() && !odt.exists(), "a refusal writes nothing");
 
+    // RTF cannot keep them either (#11444): refused before the ODT ahead of it is written.
+    let rtf = dir.join("out.rtf");
+    let e = run(&args(&["run", "--file", &input_path, "--save", &odt_path, "--save", &rtf.to_string_lossy()])).unwrap_err();
+    assert!(e.text.contains(".rtf file cannot keep editable radio groups"), "{e}");
+    assert!(!rtf.exists() && !odt.exists(), "a refusal writes nothing");
+
     run(&args(&["run", "--file", &input_path, "--flatten-radio-controls", "--save", &odt_path, "--save", &docx_path])).unwrap();
     assert!(docx.is_file() && odt.is_file());
 }
@@ -779,6 +814,24 @@ fn command_line_template_wins_over_the_scripts_file() {
     assert!(!std::fs::read_to_string(&a).unwrap().contains("FROM FILE"));
     run(&args(&["run", "--script", &script, "--save", &b.to_string_lossy()])).unwrap();
     assert!(std::fs::read_to_string(&b).unwrap().contains("FROM FILE"));
+}
+
+#[test]
+fn run_template_rejects_unknown_names_without_writing() {
+    let dir = script_dir("bad-template");
+    let out = dir.join("out.docx");
+    let out_str = out.to_string_lossy().into_owned();
+    for bad in ["sampl", "Sample", ""] {
+        let err = usage(&["run", "--template", bad, "--save", &out_str]);
+        assert!(err.contains("unknown template"), "{bad:?}: {err}");
+        assert!(!out.exists(), "{bad:?} should not write {out_str}");
+    }
+
+    let script = write_script(&dir, r#"{"template":"sampl","commands":["caret.docEnd"]}"#);
+    let (code, _, err) = exec(&["run", "--script", &script, "--save", &out_str]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("unknown template `sampl`"), "{err}");
+    assert!(!out.exists());
 }
 
 #[test]
