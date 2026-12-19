@@ -11,3 +11,6 @@ workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Analysis of the linker-produced WASM only; these stay in the host-side xtask.
+wasmparser = { version = "0.263", default-features = false, features = ["std"] }
+rustc-demangle = "0.1"
