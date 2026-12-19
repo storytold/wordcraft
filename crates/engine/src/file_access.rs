@@ -251,6 +251,32 @@ fn windows_identity(path: &Path) -> Option<(u64, u64)> {
     Some((info.volume_serial_number(), info.file_index()))
 }
 
+/// The file system's identity for the file `path` leads to (links followed): its device and inode
+/// on Unix, its volume serial number and file index on Windows. Two paths with the same identity
+/// name one file, whatever their spelling (case, `.` and `..`, links, Windows' short names).
+/// Reading it needs no access to the file's contents.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // No data access; FILE_FLAG_BACKUP_SEMANTICS opens a folder too. Links are followed.
+        let file = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0200_0000).open(path)?;
+        let info = winapi_util::file::information(winapi_util::HandleRef::from_file(&file))?;
+        Ok((info.volume_serial_number(), info.file_index()))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "file identity isn't available on this system"))
+    }
+}
+
 /// Only accept `canonicalize` (for on-disk case/normalization) when `canon` stays in
 /// `resolved_folder` and refers to the same entry (#9292, #9368, #9396). On Unix and Windows, file
 /// identity (`(dev, ino)`, or volume serial number and file index) covers case folding, Unicode
@@ -547,7 +573,7 @@ mod tests {
     }
 
     /// If a symlink is swapped in between `symlink_metadata` and `canonicalize`, `resolve_entry`
-    /// ignores any canonical path that leaves the entry's folder or changes its name (#9292, #9397).
+    /// ignores any canonical path that leaves the entry's folder or, off Unix, changes its name (#9292, #9397, #9368).
     #[test]
     fn canonicalize_leaving_the_folder_is_not_accepted_by_resolve_entry() {
         let (base, roots) = folders("canonicalize-race");
@@ -557,8 +583,10 @@ mod tests {
         let canon_out = std::fs::canonicalize(base.join("out")).unwrap();
 
         let outside_str = s(outside_file);
-        // Simulate canonicalize following a newly swapped symlink into `out/`: must still resolve to `outside/Doc.txt`.
+        // Simulate canonicalize following a newly swapped symlink into `out/`: create `out/Doc.txt` so
+        // `symlink_metadata(canon)` succeeds and only the folder/identity checks can reject it (#9726).
         let swapped_into_out = canon_out.join("Doc.txt");
+        std::fs::write(&swapped_into_out, "y").unwrap();
         let resolved = super::resolve_entry_with(&outside_str, |_| Ok(swapped_into_out.clone())).unwrap();
         assert_eq!(resolved, canon_outside.join("Doc.txt"));
         assert!(!super::inside(&resolved, &canon_out));
