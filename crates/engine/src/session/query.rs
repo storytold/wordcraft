@@ -89,6 +89,15 @@ impl Session {
     /// The counter fails closed: if it were ever exhausted (unreachable in practice), the
     /// document owner id advances too, so a cached IME context still cannot be reused.
     pub fn note_body_replaced(&mut self) {
+        // A heading map's recorded paths describe the body it was applied to. A whole-body
+        // replacement (`file.versions` restore, `document.setText`, compare, markdown source,
+        // file.open) keeps the document id, so the stale paths would otherwise match and make a
+        // later `edit.repeat` skip paragraphs that are now Normal again (#10126 review, finding
+        // 4897526034). Drop this document's record; the callers that legitimately restore a body
+        // state (Undo, Redo, transaction rollback, edit-snapshot rollback) re-insert their own
+        // heading_applied value immediately after this call, so their matching record survives.
+        let doc = self.document_id;
+        self.heading_applied.remove(&doc);
         self.ime_body_epoch = match self.ime_body_epoch.checked_add(1) {
             Some(epoch) => epoch,
             None => {

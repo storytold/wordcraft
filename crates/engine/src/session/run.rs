@@ -36,6 +36,14 @@ struct ElsewhereContext {
     move_before: Option<crate::cmd::moves::PendingMove>,
 }
 
+/// The recording state before a command was noted, so a failed command can undo it.
+struct NoteBefore {
+    last_command: Option<(String, Value)>,
+    recorded_steps: usize,
+    /// A stamped Apply rejected for a stale preview must not stay replayable without its stamp.
+    stamped_apply: bool,
+}
+
 impl Session {
     fn leave_math_for_command(&mut self, id: &str) {
         self.math_left = false;
@@ -150,7 +158,10 @@ impl Session {
         let blocks_before = guard.then(|| self.building_blocks.clone());
         let forced_tracking = spec.mutates && self.doc.settings.protection.as_deref() == Some("trackedChanges") && !self.doc.settings.track_changes;
         self.doc.settings.track_changes |= forced_tracking;
-        self.note_for_macro_and_repeat(id, spec.mutates, params);
+        // A command rejected after this point (e.g. a stale Apply stamp) must not stay recorded
+        // for Repeat or a macro: keep the pre-note state so the failure branch can undo it
+        // (#10126 full-review finding 4899367162).
+        let note_before = self.note_for_macro_and_repeat(id, spec.mutates, params);
         // Capture the math state and caret before `leave_math_for_command` runs, so a failed
         // command that leaves an equation puts both (and `math_left`) back as they were.
         let math_before = self.math.clone();
@@ -172,6 +183,7 @@ impl Session {
                 self.typing_open,
                 self.undo_evicted,
                 self.column.clone(),
+                self.heading_applied.get(&home).cloned(),
             ))
         } else {
             None
@@ -319,6 +331,16 @@ impl Session {
             }),
             Err(e) => {
                 self.edit_after = edit_after_before;
+                // A stamped Apply rejected for a stale preview must not stay recorded: the note
+                // has its stamp stripped, so replay would bypass the very validation that refused
+                // it (#10126 finding 4899367162). A plain Apply stays recorded so Repeat can retry
+                // after the user fixes the cause (round-7 finding 4897182122).
+                if note_before.stamped_apply {
+                    self.last_command = note_before.last_command;
+                    if let Some((_, steps)) = self.recording.as_mut() {
+                        steps.truncate(note_before.recorded_steps);
+                    }
+                }
                 self.ime_edit_outcome = ImeEditOutcome::default();
                 self.pending_ime_application_change = pending_application_change_before;
                 self.autocap = None;
@@ -338,7 +360,7 @@ impl Session {
                     self.bib_style = bib_style;
                     self.merge.preview = merge_preview;
                 }
-                if let Some((d, s, h, r, t, ev, c)) = before_doc {
+                if let Some((d, s, h, r, t, ev, c, ha)) = before_doc {
                     self.doc = d;
                     self.sel = s;
                     self.hf_return = hf_return_before;
@@ -348,6 +370,14 @@ impl Session {
                     // The steps the command pushed out are back, so they no longer count as gone.
                     self.undo_evicted = ev;
                     self.column = c;
+                    // The command's document write was rolled back; its recorded heading paths
+                    // must go with it, or a later Repeat skips a write that never committed
+                    // (#10126 round-7 review, finding 4897182122).
+                    if let Some(h) = ha {
+                        self.heading_applied.insert(home, h);
+                    } else {
+                        self.heading_applied.remove(&document_id_before);
+                    }
                     // Its step is gone with them: its undo group has none to merge into.
                     if pushed {
                         self.join_anchor = false;
@@ -379,8 +409,20 @@ impl Session {
         result
     }
 
-    /// Macro recording and Repeat: notes the command for both, with no password.
-    fn note_for_macro_and_repeat(&mut self, id: &str, mutates: bool, params: &Value) {
+    /// Macro recording and Repeat: notes the command for both, with no password. Returns the
+    /// pre-note state so the failure branch can drop the note of a rejected command.
+    fn note_for_macro_and_repeat(&mut self, id: &str, mutates: bool, params: &Value) -> NoteBefore {
+        // Snapshot the recording state before any note is appended (#10126 finding 4899367162).
+        // Only a stamped Apply that fails needs to roll back `last_command`; cloning it for every
+        // command copies a multi-megabyte `document.setText` payload on each arrow key (#10126
+        // full-review finding 4900807646). Clone it only for that case.
+        let stamped_apply = id == "tools.applyHeadingStyles"
+            && (params.get("expectedDocId").is_some() || params.get("expectedRev").is_some());
+        let before = NoteBefore {
+            last_command: if stamped_apply { self.last_command.clone() } else { None },
+            recorded_steps: self.recording.as_ref().map(|(_, s)| s.len()).unwrap_or(0),
+            stamped_apply,
+        };
         // Macro recording and Repeat.
         // Set As Default and Reset change the Normal template, not the document: Repeat or a macro
         // replaying one would rewrite the person's defaults unasked (#4237 review).
@@ -388,20 +430,36 @@ impl Session {
         let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat")
             && !template_command
             && (mutates || id.starts_with("caret.") || id.starts_with("select."));
-        // A password never lands in a recorded macro or Repeat.
+        // A password never lands in a recorded macro or Repeat. Neither does a preview stamp:
+        // `expectedDocId`/`expectedRev` guard only the original dialog submission; replaying a
+        // stamped Apply through Repeat or a recorded macro must not resubmit the stale revision
+        // and get rejected (#10126 full-review finding 4899313756).
         let kept = || {
             let mut p = params.clone();
             if let Some(m) = p.as_object_mut() {
                 m.remove("password");
+                m.remove("expectedDocId");
+                m.remove("expectedRev");
             }
             p
         };
         if record && let Some((_, steps)) = self.recording.as_mut() {
-            steps.push((id.to_string(), kept()));
+            let mut step = kept();
+            // A nested Apply issued by F4 (Repeat) must keep its replay semantics in a recorded
+            // macro: otherwise the macro replays two plain Applies, and the second re-infers h2
+            // from the h1 the first just wrote (#10126 full-review finding 4900897062). The
+            // internal marker is consumed by the macro runner and never shown in macro definitions.
+            if self.replaying && id == "tools.applyHeadingStyles" {
+                if let Some(m) = step.as_object_mut() {
+                    m.insert("_replay".into(), serde_json::Value::Bool(true));
+                }
+            }
+            steps.push((id.to_string(), step));
         }
         if mutates && !template_command && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
             self.last_command = Some((id.to_string(), kept()));
         }
+        before
     }
 
     /// After a command: restores the queue it started with (`before`), then, if it succeeded,
@@ -460,6 +518,35 @@ impl Session {
             if let Some((before, ..)) = before_doc {
                 crate::cmd::fmt_revisions::record(self, id, before);
             }
+            // Heading Apply publishes its paragraph revisions from inside the command
+            // handler, but the formatting recorder above touches each changed paragraph
+            // again to add a tracked change, bumping its rev. Refresh the recorded revs
+            // from the final paragraphs so a later Repeat matches the revision that was
+            // actually committed (#10126 full-review finding 4900552381).
+            if id == "tools.applyHeadingStyles" {
+                let doc = self.document_id();
+                if let Some(h) = self.heading_applied.get(&doc).cloned() {
+                    let mut revs = h.para_revs.clone();
+                    // Only paragraphs THIS invocation wrote may have their revision refreshed
+                    // after formatting tracking bumped it. `h.paths` also holds historical paths
+                    // carried over on Repeat; a different paragraph (e.g. a TOC entry) now at one
+                    // of those paths must not have its rev recorded as our product (#10126 full-
+                    // review finding 4900807655).
+                    for path in &h.current_paths {
+                        if let Some(p) = self.doc.para(StoryRef::Body, path) {
+                            revs.insert(p.rev);
+                        }
+                    }
+                    if revs != h.para_revs {
+                        self.heading_applied.insert(doc, std::sync::Arc::new(crate::session::HeadingApplied {
+                            map_sig: h.map_sig.clone(),
+                            paths: h.paths.clone(),
+                            para_revs: revs,
+                            current_paths: h.current_paths.clone(),
+                        }));
+                    }
+                }
+            }
             self.doc.ensure_nonempty();
             self.doc.prune_text_boxes();
             // Whether the command left the document, the selection and the formatting
@@ -469,7 +556,7 @@ impl Session {
             // it, and `document_id` catches any other that does (through
             // `set_document`, which starts a new history the old one must not overwrite).
             let unchanged = |s: &Session| match (before_doc, pending_before) {
-                (Some((doc, sel, _, _, _, _, column)), Some(pending)) => {
+                (Some((doc, sel, _, _, _, _, column, _)), Some(pending)) => {
                     !replaces_document
                         && s.document_id == document_id_before
                         && s.unchanged(doc, sel, column, pending)
@@ -497,11 +584,25 @@ impl Session {
                 // they were, so the redo stack survives and no step is evicted. The
                 // group it belonged to is left without a step of its own, so the next
                 // command in it starts one.
-                if let Some((_, _, history, redo, typing_open, evicted, _)) = before_doc {
+                if let Some((d, _, history, redo, typing_open, evicted, _, ha)) = before_doc {
+                    // A no-op can still `touch()` a paragraph and bump its rev even though the
+                    // content compares equal (rev is excluded from equality). Restoring only the
+                    // provenance leaves a stale identity in the recorded map, so a later replay
+                    // re-infers a heading from the prefix and changes the paragraph. Restore the
+                    // pre-command document as well (#10126 current-head review).
+                    self.doc = d.clone();
                     self.history = history.clone();
                     self.redo = redo.clone();
                     self.typing_open = *typing_open;
                     self.undo_evicted = *evicted;
+                    // A no-op left no write behind: keep the provenance exactly as it was, or the
+                    // next Repeat would see a fresh signature and re-infer a correctly applied
+                    // paragraph (#10126 round-7 review).
+                    if let Some(h) = ha {
+                        self.heading_applied.insert(document_id_before, h.clone());
+                    } else {
+                        self.heading_applied.remove(&document_id_before);
+                    }
                 }
                 if let Some(dirty) = dirty_before {
                     self.dirty = dirty;
@@ -644,7 +745,7 @@ impl Session {
                     for d in opened {
                         let _ = self.close_document(d);
                     }
-                    if let Some((d, s, h, r, t, ev, c)) = before_doc {
+                    if let Some((d, s, h, r, t, ev, c, ha)) = before_doc {
                         self.doc = d;
                         self.sel = s;
                         self.history = h;
@@ -652,6 +753,11 @@ impl Session {
                         self.typing_open = t;
                         self.undo_evicted = ev;
                         self.column = c;
+                        if let Some(h) = ha {
+                            self.heading_applied.insert(home, h);
+                        } else {
+                            self.heading_applied.remove(&home);
+                        }
                     }
                     // The command failed, so the tracked move it would have dropped is still
                     // there: the paste after it is a move, as it was before the command.

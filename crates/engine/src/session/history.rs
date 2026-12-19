@@ -22,6 +22,7 @@ impl Session {
             edit_before: Some(self.sel.clone()),
             edit_after: None,
             replaces_body: false,
+            heading_applied: self.heading_applied.get(&self.document_id).cloned(),
         }));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
@@ -80,6 +81,7 @@ impl Session {
             pending_at: self.pending_at.clone(),
             math_bold: self.math.as_ref().and_then(|m| Some((m.at.clone(), m.bold?))),
             column: None,
+            heading_applied: self.heading_applied.get(&self.document_id).cloned(),
         }));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
@@ -268,6 +270,7 @@ impl Session {
     /// the redo snapshot, replaces the body identity, refreshes equation editing and touches layout.
     pub fn undo(&mut self) -> bool {
         self.typing_open = false;
+        let doc = self.document_id;
         // Undoing the automatic capitalisation's own step makes its word an exception; any
         // other Undo forgets the capital.
         let steps = self.history.len() as u64 + self.undo_evicted;
@@ -276,6 +279,10 @@ impl Session {
         }
         let Some(u) = self.history.pop().map(Arc::unwrap_or_clone) else { return false };
         let bounds = self.find.results_selection.clone();
+        // Swap this document's provenance with the step's saved value: Undo restores the state
+        // before the write (so Repeat re-applies an undone step), and hands the post-write state
+        // to Redo (#10126 round-7 review, finding 4897064563 / 4897182126).
+        let ha = self.heading_applied.remove(&doc);
         let cur = Undo {
             label: u.label.clone(),
             doc: std::mem::replace(&mut self.doc, u.doc),
@@ -287,6 +294,7 @@ impl Session {
             edit_before: u.edit_after,
             edit_after: u.edit_before,
             replaces_body: u.replaces_body,
+            heading_applied: ha,
         };
         if cur.replaces_body && self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
             self.find.clear_results();
@@ -296,6 +304,9 @@ impl Session {
         self.redo.push(Arc::new(cur));
         // Undo swaps the whole body back: a composition belongs to the text it showed.
         self.note_body_replaced();
+        if let Some(h) = u.heading_applied {
+            self.heading_applied.insert(doc, h);
+        }
         self.refresh_math_session();
         self.touch();
         true
@@ -311,8 +322,12 @@ impl Session {
     /// refreshing equation editing and touching layout.
     pub fn redo(&mut self) -> bool {
         self.typing_open = false;
+        let doc = self.document_id;
         let Some(u) = self.redo.pop().map(Arc::unwrap_or_clone) else { return false };
         let bounds = self.find.results_selection.clone();
+        // Mirror of Undo: the redo entry holds the post-write provenance, which is restored here
+        // so Repeat keeps the application that Redo brought back.
+        let ha = self.heading_applied.remove(&doc);
         let cur = Undo {
             label: u.label.clone(),
             doc: std::mem::replace(&mut self.doc, u.doc),
@@ -324,6 +339,7 @@ impl Session {
             edit_before: u.edit_after,
             edit_after: u.edit_before,
             replaces_body: u.replaces_body,
+            heading_applied: ha,
         };
         if cur.replaces_body && self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
             self.find.clear_results();
@@ -332,6 +348,9 @@ impl Session {
         }
         self.history.push(Arc::new(cur));
         self.note_body_replaced();
+        if let Some(h) = u.heading_applied {
+            self.heading_applied.insert(doc, h);
+        }
         self.refresh_math_session();
         self.touch();
         true

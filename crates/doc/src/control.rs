@@ -1,4 +1,4 @@
-//! Content controls (`w:sdt`, ECMA-376 §17.5.2): fields of a form or template — rich and plain
+﻿//! Content controls (`w:sdt`, ECMA-376 §17.5.2): fields of a form or template — rich and plain
 //! text, check boxes, combo boxes and drop-down lists, date pickers, pictures, building block
 //! galleries and repeating sections.
 //!
@@ -647,7 +647,13 @@ impl Document {
     /// The control markers in `a..b` whose partner is outside it (a deletion keeps them).
     pub(crate) fn kept_control_markers(&self, a: &Pos, b: &Pos) -> Vec<(Path, usize)> {
         let mut out = Vec::new();
-        let paths = self.paths_between(a, b);
+        // Fast path for same-paragraph ranges (cleanup spans are always same-paragraph):
+        // check just that paragraph's objects without walking the body via paths_between.
+        let paths = if a.path == b.path {
+            vec![a.path.clone()]
+        } else {
+            self.paths_between(a, b)
+        };
         let any = paths.iter().any(|p| {
             self.para(a.story, p).is_some_and(|q| q.objects.iter().any(|o| matches!(o, InlineObject::ControlStart { .. } | InlineObject::ControlEnd)))
         });

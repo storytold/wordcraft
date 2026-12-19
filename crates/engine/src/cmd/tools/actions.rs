@@ -168,7 +168,25 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
             if id == "tools.macros" {
                 continue;
             }
-            s.run(id, params)?;
+            // An Apply captured from F4 (Repeat) carries `_replay`: restore the replay semantics
+            // so a later macro run does not re-infer h2 from the h1 the first Apply wrote
+            // (#10126 full-review finding 4900897062). Consume the internal marker first.
+            let replay = params.get("_replay").and_then(serde_json::Value::as_bool).unwrap_or(false);
+            let run_params = if replay {
+                let mut p = params.clone();
+                if let Some(m) = p.as_object_mut() { m.remove("_replay"); }
+                std::borrow::Cow::Owned(p)
+            } else {
+                std::borrow::Cow::Borrowed(params)
+            };
+            if replay {
+                s.replaying = true;
+            }
+            let result = s.run(id, &run_params);
+            if replay {
+                s.replaying = false;
+            }
+            result?;
         }
         return Ok(json!({"ran": n, "steps": steps.len()}));
     }
