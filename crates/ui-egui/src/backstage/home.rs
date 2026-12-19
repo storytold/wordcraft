@@ -28,6 +28,43 @@ use serde_json::json;
 use super::{HOME_TEMPLATES, TEMPLATES, TemplateThumbs, error_line, heading, label, open_recent, thumbs};
 use crate::WordApp;
 
+type Theme = std::sync::Arc<craft::theme::ThemeDef>;
+
+fn theme_defs() -> Option<(Theme, Theme)> {
+    use craft::theme::{AppId, ColorToken, Rgba, SUITE_DEFAULT, builtins};
+    use std::sync::{Arc, LazyLock};
+
+    static DEFS: LazyLock<Option<(Theme, Theme)>> = LazyLock::new(|| {
+        let app = AppId::parse(crate::APP.id).ok()?;
+        let mut base = builtins().iter().find(|theme| theme.id.as_str() == SUITE_DEFAULT)?.clone();
+        let overrides = base.apps.entry(app.clone()).or_default();
+        for (pins, background, raised) in [
+            (&mut overrides.pins.light, Rgba::rgb(0xf9, 0xf9, 0xf9), Rgba::rgb(0xef, 0xef, 0xef)),
+            (&mut overrides.pins.dark, Rgba::rgb(0x29, 0x29, 0x29), Rgba::rgb(0x35, 0x35, 0x35)),
+        ] {
+            for token in [ColorToken::SurfaceBackground, ColorToken::SurfaceCanvas, ColorToken::SurfacePanel] {
+                pins.colors.insert(token, background);
+            }
+            pins.colors.insert(ColorToken::SurfaceRaised, raised);
+        }
+        let base = Arc::new(base);
+        let mut home = (*base).clone();
+        if let Some(overrides) = home.apps.get_mut(&app) {
+            overrides.pins.light.colors.insert(ColorToken::TextMuted, Rgba::rgb(0xe6, 0xe6, 0xe6));
+        }
+        Some((base, Arc::new(home)))
+    });
+    DEFS.clone()
+}
+
+pub(super) fn theme_scope() -> Option<ThemeScope> {
+    theme_defs().map(|(_, home)| ThemeScope::new().theme(home))
+}
+
+fn content_theme_scope() -> ThemeScope {
+    theme_defs().map_or_else(|| ThemeScope::new(), |(base, _)| ThemeScope::new().theme(base)).density(craft::theme::Size::Comfortable)
+}
+
 /// A template card for each of `list` (display label, `file.new` id), named in the interface language.
 pub(super) fn template_cards(list: &[(&str, &str)]) -> Vec<Template> {
     list.iter().map(|(name, id)| Template::new(*id, crate::i18n::tc("template", name).to_string(), "")).collect()
@@ -173,7 +210,7 @@ fn recent_list(ui: &mut Ui, app: &mut WordApp) -> Vec<StartAction> {
     super::Stack::new()
         .fill_width()
         .gap(Gap::Stack)
-        .theme(ThemeScope::new().density(craft::theme::Size::Comfortable))
+        .theme(content_theme_scope())
         .command_scope(StartRecentCommands::SCOPE)
         .show(ui, |ui, cx| recent_rows(ui, cx, app))
         .inner
