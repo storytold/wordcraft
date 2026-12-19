@@ -1209,7 +1209,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         // `revised.revisions` is not imported into `doc.revisions`, so source
                         // revision marks must be cleared before formatting comparison or output.
                         strip_para_revisions(&mut p, ctx.preserve_del);
-                        if ctx.preserve_del.is_some() && preserve_base_para_pending_deletions(pa, &mut p) {
+                        if ctx.preserve_del.is_some() && preserve_base_para_pending_deletions(pa, &mut p, ctx.opts) {
                             ctx.changes = ctx.changes.saturating_add(1);
                         }
                         if ctx.opts.formatting && pa.text == p.text {
@@ -2146,6 +2146,13 @@ fn diff_matched_table(
             {
                 preserve_base_table_fmt_changes(ta, t);
             }
+            if ctx.preserve_del.is_some()
+                && table_has_pending_deletions(ta)
+                && let Block::Table(t) = Arc::make_mut(&mut blk)
+            {
+                let kept = preserve_base_table_pending_deletions(ta, t, ctx.opts);
+                ctx.changes = ctx.changes.saturating_add(kept);
+            }
             out.push(blk);
         } else if let Some(x) = a {
             out.push(x.clone());
@@ -2298,13 +2305,42 @@ fn preserve_base_run_fmt_changes(base: &Paragraph, out: &Paragraph) -> Option<Ve
     })
 }
 
-/// Carries base-side pending deletion marks (`del`) onto `out` for runs (when `base.text ==
-/// out.text`) and the paragraph mark wherever `out` has no deletion mark of its own, preserving
+/// `base`'s run boundaries mapped onto `out.text` (through case folding and white-space
+/// normalization per `opts`) as a paragraph whose runs cover `out.text`, or `None` when the two
+/// texts do not match under `opts.key`.
+fn base_runs_on_out_text(base: &Paragraph, out: &Paragraph, opts: &CompareOptions) -> Option<Paragraph> {
+    if opts.key(&base.text) != opts.key(&out.text) {
+        return None;
+    }
+    let map = map_byte_offsets(&base.text, &out.text, opts);
+    let mut mapped = Paragraph::new();
+    let (mut end_a, mut prev_b) = (0usize, 0usize);
+    for run in &base.runs {
+        end_a = end_a.saturating_add(run.len).min(base.text.len());
+        let end_b = map.get(end_a).copied().unwrap_or(out.text.len()).min(out.text.len()).max(prev_b);
+        if end_b > prev_b {
+            push_run_segment(&mut mapped.runs, end_b - prev_b, &run.props);
+            prev_b = end_b;
+        }
+    }
+    Some(mapped)
+}
+
+/// Carries base-side pending deletion marks (`del`) onto `out` for runs (when `base.text` and
+/// `out.text` are equal, or equal under `opts.key` with the base run boundaries mapped onto
+/// `out.text`) and the paragraph mark wherever `out` has no deletion mark of its own, preserving
 /// the base revision index under `review.combine`.
-fn preserve_base_para_pending_deletions(base: &Paragraph, out: &mut Paragraph) -> bool {
+fn preserve_base_para_pending_deletions(base: &Paragraph, out: &mut Paragraph, opts: &CompareOptions) -> bool {
     let mut changed = false;
-    if base.text == out.text
-        && let Some(runs) = map_overlapping_base_runs(base, out, |base_props, out_props| {
+    let mapped;
+    let run_base = if base.text == out.text {
+        Some(base)
+    } else {
+        mapped = base_runs_on_out_text(base, out, opts);
+        mapped.as_ref()
+    };
+    if let Some(run_base) = run_base
+        && let Some(runs) = map_overlapping_base_runs(run_base, out, |base_props, out_props| {
             let del = base_props.del.filter(|_| out_props.del.is_none())?;
             Some(CharProps { del: Some(del), ..out_props.clone() })
         })
@@ -2467,6 +2503,67 @@ fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut
             }
         }
     }
+}
+
+/// Whether `p` carries a pending deletion mark on a run or its paragraph mark.
+fn para_has_pending_deletions(p: &Paragraph) -> bool {
+    p.mark.del.is_some() || p.runs.iter().any(|r| r.props.del.is_some())
+}
+
+/// Whether `t` (or any nested table) holds a paragraph with a pending deletion mark.
+fn table_has_pending_deletions(t: &wordcraft_doc::table::Table) -> bool {
+    let mut stack = vec![t];
+    while let Some(tbl) = stack.pop() {
+        for blk in tbl.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks) {
+            match &**blk {
+                Block::Para(p) if para_has_pending_deletions(p) => return true,
+                Block::Table(nested) => stack.push(nested),
+                Block::Para(_) => {}
+            }
+        }
+    }
+    false
+}
+
+/// Carries base-side pending deletions onto a media-identical matched table `out` for every
+/// paragraph pair in the same position (same shell, row and cell layout, and block count),
+/// returning how many paragraphs changed.
+fn preserve_base_table_pending_deletions(base: &wordcraft_doc::table::Table, out: &mut wordcraft_doc::table::Table, opts: &CompareOptions) -> usize {
+    let mut kept = 0usize;
+    let mut stack = vec![(base, out)];
+    while let Some((ta, tb)) = stack.pop() {
+        if !table_shell_compatible(ta, tb) {
+            continue;
+        }
+        for (ra, rb) in ta.rows.iter().zip(&mut tb.rows) {
+            if !row_shell_compatible(ra, rb) {
+                continue;
+            }
+            for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
+                if ca.blocks.len() != cb.blocks.len() {
+                    continue;
+                }
+                for (ba, bb) in ca.blocks.iter().zip(&mut cb.blocks) {
+                    match (&**ba, &**bb) {
+                        (Block::Para(pa), Block::Para(_)) if para_has_pending_deletions(pa) => {
+                            if let Block::Para(pb) = Arc::make_mut(bb)
+                                && preserve_base_para_pending_deletions(pa, pb, opts)
+                            {
+                                kept = kept.saturating_add(1);
+                            }
+                        }
+                        (Block::Table(nested_a), Block::Table(_)) if table_has_pending_deletions(nested_a) => {
+                            if let Block::Table(nested_b) = Arc::make_mut(bb) {
+                                stack.push((nested_a, nested_b));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    kept
 }
 
 /// Whether two tables have compatible grid widths, content controls, row counts, cell counts,
