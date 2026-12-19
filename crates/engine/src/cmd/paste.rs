@@ -16,7 +16,7 @@ use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::para::OBJ;
 use wordcraft_doc::resolve::ResolvedChar;
 use wordcraft_doc::styles::{StyleKind, StyleSheet};
-use wordcraft_doc::{Block, CharProps, Document, InlineObject, Paragraph, Pos};
+use wordcraft_doc::{Block, CharProps, Document, InlineObject, Paragraph, PartKind, Pos};
 use wordcraft_layout::fields::FieldCtx;
 
 use super::sel_result;
@@ -199,8 +199,8 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         }
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
-    insert_spaced(s, frag)?;
-    let mut r = sel_result(s)?;
+    let omitted = insert_spaced(s, frag)?;
+    let mut r = paste_result(s, omitted)?;
     r["pastedAs"] = json!(fmt);
     Ok(r)
 }
@@ -718,30 +718,30 @@ pub(super) fn first_char(frag: &Fragment) -> Option<char> {
 /// Paste `frag` at the selection. A copied table pasted with the caret in a table cell goes the way
 /// Word's Paste does it (rows inserted or cells overwritten, #6739; see [`super::paste_cells`]);
 /// anything else is [`insert_as_is`].
-pub fn insert(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+pub fn insert(s: &mut Session, frag: Fragment) -> Result<usize, CmdError> {
     if super::paste_cells::paste_cells(s, &frag)? {
-        return Ok(());
+        return Ok(0);
     }
     insert_as_is(s, frag)
 }
 
 /// [`insert`] for a paste: the pasted words get the space that sentence punctuation before them
 /// is missing (see [`wants_space`]).
-pub fn insert_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+pub fn insert_spaced(s: &mut Session, frag: Fragment) -> Result<usize, CmdError> {
     if super::paste_cells::paste_cells(s, &frag)? {
-        return Ok(());
+        return Ok(0);
     }
     insert_as_is_spaced(s, frag)
 }
 
 /// Replace the selection with `frag`, marking it as an insertion under Track Changes. A table pasted
 /// with the caret in a cell nests in that cell (Word's Paste as Nested Table).
-pub fn insert_as_is(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+pub fn insert_as_is(s: &mut Session, frag: Fragment) -> Result<usize, CmdError> {
     insert_fragment(s, frag, false)
 }
 
 /// [`insert_as_is`] for a paste that may need the space after sentence punctuation (see [`wants_space`]).
-pub fn insert_as_is_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+pub fn insert_as_is_spaced(s: &mut Session, frag: Fragment) -> Result<usize, CmdError> {
     insert_fragment(s, frag, true)
 }
 
@@ -749,19 +749,19 @@ pub fn insert_as_is_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdErr
 /// The space is added once the control placeholder is gone and the selection deleted, and gets the
 /// revision of the pasted text (also when that is a tracked move), so it is rejected, accepted and
 /// undone with it.
-fn insert_fragment(s: &mut Session, frag: Fragment, spaced: bool) -> Result<(), CmdError> {
+fn insert_fragment(s: &mut Session, frag: Fragment, spaced: bool) -> Result<usize, CmdError> {
     // Repaired once the new content is in, not by the deletion: a copy of a linked text box
     // pasted over that box takes its place in the chain (#11477).
     let before = super::anchored_text_boxes_before_delete(s);
-    replace_with_fragment(s, frag, spaced)?;
+    let omitted = replace_with_fragment(s, frag, spaced)?;
     if let Some(before) = before {
         super::repair_deleted_text_boxes(s, &before);
     }
-    Ok(())
+    Ok(omitted)
 }
 
 /// [`insert_fragment`], leaving the chains of the linked text boxes it removes to its caller.
-fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<(), CmdError> {
+fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<usize, CmdError> {
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
     s.forget_carried();
     super::controls::prepare_edit(s)?;
@@ -794,7 +794,36 @@ fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> R
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
     // Cut from this document, a text box comes back linked as it was (#10051); a copy stands alone.
-    let end = if frag.source == Some(s.document_id()) { s.doc.insert_fragment_linked(&at, &frag)? } else { s.doc.insert_fragment(&at, &frag)? };
+    let parts_before: std::collections::BTreeSet<u32> = if track { s.doc.parts.keys().copied().collect() } else { Default::default() };
+    let (end, omitted) = if frag.source == Some(s.document_id()) {
+        s.doc.insert_fragment_linked_with_note_report(&at, &frag)?
+    } else {
+        s.doc.insert_fragment_with_note_report(&at, &frag)?
+    };
+    // The notes the paste made are inserted text too.
+    if let Some(r) = rid {
+        let made: Vec<u32> = s
+            .doc
+            .parts
+            .iter()
+            .filter(|(id, part)| !parts_before.contains(id) && matches!(part.kind, PartKind::Footnote | PartKind::Endnote))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in made {
+            let Some(part) = s.doc.parts.get_mut(&id) else { continue };
+            for b in &mut part.blocks {
+                each_para(Arc::make_mut(b), 0, &mut |p| {
+                    for run in &mut p.runs {
+                        run.props.ins = Some(r);
+                        run.props.fmt_change = None;
+                    }
+                    p.mark.ins = None;
+                    p.mark.del = None;
+                    p.touch();
+                });
+            }
+        }
+    }
     // The first of several pasted paragraphs brings its paragraph mark and formatting.
     if frag.blocks.len() > 1
         && let Some(Block::Para(first)) = frag.blocks.first()
@@ -826,7 +855,18 @@ fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> R
         }
     }
     s.sel = Selection::caret(end);
-    Ok(())
+    if omitted > 0 {
+        s.status = "Some notes could not be copied and were left out of the paste.".into();
+    }
+    Ok(omitted)
+}
+
+pub(super) fn paste_result(s: &Session, omitted: usize) -> CmdResult {
+    let mut result = sel_result(s)?;
+    if omitted > 0 {
+        result["omittedNotes"] = json!(omitted);
+    }
+    Ok(result)
 }
 
 /// Every paragraph in a block, tables included (bounded depth).
