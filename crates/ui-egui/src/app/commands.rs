@@ -116,6 +116,7 @@ impl WordApp {
             && let Ok(v) = &r
             && let Some(comment_id) = v.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
         {
+            self.canvas.new_comments.insert((self.session.document_id(), comment_id));
             self.focus_new_comment(comment_id);
         }
         // A save error already on the status line is the reason to see; the refusal shows otherwise.
@@ -1622,7 +1623,8 @@ pub(crate) fn works_without_document(id: &str) -> bool {
 }
 
 /// Commands that save, export, print, send or replace the document: comment text still being
-/// typed is written before them (#1348).
+/// typed is written before them (#1348). Undo does the same, so the text becomes its own step
+/// that Undo takes back and Redo restores, instead of the draft going down with the comment (#8254).
 fn flushes_comment_drafts(id: &str, params: &Value) -> bool {
     matches!(
         id,
@@ -1637,6 +1639,8 @@ fn flushes_comment_drafts(id: &str, params: &Value) -> bool {
             | "file.share"
             | "ui.print"
             | "ui.printSubmit"
+            | "edit.undo"
+            | "edit.undoTo"
     ) || discards_document(id, params)
 }
 
