@@ -219,6 +219,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 - 2026-11-17: DOCX charts keep each series' fill, line, markers, smooth lines, data labels and number format, and each axis's title, bounds, number format, gridlines, labels and line, through an open and a save; a vertical axis title is drawn turned. Change Chart Type between a pie or doughnut chart and another type gives the value axis the new type's gridlines and axis line unless it was changed. Picture frame shapes open as rectangles, and a gutter set at the top (`w:gutterAtTop`) is kept on save; layout does not move the gutter to the top. Readiness unchanged.
 - 2026-11-16: Layout: a row of hyphens after a gap wraps at any hyphen, as in Word (it fills the line and its rest goes on the next), where the whole row moved to the next line.
 - 2026-11-15: File › Options › Save › Default local file location (`file.options` `defaultFileLocation`, #6721): the folder Open and Save As start in, saved with the other preferences. Document Open uses it until the chooser remembers a folder for Open. Save As, Export and Save these pages as PDF also use it as a fallback for a document that was never saved. A saved document's Save As, pictures and other pickers are unchanged. A folder that is gone or on another machine is skipped at use time. The built-in file browser follows. A Browse button needs a folder picker, which WordCraft's dialogs don't have yet. Readiness estimates unchanged.
+- 2026-11-15: Find and Replace by formatting (#6147, #6385): the find and replace commands take a `format` filter (bold, italic, underline, strike, small caps, all caps, hidden, super/subscript, font, size, colour, highlight, paragraph or character style) and Replace takes `withFormat`. With empty text a search finds the stretches of text that have the formatting, partial words included; with text, every character of a match must have it; the formatting is what the text shows, so a style's bold counts. Replace All with only formats changes the formatting and is one undo step. Not yet: the dialog's Format button, paragraph formatting and language as search criteria. Readiness estimates unchanged.
 - 2026-11-15: Native, built-in and web Insert/Change Picture choosers offer both TIFF extensions (`.tif`, `.tiff`) alongside other supported pictures; native drops, picked-file inbox dispatch and pasted picture paths recognize the same suffixes (#6704). TIFF decoding remains limited to supported compression.
 
 
@@ -1070,6 +1071,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 > 2026-12-04 · Progress log: a document window can be maximized and taken full screen again on Windows (#8838).
 >
 > 2026-11-17 · Progress log: typed harakat attach to their letter in reopened text (#6766).
+> 2026-11-15 · Progress log: Find and Replace by formatting through the commands (#6147).
 >
 > 2026-11-08 · Progress log: `convert --strict` refuses a PDF or PNG that would silently lack a character or a picture (#6005).
 >

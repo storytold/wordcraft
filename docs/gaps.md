@@ -195,6 +195,8 @@ full number from ~63% to ~75%. Everything else is depth on the way to full parit
 
 Normal Find and Replace now match a keyboard apostrophe against straight and typographic single quotes (#5388), including text entered with smart quotes. Exact search modes and numeric character codes retain their character identity. This fixes a focused editing case; ranked gaps and readiness estimates are unchanged.
 
+Find and Replace can search by formatting and style and replace with formatting or a style through the commands (#6147): a `format` filter (bold, italic, underline, strike, caps, hidden, super/subscript, font, size, colour, highlight, style) on Find, Find Next, Find Previous, Replace and Replace All, empty text finding the formatted text, and `withFormat` on Replace. Paragraph formatting and language are not searchable yet, and the Find and Replace dialog has no Format button yet. Ranked gaps and readiness estimates are unchanged.
+
 ## By kind
 
 > **Editing update:** 2026-12-11 · In gap 5, Accept keeps text or a paragraph mark listed as an insertion when it also carries a deletion mark, except at the source of a tracked move (#10076). In gap 7, Cell Size uses the field’s number format for no-op edits and updates while the wheel turns (#9394, #9593). Picture Format has icons for its own adjustments (#9595), and missing-font downloads show a browser prompt (#10175).
