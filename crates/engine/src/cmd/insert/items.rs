@@ -146,9 +146,10 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Insert date and time at the caret or selection, formatted with a Word picture or default format.
 pub(super) fn date_time(s: &mut Session, v: &Value) -> CmdResult {
-    let language = p::str(v, "language");
-    if language.is_some_and(|l| !matches!(l, "en-US" | "pt-BR")) {
-        return Err(CmdError::Params("language must be en-US or pt-BR".into()));
+    let language =
+        p::str(v, "language").map(|lang| if ["fi", "fi-FI", "fi_FI"].iter().any(|alias| lang.eq_ignore_ascii_case(alias)) { "fi-FI" } else { lang });
+    if language.is_some_and(|l| !matches!(l, "en-US" | "pt-BR" | "fi-FI")) {
+        return Err(CmdError::Params("language must be en-US, pt-BR, fi-FI, or fi".into()));
     }
     let mut props = s.typing_props();
     if let Some(lang) = language {
@@ -242,6 +243,30 @@ const PORTUGUESE: DateNames = DateNames {
     default_time: "h:mm am/pm",
 };
 
+/// Finnish Gregorian names use CLDR standalone forms. The long-date pictures supply the case
+/// suffixes as quoted literals (`dddd'na'` and `MMMM'ta'`), so names remain uninflected.
+const FINNISH: DateNames = DateNames {
+    months: [
+        "tammikuu",
+        "helmikuu",
+        "maaliskuu",
+        "huhtikuu",
+        "toukokuu",
+        "kesäkuu",
+        "heinäkuu",
+        "elokuu",
+        "syyskuu",
+        "lokakuu",
+        "marraskuu",
+        "joulukuu",
+    ],
+    months_short: ["tammi", "helmi", "maalis", "huhti", "touko", "kesä", "heinä", "elo", "syys", "loka", "marras", "joulu"],
+    days: ["torstai", "perjantai", "lauantai", "sunnuntai", "maanantai", "tiistai", "keskiviikko"],
+    days_short: ["to", "pe", "la", "su", "ma", "ti", "ke"],
+    default: "d.M.yyyy",
+    default_time: "H.mm",
+};
+
 /// German (Word's Windows NLS forms): `MMMM` = `März`, `MMM` = `Mrz`, `ddd` = `Fr` (two
 /// letters), and `dd.MM.yyyy` for a field without a picture. Covers de-DE, de-CH and bare `de`.
 const GERMAN: DateNames = DateNames {
@@ -272,6 +297,8 @@ fn date_names(lang: Option<&str>) -> &'static DateNames {
     let primary = subtags.next().unwrap_or("");
     if primary.eq_ignore_ascii_case("pt") {
         &PORTUGUESE
+    } else if primary.eq_ignore_ascii_case("fi") {
+        &FINNISH
     } else if primary.eq_ignore_ascii_case("de") {
         // Austria keeps `Jänner` / `Jän`; Germany and Switzerland keep `Januar` / `Jan`.
         if subtags.any(|region| region.eq_ignore_ascii_case("AT")) { &GERMAN_AUSTRIA } else { &GERMAN }
@@ -639,6 +666,55 @@ mod date_time_locale_tests {
     fn german_date_names_render_for_de() {
         assert_eq!(format_date_parts_in("dddd, d. MMMM yyyy", Some("de-DE"), 2026, 11, 21, (12, 0, 0), 2), "Samstag, 21. November 2026");
         assert_eq!(default_date_picture(Some("de-CH")), "dd.MM.yyyy");
+    }
+
+    /// Finnish standalone forms pair with the report's quoted case suffixes. CLDR 48 supplies
+    /// the lowercase Gregorian standalone names and abbreviations.
+    #[test]
+    fn finnish_date_names_and_pictures_render_for_fi() {
+        let date = |picture| format_date_parts_in(picture, Some("fi-FI"), 2026, 11, 23, (15, 5, 6), 20780);
+        let full_days = ["torstai", "perjantai", "lauantai", "sunnuntai", "maanantai", "tiistai", "keskiviikko"];
+        let short_days = ["to", "pe", "la", "su", "ma", "ti", "ke"];
+        for (index, (full, short)) in full_days.into_iter().zip(short_days).enumerate() {
+            assert_eq!(format_date_parts_in("dddd", Some("fi"), 2026, 11, 23, (15, 5, 6), index as i64), full);
+            assert_eq!(format_date_parts_in("ddd", Some("fi-FI"), 2026, 11, 23, (15, 5, 6), index as i64), short);
+        }
+        let full_months = [
+            "tammikuu",
+            "helmikuu",
+            "maaliskuu",
+            "huhtikuu",
+            "toukokuu",
+            "kesäkuu",
+            "heinäkuu",
+            "elokuu",
+            "syyskuu",
+            "lokakuu",
+            "marraskuu",
+            "joulukuu",
+        ];
+        let short_months = ["tammi", "helmi", "maalis", "huhti", "touko", "kesä", "heinä", "elo", "syys", "loka", "marras", "joulu"];
+        for (month, (full, short)) in full_months.into_iter().zip(short_months).enumerate() {
+            assert_eq!(format_date_parts_in("MMMM", Some("fi-FI"), 2026, month + 1, 23, (15, 5, 6), 20780), full);
+            assert_eq!(format_date_parts_in("MMM", Some("fi"), 2026, month + 1, 23, (15, 5, 6), 20780), short);
+        }
+        assert_eq!(date("dddd'na' d. MMMM'ta' yyyy"), "maanantaina 23. marraskuuta 2026");
+        assert_eq!(date("d.M.yyyy"), "23.11.2026");
+        assert_eq!(date("H.mm.ss"), "15.05.06");
+        assert_eq!(default_date_picture(Some("fi")), "d.M.yyyy");
+        assert_eq!(default_time_picture(Some("fi-FI")), "H.mm");
+    }
+
+    #[test]
+    fn insert_date_time_accepts_finnish_for_automation_and_sets_document_language() {
+        for alias in ["fi", "fi-FI", "FI", "fi-fi", "fi_FI"] {
+            let mut session = Session::new(wordcraft_doc::Document::new());
+            session.run("insert.dateTime", &json!({"language":alias, "format":"'Finnish'"})).unwrap();
+            let path = session.doc.para_paths(StoryRef::Body).remove(0);
+            let para = session.doc.para(StoryRef::Body, &path).unwrap();
+            assert_eq!(para.props_of_char(0).lang.as_deref(), Some("fi-FI"));
+            assert_eq!(para.plain_text(), "Finnish");
+        }
     }
 
     /// A `TIME` field without `\@` shows the 24-hour clock in a German document and the 12-hour

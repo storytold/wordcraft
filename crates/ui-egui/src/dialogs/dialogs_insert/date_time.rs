@@ -37,9 +37,29 @@ const PT_DATE_FORMATS: &[&str] = &[
     "HH:mm:ss",
 ];
 
+/// Finnish Gregorian date and time pictures. The quoted suffixes follow CLDR Finnish formatting
+/// practice while the formatter supplies standalone weekday and month names.
+const FI_DATE_FORMATS: &[&str] = &[
+    "d.M.yyyy",
+    "dddd'na' d. MMMM'ta' yyyy",
+    "dddd d.M.yyyy",
+    "d.M.yy",
+    "yyyy-MM-dd",
+    "d. MMMM'ta' yyyy",
+    "d. MMM yyyy",
+    "ddd d.M.yyyy",
+    "d.M.yyyy H.mm",
+    "H.mm",
+    "H.mm.ss",
+];
+
 /// Offer the day-first numeric picture in the English picker as well.
 fn date_formats(language: &str) -> impl Iterator<Item = &'static str> + Clone + use<> {
-    let (pictures, extra) = if language == "pt-BR" { (PT_DATE_FORMATS, None) } else { (DATE_FORMATS, Some(DAY_FIRST_DATE)) };
+    let (pictures, extra) = match language {
+        "pt-BR" => (PT_DATE_FORMATS, None),
+        "fi-FI" => (FI_DATE_FORMATS, None),
+        _ => (DATE_FORMATS, Some(DAY_FIRST_DATE)),
+    };
     let (default, other) = pictures.split_at(1);
     default.iter().copied().chain(extra).chain(other.iter().copied())
 }
@@ -50,7 +70,7 @@ fn date_formats(language: &str) -> impl Iterator<Item = &'static str> + Clone + 
 #[cfg(test)]
 pub(crate) fn date_time_previews_at(unix: u64) -> impl Iterator<Item = String> {
     let offset = wordcraft_engine::cmd::local_offset_secs(unix);
-    ["pt-BR", "en-US"].into_iter().flat_map(move |lang| {
+    ["pt-BR", "fi-FI", "en-US"].into_iter().flat_map(move |lang| {
         date_formats(lang).map(move |picture| wordcraft_engine::cmd::insert::format_date_at_in(picture, Some(lang), unix, offset))
     })
 }
@@ -70,12 +90,18 @@ impl DateTimeForm {
     /// Restore a saved format/language or choose a sensible default for the UI language.
     pub fn new(app: &WordApp) -> Self {
         let language = if app.ui.date_time_language.is_empty() {
-            if crate::i18n::current().code().to_ascii_lowercase().starts_with("pt") { "pt-BR" } else { "en-US" }.to_string()
-        } else if app.ui.date_time_language.to_ascii_lowercase().starts_with("pt") {
-            "pt-BR".to_string()
+            if crate::i18n::current().code().to_ascii_lowercase().starts_with("pt") { "pt-BR" } else { "en-US" }
         } else {
-            "en-US".to_string()
-        };
+            let primary = app.ui.date_time_language.trim().split(['-', '_']).next().unwrap_or_default();
+            if primary.eq_ignore_ascii_case("pt") {
+                "pt-BR"
+            } else if primary.eq_ignore_ascii_case("fi") {
+                "fi-FI"
+            } else {
+                "en-US"
+            }
+        }
+        .to_string();
         let mut formats = date_formats(&language);
         let format = formats.clone().find(|picture| *picture == app.ui.date_time_format).or_else(|| formats.next()).unwrap_or_default().to_string();
         Self { format, language, update: app.ui.date_time_update }
@@ -109,8 +135,16 @@ impl WordForm for DateTimeForm {
                 }
             });
             Stack::new().show(ui, |ui, _| {
-                let entries = [Entry::new(0u8, word("Portuguese (Brazil)")), Entry::new(1u8, word("English (United States)"))];
-                let current = Mixed::Same(if self.language == "pt-BR" { 0u8 } else { 1u8 });
+                let entries = [
+                    Entry::new(0u8, word("Portuguese (Brazil)")),
+                    Entry::new(1u8, word("Finnish")),
+                    Entry::new(2u8, word("English (United States)")),
+                ];
+                let current = Mixed::Same(match self.language.as_str() {
+                    "pt-BR" => 0u8,
+                    "fi-FI" => 1u8,
+                    _ => 2u8,
+                });
                 let picked = Field::new(word("Language"))
                     .show(ui, |ui, _| Select::new(word("Language"), Bind::given(current), &entries).show(ui).value().copied())
                     .inner
@@ -121,7 +155,11 @@ impl WordForm for DateTimeForm {
                         self.language = "pt-BR".into();
                         self.format = PT_DATE_FORMATS[0].into();
                     }
-                    Some(1) if self.language != "en-US" => {
+                    Some(1) if self.language != "fi-FI" => {
+                        self.language = "fi-FI".into();
+                        self.format = FI_DATE_FORMATS[0].into();
+                    }
+                    Some(2) if self.language != "en-US" => {
                         self.language = "en-US".into();
                         self.format = DATE_FORMATS[0].into();
                     }
@@ -172,5 +210,28 @@ mod tests {
         app.ui.date_time_format = "dd/MM/yyyy".into();
         app.ui.date_time_update = true;
         assert_eq!(DateTimeForm::new(&app).params(), json!({"format": "dd/MM/yyyy", "language": "en-US", "update": true}));
+    }
+
+    #[test]
+    fn finnish_date_time_is_selectable_independently_and_uses_finnish_pictures() {
+        let finnish: Vec<_> = date_formats("fi-FI").collect();
+        assert_eq!(finnish[0], "d.M.yyyy");
+        assert!(finnish.contains(&"dddd'na' d. MMMM'ta' yyyy"));
+        assert!(finnish.contains(&"H.mm"));
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        for alias in ["fi", "fi_FI", "FI-fi"] {
+            app.ui.date_time_language = alias.into();
+            let form = DateTimeForm::new(&app);
+            assert_eq!(form.language, "fi-FI");
+            assert_eq!(form.format, "d.M.yyyy");
+            assert_eq!(form.params()["language"], "fi-FI");
+        }
+        for tag in ["fil", "fil-PH"] {
+            app.ui.date_time_language = tag.into();
+            let form = DateTimeForm::new(&app);
+            assert_eq!(form.params()["language"], "en-US");
+            assert_eq!(form.format, "M/d/yyyy");
+        }
     }
 }
