@@ -220,3 +220,8 @@ sync_github_name = true
 
 [people.StrajnarFilip]
 real_name = "Filip Strajnar"
+
+[people.aserdargl]
+real_name = "Dr. Ahmet Serdar Güldibi"
+display_name = "Dr. Ahmet Serdar Güldibi"
+sync_github_name = false
