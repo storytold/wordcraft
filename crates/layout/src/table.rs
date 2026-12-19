@@ -1453,6 +1453,14 @@ fn border_cap_radius(border: &Border) -> f32 {
     if border.style == BorderStyle::Wave { 0.4 * crate::display::rule_width(border) } else { 0.0 }
 }
 
+/// Draw a horizontal cell border except where a neighbouring cell supplies the line.
+fn push_horizontal_border(items: &mut Vec<Placed>, border: Option<Border>, y: f32, cell: (f32, f32), edge: (f32, f32), gaps: &[(f32, f32)]) {
+    let Some(border) = border else { return };
+    for (x0, x1) in drawn_stretches(cell, edge, gaps) {
+        items.push(Placed::Rule { x0, y0: y, x1, y1: y, border });
+    }
+}
+
 /// Place the laid-out cells of every row: vertical alignment, turned text, borders and the cell
 /// rectangles, clipped where the row's exact height or a fixed table's column is too small for
 /// the cell's text.
@@ -1596,12 +1604,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             let cap = top.iter().chain(bottom.iter()).map(border_cap_radius).fold(0.0, f32::max);
             border_bounds.0 = border_bounds.0.min(x0 - border_outset(b.left)).min(hx0 - cap);
             border_bounds.1 = border_bounds.1.max(x1 + border_outset(b.right)).max(hx1 + cap);
-            let top_vis = c.vmerge != VMerge::Continue;
-            if top_vis && let Some(e) = top {
-                for (a, z) in drawn_stretches((x0, x1), (hx0, hx1), &c.top_gaps) {
-                    items.push(Placed::Rule { x0: a, y0, x1: z, y1: y0, border: e });
-                }
-            }
+            push_horizontal_border(&mut items, top.filter(|_| c.vmerge != VMerge::Continue), y0, (x0, x1), (hx0, hx1), &c.top_gaps);
             let last_of_merge = c.vmerge == VMerge::None || !cont.get(ri + 1).is_some_and(|v| v.contains(&c.g));
             if c.vmerge == VMerge::Restart {
                 match c.fill {
@@ -1622,11 +1625,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 if c.vmerge == VMerge::Continue {
                     merge.ends.push((c.x, c.w));
                 }
-                if let Some(e) = bottom {
-                    for (a, z) in drawn_stretches((x0, x1), (hx0, hx1), &c.bottom_gaps) {
-                        items.push(Placed::Rule { x0: a, y0: y1, x1: z, y1, border: e });
-                    }
-                }
+                push_horizontal_border(&mut items, bottom, y1, (x0, x1), (hx0, hx1), &c.bottom_gaps);
             }
             if c.vmerge == VMerge::Continue {
                 let left = cont_height(&cont, &heights, ri, c.g, rh);
