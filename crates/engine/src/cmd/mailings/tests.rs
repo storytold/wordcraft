@@ -102,21 +102,9 @@ fn finishing_a_merge_to_a_file_is_not_an_edit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #11422: finishing a merge with ODT radio controls to a Word path refuses cleanly instead of
-/// leaking the library's `WriteOptions::flatten_radio_controls` message, and supports explicit
-/// flattening into a separate Word copy.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn finishing_a_merge_with_radio_controls_guards_word_output() {
-    use wordcraft_doc::ControlKind;
+fn merge_session_with_radio() -> Session {
     use wordcraft_doc::control::RadioState;
-
-    let dir = std::env::temp_dir().join(format!("wordcraft-merge-radio-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let docx_out = dir.join("merged.docx");
-    let xml_out = dir.join("merged.xml");
-    let odt_out = dir.join("merged.odt");
 
     let mut s = Session::new(Document::new());
     s.run("mailings.recipients", &json!({"rows": [{"Name": "Ada"}, {"Name": "Bo"}]})).unwrap();
@@ -130,6 +118,25 @@ fn finishing_a_merge_with_radio_controls_guards_word_output() {
         }
     });
     assert!(s.doc.has_radio_controls());
+    s
+}
+
+/// #11422: finishing a merge with ODT radio controls to a Word path refuses cleanly instead of
+/// leaking the library's `WriteOptions::flatten_radio_controls` message, and supports explicit
+/// flattening into a separate Word copy.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn finishing_a_merge_with_radio_controls_guards_word_output() {
+    use wordcraft_doc::ControlKind;
+
+    let dir = std::env::temp_dir().join(format!("wordcraft-merge-radio-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let docx_out = dir.join("merged.docx");
+    let xml_out = dir.join("merged.xml");
+    let odt_out = dir.join("merged.odt");
+
+    let mut s = merge_session_with_radio();
 
     // Default .docx export refuses with a user-facing Params error and writes nothing.
     let err = s.run("mailings.finish", &json!({"path": docx_out.to_string_lossy()})).unwrap_err();
@@ -174,6 +181,71 @@ fn finishing_a_merge_with_radio_controls_guards_word_output() {
     assert_eq!(odt_res["records"], 2);
     assert!(odt_res.get("warning").is_none(), "{odt_res}");
     assert!(crate::io::open_path(&odt_out).unwrap().has_radio_controls());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn finishing_a_merge_with_radio_controls_matches_writer_extensions() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-merge-radio-ext-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = merge_session_with_radio();
+
+    // Sibling Word package extensions and uppercase spellings are guarded the same way.
+    for name in ["merged.docm", "merged.dotx", "merged.dotm", "MERGED.DOCX"] {
+        let out = dir.join(name);
+        let err = s.run("mailings.finish", &json!({"path": out.to_string_lossy()})).unwrap_err();
+        assert!(matches!(err, CmdError::Params(_)), "{name}: expected Params error, got {err:?}");
+        assert!(!err.to_string().contains("WriteOptions"), "{name}: leaked Rust API name: {err}");
+        assert!(!out.exists(), "{name}: should not write on refusal");
+    }
+    let upper_docx = dir.join("MERGED.DOCX");
+    let upper_res = s.run("mailings.finish", &json!({"path": upper_docx.to_string_lossy(), "flattenRadioControls": true})).unwrap();
+    assert!(upper_res["warning"].as_str().is_some_and(|w| w.contains("locked labels")), "{upper_res}");
+    assert!(!crate::io::open_path(&upper_docx).unwrap().has_radio_controls());
+
+    // Extension-only basenames (`.docx`, `.xml`) are classified by `io::ext_of` just like the writer.
+    let dot_docx = dir.join(".docx");
+    let dot_xml = dir.join(".xml");
+    let err = s.run("mailings.finish", &json!({"path": dot_docx.to_string_lossy()})).unwrap_err();
+    assert!(matches!(err, CmdError::Params(_)), "expected Params error for .docx, got {err:?}");
+    assert!(!err.to_string().contains("WriteOptions"));
+    assert!(!dot_docx.exists());
+
+    let err = s.run("mailings.finish", &json!({"path": dot_xml.to_string_lossy(), "flattenRadioControls": true})).unwrap_err();
+    assert!(matches!(err, CmdError::Params(_)), "expected Params error for .xml, got {err:?}");
+    assert!(!err.to_string().contains("WriteOptions"));
+    assert!(!dot_xml.exists());
+
+    // Open-file overwrite protection also applies to an extension-only `.docx` path.
+    s.path = Some(dot_docx.clone());
+    let err = s.run("mailings.finish", &json!({"path": dot_docx.to_string_lossy(), "flattenRadioControls": true})).unwrap_err();
+    assert!(matches!(err, CmdError::Params(_)), "expected Params error, got {err:?}");
+    assert!(err.to_string().contains("separate file"), "unexpected error: {err}");
+    assert!(!dot_docx.exists());
+
+    // Symlinked alias (including an extension-only `.docx` link to the open ODT) is refused too.
+    #[cfg(unix)]
+    {
+        let odt_out = dir.join("main.odt");
+        s.run("mailings.finish", &json!({"path": odt_out.to_string_lossy()})).unwrap();
+        s.path = Some(odt_out.clone());
+        let link_docx = dir.join(".docx");
+        std::os::unix::fs::symlink(&odt_out, &link_docx).unwrap();
+        let err = s.run("mailings.finish", &json!({"path": link_docx.to_string_lossy(), "flattenRadioControls": true})).unwrap_err();
+        assert!(matches!(err, CmdError::Params(_)), "expected Params error for symlinked .docx, got {err:?}");
+        assert!(err.to_string().contains("separate file"), "unexpected error: {err}");
+        assert!(crate::io::open_path(&odt_out).unwrap().has_radio_controls(), "open ODT must stay untouched");
+        std::fs::remove_file(&link_docx).unwrap();
+    }
+
+    // Separate extension-only `.docx` with explicit flatten warns and writes locked labels.
+    s.path = Some(dir.join("main.odt"));
+    let dot_res = s.run("mailings.finish", &json!({"path": dot_docx.to_string_lossy(), "flattenRadioControls": true})).unwrap();
+    assert!(dot_res["warning"].as_str().is_some_and(|w| w.contains("locked labels")), "{dot_res}");
+    assert!(!crate::io::open_path(&dot_docx).unwrap().has_radio_controls());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
