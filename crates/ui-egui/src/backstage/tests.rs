@@ -46,7 +46,7 @@ fn back_is_off_on_the_start_screen() {
     let back = h.get_by_role_and_label(Role::Button, "Back");
     assert!(back.accesskit_node().is_disabled());
     let open = h.get_by_role_and_label(Role::Button, "Open");
-    assert!(back.rect().width() >= open.rect().width(), "Back should occupy a full menu row");
+    assert!(back.rect().width() < open.rect().width(), "Only the arrow is a button, as on the document page");
     back.click();
     crate::test_harness::frames(&mut h, 4);
     assert!(h.state().ui.backstage);

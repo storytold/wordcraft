@@ -166,7 +166,7 @@ struct MenuChoice {
 }
 
 /// The File page, shown in the shell's page slot: the side menu and the active page. Without a
-/// document only the Home, New, Open and Options pages work. Back and Escape close it.
+/// document only the Home, New, Open and Options pages work. Escape closes it. Back also closes it outside the Start screen.
 pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     let ctx = ui.ctx().clone();
     // No document open (#1129): only the pages that open or create one, and Options.
