@@ -219,7 +219,9 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
                     app.status(if o.completed { tl!("Zotero: done") } else { tl!("Zotero: cancelled") });
                 }
                 // PLAN: assumed `CanvasState::focus_page(&mut self, &Context)` (cv.A10, canvas-w9).
-                app.canvas.focus_page(ctx);
+                if app.dialog_host.is_empty() {
+                    app.canvas.focus_page(ctx);
+                }
             }
             Err(e) => {
                 let detail = e.to_string();
@@ -529,6 +531,37 @@ mod tests {
         let open = h.state().dialog_host.open_dialogs();
         assert!(open.iter().any(|d| d.key.as_deref() == Some(super::ERROR_KEY)), "error dialog should be open: {open:?}");
         assert!(!h.state().canvas.focused(&ctx), "canvas must not keep/steal focus while error dialog is open");
+        assert!(!h.state().canvas.focus_pending, "canvas should not queue pending focus behind modal dialog");
+
+        crate::dialogs::host::testing::confirm(&mut h, super::dialog_id(super::ERROR_KEY));
+        assert!(h.state().dialog_host.is_empty(), "error dialog should close on OK");
+        assert!(h.state().canvas.focused(&ctx), "closing the dialog restores focus to the canvas");
+    }
+
+    #[test]
+    fn success_while_modal_open_does_not_steal_focus_to_canvas() {
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (ok_addr, server) = fake_zotero(vec![json!(["Application_getActiveDocument", [3]]), json!(["Document_complete", [1]])]);
+        let mut app = WordApp::new(Session::new(Document::new()), Services::default());
+        app.zotero.options.addr = free;
+        let mut h = crate::dialogs::host::testing::harness(app);
+        let ctx = h.ctx.clone();
+        h.state_mut().canvas.focus_page(&ctx);
+        h.run_steps(2);
+
+        h.state_mut().run("ui.zotero.addEditCitation", json!({})).unwrap();
+        pump_harness(&mut h, |a| a.zotero.busy.is_none());
+        h.run_steps(2);
+        assert!(!h.state().dialog_host.is_empty(), "error dialog should be open");
+
+        h.state_mut().zotero.options.addr = ok_addr;
+        h.state_mut().run("ui.zotero.refresh", json!({})).unwrap();
+        pump_harness(&mut h, |a| a.zotero.busy.is_none());
+        server.join().unwrap();
+        h.run_steps(2);
+
+        assert!(!h.state().dialog_host.is_empty(), "error dialog should still be open");
+        assert!(!h.state().canvas.focused(&ctx), "canvas must not steal focus while modal is open");
         assert!(!h.state().canvas.focus_pending, "canvas should not queue pending focus behind modal dialog");
 
         crate::dialogs::host::testing::confirm(&mut h, super::dialog_id(super::ERROR_KEY));
