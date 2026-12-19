@@ -1,0 +1,1 @@
+- 2026-12-11 · Dragging off the page with Format Painter keeps the copy pointer. A drag from the selection bar keeps the arrow (#8434).
