@@ -278,6 +278,16 @@ pub(crate) trait WordForm: Clone + Default + PartialEq + Serialize + Deserialize
             app.status(error.to_owned());
         }
     }
+    /// Restore `#[serde(skip)]` read-only state after a JSON field setter rebuilt this form from
+    /// its serialized fields. The default keeps nothing; a form whose skipped state must survive
+    /// automation copies it from `before` (#10126 full-review finding 4901885776).
+    fn keep_on_set(&mut self, _before: &Self) {}
+    /// Validate a scripted field update before rebuilding the form. A form whose skipped
+    /// read-only identity is restored from the previous value can reject an invalid update here
+    /// without replacing the form or silently dropping a misspelled entry (#10126 review).
+    fn validate_set(&self, _fields: &Value) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// A picked extra button's commands, run by `settle`.
@@ -422,7 +432,16 @@ impl<F: WordForm> StackDialog for FormHost<F> {
             return Err(format!("no field `{field}` in this dialog"));
         }
         map.insert(field.to_string(), value);
-        self.form = serde_json::from_value(fields).map_err(|e| e.to_string())?;
+        // Validate against the current form before the round trip: an unknown scripted id must be
+        // a field error, not a silently dropped row that turns into `keep` on the real style.
+        self.form.validate_set(&fields)?;
+        // The JSON round trip drops every `#[serde(skip)]` field. A form can restore its own
+        // read-only state from the pre-set value (`keep_on_set`); the default keeps none.
+        // Clone (not take) so a failed parse leaves the current form untouched.
+        let before = self.form.clone();
+        let mut form: F = serde_json::from_value(fields).map_err(|e| e.to_string())?;
+        form.keep_on_set(&before);
+        self.form = form;
         Ok(())
     }
 }
@@ -484,7 +503,15 @@ fn run_steps(app: &mut WordApp, commands: Vec<(String, Value)>) -> Result<Vec<Va
         match app.run(&id, params) {
             Ok(value) => values.push(value),
             Err(error) => {
-                app.session.restore(snapshot);
+                // `Session::run` already rolls a failing mutating command back to its own
+                // pre-command document and revision. Restoring the host snapshot after the first
+                // command would `touch()` again and bump the revision although nothing was
+                // applied (#10126 current-head review). A later failure still needs the host
+                // restore: the failing command only undoes itself, not the earlier steps we
+                // joined into this one undo step.
+                if i > 0 {
+                    app.session.restore(snapshot);
+                }
                 return Err(error);
             }
         }
@@ -813,5 +840,45 @@ mod tests {
         // only OK or Cancel closes it.
         assert!(!h.state().dialog_host.is_empty(), "an extra button leaves the dialog open");
         assert!(h.state().dialog_answers.is_empty(), "no parent was answered");
+    }
+
+    #[test]
+    fn a_failed_first_step_does_not_bump_the_revision_again() {
+        // A stamped Apply refused for a stale preview rolls its own command back with the
+        // original revision. The host must not follow that with `Session::restore`, whose
+        // `touch()` would invent a new revision for a document that did not change (#10126
+        // current-head review).
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let rev = app.session.rev();
+        let doc = app.session.document_id();
+        let result = run_steps(
+            &mut app,
+            vec![(
+                "tools.applyHeadingStyles".to_owned(),
+                json!({"map": [], "expectedDocId": doc, "expectedRev": rev + 1}),
+            )],
+        );
+        assert!(result.is_err(), "a stale preview stamp must still be rejected: {result:?}");
+        assert_eq!(app.session.rev(), rev, "the command's own rollback must be the only rollback");
+    }
+
+    #[test]
+    fn a_failed_later_step_still_rolls_back_earlier_committed_steps() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let rev = app.session.rev();
+        let doc = app.session.document_id();
+        let result = run_steps(
+            &mut app,
+            vec![
+                ("text.insert".to_owned(), json!({"text": "should not stay"})),
+                (
+                    "tools.applyHeadingStyles".to_owned(),
+                    json!({"map": [], "expectedDocId": doc, "expectedRev": rev}),
+                ),
+            ],
+        );
+        assert!(result.is_err(), "the second step must still fail: {result:?}");
+        let text = app.session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+        assert!(!text.contains("should not stay"), "the host must undo committed earlier steps: {text:?}");
     }
 }
