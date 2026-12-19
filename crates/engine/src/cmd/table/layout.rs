@@ -1,4 +1,4 @@
-use super::cells::{cell, grid_cols, selected_cells, with_cells, with_table};
+use super::cells::{cell, grid_cols, selected_cells, whole_cells_selected, with_cells, with_table};
 use super::{
     Align, Border, BorderStyle, Borders, CmdError, CmdResult, HeightRule, Path, Pos, Rgb, Selection, Session, Table, TextDirection, VAlign, Value,
     json, p, sel_result,
@@ -78,9 +78,14 @@ pub(super) fn set_column_widths(t: &mut Table, cells: &[(usize, usize)], w: f32)
 /// Table Layout › Distribute Columns, as in Word: "Distribute the width of the selected columns
 /// evenly between them". With cells selected (#11402), each selected row's selected cells share
 /// the width they had and the other cells and rows keep theirs; with the caret alone (or text in
-/// one cell) every column gets an equal share of the table's width.
+/// one cell) every column gets an equal share of the table's width. One whole cell selected (or a
+/// column, or a row of one cell) leaves the table as it is, as in Word ("You must select multiple
+/// columns").
 pub(super) fn distribute_columns(s: &mut Session, _: &Value) -> CmdResult {
     let cells = selected_cells(s);
+    if cells.len() < 2 && whole_cells_selected(s) {
+        return sel_result(s);
+    }
     if cells.len() < 2 {
         return with_table(s, |t| {
             let total: f32 = t.grid.iter().sum();
@@ -98,7 +103,8 @@ pub(super) fn distribute_columns(s: &mut Session, _: &Value) -> CmdResult {
     if rows.is_empty() {
         return sel_result(s);
     }
-    if merges_stay_whole(&t, &rows) {
+    let regrid = merges_stay_whole(&t, &rows);
+    if regrid {
         // The cells' own widths change, so the grid gets a line wherever a row has a border; the
         // table's width is the same, so a preferred width (or percentage) it has still holds.
         let (width, pct) = (t.props.width, t.props.width_pct);
@@ -122,10 +128,13 @@ pub(super) fn distribute_columns(s: &mut Session, _: &Value) -> CmdResult {
         sync_cell_widths(&mut t);
     }
     with_table(s, |x| *x = t.clone())?;
-    // The grid's columns may be new ones: the selection keeps the part of the table it covered,
-    // as in Word. That is the same cells, unless a selected cell's share now ends where that
-    // part starts (or starts where it ends): Word drops that cell from the selection.
-    if let Some(x) = extent {
+    // After a regrid the grid's columns may be new ones: the selection keeps the part of the
+    // table it covered, as in Word. That is the same cells, unless a selected cell's share now
+    // ends where that part starts (or starts where it ends): Word drops that cell from the
+    // selection. Evening grid columns keeps every cell at its grid columns, so the selection's
+    // columns still pick the same cells; their old extent, which other cells now reach into, no
+    // longer does.
+    if let Some(x) = extent.filter(|_| regrid) {
         super::select::keep_selected_extent(s, story, &tp, &cells, x)?;
     }
     sel_result(s)
@@ -197,13 +206,15 @@ fn merges_stay_whole(t: &Table, rows: &[(usize, Vec<f32>)]) -> bool {
 }
 
 /// Table Layout › Distribute Rows: the selected rows (#11402), or with the caret alone every row,
-/// get the same height, the tallest set among them (at least 18 points).
+/// get the same height, the tallest set among them (at least 18 points). Whole cells of one row
+/// selected (one cell, say) leave the rows as they are, as in Word ("You must select multiple
+/// rows").
 pub(super) fn distribute_rows(s: &mut Session, _: &Value) -> CmdResult {
     let cells = selected_cells(s);
     let mut rows: Vec<usize> = cells.iter().map(|&(r, _)| r).collect();
     rows.sort_unstable();
     rows.dedup();
-    let whole = cells.len() < 2;
+    let whole = cells.len() < 2 && !whole_cells_selected(s);
     if !whole && rows.len() < 2 {
         return sel_result(s);
     }

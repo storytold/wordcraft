@@ -317,3 +317,72 @@ fn a_row_ending_at_its_selected_cell_lets_the_selection_keep_just_its_cells() {
     let range = s.cell_range().expect("still whole cells").clone();
     assert_eq!(range.cells(table(&s)), picked, "{range:?}");
 }
+
+/// One whole cell selected (Word measured: "You must select multiple columns" / "... rows"):
+/// neither command changes the table. The caret, or text inside that cell, still distributes the
+/// whole table.
+#[test]
+fn one_selected_cell_is_not_distributed_but_text_in_it_is_the_whole_table() {
+    let mut s = doc();
+    if let Some(Block::Table(t)) = s.doc.body.first_mut().map(Arc::make_mut) {
+        t.rows[0].props.height = Some(20.0);
+        t.rows[1].props.height = Some(40.0);
+    }
+    let before = table(&s).clone();
+    select(&mut s, (1, 1), (1, 1));
+    assert_eq!(selected(&s), vec![(1, 1)]);
+    run(&mut s, "table.distributeColumns");
+    assert_eq!(table(&s), &before, "Distribute Columns left the table");
+    run(&mut s, "table.distributeRows");
+    assert_eq!(table(&s), &before, "Distribute Rows left the table");
+    // Text inside the cell is not a whole cell: the whole table, as with the caret.
+    s.sel = Selection { anchor: cell_pos(1, 1), focus: Pos::new(StoryRef::Body, Path(vec![0, 1, 1, 0]), 2) };
+    run(&mut s, "table.distributeColumns");
+    assert_eq!(table(&s).grid, vec![100.0; 3]);
+    run(&mut s, "table.distributeRows");
+    assert_eq!(table(&s).rows.iter().map(|r| r.props.height).collect::<Vec<_>>(), vec![Some(40.0); 3]);
+}
+
+/// One row of a one-column table selected: Word distributes nothing (one row, one column), so
+/// the other rows keep their heights.
+#[test]
+fn one_selected_row_of_a_one_column_table_is_not_distributed() {
+    let mut t = Table::new(3, 1, 100.0);
+    t.rows[0].props.height = Some(20.0);
+    t.rows[1].props.height = Some(40.0);
+    t.rows[2].props.height = Some(80.0);
+    let mut s = session_with(t);
+    let before = table(&s).clone();
+    select(&mut s, (1, 1), (0, 0));
+    run(&mut s, "table.distributeRows");
+    assert_eq!(table(&s), &before, "Distribute Rows left the table");
+    run(&mut s, "table.distributeColumns");
+    assert_eq!(table(&s), &before, "Distribute Columns left the table");
+}
+
+/// Grid 20, 80, 200; the first row has three cells, the other two a cell over the first two
+/// columns (merged down) and one over the last. Rows 0-1 and columns 1-2 selected: the merge
+/// would break, so the selected grid columns are evened (to 100 each), which moves the first
+/// row's first cell's border into the old extent of the selection. The selection keeps its grid
+/// columns, so that cell, never selected, stays out.
+#[test]
+fn evening_the_grid_columns_keeps_the_selection_on_its_columns() {
+    let mut t = Table::new(3, 3, 300.0);
+    t.grid = vec![20.0, 80.0, 200.0];
+    for r in 1..3 {
+        t.rows[r].cells.pop();
+        t.rows[r].cells[0].props.span = 2;
+    }
+    t.rows[1].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[2].cells[0].props.vmerge = VMerge::Continue;
+    crate::cmd::table::sync_cell_widths(&mut t);
+    let mut s = session_with(t);
+    select(&mut s, (0, 1), (1, 2));
+    let picked = selected(&s);
+    assert!(!picked.contains(&(0, 0)), "{picked:?}");
+    run(&mut s, "table.distributeColumns");
+    assert_eq!(table(&s).grid, vec![100.0; 3]);
+    assert_eq!(selected(&s), picked, "no unselected cell came in");
+    s.run("table.shading", &json!({"color": "FF0000"})).unwrap();
+    assert!(table(&s).rows[0].cells[0].props.shading.is_none(), "the first row's first cell isn't shaded");
+}
