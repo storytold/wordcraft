@@ -95,8 +95,14 @@ pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
     }
     let kind = p::str(v, "kind").unwrap_or("bottom");
     let cell = s.sel.focus.path.cell();
-    let cells_selected = s.cell_range().is_some() || s.sel.anchor.story != s.sel.focus.story || s.sel.anchor.path.cell() != cell;
-    if kind != "horizontalLine" && cell.is_some() && (s.sel.is_collapsed() || cells_selected) {
+    // Keep Home's whole-block edge toggle (#7874) unless a pen is explicitly requested.
+    let with_pen = ["style", "width", "color", "applyTo"].iter().any(|key| v.get(*key).is_some());
+    let use_pen = if s.cell_range().is_some() {
+        with_pen
+    } else {
+        s.sel.is_collapsed() || s.sel.anchor.story != s.sel.focus.story || s.sel.anchor.path.cell() != cell
+    };
+    if kind != "horizontalLine" && cell.is_some() && use_pen {
         // Reuse Table Design's cell scoping, but let the outer para.borders command own
         // undo, revision recording and macros. A nested Session::run would record it twice.
         let run = s.registry.get("table.borders").ok_or_else(|| CmdError::Unknown("table.borders".into()))?.run;
@@ -112,6 +118,10 @@ pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
     if kind == "horizontalLine" {
         // A paragraph with a bottom border, like Word's Horizontal Line.
         return fmt(s, &|p| p.borders = Some(Borders { bottom: Some(Border { width: 1.5, ..b }), ..Default::default() }));
+    }
+    // Whole table cells selected: the border goes on the cells, not their paragraphs (#7874).
+    if let Some(range) = s.cell_range().cloned() {
+        return crate::cmd::table::cell_block_borders(s, &range, kind, b);
     }
     fmt(s, &|p| {
         let mut cur = p.borders.unwrap_or_default();

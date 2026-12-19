@@ -136,6 +136,9 @@ pub struct Remote {
     /// The connection leads to the app's 127.0.0.1: the control token may be sent.
     send_key: bool,
     find_token: TokenFinder,
+    /// Sign in with the challenge handshake: the app proves it holds the token before anything
+    /// derived from it is sent ([`Remote::window`]).
+    challenge: bool,
 }
 
 impl Remote {
@@ -145,7 +148,7 @@ impl Remote {
     }
 
     fn connect_with(addr: &str, find_token: TokenFinder) -> std::io::Result<Self> {
-        let mut r = Self { addr: addr.to_string(), client: None, connected: false, send_key: false, find_token };
+        let mut r = Self { addr: addr.to_string(), client: None, connected: false, send_key: false, find_token, challenge: false };
         r.reconnect().map_err(|c| std::io::Error::other(r.connect_error(c, false)))?;
         if let Some(w) = r.key_warning() {
             log::warn!("{w}");
@@ -156,7 +159,16 @@ impl Remote {
     /// A remote that connects on first use: the app may start after the MCP server, and a
     /// server that exits at once reads as failed for the client's whole session (#4078).
     pub fn lazy(addr: &str) -> Self {
-        Self { addr: addr.to_string(), client: None, connected: false, send_key: false, find_token: Box::new(find_token) }
+        Self { addr: addr.to_string(), client: None, connected: false, send_key: false, find_token: Box::new(find_token), challenge: false }
+    }
+
+    /// The open window the agent link published (`craft::automation::agents::Window`): its
+    /// loopback address and the token from its token file. It connects on first use and signs in
+    /// with the challenge handshake, so a program that took the port of an app that quit learns
+    /// nothing derived from the token.
+    pub fn window(addr: &str, token: String) -> Self {
+        let find_token: TokenFinder = Box::new(move |_| Ok(Token { value: token.clone(), from_file: false }));
+        Self { addr: addr.to_string(), client: None, connected: false, send_key: false, find_token, challenge: true }
     }
 
     /// The address the app is reached at, as given.
@@ -205,7 +217,9 @@ impl Remote {
         let mut refused_before = false;
         loop {
             let token = (self.find_token)(&self.addr)?;
-            match ControlClient::connect(sa, &token.value) {
+            let signed_in =
+                if self.challenge { ControlClient::connect_challenged(sa, &token.value) } else { ControlClient::connect(sa, &token.value) };
+            match signed_in {
                 Ok(client) => return Ok(client),
                 Err(ConnectError::Refused(_)) if token.from_file && !refused_before => refused_before = true,
                 Err(ConnectError::Refused(e)) => return Err(Connect::Refused(e)),
