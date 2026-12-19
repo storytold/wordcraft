@@ -1,4 +1,4 @@
-//! The macOS application and Edit menus. About uses the same dialog as File › About; the Edit
+//! The macOS application and Edit menus, plus File when no document is open. About uses the same dialog as File › About; the Edit
 //! menu exposes standard clipboard and editing actions so system tools like PopClip detect
 //! Copy/Cut/Paste and macOS panels keep working (#7712).
 
@@ -118,9 +118,44 @@ fn lang(app: &WordApp) -> i18n::Lang {
     i18n::Lang::from_pref(&app.ui.language)
 }
 
+/// Without a document there may be no window to receive shortcuts or display the ribbon.
+/// Dispatch these as commands, including when AppKit invokes a key equivalent.
+#[derive(Clone, Copy)]
+struct EmptyFileMenu {
+    close: bool,
+    chords: [Option<Chord>; 3],
+}
+
+impl EmptyFileMenu {
+    const ITEMS: [(&'static str, &'static str, Key); 3] =
+        [("file.new", "New", Key::N), ("file.open", "Open…", Key::O), ("file.close", "Close", Key::W)];
+
+    fn new(close: bool, keymap: Option<&Keymap>) -> Self {
+        let chords = Self::ITEMS.map(|(id, _, key)| keymap.map_or(Some(Chord::new(Mods::CMD, key)), |km| km.shown_chord(&CommandRef::new(id))));
+        Self { close, chords }
+    }
+
+    fn insert(self, layout: &mut Layout, tr: &dyn Fn(&'static str) -> String) {
+        let mut children = Vec::new();
+        for ((id, label, _), shortcut) in Self::ITEMS.into_iter().zip(self.chords) {
+            let mut item = Item::new(CommandRef::new(id), tr(label)).enabled(id != "file.close" || self.close);
+            item.shortcut = shortcut;
+            item.layout_shortcut = true;
+            children.push(item.into());
+        }
+        // Insert after mac_layout so it cannot append a second, system Close Window.
+        layout.bar.menus.insert(1, Menu::new(tr("File"), children).role(MenuRole::File));
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn layout_in(lang: i18n::Lang, enabled_mask: u8, chords: &[Option<Chord>; 7]) -> Layout {
-    layout_with(&|s| i18n::tr(lang, s).to_owned(), enabled_mask, chords)
+fn layout_in(lang: i18n::Lang, enabled_mask: u8, chords: &[Option<Chord>; 7], empty: Option<EmptyFileMenu>) -> Layout {
+    let tr = |s: &'static str| i18n::tr(lang, s).to_owned();
+    let mut layout = layout_with(&tr, enabled_mask, chords);
+    if let Some(file) = empty {
+        file.insert(&mut layout, &tr);
+    }
+    layout
 }
 
 /// Commands that still run from the application menu while a modal dialog is open: `ui.quit` asks
@@ -219,7 +254,8 @@ pub(super) fn install(ctx: &egui::Context, app: &WordApp) -> Option<NativeMenu> 
     let field = field_focused(ctx, app);
     let enabled = edit_enabled_mask(app, field);
     let chords = edit_chords(keymap.as_deref());
-    let mut menu = craft::menu::mac::install(ctx, &layout_in(lang(app), enabled, &chords).bar);
+    let empty = (!app.has_document()).then(|| EmptyFileMenu::new(app.can_close_empty_window(), keymap.as_deref()));
+    let mut menu = craft::menu::mac::install(ctx, &layout_in(lang(app), enabled, &chords, empty).bar);
     if let Some(menu) = &mut menu {
         menu.set_modal_rules(modal_rules(field));
     } else {
@@ -252,7 +288,10 @@ pub(super) fn update(menu: &mut NativeMenu, app: &mut WordApp, ctx: &egui::Conte
     let enabled = edit_enabled_mask(app, field);
     let keymap = craft::ui::runtime::commands::keymap(ctx);
     let chords = edit_chords(keymap.as_deref());
-    for clash in menu.sync_with(&(lang.code(), enabled, chords), || layout_in(lang, enabled, &chords)) {
+    let empty = (!app.has_document()).then(|| EmptyFileMenu::new(app.can_close_empty_window(), keymap.as_deref()));
+    for clash in
+        menu.sync_with(&(lang.code(), enabled, chords, empty.map(|file| (file.close, file.chords))), || layout_in(lang, enabled, &chords, empty))
+    {
         log::warn!("application menu: {clash:?}");
     }
 }
@@ -291,6 +330,29 @@ mod tests {
         let layout = layout(&translate);
         let about = layout.bar.items().into_iter().find(|item| item.role == Some(ItemRole::About)).unwrap();
         assert_eq!(about.label, "Über WordCraft");
+    }
+
+    #[test]
+    fn new_and_open_run_without_a_window_to_receive_keys() {
+        let fake = FakeBackend::default();
+        let events = fake.events.clone();
+        let dispatch = fake.dispatch.clone();
+        let mut menu = NativeMenu::new(Box::new(fake));
+        let ctx = egui::Context::default();
+        let tr = |s: &'static str| s.to_owned();
+        let mut bar = layout(&tr);
+        EmptyFileMenu::new(false, None).insert(&mut bar, &tr);
+        let items = bar.bar.items();
+        let dispatch = dispatch.borrow().as_ref().unwrap().clone();
+        for key in [Key::N, Key::O] {
+            let chord = Chord::new(Mods::CMD, key);
+            let item = items.iter().find(|it| it.shortcut == Some(chord)).unwrap();
+            events.borrow_mut().push(dispatch.chosen(&item.command, item.shortcut.as_ref(), item.layout_shortcut, true, chord.mods, None));
+        }
+        assert!(!items.iter().find(|it| it.command.id == "file.close").unwrap().enabled);
+        menu.sync_with("empty", || bar);
+        menu.poll(&ctx);
+        assert_eq!(menu.take_clicks(&ctx), vec![CommandRef::new("file.new"), CommandRef::new("file.open")]);
     }
 
     /// ⌘Q and the menu's Quit run `ui.quit`, which asks about unsaved documents; craft's built-in Quit only closes the root window (#8709).

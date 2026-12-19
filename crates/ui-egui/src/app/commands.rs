@@ -558,7 +558,15 @@ impl WordApp {
         // Opening a file, or a new document from a template, reads a file that may be protected.
         let retry = matches!(id, "file.open" | "file.newFromTemplate").then(|| params.clone());
         let retry_path = retry.clone();
+        // A successful New or Open leaves Home. While the picker is pending or cancelled,
+        // no document has opened and Home stays available.
+        let from_home =
+            matches!(id, "file.new" | "file.newFromTemplate" | "file.open") && !self.has_document() && self.ui.backstage && self.keeps_app_open();
         let r = self.execute(id, params);
+        if from_home && r.is_ok() && self.has_document() {
+            self.ui.backstage = false;
+            self.canvas.focus_page_after_pass();
+        }
         if let (Err(e), Some(params)) = (&r, retry)
             && wordcraft_engine::io::needs_password(e)
         {
@@ -844,6 +852,9 @@ impl WordApp {
                 let was_shown = self.ui.backstage;
                 let was_page = self.ui.backstage_page.clone();
                 self.ui.backstage = p.get("value").and_then(Value::as_bool).unwrap_or(!self.ui.backstage);
+                if self.ui.backstage {
+                    self.windows.show_empty_window();
+                }
                 if let Some(pg) = pg.filter(|p| *p != "close") {
                     crate::backstage::go_to_page(self, pg);
                 }

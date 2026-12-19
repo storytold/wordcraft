@@ -4,7 +4,9 @@ The first window an app opens is the framework's root window, and the app ends w
 used to keep it open when the user closed it with other document windows open: it switched to another
 window's document and that window disappeared, so the window the user closed stayed and a different one
 vanished (#7752). We decided instead that the window the user closes is always the one that goes, and
-nothing adopts another document. The app ends only when the last document window closes or the user quits.
+nothing adopts another document. On macOS, closing the last document keeps WordCraft open. It
+shows File › Home when the Start screen preference is on, and an empty window otherwise. On other
+platforms the app ends when the last document window closes. Quit ends the app on every platform.
 
 On native hosts (macOS, Windows, Linux, BSD) the root window is created hidden and never painted. Every
 document window, the first one included, is a child window, so closing a document window closes exactly that
