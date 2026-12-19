@@ -206,8 +206,10 @@ pub(super) fn create_hf(s: &mut Session, v: &Value, header: bool) -> CmdResult {
         None => {
             let before = s.doc.parts.len();
             let id = hf_part(s, header);
-            if s.doc.parts.len() > before {
-                s.new_header_parts.push(id);
+            if s.doc.parts.len() > before
+                && let Some(part) = s.doc.parts.get_mut(&id)
+            {
+                part.temporary_header_footer = true;
             }
             id
         }
@@ -230,7 +232,10 @@ fn page_hf_part(s: &mut Session, page: usize, header: bool) -> Result<u32, CmdEr
     // inherited all the way to it.
     let block = s.doc.sections().first().map(|(end, _)| *end).unwrap_or(0);
     let style = if header { "Header" } else { "Footer" };
-    let id = s.doc.add_part(if header { PartKind::Header } else { PartKind::Footer }, vec![para_block(Paragraph::new().styled(style))]);
+    let id = s.doc.try_add_part(if header { PartKind::Header } else { PartKind::Footer }, vec![para_block(Paragraph::new().styled(style))])?;
+    if let Some(part) = s.doc.parts.get_mut(&id) {
+        part.temporary_header_footer = true;
+    }
     let sect = s.doc.section_mut(block);
     let set = if header { &mut sect.headers } else { &mut sect.footers };
     match slot {
@@ -238,24 +243,21 @@ fn page_hf_part(s: &mut Session, page: usize, header: bool) -> Result<u32, CmdEr
         wordcraft_layout::HfSlot::Even => set.even = Some(id),
         wordcraft_layout::HfSlot::Default => set.default = Some(id),
     }
-    s.new_header_parts.push(id);
     Ok(id)
 }
 
 /// The headers/footers made by `insert.createHeader`/`insert.createFooter` that are still empty
-/// (one empty paragraph). The list keeps them after they are taken away, so one an undo brings
-/// back is taken away again on the next close.
+/// (one empty paragraph). Undo restores the mark along with the original part.
 pub(super) fn new_empty_headers(s: &Session) -> Vec<u32> {
-    s.new_header_parts
+    s.doc
+        .parts
         .iter()
-        .copied()
-        .filter(|id| {
-            s.doc.parts.get(id).is_some_and(|part| {
-                matches!(part.kind, PartKind::Header | PartKind::Footer)
-                    && part.blocks.len() == 1
-                    && part.blocks.first().is_some_and(|b| matches!(&**b, Block::Para(p) if p.text.is_empty() && p.objects.is_empty()))
-            })
+        .filter(|(_, part)| {
+            part.temporary_header_footer
+                && matches!(part.kind, PartKind::Header | PartKind::Footer)
+                && matches!(part.blocks.as_slice(), [block] if matches!(&**block, Block::Para(p) if p.text.is_empty() && p.objects.is_empty()))
         })
+        .map(|(&id, _)| id)
         .collect()
 }
 

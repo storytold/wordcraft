@@ -488,19 +488,11 @@ fn fragment_extracts_text_box_stories_in_object_order() {
     let mut parts = BTreeMap::new();
     parts.insert(
         10,
-        crate::Part {
-            kind: PartKind::TextBox,
-            blocks: vec![para_block(Paragraph::with_text("Second", CharProps::default()))],
-            body: Default::default(),
-        },
+        crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(Paragraph::with_text("Second", CharProps::default()))], ..Default::default() },
     );
     parts.insert(
         20,
-        crate::Part {
-            kind: PartKind::TextBox,
-            blocks: vec![para_block(Paragraph::with_text("First", CharProps::default()))],
-            body: Default::default(),
-        },
+        crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(Paragraph::with_text("First", CharProps::default()))], ..Default::default() },
     );
     let f = Fragment { blocks: vec![Block::Para(p)], parts, ..Default::default() };
     assert_eq!(f.plain_text(), "First\nSecond");
@@ -854,7 +846,7 @@ fn fan_out(story: Vec<Arc<Block>>, refs: usize) -> Fragment {
         p.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
     }
     let mut parts = BTreeMap::new();
-    parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: story, body: Default::default() });
+    parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: story, ..Default::default() });
     Fragment { blocks: vec![Block::Para(p)], parts, ..Default::default() }
 }
 
@@ -889,8 +881,8 @@ fn a_box_over_the_budget_leaves_later_smaller_boxes_their_stories() {
         p.insert_object(0, box_shape(Some(story)), &CharProps::default()).unwrap();
     }
     let mut parts = BTreeMap::new();
-    parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: vec![big], body: Default::default() });
-    parts.insert(2, crate::Part { kind: PartKind::TextBox, blocks: vec![small], body: Default::default() });
+    parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: vec![big], ..Default::default() });
+    parts.insert(2, crate::Part { kind: PartKind::TextBox, blocks: vec![small], ..Default::default() });
     let mut blocks = vec![Block::Para(p)];
     let mut d = doc(&["x"]);
     let mut budget = BoxBudget { bytes: 50_000, ..BoxBudget::new() };
@@ -910,7 +902,7 @@ fn part_allocation_failure_warns_once_per_paste_with_adopt_text_box_label() {
         p.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
     }
     let mut parts = BTreeMap::new();
-    parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: vec![small], body: Default::default() });
+    parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: vec![small], ..Default::default() });
     let mut blocks = vec![Block::Para(p)];
     let mut d = doc(&["x"]);
     let mut budget = BoxBudget::new();
@@ -1874,7 +1866,7 @@ fn adopt_fragment_copies_and_remaps_conflicting_media_in_blocks_and_text_boxes()
     let mut tb_para = Paragraph::with_text(&crate::para::OBJ.to_string(), CharProps::default());
     tb_para.objects.push(img("image1.png"));
     let mut parts = std::collections::BTreeMap::new();
-    parts.insert(7, Part { kind: PartKind::TextBox, blocks: vec![para_block(tb_para)], body: Default::default() });
+    parts.insert(7, Part { kind: PartKind::TextBox, blocks: vec![para_block(tb_para)], ..Default::default() });
 
     let mut top_para = Paragraph::with_text(&format!("{}{}", crate::para::OBJ, crate::para::OBJ), CharProps::default());
     top_para.objects.push(img("missing.png"));

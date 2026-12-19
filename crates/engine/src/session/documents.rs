@@ -52,7 +52,6 @@ pub struct DocState {
     pub(super) find: FindState,
     pub(super) goal_x: Option<f32>,
     pub(super) page_hint: usize,
-    pub(super) new_header_parts: Vec<u32>,
     pub(super) hf_return: Option<Selection>,
     pub(super) hf_section: Option<usize>,
     pub(super) history: Vec<Arc<Undo>>,
@@ -93,9 +92,17 @@ pub struct DocState {
     pub(super) go_back_step: usize,
 }
 
+/// A newly opened document has no implicit header or footer from an earlier session.
+pub(super) fn clear_temporary_header_marks(doc: &mut Document) {
+    for part in doc.parts.values_mut() {
+        part.temporary_header_footer = false;
+    }
+}
+
 impl DocState {
     /// A fresh document state: caret at the start, no history, not dirty, a new id.
-    pub(super) fn new(doc: Document, untitled: u32, view: ViewState) -> Self {
+    pub(super) fn new(mut doc: Document, untitled: u32, view: ViewState) -> Self {
+        clear_temporary_header_marks(&mut doc);
         let start = doc.start_of(StoryRef::Body);
         let bib_style = doc_bib_style(&doc);
         DocState {
@@ -112,7 +119,6 @@ impl DocState {
             find: FindState::default(),
             goal_x: None,
             page_hint: 0,
-            new_header_parts: Vec::new(),
             hf_return: None,
             hf_section: None,
             history: Vec::new(),
@@ -219,7 +225,6 @@ impl Session {
             find: _,
             goal_x: _,
             page_hint: _,
-            new_header_parts: _,
             hf_return: _,
             hf_section: _,
             history: _,
@@ -334,7 +339,6 @@ impl Session {
             find,
             goal_x,
             page_hint,
-            new_header_parts,
             hf_return,
             hf_section,
             history,
@@ -387,7 +391,6 @@ impl Session {
         swap(&mut self.find, find);
         swap(&mut self.goal_x, goal_x);
         swap(&mut self.page_hint, page_hint);
-        swap(&mut self.new_header_parts, new_header_parts);
         swap(&mut self.hf_return, hf_return);
         swap(&mut self.hf_section, hf_section);
         swap(&mut self.history, history);

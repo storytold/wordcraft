@@ -4,7 +4,8 @@ use super::{Document, Session, StoryRef, next_document_id};
 
 impl Session {
     /// Replace the document (open/new).
-    pub fn set_document(&mut self, doc: Document) {
+    pub fn set_document(&mut self, mut doc: Document) {
+        super::documents::clear_temporary_header_marks(&mut doc);
         self.autocap = None;
         let replaced = self.document_id;
         self.md_source = None;
@@ -33,7 +34,6 @@ impl Session {
         self.column_mode = false;
         self.widened = None;
         self.edit_marks.clear();
-        self.new_header_parts.clear();
         self.hf_return = None;
         self.hf_section = None;
         self.go_back_step = 0;
@@ -108,8 +108,6 @@ impl Session {
             painter: _,
             copied_format: _,
             status: _,
-            // Headers just created to edit: closing checks they still exist and are empty.
-            new_header_parts: _,
             hf_return: _,
             hf_section: _,
             // Which navigated style change Accept/Reject acts on: it checks the selection itself.
