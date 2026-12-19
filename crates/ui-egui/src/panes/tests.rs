@@ -438,7 +438,7 @@ fn a_long_comment_card_keeps_its_buttons_and_the_next_card_in_view() {
 #[cfg(not(target_arch = "wasm32"))]
 mod comment_wrapping {
     use egui::accesskit::Role;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     type H = egui_kittest::Harness<'static, crate::WordApp>;
 
@@ -830,6 +830,300 @@ mod comment_wrapping {
         let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
         click_at(&mut h, page);
         assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Part(h.state().session.doc.comments[&new_id].part)), "Pane note");
+    }
+
+    /// #10944: the Comments pane header shows the thread count and filters between All, Active only,
+    /// and Resolved only threads.
+    #[test]
+    fn comments_pane_filters_active_and_resolved_threads_and_shows_count() {
+        let mut h = pane(&["Open note".to_owned(), "Done note".to_owned()]);
+        let ids: Vec<u32> = {
+            let mut v: Vec<u32> = h.state().session.doc.comments.keys().copied().collect();
+            v.sort_unstable();
+            v
+        };
+        h.state_mut().run("review.resolveComment", serde_json::json!({"id": ids[1], "value": true})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+
+        let visible_comments = |h: &H| -> Vec<String> {
+            [Role::MultilineTextInput, Role::TextInput]
+                .into_iter()
+                .flat_map(|role| h.query_all_by_role_and_label(role, "Comment").filter_map(|n| n.value()).collect::<Vec<_>>())
+                .collect()
+        };
+        let pick_filter = |h: &mut H, option: &str| {
+            let btn = h.get_by_role_and_label(Role::Button, "Filter comments").rect().center();
+            click_at(h, btn);
+            crate::test_harness::frames(h, 2);
+            let item = h.get_by_label(option).rect().center();
+            click_at(h, item);
+            crate::test_harness::frames(h, 3);
+        };
+
+        assert!(h.query_by_label("2 items").is_some(), "header shows total thread count");
+        assert_eq!(visible_comments(&h).len(), 2);
+
+        pick_filter(&mut h, "Active only");
+        assert!(h.query_by_label("1 item").is_some(), "Active only updates count");
+        assert_eq!(visible_comments(&h), vec!["Open note"]);
+
+        pick_filter(&mut h, "Resolved only");
+        assert!(h.query_by_label("1 item").is_some(), "Resolved only updates count");
+        assert_eq!(visible_comments(&h), vec!["Done note"]);
+
+        pick_filter(&mut h, "Reset all");
+        assert!(h.query_by_label("2 items").is_some(), "Reset all restores all threads");
+        assert_eq!(visible_comments(&h).len(), 2);
+    }
+
+    /// #10944: a thread with multiple replies collapses intermediate replies behind a clickable
+    /// "N more replies" button while keeping the root and latest reply visible.
+    #[test]
+    fn comments_pane_collapses_intermediate_replies_and_expands_on_click() {
+        let mut h = pane(&["Root comment".to_owned()]);
+        let root = *h.state().session.doc.comments.keys().next().unwrap();
+        for text in ["Reply 1", "Reply 2", "Reply 3"] {
+            h.state_mut().run("review.reply", serde_json::json!({"id": root, "text": text})).unwrap();
+        }
+        crate::test_harness::frames(&mut h, 3);
+
+        let visible_comments = |h: &H| -> Vec<String> {
+            [Role::MultilineTextInput, Role::TextInput]
+                .into_iter()
+                .flat_map(|role| h.query_all_by_role_and_label(role, "Comment").filter_map(|n| n.value()).collect::<Vec<_>>())
+                .collect()
+        };
+
+        let collapsed = visible_comments(&h);
+        assert!(collapsed.contains(&"Root comment".to_owned()), "root is visible: {collapsed:?}");
+        assert!(collapsed.contains(&"Reply 3".to_owned()), "latest reply is visible: {collapsed:?}");
+        assert!(!collapsed.contains(&"Reply 1".to_owned()), "intermediate reply 1 starts collapsed: {collapsed:?}");
+        assert!(!collapsed.contains(&"Reply 2".to_owned()), "intermediate reply 2 starts collapsed: {collapsed:?}");
+
+        let expand = h.get_by_role_and_label(Role::Button, "2 more replies").rect().center();
+        click_at(&mut h, expand);
+        crate::test_harness::frames(&mut h, 3);
+
+        let expanded = visible_comments(&h);
+        assert!(expanded.contains(&"Reply 1".to_owned()) && expanded.contains(&"Reply 2".to_owned()) && expanded.contains(&"Reply 3".to_owned()));
+        assert!(h.query_by_role_and_label(Role::Button, "Hide replies").is_some(), "expanded thread offers Hide replies");
+    }
+
+    /// Replies to replies (A -> B -> C) stay grouped under A and appear on expand, and an
+    /// unresolved reply under a resolved root remains editable while Reopen stays accessible.
+    #[test]
+    fn comments_pane_keeps_nested_replies_visible_and_editable_when_root_resolved() {
+        let mut h = pane(&["Root A".to_owned()]);
+        let root_a = *h.state().session.doc.comments.keys().next().unwrap();
+        h.state_mut().run("review.resolveComment", serde_json::json!({"id": root_a, "value": true})).unwrap();
+        let reply_b = h.state_mut().run("review.reply", serde_json::json!({"id": root_a, "text": "Reply B"})).unwrap()["id"].as_u64().unwrap() as u32;
+        h.state_mut().run("review.reply", serde_json::json!({"id": reply_b, "text": "Reply C"})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+
+        let visible_comments = |h: &H| -> Vec<String> {
+            [Role::MultilineTextInput, Role::TextInput]
+                .into_iter()
+                .flat_map(|role| h.query_all_by_role_and_label(role, "Comment").filter_map(|n| n.value()).collect::<Vec<_>>())
+                .collect()
+        };
+
+        let collapsed = visible_comments(&h);
+        assert!(collapsed.contains(&"Root A".to_owned()), "root A is visible: {collapsed:?}");
+        assert!(collapsed.contains(&"Reply C".to_owned()), "leaf reply C is visible when collapsed: {collapsed:?}");
+        assert!(!collapsed.contains(&"Reply B".to_owned()), "intermediate reply B is collapsed: {collapsed:?}");
+
+        let expand = h.get_by_role_and_label(Role::Button, "1 more reply").rect().center();
+        click_at(&mut h, expand);
+        crate::test_harness::frames(&mut h, 3);
+
+        let expanded = visible_comments(&h);
+        assert!(expanded.contains(&"Reply B".to_owned()) && expanded.contains(&"Reply C".to_owned()), "expanding A shows both B and C: {expanded:?}");
+        assert!(h.query_by_role_and_label(Role::Button, "Reopen").is_some(), "Reopen remains accessible for resolved root");
+
+        // Unresolved Reply B under resolved Root A must remain editable.
+        let reply_b_field = field_lines(&h, "Comment", "Reply B").0.center();
+        click_at(&mut h, reply_b_field);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " edited");
+        let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
+        click_at(&mut h, page);
+        let doc = &h.state().session.doc;
+        assert_eq!(doc.plain_text(wordcraft_doc::StoryRef::Part(doc.comments[&reply_b].part)), "Reply B edited");
+    }
+
+    /// Hide replies is disabled while an intermediate reply holds an uncommitted draft so the
+    /// draft stays visible; once committed, Hide replies works again.
+    #[test]
+    fn comments_pane_disables_hide_replies_while_intermediate_draft_pins_expansion() {
+        let mut h = pane(&["Root comment".to_owned()]);
+        let root = *h.state().session.doc.comments.keys().next().unwrap();
+        for text in ["Reply 1", "Reply 2", "Reply 3"] {
+            h.state_mut().run("review.reply", serde_json::json!({"id": root, "text": text})).unwrap();
+        }
+        crate::test_harness::frames(&mut h, 3);
+
+        let expand = h.get_by_role_and_label(Role::Button, "2 more replies").rect().center();
+        click_at(&mut h, expand);
+        crate::test_harness::frames(&mut h, 3);
+
+        let reply1_field = field_lines(&h, "Comment", "Reply 1").0.center();
+        click_at(&mut h, reply1_field);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " draft");
+        assert!(crate::panes::has_comment_drafts(h.state()));
+
+        let hide = h.get_by_role_and_label(Role::Button, "Hide replies");
+        assert!(hide.accesskit_node().is_disabled(), "Hide replies must be disabled while an intermediate draft pins expansion");
+        let hide_center = hide.rect().center();
+        click_at(&mut h, hide_center);
+        crate::test_harness::frames(&mut h, 3);
+        assert!(
+            [Role::MultilineTextInput, Role::TextInput]
+                .into_iter()
+                .flat_map(|role| h.query_all_by_role_and_label(role, "Comment").filter_map(|n| n.value()).collect::<Vec<_>>())
+                .any(|v| v == "Reply 1 draft"),
+            "intermediate draft remains visible"
+        );
+
+        let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
+        click_at(&mut h, page);
+        crate::test_harness::frames(&mut h, 3);
+        let hide = h.get_by_role_and_label(Role::Button, "Hide replies");
+        assert!(!hide.accesskit_node().is_disabled(), "Hide replies re-enables after draft commits");
+        let hide_center = hide.rect().center();
+        click_at(&mut h, hide_center);
+        crate::test_harness::frames(&mut h, 3);
+        assert!(h.query_by_role_and_label(Role::Button, "2 more replies").is_some(), "thread collapses once unpinned");
+    }
+
+    /// Creating a new comment while Resolved only is active resets the filter so the new
+    /// unresolved comment is visible and receives focus.
+    #[test]
+    fn comments_pane_new_comment_reveals_and_focuses_under_resolved_only_filter() {
+        let mut h = pane(&["Done note".to_owned()]);
+        let done_id = *h.state().session.doc.comments.keys().next().unwrap();
+        h.state_mut().run("review.resolveComment", serde_json::json!({"id": done_id, "value": true})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+
+        let btn = h.get_by_role_and_label(Role::Button, "Filter comments").rect().center();
+        click_at(&mut h, btn);
+        crate::test_harness::frames(&mut h, 2);
+        let resolved_only = h.get_by_label("Resolved only").rect().center();
+        click_at(&mut h, resolved_only);
+        crate::test_harness::frames(&mut h, 3);
+        assert!(h.query_by_label("1 item").is_some());
+
+        let before_ids: std::collections::BTreeSet<u32> = h.state().session.doc.comments.keys().copied().collect();
+        let new_btn = h.get_by_role_and_label(Role::Button, "New Comment").rect().center();
+        click_at(&mut h, new_btn);
+        crate::test_harness::frames(&mut h, 3);
+
+        let new_id = h.state().session.doc.comments.keys().copied().find(|id| !before_ids.contains(id)).expect("new comment created");
+        assert!(
+            h.query_by_label("2 items").is_some(),
+            "incompatible Resolved only filter reset so new comment is shown: {}",
+            h.state().session.doc.comments.len()
+        );
+        type_text(&mut h, "Fresh note");
+        let focused_new = [Role::MultilineTextInput, Role::TextInput]
+            .into_iter()
+            .any(|role| h.query_all_by_role_and_label(role, "Comment").any(|n| n.value().as_deref() == Some("Fresh note") && n.is_focused()));
+        assert!(focused_new, "the newly created comment field received focus");
+        let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
+        click_at(&mut h, page);
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Part(h.state().session.doc.comments[&new_id].part)), "Fresh note");
+    }
+
+    /// #10944: the active thread card shows the inline Reply box, Reply and Delete actions while
+    /// inactive cards stay compact with Resolve/Reopen reachable; clicking an inactive card makes it active.
+    #[test]
+    fn comments_pane_active_and_inactive_card_presentation() {
+        let mut h = pane(&["First thread".to_owned(), "Second thread".to_owned()]);
+        let card_rects = |h: &H| -> Vec<egui::Rect> {
+            let mut rects: Vec<egui::Rect> = h.query_all_by_role_and_label(Role::Group, "WordCraft User").map(|n| n.rect()).collect();
+            rects.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+            rects
+        };
+        let rect_contains = |outer: egui::Rect, inner: egui::Rect| -> bool { outer.expand(1.0).contains_rect(inner) };
+
+        let cards = card_rects(&h);
+        assert_eq!(cards.len(), 2, "two thread cards shown");
+        assert!(cards[0].height() > cards[1].height(), "active card is taller than compact inactive card: {:?} vs {:?}", cards[0], cards[1]);
+
+        let reply_boxes = fields(&h, "Reply");
+        assert_eq!(reply_boxes.len(), 1, "only the active card shows an inline Reply box");
+        assert!(rect_contains(cards[0], reply_boxes[0]), "inline Reply box is inside the active first card");
+
+        let reply_btns: Vec<egui::Rect> = h.query_all_by_role_and_label(Role::Button, "Reply").map(|n| n.rect()).collect();
+        assert_eq!(reply_btns.len(), 1, "only the active card shows Reply button");
+        assert!(rect_contains(cards[0], reply_btns[0]));
+
+        let delete_btns: Vec<egui::Rect> = h.query_all_by_role_and_label(Role::Button, "Delete").map(|n| n.rect()).collect();
+        assert_eq!(delete_btns.len(), 1, "only the active card shows Delete button");
+        assert!(rect_contains(cards[0], delete_btns[0]));
+
+        let resolve_btns: Vec<egui::Rect> = h.query_all_by_role_and_label(Role::Button, "Resolve").map(|n| n.rect()).collect();
+        assert_eq!(resolve_btns.len(), 2, "Resolve/Reopen stays reachable for every thread");
+        assert!(resolve_btns.iter().any(|r| rect_contains(cards[0], *r)));
+        assert!(resolve_btns.iter().any(|r| rect_contains(cards[1], *r)));
+
+        // Click on the inactive second card's author header (card surface) to make it active.
+        let second_author = h
+            .query_all_by_label("WordCraft User")
+            .filter(|n| n.accesskit_node().role() != Role::Group && rect_contains(cards[1], n.rect()))
+            .map(|n| n.rect().center())
+            .next()
+            .expect("second card author header");
+        click_at(&mut h, second_author);
+        crate::test_harness::frames(&mut h, 3);
+
+        let cards = card_rects(&h);
+        assert!(
+            cards[1].height() > cards[0].height(),
+            "newly active second card is now taller than compact first card: {:?} vs {:?}",
+            cards[1],
+            cards[0]
+        );
+        let reply_boxes = fields(&h, "Reply");
+        assert_eq!(reply_boxes.len(), 1);
+        assert!(rect_contains(cards[1], reply_boxes[0]), "inline Reply box moved to second card");
+        let delete_btns: Vec<egui::Rect> = h.query_all_by_role_and_label(Role::Button, "Delete").map(|n| n.rect()).collect();
+        assert_eq!(delete_btns.len(), 1);
+        assert!(rect_contains(cards[1], delete_btns[0]), "Delete moved to second card");
+        let resolve_btns: Vec<egui::Rect> = h.query_all_by_role_and_label(Role::Button, "Resolve").map(|n| n.rect()).collect();
+        assert_eq!(resolve_btns.len(), 2, "Resolve/Reopen remains reachable on both cards after switching");
+    }
+
+    /// Balloon and pane share the same descendant-inclusive message ordering: editing a direct reply
+    /// after a nested reply binds and saves the draft to the right comment without touching the nested reply.
+    #[test]
+    fn nested_reply_and_direct_reply_share_consistent_balloon_and_pane_ordinals() {
+        use crate::{Services, WordApp};
+        use serde_json::json;
+        use wordcraft_doc::Document;
+        use wordcraft_engine::Session;
+
+        let mut app = WordApp::new(Session::new(Document::from_text("Hello world")), Services::default());
+        app.run("select.text", json!({"text": "Hello"})).unwrap();
+        let a = app.run("review.newComment", json!({"text": "Root A"})).unwrap()["id"].as_u64().unwrap() as u32;
+        let b = app.run("review.reply", json!({"id": a, "text": "Reply B"})).unwrap()["id"].as_u64().unwrap() as u32;
+        let c = app.run("review.reply", json!({"id": b, "text": "Nested C"})).unwrap()["id"].as_u64().unwrap() as u32;
+        let d = app.run("review.reply", json!({"id": a, "text": "Reply D"})).unwrap()["id"].as_u64().unwrap() as u32;
+
+        assert_eq!(crate::panes::thread_message_ids(&app.session.doc, a), vec![a, b, c, d]);
+        assert_eq!(crate::panes::thread_message_id(&app.session.doc, a, 2), Some(c));
+        assert_eq!(crate::panes::thread_message_id(&app.session.doc, a, 3), Some(d));
+
+        app.canvas.comments.edit(craft::review::ThreadId(u64::from(a)), 3, "Edited D".to_owned());
+        crate::panes::bind_balloon_comment_draft(&mut app);
+        assert_eq!(app.canvas.comment_draft_id, Some(d));
+        crate::panes::reconcile_active_comment_draft(&mut app);
+        assert_eq!(app.canvas.comments.editing.as_ref().map(|(t, i, _)| (t.0, *i)), Some((u64::from(a), 3)));
+
+        crate::panes::commit_comment(&mut app, d).unwrap();
+        let text_of = |id: u32| app.session.doc.plain_text(wordcraft_doc::StoryRef::Part(app.session.doc.comments[&id].part));
+        assert_eq!(text_of(d), "Edited D");
+        assert_eq!(text_of(c), "Nested C");
     }
 }
 
