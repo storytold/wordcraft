@@ -2375,6 +2375,20 @@ fn paste_merge_formatting_keeps_bold_and_italic_in_a_complex_script_run() {
 }
 
 #[test]
+fn rich_paste_keeps_the_sources_style_definitions_for_emphasis() {
+    // CodeRabbit on #10122: `adopt` keeps the destination's definition of a style id both
+    // documents have, so the destination-aligned sheet cannot say what the source's run showed.
+    // Merge Formatting reads emphasis from the source sheet clipboard_content hands back too.
+    use wordcraft_doc::styles::{Style, StyleKind};
+    let mut s = s();
+    let dest_heading = Style { id: "Heading1".into(), name: "heading 1".into(), kind: StyleKind::Paragraph, ..Default::default() };
+    Arc::make_mut(&mut s.doc.styles).upsert(dest_heading);
+    let (_, aligned, _, source) = crate::cmd::paste::clipboard_content(&mut s, &json!({"html": "<h1>Title</h1>"})).unwrap();
+    let source_h1 = source.get("Heading1").expect("the source defines Heading1");
+    assert_ne!(source_h1, aligned.get("Heading1").unwrap(), "source and destination definitions differ");
+}
+
+#[test]
 fn paste_merge_formatting_leaves_plain_what_the_source_draws_plain() {
     // #4852 review: a run marked `w:cs` is bold and italic only by `w:bCs` and `w:iCs`, so one
     // with `w:b` and `w:i` alone is drawn plain and pastes plain; one with `w:bCs` pastes bold.

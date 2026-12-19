@@ -2515,3 +2515,29 @@ fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
     inline.run("review.newComment", &json!({})).unwrap();
     assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
 }
+
+/// CodeRabbit on #10122: rejecting a tracked heading that sits right before a table removes the
+/// emptied heading whole. The caret must land at the end of the paragraph before it, not at the
+/// start of that paragraph.
+#[test]
+fn reject_of_a_removed_heading_before_a_table_puts_the_caret_at_the_end_of_the_previous_paragraph() {
+    use wordcraft_doc::{Block, CharProps, Paragraph, para_block};
+    let mut doc = Document::from_text("");
+    doc.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Insert, "Alice", ""));
+    let mut heading = Paragraph::with_text("H", CharProps { ins: Some(0), ..Default::default() });
+    heading.props.style = Some("Heading2".into());
+    heading.mark.ins = Some(0);
+    doc.body = vec![
+        para_block(Paragraph::with_text("long prefix", Default::default())),
+        para_block(heading),
+        std::sync::Arc::new(Block::Table(wordcraft_doc::table::Table::new(1, 1, 100.0))),
+        para_block(Paragraph::with_text("end", Default::default())),
+    ];
+    let mut s = Session::new(doc);
+    s.run("select.range", &json!({"anchor": wordcraft_doc::Pos::body(1, 0), "focus": wordcraft_doc::Pos::body(1, 0)})).unwrap();
+    for _ in 0..2 {
+        s.run("review.reject", &json!({})).unwrap();
+    }
+    assert!(matches!(*s.doc.body[1], Block::Table(_)), "the emptied heading is gone");
+    assert_eq!(s.sel, crate::Selection::caret(wordcraft_doc::Pos::body(0, "long prefix".len())));
+}

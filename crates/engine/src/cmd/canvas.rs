@@ -351,7 +351,7 @@ pub(crate) fn member_command(s: &mut Session, id: &str, _: &Value) -> Option<Cmd
 /// Copy member `index` of the canvas at `pos` alone: pasted, it is a picture or shape of its own.
 fn copy_member(s: &mut Session, pos: &Pos, index: usize) -> CmdResult {
     let end = Pos { off: pos.off + wordcraft_doc::para::OBJ.len_utf8(), ..pos.clone() };
-    let mut f = s.doc.copy_range(pos, &end);
+    let mut f = s.doc.copy_range(pos, &end).with_paragraph_boundary(false);
     let mut copied = false;
     for b in &mut f.blocks {
         let wordcraft_doc::Block::Para(p) = b else { continue };
@@ -370,7 +370,9 @@ fn copy_member(s: &mut Session, pos: &Pos, index: usize) -> CmdResult {
     let text = f.clipboard_text();
     let r = super::edit::copy_result(s, f, text)?;
     if let Some(f) = &s.clipboard {
-        s.clip_history.push(f, &s.clipboard_text);
+        let styles = s.clipboard_styles.clone().unwrap_or_else(|| s.doc.styles.clone());
+        let numbering = s.clipboard_numbering.clone().unwrap_or_else(|| s.doc.numbering.clone());
+        s.clip_history.push(f, &s.clipboard_text, styles, numbering);
     }
     Ok(r)
 }
@@ -629,6 +631,24 @@ mod tests {
         s.run("edit.paste", &json!({})).unwrap();
         let para = s.doc.body.first().and_then(|b| b.as_para()).unwrap();
         assert!(matches!(para.objects.last(), Some(InlineObject::Shape { kind: wordcraft_doc::para::ShapeKind::Ellipse, .. })), "{:?}", para.objects);
+    }
+
+    /// CodeRabbit on #10122: a canvas alone in a Heading2 paragraph made the member copy report a
+    /// paragraph boundary, so pasting the member between "ab" and "cd" split the paragraph in three.
+    #[test]
+    fn a_member_copied_from_a_heading_canvas_pastes_inline() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.canvas", &json!({"width": 400, "height": 300})).unwrap();
+        s.run("insert.shape", &json!({"kind": "ellipse", "width": 50, "height": 50})).unwrap();
+        s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("Heading2".into());
+        s.run("select.member", &json!({"index": 0})).unwrap();
+        s.run("edit.copy", &json!({})).unwrap();
+        assert!(!s.clipboard.as_ref().unwrap().includes_paragraph_boundary);
+
+        s.run("document.setText", &json!({"text": "abcd"})).unwrap();
+        s.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 2}})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        assert_eq!(s.doc.body.len(), 1, "the member lands inline in the paragraph");
     }
 
     #[test]

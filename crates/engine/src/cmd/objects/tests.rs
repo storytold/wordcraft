@@ -363,6 +363,36 @@ fn moving_into_the_text_refuses_bad_targets() {
     assert!(s.run("arrange.bounds", &json!({"to": Pos::body(1, 0)})).is_err());
 }
 
+/// #10122 review: Ctrl+drag of an object that is the only content of a Heading paragraph copies
+/// inline into the destination. It must not take the structural-heading path, which would split
+/// a Normal destination into a heading and reformat its first half.
+#[test]
+fn copying_a_lone_heading_object_into_text_keeps_the_destination_paragraph() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    s.run("insert.picture", &json!({"data": data, "width": 40})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 2"})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "target"})).unwrap();
+    assert_eq!(
+        s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style.as_deref(),
+        Some("Heading2"),
+        "the source paragraph is a heading holding only the object"
+    );
+    let pic = Pos::body(0, 0);
+    s.run("select.range", &json!({"anchor": pic, "focus": Pos { off: pic.off + wordcraft_doc::para::OBJ.len_utf8(), ..pic }})).unwrap();
+
+    s.run("arrange.copyTo", &json!({"to": Pos::body(1, 6)})).unwrap();
+
+    assert!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(2)).is_none(), "no destination split: still two paragraphs");
+    let dest = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    assert_ne!(dest.props.style.as_deref(), Some("Heading2"), "the destination is not reformatted to Heading2");
+    assert_eq!(dest.text.matches(wordcraft_doc::para::OBJ).count(), 1, "the copy is inline in the destination");
+    assert_eq!(body_text(&s), "▣\ntarget▣");
+    // The standalone source heading is untouched.
+    assert_eq!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style.as_deref(), Some("Heading2"));
+}
+
 /// Ctrl+drag of an inline picture into the text: a copy lands there, inline and selected; the
 /// original stays.
 #[test]

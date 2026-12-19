@@ -390,7 +390,21 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
             }
             end.path = dest;
         } else if &end.path == path {
-            *offset = (*offset).min(prefix_len);
+            // A whole paragraph removed by the tracked change no longer exists. Endpoints that
+            // were on it belong to the end of the preceding paragraph, not to the table (or
+            // other follower) that shifts into its old path. A joined paragraph still exists, so
+            // its surviving prefix keeps the old clamping behavior.
+            if s.doc.para(story, path).is_none() && path.last() > 0 {
+                let prev = path.with_last(path.last() - 1);
+                if let Some(prev_para) = s.doc.para(story, &prev) {
+                    end.path = prev;
+                    *offset = prev_para.len();
+                } else {
+                    *offset = (*offset).min(prefix_len);
+                }
+            } else {
+                *offset = (*offset).min(prefix_len);
+            }
         } else {
             continue;
         }
@@ -1098,7 +1112,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     // A caret in a paragraph whose own formatting changed (and no tracked text around it).
     let mut caret_props = None;
     let ranged = a != b;
-    let (a, b) = if a == b {
+    let (mut a, b) = if a == b {
         // The change at the caret: the run around it, else the paragraph mark right after it,
         // else the paragraph's formatting, else the table cell's.
         let found = s.doc.para_at(&a).and_then(|p| revision_span(p, a.off));
@@ -1134,7 +1148,15 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         // A paragraph's mark is in the selection when the selection goes on past it.
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
         let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
-        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), resolution)?;
+        let removed = resolve_para(s, a.story, &path, (from, to), (mark, props), resolution)?;
+        // An emptied paragraph that went away whole before a table leaves the table at its path:
+        // the caret goes to the end of the paragraph before it, not the start of that one.
+        if removed == Some(0) && path == a.path && path.last() > 0 && s.doc.para(a.story, &path).is_none() {
+            let prev = path.with_last(path.last() - 1);
+            if let Some(p) = s.doc.para(a.story, &prev) {
+                a = Pos { story: a.story, path: prev, off: p.len() };
+            }
+        }
         if ranged {
             resolve_cell(s, a.story, &path, accept)?;
         }
