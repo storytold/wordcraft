@@ -100,6 +100,7 @@ impl WordApp {
             nav_collapsed,
         } = window_ui::WindowUi::new(session.document_id());
         WordApp {
+            system_information: Default::default(),
             session,
             ui: super::prefs::Prefs { tab, backstage, backstage_page, nav_collapsed, ..super::prefs::Prefs::default() },
             services,

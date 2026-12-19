@@ -74,6 +74,7 @@ pub mod scroll;
 pub use scroll::ScrollSpeed;
 pub mod desktop_theme; // owed by ribbon batch 2 (S-L348)
 pub mod system_clipboard;
+mod system_information;
 pub mod table_mouse;
 pub mod table_pen;
 pub mod table_resize;
@@ -415,6 +416,7 @@ pub(crate) fn migrate_units(v: &mut Value) {
 
 /// The application.
 pub struct WordApp {
+    pub(crate) system_information: system_information::Preview,
     pub session: Session,
     pub ui: prefs::Prefs,
     /// Shared like the recent list itself, so a change of agent access invalidates every window.

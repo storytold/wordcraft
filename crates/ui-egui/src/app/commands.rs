@@ -859,6 +859,9 @@ impl WordApp {
                 let _ = colors::open(self, "colors", p);
                 json!({"dialog": "colors"})
             }
+            "ui.dialog" if s("name") == Some("systemInformation") => {
+                return Some(Err("System information is available only from the desktop Help menu".into()));
+            }
             "ui.dialog" => {
                 let name = s("name").unwrap_or("");
                 let opened = dialogs::open(self, name, p);
