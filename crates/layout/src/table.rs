@@ -45,6 +45,321 @@ pub struct MergeEdges {
     /// `(x, w)` of each vertical merge that ends in this row: it too continues past the first part
     /// of the row when the row is split.
     pub ends: Vec<(f32, f32)>,
+    /// The cells' edges where the row starts or ends a page.
+    pub(crate) page: Vec<PageEdge>,
+    /// The cells' background pictures, to lay them out again over a cell that grows where the row opens a page.
+    pub(crate) pictures: Vec<CellBackground>,
+    /// The cells' background pictures are laid out over the row's own area, as where it opens a page
+    /// ([`at_page_top`]): split again, each part has them laid out over its own area ([`split_row`]).
+    pub(crate) by_part: bool,
+}
+
+/// A cell's background picture ([`MergeEdges::pictures`]).
+#[derive(Clone)]
+pub(crate) struct CellBackground {
+    x: f32,
+    w: f32,
+    /// A merge's, running on from a row above ([`MergeEdges::top`]).
+    in_merge: bool,
+    picture: wordcraft_doc::props::CellPicture,
+}
+
+impl CellBackground {
+    /// Keeps the background `picture` of the cell at `x`, `w` wide, if it has one.
+    fn record(all: &mut Vec<CellBackground>, (x, w): (f32, f32), in_merge: bool, picture: Option<&wordcraft_doc::props::CellPicture>) {
+        all.extend(picture.map(|p| CellBackground { x, w, in_merge, picture: p.clone() }));
+    }
+
+    /// The background `picture` of a cell at `x`, `w` wide, in a row's items.
+    #[cfg(test)]
+    pub(crate) fn new(x: f32, w: f32, picture: wordcraft_doc::props::CellPicture) -> Self {
+        Self { x, w, in_merge: false, picture }
+    }
+
+    /// The background of the cell `area` covers, as a clip in a row's items (`in_merge` false) or a merge's.
+    fn of<'a>(all: &'a [CellBackground], area: &Rect, in_merge: bool) -> Option<&'a CellBackground> {
+        all.iter().find(|b| b.in_merge == in_merge && (b.x - area.x).abs() < 0.01 && (b.w - area.w).abs() < 0.01)
+    }
+}
+
+/// The room `border` needs below a row's text where it closes the row at a page's end: its width, or as far as it
+/// paints when that is more (a triple border's three lines).
+pub(crate) fn closing_room(border: Border) -> f32 {
+    if border.is_visible() { border.width.clamp(0.0, 12.0).max(border_axis_outset(&border, 1.0)) } else { 0.0 }
+}
+
+/// The room the borders closing `row` need below it where it ends a page between rows ([`PageEdge`]): what replaces
+/// the cells' own bottom borders there, or those, and the borders closing the merges that run on past it
+/// ([`MergeEdges::end`]).
+pub(crate) fn page_closing_room(row: &RowLayout) -> f32 {
+    let merges = row.merge.end.iter().filter_map(|it| if let Placed::Rule { border, .. } = it { Some(*border) } else { None });
+    row.merge.page.iter().filter_map(|e| e.bottom.unwrap_or(e.own.1)).chain(merges).map(closing_room).fold(0.0, f32::max)
+}
+
+/// A cell's top and bottom edges where a page ends between rows. Word closes the table there with its own bottom
+/// border and opens it on the next page with its top one, not with the border between rows, unless the cell (or its
+/// table style's part) has a border of its own on that side.
+#[derive(Clone, Copy)]
+pub(crate) struct PageEdge {
+    pub(crate) x0: f32,
+    pub(crate) x1: f32,
+    /// What replaces the edge at the top of a page; `None` keeps the row's own.
+    pub(crate) top: Option<Option<Border>>,
+    /// What replaces it at the bottom of one.
+    pub(crate) bottom: Option<Option<Border>>,
+    /// The cell's own top and bottom borders as the row draws them, to tell them from a nested table's that can lie
+    /// on the same line.
+    own: (Option<Border>, Option<Border>),
+    /// The cell continues a vertical merge: its top edge is drawn with the merge ([`MergeEdges::top`]).
+    in_merge: bool,
+    /// The room the row already keeps for its top border.
+    band: f32,
+}
+
+impl PageEdge {
+    /// The index in `items` of this cell's own `border` at `y` that `taken` doesn't hold yet, the items moved right
+    /// by `x`; it is taken.
+    pub(crate) fn find(&self, items: &[Placed], taken: &mut [bool], border: Option<Border>, (x, y): (f32, f32)) -> Option<usize> {
+        let border = border?;
+        let i = items.iter().zip(taken.iter()).position(|(it, &taken)| {
+            !taken
+                && matches!(it, Placed::Rule { x0, y0, x1, y1, border: b }
+                    if *b == border && (y0 - y).abs() < 0.01 && (y1 - y).abs() < 0.01
+                        && (x0 - x - self.x0).abs() < 0.01 && (x1 - x - self.x1).abs() < 0.01)
+        })?;
+        taken[i] = true;
+        Some(i)
+    }
+
+    /// The cell's own bottom border, drawn as the row draws it.
+    pub(crate) fn own_bottom(&self) -> Option<Border> {
+        self.own.1
+    }
+
+    /// `border` drawn as this cell's edge at `y`.
+    pub(crate) fn rule(&self, border: Option<Border>, x: f32, y: f32) -> Option<Placed> {
+        border.filter(Border::is_visible).map(|border| Placed::Rule { x0: x + self.x0, y0: y, x1: x + self.x1, y1: y, border })
+    }
+
+    /// A cell spanning `x0..x1` with no border of its own, opened with `top` at the top of a page.
+    #[cfg(test)]
+    pub(crate) fn opening(x0: f32, x1: f32, top: Option<Border>) -> Self {
+        Self { x0, x1, top: Some(top), bottom: None, own: (None, None), in_merge: false, band: 0.0 }
+    }
+}
+
+/// `row` as the first of a page, its cells opened with the table's top border ([`PageEdge`]); `None` when it draws
+/// the same there. The border takes its room above the text, as at the top of the table: the row grows by what it
+/// needs more than the row keeps, its content moves down by that, and what starts at its top (the cells' areas,
+/// shading, background pictures, side borders and own top borders) still does.
+pub(crate) fn at_page_top(row: &RowLayout) -> Option<RowLayout> {
+    let edges = &row.merge.page;
+    if !edges.iter().any(|e| e.top.is_some()) {
+        return None;
+    }
+    let width = |b: Option<Border>| b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
+    let down = edges.iter().filter_map(|e| e.top.map(|top| width(top) - e.band)).fold(0.0, f32::max).max(0.0);
+    // Each cell's own top border in the row's items: replaced, or kept at the top.
+    let mut taken = vec![false; row.items.len()];
+    let own: Vec<Option<usize>> = edges.iter().map(|e| if e.in_merge { None } else { e.find(&row.items, &mut taken, e.own.0, (0.0, 0.0)) }).collect();
+    let areas: Vec<Rect> =
+        row.items.iter().filter_map(|it| if let Placed::Cell { rect, covered: false, .. } = it { Some(*rect) } else { None }).collect();
+    // The items by cell, so a border added to a cell stays with its cell's items when the row is split.
+    let n = row.items.len();
+    let tiled = !row.cells.is_empty()
+        && row.cells.first().is_some_and(|c| c.items.start == 0)
+        && row.cells.windows(2).all(|w| w[0].items.end == w[1].items.start)
+        && row.cells.last().is_some_and(|c| c.items.end == n);
+    let groups: Vec<std::ops::Range<usize>> =
+        if tiled { row.cells.iter().map(|c| c.items.clone()).collect() } else { std::iter::once(0..n).collect() };
+    let by_cell = tiled && edges.len() == row.cells.len();
+    let mut items: Vec<Placed> = Vec::with_capacity(n + edges.len());
+    // The index each item of the row has in the opened one.
+    let mut at = vec![0; n + 1];
+    for (g, range) in groups.iter().enumerate() {
+        // A cell without a border of its own there gets the table's, before its area: a cell's items end with it.
+        let mut added: Vec<Placed> = edges
+            .iter()
+            .enumerate()
+            .filter(|(k, e)| (!by_cell || *k == g) && !e.in_merge && own[*k].is_none())
+            .filter_map(|(_, e)| e.top.and_then(|top| e.rule(top, 0.0, 0.0)))
+            .collect();
+        // What the cell holds (a nested table too) moves down whole; only the cell's own area, shading, background
+        // and borders reach up to the row's top.
+        let content = if tiled { row.cells[g].content.clone() } else { 0..0 };
+        for i in range.clone() {
+            let it = &row.items[i];
+            // The cell's content ends before the added border, which only its items hold.
+            at[i] = items.len();
+            if i + 1 == range.end && matches!(it, Placed::Cell { .. }) {
+                items.append(&mut added);
+            }
+            if let Some(k) = own.iter().position(|o| *o == Some(i)) {
+                match edges[k].top {
+                    Some(top) => items.extend(edges[k].rule(top, 0.0, 0.0)),
+                    None => items.push(it.clone()),
+                }
+                continue;
+            }
+            if content.contains(&i) {
+                let mut it = it.clone();
+                it.translate(0.0, down);
+                items.push(it);
+            } else {
+                items.push(opened(it, down, &areas, &row.merge.pictures));
+            }
+        }
+        items.append(&mut added);
+        at[range.end] = items.len();
+    }
+    // A continuing merge opens with the table's top border too, and its area grows with the row.
+    let mut taken = vec![false; row.merge.top.len()];
+    let merge_own: Vec<Option<usize>> =
+        edges.iter().map(|e| if e.in_merge { e.find(&row.merge.top, &mut taken, e.own.0, (0.0, 0.0)) } else { None }).collect();
+    let mut top: Vec<Placed> = Vec::with_capacity(row.merge.top.len() + edges.len());
+    for (i, it) in row.merge.top.iter().enumerate() {
+        if let Some(k) = merge_own.iter().position(|o| *o == Some(i)) {
+            top.extend(edges[k].top.map_or_else(|| Some(it.clone()), |b| edges[k].rule(b, 0.0, 0.0)));
+            continue;
+        }
+        top.push(match it {
+            Placed::Fill { rect, color } => Placed::Fill { rect: Rect::new(rect.x, rect.y, rect.w, rect.h + down), color: *color },
+            Placed::Clip { rect, spin, items } => {
+                let to = Rect::new(rect.x, rect.y, rect.w, rect.h + down);
+                let picture = CellBackground::of(&row.merge.pictures, rect, true).map(|b| &b.picture);
+                Placed::Clip { rect: to, spin: *spin, items: regrown(items, *rect, to, picture) }
+            }
+            _ => it.clone(),
+        });
+    }
+    for (k, e) in edges.iter().enumerate() {
+        if e.in_merge && merge_own[k].is_none() {
+            top.extend(e.top.and_then(|b| e.rule(b, 0.0, 0.0)));
+        }
+    }
+    let height = row.height + down;
+    let cells = if tiled {
+        row.cells
+            .iter()
+            .map(|c| CellPart {
+                top: c.top + down,
+                items: at[c.items.start]..at[c.items.end],
+                content: at[c.content.start.min(n)]..at[c.content.end.min(n)],
+                end: c.end.map(|e| e + down),
+                // Aligned over the taller row: the content moved down with it, so the offset stays.
+                align: c.align.as_ref().map(|a| CellAlign { valign: a.valign, dy: a.dy, height: a.height + down }),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // The border that opens it is now the row's own, and so is the room above its text.
+    let page = edges
+        .iter()
+        .map(|e| PageEdge { own: (e.top.map_or(e.own.0, |b| b.filter(Border::is_visible)), e.own.1), band: e.band + down, ..*e })
+        .collect();
+    Some(RowLayout {
+        height,
+        items,
+        bottom: row.bottom,
+        edge: row.edge,
+        cells,
+        merge: MergeEdges {
+            top,
+            end: at_y(&row.merge.end, height),
+            spans: row.merge.spans.clone(),
+            ends: row.merge.ends.clone(),
+            page,
+            pictures: row.merge.pictures.clone(),
+            by_part: true,
+        },
+    })
+}
+
+/// `it` moved down by `down` where a row opens a page ([`at_page_top`]); what starts at the row's top still does.
+/// `areas` are the cells' areas, which a background picture covers, laid out again from `pictures`.
+fn opened(it: &Placed, down: f32, areas: &[Rect], pictures: &[CellBackground]) -> Placed {
+    if let Placed::Clip { rect, spin, items } = it
+        && areas.contains(rect)
+    {
+        let to = Rect::new(rect.x, rect.y, rect.w, rect.h + down);
+        let picture = CellBackground::of(pictures, rect, false).map(|b| &b.picture);
+        return Placed::Clip { rect: to, spin: *spin, items: regrown(items, *rect, to, picture) };
+    }
+    let mut it = it.clone();
+    it.translate(0.0, down);
+    match &mut it {
+        Placed::Rule { y0, y1, .. } if (*y0 - *y1).abs() > 0.01 => {
+            let start = if *y0 < *y1 { y0 } else { y1 };
+            if *start <= down + 0.01 {
+                *start = 0.0;
+            }
+        }
+        Placed::Fill { rect, .. } | Placed::Cell { rect, .. } if rect.y <= down + 0.01 => {
+            rect.h += rect.y;
+            rect.y = 0.0;
+        }
+        _ => {}
+    }
+    it
+}
+
+/// The pictures of a cell's background clipped to `from`, for the cell's part `to` where its row opens a page (the
+/// clip grown at its bottom by the border opening the page). As LibreOffice Writer draws a cell split over pages, each
+/// part has the whole background on its own: laid out over `to` from the cell's `picture` (stretched, tiled or once,
+/// as it says), so a picture that isn't tiled stays one picture. Without `picture` a clip that doesn't grow keeps
+/// them as they are, a stretched picture covers `to`, and tiles keep their grid and gain the rows that cover the rest,
+/// or stretch over it past the tiles drawn at most.
+fn regrown(items: &[Placed], from: Rect, to: Rect, picture: Option<&wordcraft_doc::props::CellPicture>) -> Vec<Placed> {
+    if let Some(picture) = picture
+        && let Some(Placed::Image { story, path, .. }) = items.iter().find(|it| matches!(it, Placed::Image { .. }))
+    {
+        return cell_picture(picture, to, *story, &path.0);
+    }
+    if (to.h - from.h).abs() < 0.01 {
+        return items.to_vec();
+    }
+    if let [Placed::Image { rect, .. }] = items
+        && *rect == from
+    {
+        let mut image = items[0].clone();
+        if let Placed::Image { rect, .. } = &mut image {
+            *rect = to;
+        }
+        return vec![image];
+    }
+    let mut out = items.to_vec();
+    let Some((last, step)) = items
+        .iter()
+        .filter_map(|it| if let Placed::Image { rect, .. } = it { Some((rect.y, rect.h)) } else { None })
+        .reduce(|a, b| if b.0 > a.0 { b } else { a })
+    else {
+        return out;
+    };
+    if step.is_nan() || step <= 0.1 {
+        return out;
+    }
+    let row: Vec<&Placed> = items.iter().filter(|it| matches!(it, Placed::Image { rect, .. } if (rect.y - last).abs() < 0.01)).collect();
+    let more = ((to.bottom() - last - step) / step).ceil().max(0.0);
+    let tiles = more * row.len() as f32 + out.len() as f32;
+    if tiles.is_nan() || tiles > MAX_TILES as f32 {
+        // As `cell_picture` does with more tiles than it draws: one picture stretched over the cell.
+        let mut image = row.first().map(|it| (*it).clone()).into_iter().collect::<Vec<_>>();
+        if let Some(Placed::Image { rect, .. }) = image.first_mut() {
+            *rect = to;
+        }
+        return image;
+    }
+    let mut y = last + step;
+    while y < to.bottom() - 0.01 {
+        for it in &row {
+            let mut it = (*it).clone();
+            it.translate(0.0, y - last);
+            out.push(it);
+        }
+        y += step;
+    }
+    out
 }
 
 /// A cell of a [`RowLayout`].
@@ -564,6 +879,28 @@ impl<'a> CellBorders<'a> {
     }
 }
 
+/// What replaces the top and bottom borders of cell `ci` of row `ri` where a page ends above and below it: the table's
+/// outer ones, unless the cell or its style part `parts` has its own (even none). Measured in Word for Windows.
+fn page_break_borders(
+    t: &Table,
+    ri: usize,
+    ci: usize,
+    (g, span, ncols): (usize, usize, usize),
+    parts: Option<&[(TablePart, Borders)]>,
+    tb: Borders,
+) -> (Option<Option<Border>>, Option<Option<Border>>) {
+    let Some(row) = t.rows.get(ri) else { return (None, None) };
+    let nrows = t.rows.len();
+    let cb = row.cells.get(ci).and_then(|c| c.props.borders).unwrap_or_default();
+    let row_borders = row.props.exceptions.as_ref().and_then(|e| e.borders).unwrap_or_default();
+    let edges = (g == row.first_grid(), g + span >= ncols.saturating_sub(row.grid_after()));
+    let rb = parts.map(|p| region_borders(p, (ri, nrows), edges)).unwrap_or_default();
+    (
+        (ri > 0 && cb.top.is_none() && rb.top.is_none()).then(|| row_borders.top.or(tb.top)),
+        (ri + 1 < nrows && cb.bottom.is_none() && rb.bottom.is_none()).then(|| row_borders.bottom.or(tb.bottom)),
+    )
+}
+
 /// [`cell_borders`] for cell `ci` of row `ri`, which starts at grid column `g` and is `span`
 /// columns wide in a table of `ncols`, given its style `parts` and the table borders `tb`.
 fn resolved_cell_borders(
@@ -618,6 +955,8 @@ struct CellBox {
     valign: VAlign,
     fill: Option<Rgb>,
     borders: Borders,
+    /// The borders that replace its top and bottom ones where a page ends ([`PageEdge`]), and the room kept for the top.
+    page: (Option<Option<Border>>, Option<Option<Border>>, f32),
     vmerge: VMerge,
     margins: [f32; 4],
     g: usize,
@@ -1033,6 +1372,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             cpath.push(ci as u32);
             let parts = look.map(|l| l.borders.as_slice());
             let mut borders = resolved_cell_borders(t, ri, ci, (g, span, ncols), parts, tborders);
+            let at_page = page_break_borders(t, ri, ci, (g, span, ncols), parts, tborders);
             // The logical start (left) and end (right) borders, drawn mirrored in an RTL table.
             if rtl {
                 std::mem::swap(&mut borders.left, &mut borders.right);
@@ -1155,6 +1495,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 valign: cell.props.valign.or_else(|| look.and_then(|l| l.v_align)).unwrap_or_default(),
                 fill,
                 borders,
+                page: (at_page.0, at_page.1, band_t),
                 vmerge: cell.props.vmerge,
                 margins,
                 g,
@@ -1378,13 +1719,9 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             }
             // Its background picture, over the shading and under the text, cut off at its edges.
             if c.vmerge != VMerge::Continue {
-                push_cell_picture(
-                    &mut items,
-                    t.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref()),
-                    rect,
-                    story,
-                    path,
-                );
+                let picture = t.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref());
+                push_cell_picture(&mut items, picture, rect, story, path);
+                CellBackground::record(&mut merge.pictures, (c.x, c.w), false, picture.filter(|_| record_merges));
             }
             // Frames text doesn't wrap around, behind it (#1871) or in front of it (#6939), count
             // towards vertical alignment even without inline content: Word centres down to their
@@ -1465,6 +1802,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             border_bounds.0 = border_bounds.0.min(x0 - border_outset(b.left)).min(hx0 - cap);
             border_bounds.1 = border_bounds.1.max(x1 + border_outset(b.right)).max(hx1 + cap);
             let top_vis = c.vmerge != VMerge::Continue;
+            let (page_top, page_bottom, band) = c.page;
             if top_vis && let Some(e) = top {
                 items.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
             }
@@ -1481,7 +1819,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             }
             if !last_of_merge {
                 merge.spans.push((c.x, c.w));
-                if let Some(e) = bottom {
+                if let Some(e) = page_bottom.unwrap_or(b.bottom).filter(Border::is_visible) {
                     merge.end.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
                 }
             } else {
@@ -1499,10 +1837,21 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     merge.top.push(Placed::Fill { rect: cont_rect, color: *color });
                 }
                 push_cell_picture(&mut merge.top, merge_picture.get(&c.g).copied(), cont_rect, story, path);
+                CellBackground::record(&mut merge.pictures, (c.x, c.w), true, merge_picture.get(&c.g).copied());
+                // Under a repeated header row too; at the top of a page `at_page_top` puts the table's in its place.
                 if let Some(e) = top {
                     merge.top.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
                 }
             }
+            merge.page.push(PageEdge {
+                x0: hx0,
+                x1: hx1,
+                top: page_top,
+                bottom: page_bottom.filter(|_| last_of_merge),
+                own: (top, bottom.filter(|_| last_of_merge)),
+                in_merge: !top_vis,
+                band,
+            });
             if let Some(e) = b.left.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0, y0, x1: x0, y1, border: e });
             }
@@ -1566,6 +1915,18 @@ pub fn split_row_keeping_cells(row: &RowLayout, cut: f32) -> Option<(RowLayout, 
     split_row_with(row, cut, true)
 }
 
+/// The indices in `row`'s items of its cells' background pictures: a clip over a cell's area among the cell's own
+/// items, outside its content ([`CellPart::content`]).
+fn background_clips(row: &RowLayout) -> Vec<usize> {
+    let areas: Vec<Rect> =
+        row.items.iter().filter_map(|it| if let Placed::Cell { rect, covered: false, .. } = it { Some(*rect) } else { None }).collect();
+    row.cells
+        .iter()
+        .flat_map(|c| c.items.clone().filter(|i| !c.content.contains(i)))
+        .filter(|&i| matches!(row.items.get(i), Some(Placed::Clip { rect, .. }) if areas.contains(rect)))
+        .collect()
+}
+
 fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLayout, RowLayout)> {
     // Also rejects a NaN cut.
     if !(cut > 0.0 && cut < row.height) {
@@ -1573,11 +1934,10 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     }
     let limit = cut - row.bottom.clamp(0.0, cut);
     let fits = |bottom: f32| bottom <= limit + 0.01;
-    // A cell's background picture (a clip as big as the cell's area): split with the area like
-    // shading, not moved on like a picture in the text.
-    let areas: Vec<Rect> =
-        row.items.iter().filter_map(|it| if let Placed::Cell { rect, covered: false, .. } = it { Some(*rect) } else { None }).collect();
-    let background = |it: &Placed| matches!(it, Placed::Clip { rect, .. } if areas.contains(rect));
+    // A cell's background picture, by its index in the row's items: split with the area like shading, not moved on
+    // like a picture in the text. A clip in the cell's content as big as its area is a drawing canvas.
+    let backgrounds = background_clips(row);
+    let background = |index: usize| backgrounds.contains(&index);
     // Each cell's items: every item of a row is in one of its cells.
     let (mut cells, mut ends, realign) = cells_from_top(row, limit);
     // A nested table's cell is deeper than the row's own.
@@ -1587,8 +1947,8 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     // The top of a cell's text on this page decides which paragraph starts the cell's part of the
     // page. Only text in the flow counts: a floating picture or shape anchored in the cell can sit
     // above it without the text being any less the first.
-    let content_top = |it: &Placed| -> Option<f32> {
-        if background(it) {
+    let content_top = |(index, it): (usize, &Placed)| -> Option<f32> {
+        if background(index) {
             return None;
         }
         if let Some((_, _, _, y)) = text_lines(it) {
@@ -1599,14 +1959,15 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     let splits: Vec<Vec<usize>> = cells
         .iter()
         .zip(&ends)
-        .map(|(items, end)| {
+        .zip(&row.cells)
+        .map(|((items, end), c)| {
             // Where the cell's text ends: the paragraph ending lowest is the cell's last.
             let lowest =
                 items.iter().filter_map(|it| text_lines(it).and_then(|(p, l0, l1, y)| crate::item_bottom(y, p, l0, l1))).fold(f32::MIN, f32::max);
             // The top of what the cell holds on this page: a paragraph there starts the cell's
             // part of the page, so a row that doesn't start below other content has nowhere to
             // move it to (see `line_split`).
-            let cell_top = items.iter().filter_map(&content_top).fold(f32::MAX, f32::min);
+            let cell_top = (c.items.start..).zip(items.iter()).filter_map(&content_top).fold(f32::MAX, f32::min);
             items
                 .iter()
                 .map(|it| {
@@ -1642,9 +2003,11 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     // moves on starts above the cut but runs below it (its space after aside).
     let mut kept_cells = vec![false; cells.len()];
     let mut cut_through = vec![false; cells.len()];
-    for ((((items, splits), m), kept), through) in cells.iter().zip(&splits).zip(&mut moved).zip(&mut kept_cells).zip(&mut cut_through) {
-        for (it, &split) in items.iter().zip(splits) {
-            if background(it) {
+    for (((((items, splits), m), kept), through), c) in
+        cells.iter().zip(&splits).zip(&mut moved).zip(&mut kept_cells).zip(&mut cut_through).zip(&row.cells)
+    {
+        for (index, (it, &split)) in (c.items.start..).zip(items.iter().zip(splits)) {
+            if background(index) {
                 continue;
             }
             let mut runs_over = |top: f32, bottom: f32| *through |= top < limit - 0.01 && bottom > limit + 0.01;
@@ -1724,17 +2087,22 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
         for (index, (it, &split)) in (c.items.start..).zip(items.iter().zip(splits)) {
             record_split_content_boundary(&c.content, &mut content, index, b.len());
             // A background picture: the part above the cut stays, and the continuation's area
-            // shows the rest of it, from the cut down.
+            // shows the rest of it, from the cut down. Where the row lays its pictures out by part,
+            // each part has the cell's picture laid out over it again.
             if let Placed::Clip { rect, spin, items: pictures } = it
-                && background(it)
+                && background(index)
             {
                 let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
-                a.extend(above.map(|rect| Placed::Clip { rect, spin: *spin, items: pictures.clone() }));
+                let in_part = |r: Rect| picture_in_part(row, rect, pictures, r);
+                a.extend(above.map(|r| Placed::Clip { rect: r, spin: *spin, items: in_part(r).unwrap_or_else(|| pictures.clone()) }));
                 b.extend(below.map(|r| {
-                    let mut pictures = pictures.clone();
-                    for p in &mut pictures {
-                        p.translate(0.0, r.y - rect.y.max(cut));
-                    }
+                    let pictures = in_part(r).unwrap_or_else(|| {
+                        let mut pictures = pictures.clone();
+                        for p in &mut pictures {
+                            p.translate(0.0, r.y - rect.y.max(cut));
+                        }
+                        pictures
+                    });
                     Placed::Clip { rect: r, spin: *spin, items: pictures }
                 }));
                 continue;
@@ -1849,6 +2217,9 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 end: at_y(&row.merge.end, cut),
                 spans: [row.merge.spans.as_slice(), &row.merge.ends].concat(),
                 ends: Vec::new(),
+                page: row.merge.page.clone(),
+                pictures: row.merge.pictures.clone(),
+                by_part: row.merge.by_part,
             },
         },
         RowLayout {
@@ -1862,9 +2233,26 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 end: at_y(&row.merge.end, height),
                 spans: row.merge.spans.clone(),
                 ends: row.merge.ends.clone(),
+                page: row.merge.page.clone(),
+                pictures: row.merge.pictures.clone(),
+                by_part: row.merge.by_part,
             },
         },
     ))
+}
+
+/// The background picture of the cell whose clip `from` holds `images`, laid out again over `to`, the clip's part
+/// where the row is split: as LibreOffice Writer draws a cell split over pages, each part has the whole background
+/// on its own (stretched over the part, tiled from its top, or once where its alignment puts it in the part).
+/// `None` where `row` doesn't lay its pictures out by part ([`MergeEdges::by_part`]) or the cell has no picture
+/// recorded: the part shows its piece of the picture as laid out.
+fn picture_in_part(row: &RowLayout, from: &Rect, images: &[Placed], to: Rect) -> Option<Vec<Placed>> {
+    if !row.merge.by_part {
+        return None;
+    }
+    let background = CellBackground::of(&row.merge.pictures, from, false)?;
+    let (story, path) = images.iter().find_map(|p| if let Placed::Image { story, path, .. } = p { Some((*story, &path.0)) } else { None })?;
+    Some(cell_picture(&background.picture, to, story, path))
 }
 
 /// Horizontal rules of a merge's edge moved to `y`.
