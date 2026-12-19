@@ -69,6 +69,32 @@ fn existing_native_json_without_byte_stores_still_opens() {
     assert_eq!(doc.plain_text(wordcraft_doc::StoryRef::Body), "Old native document");
 }
 
+#[test]
+fn native_json_preserves_bindings_and_reads_controls_without_them() {
+    use wordcraft_doc::control::{ContentControl, ControlKind, DataBinding, DataBindingSource};
+    use wordcraft_doc::{Pos, StoryRef};
+
+    let mut doc = Document::from_text("Mapped");
+    let control = ContentControl::new(ControlKind::Text { multi_line: false });
+    doc.insert_object(&Pos::body(0, "Mapped".len()), InlineObject::ControlEnd, &Default::default()).unwrap();
+    doc.insert_object(&Pos::body(0, 0), InlineObject::ControlStart { control: Box::new(control) }, &Default::default()).unwrap();
+    let old = wordcraft_engine::io::save_bytes("old.json", &doc).unwrap();
+    assert!(!String::from_utf8_lossy(&old).contains("dataBinding"), "the old control shape is unchanged");
+    assert_eq!(wordcraft_engine::io::open_bytes("old.json", &old).unwrap(), doc);
+
+    let c = doc.control_mut(&Pos::body(0, 0)).unwrap();
+    c.data_binding =
+        Some(DataBinding { xpath: "/root/item".into(), store_item_id: "{00000000-0000-0000-0000-000000000001}".into(), ..Default::default() });
+    c.data_binding_source = Some(DataBindingSource {
+        xml: r#"<w:dataBinding w:xpath="/root/item" w:storeItemID="{00000000-0000-0000-0000-000000000001}"/>"#.into(),
+        index: 0,
+    });
+    let bytes = wordcraft_engine::io::save_bytes("recovery.json", &doc).unwrap();
+    let restored = wordcraft_engine::io::open_bytes("recovery.json", &bytes).unwrap();
+    assert_eq!(restored, doc);
+    assert_eq!(restored.control_ranges(StoryRef::Body).len(), 1);
+}
+
 /// Picture and part bytes are one base64 string each in native JSON (`.json` files and recovery
 /// copies, #586). An array of numbers took about 3.6 times their size, and over ten times in a
 /// pretty-printed `.json` file.

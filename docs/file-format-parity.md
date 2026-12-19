@@ -2,6 +2,8 @@
 
 > **Last updated:** 2026-12-15 · DOCX preserves the surviving paragraph mark's formatting change after a tracked join (#10893).
 
+> **2026-12-19 content control update:** XML mapping attributes are modelled and exposed read-only in Properties (#11284, part 1).
+
 > **2026-12-06 tracked changes update:** WordCraft JSON documents retain the author of tracked cell merges in earlier formatting when their tables are pasted into another document (#9867).
 
 > **2026-11-08:** `wordcraft-cli convert --strict` refuses a PDF or PNG that would draw an empty box for a character or leave out a picture, including those a DOCX names outside the file or not at all (#6005); never fetched.
@@ -218,6 +220,9 @@ The [public OOXML reference](https://learn.microsoft.com/en-us/dotnet/api/docume
 describes omission as leaving paragraph defaults application-defined. Real-world corpus
 coverage and WordCraft layout matching remain separate gaps.
 ## Custom XML store preservation
+
+> 2026-12-19 · WordCraft models the three attributes of ordinary `w:dataBinding` as a typed content-control mapping (#11284, part 1). Properties and `developer.control` expose the mapping, and the interim DOCX bridge retains its source markup and property order. XPath evaluation, refreshing cached content and store write-back await the shared reader and writer.
+
 A reduced original bound-control DOCX loses its backing data, item properties and relationship
 on main, both without editing and after unrelated edits. Main's content-control support (#381)
 preserves control metadata, including binding attributes, while this custom XML path keeps the
@@ -355,6 +360,8 @@ cover this part of #3614. PDF layout, saved content and format-readiness estimat
 Headless MCP initializes the session region through the CLI's existing locale resolver. Blank documents and plain-text, Markdown and HTML imports use its A4 or Letter paper; files with explicit geometry keep it. Native and DOCX saves and fresh reopens retain the chosen page size. RTF and ODT fallback geometry and default language behavior are unchanged.
 
 ## Revision history
+
+> 2026-12-19 · Typed ordinary content-control bindings survive editing and save/reopen, including nested and table controls (#11284, part 1). Store synchronization remains open.
 
 > 2026-12-15 · Accepting a deleted break or rejecting an inserted break keeps the following mark's current formatting, prior formatting and author through DOCX save and reopen. When both marks carry changes, the removed mark's change goes with it (#10893).
 

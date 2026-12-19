@@ -59,7 +59,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("developer.properties", "Properties", LOC, properties).params(
             r#"{"control"?: tag or title, "title"?: string, "tag"?: string, "lockDelete"?: bool, "lockEdit"?: bool, "temporary"?: bool, "multiLine"?: bool, "placeholder"?: string, "items"?: [string | {"display", "value"}], "format"?: "M/d/yyyy", "checkedSymbol"?: char, "uncheckedSymbol"?: char}"#,
         ),
-        CommandSpec::new("developer.control", "Content Control at Selection", LOC, info).params(r#"{"control"?: tag or title, "at"?: pos}"#).pure(),
+        CommandSpec::new("developer.control", "Content Control at Selection", LOC, info)
+            .params(r#"{"control"?: tag or title, "at"?: pos} — includes dataBinding with xpath, storeItemId and prefixMappings when XML-bound"#)
+            .pure(),
         CommandSpec::new("developer.toggleCheckBox", "Toggle Check Box", LOC, toggle_check_box).params(r#"{"control"?: tag or title, "at"?: pos, "value"?: bool}"#),
         CommandSpec::new("developer.chooseItem", "Choose List Item", LOC, choose_item)
             .params(r#"{"control"?: tag or title, "at"?: pos, "index"?: number, "value"?: string, "text"?: string}"#),
@@ -566,6 +568,13 @@ pub fn describe(s: &Session, r: &ControlRange) -> Value {
         "start": super::pos_json(&r.start),
         "end": super::pos_json(&r.end),
     });
+    if let Some(binding) = &c.data_binding {
+        out["dataBinding"] = json!({
+            "xpath": binding.xpath,
+            "storeItemId": binding.store_item_id,
+            "prefixMappings": binding.prefix_mappings,
+        });
+    }
     match &c.kind {
         ControlKind::Text { multi_line } => out["multiLine"] = json!(multi_line),
         ControlKind::CheckBox { checked, checked_char, unchecked_char, .. } => {
@@ -855,7 +864,7 @@ mod editing_tests {
 
     use serde_json::json;
     use wordcraft_doc::StoryRef;
-    use wordcraft_doc::control::ControlKind;
+    use wordcraft_doc::control::{ContentControl, ControlKind};
 
     use crate::Session;
 
@@ -867,6 +876,115 @@ mod editing_tests {
     }
     fn info(s: &mut Session) -> serde_json::Value {
         run(s, "developer.control", json!({}))
+    }
+
+    fn sample_binding() -> wordcraft_doc::control::DataBinding {
+        wordcraft_doc::control::DataBinding {
+            xpath: "/a:root/a:value".into(),
+            store_item_id: "{00000000-0000-0000-0000-000000000001}".into(),
+            prefix_mappings: "xmlns:a='urn:fixture'".into(),
+        }
+    }
+
+    fn bound_document(text: &str) -> wordcraft_doc::Document {
+        let mut doc = wordcraft_doc::Document::from_text(text);
+        let mut control = ContentControl::new(ControlKind::Text { multi_line: false });
+        control.tag = "mapped".into();
+        control.id = Some(42);
+        control.data_binding = Some(sample_binding());
+        doc.insert_object(&wordcraft_doc::Pos::body(0, "Mapped".len()), wordcraft_doc::InlineObject::ControlEnd, &Default::default()).unwrap();
+        doc.insert_object(
+            &wordcraft_doc::Pos::body(0, 0),
+            wordcraft_doc::InlineObject::ControlStart { control: Box::new(control) },
+            &Default::default(),
+        )
+        .unwrap();
+        doc
+    }
+
+    fn assert_bindings(s: &Session, count: usize) {
+        let ranges = s.doc.control_ranges(StoryRef::Body);
+        assert_eq!(ranges.len(), count);
+        for range in ranges {
+            assert_eq!(range.control.data_binding, Some(sample_binding()));
+            assert_eq!(s.doc.control_text(&range), "Mapped");
+        }
+    }
+
+    #[test]
+    fn data_binding_survives_property_edits_undo_and_redo() {
+        let mut s = Session::new(bound_document("Mapped"));
+        let describe = |s: &mut Session| run(s, "developer.control", json!({"control": "mapped"}));
+        assert_eq!(describe(&mut s)["dataBinding"], json!(sample_binding()));
+        run(&mut s, "developer.properties", json!({"control": "mapped", "title": "New title"}));
+        assert_eq!(describe(&mut s)["title"], "New title");
+        assert_bindings(&s, 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(describe(&mut s)["title"], "");
+        assert_bindings(&s, 1);
+        run(&mut s, "edit.redo", json!({}));
+        assert_bindings(&s, 1);
+        run(&mut s, "developer.removeControl", json!({"control": "mapped"}));
+        assert!(s.doc.control_ranges(StoryRef::Body).is_empty());
+        assert_eq!(text(&s), "Mapped");
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "developer.plainText", json!({"tag": "unbound"}));
+        assert!(run(&mut s, "developer.control", json!({"control": "unbound"})).get("dataBinding").is_none());
+    }
+
+    #[test]
+    fn data_binding_survives_same_document_copy_and_paste() {
+        let mut s = Session::new(bound_document("Mapped\nOther"));
+        run(&mut s, "select.all", json!({"whole": true}));
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.paste", json!({}));
+        assert_bindings(&s, 2);
+        run(&mut s, "edit.undo", json!({}));
+        assert_bindings(&s, 1);
+        run(&mut s, "edit.redo", json!({}));
+        assert_bindings(&s, 2);
+    }
+
+    #[test]
+    fn data_binding_survives_cross_document_paste() {
+        let mut s = Session::new(bound_document("Mapped\nOther"));
+        run(&mut s, "select.all", json!({"whole": true}));
+        run(&mut s, "edit.copy", json!({}));
+        let document = s.document_id();
+        run(&mut s, "file.new", json!({}));
+        assert_ne!(s.document_id(), document);
+        run(&mut s, "edit.paste", json!({}));
+        assert_bindings(&s, 1);
+    }
+
+    #[test]
+    fn data_binding_survives_convert_text_to_table() {
+        let mut s = Session::new(bound_document("Mapped\tOther"));
+        run(&mut s, "select.all", json!({"whole": true}));
+        run(&mut s, "table.fromText", json!({}));
+        assert_bindings(&s, 1);
+        let range = s.doc.control_ranges(StoryRef::Body).pop().unwrap();
+        assert!(range.start.path.cell().is_some(), "the control is in the new table");
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn data_binding_survives_compare_with_an_edit_elsewhere() {
+        let original = bound_document("Mapped\nOther");
+        let doc = crate::io::open_bytes("original.docx", &crate::io::save_bytes("original.docx", &original).unwrap()).unwrap();
+        let mut revised = doc.clone();
+        revised.insert_text(&wordcraft_doc::Pos::body(1, "Other".len()), " words", &Default::default()).unwrap();
+        let path = std::env::temp_dir().join(format!("wc-bound-compare-{}.docx", std::process::id()));
+        crate::io::save_path(&path, &revised).unwrap();
+        let mut s = Session::new(doc);
+        let result = s.run("review.compare", &json!({"path": path.to_string_lossy()}));
+        std::fs::remove_file(path).unwrap();
+        result.unwrap();
+        assert_bindings(&s, 1);
+        run(&mut s, "review.acceptAll", json!({}));
+        assert_bindings(&s, 1);
+        assert_eq!(text(&s), "Mapped\nOther words");
     }
 
     /// A form from German Word names its placeholder style `Platzhaltertext` ("Placeholder Text"),
