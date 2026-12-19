@@ -14,6 +14,7 @@ const MIN_LINE_WIDTH: f32 = 1.0;
 struct Breaker<'e> {
     /// Justified syllable gaps, indexed by the cluster before the gap. Empty for other text.
     aksara_gaps: Vec<bool>,
+    has_thai: bool,
     level: Option<&'e Level>,
     rp: wordcraft_doc::resolve::ResolvedPara,
     /// The space before the paragraph that the flow laid out above it, which a Top-and-Bottom
@@ -105,6 +106,7 @@ struct Scan {
     leaders: Vec<(usize, TabLeader)>,
     /// Cluster index after which we may break.
     last_break: Option<usize>,
+    last_emergency_break: Option<usize>,
     /// The last non-hyphen break and the x after it.
     last_plain: Option<(usize, f32)>,
     /// Where the spaces before the current word start.
@@ -192,11 +194,11 @@ fn mirrored_exclusions(exclusions: &[Exclusion], width: f32) -> Vec<Exclusion> {
 
 /// Break a paragraph into lines, measure each line, apply the paragraph's alignment and place
 /// the list label. Fills `pl.lines`, `pl.height` and the label's position.
-pub(super) fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Option<&Level>, text: &str) {
+pub(super) fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Option<&Level>, text: &str, has_thai: bool) {
     let width = env.width.max(MIN_LINE_WIDTH);
     let mirrored = pl.rp.bidi.then(|| mirrored_exclusions(env.exclusions, width));
     let exclusions = mirrored.as_deref().unwrap_or(env.exclusions);
-    let mut bk = Breaker::new(pl, (env, exclusions), mark_style, level, text);
+    let mut bk = Breaker::new(pl, (env, exclusions), mark_style, level, text, has_thai);
     loop {
         let mut sc = bk.begin_line(pl);
         sc.scan(&mut bk, pl);
@@ -221,6 +223,7 @@ impl<'e> Breaker<'e> {
         mark_style: u32,
         level: Option<&'e Level>,
         text: &str,
+        has_thai: bool,
     ) -> Self {
         let rp = pl.rp.clone();
         let width = env.width.max(MIN_LINE_WIDTH);
@@ -233,6 +236,7 @@ impl<'e> Breaker<'e> {
             .max(1.0);
         Breaker {
             aksara_gaps: mark_aksara_gaps(pl, text),
+            has_thai,
             level,
             mark_style,
             exclusions,
@@ -396,6 +400,7 @@ impl<'e> Breaker<'e> {
             xs: Vec::new(),
             leaders: Vec::new(),
             last_break: None,
+            last_emergency_break: None,
             last_plain: None,
             word_from: left,
             space_from: left,
@@ -1231,8 +1236,7 @@ impl Scan {
             || self.x + advance - pl.auto_space_after(j) - line_end_kern(pl, j) <= self.right_edge + shrink + 0.01
             || c.kind == ClKind::Space
             || c.kind == ClKind::Marker;
-        if !fits && pl.is_edit_boundary(c.start) && (c0..j).any(|k| pl.clusters.get(k).is_some_and(takes_room)) {
-            self.wrap(bk, pl);
+        if !fits && pl.is_edit_boundary(c.start) && (c0..j).any(|k| pl.clusters.get(k).is_some_and(takes_room)) && self.wrap(bk, pl) {
             return true;
         }
         self.xs.push(self.x);
@@ -1241,6 +1245,9 @@ impl Scan {
             self.space_from = self.x;
         }
         self.x += c.adv;
+        if c.emergency_break_after && !pl.clusters.get(j + 1).is_some_and(|next| next.kind == ClKind::Text && next.g1 <= next.g0) {
+            self.last_emergency_break = Some(j);
+        }
         if c.kind == ClKind::Space {
             self.space_w += c.adv;
             self.space_n = self.space_n.saturating_add(1);
@@ -1336,7 +1343,7 @@ impl Scan {
     }
 
     /// The cluster at `j` doesn't fit: wrap, backing up to the last break opportunity on the line.
-    fn wrap(&mut self, bk: &mut Breaker, pl: &ParaLayout) {
+    fn wrap(&mut self, bk: &mut Breaker, pl: &ParaLayout) -> bool {
         let c0 = self.c0;
         self.end = LineEnd::Wrap;
         // Hyphenate only when the plain break leaves more than the hyphenation zone empty.
@@ -1355,8 +1362,9 @@ impl Scan {
             // Recompute x for the kept clusters.
             self.x = self.xs.last().copied().unwrap_or(self.line_start_x) + pl.clusters.get(b).map(|c| c.adv).unwrap_or(0.0);
         } else {
-            self.break_long_word(bk, pl);
+            return self.break_long_word(bk, pl);
         }
+        true
     }
 
     /// The text after a tab doesn't fit: like Word, the tab goes to the next line with its text
@@ -1396,10 +1404,30 @@ impl Scan {
     /// No opportunity to break: break here (a long word), unless the span is beside a floating
     /// object and the word fits the full line; then it tries the row's next span, or the next row.
     /// The word runs to the next break that isn't a hyphenation point.
-    fn break_long_word(&mut self, bk: &Breaker, pl: &ParaLayout) {
+    fn break_long_word(&mut self, bk: &Breaker, pl: &ParaLayout) -> bool {
         let (c0, j) = (self.c0, self.j);
         let full = bk.base_right - self.row_lo;
         self.skip = self.narrowed && bk.skipped < 50 && bk.widths.get(c0).is_some_and(|w| *w <= full + 0.01);
+        if self.skip {
+            return true;
+        }
+        if bk.has_thai {
+            if let Some(b) = self.last_emergency_break.filter(|b| *b >= c0) {
+                self.xs.truncate(b + 1 - c0);
+                self.j = b + 1;
+                self.x = self.xs.last().copied().unwrap_or(self.line_start_x) + pl.clusters.get(b).map(|c| c.adv).unwrap_or(0.0);
+                // Clusters that start inside the grapheme before the break (a hidden combining
+                // mark, say) stay on this line, so the next one starts at an edit boundary.
+                while self.j < j && pl.clusters.get(self.j).is_some_and(|c| !pl.is_edit_boundary(c.start)) {
+                    self.xs.push(self.x);
+                    self.x += pl.clusters.get(self.j).map(|c| c.adv).unwrap_or(0.0);
+                    self.j += 1;
+                }
+                return true;
+            }
+            self.end = LineEnd::Para;
+            return false;
+        }
         // Never split a ligature's letters or a grapheme's drawing segments across
         // lines: back up to their first segment (unless it starts the line).
         let glyphless = |k: usize| pl.clusters.get(k).is_some_and(|c| c.kind == ClKind::Text && c.g1 <= c.g0);
@@ -1419,6 +1447,7 @@ impl Scan {
             self.x = bx;
             self.j = b;
         }
+        true
     }
 }
 
