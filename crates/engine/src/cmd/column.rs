@@ -122,8 +122,8 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         s.column_mode = false;
     }
     // Placing the caret ends a block even where its corners are (a selected empty cell's are
-    // the same place).
-    if matches!(id, "caret.set" | "select.collapse") {
+    // the same place); extending with `caret.set` keeps it until `extend_selection` reads `cell_range`.
+    if (id == "caret.set" && p::bool(v, "extend") != Some(true)) || id == "select.collapse" {
         s.column = None;
     }
     if s.column_mode && id.starts_with("caret.") && id != "caret.set" {
@@ -147,6 +147,7 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
     if id.starts_with("caret.") && p::bool(v, "extend") == Some(true) {
         let shown = s.sel.clone();
         let cells = s.cell_range().cloned();
+        let explicit_cells = s.widened.is_none().then(|| cells.clone()).flatten();
         s.sel = s.sel_ends().clone();
         let ends = s.sel.clone();
         if let Err(e) = run(s, v) {
@@ -154,6 +155,14 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             return Err(e);
         }
         let to = s.sel.focus.clone();
+        if let Some(cr) = &explicit_cells
+            && to.story == cr.story
+            && to.path < cr.table
+            && cr.rows.1 > cr.rows.0
+            && let Some((_, end)) = super::table::row_ends(&s.doc, cr.story, &cr.table, cr.rows.1)
+        {
+            s.sel.anchor = end;
+        }
         // Shift+Right out of a cell takes the cell alone first.
         if !(matches!(id, "caret.right" | "caret.left") && super::table::select_cell_first(s, &ends, &to, cells.as_ref())) {
             super::table::extend_selection(s, to);

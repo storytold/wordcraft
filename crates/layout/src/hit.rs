@@ -421,13 +421,23 @@ fn nearest_turned(page: &Page, story: StoryRef, x: f32, y: f32, skip: &dyn Fn(&P
     Some(Pos { story, path: path.clone(), off: para.off_at_x(li, u) })
 }
 
+/// Whether `path` sits inside a floating table recorded on `page`.
+fn in_float_table(page: &Page, path: &Path) -> bool {
+    page.float_tables.iter().any(|t| path.0.len() > t.0.len() && path.0.starts_with(&t.0))
+}
+
+/// The line in `lines` whose band is nearest height `y` (the leftmost on a tie, so in columns the
+/// first column wins).
+fn nearest_in_lines<'a>(lines: impl IntoIterator<Item = LineHit<'a>>, y: f32) -> Option<LineHit<'a>> {
+    lines
+        .into_iter()
+        .min_by(|a, b| band_dist(y, a.top, a.bottom - a.top).total_cmp(&band_dist(y, b.top, b.bottom - b.top)).then(a.left.total_cmp(&b.left)))
+}
+
 /// The body line on `page` whose band is nearest height `y` (the leftmost on a tie, so in
 /// columns the first column wins); only top-level paragraphs' lines when `top_only`.
 fn nearest_line_at<'a>(page: &'a Page, y: f32, top_only: bool) -> Option<LineHit<'a>> {
-    page_lines(page, StoryRef::Body)
-        .into_iter()
-        .filter(|l| !top_only || l.path.0.len() <= 1)
-        .min_by(|a, b| band_dist(y, a.top, a.bottom - a.top).total_cmp(&band_dist(y, b.top, b.bottom - b.top)).then(a.left.total_cmp(&b.left)))
+    nearest_in_lines(page_lines(page, StoryRef::Body).into_iter().filter(|l| !top_only || l.path.0.len() <= 1), y)
 }
 
 /// Each floating body table on `page` with the area its cells cover there.
@@ -955,14 +965,16 @@ impl DocLayout {
         Some(Pos { story: StoryRef::Body, path: l.path.clone(), off: line.start })
     }
 
-    /// The start of the top-level body line nearest height `y` on `page` (dragging in the
-    /// selection bar extends line by line, wherever the pointer is across).
+    /// The start of the in-flow body line nearest height `y` on `page` (top-level paragraphs and
+    /// in-flow table cells, skipping floating tables when in-flow text exists so dragging in the
+    /// selection bar can extend into and across tables).
     pub fn body_line_at(&self, page: usize, y: f32) -> Option<Pos> {
         let p = self.pages.get(page)?;
         if !y.is_finite() {
             return None;
         }
-        let l = nearest_line_at(p, y, true)?;
+        let l = nearest_in_lines(page_lines(p, StoryRef::Body).into_iter().filter(|l| !in_float_table(p, l.path)), y)
+            .or_else(|| nearest_line_at(p, y, false))?;
         Some(Pos { story: StoryRef::Body, path: l.path.clone(), off: l.para.lines.get(l.li)?.start })
     }
 
