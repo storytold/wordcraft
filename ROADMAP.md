@@ -424,6 +424,8 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 - 2026-10-29: Increase/Decrease Font Size and the one-point shortcuts change each selected run from its own resolved size, retaining mixed-size formatting, inherited styles and one-step Undo (#4903). Existing size steps and limits stay unchanged.
 - **2026-10-31 (#3398):** General Options offers persistent Document background / Soft green / Warm cream / Soft gray screen paper. The view.paperColor command reaches the same setting headlessly. Document page colors and pictures, saves, printing and exports retain their own styling; the screen raster/tile cache and page backing share the selected color. Read Mode None uses the preset; explicit Sepia/Inverse keep priority. Parity counts and readiness estimates unchanged.
 - **2026-10-31 (#3693, editing extension):** Delete Previous Sentence is a headless registry command and Mod+Shift+Backspace shortcut, using existing sentence boundaries and deletion/undo/protection paths. Paragraph and cell boundaries are preserved. Additional WordCraft behavior; Word-parity counts and estimates unchanged.
+- 2026-10-30: `get_text` (`document.text`) omits hidden runs — hidden directly, through the character style, or inside table cells — and `select.text` skips hidden occurrences unless `includeHidden`, so an agent edits the text it read back. Inspect Document (`file.inspect`) stays the hidden-text audit and removal path.
+- 2026-10-29: Documents with hyperlinks or a table of contents print again on the desktop (#4734). The print job scales each page to the paper, and the spooler refused a page with link annotations ("flatten page annotations before using shrink-to-fit"); the PDF sent to the printer now omits link annotations, which print nothing; the link and table-of-contents text stays on the page. Exported PDFs and Save these pages as PDF (`file.printPdf`) keep the annotations.
 - 2026-10-29: Saving a DOCX with many comments no longer searches all comment paragraph IDs and all reserved durable IDs for each comment. Paragraph IDs use their existing sorted order; durable-ID reservations are indexed once. Parent links, resolved flags, authored text and existing ID rules are unchanged.
 - 2026-10-29: Recipient labels continue across product-sized sheets instead of stopping after the first sheet (#4880). Labels → New Document with one label per recipient includes every selected address, with unused labels blank on the final sheet. Fixed-text and single-label output remain one sheet. Finish & Merge template expansion is separate.
 - 2026-10-29: HTML import keeps preformatted lines with CR, CRLF or LF input newlines (#4810); numeric character references retain their separate meaning; readiness estimates unchanged.
@@ -1702,6 +1704,39 @@ MATH glyphs that reference the same construction now share its immutable variant
 | 2026-10-10 | major | Full re-measure; progress docs restructured (stage banner, two numbers, dimensions, languages, upcoming, progress log); parity tables moved to `docs/target-app-parity.md`, milestones to `docs/roadmap.md` |
 | 2026-10-09 | minor | Recently landed: RTL, Ukrainian and Brazilian Portuguese |
 | 2026-10-06 | major | First honest estimate: 88% catalog, ~62% real parity, alpha ~85% of the way |
+| 2026-10-12 | trivial | Progress log: recipient filter and sort, .xls and legacy-encoding recipient lists (#778) |
+| 2026-10-15 | trivial | Charts: radar charts (standard, marker, filled) are drawn instead of a placeholder (#1890) |
+| 2026-10-15 | trivial | Progress log: dialog close box (#1885) |
+| 2026-10-15 | trivial | Progress log: mixed Hebrew/Latin text keeps its order in Word (#1543) |
+| 2026-10-15 | trivial | Progress log: ruler numbers by zoom, rulers follow the caret's page (#1878) |
+| 2026-10-17 | trivial | Progress log: saving into a folder that refuses a temporary file (#2138) |
+| 2026-10-19 | trivial | Progress log: personal templates in File › New, Save as Word Template (#2852) |
+| 2026-10-20 | trivial | Progress log: saving to a NAS share mounted by GVFS (#3003) |
+| 2026-10-23 | trivial | Progress log: justified lines ending in a manual line break reach the margin (#3924) |
+| 2026-10-23 | trivial | Progress log: "NaN" in the Font dialog's Size box no longer closes the app (#3663) |
+| 2026-10-23 | trivial | Progress log: a table cell span from a `.json` file no longer overflows (#3637) |
+| 2026-10-28 | trivial | Progress log: chart and SmartArt text the font lacks is drawn in a fallback face (#4720) |
+| 2026-11-02 | trivial | Progress log: ODT controls, custom shapes, in-line placement (gap 19) |
+| 2026-11-02 | trivial | Progress log: ODT charts kept, frame outlines, header height (gap 19) |
+| 2026-11-02 | trivial | Progress log: ODT header rows (gap 19) |
+| 2026-11-02 | trivial | Progress log: ODT layout setting, padding, columns (gap 19) |
+| 2026-11-02 | trivial | Progress log: ODT tables, header spacing, picture paragraphs (gap 19) |
+| 2026-11-02 | trivial | Progress log: ODT round trips keep their page count (gap 19) |
+| 2026-11-02 | trivial | Progress log: emphasis marks, SET fields, ODT page backgrounds and tables (gap 19) |
+| 2026-11-02 | trivial | Progress log: ODT checked against LibreOffice's templates (gap 19) |
+| 2026-11-01 | trivial | Progress log: ODT at ~90% (gap 19) |
+| 2026-10-29 | trivial | Progress log: corporate authors in bibliographies (#4848) |
+| 2026-10-30 | trivial | get_text omits hidden runs; select.text skips hidden occurrences unless includeHidden (PR #4993) |
+| 2026-10-31 | trivial | select.text ends a projection match at the last matched visible character, so an edit never reaches into hidden text before the next visible one (PR #4993) |
+| 2026-10-29 | trivial | Progress log: Table Properties follows the selection (#4857) |
+| 2026-11-01 | trivial | Progress log: a list inside a Markdown block quote stays quoted |
+| 2026-10-29 | trivial | Progress log: citation source and bibliography-number lookups (#4888) |
+| 2026-10-27 | trivial | Progress log: AutoCorrect Options with no document open (#4585) |
+| 2026-10-28 | trivial | Progress log: RTF metafile pictures are imported (#4259) |
+| 2026-10-28 | trivial | Progress log: Chinese and Japanese text counts a word per character (#4547) |
+| 2026-10-27 | trivial | 2026-10-27 · #4533 review: numeric REF updates lazily index body bookmarks once per update, retaining the first body bookmark for duplicate names. Unsupported switches and ordinary REF/PAGEREF behavior are unchanged; a synthetic 64-reference regression covers repeated updates and duplicate names. Estimates unchanged. |
+| 2026-10-27 | trivial | 2026-10-27 · #4533: numeric REF fields use paragraph list numbers for no/full/relative context, reusing bounded numbering. Shared context already embedded in a level label is removed; merged-away cells do not count. Unsupported separator/text/position switches and ambiguous contexts or delimiter-free joins retain cached results. Synthetic OOXML regressions; no native Word or real-document validation, estimates unchanged. |
+> 2026-10-29 · Port #3915 to split layout modules: ordinary LTR tab groups follow paragraph alignment. Positional tabs, lists, RTL and display math retain their alignment paths. Source port only; no test execution or new native measurements.
 | 2026-11-07 | trivial | Progress log: a justified line with a tab shrinks the spaces after it (#5847) |
 > 2026-10-27 · Technical synchronization: existing Proofing pane hooks and regression tests follow the extracted engine/UI modules on main `436d444`; compact context menus remain upstream. New-SHA validation is pending; readiness unchanged.
 

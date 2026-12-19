@@ -1,6 +1,7 @@
 //! Caret movement and selection.
 
 use serde_json::Value;
+use wordcraft_doc::StyleSheet;
 use wordcraft_doc::math_edit::MathPos;
 use wordcraft_doc::para::{NBSP, OBJ};
 use wordcraft_doc::props::TextDirection;
@@ -66,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"unit": "word|sentence|line|paragraph|document", "start": Pos, "end": Pos, "pos": Pos}"#)
             .pure(),
         CommandSpec::new("select.line", "Select Line", "Navigation", select_line).params(r#"{"pos"?: Pos}"#).pure(),
-        CommandSpec::new("select.text", "Select Text", "Navigation", select_text).params(r#"{"text": string, "occurrence"?: n}"#).pure(),
+        CommandSpec::new("select.text", "Select Text", "Navigation", select_text).params(r#"{"text": string, "occurrence"?: n, "includeHidden"?: bool} (occurrences inside hidden runs are skipped by default, matching document.text; includeHidden counts them)"#).pure(),
         CommandSpec::new("select.collapse", "Collapse Selection", "Navigation", |s, v| {
             let to_end = p::bool(v, "end").unwrap_or(false);
             let (a, b) = s.sel.ordered();
@@ -695,22 +696,82 @@ fn select_text(s: &mut Session, v: &Value) -> CmdResult {
     if needle.is_empty() {
         return Err(CmdError::Params("`text` is empty".into()));
     }
+    // The search runs over each paragraph's visible projection — the text document.text returns —
+    // so an agent selects the text it read back, and a match that exists only in the projection
+    // (hidden or tracked-deleted characters inside or before it) is still found. `includeHidden`
+    // searches the raw paragraph text and counts occurrences inside hidden and tracked-deleted
+    // runs too. A projection match may span hidden characters between the visible ones; replacing
+    // the selection rewrites both.
+    let include_hidden = p::bool(v, "includeHidden").unwrap_or(false);
     let mut count = 0;
     let story = super::story_param(s, v);
     for path in s.doc.para_paths(story) {
         let Some(p) = s.doc.para(story, &path) else { continue };
-        for (i, _) in p.text.match_indices(needle) {
-            count += 1;
-            if count == n {
-                s.sel =
-                    Selection { anchor: Pos { story, path: path.clone(), off: i }, focus: Pos { story, path: path.clone(), off: i + needle.len() } };
-                // Formatting picked for the old caret doesn't carry over (as `select.word`): what
-                // replaces the selection takes its formatting.
-                s.pending = None;
-                return sel_result(s);
+        if include_hidden {
+            // Raw search: no projection to build; occurrences inside hidden and
+            // tracked-deleted runs count too.
+            for (i, _) in p.text.match_indices(needle) {
+                count += 1;
+                if count == n {
+                    let end = i + needle.len();
+                    s.sel = Selection { anchor: Pos { story, path: path.clone(), off: i }, focus: Pos { story, path: path.clone(), off: end } };
+                    // Formatting picked for the old caret doesn't carry over (as `select.word`): what
+                    // replaces the selection takes its formatting.
+                    s.pending = None;
+                    return sel_result(s);
+                }
             }
+            continue;
+        }
+        // The same final visible projection `document.text` returns, including object
+        // text (field results, equation source, positional tabs).
+        let style = p.props.style.as_deref();
+        let visible = p.final_visible_text(&s.doc.styles);
+        for (vi, _) in visible.match_indices(needle) {
+            count += 1;
+            if count < n {
+                continue;
+            }
+            // match_indices lands on character boundaries: the first matched visible
+            // character's raw start opens the selection and the last matched one's raw end
+            // closes it, so the selection never reaches past the match into hidden text
+            // sitting before the next visible character. The runs are walked again only for
+            // the match itself, not for every paragraph scanned.
+            let Some((start, _)) = visible_char_raw(p, &s.doc.styles, style, vi) else { continue };
+            let Some((_, end)) = visible_char_raw(p, &s.doc.styles, style, vi + needle.len() - 1) else { continue };
+            s.sel = Selection { anchor: Pos { story, path: path.clone(), off: start }, focus: Pos { story, path: path.clone(), off: end } };
+            // Formatting picked for the old caret doesn't carry over (as `select.word`): what
+            // replaces the selection takes its formatting.
+            s.pending = None;
+            return sel_result(s);
         }
     }
     let _ = StoryRef::Body;
     Err(CmdError::Failed(format!("`{needle}` not found")))
+}
+
+/// The raw (start, end) of the visible character whose projection covers byte `target`:
+/// the runs are walked again, skipping tracked-deleted and hidden ones and expanding inline
+/// objects the same way, so the offsets line up with that projection. `target` is a byte
+/// offset in it; a match's last byte may point inside a multi-byte character.
+fn visible_char_raw(p: &Paragraph, styles: &StyleSheet, style: Option<&str>, target: usize) -> Option<(usize, usize)> {
+    let mut seen = 0;
+    let mut objects = p.objects.iter();
+    for (r, c) in p.run_ranges() {
+        let hidden = c.del.is_some() || styles.resolve_char(style, c).hidden;
+        for (i, ch) in p.text[r.clone()].char_indices() {
+            let o = r.start + i;
+            let len = ch.len_utf8();
+            // Objects are indexed over every raw marker, including hidden/deleted ones.
+            let projected = if ch == OBJ { objects.next().map_or("", |obj| obj.plain_text()) } else { &p.text[o..o + len] };
+            if hidden {
+                continue;
+            }
+            if target < seen + projected.len() {
+                return Some((o, o + len));
+            }
+            seen += projected.len();
+        }
+    }
+    None
 }
