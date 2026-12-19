@@ -1152,7 +1152,8 @@ pub const OPEN_DOCUMENT_FILE: &str = "that is an open document's file; choose an
 /// that document would go on showing text its file no longer holds (#8823). The files are
 /// compared by the file system's identity for them, whatever the spelling, and whatever the
 /// automation roots allow reading. When the identity of a file that exists can't be read, the
-/// write is refused rather than risked. A path where no file exists yet replaces nothing.
+/// write is refused rather than risked. An open document whose file is missing (moved, deleted)
+/// still owns its path: its next save writes there (#11482).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_file_beside_open(path: &str, bytes: &[u8], open: &[std::path::PathBuf]) -> Result<(), String> {
     crate::file_access::check_write(path)?;
@@ -1177,7 +1178,7 @@ fn is_an_open_file(path: &std::path::Path, open: &[std::path::PathBuf]) -> Resul
     }
     let wanted = match crate::file_access::file_identity(path) {
         Ok(id) => id,
-        Err(e) if e.kind() == NotFound => return Ok(false),
+        Err(e) if e.kind() == NotFound => return Ok(is_a_missing_open_file(path, open)),
         Err(e) => return Err(unknown(path, e)),
     };
     for p in open {
@@ -1190,6 +1191,38 @@ fn is_an_open_file(path: &std::path::Path, open: &[std::path::PathBuf]) -> Resul
         }
     }
     Ok(false)
+}
+
+/// Whether `path`, where no file exists, is where one of the files `open` would be written again:
+/// the same name in the same folder. Names that differ only in case count as the same, as whether
+/// the folder tells them apart can't be seen without the file.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_a_missing_open_file(path: &std::path::Path, open: &[std::path::PathBuf]) -> bool {
+    // No folder: nothing can be written there.
+    let Some(wanted) = missing_file_place(path) else { return false };
+    // A file that exists isn't the one missing at `path`.
+    open.iter().any(|p| crate::file_access::file_identity(p).is_err() && missing_file_place(p).as_ref() == Some(&wanted))
+}
+
+/// Where the missing file `path` leads to would be: its folder's identity and its name in lower
+/// case. Links that lead to no file are followed as far as the folder they name exists. `None`
+/// when `path`'s own folder can't be found.
+#[cfg(not(target_arch = "wasm32"))]
+fn missing_file_place(path: &std::path::Path) -> Option<((u64, u64), String)> {
+    let place = |p: &std::path::Path| {
+        let folder = crate::file_access::file_identity(p.parent()?).ok()?;
+        Some((folder, p.file_name()?.to_string_lossy().to_lowercase()))
+    };
+    let mut at = std::path::absolute(path).ok()?;
+    let mut found = place(&at)?;
+    // As many links as Linux follows; more is a loop.
+    for _ in 0..40 {
+        let Ok(target) = std::fs::read_link(&at) else { break };
+        at = at.parent()?.join(target);
+        let Some(next) = place(&at) else { break };
+        found = next;
+    }
+    Some(found)
 }
 
 #[cfg(target_arch = "wasm32")]
