@@ -196,3 +196,45 @@ fn an_agent_never_saves_an_embedded_file_over_an_open_document_it_cannot_read() 
     assert_eq!(std::fs::read(&open).unwrap(), b"the other document");
     assert_eq!(std::fs::read(output.join("Budget.xlsx")).unwrap(), b"workbook");
 }
+
+/// #11482: an open document whose file is missing (moved, deleted) still owns its path: an
+/// embedded file is refused there by any name that leads to it, and saves anywhere else.
+#[test]
+fn an_embedded_file_is_never_saved_where_an_open_documents_missing_file_was() {
+    let dir = Scratch::new();
+    let open = dir.0.join("Other.docx");
+    let mut s = embedded_beside(&open);
+    std::fs::create_dir(dir.0.join("sub")).unwrap();
+    std::fs::remove_file(&open).unwrap();
+    let mut names = vec![open.clone(), dir.0.join("sub").join("..").join("Other.docx"), dir.0.join("OTHER.DOCX")];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&dir.0, dir.0.join("linked")).unwrap();
+        std::os::unix::fs::symlink("Other.docx", dir.0.join("Link.docx")).unwrap();
+        names.extend([dir.0.join("linked").join("Other.docx"), dir.0.join("Link.docx")]);
+    }
+    for name in names {
+        let err = s.run("object.saveEmbedded", &json!({"path": name.to_string_lossy()})).map_err(|e| e.to_string());
+        assert!(err.as_ref().is_err_and(|e| e.contains("open document")), "{}: {err:?}", name.display());
+        assert!(!open.exists(), "{}", name.display());
+    }
+    // The same name in another folder, and another name in the same folder, are free.
+    for free in [dir.0.join("sub").join("Other.docx"), dir.0.join("Budget.xlsx")] {
+        s.run("object.saveEmbedded", &json!({"path": free.to_string_lossy()})).unwrap();
+        assert_eq!(std::fs::read(&free).unwrap(), b"workbook");
+    }
+}
+
+/// #11482: a document opened through a link whose file is missing owns the place the link leads to.
+#[cfg(unix)]
+#[test]
+fn an_embedded_file_is_never_saved_where_an_open_documents_link_leads() {
+    let dir = Scratch::new();
+    let (link, file) = (dir.0.join("Link.docx"), dir.0.join("Other.docx"));
+    std::os::unix::fs::symlink("Other.docx", &link).unwrap();
+    let mut s = embedded_beside(&link);
+    std::fs::remove_file(&file).unwrap();
+    let err = s.run("object.saveEmbedded", &json!({"path": file.to_string_lossy()})).map_err(|e| e.to_string());
+    assert!(err.as_ref().is_err_and(|e| e.contains("open document")), "{err:?}");
+    assert!(!file.exists());
+}
