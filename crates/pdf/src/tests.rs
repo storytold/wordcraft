@@ -124,106 +124,34 @@ fn sample() -> Document {
     d
 }
 
-/// Extraction mode for reading text back from exported PDF pages in tests.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TextExtractionMode {
-    /// Full extraction respecting `/ActualText` marked-content sequences.
-    Full,
-    /// Raw ToUnicode CMap extraction ignoring `/ActualText` replacements.
-    RawToUnicode,
-    /// Glyphs inside an artifact marked-content sequence.
-    Artifacts,
-    /// Glyphs inside a marked-content sequence associated with the structure tree.
-    Tagged,
-}
-
 /// Text of every page through hayro's interpreter (glyph → Unicode via ToUnicode / ActualText).
 fn extract_text(bytes: &[u8]) -> Vec<String> {
-    extract_text_mode(bytes, TextExtractionMode::Full)
-}
-
-/// Raw ToUnicode text of every page through hayro's interpreter, ignoring `/ActualText` spans.
-fn extract_raw_tounicode_text(bytes: &[u8]) -> Vec<String> {
-    extract_text_mode(bytes, TextExtractionMode::RawToUnicode)
-}
-
-/// Extracts text from PDF bytes under the given extraction mode.
-fn extract_text_mode(bytes: &[u8], mode: TextExtractionMode) -> Vec<String> {
     use hayro_interpret::font::Glyph;
     use hayro_interpret::{
         BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, InterpreterSettings, Paint, PathDrawMode, SoftMask,
         interpret_page,
     };
     use hayro_syntax::Pdf;
-    struct MarkedText {
-        actual: Option<String>,
-        artifact: bool,
-        tagged: bool,
-    }
-
-    struct Ex {
-        text: String,
-        actual: Vec<Option<String>>,
-        begun: usize,
-        open: Vec<MarkedText>,
-        mode: TextExtractionMode,
-    }
+    struct Ex(String);
     impl Device<'_> for Ex {
-        /// Ignores soft mask state changes during text extraction.
         fn set_soft_mask(&mut self, _: Option<SoftMask<'_>>) {}
-        /// Ignores blend mode updates during text extraction.
         fn set_blend_mode(&mut self, _: BlendMode) {}
-        /// Ignores vector path drawing during text extraction.
         fn draw_path(&mut self, _: &kurbo::BezPath, _: kurbo::Affine, _: &Paint<'_>, _: &PathDrawMode) {}
-        /// Ignores clip path additions during text extraction.
         fn push_clip_path(&mut self, _: &ClipPath) {}
-        /// Ignores transparency group entry during text extraction.
         fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'_>>, _: BlendMode) {}
-        /// Tracks opening of marked-content sequences for `/ActualText` resolution in full extraction mode.
-        fn begin_marked_content(&mut self, tag: &[u8], mcid: Option<i32>) {
-            self.open.push(MarkedText {
-                actual: self.actual.get(self.begun).cloned().flatten(),
-                artifact: tag == b"Artifact",
-                tagged: mcid.is_some(),
-            });
-            self.begun += 1;
-        }
-        /// Closes marked-content sequences when exiting `/ActualText` scope.
-        fn end_marked_content(&mut self) {
-            self.open.pop();
-        }
-        /// Consumes `/ActualText` if an active span is open, or appends the glyph's Unicode mapping.
         fn draw_glyph(&mut self, g: &Glyph<'_>, _: kurbo::Affine, _: kurbo::Affine, _: &Paint<'_>, mode: &GlyphDrawMode) {
+            // Synthetic bold fills and then strokes each glyph: one character, two draws.
             if matches!(mode, GlyphDrawMode::Stroke(_)) {
                 return;
             }
-            let artifact = self.open.iter().any(|item| item.artifact);
-            if (self.mode == TextExtractionMode::Artifacts && !artifact)
-                || (self.mode == TextExtractionMode::Tagged && (artifact || !self.open.iter().any(|item| item.tagged)))
-            {
-                return;
-            }
-            if let Some(slot) = self.open.iter_mut().find_map(|item| item.actual.as_mut()) {
-                if !slot.is_empty() {
-                    self.text.push_str(&std::mem::take(slot));
-                }
-                return;
-            }
             match g.as_unicode() {
-                Some(hayro_cmap::BfString::Char(c)) => self.text.push(c),
-                Some(hayro_cmap::BfString::String(s)) => self.text.push_str(&s),
-                None => {
-                    if self.mode != TextExtractionMode::RawToUnicode {
-                        self.text.push('\u{FFFD}');
-                    }
-                }
+                Some(hayro_cmap::BfString::Char(c)) => self.0.push(c),
+                Some(hayro_cmap::BfString::String(s)) => self.0.push_str(&s),
+                None => self.0.push('\u{FFFD}'),
             }
         }
-        /// Ignores embedded image rendering during text extraction.
         fn draw_image(&mut self, _: Image<'_, '_>, _: kurbo::Affine) {}
-        /// Ignores clip path popping during text extraction.
         fn pop_clip_path(&mut self) {}
-        /// Ignores transparency group exit during text extraction.
         fn pop_transparency_group(&mut self) {}
     }
     let pdf = Pdf::new(bytes.to_vec()).expect("parse");
@@ -233,10 +161,9 @@ fn extract_text_mode(bytes: &[u8], mode: TextExtractionMode) -> Vec<String> {
         .map(|page| {
             let mut ctx =
                 Context::new(kurbo::Affine::IDENTITY, kurbo::Rect::new(0.0, 0.0, 1.0, 1.0), &cache, pdf.xref(), InterpreterSettings::default());
-            let actual = if mode == TextExtractionMode::RawToUnicode { Vec::new() } else { actual_texts(page) };
-            let mut ex = Ex { text: String::new(), actual, begun: 0, open: Vec::new(), mode };
+            let mut ex = Ex(String::new());
             interpret_page(page, &mut ctx, &mut ex);
-            ex.text
+            ex.0
         })
         .collect()
 }
@@ -300,7 +227,6 @@ fn extract_colored_text(bytes: &[u8]) -> Vec<(String, [u8; 3])> {
     ex.0
 }
 
-/// Collapses repeated whitespace runs into single space characters for string assertions.
 fn squash(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -1189,6 +1115,28 @@ fn turned_cell_text_exports_as_text() {
 }
 
 #[test]
+fn tate_chu_yoko_cluster_extracts_once() {
+    // 縦中横 draws a cluster shaped to several glyphs as one text item whose glyphs share its
+    // range: the PDF's text layer must hold the cluster once, not repeat it per glyph.
+    let text = "a1\u{301}b";
+    let start = text.find('1').expect("a digit");
+    let end = start + '1'.len_utf8() + '\u{301}'.len_utf8();
+    let mut d = Document::from_text(text);
+    d.last_section.text_direction = wordcraft_doc::props::TextDirection::Down;
+    d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0))
+        .unwrap()
+        .format(start, end, &|c: &mut CharProps| {
+            c.font = Some("Source Sans 3".into());
+            c.east_asian_layout = Some(wordcraft_doc::props::EastAsianLayout { vert: Some(true), ..Default::default() });
+        })
+        .unwrap();
+    let extracted = extract_text(&export(&d, &PdfOptions::default()).unwrap()).concat();
+    // The cluster's text must be held once, not once per glyph.
+    let cluster = "1\u{301}";
+    assert_eq!(extracted.matches(cluster).count(), 1, "the cluster extracts once: {extracted:?}");
+}
+
+#[test]
 fn pdf_links_follow_both_turns_of_table_cell_text() {
     use hayro_syntax::object::{Array, Dict, Name, Object, String as PdfString};
     use wordcraft_doc::props::{HeightRule, TextDirection};
@@ -1301,258 +1249,6 @@ fn pdf_links_follow_both_turns_of_table_cell_text() {
     let print = export_layout(&doc, &lay, &PdfOptions { links: false, ..opts }).unwrap();
     let print = hayro_syntax::Pdf::new(print).unwrap();
     assert!(print.pages()[0].raw().get::<Array>(b"Annots").is_none());
-}
-
-mod turned_cell_link_bounds {
-    use super::*;
-    use hayro_syntax::Pdf;
-    use hayro_syntax::object::{Array, Dict, Name, Object};
-    use wordcraft_doc::props::{Borders, HeightRule, TextDirection};
-    use wordcraft_layout::display::ItemDisplay;
-
-    const URL: &str = "https://example.invalid/turned";
-
-    fn table(text: &str, scale: f32, rtl: bool, height: f32) -> Table {
-        let mut p = Paragraph::with_text(text, CharProps { scale: Some(scale), link: Some(URL.into()), ..Default::default() });
-        p.props.bidi = Some(rtl);
-        let mut table = Table::new(1, 1, 130.0);
-        table.props.cell_margins = Some([0.0; 4]);
-        table.props.borders = Some(Borders::default());
-        let row = &mut table.rows[0];
-        row.props.height = Some(height);
-        row.props.height_rule = HeightRule::Exact;
-        row.cells[0].props.text_direction = TextDirection::Up;
-        row.cells[0].blocks = vec![para_block(p)];
-        table
-    }
-
-    fn body(table: Table) -> Document {
-        let mut doc = Document::new();
-        doc.body = vec![Arc::new(Block::Table(table))];
-        doc
-    }
-
-    fn annotation(pdf: &Pdf) -> Dict<'_> {
-        let links = pdf.pages()[0].raw().get::<Array>(b"Annots").unwrap();
-        let [link] = links.iter::<Dict>().collect::<Vec<_>>().try_into().expect("one turned link");
-        link
-    }
-
-    fn bounds(pdf: &Pdf) -> [f32; 4] {
-        annotation(pdf).get::<Array>(b"Rect").unwrap().iter::<f32>().collect::<Vec<_>>().try_into().unwrap()
-    }
-
-    #[test]
-    fn one_link_over_upright_characters_is_one_annotation() {
-        let mut table = table("日本語", 100.0, false, 120.0);
-        table.rows[0].cells[0].props.text_direction = TextDirection::Down;
-        let doc = body(table);
-        for tagged in [false, true] {
-            let pdf = Pdf::new(export(&doc, &PdfOptions { tagged, ..Default::default() }).unwrap()).unwrap();
-            let [x0, y0, x1, y1] = bounds(&pdf);
-            // One annotation (checked by `annotation`) covering all three characters in a column.
-            assert!(y1 - y0 > 2.0 * (x1 - x0), "tagged {tagged}: {x0}, {y0}, {x1}, {y1}");
-        }
-    }
-
-    #[test]
-    fn turned_link_follows_character_scale() {
-        let opts = PdfOptions::default();
-        let height = |scale| {
-            let doc = body(table("W", scale, false, 120.0));
-            let pdf = Pdf::new(export(&doc, &opts).unwrap()).unwrap();
-            let [_, y0, _, y1] = bounds(&pdf);
-            y1 - y0
-        };
-        let normal = height(100.0);
-        let wide = height(200.0);
-        assert!((wide - 2.0 * normal).abs() < 0.05, "100%: {normal}, 200%: {wide}");
-    }
-
-    #[test]
-    fn turned_link_reaches_the_wider_visually_last_rtl_glyph() {
-        let doc = body(table("שיי", 100.0, true, 120.0));
-        let opts = PdfOptions::default();
-        let lay = layout(&doc, &mut LayoutCache::new(), &opts.layout_options());
-        let page = &lay.pages[0];
-        let shown = ItemDisplay::new(&doc, page);
-        let draws: Vec<_> = page.items.iter().flat_map(|it| shown.draws(it, &opts.display_options())).collect();
-        fn linked_run(draws: &[Draw]) -> Option<&Draw> {
-            draws.iter().find_map(|d| match d {
-                Draw::Glyphs { link: Some(_), .. } => Some(d),
-                Draw::Clip { items, .. } | Draw::Turned { items, .. } => linked_run(items),
-                _ => None,
-            })
-        }
-        let Some(Draw::Glyphs { face, size, glyphs, .. }) = linked_run(&draws) else { panic!("expected a linked glyph run") };
-        let first = glyphs.first().unwrap();
-        let last = glyphs.last().unwrap();
-        let advance = |glyph| face.advance(glyph) as f32 * size / face.upem as f32;
-        assert!(first.1 > last.1 && advance(first.0) > advance(last.0), "fixture needs different visual edges: {glyphs:?}");
-        let pdf = Pdf::new(export_layout(&doc, &lay, &opts).unwrap()).unwrap();
-        let [_, y0, _, y1] = bounds(&pdf);
-        let expected = first.1 + advance(first.0) - last.1;
-        assert!((y1 - y0 - expected).abs() < 0.05, "hit box spans {}, glyphs need {expected}", y1 - y0);
-    }
-
-    #[test]
-    fn turned_link_is_limited_by_its_exact_height_cell() {
-        let doc = body(table("W", 100.0, false, 1.0));
-        let opts = PdfOptions::default();
-        let lay = layout(&doc, &mut LayoutCache::new(), &opts.layout_options());
-        let page = &lay.pages[0];
-        let cell = page
-            .items
-            .iter()
-            .find_map(|it| match it {
-                Placed::Cell { rect, clip: true, .. } => Some(rect),
-                _ => None,
-            })
-            .unwrap();
-        for tagged in [false, true] {
-            let pdf = Pdf::new(export_layout(&doc, &lay, &PdfOptions { tagged, ..opts.clone() }).unwrap()).unwrap();
-            let [x0, y0, x1, y1] = bounds(&pdf);
-            assert!(x0 < x1 && y0 < y1, "the visible part remains clickable");
-            let clip = cell.expand(0.05);
-            assert!(
-                clip.contains(wordcraft_geom::Point::new(x0, page.h - y1)) && clip.contains(wordcraft_geom::Point::new(x1, page.h - y0)),
-                "tagged={tagged}: {cell:?} does not clip {x0}, {}, {x1}, {}",
-                page.h - y1,
-                page.h - y0
-            );
-        }
-    }
-
-    fn in_rotated_text_box(table: Table, degrees: f32, flip_h: bool) -> Document {
-        use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
-
-        let mut doc = Document::new();
-        let part = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![Arc::new(Block::Table(table))]);
-        let textbox = InlineObject::Shape {
-            kind: ShapeKind::TextBox,
-            w: 180.0,
-            h: 175.0,
-            fill: None,
-            stroke: None,
-            stroke_width: 0.0,
-            float: Float {
-                wrap: Wrap::InFrontOfText,
-                h_rel: Anchor::Page,
-                v_rel: Anchor::Page,
-                x: 125.0,
-                y: 170.0,
-                rot: degrees,
-                flip_h,
-                ..Default::default()
-            },
-            story: Some(part),
-            freeform: None,
-            effects: Default::default(),
-            extra: Default::default(),
-        };
-        let mut anchor = Paragraph::with_text("Anchor", CharProps::default());
-        anchor.insert_object(0, textbox, &CharProps::default()).unwrap();
-        doc.body = vec![para_block(anchor)];
-        doc
-    }
-
-    #[test]
-    fn turned_link_in_a_rotated_text_box_owns_its_marked_text() {
-        let doc = in_rotated_text_box(table("Read inside", 100.0, false, 120.0), 30.0, false);
-        let opts = PdfOptions { tagged: true, ..Default::default() };
-        let lay = layout(&doc, &mut LayoutCache::new(), &opts.layout_options());
-        let page = &lay.pages[0];
-        let shown = ItemDisplay::new(&doc, page);
-        fn has_turn(draws: &[Draw]) -> bool {
-            draws.iter().any(|d| match d {
-                Draw::Turned { .. } => true,
-                Draw::Clip { items, .. } => has_turn(items),
-                _ => false,
-            })
-        }
-        assert!(
-            page.items
-                .iter()
-                .flat_map(|it| shown.draws(it, &opts.display_options()))
-                .any(|draw| { matches!(draw, Draw::Rotated { items, .. } if has_turn(&items)) }),
-            "fixture needs a turned cell inside a rotation"
-        );
-
-        let pdf = Pdf::new(export_layout(&doc, &lay, &opts).unwrap()).unwrap();
-        let link = annotation(&pdf);
-        let parent = link.get::<i32>(b"StructParent").unwrap();
-        let struct_tree = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap().get::<Dict>(b"StructTreeRoot").unwrap();
-        let parents: Vec<_> = struct_tree.get::<Dict>(b"ParentTree").unwrap().get::<Array>(b"Nums").unwrap().iter::<Object>().collect();
-        let group = parents
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .find_map(|entry| match entry {
-                [Object::Number(key), Object::Dict(group)] if key.as_i64() == i64::from(parent) => Some(group),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(group.get::<Name>(b"S").unwrap().as_ref(), b"Link");
-        let children: Vec<_> = group.get::<Array>(b"K").unwrap().iter::<Object>().collect();
-        assert!(children.iter().any(|k| matches!(k, Object::Number(_))), "the link must contain the text's marked content");
-        assert!(children.iter().any(|k| matches!(k, Object::Dict(obj) if obj.get::<Dict>(b"Obj").and_then(|o| o.obj_id()) == link.obj_id())));
-        let mut ancestor = group.clone();
-        for role in ["P", "TD", "TR", "Table", "Sect"] {
-            ancestor = ancestor.get::<Dict>(b"P").unwrap();
-            assert_eq!(ancestor.get::<Name>(b"S").unwrap().as_str(), role);
-        }
-    }
-
-    #[test]
-    fn adjacent_turned_links_use_separate_hit_quads_when_rotated() {
-        use hayro_syntax::object::String as PdfString;
-
-        const NEIGHBOR: &str = "https://example.invalid/neighbor";
-        let props = |target: &str| CharProps { size: Some(12.0), font: Some("Arial".into()), link: Some(target.into()), ..Default::default() };
-        let mut text = Paragraph::with_text("A", props(URL));
-        text.insert_text(text.len(), "B", &props(NEIGHBOR)).unwrap();
-        let mut table = table("", 100.0, false, 120.0);
-        table.rows[0].cells[0].blocks = vec![para_block(text)];
-
-        let contains = |[x0, y0, x1, y1]: [f32; 4], [x, y]: [f32; 2]| x0 < x && x < x1 && y0 < y && y < y1;
-        let inside_quad = |quad: [[f32; 2]; 4], [x, y]: [f32; 2]| {
-            let sides = std::array::from_fn::<_, 4, _>(|i| {
-                let [x0, y0] = quad[i];
-                let [x1, y1] = quad[(i + 1) % 4];
-                (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0)
-            });
-            sides.iter().all(|&n| n > 0.0)
-        };
-        for (angle, flip_h) in [(0.0, false), (90.0, false), (45.0, false), (45.0, true)] {
-            let doc = in_rotated_text_box(table.clone(), angle, flip_h);
-            for tagged in [false, true] {
-                let pdf = Pdf::new(export(&doc, &PdfOptions { tagged, ..Default::default() }).unwrap()).unwrap();
-                let annots = pdf.pages()[0].raw().get::<Array>(b"Annots").unwrap();
-                let [first, second] = annots.iter::<Dict>().collect::<Vec<_>>().try_into().expect("two links");
-                let links = [first, second];
-                let bounds = links.each_ref().map(|a| a.get::<Array>(b"Rect").unwrap().iter::<f32>().collect::<Vec<_>>().try_into().unwrap());
-                let quads = links.each_ref().map(|a| {
-                    a.get::<Array>(b"QuadPoints").map(|q| {
-                        let [a, b, c, d, e, f, g, h]: [f32; 8] = q.iter::<f32>().collect::<Vec<_>>().try_into().expect("one quadrilateral");
-                        [[a, b], [c, d], [e, f], [g, h]]
-                    })
-                });
-                for (i, target) in [URL, NEIGHBOR].into_iter().enumerate() {
-                    let uri = links[i].get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
-                    assert_eq!(uri.as_ref(), target.as_bytes());
-                    let [x0, y0, x1, y1] = bounds[i];
-                    let center = [(x0 + x1) * 0.5, (y0 + y1) * 0.5];
-                    assert_eq!(contains(bounds[1 - i], center), angle == 45.0);
-                    if angle == 45.0 {
-                        assert!(inside_quad(quads[i].expect("diagonal hit quad"), center));
-                        assert!(!inside_quad(quads[1 - i].expect("neighbor hit quad"), center));
-                    } else {
-                        assert!(quads[i].is_none(), "right-angle text needs only a rectangle");
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[test]
@@ -1791,57 +1487,9 @@ fn decorative_pictures_are_artifacts_not_figures() {
     }
 }
 
-#[test]
-fn margin_line_numbers_are_drawn_without_entering_the_tag_tree() {
-    use hayro_syntax::object::{Array, Dict, Name};
-    use wordcraft_doc::section::LineNumbering;
-
-    fn paragraph_count(dict: &Dict<'_>) -> usize {
-        let is_paragraph = usize::from(dict.get::<Name<'_>>(b"S").is_some_and(|name| name.as_str() == "P"));
-        let children = if let Some(kids) = dict.get::<Array<'_>>(b"K") {
-            kids.iter::<Dict<'_>>().map(|kid| paragraph_count(&kid)).sum()
-        } else {
-            dict.get::<Dict<'_>>(b"K").map_or(0, |kid| paragraph_count(&kid))
-        };
-        is_paragraph + children
-    }
-
-    let mut doc = Document::from_text("Opening paragraph\nFollowing paragraph");
-    doc.last_section.line_numbers = Some(LineNumbering { start: 71, ..Default::default() });
-    let bytes = export(&doc, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap();
-    let artifacts = extract_text_mode(&bytes, TextExtractionMode::Artifacts).concat();
-    assert!(artifacts.contains("71") && artifacts.contains("72"), "both numbers draw as artifacts: {artifacts}");
-    let tagged = extract_text_mode(&bytes, TextExtractionMode::Tagged).concat();
-    assert!(tagged.contains("Opening paragraph") && tagged.contains("Following paragraph"), "{tagged}");
-    assert!(!tagged.contains("71") && !tagged.contains("72"), "line numbers stay out of tagged text: {tagged}");
-    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
-    let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
-    let tree = catalog.get::<Dict<'_>>(b"StructTreeRoot").unwrap();
-    assert_eq!(paragraph_count(&tree), doc.body.len(), "only the document's paragraphs enter the structure tree");
-}
-
-#[test]
-fn continued_footnote_notice_stays_in_tagged_text() {
-    let mut doc = Document::from_text(&"Body text line.\n".repeat(16));
-    let note = Paragraph::with_text(&"A long footnote that runs on and on. ".repeat(100), CharProps::default());
-    let id = doc.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(note)]);
-    doc.insert_object(
-        &wordcraft_doc::Pos::body(4, 4),
-        InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id, custom: String::new() },
-        &CharProps::default(),
-    )
-    .unwrap();
-    let notice = Paragraph::with_text("Continued on the next page", CharProps::default());
-    doc.footnote_separators.continuation_notice = Some(vec![para_block(notice)]);
-
-    let bytes = export(&doc, &PdfOptions { tagged: true, ..Default::default() }).unwrap();
-    let tagged = extract_text_mode(&bytes, TextExtractionMode::Tagged);
-    assert!(tagged.iter().any(|page| page.contains("Continued on the next page")), "{tagged:?}");
-}
-
 /// #5534 review: a floating picture or text box in front of the text is drawn after the shaded
 /// paragraph below its anchor, so the shading doesn't cover it, but a tagged PDF still reads it
-/// (the picture's Figure, the box's section) right after its anchor paragraph, not after the
+/// (the picture's Figure, the box's paragraph) right after its anchor paragraph, not after the
 /// rest of the page.
 #[test]
 fn a_floating_object_is_read_after_its_anchor_though_drawn_over_the_text_below() {
@@ -1865,23 +1513,10 @@ fn a_floating_object_is_read_after_its_anchor_though_drawn_over_the_text_below()
         p
     };
     let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 100.0, y: 4.0, ..Default::default() };
-    for (name, text_box, expected) in [("picture", false, ["P", "Div", "P"]), ("text box", true, ["P", "Sect", "P"])] {
+    for (name, text_box, expected) in [("picture", false, ["P", "Div", "P"]), ("text box", true, ["P", "P", "P"])] {
         let mut d = Document::new();
         let object = if text_box {
-            let mut inside = Paragraph::with_text("Inside", CharProps::default());
-            let picture = InlineObject::Image {
-                media: d.add_media(png(), "png"),
-                w: 8.0,
-                h: 4.0,
-                alt: "Swatch".into(),
-                float: Float::default(),
-                crop: [0.0; 4],
-                fx: Default::default(),
-                ole: None,
-            };
-            inside.insert_object(inside.len(), picture, &CharProps::default()).unwrap();
-            let blocks = vec![para_block(inside), para_block(Paragraph::with_text("Second line", CharProps::default()))];
-            let story = d.add_part(wordcraft_doc::PartKind::TextBox, blocks);
+            let story = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Inside the box", CharProps::default()))]);
             InlineObject::Shape {
                 kind: ShapeKind::TextBox,
                 w: 120.0,
@@ -1941,11 +1576,6 @@ fn a_floating_object_is_read_after_its_anchor_though_drawn_over_the_text_below()
             .collect();
         let names: Vec<&str> = read.iter().map(|(s, _)| s.as_str()).collect();
         assert_eq!(names, expected, "{name}: three elements: {read:?}");
-        if text_box {
-            let children = tops[1].get::<hayro_syntax::object::Array>(b"K").unwrap();
-            let roles: Vec<_> = children.iter::<Dict>().map(|d| d.get::<Name>(b"S").unwrap().as_str().to_owned()).collect();
-            assert_eq!(roles, ["P", "Div", "P"], "the paragraphs and picture belong to the same box");
-        }
         // The second element read is the object's: it is drawn after the third, the paragraph below.
         let (object, after) = (&read[1].1, &read[2].1);
         assert!(
@@ -2454,8 +2084,6 @@ fn bookmark_destination_is_the_page_of_its_start() {
         at: (0, 0),
         links: Vec::new(),
         last_link: None,
-        picture_link_at: HashMap::new(),
-        figure_links: Vec::new(),
         bookmarks: std::cell::OnceCell::new(),
     };
     let (page, x, y) = ex.bookmark("target").unwrap();
@@ -2557,41 +2185,6 @@ fn ref_fields_export_cached_links() {
 }
 
 #[test]
-fn outline_keeps_numbered_heading_labels() {
-    use hayro_syntax::object::{Dict, String as PdfString};
-    use wordcraft_doc::numbering::Level;
-
-    let mut d = Document::new();
-    let numbering = Arc::make_mut(&mut d.numbering);
-    let sections = numbering
-        .try_add_levels(None, vec![Level { text: "%1".into(), ..Default::default() }, Level { text: "%1.%2".into(), ..Default::default() }])
-        .unwrap();
-    let bullets = numbering.add_list(ListKind::Bullet);
-    let mut overview = Paragraph::with_text("Overview", CharProps::default()).styled("Heading1");
-    overview.props.numbering = Some(NumRef { num: sections, level: 0 });
-    Arc::make_mut(&mut d.styles).get_mut("Heading2").unwrap().para.numbering = Some(NumRef { num: sections, level: 1 });
-    let details = Paragraph::with_text("Details", CharProps::default()).styled("Heading2");
-    let blank = Paragraph::new().styled("Heading2");
-    let summary = Paragraph::with_text("Summary", CharProps::default()).styled("Heading1");
-    let mut notes = Paragraph::with_text("Notes", CharProps::default()).styled("Heading1");
-    notes.props.numbering = Some(NumRef { num: bullets, level: 0 });
-    d.body = [overview, details, blank, summary, notes].into_iter().map(para_block).collect();
-
-    let pdf = hayro_syntax::Pdf::new(export(&d, &PdfOptions::default()).unwrap()).unwrap();
-    let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
-    let outline = catalog.get::<Dict<'_>>(b"Outlines").unwrap();
-    let title = |node: &Dict<'_>| pdf_text_string(node.get::<PdfString<'_>>(b"Title").unwrap().as_bytes());
-    let overview = outline.get::<Dict<'_>>(b"First").unwrap();
-    let details = overview.get::<Dict<'_>>(b"First").unwrap();
-    assert_eq!(title(&overview), "1 Overview");
-    assert_eq!(title(&details), "1.1 Details");
-    assert!(details.get::<Dict<'_>>(b"Next").is_none(), "blank headings keep no outline entry");
-    let summary = overview.get::<Dict<'_>>(b"Next").unwrap();
-    assert_eq!(title(&summary), "Summary");
-    assert_eq!(title(&summary.get::<Dict<'_>>(b"Next").unwrap()), "Notes");
-}
-
-#[test]
 fn outline_after_leading_breaks() {
     use hayro_syntax::object::{Array, Dict};
 
@@ -2614,9 +2207,8 @@ fn outline_after_leading_breaks() {
         assert!(target > 0, "the heading follows a page break");
         for pages in [None, Some(vec![target]), Some(vec![target, 0]), Some(vec![0])] {
             let expected = pages.as_ref().map_or(Some(target), |p| p.iter().position(|i| *i == target));
-            let bytes = export(&d, &PdfOptions { pages, tagged: true, ..Default::default() }).unwrap();
+            let bytes = export(&d, &PdfOptions { pages, ..Default::default() }).unwrap();
             let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
-            assert_eq!(heading_one_tags(&pdf), usize::from(expected.is_some()), "heading tags follow the visible heading past leading breaks");
             let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
             let outlines = catalog.get::<Dict<'_>>(b"Outlines");
             let Some(expected) = expected else {
@@ -2629,37 +2221,6 @@ fn outline_after_leading_breaks() {
             assert!(first.get::<Dict<'_>>(b"Next").is_none(), "one outline entry per heading");
         }
     }
-}
-
-#[test]
-fn numbered_heading_after_column_break_keeps_heading_tag() {
-    let mut d = Document::from_text("");
-    d.last_section.columns = wordcraft_doc::section::Columns { count: 2, space: 36.0, separator: false, widths: Vec::new() };
-    let list = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
-    let mut heading = Paragraph::with_text("\u{e}Second column heading", CharProps::default()).styled("Heading1");
-    heading.props.numbering = Some(NumRef { num: list, level: 0 });
-    d.body = vec![para_block(Paragraph::with_text("First column", CharProps::default())), para_block(heading)];
-    let bytes = export(&d, &PdfOptions { tagged: true, ..Default::default() }).unwrap();
-    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
-    assert_eq!(heading_one_tags(&pdf), 1, "the heading is tagged where its text starts, though its number is drawn before the column break");
-}
-
-fn heading_one_tags(pdf: &hayro_syntax::Pdf) -> usize {
-    use hayro_syntax::object::{Dict, Name, Object};
-
-    fn count(node: Object<'_>) -> usize {
-        match node {
-            Object::Array(array) => array.iter::<Object>().map(count).sum(),
-            Object::Dict(dict) => {
-                let heading = dict.get::<Name>(b"S").is_some_and(|role| role.as_ref() == b"H1");
-                usize::from(heading) + dict.get::<Object>(b"K").map_or(0, count)
-            }
-            _ => 0,
-        }
-    }
-
-    let catalog = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
-    catalog.get::<Dict>(b"StructTreeRoot").and_then(|tree| tree.get::<Object>(b"K")).map_or(0, count)
 }
 
 #[test]
@@ -3165,75 +2726,10 @@ fn right_to_left_clusters_are_written_whole_left_to_right() {
     let ranges = [0..4, 0..4, 4..8, 4..8, 8..12, 12..14];
     let rev: std::collections::HashMap<u32, char> = [(1, 'ש'), (2, '\u{5B8}'), (6, 'ם')].into_iter().collect();
     assert!(!left_to_right(&glyphs));
-    let (_, parts) = split_clusters(text, &glyphs, &ranges, &rev);
+    let parts = split_clusters(text, &glyphs, &ranges, &rev);
     assert_eq!(parts, [2..4, 0..2, 4..8, 4..8, 8..12, 12..14]);
     // Glyph by glyph by x this would be [5, 4, 3, 2, 0, 1]: the lam-alef's glyphs swapped.
     assert_eq!(visual_order(text, &glyphs, &ranges, &parts), [5, 4, 2, 3, 0, 1]);
-}
-
-/// A Devanagari pre-base vowel sharing a range with its consonant keeps that shared range when
-/// the same run also has a Thai composite vowel that does need splitting (#5883).
-#[test]
-fn thai_cluster_splitting_leaves_other_scripts_alone() {
-    // "कि น้ำ": the Devanagari cluster is glyphs 1 (ि) and 2 (क) at 0..6; the Thai cluster is
-    // glyphs 3 (น), 4 (nikhahit), 5 (tone) and 6 (sara aa) at 7..16, in shaping order.
-    let text = "कि น้ำ";
-    let glyphs = [(1, 10.0, 0.0), (2, 0.0, 0.0), (3, 20.0, 0.0), (4, 20.0, 0.0), (5, 20.0, 0.0), (6, 25.0, 0.0)];
-    let ranges = [0..6, 0..6, 7..16, 7..16, 7..16, 7..16];
-    let rev: std::collections::HashMap<u32, char> =
-        [(1, '\u{93F}'), (2, 'क'), (3, 'น'), (4, '\u{0E4D}'), (5, '\u{0E49}'), (6, '\u{0E32}')].into_iter().collect();
-    let (split_text, parts) = split_clusters(text, &glyphs, &ranges, &rev);
-    assert_eq!(parts[..2], [0..6, 0..6], "Devanagari keeps its shared logical range");
-    assert_eq!(parts[2..], [7..10, 13..16, 10..13, 16..19], "the Thai base, tone mark, nikhahit and sara aa split into unique ranges");
-    assert_eq!(&split_text[13..16], "\u{0E4D}", "nikhahit has its own range");
-    assert_eq!(&split_text[16..19], "\u{0E32}", "sara aa has its own range");
-}
-
-/// A font that draws SARA AM as one precomposed glyph gets the base and vowel ranges (#5883).
-#[test]
-fn precomposed_sara_am_takes_its_own_range() {
-    let text = "นำ";
-    let glyphs = [(1, 0.0, 0.0), (2, 10.0, 0.0)];
-    let ranges = [0..6, 0..6];
-    let rev: std::collections::HashMap<u32, char> = [(1, 'น'), (2, '\u{0E33}')].into_iter().collect();
-    let (_, parts) = split_clusters(text, &glyphs, &ranges, &rev);
-    assert_eq!(parts, [0..3, 3..6]);
-}
-
-/// A font that shapes SARA AM into NIKHAHIT and SARA AA splits the cluster into
-/// base, nikhahit and sara aa ranges (#5883).
-#[test]
-fn decomposed_sara_am_splits_into_base_nikhahit_and_sara_aa() {
-    let text = "นำ";
-    let glyphs = [(1, 0.0, 0.0), (2, 5.0, 0.0), (3, 10.0, 0.0)];
-    let ranges = [0..6, 0..6, 0..6];
-    let rev: std::collections::HashMap<u32, char> = [(1, 'น'), (2, '\u{0E4D}'), (3, '\u{0E32}')].into_iter().collect();
-    let (split_text, parts, actual) = split_clusters_with_actual(text, &glyphs, &ranges, &rev, true);
-    assert_eq!(split_text, "น\u{0E4D}\u{0E32}");
-    assert_eq!(parts, [0..3, 3..6, 6..9]);
-    assert_eq!(actual, [(3..9, "\u{0E33}")]);
-
-    let lao_text = "ນ້ຳ";
-    let lao_glyphs = [(1, 0.0, 0.0), (2, 4.0, 0.0), (3, 4.0, 0.0), (4, 8.0, 0.0)];
-    let lao_ranges = [0..9, 0..9, 0..9, 0..9];
-    let lao_rev: std::collections::HashMap<u32, char> = [(1, 'ນ'), (2, '\u{0ECD}'), (3, '\u{0EC9}'), (4, '\u{0EB2}')].into_iter().collect();
-    let (lao_split, lao_parts, lao_actual) = split_clusters_with_actual(lao_text, &lao_glyphs, &lao_ranges, &lao_rev, true);
-    assert_eq!(lao_split, "ນ\u{0EC9}\u{0ECD}\u{0EB2}");
-    assert_eq!(lao_parts, [0..3, 6..9, 3..6, 9..12]);
-    assert_eq!(lao_actual, [(6..12, "\u{0EB3}")]);
-}
-
-/// Glyphs that don't match the NIKHAHIT/SARA AA structure keep the shared mark range, so
-/// `/ActualText` still carries the original text (#5883).
-#[test]
-fn unexpected_thai_glyph_order_keeps_the_shared_range() {
-    let text = "น้ำ";
-    // The glyph after the base is the tone mark, not NIKHAHIT.
-    let glyphs = [(1, 0.0, 0.0), (2, 10.0, 0.0), (3, 11.0, 0.0), (4, 12.0, 0.0)];
-    let ranges = [0..9, 0..9, 0..9, 0..9];
-    let rev: std::collections::HashMap<u32, char> = [(1, 'น'), (2, '\u{0E49}'), (3, '\u{0E4D}'), (4, '\u{0E32}')].into_iter().collect();
-    let (_, parts) = split_clusters(text, &glyphs, &ranges, &rev);
-    assert_eq!(parts, [0..3, 3..9, 3..9, 3..9]);
 }
 
 /// The image XObjects in a PDF: (width, height, filters, decoded samples per pixel).
@@ -3541,84 +3037,6 @@ fn legacy_font_effects_keep_their_text() {
     assert_eq!(text.matches("Effect").count(), 4, "{text}");
 }
 
-/// Everything a PDF paints, in order: whether it is a glyph, whether it is stroked, its RGBA colour
-/// and, for a path, how many elements it has (a line has 2; letter outlines have many).
-fn painted(bytes: &[u8]) -> Vec<(bool, bool, [u8; 4], usize)> {
-    use hayro_interpret::font::Glyph;
-    use hayro_interpret::{
-        BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, InterpreterSettings, Paint, PathDrawMode, SoftMask,
-        interpret_page,
-    };
-    use hayro_syntax::Pdf;
-    struct Ex(Vec<(bool, bool, [u8; 4], usize)>);
-    impl Ex {
-        fn paint(&mut self, glyph: bool, stroke: bool, paint: &Paint<'_>, elements: usize) {
-            if let Paint::Color(c) = paint {
-                self.0.push((glyph, stroke, c.to_rgba().to_rgba8(), elements));
-            }
-        }
-    }
-    impl Device<'_> for Ex {
-        fn set_soft_mask(&mut self, _: Option<SoftMask<'_>>) {}
-        fn set_blend_mode(&mut self, _: BlendMode) {}
-        fn draw_path(&mut self, path: &kurbo::BezPath, _: kurbo::Affine, paint: &Paint<'_>, mode: &PathDrawMode) {
-            self.paint(false, matches!(mode, PathDrawMode::Stroke(_)), paint, path.elements().len());
-        }
-        fn push_clip_path(&mut self, _: &ClipPath) {}
-        fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'_>>, _: BlendMode) {}
-        fn draw_glyph(&mut self, _: &Glyph<'_>, _: kurbo::Affine, _: kurbo::Affine, paint: &Paint<'_>, mode: &GlyphDrawMode) {
-            self.paint(true, matches!(mode, GlyphDrawMode::Stroke(_)), paint, 0);
-        }
-        fn draw_image(&mut self, _: Image<'_, '_>, _: kurbo::Affine) {}
-        fn pop_clip_path(&mut self) {}
-        fn pop_transparency_group(&mut self) {}
-    }
-    let pdf = Pdf::new(bytes.to_vec()).expect("parse");
-    let cache = InterpreterCache::new();
-    let mut ex = Ex(Vec::new());
-    for page in pdf.pages().iter() {
-        let mut ctx = Context::new(kurbo::Affine::IDENTITY, kurbo::Rect::new(0.0, 0.0, 1.0, 1.0), &cache, pdf.xref(), InterpreterSettings::default());
-        interpret_page(page, &mut ctx, &mut ex);
-    }
-    ex.0
-}
-
-/// #2534: in a PDF with markup, a tracked run with a legacy outline and a WordArt fill keeps the
-/// outline (hollow letters drawn from their outlines, the glyphs kept only as invisible text) and
-/// drops only the WordArt fill; without markup the WordArt fill is painted.
-#[test]
-fn tracked_wordart_run_keeps_its_legacy_outline_in_pdf() {
-    use wordcraft_doc::props::Rgb;
-    use wordcraft_doc::wordart::{TextEffects, TextFill};
-    use wordcraft_doc::{Revision, RevisionKind};
-    const GREEN: [u8; 4] = [0, 200, 0, 255];
-    let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ana".into(), date: String::new(), move_name: None, date_utc: None });
-    let props = CharProps {
-        outline: Some(true),
-        text_effects: Some(Box::new(TextEffects {
-            fill: Some(TextFill::Solid { color: Rgb(GREEN[0], GREEN[1], GREEN[2]), transparency: 0.0 }),
-            ..Default::default()
-        })),
-        ins: Some(0),
-        ..Default::default()
-    };
-    d.body = vec![para_block(Paragraph::with_text("Outlined", props))];
-    let pdf = |include_markup| export(&d, &PdfOptions { include_markup, compress: false, ..Default::default() }).unwrap();
-
-    let plain = painted(&pdf(false));
-    assert!(plain.iter().any(|&(glyph, stroke, c, _)| !glyph && !stroke && c == GREEN), "without markup the WordArt fill is painted: {plain:?}");
-
-    let marked = pdf(true);
-    let drawn = painted(&marked);
-    assert!(drawn.iter().all(|&(_, _, c, _)| c != GREEN), "with markup the WordArt fill is dropped: {drawn:?}");
-    // Without the legacy outline the letters would be painted as ordinary, opaque glyphs.
-    assert!(drawn.iter().all(|&(glyph, _, c, _)| !glyph || c[3] == 0), "with markup the letters are hollow outlines: {drawn:?}");
-    // The insertion underline is a stroked line too; the letters' outlines are one path of many curves.
-    assert!(drawn.iter().any(|&(glyph, stroke, _, n)| !glyph && stroke && n > 20), "the letter outlines are stroked: {drawn:?}");
-    assert_eq!(squash(&extract_text(&marked).concat()), "Outlined");
-}
-
 #[test]
 fn shape_dash_arrays_export() {
     use wordcraft_doc::{
@@ -3850,7 +3268,6 @@ fn described_shapes_are_figures_with_their_description() {
         );
         let text_box = tagged_shape_pdf(Float { alt: described.clone(), ..float }, true);
         assert!(!text_box.contains("/Alt("), "{name}: a text box is not a Figure");
-        assert_eq!(text_box.matches("/S/Sect").count(), 1, "{name}: one section for the text box");
         assert_eq!(text_box.matches("/S/P").count(), 2, "{name}: the text box's text is read as a paragraph");
     }
 }
@@ -4055,172 +3472,6 @@ fn imposed_links_and_outlines_target_physical_sheets() {
         entry = e.get::<Dict>(b"Next");
     }
     assert!(headings >= 2);
-}
-
-#[test]
-fn pdf_inline_picture_links_use_the_drawn_rectangles() {
-    use hayro_syntax::object::{Array, Dict, String as PdfString};
-
-    let mut doc = Document::new();
-    let media = doc.add_media(png(), "png");
-    let wrapped = "https://example.com/wrapped-picture";
-    let drawing = "https://example.com/drawing-picture";
-    let text = "https://example.com/text-control";
-    let picture = |link: Option<&str>, (w, h)| {
-        let mut p = Paragraph::new();
-        let img = InlineObject::Image {
-            media: media.clone(),
-            w,
-            h,
-            alt: "Test picture".into(),
-            float: Default::default(),
-            crop: [0.0; 4],
-            fx: Default::default(),
-            ole: None,
-        };
-        p.insert_object(0, img, &CharProps { link: link.map(str::to_owned), ..Default::default() }).unwrap();
-        para_block(p)
-    };
-    doc.body = vec![
-        picture(Some(wrapped), (90., 45.)),
-        picture(Some(drawing), (120., 60.)),
-        para_block(Paragraph::with_text("Ordinary text link", CharProps { link: Some(text.into()), ..Default::default() })),
-        picture(None, (48., 24.)),
-        picture(Some("file:///unlinked-test.png"), (20., 10.)),
-    ];
-    let bytes = export(&doc, &PdfOptions::default()).unwrap();
-    let drawn = pdf_drawn_images(&bytes);
-    assert_eq!(drawn.len(), 4);
-    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
-    let annotations = pdf.pages()[0].raw().get::<Array>(b"Annots").unwrap();
-    let links: Vec<_> = annotations
-        .iter::<Dict>()
-        .map(|annot| {
-            let uri = annot.get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
-            let rect: Vec<_> = annot.get::<Array>(b"Rect").unwrap().iter::<f32>().map(f64::from).collect();
-            (String::from_utf8_lossy(uri.as_ref()).into_owned(), kurbo::Rect::new(rect[0], rect[1], rect[2], rect[3]))
-        })
-        .collect();
-    assert_eq!(links.iter().map(|(target, _)| target.as_str()).collect::<Vec<_>>(), [wrapped, drawing, text]);
-    assert!(same_box(links[0].1, drawn[0].2), "{:?} {:?}", links[0], drawn[0]);
-    assert!(same_box(links[1].1, drawn[1].2), "{:?} {:?}", links[1], drawn[1]);
-
-    let without_links = export(&doc, &PdfOptions { links: false, ..Default::default() }).unwrap();
-    assert_eq!(pdf_drawn_images(&without_links), drawn);
-    let no_links = hayro_syntax::Pdf::new(without_links).unwrap();
-    assert!(no_links.pages()[0].raw().get::<Array>(b"Annots").is_none_or(|a| a.iter::<Dict>().next().is_none()));
-}
-
-/// A linked inline picture's Link structure element holds the picture's Figure and the
-/// annotation's OBJR, so the link and the picture are read as one (#10017).
-#[test]
-fn a_linked_picture_figure_is_inside_its_link_element() {
-    use hayro_syntax::object::{Array, Dict, Name, Object};
-
-    let mut doc = Document::new();
-    let media = doc.add_media(png(), "png");
-    let mut p = Paragraph::with_text("See ", CharProps::default());
-    let img = InlineObject::Image {
-        media,
-        w: 90.,
-        h: 45.,
-        alt: "Test picture".into(),
-        float: Default::default(),
-        crop: [0.0; 4],
-        fx: Default::default(),
-        ole: None,
-    };
-    p.insert_object(p.len(), img, &CharProps { link: Some("https://example.com/picture".into()), ..Default::default() }).unwrap();
-    doc.body = vec![para_block(p)];
-
-    let bytes = export(&doc, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
-    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
-    let annots = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("page Annots");
-    let annot = annots.iter::<Dict>().next().expect("picture link annotation");
-    let annot_id = format!("{:?}", annot.obj_id().expect("indirect annotation"));
-    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
-    let tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
-
-    fn kids<'a>(dict: &Dict<'a>) -> Vec<Object<'a>> {
-        match (dict.get::<Array>(b"K"), dict.get::<Dict>(b"K")) {
-            (Some(k), _) => k.iter::<Object>().collect(),
-            (None, Some(d)) => vec![Object::Dict(d)],
-            _ => Vec::new(),
-        }
-    }
-    fn has_figure(dict: &Dict) -> bool {
-        kids(dict).into_iter().any(|o| match o {
-            Object::Dict(d) => d.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Figure") || has_figure(&d),
-            _ => false,
-        })
-    }
-    /// Each Link element: (its OBJR's annotation, whether a Figure is inside it).
-    fn links(dict: &Dict, out: &mut Vec<(Option<String>, bool)>) {
-        if dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link") {
-            let objr = kids(dict).into_iter().find_map(|o| match o {
-                Object::Dict(d) if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") => {
-                    d.get::<Dict>(b"Obj").and_then(|o| o.obj_id()).map(|id| format!("{id:?}"))
-                }
-                _ => None,
-            });
-            out.push((objr, has_figure(dict)));
-        }
-        for o in kids(dict) {
-            if let Object::Dict(d) = o {
-                links(&d, out);
-            }
-        }
-    }
-    let mut found = Vec::new();
-    links(&tree, &mut found);
-    assert!(
-        found.iter().any(|(objr, figure)| objr.as_deref() == Some(annot_id.as_str()) && *figure),
-        "the picture's Link ({annot_id}) holds no Figure: {found:?}"
-    );
-    assert!(found.iter().all(|(_, figure)| *figure), "a Link holding only its annotation: {found:?}");
-}
-
-/// A floating picture's link becomes an annotation over the picture as drawn, as an inline
-/// picture's does (#10018).
-#[test]
-fn pdf_floating_picture_link_covers_the_drawn_picture() {
-    use hayro_syntax::object::{Array, Dict, String as PdfString};
-    use wordcraft_doc::para::{Anchor, Float, Wrap};
-
-    let mut doc = Document::new();
-    let media = doc.add_media(png(), "png");
-    let target = "https://example.com/floating-picture";
-    let mut p = Paragraph::with_text("Anchor", CharProps::default());
-    let img = InlineObject::Image {
-        media,
-        w: 120.0,
-        h: 60.0,
-        alt: "Test picture".into(),
-        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 200.0, y: 300.0, ..Default::default() },
-        crop: [0.0; 4],
-        fx: Default::default(),
-        ole: None,
-    };
-    p.insert_object(0, img, &CharProps { link: Some(target.into()), ..Default::default() }).unwrap();
-    doc.body = vec![para_block(p)];
-    let bytes = export(&doc, &PdfOptions::default()).unwrap();
-    let drawn = pdf_drawn_images(&bytes);
-    assert_eq!(drawn.len(), 1);
-    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
-    let links: Vec<_> = pdf.pages()[0]
-        .raw()
-        .get::<Array>(b"Annots")
-        .into_iter()
-        .flat_map(|a| a.iter::<Dict>().collect::<Vec<_>>())
-        .map(|annot| {
-            let uri = annot.get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
-            let rect: Vec<_> = annot.get::<Array>(b"Rect").unwrap().iter::<f32>().map(f64::from).collect();
-            (String::from_utf8_lossy(uri.as_ref()).into_owned(), kurbo::Rect::new(rect[0], rect[1], rect[2], rect[3]))
-        })
-        .collect();
-    assert_eq!(links.len(), 1, "{links:?}");
-    assert_eq!(links[0].0, target);
-    assert!(same_box(links[0].1, drawn[0].2), "{:?} {:?}", links[0], drawn[0]);
 }
 
 #[test]
@@ -4476,31 +3727,21 @@ fn figure_tags_keep_story_paths_and_reordered_pages() {
 /// as Word's export does, where the document stores "9" for both.
 #[test]
 fn exported_page_references_show_the_page_or_words_error() {
-    use hayro_syntax::object::{Array, Dict};
-
     let field =
         |instr: &str| InlineObject::Field { instr: instr.into(), result: "9".into(), locked: false, dirty: false, code: false, form: String::new() };
-    let mut d = Document::from_text("See \nUnlinked \nMissing \nTarget");
-    for (i, instr) in [(0, r"PAGEREF Target \h"), (1, "PAGEREF Target"), (2, r"PAGEREF NoSuchMark \h")] {
+    let mut d = Document::from_text("See \nMissing \nTarget");
+    for (i, instr) in [(0, "PAGEREF Target"), (1, "PAGEREF NoSuchMark")] {
         let p = d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap();
         let n = p.len();
         p.insert_object(n, field(instr), &CharProps::default()).unwrap();
     }
-    let target = d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(3)).unwrap();
+    let target = d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(2)).unwrap();
     target.props.page_break_before = Some(true);
     target.insert_object(0, InlineObject::BookmarkStart { name: "Target".into() }, &CharProps::default()).unwrap();
-    let bytes = export(&d, &PdfOptions::default()).unwrap();
-    let text = extract_text(&bytes);
+    let text = extract_text(&export(&d, &PdfOptions::default()).unwrap());
     let first = squash(&text[0]);
     assert!(first.contains("See 2"), "{first}");
-    assert!(first.contains("Unlinked 2"), "{first}");
     assert!(first.contains("Missing Error! Bookmark not defined."), "{first}");
-    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
-    let annotations = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("the linked page reference produces an annotation");
-    let destinations: Vec<_> = annotations.iter::<Dict>().filter_map(|a| a.get::<Array>(b"Dest")).collect();
-    assert_eq!(destinations.len(), 1, "only the linked, existing bookmark has a destination");
-    let linked_page = destinations[0].raw_iter().next().unwrap().as_obj_ref().map(Into::into);
-    assert_eq!(linked_page, pdf.pages()[1].raw().obj_id());
 }
 
 #[test]
@@ -4901,283 +4142,6 @@ fn header_and_footer_link_annotations_are_tagged_on_every_page() {
     assert_eq!(top_roles, vec!["Div", "P", "Div", "Div", "P", "Div"], "header link before body, footer link after body");
 }
 
-/// A two-row table whose tall first row pushes the second onto page 2, in a document whose header
-/// and footer hold links when `links` is set.
-fn two_page_table(rows: [Vec<wordcraft_doc::Cell>; 2], links: bool) -> Document {
-    use wordcraft_doc::Row;
-    use wordcraft_doc::props::{HeightRule, RowProps};
-
-    let mut d = Document::new();
-    if links {
-        let header_props = CharProps { link: Some("https://header.example.com".into()), ..Default::default() };
-        let footer_props = CharProps { link: Some("https://footer.example.com".into()), ..Default::default() };
-        let header_id = d.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Header site", header_props))]);
-        let footer_id = d.add_part(wordcraft_doc::PartKind::Footer, vec![para_block(Paragraph::with_text("Footer site", footer_props))]);
-        d.last_section.headers.default = Some(header_id);
-        d.last_section.footers.default = Some(footer_id);
-    }
-    let [first, second] = rows;
-    let grid = vec![200.0; first.len()];
-    let tall =
-        Row { props: RowProps { height: Some(640.0), height_rule: HeightRule::Exact, ..Default::default() }, cells: first, ..Default::default() };
-    let next = Row { cells: second, ..Default::default() };
-    d.body = vec![Arc::new(Block::Table(Table { grid, rows: vec![tall, next], ..Default::default() }))];
-    d
-}
-
-/// A table that continues onto the next page: the rows there are read after page 1's footer link
-/// and page 2's header link, as a continued paragraph is (#8928).
-#[test]
-fn table_rows_on_the_next_page_are_read_after_the_footer_and_header_links() {
-    use hayro_syntax::object::{Dict, Name, Object};
-    use wordcraft_doc::Cell;
-
-    let d = two_page_table([vec![Cell::with_text("Page one")], vec![Cell::with_text("Page two")]], true);
-    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
-    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
-    assert_eq!(pdf.pages().len(), 2, "the second row goes to page 2");
-    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
-    let struct_tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
-    fn kids<'a>(d: &Dict<'a>) -> Vec<Dict<'a>> {
-        match d.get::<Object>(b"K") {
-            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
-            Some(Object::Dict(d)) => vec![d],
-            _ => Vec::new(),
-        }
-    }
-    let mut tops: Vec<Dict> = kids(&struct_tree);
-    while let [only] = tops.as_slice()
-        && only.get::<Name>(b"S").is_some_and(|s| s.as_str() == "Document")
-    {
-        tops = kids(only);
-    }
-    let top_roles: Vec<String> = tops.iter().map(|d| d.get::<Name>(b"S").map(|s| s.as_str().to_string()).unwrap_or_default()).collect();
-    // Page 1 header link, page 1 rows, page 1 footer link, page 2 header link, page 2 rows,
-    // page 2 footer link.
-    assert_eq!(top_roles, vec!["Div", "Table", "Div", "Div", "Table", "Div"], "page 2's rows come after the links between the pages");
-}
-
-/// A cell merged down across that split keeps no row span reaching into the next page's table,
-/// and keeps its span when the table stays whole.
-#[test]
-fn a_merge_across_a_split_table_spans_only_its_own_part() {
-    use wordcraft_doc::Cell;
-    use wordcraft_doc::props::VMerge;
-
-    let merged = |vmerge, text| {
-        let mut c = Cell::with_text(text);
-        c.props.vmerge = vmerge;
-        c
-    };
-    let row_spans = |rows, links| {
-        let d = two_page_table(rows, links);
-        let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap()).into_owned();
-        raw.matches("/RowSpan").count()
-    };
-    let one_merge =
-        || [vec![merged(VMerge::Restart, "Merged"), Cell::with_text("Page one")], vec![merged(VMerge::Continue, ""), Cell::with_text("Page two")]];
-    assert!(row_spans(one_merge(), false) > 0, "the whole table keeps its row span");
-    assert_eq!(row_spans(one_merge(), true), 0, "a split table's first part doesn't span into the second");
-    // A row of only merged cells has no content of its own to tag.
-    let all_merged =
-        [vec![merged(VMerge::Restart, "A"), merged(VMerge::Restart, "B")], vec![merged(VMerge::Continue, ""), merged(VMerge::Continue, "")]];
-    assert!(row_spans(all_merged, false) > 0, "a merge over a row of only merged cells keeps its span");
-
-    // A header row repeated at the top of page 2: the table's rows are `head`, two body rows and
-    // a tall last row on page 2.
-    use wordcraft_doc::props::{HeightRule, RowProps};
-    use wordcraft_doc::{Row, Table};
-    let with_header = |head: Cell, body: [Vec<Cell>; 2]| {
-        let mut d = two_page_table([vec![Cell::with_text("Head")], vec![Cell::with_text("Page two")]], true);
-        if let Some(Block::Table(t)) = d.body.first_mut().map(Arc::make_mut) {
-            let row = |cells, props| Row { cells, props, ..Default::default() };
-            let [one, two] = body;
-            t.grid = vec![200.0, 200.0];
-            t.rows = vec![
-                row(vec![head, Cell::with_text("Col")], RowProps { header: true, ..Default::default() }),
-                row(one, RowProps::default()),
-                row(two, RowProps::default()),
-                row(
-                    vec![Cell::with_text("Page two"), Cell::with_text("Three")],
-                    RowProps { height: Some(600.0), height_rule: HeightRule::Exact, ..Default::default() },
-                ),
-            ];
-        }
-        let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
-        assert_eq!(hayro_syntax::Pdf::new(bytes.clone()).unwrap().pages().len(), 2, "the last row goes to page 2");
-        String::from_utf8_lossy(&bytes).matches("/RowSpan").count()
-    };
-    let spans = with_header(Cell::with_text("Head"), one_merge());
-    assert!(spans > 0, "a repeated header row doesn't cut a merge wholly on page 1");
-    // A table in the header row is drawn whole on each page: each copy keeps its own span.
-    let mut head = Cell::with_text("");
-    let inner = Table { grid: vec![80.0, 80.0], rows: one_merge().map(|cells| Row { cells, ..Default::default() }).to_vec(), ..Default::default() };
-    head.blocks.insert(0, Arc::new(Block::Table(inner)));
-    let plain = [vec![Cell::with_text("One"), Cell::with_text("1")], vec![Cell::with_text("Two"), Cell::with_text("2")]];
-    assert!(with_header(head, plain) > 1, "each copy of a table in a repeated header row keeps its span");
-    // A middle row long enough to run over three pages: the first part holds it and the row above,
-    // and no part holds all three merged rows.
-    let mut long = Cell::with_text("");
-    long.blocks = (0..120).map(|i| para_block(Paragraph::with_text(&format!("Line {i}"), CharProps::default()))).collect();
-    let rows = [
-        vec![merged(VMerge::Restart, "Merged"), Cell::with_text("Top")],
-        vec![merged(VMerge::Continue, ""), long],
-        vec![merged(VMerge::Continue, ""), Cell::with_text("Bottom")],
-    ];
-    let mut d = two_page_table([vec![Cell::with_text("x")], vec![Cell::with_text("y")]], true);
-    if let Some(Block::Table(t)) = d.body.first_mut().map(Arc::make_mut) {
-        t.grid = vec![200.0, 200.0];
-        t.rows = rows.into_iter().map(|cells| Row { cells, ..Default::default() }).collect();
-    }
-    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
-    assert!(hayro_syntax::Pdf::new(bytes.clone()).unwrap().pages().len() >= 3, "the middle row runs over three pages");
-    let raw = String::from_utf8_lossy(&bytes);
-    assert_eq!(raw.matches("/RowSpan").count(), 1, "the first part keeps its span over the row that breaks");
-    assert!(raw.contains("/RowSpan 2"), "a span doesn't reach past its part's rows");
-}
-
-/// When a row breaks across pages and header or footer links split the table into parts, the
-/// second Table part's TR still emits empty TD cells for columns that finished on page 1 so the
-/// continuing cells stay in their columns (#10164).
-#[test]
-fn a_row_breaking_across_pages_keeps_its_column_positions() {
-    use hayro_syntax::object::{Dict, Name, Object};
-    use wordcraft_doc::props::{RowProps, VMerge};
-    use wordcraft_doc::{Cell, Row};
-
-    fn kids<'a>(d: &Dict<'a>) -> Vec<Dict<'a>> {
-        match d.get::<Object>(b"K") {
-            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
-            Some(Object::Dict(d)) => vec![d],
-            _ => Vec::new(),
-        }
-    }
-    fn role(d: &Dict<'_>) -> String {
-        d.get::<Name>(b"S").map(|s| s.as_str().to_string()).unwrap_or_default()
-    }
-    fn collect_tables<'a>(d: &Dict<'a>, out: &mut Vec<Dict<'a>>) {
-        if role(d) == "Table" {
-            out.push(d.clone());
-            return;
-        }
-        for k in kids(d) {
-            collect_tables(&k, out);
-        }
-    }
-    fn has_content(d: &Dict<'_>) -> bool {
-        match d.get::<Object>(b"K") {
-            Some(Object::Array(a)) => a.iter::<Object>().next().is_some(),
-            Some(_) => true,
-            None => false,
-        }
-    }
-    fn attr_i32(d: &Dict<'_>, key: &[u8]) -> Option<i32> {
-        match d.get::<Object>(b"A") {
-            Some(Object::Dict(a)) => a.get::<i32>(key),
-            Some(Object::Array(arr)) => arr.iter::<Dict>().find_map(|a| a.get::<i32>(key)),
-            _ => None,
-        }
-    }
-
-    let mut tall = Cell::with_text("");
-    tall.blocks = (0..50).map(|i| para_block(Paragraph::with_text(&format!("Line {i}"), CharProps::default()))).collect();
-
-    // 1. 3-column table with repeated header row and a breaking body row whose 3rd column continues.
-    let mut d = two_page_table([vec![Cell::with_text("x")], vec![Cell::with_text("y")]], true);
-    if let Some(Block::Table(t)) = d.body.first_mut().map(Arc::make_mut) {
-        t.grid = vec![140.0, 140.0, 140.0];
-        t.rows = vec![
-            Row {
-                props: RowProps { header: true, ..Default::default() },
-                cells: vec![Cell::with_text("H1"), Cell::with_text("H2"), Cell::with_text("H3")],
-                ..Default::default()
-            },
-            Row { cells: vec![Cell::with_text("A"), Cell::with_text("B"), tall.clone()], ..Default::default() },
-        ];
-    }
-    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
-    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
-    assert_eq!(pdf.pages().len(), 2, "the third column breaks onto page 2");
-    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
-    let struct_tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
-    let mut tables = Vec::new();
-    collect_tables(&struct_tree, &mut tables);
-    assert_eq!(tables.len(), 2, "header/footer links split the table into two Table elements");
-
-    let part2_rows = kids(&tables[1]);
-    assert_eq!(part2_rows.len(), 2, "part 2 has repeated header row and continued body row");
-    let part2_header_cells = kids(&part2_rows[0]);
-    assert_eq!(part2_header_cells.iter().map(role).collect::<Vec<_>>(), vec!["TH", "TH", "TH"]);
-    let part2_body_cells = kids(&part2_rows[1]);
-    assert_eq!(part2_body_cells.iter().map(role).collect::<Vec<_>>(), vec!["TD", "TD", "TD"]);
-    assert!(!has_content(&part2_body_cells[0]), "column 1 finished on page 1 so its placeholder TD is empty");
-    assert!(!has_content(&part2_body_cells[1]), "column 2 finished on page 1 so its placeholder TD is empty");
-    assert!(has_content(&part2_body_cells[2]), "column 3 holds the continued text in the 3rd TD");
-
-    // 2. A VMerge::Continue cell whose Restart was on page 1 gets a placeholder TD in part 2
-    // (not covered in part 2) while staying omitted in part 1.
-    let mut merged_start = Cell::with_text("M");
-    merged_start.props.vmerge = VMerge::Restart;
-    let mut merged_cont = Cell::with_text("");
-    merged_cont.props.vmerge = VMerge::Continue;
-
-    let mut d2 = two_page_table([vec![Cell::with_text("x")], vec![Cell::with_text("y")]], true);
-    if let Some(Block::Table(t)) = d2.body.first_mut().map(Arc::make_mut) {
-        t.grid = vec![130.0, 130.0, 130.0];
-        t.rows = vec![
-            Row { cells: vec![merged_start, Cell::with_text("Top1"), Cell::with_text("Top2")], ..Default::default() },
-            Row { cells: vec![merged_cont, Cell::with_text("Mid"), tall], ..Default::default() },
-        ];
-    }
-    let bytes2 = export(&d2, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
-    let pdf2 = hayro_syntax::Pdf::new(bytes2).unwrap();
-    assert_eq!(pdf2.pages().len(), 2, "the merged row breaks onto page 2");
-    let root2 = pdf2.xref().get::<Dict>(pdf2.xref().root_id()).unwrap();
-    let struct_tree2 = root2.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
-    let mut tables2 = Vec::new();
-    collect_tables(&struct_tree2, &mut tables2);
-    assert_eq!(tables2.len(), 2);
-
-    let p1_rows = kids(&tables2[0]);
-    assert_eq!(p1_rows.len(), 2);
-    // In part 1, row 0's col 0 has RowSpan 2 covering row 1's col 0, so row 1 has 2 TDs.
-    assert_eq!(attr_i32(&kids(&p1_rows[0])[0], b"RowSpan"), Some(2));
-    assert_eq!(kids(&p1_rows[1]).len(), 2);
-
-    let p2_rows = kids(&tables2[1]);
-    assert_eq!(p2_rows.len(), 1);
-    // In part 2, row 0 is absent, so row 1's col 0 is not covered and needs an empty TD before col 1 and col 2.
-    let p2_cells = kids(&p2_rows[0]);
-    assert_eq!(p2_cells.len(), 3);
-    assert!(!has_content(&p2_cells[0]));
-    assert!(!has_content(&p2_cells[1]));
-    assert!(has_content(&p2_cells[2]));
-
-    // 3. A spanned cell that finishes on page 1 keeps its ColSpan on its part-2 placeholder TD.
-    let mut span_col = Cell::with_text("Wide");
-    span_col.props.span = 2;
-    let mut d3 = two_page_table([vec![Cell::with_text("x")], vec![Cell::with_text("y")]], true);
-    if let Some(Block::Table(t)) = d3.body.first_mut().map(Arc::make_mut) {
-        t.grid = vec![120.0, 120.0, 120.0];
-        let mut tall3 = Cell::with_text("");
-        tall3.blocks = (0..50).map(|i| para_block(Paragraph::with_text(&format!("Line {i}"), CharProps::default()))).collect();
-        t.rows = vec![Row { cells: vec![span_col, tall3], ..Default::default() }];
-    }
-    let bytes3 = export(&d3, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
-    let pdf3 = hayro_syntax::Pdf::new(bytes3).unwrap();
-    assert_eq!(pdf3.pages().len(), 2);
-    let root3 = pdf3.xref().get::<Dict>(pdf3.xref().root_id()).unwrap();
-    let struct_tree3 = root3.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
-    let mut tables3 = Vec::new();
-    collect_tables(&struct_tree3, &mut tables3);
-    assert_eq!(tables3.len(), 2);
-    let p2_span_cells = kids(&kids(&tables3[1])[0]);
-    assert_eq!(p2_span_cells.len(), 2);
-    assert_eq!(attr_i32(&p2_span_cells[0], b"ColSpan"), Some(2));
-    assert!(!has_content(&p2_span_cells[0]));
-    assert!(has_content(&p2_span_cells[1]));
-}
-
 /// Neighbouring table cells carrying the same link URL keep separate Link elements, MCIDs, and
 /// OBJRs inside their own TD cells (both in RTL tables and when a right-aligned first cell puts
 /// the two runs within one em of each other).
@@ -5269,9 +4233,9 @@ fn table_cell_links_with_same_target_stay_in_their_own_cells() {
     }
 }
 
-/// A split heading has one heading tag, with its continuation read after the intervening footer and header.
+/// A paragraph's continuation must follow the footer and header between its pages.
 #[test]
-fn spanning_heading_has_one_heading_tag_and_keeps_link_order() {
+fn spanning_paragraph_links_follow_page_reading_order() {
     use hayro_syntax::object::{Array, Dict, Name, Object};
 
     let mut d = Document::new();
@@ -5282,9 +4246,7 @@ fn spanning_heading_has_one_heading_tag_and_keeps_link_order() {
     let footer = d.add_part(wordcraft_doc::PartKind::Footer, vec![para_block(linked("Footer", "footer"))]);
     d.last_section.headers.default = Some(header);
     d.last_section.footers.default = Some(footer);
-    let mut heading = linked("First page\u{c}Second page", "body");
-    heading.props.outline_level = Some(0);
-    d.body = vec![para_block(heading)];
+    d.body = vec![para_block(linked("First page\u{c}Second page", "body"))];
 
     let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
     let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
@@ -5298,14 +4260,14 @@ fn spanning_heading_has_one_heading_tag_and_keeps_link_order() {
             expected.push(format!("{:?}", annots[i].obj_id().unwrap()));
         }
     }
-    fn collect(o: Object<'_>, links: &mut Vec<String>) {
+    fn collect(o: Object<'_>, out: &mut Vec<String>) {
         match o {
-            Object::Array(a) => a.iter::<Object>().for_each(|o| collect(o, links)),
+            Object::Array(a) => a.iter::<Object>().for_each(|o| collect(o, out)),
             Object::Dict(d) => {
                 if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") {
-                    links.push(format!("{:?}", d.get::<Dict>(b"Obj").unwrap().obj_id().unwrap()));
+                    out.push(format!("{:?}", d.get::<Dict>(b"Obj").unwrap().obj_id().unwrap()));
                 } else if let Some(k) = d.get::<Object>(b"K") {
-                    collect(k, links);
+                    collect(k, out);
                 }
             }
             _ => {}
@@ -5315,259 +4277,5 @@ fn spanning_heading_has_one_heading_tag_and_keeps_link_order() {
     let tree = root.get::<Dict>(b"StructTreeRoot").unwrap();
     let mut actual = Vec::new();
     collect(tree.get::<Object>(b"K").unwrap(), &mut actual);
-    assert_eq!(heading_one_tags(&pdf), 1, "the second page continues the heading text without a duplicate heading tag");
     assert_eq!(actual, expected, "links must follow page reading order across a split paragraph");
-}
-
-/// Verifies that Thai text with stacked marks and composite vowels extracts cleanly
-/// without control characters or cross-cluster word corruption (#5883).
-#[test]
-fn thai_text_extracts_correctly() {
-    let original = "ห้อง ก๋วยเตี๋ยว น้ำ ที่นี่";
-    let d = Document::from_text(original);
-    let bytes = export(&d, &PdfOptions::default()).unwrap();
-
-    // 1. Full extraction preserves the original source spelling (`U+0E33`) via `/ActualText`:
-    let text = extract_text(&bytes).concat();
-    // No control characters or replacement characters in the extracted text (#5883).
-    assert!(!text.chars().any(|c| (c as u32) < 0x20 || c == '\u{FFFD}'), "{text:?}");
-    // Each word decodes to its own text, and specifically 'นี่' does not decode as 'น้ำ'.
-    assert!(text.contains("ห้อง"), "{text:?}");
-    assert!(text.contains("ก๋วยเตี๋ยว"), "{text:?}");
-    assert!(text.contains("น้ำ"), "{text:?}");
-    assert!(text.contains("ที่นี่"), "{text:?}");
-    assert!(!text.contains("ที่น้ำ"), "{text:?}");
-    assert_eq!(text.trim(), original);
-
-    // 2. Raw ToUnicode extraction without `/ActualText` yields decomposed NIKHAHIT + SARA AA:
-    let raw = extract_raw_tounicode_text(&bytes).concat();
-    let raw_expected = "ห้อง ก๋วยเตี๋ยว น\u{0E49}\u{0E4D}\u{0E32} ที่นี่";
-    // No control characters or replacement characters in raw ToUnicode (#5883).
-    assert!(!raw.chars().any(|c| (c as u32) < 0x20 || c == '\u{FFFD}'), "{raw:?}");
-    assert!(raw.contains("ห้อง"), "{raw:?}");
-    assert!(raw.contains("ก๋วยเตี๋ยว"), "{raw:?}");
-    assert!(raw.contains("ที่"), "{raw:?}");
-    assert!(raw.contains("นี่"), "{raw:?}");
-    assert!(!raw.contains("ที่น้ำ"), "{raw:?}");
-    assert!(raw.contains("น\u{0E49}\u{0E4D}\u{0E32}"), "{raw:?}");
-    assert_eq!(raw.trim(), raw_expected);
-    // Tone marks and vowels are present in ToUnicode CMap:
-    assert!(raw.contains('\u{0E49}'), "ToUnicode missing MAI THO: {raw:?}");
-    assert!(raw.contains('\u{0E48}'), "ToUnicode missing MAI EK: {raw:?}");
-    assert!(raw.contains('\u{0E4B}'), "ToUnicode missing MAI CHATTAWA: {raw:?}");
-    assert!(raw.contains('\u{0E35}'), "ToUnicode missing SARA II: {raw:?}");
-}
-
-/// #5883: Thai SARA AM in untagged paths (footers via `draw()`, and `tagged: false` exports)
-/// still emits `/ActualText` so viewers extract the original `U+0E33` spelling.
-#[test]
-fn thai_sara_am_in_footer_and_untagged_export_preserves_actual_text() {
-    let body_phrase = "บริษัท จำกัด";
-    let footer_phrase = "น้ำดื่ม";
-    let mut d = Document::from_text(body_phrase);
-    let footer_para = Paragraph::with_text(footer_phrase, Default::default());
-    let footer_id = d.add_part(wordcraft_doc::PartKind::Footer, vec![Arc::new(Block::Para(footer_para))]);
-    d.last_section.footers.default = Some(footer_id);
-
-    let tagged_bytes = export(&d, &PdfOptions::default()).unwrap();
-    let tagged_text = extract_text(&tagged_bytes).concat();
-    assert!(tagged_text.contains(body_phrase), "tagged export must preserve body SARA AM: {tagged_text:?}");
-    assert!(tagged_text.contains(footer_phrase), "tagged export must preserve footer SARA AM: {tagged_text:?}");
-
-    let untagged_bytes = export(&d, &PdfOptions { tagged: false, ..PdfOptions::default() }).unwrap();
-    let untagged_text = extract_text(&untagged_bytes).concat();
-    assert!(untagged_text.contains(body_phrase), "untagged export must preserve body SARA AM: {untagged_text:?}");
-    assert!(untagged_text.contains(footer_phrase), "untagged export must preserve footer SARA AM: {untagged_text:?}");
-}
-
-/// Verifies that Lao text with composite vowels (`\u{0EB3}`) extracts cleanly
-/// without control characters or cluster corruption (#5883).
-#[test]
-fn lao_text_extracts_correctly() {
-    let original = "ສະບາຍດີ ນ້ຳດື່ມ";
-    let d = Document::from_text(original);
-    let bytes = export(&d, &PdfOptions::default()).unwrap();
-
-    let text = extract_text(&bytes).concat();
-    assert!(!text.chars().any(|c| (c as u32) < 0x20 || c == '\u{FFFD}'), "{text:?}");
-    assert!(text.contains("ສະບາຍດີ"), "{text:?}");
-    assert!(text.contains("ນ້ຳດື່ມ"), "{text:?}");
-    assert_eq!(text.trim(), original);
-
-    let raw = extract_raw_tounicode_text(&bytes).concat();
-    let raw_expected = "ສະບາຍດີ ນ\u{0EC9}\u{0ECD}\u{0EB2}ດື່ມ";
-    assert!(!raw.chars().any(|c| (c as u32) < 0x20 || c == '\u{FFFD}'), "{raw:?}");
-    assert!(raw.contains("ສະບາຍດີ"), "{raw:?}");
-    assert!(raw.contains("ນ\u{0EC9}\u{0ECD}\u{0EB2}ດື່ມ"), "{raw:?}");
-    assert!(!raw.contains("ນ້ຳາດື່ມ"), "SARA AA must not be duplicated: {raw:?}");
-    assert_eq!(raw.trim(), raw_expected);
-}
-
-/// A font glyph shared by `นำ` and `น้ำ` preserves the original spelling in Full extraction
-/// and extracts cleanly through raw ToUnicode without `/ActualText` (#5883).
-#[test]
-fn thai_repeated_sara_am_raw_tounicode_is_exact() {
-    let original = "นำ น้ำ";
-    let d = Document::from_text(original);
-    let bytes = export(&d, &PdfOptions::default()).unwrap();
-    assert_eq!(extract_text(&bytes).concat().trim(), original);
-    let raw = extract_raw_tounicode_text(&bytes).concat();
-    let expected = "น\u{0E4D}\u{0E32} น\u{0E49}\u{0E4D}\u{0E32}";
-    assert_eq!(raw.trim(), expected, "{raw:?}");
-}
-
-/// A document containing both `ນຳ` and `ນ້ຳ` preserves the original spelling in Full extraction
-/// and extracts cleanly through raw ToUnicode without duplicating Lao NIKHAHIT (`\u{0ECD}`) (#5883).
-#[test]
-fn lao_repeated_sara_am_raw_tounicode_has_no_extra_nikhahit() {
-    let original = "ນຳ ນ້ຳ";
-    let d = Document::from_text(original);
-    let bytes = export(&d, &PdfOptions::default()).unwrap();
-    assert_eq!(extract_text(&bytes).concat().trim(), original);
-    let raw = extract_raw_tounicode_text(&bytes).concat();
-    assert!(!raw.chars().any(|c| (c as u32) < 0x20 || c == '\u{FFFD}'), "{raw:?}");
-    for word in raw.split_whitespace() {
-        assert!(word.chars().filter(|&c| c == '\u{0ECD}').count() <= 1, "extra U+0ECD in {word:?} ({raw:?})");
-    }
-    assert!(raw.contains("ນ\u{0EC9}\u{0ECD}\u{0EB2}"), "{raw:?}");
-}
-
-/// A document containing both SARA AM (`ำ`) and standalone SARA AA (`า`) (such as `ทำงาน` and `น้ำตา`)
-/// keeps original spelling in Full extraction without duplicating SARA AA in ToUnicode extractors (#5883).
-#[test]
-fn thai_sara_am_and_standalone_sara_aa_extract_cleanly() {
-    let original = "ทำงาน น้ำตา";
-    let d = Document::from_text(original);
-    let bytes = export(&d, &PdfOptions::default()).unwrap();
-    assert_eq!(extract_text(&bytes).concat().trim(), original);
-    let raw = extract_raw_tounicode_text(&bytes).concat();
-    assert!(!raw.chars().any(|c| (c as u32) < 0x20 || c == '\u{FFFD}'), "{raw:?}");
-    assert!(raw.contains("ท\u{0E4D}างาน"), "{raw:?}");
-    assert!(!raw.contains("ทำางาน"), "SARA AA must not be duplicated: {raw:?}");
-    assert!(raw.contains("น\u{0E49}\u{0E4D}\u{0E32}ตา"), "{raw:?}");
-    assert!(!raw.contains("น้ำาตา"), "SARA AA must not be duplicated: {raw:?}");
-    let expected = "ท\u{0E4D}างาน น\u{0E49}\u{0E4D}\u{0E32}ตา";
-    assert_eq!(raw.trim(), expected);
-}
-
-/// Verifies that mixed RTL and LTR text preserves correct visual and extraction ordering
-/// across cluster and direction boundaries (#5883).
-#[test]
-fn mixed_rtl_ltr_text_extracts_correctly() {
-    let mut p = Paragraph::with_text("Hello ", CharProps::default());
-    p.props.bidi = Some(true);
-    p.insert_text(p.len(), "עברית", &CharProps::default()).unwrap();
-    p.insert_text(p.len(), " World ", &CharProps::default()).unwrap();
-    p.insert_text(p.len(), "שלום", &CharProps::default()).unwrap();
-    p.insert_text(p.len(), " 123", &CharProps::default()).unwrap();
-    let mut d = Document::new();
-    d.body = vec![para_block(p)];
-    let bytes = export(&d, &PdfOptions::default()).unwrap();
-    let words = viewer_words(&bytes);
-    for w in ["Hello", "עברית", "World", "שלום", "123"] {
-        assert!(words.iter().any(|x| x == w), "{w:?} not extracted intact from {words:?}");
-    }
-    assert_eq!(words, ["123", "שלום", "World", "עברית", "Hello"]);
-}
-
-/// Verifies that Devanagari text with pre-base vowel signs (such as 'ि' U+093F)
-/// preserves logical character order and ActualText spans during PDF export (#5883).
-#[test]
-fn devanagari_prebase_vowels_extract_in_logical_order() {
-    let d = Document::from_text("किताब दिन हिंदी नमस्ते");
-    let bytes = export(&d, &PdfOptions::default()).unwrap();
-    let text = extract_text(&bytes).concat();
-    assert!(!text.chars().any(|c| (c as u32) < 0x20 || c == '\u{FFFD}'), "{text:?}");
-    assert!(text.contains("किताब"), "{text:?}");
-    assert!(text.contains("दिन"), "{text:?}");
-    assert!(text.contains("हिंदी"), "{text:?}");
-    assert!(text.contains("नमस्ते"), "{text:?}");
-    assert_eq!(text.trim(), "किताब दिन हिंदी नमस्ते");
-}
-
-/// What a reader sees of the catalog's `/ViewerPreferences`, the Info title and the page count.
-struct ViewerView {
-    display_doc_title: Option<bool>,
-    title: Option<String>,
-    pages: usize,
-}
-
-fn viewer_view(bytes: &[u8]) -> ViewerView {
-    use hayro_syntax::object::{Dict, String as PdfString};
-    let pdf = hayro_syntax::Pdf::new(bytes.to_vec()).expect("the export parses");
-    let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).expect("catalog");
-    let display_doc_title = catalog.get::<Dict<'_>>(b"ViewerPreferences").and_then(|vp| vp.get::<bool>(b"DisplayDocTitle"));
-    let info = pdf.xref().info_id().and_then(|id| pdf.xref().get::<Dict<'_>>(id));
-    let title = info.and_then(|i| i.get::<PdfString<'_>>(b"Title")).map(|t| String::from_utf8_lossy(t.as_bytes()).into_owned());
-    ViewerView { display_doc_title, title, pages: pdf.pages().len() }
-}
-
-/// The offsets after each `startxref` keyword, in file order.
-fn startxrefs(bytes: &[u8]) -> Vec<usize> {
-    let raw = String::from_utf8_lossy(bytes);
-    raw.match_indices("startxref").map(|(at, key)| raw[at + key.len()..].split_whitespace().next().unwrap().parse().unwrap()).collect()
-}
-
-#[test]
-fn titled_pdf_asks_viewers_to_show_the_title() {
-    for compress in [false, true] {
-        for (doc_title, opt_title) in [("Annual report", None), ("", Some("Title from options")), ("Doc title", Some("Override"))] {
-            let mut d = Document::from_text("Body text");
-            d.core.title = doc_title.into();
-            let opts = PdfOptions { title: opt_title.map(str::to_owned), compress, tagged: true, ..Default::default() };
-            let bytes = export(&d, &opts).unwrap();
-            let label = format!("compress={compress} title={doc_title:?} override={opt_title:?}");
-
-            let view = viewer_view(&bytes);
-            assert_eq!(view.display_doc_title, Some(true), "{label}");
-            assert!(view.title.is_some_and(|t| !t.is_empty()), "{label}: the Info title is kept");
-            assert_eq!(view.pages, 1, "{label}");
-
-            // An update, not a rewrite: the earlier revision is still the same bytes, and the new
-            // cross-reference section follows the old one through `/Prev`.
-            let marks = startxrefs(&bytes);
-            assert_eq!(marks.len(), 2, "{label}");
-            assert!(bytes[marks[1]..].starts_with(b"xref"), "{label}");
-            assert!(bytes[marks[0]..].starts_with(b"xref"), "{label}");
-            let raw = String::from_utf8_lossy(&bytes[marks[1]..]).into_owned();
-            assert!(raw.contains(&format!("/Prev {}", marks[0])), "{label}");
-            assert!(String::from_utf8_lossy(&bytes).contains("/DisplayDocTitle true"), "{label}");
-        }
-    }
-}
-
-#[test]
-fn untitled_pdf_leaves_the_viewer_preferences_out() {
-    for compress in [false, true] {
-        for (doc_title, opt_title) in [("", None), ("  \t", None), ("Doc title", Some("  ")), ("Doc title", Some(""))] {
-            let mut d = Document::from_text("Body text");
-            d.core.title = doc_title.into();
-            let opts = PdfOptions { title: opt_title.map(str::to_owned), compress, ..Default::default() };
-            let bytes = export(&d, &opts).unwrap();
-            let view = viewer_view(&bytes);
-            assert_eq!(view.display_doc_title, None, "compress={compress} {doc_title:?} {opt_title:?}");
-            assert_eq!(view.title, None);
-            assert_eq!(startxrefs(&bytes).len(), 1, "no update is appended");
-            assert!(!String::from_utf8_lossy(&bytes).contains("DisplayDocTitle"));
-        }
-    }
-}
-
-#[test]
-fn viewer_preferences_update_leaves_unexpected_files_alone() {
-    let mut d = Document::from_text("Body text");
-    d.core.title = "Titled".into();
-    let bytes = export(&d, &PdfOptions::default()).unwrap();
-
-    // A second pass over an updated file changes nothing.
-    assert_eq!(crate::viewer_prefs::display_doc_title(bytes.clone()), bytes);
-
-    // Input that is not what krilla writes comes back as it came, and never panics.
-    let mut cases: Vec<Vec<u8>> = vec![Vec::new(), b"startxref".to_vec(), b"%PDF-1.7\nstartxref\n99999\n%%EOF".to_vec()];
-    for cut in [10, bytes.len() / 2, bytes.len() - 3] {
-        cases.push(bytes[..cut].to_vec());
-    }
-    for case in cases {
-        assert_eq!(crate::viewer_prefs::display_doc_title(case.clone()), case);
-    }
 }
