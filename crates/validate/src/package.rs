@@ -362,8 +362,16 @@ pub(crate) struct Package {
     pub directory_truncated: bool,
 }
 
-/// Is the input a compound file holding an `EncryptedPackage` stream (a password-protected
-/// package)? A storage of that name does not count. Any open error means "not known to be encrypted". `craft_cfb` bounds its allocations.
+/// Is the input a compound file holding a complete `EncryptedPackage` stream (an encrypted
+/// package: password-protected or rights-managed)? A storage of that name does not count, and
+/// neither does a stream whose sector chain is cut short: a file truncated after its directory
+/// still opens as a compound file, but it is damage, not an encrypted package. `EncryptionInfo` is
+/// required to be complete only when it is present: a rights-managed package (IRM or a sensitivity
+/// label) carries `EncryptedPackage` without it. That absence only counts when the directory is
+/// whole ([`directory_is_complete`]), or a cut directory sector could have dropped the entry. Any
+/// open or read error means "not known to be encrypted". The streams are walked into a sink, never
+/// allocated, so a large encrypted package costs only its sector chain, which `craft_cfb` bounds by
+/// the input's length, and no stream-size limit can turn it into damage.
 fn is_encrypted_package(bytes: &[u8]) -> bool {
     observation_contract! {
         rules: "-";
@@ -376,10 +384,98 @@ fn is_encrypted_package(bytes: &[u8]) -> bool {
     let Ok(cf) = craft_cfb::CompoundFile::open(bytes) else {
         return false;
     };
-    cf.has_stream("EncryptedPackage")
+    directory_is_complete(bytes, cf.sector_size())
+        && stream_is_complete(&cf, "EncryptedPackage")
+        && (!cf.has_stream("EncryptionInfo") || stream_is_complete(&cf, "EncryptionInfo"))
 }
 
-/// Report an input that is not a readable zip: a password-protected package is only unexamined
+/// Is the directory chain whole? `craft_cfb` tolerates a cut last directory sector and discards
+/// any trailing partial entry (`as_chunks::<128>()`), so `cf.entry(...)` alone can still look
+/// sector-aligned when a second or later directory sector is cut before its first 128-byte entry
+/// completes. Walk the physical directory chain in `bytes` and verify every directory sector is a
+/// full `sector_size` bytes.
+fn directory_is_complete(bytes: &[u8], sector_size: usize) -> bool {
+    if bytes.len() < 512 || (sector_size != 512 && sector_size != 4096) {
+        return false;
+    }
+    let u32_at = |b: &[u8], at: usize| -> u32 { b.get(at..at + 4).and_then(|s| s.try_into().ok()).map_or(0, u32::from_le_bytes) };
+    let max_sectors = bytes.len() / sector_size + 1;
+    let entries_per_fat = sector_size / 4;
+    let n_fat = u32_at(bytes, 44) as usize;
+    let per_difat = entries_per_fat - 1;
+
+    let fat_sector_at = |slot: usize| -> Option<u32> {
+        if slot >= n_fat {
+            return None;
+        }
+        if slot < 109 {
+            let s = u32_at(bytes, 76 + slot * 4);
+            return (s <= craft_cfb::MAXREGSECT).then_some(s);
+        }
+        let mut rem = slot - 109;
+        let mut difat = u32_at(bytes, 68);
+        let mut difat_steps = 0usize;
+        while difat <= craft_cfb::MAXREGSECT {
+            difat_steps += 1;
+            if difat_steps > max_sectors {
+                return None;
+            }
+            let start = (difat as usize).checked_add(1)?.checked_mul(sector_size)?;
+            let sec = bytes.get(start..start.checked_add(sector_size)?)?;
+            if rem < per_difat {
+                let s = u32_at(sec, rem * 4);
+                return (s <= craft_cfb::MAXREGSECT).then_some(s);
+            }
+            rem -= per_difat;
+            difat = u32_at(sec, per_difat * 4);
+        }
+        None
+    };
+
+    let fat_next = |s: u32| -> Option<u32> {
+        let idx = usize::try_from(s).ok()?;
+        let fat_sec = fat_sector_at(idx / entries_per_fat)?;
+        let base = (fat_sec as usize).checked_add(1)?.checked_mul(sector_size)?;
+        let off = base.checked_add((idx % entries_per_fat) * 4)?;
+        Some(u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?))
+    };
+
+    let mut s = u32_at(bytes, 48);
+    let mut steps = 0usize;
+    while s != craft_cfb::ENDOFCHAIN {
+        if s > craft_cfb::MAXREGSECT || steps >= max_sectors {
+            return false;
+        }
+        let Some(end) = (s as usize).checked_add(2).and_then(|n| n.checked_mul(sector_size)) else {
+            return false;
+        };
+        if end > bytes.len() {
+            return false;
+        }
+        steps += 1;
+        let Some(next) = fat_next(s) else {
+            return false;
+        };
+        s = next;
+    }
+    steps > 0
+}
+
+/// Is `name` a root stream whose whole declared length is present in the file?
+fn stream_is_complete(cf: &craft_cfb::CompoundFile<'_>, name: &str) -> bool {
+    if !cf.has_stream(name) {
+        return false;
+    }
+    let Ok(id) = cf.find(name) else {
+        return false;
+    };
+    let Some(size) = cf.entry(id).map(|e| e.size) else {
+        return false;
+    };
+    cf.copy_stream_range(id, 0, size, std::io::sink()).is_ok()
+}
+
+/// Report an input that is not a readable zip: an encrypted package is only unexamined
 /// (Incomplete), anything else is `PKG-NOT-ZIP`.
 fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
     observation_contract! {
@@ -391,7 +487,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
         package_loss: "independent";
     }
     if is_encrypted_package(bytes) {
-        acc.note("the file is password-protected (an encrypted package); its contents were not examined".to_string());
+        acc.note("the file is encrypted (an encrypted package); its contents were not examined".to_string());
         acc.set_incomplete();
         return;
     }
@@ -399,7 +495,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 }
 
 /// Load a zip into the package model. Returns `None` only when the input is not a readable zip
-/// (after a `PKG-NOT-ZIP` finding, or a coverage note for a password-protected package): every
+/// (after a `PKG-NOT-ZIP` finding, or a coverage note for an encrypted package): every
 /// other problem becomes a finding or a coverage note.
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {

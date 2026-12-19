@@ -176,13 +176,166 @@ fn compound_file(streams: &[&str]) -> Vec<u8> {
     cf.into_inner().into_inner()
 }
 
-/// A password-protected package is a compound file, not damage: the verdict is Incomplete with a note.
+/// An encrypted package whose `EncryptedPackage` is `package_len` bytes, past the mini-stream cutoff so
+/// it fills regular sectors, with a small `EncryptionInfo`.
+fn large_encrypted_package(package_len: usize) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut cf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    cf.create_stream("/EncryptionInfo").unwrap().write_all(b"opaque bytes").unwrap();
+    let data: Vec<u8> = (0..package_len).map(|i| (i % 251) as u8).collect();
+    cf.create_stream("/EncryptedPackage").unwrap().write_all(&data).unwrap();
+    cf.flush().unwrap();
+    cf.into_inner().into_inner()
+}
+
+/// An encrypted package is a compound file, not damage: the verdict is Incomplete with a note.
 #[test]
 fn encrypted_package_is_incomplete_not_corrupt() {
     let report = validate_bytes(&compound_file(&["EncryptionInfo", "EncryptedPackage"]));
     assert_eq!(report.verdict, Verdict::Incomplete);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
-    assert!(report.coverage_notes.iter().any(|n| n.contains("password-protected") && n.contains("not examined")), "{:?}", report.coverage_notes);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("encrypted") && n.contains("not examined")), "{:?}", report.coverage_notes);
+}
+
+/// A rights-managed package (IRM or a sensitivity label) has `EncryptedPackage` but no
+/// `EncryptionInfo`: it is still an encrypted package, Incomplete, not damage.
+#[test]
+fn encrypted_package_without_encryption_info_is_incomplete() {
+    let report = validate_bytes(&compound_file(&["EncryptedPackage"]));
+    assert_eq!(report.verdict, Verdict::Incomplete);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("encrypted") && n.contains("not examined")), "{:?}", report.coverage_notes);
+}
+
+/// A real password-protected .docx (LibreOffice, Standard encryption; see `tests/fixtures/README.md`)
+/// is an encrypted package: Incomplete with a note, never `PKG-NOT-ZIP`.
+#[test]
+fn real_encrypted_docx_is_incomplete_not_zip() {
+    let report = validate_bytes(include_bytes!("../fixtures/encrypted-standard-libreoffice.docx"));
+    assert_eq!(report.verdict, Verdict::Incomplete);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("encrypted")), "{:?}", report.coverage_notes);
+}
+
+/// A large encrypted package is Incomplete; one cut inside its `EncryptedPackage` data still opens as a
+/// compound file (the directory survived) but is damage: `PKG-NOT-ZIP`, not "encrypted" (#10723).
+#[test]
+fn truncated_large_encrypted_package_is_not_zip() {
+    let whole = large_encrypted_package(64 * 1024);
+    let report = validate_bytes(&whole);
+    assert_eq!(report.verdict, Verdict::Incomplete);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("encrypted")), "{:?}", report.coverage_notes);
+
+    // Cut partway through the data sectors (the directory sectors precede them in this writer's
+    // layout when they survive); the cut file must still open, proving the directory survived.
+    let cut = &whole[..whole.len() * 3 / 4];
+    assert!(
+        craft_cfb::CompoundFile::open(cut).is_ok_and(|cf| cf.has_stream("EncryptedPackage")),
+        "the cut file should still open with its directory"
+    );
+    let report = validate_bytes(cut);
+    assert_eq!(report.verdict, Verdict::Fail);
+    assert_finding(&report, "PKG-NOT-ZIP", None);
+}
+
+/// A file cut inside its last directory sector still opens, but the entries after the cut are gone.
+/// If that drops `EncryptionInfo` while `EncryptedPackage` survives, the file must not pass for a
+/// rights-managed package (which lacks `EncryptionInfo`): it is damage, `PKG-NOT-ZIP` (#10723).
+#[test]
+fn encrypted_package_cut_inside_directory_is_not_zip() {
+    use craft_cfb::{Version, Writer};
+    let mut w = Writer::new(Version::V4);
+    w.stream(Writer::ROOT, "EncryptedPackage", vec![7; 64 * 1024]).unwrap();
+    w.stream(Writer::ROOT, "EncryptionInfo", b"opaque bytes".to_vec()).unwrap();
+    let mut f = w.finish();
+    assert_eq!(validate_bytes(&f).verdict, Verdict::Incomplete);
+
+    // The writer puts the FAT sector after the directory sector; move the directory to the end, as
+    // other writers do, by swapping the two sectors, the header's pointers and their FAT entries.
+    let ss = 4096;
+    let u32_at = |f: &[u8], o: usize| u32::from_le_bytes(f[o..o + 4].try_into().unwrap());
+    let (dir, fat) = (u32_at(&f, 48) as usize, u32_at(&f, 76) as usize);
+    assert_eq!(fat, dir + 1);
+    assert_eq!(f.len(), (fat + 2) * ss, "one directory sector, one FAT sector, last");
+    let sector = |n: usize| (n + 1) * ss;
+    let (d_bytes, f_bytes) = (f[sector(dir)..sector(dir) + ss].to_vec(), f[sector(fat)..sector(fat) + ss].to_vec());
+    f[sector(dir)..sector(dir) + ss].copy_from_slice(&f_bytes);
+    f[sector(fat)..sector(fat) + ss].copy_from_slice(&d_bytes);
+    f[48..52].copy_from_slice(&(fat as u32).to_le_bytes());
+    f[76..80].copy_from_slice(&(dir as u32).to_le_bytes());
+    let end = u32::to_le_bytes(0xFFFF_FFFE);
+    let fatsect = u32::to_le_bytes(0xFFFF_FFFD);
+    f[sector(dir) + dir * 4..][..4].copy_from_slice(&fatsect);
+    f[sector(dir) + fat * 4..][..4].copy_from_slice(&end);
+    assert_eq!(validate_bytes(&f).verdict, Verdict::Incomplete, "the rearranged file is intact");
+
+    // Cut inside the third entry (`EncryptionInfo`): the root and `EncryptedPackage` entries remain.
+    let cut = &f[..sector(fat) + 2 * 128 + 64];
+    let cf = craft_cfb::CompoundFile::open(cut).unwrap();
+    assert!(cf.has_stream("EncryptedPackage") && !cf.has_stream("EncryptionInfo"), "the cut should drop only EncryptionInfo");
+    let report = validate_bytes(cut);
+    assert_eq!(report.verdict, Verdict::Fail);
+    assert_finding(&report, "PKG-NOT-ZIP", None);
+}
+
+/// A V3 file cut 64 bytes into its second directory sector still has 4 parsed entries (sector-aligned
+/// at 512 bytes) after `craft_cfb` discards the partial entry. If `EncryptionInfo` was in that
+/// second sector, the file must still be `PKG-NOT-ZIP`, not treated as a rights-managed package.
+#[test]
+fn encrypted_package_cut_inside_second_directory_sector_is_not_zip() {
+    use craft_cfb::{Version, Writer};
+    let mut w = Writer::new(Version::V3);
+    w.stream(Writer::ROOT, "EncryptedPackage", vec![7; 64 * 1024]).unwrap();
+    w.stream(Writer::ROOT, "PaddingStream_001", b"a".to_vec()).unwrap();
+    w.stream(Writer::ROOT, "PaddingStream_002", b"b".to_vec()).unwrap();
+    w.stream(Writer::ROOT, "EncryptionInfo", b"opaque bytes".to_vec()).unwrap();
+    let mut f = w.finish();
+    assert_eq!(validate_bytes(&f).verdict, Verdict::Incomplete);
+
+    // Move the second directory sector to the very end of the file (after the FAT sectors) so we
+    // can truncate 64 bytes into it without disturbing the FAT or `EncryptedPackage`.
+    let ss = 512;
+    let u32_at = |f: &[u8], o: usize| u32::from_le_bytes(f[o..o + 4].try_into().unwrap());
+    let dir0 = u32_at(&f, 48) as usize;
+    let fat0 = u32_at(&f, 76) as usize;
+    let n_fat = u32_at(&f, 44) as usize;
+    let total_sectors = f.len() / ss - 1;
+    let last_sec = total_sectors - 1;
+    let sector = |n: usize| (n + 1) * ss;
+    // Read dir1 from the FAT (stored across fat0..fat0 + n_fat).
+    let fat_val = |f: &[u8], idx: usize| -> u32 {
+        let fat_sec = u32_at(f, 76 + (idx / (ss / 4)) * 4) as usize;
+        u32_at(f, sector(fat_sec) + (idx % (ss / 4)) * 4)
+    };
+    let set_fat_val = |f: &mut [u8], idx: usize, val: u32| {
+        let fat_sec = u32_at(f, 76 + (idx / (ss / 4)) * 4) as usize;
+        f[sector(fat_sec) + (idx % (ss / 4)) * 4..][..4].copy_from_slice(&val.to_le_bytes());
+    };
+    let dir1 = fat_val(&f, dir0) as usize;
+    assert_eq!(fat_val(&f, dir1), 0xFFFF_FFFE, "expected 2 directory sectors");
+    assert_eq!(last_sec, fat0 + n_fat - 1, "expected FAT sectors at the end");
+
+    // Swap dir1 with last_sec: update header FAT slot for last_sec's FAT sector, swap sector bytes,
+    // and update FAT entries for dir0 -> last_sec, last_sec -> ENDOFCHAIN, dir1 -> FATSECT.
+    let dir1_bytes = f[sector(dir1)..sector(dir1) + ss].to_vec();
+    let last_bytes = f[sector(last_sec)..sector(last_sec) + ss].to_vec();
+    f[sector(dir1)..sector(dir1) + ss].copy_from_slice(&last_bytes);
+    f[sector(last_sec)..sector(last_sec) + ss].copy_from_slice(&dir1_bytes);
+    f[76 + (n_fat - 1) * 4..][..4].copy_from_slice(&(dir1 as u32).to_le_bytes());
+    set_fat_val(&mut f, dir0, last_sec as u32);
+    set_fat_val(&mut f, last_sec, 0xFFFF_FFFE);
+    set_fat_val(&mut f, dir1, 0xFFFF_FFFD);
+    assert_eq!(validate_bytes(&f).verdict, Verdict::Incomplete, "the rearranged file is intact");
+
+    // Cut 64 bytes into the second directory sector (now at `last_sec`).
+    let cut = &f[..sector(last_sec) + 64];
+    let cf = craft_cfb::CompoundFile::open(cut).unwrap();
+    assert_eq!((0..).take_while(|&id| cf.entry(id).is_some()).count(), 4);
+    assert!(cf.has_stream("EncryptedPackage") && !cf.has_stream("EncryptionInfo"));
+    let report = validate_bytes(cut);
+    assert_eq!(report.verdict, Verdict::Fail);
+    assert_finding(&report, "PKG-NOT-ZIP", None);
 }
 
 /// A compound file without `EncryptedPackage` (a legacy `.doc`, say) and a truncated header stay `PKG-NOT-ZIP`.
@@ -197,7 +350,7 @@ fn compound_file_without_encrypted_package_is_not_zip() {
     }
 }
 
-/// Only an `EncryptedPackage` stream marks a password-protected package: a root storage of that name stays `PKG-NOT-ZIP`.
+/// Only an `EncryptedPackage` stream marks an encrypted package: a root storage of that name stays `PKG-NOT-ZIP`.
 #[test]
 fn encrypted_package_storage_is_not_zip() {
     use std::io::Cursor;
