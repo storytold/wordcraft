@@ -18949,6 +18949,36 @@ fn foreign_building_block_reserves_local_form_retained_only_in_a_session_entry()
     assert_eq!(s.doc, without_local);
 }
 
+#[test]
+fn text_from_file_keeps_inserted_radio_forms_separate_from_destination_forms() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-text-from-file-radios-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("other.odt");
+    std::fs::write(&path, odt_radio_fixture_with_prefix("Other")).unwrap();
+    let mut s = Session::new(crate::io::open_bytes("directions.odt", &odt_radio_fixture_with_prefix("")).unwrap());
+    let south = clipboard_radio(&s.doc, "South");
+    let east = clipboard_radio(&s.doc, "East");
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.textFromFile", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let inserted = [clipboard_radio(&s.doc, "OtherNorth").0, clipboard_radio(&s.doc, "OtherEast").0];
+    assert_eq!(clipboard_radio(&s.doc, "OtherSouth").0, inserted[0], "a group stays one group");
+    let forms = std::collections::BTreeSet::from([south.0, east.0, inserted[0], inserted[1]]);
+    assert_eq!(forms.len(), 4, "each inserted form gets an identity of its own");
+
+    run(&mut s, "developer.toggleCheckBox", json!({"control": "OtherNorth"}));
+    assert!(clipboard_radio(&s.doc, "OtherNorth").2);
+    assert!(!clipboard_radio(&s.doc, "OtherSouth").2);
+    assert_eq!(clipboard_radio(&s.doc, "South"), south, "the destination's choice is untouched");
+    assert_eq!(clipboard_radio(&s.doc, "East"), east);
+
+    let reopened = crate::io::open_bytes("directions.odt", &crate::io::save_bytes("directions.odt", &s.doc).unwrap()).unwrap();
+    assert!(clipboard_radio(&reopened, "South").2, "the groups stay apart in the saved file");
+    assert!(clipboard_radio(&reopened, "OtherNorth").2);
+    assert_ne!(clipboard_radio(&reopened, "South").0, clipboard_radio(&reopened, "OtherNorth").0);
+}
+
 fn spike_radio(s: &mut Session, label: &str) {
     let range = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.title == label).unwrap();
     let end = Pos { off: range.end.off + wordcraft_doc::para::OBJ.len_utf8(), ..range.end };
