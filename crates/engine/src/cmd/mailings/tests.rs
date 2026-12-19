@@ -361,6 +361,30 @@ fn rule_conditions_apply_the_tested_fields_numeric_picture() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "rounded more");
 }
 
+/// A numeric picture reads a recipient's amount in the document's language: in a German letter
+/// `1,234` from a semicolon list is 1.234, not 1234, and `12,35` is a number. A rule compares
+/// the same amount, and its typed value, the same way.
+#[test]
+fn numeric_pictures_read_recipient_amounts_in_the_document_language() {
+    let mut s = Session::new(Document::new());
+    std::sync::Arc::make_mut(&mut s.doc.styles).default_chr.lang = Some("de-DE".into());
+    s.run("mailings.recipients", &json!({"csv": "Cost;Name\n1,234;Ana\n12,35;Bo\n1.234,50;Cy"})).unwrap();
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    for instr in [r#"MERGEFIELD Cost \# "0.000""#, r#"IF { MERGEFIELD Cost \# "0.00" } > "100,5" "|big" "|small""#] {
+        s.run("insert.field", &json!({"instr": instr, "result": ""})).unwrap();
+    }
+    let expected = ["1.234|small", "12.350|small", "1234.500|big"];
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    for (i, record) in expected.iter().enumerate() {
+        assert_eq!(s.doc.plain_text(StoryRef::Body), *record, "record {}", i + 1);
+        if i + 1 < expected.len() {
+            s.run("mailings.next", &json!({})).unwrap();
+        }
+    }
+    s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), expected.join("\n"));
+}
+
 #[test]
 fn merge_rules_read_unquoted_numbers() {
     let mut s = Session::new(Document::new());

@@ -118,8 +118,10 @@ fn rule_field(t: &str) -> Option<String> {
 fn merge_field_text(s: &Session, instr: &str, name: &str, row: usize) -> (String, bool) {
     let raw = value(s, row, name);
     let picture = crate::cmd::table_formula::merge_field_picture(instr);
-    // Currency signs and digit grouping are read; a `%` value stays as it is, not losing its sign.
-    let number = picture.as_ref().filter(|_| !raw.contains('%')).and_then(|_| crate::cmd::table_formula::parse_number(&raw, None));
+    // Currency signs and digit grouping are read, in the document's language (`1,234` is 1.234
+    // in a German letter); a `%` value stays as it is, not losing its sign.
+    let lang = crate::cmd::default_lang(s);
+    let number = picture.as_ref().filter(|_| !raw.contains('%')).and_then(|_| crate::cmd::table_formula::parse_number(&raw, lang.as_deref()));
     let (text, formatted) = match (&picture, number) {
         (Some((picture, _)), Some(number)) => (crate::cmd::table_formula::format_picture(number, picture), true),
         _ => (raw, false),
@@ -148,9 +150,13 @@ fn condition(s: &Session, t: &str, row: usize) -> (bool, Vec<String>) {
     let tested = t.split_once('{').and_then(|(_, r)| r.split('}').next()).unwrap_or("");
     let (v, formatted) = merge_field_text(s, tested, &field, row);
     // Numbers compare as numbers (Word: "7" = "7.0"), everything else as text. A numeric picture
-    // may add currency signs, grouping or `%`, which don't make its result text.
-    let number = |x: &str| if formatted { crate::cmd::table_formula::parse_number(x, None) } else { x.trim().parse::<f64>().ok() };
-    let ord = match (number(&v), number(&cmp)) {
+    // may add currency signs, grouping or `%`, which don't make its result text. The picture
+    // writes English numbers; the typed value is in the document's language.
+    let lang = crate::cmd::default_lang(s);
+    let number = |x: &str, lang: Option<&str>| {
+        if formatted { crate::cmd::table_formula::parse_number(x, lang) } else { x.trim().parse::<f64>().ok() }
+    };
+    let ord = match (number(&v, None), number(&cmp, lang.as_deref())) {
         (Some(a), Some(b)) => a.partial_cmp(&b),
         _ => Some(v.as_str().cmp(cmp.as_str())),
     };
