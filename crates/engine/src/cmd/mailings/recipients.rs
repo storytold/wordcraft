@@ -142,7 +142,7 @@ pub(super) fn cell(x: &Value) -> String {
 
 /// A JSON value as a recipient cell; a JSON number is a stored number.
 fn json_cell(x: &Value) -> Cell {
-    Cell { text: cell(x), number: x.is_number() }
+    Cell { text: cell(x), number: x.as_f64().filter(|n| n.is_finite()) }
 }
 
 /// A recipient table from `rows` (objects keyed by field, or arrays in `fields` order). Without
@@ -256,7 +256,8 @@ pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
         };
         header_split(all, p::bool(v, "headers").unwrap_or(true))?
     };
-    let (rows, numbers): (Vec<Vec<String>>, Vec<Vec<bool>>) = rows.into_iter().map(|r| r.into_iter().map(|c| (c.text, c.number)).unzip()).unzip();
+    let (rows, numbers): (Vec<Vec<String>>, Vec<Vec<Option<f64>>>) =
+        rows.into_iter().map(|r| r.into_iter().map(|c| (c.text, c.number)).unzip()).unzip();
     s.merge.headers = headers;
     s.merge.source = rows.clone();
     s.merge.numbers = numbers;
@@ -278,7 +279,48 @@ pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
 
 /// A text list's records as cells: text, never a stored number.
 fn text_cells(rows: Vec<Vec<String>>) -> Vec<Vec<Cell>> {
-    rows.into_iter().map(|r| r.into_iter().map(|text| Cell { text, number: false }).collect()).collect()
+    rows.into_iter().map(|r| r.into_iter().map(|text| Cell { text, number: None }).collect()).collect()
+}
+
+/// After Edit Recipient List: a cell whose text is as it was keeps the number the list before
+/// stored for it (`headers`, `source`, `numbers`); a typed cell stays text, read in the
+/// document's language. A record is the one before with the same text in every field the two
+/// lists share; an edited, added or moved record's cell keeps a field's stored number when that
+/// text in that field was always the same stored number before.
+pub(super) fn keep_stored_numbers(m: &mut super::MergeState, headers: &[String], source: &[Vec<String>], numbers: &[Vec<Option<f64>>]) {
+    use std::collections::{HashMap, VecDeque};
+    if numbers.iter().all(|r| r.iter().all(Option::is_none)) {
+        return;
+    }
+    // For each field now, its column before.
+    let was: Vec<Option<usize>> = m.headers.iter().map(|h| headers.iter().position(|o| o.eq_ignore_ascii_case(h))).collect();
+    let stored = |j: usize, c: usize| numbers.get(j).and_then(|r| r.get(c)).copied().flatten();
+    // Records before by their text in the shared fields (in the order of the fields now).
+    let mut same: HashMap<Vec<&str>, VecDeque<usize>> = HashMap::new();
+    // A field's text before and the number it stored, if every cell with that text stored it.
+    let mut by_text: HashMap<(usize, &str), Option<f64>> = HashMap::new();
+    for (j, row) in source.iter().enumerate() {
+        let key = was.iter().map(|c| c.and_then(|c| row.get(c)).map_or("", String::as_str)).collect();
+        same.entry(key).or_default().push_back(j);
+        for (c, t) in row.iter().enumerate() {
+            let n = stored(j, c);
+            by_text.entry((c, t.as_str())).and_modify(|k| *k = k.filter(|k| Some(*k) == n)).or_insert(n);
+        }
+    }
+    for (i, row) in m.source.iter().enumerate() {
+        let key: Vec<&str> = was.iter().zip(row).map(|(c, t)| if c.is_some() { t.as_str() } else { "" }).collect();
+        let j = same.get_mut(&key).and_then(VecDeque::pop_front);
+        let Some(now) = m.numbers.get_mut(i) else { continue };
+        for ((n, t), c) in now.iter_mut().zip(row).zip(&was) {
+            let Some(c) = *c else { continue };
+            if n.is_none() {
+                *n = match j {
+                    Some(j) => stored(j, c),
+                    None => by_text.get(&(c, t.as_str())).copied().flatten(),
+                };
+            }
+        }
+    }
 }
 
 /// A text recipient list's characters: in `encoding` when given (a label such as `gbk`,

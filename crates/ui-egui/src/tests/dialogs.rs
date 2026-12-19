@@ -288,6 +288,30 @@ fn recipient_grid_holds_its_rows_while_a_cell_is_edited() {
     assert!(filter.find.is_empty() && !filter.only_merged && filter.held.is_none());
 }
 
+/// #11453: OK in Edit Recipient List edits the session's list, so an amount the list stores keeps
+/// its value in a German letter when another field of its record changes.
+#[test]
+fn recipient_list_dialog_keeps_stored_amounts() {
+    use crate::dialogs::host::testing;
+    let mut a = app();
+    Arc::make_mut(&mut a.session.doc.styles).default_chr.lang = Some("de-DE".into());
+    a.run("mailings.recipients", json!({"rows": [{"Cost": 12.346, "Name": "Ana"}]})).unwrap();
+    a.run("mailings.start", json!({"kind": "directory"})).unwrap();
+    a.run("insert.field", json!({"instr": r#"MERGEFIELD Cost \# "0.00""#, "result": ""})).unwrap();
+    dialogs::open(&mut a, "recipientList", &json!({})).expect("the dialog opens");
+    let mut h = testing::harness(a);
+    h.run_steps(2);
+    let id = craft::ui::dialog::dialog_id("recipientList");
+    let d = h.state_mut().dialog_host.get_mut_by_id::<RecipientListDialog>(id).expect("the recipient dialog is open");
+    let name = d.draft.fields.iter().position(|f| f == "Name").unwrap();
+    d.draft.rows[0][name] = "Anna".into();
+    testing::confirm(&mut h, id);
+    assert!(h.state().dialog_host.get::<RecipientListDialog>().is_none(), "OK closed the dialog");
+    assert_eq!(h.state().session.merge.source[0][name], "Anna");
+    h.state_mut().run("mailings.preview", json!({"value": true})).unwrap();
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "12.35");
+}
+
 /// #1576: the real Edit Recipient List grid in a harness (the dialog body, without the app
 /// around it): Find, merged-only, an edit while the search hides rows, remove, New Entry.
 #[test]

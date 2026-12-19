@@ -263,12 +263,15 @@ pub struct RecipientListDialog {
     editing: bool,
     /// "Use an Existing List…" was pressed; settle files the pick and closes.
     pick: bool,
+    /// The draft is the session's list: OK edits it (`mailings.editRecipients`), so cells left
+    /// as they were keep the numbers the list stores; otherwise OK loads a new list.
+    edits: bool,
     held: HeldAnswer<RecipientDraft>,
 }
 
 impl RecipientListDialog {
-    fn new(draft: RecipientDraft) -> Self {
-        RecipientListDialog { draft, editing: false, pick: false, held: HeldAnswer::new() }
+    fn new(draft: RecipientDraft, edits: bool) -> Self {
+        RecipientListDialog { draft, editing: false, pick: false, edits, held: HeldAnswer::new() }
     }
 }
 
@@ -279,7 +282,8 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
         return None;
     }
     let m = &app.session.merge;
-    let draft = if name == "recipientList" && !m.headers.is_empty() {
+    let edits = name == "recipientList" && !m.headers.is_empty();
+    let draft = if edits {
         // Every record (not only the filtered ones), with the filter to edit.
         RecipientDraft { fields: m.headers.clone(), rows: m.source.clone(), filter: RecipientFilter::from_session(m) }
     } else {
@@ -287,14 +291,16 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
         let rows = vec![vec![String::new(); fields.len()]];
         RecipientDraft { fields, rows, filter: RecipientFilter::default() }
     };
-    Some(open_with(app, parent, RecipientListDialog::new(draft), DialogHooks { prepare: None, settle }))
+    Some(open_with(app, parent, RecipientListDialog::new(draft, edits), DialogHooks { prepare: None, settle }))
 }
 
 /// Files the held draft: loads the table, then applies the filter; a refusal is the dialog's.
 /// "Use an Existing List…" hands over to the picker and closes.
 /// Returns `true` only once the dialog is gone and its result is taken: the hook files again after a refusal.
 fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
-    let Some((filed, pick)) = app.dialog_host.get_mut_by_id::<RecipientListDialog>(id).map(|d| (d.held.take(), std::mem::take(&mut d.pick))) else {
+    let Some((filed, pick, edits)) =
+        app.dialog_host.get_mut_by_id::<RecipientListDialog>(id).map(|d| (d.held.take(), std::mem::take(&mut d.pick), d.edits))
+    else {
         let _ = app.dialog_host.take_by_id::<RecipientListDialog>(id);
         return Settle::Done;
     };
@@ -304,13 +310,15 @@ fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
         return Settle::Keep;
     }
     let Some(draft) = filed else { return Settle::Keep };
+    let edits = edits && !app.session.merge.headers.is_empty();
     let result = recipient_table(&draft.fields, &draft.rows)
         .map_err(|e| tl!(e).to_string())
-        .and_then(|params| app.load_recipients(params))
-        // A new list starts unfiltered; the dialog's filter and sort apply to it.
-        .and_then(
-            |_| if draft.filter.is_empty() { Ok(Value::Null) } else { app.run("mailings.filterRecipients", draft.filter.params(&draft.fields)) },
-        );
+        .and_then(|params| if edits { app.run("mailings.editRecipients", params) } else { app.load_recipients(params) })
+        // A new list starts unfiltered, an edited one keeps its filter; the dialog's filter and
+        // sort replace it.
+        .and_then(|_| {
+            if draft.filter.is_empty() && !edits { Ok(Value::Null) } else { app.run("mailings.filterRecipients", draft.filter.params(&draft.fields)) }
+        });
     if let Some(d) = app.dialog_host.get_mut_by_id::<RecipientListDialog>(id) {
         d.held.answer(result.map(|_| ()).map_err(Into::into));
     }
@@ -557,7 +565,7 @@ impl StackDialog for RecipientListDialog {
     }
 
     fn show(&mut self, ui: &mut egui::Ui, _stack: &DialogStack) -> Option<DialogResult<()>> {
-        let RecipientListDialog { draft, editing, pick, held } = self;
+        let RecipientListDialog { draft, editing, pick, held, .. } = self;
         let out = FormDialog::new(tl!("Recipient List"), Bind::bound(draft)).held(held).show(ui, |ui, _cx, d| recipient_body(ui, d, editing, pick));
         if out.accepted.is_some() { Some(DialogResult::Ok(())) } else { out.closed.map(|_| DialogResult::Cancel) }
     }

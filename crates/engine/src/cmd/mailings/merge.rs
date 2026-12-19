@@ -78,15 +78,11 @@ fn value(s: &Session, row: usize, field: &str) -> String {
     s.merge.rows.get(row).and_then(|r| r.get(i)).cloned().unwrap_or_default()
 }
 
-/// Whether `field` of `row` is a number the list stores ([`super::MergeState::numbers`]).
-fn stored_number(s: &Session, row: usize, field: &str) -> bool {
-    let Some(i) = field_column(&s.merge.headers, field) else { return false };
-    s.merge.order.get(row).and_then(|&k| s.merge.numbers.get(k)).and_then(|r| r.get(i)).copied().unwrap_or(false)
-}
-
-/// A stored number's text (a point decimal, no grouping) as a number, in any document language.
-fn stored_value(x: &str) -> Option<f64> {
-    x.trim().parse::<f64>().ok().filter(|n| n.is_finite())
+/// The number `field` of `row` stores ([`super::MergeState::numbers`]), the same in any
+/// document language.
+fn stored_number(s: &Session, row: usize, field: &str) -> Option<f64> {
+    let i = field_column(&s.merge.headers, field)?;
+    s.merge.order.get(row).and_then(|&k| s.merge.numbers.get(k)).and_then(|r| r.get(i)).copied().flatten()
 }
 
 pub(super) fn address_block(s: &Session, row: usize) -> String {
@@ -131,13 +127,13 @@ fn merge_field_text(s: &Session, instr: &str, name: &str, row: usize) -> (String
     let picture = crate::cmd::table_formula::merge_field_picture(instr);
     // Currency signs and digit grouping are read, in the document's language (`1,234` is 1.234
     // in a German letter); a `%` value stays as it is, not losing its sign. A number the list
-    // stores is written the same in any language.
+    // stores is the same amount in any language, whatever its text shows.
     let lang = crate::cmd::default_lang(s);
     let stored = stored_number(s, row, name);
     let number = picture
         .as_ref()
         .filter(|_| !raw.contains('%'))
-        .and_then(|_| if stored { stored_value(&raw) } else { crate::cmd::table_formula::parse_number(&raw, lang.as_deref()) });
+        .and_then(|_| stored.or_else(|| crate::cmd::table_formula::parse_number(&raw, lang.as_deref())));
     let (text, formatted) = match (&picture, number) {
         (Some((picture, _)), Some(number)) => (crate::cmd::table_formula::format_picture(number, picture), true),
         _ => (raw, false),
@@ -174,13 +170,7 @@ fn condition(s: &Session, t: &str, row: usize) -> (bool, Vec<String>) {
     let typed = |x: &str| {
         if formatted || comma { crate::cmd::table_formula::parse_number(x, lang.as_deref()) } else { x.trim().parse::<f64>().ok() }
     };
-    let shown = if formatted {
-        crate::cmd::table_formula::parse_number(&v, None)
-    } else if stored_number(s, row, &field) {
-        stored_value(&v)
-    } else {
-        typed(&v)
-    };
+    let shown = if formatted { crate::cmd::table_formula::parse_number(&v, None) } else { stored_number(s, row, &field).or_else(|| typed(&v)) };
     let ord = match (shown, typed(&cmp)) {
         (Some(a), Some(b)) => a.partial_cmp(&b),
         _ => Some(v.as_str().cmp(cmp.as_str())),

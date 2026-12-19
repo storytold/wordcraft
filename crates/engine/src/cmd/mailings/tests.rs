@@ -410,6 +410,26 @@ fn stored_recipient_numbers_keep_their_value_in_any_document_language() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "12.35|same\n12.35|same");
 }
 
+/// Edit Recipient List keeps the numbers the list stores in the cells it leaves as they were,
+/// even when records are renamed, moved or removed, while a typed amount is read in the
+/// document's language.
+#[test]
+fn edited_recipient_lists_keep_their_stored_numbers() {
+    let mut s = Session::new(Document::new());
+    std::sync::Arc::make_mut(&mut s.doc.styles).default_chr.lang = Some("de-DE".into());
+    s.run("mailings.recipients", &json!({"rows": [{"Cost": 12.346, "Name": "Ana"}, {"Cost": 7.5, "Name": "Bo"}, {"Cost": 3, "Name": "Cy"}]}))
+        .unwrap();
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    s.run("insert.field", &json!({"instr": r#"MERGEFIELD Cost \# "0.00""#, "result": ""})).unwrap();
+    let list = s.run("mailings.editRecipients", &json!({})).unwrap();
+    let rows = list["rows"].as_array().unwrap();
+    // Bo moves first, Ana is renamed, Cy goes, and a typed German amount is added.
+    let edited = json!([rows[1], [rows[0][0], "Anna"], ["1,5", "Dee"]]);
+    s.run("mailings.editRecipients", &json!({"fields": list["headers"], "rows": edited})).unwrap();
+    s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "7.50\n12.35\n1.50");
+}
+
 /// #11453: a rule without a picture reads the recipient's amount and its typed value in the
 /// document's language, so `12,35` equals `12,350` in a German letter.
 #[test]

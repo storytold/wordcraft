@@ -26,8 +26,8 @@ use merge::{address_map, field_column, finish, go_to, merge_fields, step};
 pub use merge::{merge_range, refresh};
 #[cfg(test)]
 use merge::{mergefield_name, placeholder};
-use recipients::recipients;
 pub use recipients::{CsvLimits, MAX_CELLS, MAX_FIELDS, MAX_TEXT_BYTES, RECIPIENT_EXTENSIONS, RECIPIENT_LIMITS, is_spreadsheet_name, parse_csv};
+use recipients::{keep_stored_numbers, recipients};
 
 /// The mail-merge data source and preview state (lives in the session, not the document).
 #[derive(Clone, Debug, Default)]
@@ -38,9 +38,9 @@ pub struct MergeState {
     pub rows: Vec<Vec<String>>,
     /// Every record of the list, in file order (Edit Recipient List edits these).
     pub source: Vec<Vec<String>>,
-    /// Which cells of [`MergeState::source`] are numbers the list stores (a JSON number, a
-    /// spreadsheet's number cell), written with a point decimal in any document language.
-    pub numbers: Vec<Vec<bool>>,
+    /// The numbers the cells of [`MergeState::source`] store (a JSON number, a spreadsheet's
+    /// number or currency cell): the same amount in any document language.
+    pub numbers: Vec<Vec<Option<f64>>>,
     /// The [`MergeState::source`] record each of [`MergeState::rows`] is.
     pub order: Vec<usize>,
     /// Filter Recipients: which records merge (none: all).
@@ -85,7 +85,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 // Edited records keep the list's filter and sort (rules on removed fields drop).
                 // Copies, so a list that fails to load leaves the filter and sort as they were.
                 let (filter, sort) = (s.merge.filter.clone(), s.merge.sort.clone());
+                // Cells left as they were keep the numbers they store; typed text is the document's.
+                let (headers, source, numbers) = (s.merge.headers.clone(), s.merge.source.clone(), s.merge.numbers.clone());
                 let r = recipients(s, &json!({"rows": v.get("rows"), "fields": v.get("fields")}))?;
+                keep_stored_numbers(&mut s.merge, &headers, &source, &numbers);
                 s.merge.filter = filter;
                 s.merge.sort = sort;
                 apply_filter(s);

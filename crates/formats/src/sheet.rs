@@ -60,21 +60,30 @@ pub fn sheet_names(bytes: &[u8]) -> Result<Vec<String>, String> {
     Err("not an Excel or OpenDocument spreadsheet".into())
 }
 
-/// A cell as a recipient list reads it: its text, and whether it is a number the workbook stores
-/// (its text then has a point decimal and no grouping, whatever language the sheet shows it in).
+/// A cell as a recipient list reads it: its text, and the number the workbook stores for it, if
+/// any (the same amount whatever language the sheet shows it in, and whatever its text shows: a
+/// currency cell's text may be `$1,234`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cell {
     pub text: String,
-    pub number: bool,
+    pub number: Option<f64>,
 }
 
 impl Cell {
     fn text(text: String) -> Self {
-        Cell { text, number: false }
+        Cell { text, number: None }
     }
 
     fn of(v: &Value) -> Self {
-        Cell { text: format_value(v), number: matches!(v, Value::Number(n) if n.is_finite()) }
+        Cell { text: format_value(v), number: stored(v) }
+    }
+}
+
+/// The finite number a cell value stores, if any.
+fn stored(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) if n.is_finite() => Some(*n),
+        _ => None,
     }
 }
 
@@ -83,7 +92,7 @@ pub fn read_rows(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<S
     Ok((names, rows.into_iter().map(|row| row.into_iter().map(|c| c.text).collect()).collect()))
 }
 
-/// [`read_rows`] with each cell saying whether it is a stored number.
+/// [`read_rows`] with each cell's stored number.
 pub fn read_cells(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<Cell>>), String> {
     if craft_xls::is_xls(bytes) {
         let read = craft_xls::read(bytes).map_err(|e| e.to_string())?;
@@ -211,7 +220,8 @@ fn format_value(v: &Value) -> String {
 /// dates and times from `office:date-value` / `office:time-value` in ISO 8601 form (`yyyy-mm-dd`,
 /// `yyyy-mm-dd hh:mm[:ss]`, `hh:mm[:ss]`), booleans as `TRUE`/`FALSE`, and strings, percentages
 /// and currencies as the cell's text (their value when the text is blank). A value that does not
-/// parse falls back to the text. A covered cell under a merged cell is blank.
+/// parse falls back to the text. A covered cell under a merged cell is blank. A currency keeps
+/// its stored amount beside the text it shows; a percentage shown as text stays text.
 ///
 /// A float merges its value, not the text its number format shows: a ZIP code `01234` shown
 /// through the format `00000` merges as `1234`, and `1,234` shown with a thousands separator
@@ -226,6 +236,7 @@ fn ods_value(c: &craft_ods::Cell) -> Cell {
         (Some(T::Date), Some(v)) => iso_datetime(v).map(Cell::text),
         (Some(T::Time), Some(v)) => iso_time(v).map(Cell::text),
         (Some(T::Percentage | T::Currency | T::String), Some(_)) if c.text.is_empty() => c.value().map(|v| Cell::of(&v)),
+        (Some(T::Currency), Some(_)) => Some(Cell { text: c.text.clone(), number: c.value().as_ref().and_then(stored) }),
         _ => None,
     };
     typed.map(|t| Cell { text: clamp_cell(t.text), ..t }).unwrap_or_else(|| Cell::text(clamp_cell(c.text.clone())))
@@ -449,6 +460,21 @@ mod tests {
         assert_eq!(rows[1], ["Ada  L\nx", "", "3.5", "2024-03-05", "FALSE", "13:45"]);
         assert_eq!(rows[1], rows[2]);
         assert_eq!(rows[3], ["2024-03-05 13:45:30", "someday", "25%", "9"]);
+    }
+
+    /// A currency cell shows its text but keeps the amount it stores, so a merge in any language
+    /// reads `$1,234` as 1234.
+    #[test]
+    fn an_ods_currency_with_text_keeps_its_stored_amount() {
+        let book = spreadsheet(
+            r#"<table:table table:name="Costs">
+              <table:table-row><table:table-cell office:value-type="currency" office:currency="USD" office:value="1234"><text:p>$1,234</text:p></table:table-cell></table:table-row>
+            </table:table>"#,
+        )
+        .unwrap();
+        let (_, rows) = read_cells(&book, Pick::Name("Costs")).unwrap();
+        assert_eq!(rows, [[Cell { text: "$1,234".into(), number: Some(1234.0) }]]);
+        assert_eq!(read_rows(&book, Pick::Name("Costs")).unwrap().1, [["$1,234"]]);
     }
 
     #[test]
