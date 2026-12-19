@@ -3856,6 +3856,81 @@ fn described_shapes_are_figures_with_their_description() {
 }
 
 #[test]
+fn text_box_anchored_in_table_cell_nests_inside_cell_and_reads_before_later_cells() {
+    use hayro_syntax::Pdf;
+    use hayro_syntax::object::{Dict, Name, Object};
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+
+    let mut d = Document::new();
+    let story = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Inside box", CharProps::default()))]);
+    let textbox = InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 120.0,
+        h: 40.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 72.0, y: 200.0, ..Default::default() },
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let mut cell_a = Paragraph::with_text("Cell A", CharProps::default());
+    cell_a.insert_object(cell_a.len(), textbox, &CharProps::default()).unwrap();
+
+    let mut t = Table::new(1, 2, 400.0);
+    t.rows[0].cells[0].blocks = vec![para_block(cell_a)];
+    t.rows[0].cells[1].blocks = vec![para_block(Paragraph::with_text("Cell B", CharProps::default()))];
+    d.body = vec![Arc::new(Block::Table(t))];
+
+    let pdf = Pdf::new(export(&d, &PdfOptions { tagged: true, ..Default::default() }).unwrap()).unwrap();
+    let struct_tree = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap().get::<Dict>(b"StructTreeRoot").unwrap();
+    fn kids<'a>(dict: &Dict<'a>) -> Vec<Dict<'a>> {
+        match dict.get::<Object>(b"K").unwrap() {
+            Object::Array(arr) => arr.iter::<Dict>().collect(),
+            Object::Dict(child) => vec![child],
+            other => panic!("unexpected /K: {other:?}"),
+        }
+    }
+    let root_kids = kids(&struct_tree);
+    let doc_kids = if root_kids.len() == 1 && root_kids[0].get::<Name>(b"S").is_some_and(|s| s.as_str() == "Document") {
+        kids(&root_kids[0])
+    } else {
+        root_kids
+    };
+    assert_eq!(doc_kids.len(), 1, "only the Table should be at Document root");
+    let table_dict = &doc_kids[0];
+    assert_eq!(table_dict.get::<Name>(b"S").unwrap().as_str(), "Table");
+
+    let trs = kids(table_dict);
+    assert_eq!(trs.len(), 1);
+    assert_eq!(trs[0].get::<Name>(b"S").unwrap().as_str(), "TR");
+    let tds = kids(&trs[0]);
+    assert_eq!(tds.len(), 2);
+
+    // First cell holds P ("Cell A") and Sect -> P ("Inside box").
+    let td0_kids = kids(&tds[0]);
+    let td0_roles: Vec<_> = td0_kids.iter().map(|k| k.get::<Name>(b"S").unwrap().as_str().to_owned()).collect();
+    assert_eq!(td0_roles, ["P", "Sect"]);
+    let sect = &td0_kids[1];
+    let sect_kids = kids(sect);
+    assert_eq!(sect_kids.len(), 1);
+    assert_eq!(sect_kids[0].get::<Name>(b"S").unwrap().as_str(), "P");
+
+    // Verify parent chain from the text box's P up to Table: P -> Sect -> TD -> TR -> Table.
+    assert_eq!(sect_kids[0].get_ref(b"P").map(Into::into), sect.obj_id());
+    assert_eq!(sect.get_ref(b"P").map(Into::into), tds[0].obj_id());
+    assert_eq!(tds[0].get_ref(b"P").map(Into::into), trs[0].obj_id());
+    assert_eq!(trs[0].get_ref(b"P").map(Into::into), table_dict.obj_id());
+
+    // Second cell holds P ("Cell B").
+    let td1_kids = kids(&tds[1]);
+    assert_eq!(td1_kids.len(), 1);
+    assert_eq!(td1_kids[0].get::<Name>(b"S").unwrap().as_str(), "P");
+}
+
+#[test]
 fn a_watermark_fills_its_box() {
     // Word stretches the watermark's text over its shape (`fitshape`): one em down the box's
     // height, the advance across its width, the box centred on the margins. WordCraft made the
