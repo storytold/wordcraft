@@ -66,6 +66,15 @@ pub struct Style {
     /// list inherited from the based-on style, while an explicit old list stays explicit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub old_numbering_from_base: bool,
+    /// The list level of a style that inherits its list (`numbering_from_base`) while no style in
+    /// its based-on chain names one: its numbering is `None` until a base gains a list, and then
+    /// takes that list at this level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_numbering_level: Option<u8>,
+    /// The `pending_numbering_level` the style had before its paragraph change; rejecting restores
+    /// it so the inherited list can come back once a base names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_pending_numbering_level: Option<u8>,
     /// Table style: conditional formatting for header row, banding etc.
     pub table: Option<TableStyleParts>,
 }
