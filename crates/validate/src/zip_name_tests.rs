@@ -82,3 +82,24 @@ fn twin_walk_refuses_counts_past_the_cap_before_any_state() {
     };
     assert!(at(4) && !at(5), "R = cap - 1 is inside, R = cap is not");
 }
+
+#[test]
+fn canonical_tail_rewrites_a_partial_local_offset() {
+    let window = 22 + 0xFFFF + 76;
+    let name = [b't'; 64];
+    // Synthetic stored data puts the original offset above 16 MiB, so even its highest byte
+    // differs from the canonical offset of zero when the second record is moved to the front.
+    let body = vec![0; 1 << 24];
+    let suffixes = [43, 44, 45].map(|skip| {
+        let padding_name = vec![b'p'; window + skip - (22 + 2 * 46 + name.len())];
+        let padding_central_len = 46 + padding_name.len();
+        let bytes = build(&[Record::new(padding_name, 0, &body), Record::new(name, 0, b"")]);
+        let selection = find_eocd(&bytes).unwrap();
+        let dir = central_directory(&bytes, 3, &selection).unwrap();
+        let first = usize::try_from(dir.start).unwrap();
+        let tail = canonical_tail(&bytes, &dir, &[(first, 1), (first + padding_central_len, 1)], &[1, 0]).unwrap();
+        assert_eq!(tail.len(), window);
+        tail[..46 - skip].to_vec()
+    });
+    assert_eq!(suffixes, [vec![0; 3], vec![0; 2], vec![0]]);
+}

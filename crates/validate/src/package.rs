@@ -2953,8 +2953,12 @@ fn canonical_tail(bytes: &[u8], dir: &CentralDirectory<'_>, groups: &[(usize, u6
         let take = record.central.len().min(need - have);
         let skip = record.central.len() - take;
         let mut chunk = record.central.get(skip..)?.to_vec();
-        if skip <= OFFSET.start {
-            chunk.get_mut(OFFSET.start - skip..OFFSET.end - skip)?.copy_from_slice(&start.to_le_bytes());
+        // Rewrite the overlap between this chunk and the offset field, so a window cut inside the
+        // field still yields canonical bytes instead of the original archive's suffix.
+        let field = OFFSET.start.max(skip)..OFFSET.end.min(skip + take);
+        if !field.is_empty() {
+            let bytes = start.to_le_bytes();
+            chunk.get_mut(field.start - skip..field.end - skip)?.copy_from_slice(&bytes[field.start - OFFSET.start..field.end - OFFSET.start]);
         }
         have += take;
         chunks.push(chunk);
