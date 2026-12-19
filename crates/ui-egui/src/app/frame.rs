@@ -106,24 +106,38 @@ impl WordApp {
             // The ribbon is a tab strip over a group row: its slots are as tall as it is and stack it. A slot of the
             // default size is one options bar high and lays its content in one line, which put the groups beside the
             // tabs and collapsed every one of them.
-            .top(Slot::new("ribbonDrop").drops().size(SlotSize::Content), WordApp::ribbon_slot_version, |ui, _cx, app: &mut WordApp| {
-                if !stale(app) {
-                    let shown = ribbon::show(app, ui);
-                    // A measuring run lays out no tabs; when the real run then replays, keep the last real output.
-                    if !ui.is_sizing_pass() {
-                        *ribbon_out.borrow_mut() = Some(shown);
+            .top(
+                Slot::new("ribbonDrop").drops().size(SlotSize::Content),
+                |app: &WordApp| if app.ribbon_glass() { None } else { app.ribbon_slot_version() },
+                |ui, _cx, app: &mut WordApp| {
+                    if !stale(app) {
+                        let blur_slot = (!ui.is_sizing_pass() && app.ribbon_glass()).then(|| crate::ribbon_blur::BlurState::reserve(ui));
+                        let shown = ribbon::show(app, ui);
+                        if !ui.is_sizing_pass() {
+                            *ribbon_out.borrow_mut() = Some(shown);
+                        }
+                        if let Some(slot) = blur_slot {
+                            app.canvas.blur.set_ribbon(slot, ui.min_rect());
+                        }
                     }
-                }
-            })
-            .top(Slot::new("ribbon").size(SlotSize::Content), WordApp::ribbon_slot_version, |ui, _cx, app: &mut WordApp| {
-                if !stale(app) {
-                    let shown = ribbon::show(app, ui);
-                    // A measuring run lays out no tabs; when the real run then replays, keep the last real output.
-                    if !ui.is_sizing_pass() {
-                        *ribbon_out.borrow_mut() = Some(shown);
+                },
+            )
+            .top(
+                Slot::new("ribbon").size(SlotSize::Content),
+                |app: &WordApp| if app.ribbon_glass() { None } else { app.ribbon_slot_version() },
+                |ui, _cx, app: &mut WordApp| {
+                    if !stale(app) {
+                        let blur_slot = (!ui.is_sizing_pass() && app.ribbon_glass()).then(|| crate::ribbon_blur::BlurState::reserve(ui));
+                        let shown = ribbon::show(app, ui);
+                        if !ui.is_sizing_pass() {
+                            *ribbon_out.borrow_mut() = Some(shown);
+                        }
+                        if let Some(slot) = blur_slot {
+                            app.canvas.blur.set_ribbon(slot, ui.min_rect());
+                        }
                     }
-                }
-            })
+                },
+            )
             // As tall as the bar: a failure's line under the message puts Install below the first line, and a slot of
             // the default size (one options bar high) clips it, so a press on it reached nothing.
             .top(Slot::new("languagePack").size(SlotSize::Content).visible(language_packs::bar_offer(self)), |_| None, language_packs::pack_bar)
@@ -156,6 +170,7 @@ impl WordApp {
         if stale(self) {
             return ShellRegions::new(egui::Rect::NOTHING);
         }
+        crate::ribbon_blur::update(self, ui.ctx());
         // `follow_screen_mode` maps one mode onto three view flags: write it back only on a change.
         if out.screen_mode != mode {
             self.follow_screen_mode(out.screen_mode);
