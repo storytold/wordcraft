@@ -479,8 +479,11 @@ impl Checker<'_> {
                     }
                 }
                 Some(VisualParagraph::Prose { size: prose_size, substantial }) => {
+                    if !substantial {
+                        continue;
+                    }
                     let Some((at, size)) = pending.take() else { continue };
-                    if !substantial || size < prose_size * 1.25 {
+                    if size < prose_size * 1.25 {
                         previous = None;
                         continue;
                     }
@@ -969,6 +972,14 @@ mod tests {
         let mut interrupted = Document::from_text(&text);
         style_heading_labels(&mut interrupted, &[0, 3], 20.0);
         assert!(visual_heading_paths(interrupted).is_empty(), "blank paragraphs break the repeated pattern");
+    }
+
+    #[test]
+    fn accessibility_visual_headings_survive_short_sentence_before_prose() {
+        let text = ["Week one overview", "Welcome back to the course.", PROSE, "Reading list", "See the syllabus below.", PROSE].join("\n");
+        let mut doc = Document::from_text(&text);
+        style_heading_labels(&mut doc, &[0, 3], 20.0);
+        assert_eq!(visual_heading_paths(doc), [json!([0]), json!([3])]);
     }
 
     #[test]
