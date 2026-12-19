@@ -177,3 +177,30 @@ fn regex_cross_paragraph_replace_preserves_following_paragraph_props() {
     assert_eq!(s.doc.body[1].as_para().unwrap().props, p1_before);
     assert_eq!(s.doc.body[2].as_para().unwrap().props, p2_before);
 }
+
+#[test]
+fn single_replace_with_soft_break_preserves_following_paragraph_props() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "asoft\nbeta start\ntail"}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 1)}));
+    run(&mut s, "text.lineBreak", json!({}));
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "para.style", json!({"style": "Heading1"}));
+    run(&mut s, "para.bullets", json!({}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(2, 0)}));
+    run(&mut s, "para.style", json!({"style": "Heading2"}));
+
+    let p0_before = s.doc.body[0].as_para().unwrap().props.clone();
+    let p1_before = s.doc.body[1].as_para().unwrap().props.clone();
+    let p2_before = s.doc.body[2].as_para().unwrap().props.clone();
+    assert_eq!(p2_before.style.as_deref(), Some("Heading2"));
+
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 10)}));
+    let single = run(&mut s, "edit.replace", json!({"text": r"(a\nsoft)\n(beta start)", "with": r"$1\n$2", "regex": true}));
+    assert_eq!(single["replaced"], 1);
+    let paragraphs: Vec<_> = s.doc.body.iter().map(|b| b.as_para().unwrap().text.as_str()).collect();
+    assert_eq!(paragraphs, ["a\nsoft", "beta start", "tail"]);
+    assert_eq!(s.doc.body[0].as_para().unwrap().props, p0_before);
+    assert_eq!(s.doc.body[1].as_para().unwrap().props, p1_before);
+    assert_eq!(s.doc.body[2].as_para().unwrap().props, p2_before);
+}

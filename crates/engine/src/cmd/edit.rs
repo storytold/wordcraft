@@ -893,7 +893,7 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(f) = results.into_iter().find(|f| f.a == a && f.b == b && !f.keep) {
         let rep = f.rep.unwrap_or_default();
         let spanned = if !s.doc.settings.track_changes { capture_spanned_para_state(&s.doc, &f.a, &f.b) } else { Vec::new() };
-        let parts_count = rep.split(['\r', '\n', '\u{2029}']).count();
+        let parts_count = rep.split(['\r', '\u{2029}']).count();
         super::paste_text(s, &rep)?;
         restore_spanned_para_state(&mut s.doc, &f.a, parts_count, &spanned);
         s.edit_after = Some(crate::Selection { anchor: f.a, focus: s.sel.focus.clone() });
