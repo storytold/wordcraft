@@ -2918,6 +2918,28 @@ fn overtype_counts_typed_clusters_and_stops_before_an_invisible_marker() {
 }
 
 #[test]
+fn overtype_over_long_regional_indicator_run_replaces_exact_clusters() {
+    let flag_us = "\u{1F1FA}\u{1F1F8}";
+    let flag_fr = "\u{1F1EB}\u{1F1F7}";
+    let total = 10_000;
+    let replace = 2_000;
+    let mut s = Session::new(wordcraft_doc::Document::from_text(&flag_us.repeat(total)));
+    run(&mut s, "text.overtype", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+    run(&mut s, "text.insert", json!({"text": flag_fr.repeat(replace), "raw": true}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{}{}", flag_fr.repeat(replace), flag_us.repeat(total - replace)));
+
+    // Still stops before an inline object inside a regional-indicator run.
+    let mut s = Session::new(wordcraft_doc::Document::from_text(&flag_us.repeat(4)));
+    let bookmark = wordcraft_doc::InlineObject::BookmarkStart { name: "anchor".into() };
+    s.doc.insert_object(&Pos::body(0, flag_us.len() * 2), bookmark, &Default::default()).unwrap();
+    run(&mut s, "text.overtype", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+    run(&mut s, "text.insert", json!({"text": flag_fr.repeat(3), "raw": true}));
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, format!("{}\u{fffc}{}", flag_fr.repeat(3), flag_us.repeat(2)));
+}
+
+#[test]
 fn reject_all_takes_out_the_paragraph_breaks_a_tracked_paste_inserted() {
     // Issue #417: Paste's paragraph marks weren't tracked, so Reject All left the split.
     for text in ["X\nY", "\n"] {
