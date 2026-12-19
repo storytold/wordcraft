@@ -576,7 +576,7 @@ impl PreferencesModel for OptionsModel<'_> {
                 vec![
                     b("advanced.typingReplacesSelection", tl!("Typing replaces selected text"), prefs.typing_replaces_selection),
                     b("advanced.pasteAdjustsSpacing", tl!("Adjust spaces when pasting after punctuation"), prefs.paste_adjusts_spacing).help(tl!(
-                        "On: words pasted right after . , ; : ! or ? get the missing space in front of them. Turn it off to paste code, addresses or data exactly as copied."
+                        "On: words pasted right after . ! or ? get the missing space in front of them. Turn it off to paste code, addresses or data exactly as copied."
                     )),
                     b("advanced.insertKeyOvertype", tl!("Use the Insert key to switch overtype on and off"), prefs.insert_key_overtype),
                     b("advanced.overtype", tl!("Overtype (typing replaces the characters after the caret)"), prefs.overtype),

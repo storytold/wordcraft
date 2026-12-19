@@ -355,6 +355,44 @@ fn read_mode_pager_is_at_the_bottom_right() {
     }
 }
 
+/// Read Mode keeps its reading size and the column turned to from frame to frame: the body's measuring run, offered
+/// less room than the real one, settles nothing, so the columns aren't laid out again for another height each frame
+/// and the view doesn't slide back a column at a time. Each frame here measures the page 24 points shorter first, as
+/// the shell measures its slots.
+#[test]
+fn read_mode_keeps_its_place_from_frame_to_frame() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(&"Reading pages. ".repeat(2000))), Default::default());
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            let mut shorter = ui.available_rect_before_wrap();
+            shorter.max.y -= 24.0;
+            ui.scope_builder(egui::UiBuilder::new().sizing_pass().max_rect(shorter), |ui| super::show(app, ui));
+            app.ui(ui);
+        },
+        a,
+    );
+    h.run_steps(6);
+    let size = |h: &mut H| (h.state().session.view.read_width, h.state().session.view.read_height);
+    let settled = size(&mut h);
+    let fresh = wordcraft_engine::ViewState::default();
+    assert_ne!(settled, (fresh.read_width, fresh.read_height), "the window settled the reading size");
+    {
+        let app = h.state_mut();
+        let laid = app.session.layout();
+        assert!(reading::reading_page_start(&laid, 12).is_some(), "the text runs past column 12");
+        app.canvas.reading.column = 12;
+        app.canvas.read_first_visible = reading::reading_page_start(&laid, 12);
+    }
+    for _ in 0..6 {
+        h.run_steps(1);
+        assert_eq!(size(&mut h), settled, "the reading size holds");
+        assert_eq!(h.state().canvas.reading.column, 12, "the column turned to holds");
+    }
+}
+
 /// #299: the caret's colour is worked out only when the caret is drawn: with text selected
 /// there is no caret, so the page's draw list isn't built for it.
 #[test]
@@ -2758,35 +2796,59 @@ fn page_pictures_fill_the_place_the_view_last_rested_at() {
 }
 
 #[test]
-fn page_pictures_take_subpixel_text_only_at_the_screens_own_scale() {
+fn page_pictures_take_subpixel_text_only_at_the_settled_pixel_size() {
     use super::source::WordPages;
     use craft::ui::primitives::textures::{ThumbRequest, ThumbSource};
     use wordcraft_render::LcdOrder;
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     let layout = a.session.layout();
-    let longest = layout.pages[0].w.max(layout.pages[0].h);
+    let (pw, ph) = (layout.pages[0].w, layout.pages[0].h);
+    let longest = pw.max(ph);
     let view_scale = 96.0 / 72.0 * 1.1;
     let request = |ppp: f32| ThumbRequest::for_cell(longest * view_scale, ppp);
     let pages = |a: &mut WordApp, scale: Option<f32>| WordPages::new(a, &layout, false, None, scale, None);
-    // Greyscale until chosen (tests never ask the system), at the screen's own scale.
+    let place = Rect::from_min_size(egui::pos2(321.4615, 178.0), egui::vec2(pw * view_scale, ph * view_scale));
+    a.canvas.settled_pages = vec![(0, place)];
+    // Greyscale until chosen (tests never ask the system), at the screen's own pixel size.
     let grey = pages(&mut a, Some(view_scale));
     let plan = grey.plan(0, &request(2.0)).unwrap();
     assert_eq!((plan.scale, plan.options.lcd), (view_scale * 2.0, None));
+    assert!(plan.pixels.is_some());
     assert!(plan.options.baseline_snap);
     let grey_revision = grey.revision(&0, &request(2.0));
     a.canvas.page_keys = grey.into_keys();
-    // The user's choice, a command: subpixel text on the picture that is the screen's own...
+    // #9441: before the page has a settled place, its raster must be greyscale even at the
+    // screen's own zoom, because the picture can still be resampled by the page view.
+    a.canvas.settled_pages.clear();
     a.run("view.textSmoothing", json!({"value": "subpixel"})).unwrap();
+    let fresh = pages(&mut a, Some(view_scale));
+    for ppp in [1.0, 2.0] {
+        let plan = fresh.plan(0, &request(ppp)).unwrap();
+        assert_eq!((plan.scale, plan.pixels, plan.options.lcd), (view_scale * ppp, None, None));
+    }
+    let fresh_revision = fresh.revision(&0, &request(2.0));
+    a.canvas.page_keys = fresh.into_keys();
+    // Once the exact pixel size is known, render a new LCD image at either display density.
+    a.canvas.settled_pages = vec![(0, place)];
     let sub = pages(&mut a, Some(view_scale));
-    assert_eq!(sub.plan(0, &request(2.0)).unwrap().options.lcd, Some(LcdOrder::Rgb));
-    assert_eq!(sub.plan(0, &request(1.0)).unwrap().options.lcd, Some(LcdOrder::Rgb));
+    for ppp in [1.0, 2.0] {
+        let plan = sub.plan(0, &request(ppp)).unwrap();
+        assert!(plan.pixels.is_some());
+        assert_eq!(plan.options.lcd, Some(LcdOrder::Rgb));
+    }
     assert_ne!(sub.revision(&0, &request(2.0)), grey_revision, "a page drawn the other way is another picture");
     let sub_revision = sub.revision(&0, &request(2.0));
+    assert_ne!(sub_revision, fresh_revision, "settling replaces the greyscale stand-in");
     // ...and not on one that will be scaled: a request the view's zoom doesn't account for, a part shown reduced.
     let other = ThumbRequest::for_cell(longest * view_scale * 1.3, 2.0);
     let plan = sub.plan(0, &other).unwrap();
     assert_eq!((plan.scale, plan.options.lcd), (other.side as f32 / longest, None));
     a.canvas.page_keys = sub.into_keys();
+    // A zoom change leaves a placement from the previous scale until the next settle.
+    let resized = pages(&mut a, Some(view_scale * 1.3));
+    let plan = resized.plan(0, &other).unwrap();
+    assert_eq!((plan.pixels, plan.options.lcd), (None, None));
+    a.canvas.page_keys = resized.into_keys();
     // Read Mode's columns size their pages themselves: as asked for, greyscale.
     let reading = pages(&mut a, None);
     let plan = reading.plan(0, &request(2.0)).unwrap();
@@ -4194,6 +4256,43 @@ fn text_cursor_by_shell_uses_painted_ibeam_only_on_native_windows() {
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Native)), Cursor::Painted(PaintedCursor::IBeam));
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Linux).runtime(Runtime::Native)), Cursor::System(BehaviorCursorIcon::Text));
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Web)), Cursor::System(BehaviorCursorIcon::Text));
+}
+
+/// #7802: on native Windows the system crosshair is a monochrome XOR cursor that turns white over a
+/// white page, so every Draw tool that draws or erases on the page shows a painted pointer there.
+#[test]
+fn draw_tools_show_a_painted_pointer_over_the_page_on_windows() {
+    use craft::behavior::cursor::Cursor;
+    use craft::host::target::{Os, Runtime, ShellInfo};
+    use craft::ui::InstallSpec;
+    use std::sync::Arc;
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Page one")), Default::default());
+    app.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = crate::test_harness::builder_with(move || {
+        InstallSpec::new(ShellInfo::default().os(Os::Windows).runtime(Runtime::Native), Arc::new(craft::ui::testing::windows::NoWindows))
+    })
+    .with_size(egui::vec2(800.0, 1000.0))
+    .with_step_dt(1.0 / 60.0)
+    .build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.app_frame();
+    let on_page = h.state().canvas.shown.pages[0].rect.center();
+
+    for tool in ["draw.pen", "draw.pencil", "draw.highlighter", "draw.eraser", "draw.lasso"] {
+        h.state_mut().run(tool, json!({})).unwrap();
+        h.app_frame();
+        h.event(egui::Event::PointerMoved(on_page));
+        h.app_frame();
+        let cursor = craft::ui::runtime::cursor::current(&h.ctx);
+        assert!(matches!(cursor, Some(Cursor::Painted(_))), "{tool} over the page shows {cursor:?}, not a painted pointer");
+    }
 }
 
 /// #1455 (web): a browser can deliver a quick click, or a short drag, in one frame after a slow

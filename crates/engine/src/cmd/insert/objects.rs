@@ -72,7 +72,7 @@ pub(super) fn table(s: &mut Session, v: &Value) -> CmdResult {
     // Like Word, a table inserted in a right-to-left paragraph is a right-to-left table (#2634):
     // its first cell stands at the right, so Tab, which follows reading order, moves leftwards.
     let bidi = s.doc.para_at(&s.sel.focus).is_some_and(|p| s.doc.styles.resolve_para(&p.props).bidi);
-    // The language of the text the table replaces (#6013), read before the selection is deleted.
+    // The font, size and language of the text the table replaces, read before deleting it.
     let typing = s.typing_props();
     // The table replaces the selection: sized for where it goes once the selection is deleted, as
     // a selection across a section break leaves one section's properties.
@@ -87,7 +87,7 @@ pub(super) fn table(s: &mut Session, v: &Value) -> CmdResult {
     if bidi {
         t.props.bidi_visual = true;
     }
-    cells_in_language(&mut t, &typing);
+    format_cell_marks(&mut t, &typing);
     let story = s.sel.focus.story;
     let path = insert_block_at_caret(s, Block::Table(t))?;
     let mut first = path.0.clone();
@@ -96,18 +96,34 @@ pub(super) fn table(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"table": path.0}))
 }
 
-/// Like Word, a new table is in the language of the text it is inserted in (#6013): each cell's
-/// paragraph mark takes `at`'s languages and Do not check spelling, so what is typed in the cells
-/// is proofed in that language rather than the document's default. Unset ones stay unset.
-fn cells_in_language(t: &mut Table, at: &CharProps) {
+/// Text subsequently typed in each new cell takes its paragraph mark's formatting. Carry the
+/// caret's direct font and size (#11536), and its proofing languages and no-proof flag (#6013).
+/// Unset properties remain inherited, so the document and table styles can still supply them.
+fn format_cell_marks(t: &mut Table, at: &CharProps) {
     for cell in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
         for b in &mut cell.blocks {
             if let Block::Para(p) = std::sync::Arc::make_mut(b) {
                 let mark = &mut p.mark;
-                for (to, from) in [(&mut mark.lang, &at.lang), (&mut mark.lang_ea, &at.lang_ea), (&mut mark.lang_bidi, &at.lang_bidi)] {
+                for (to, from) in [
+                    (&mut mark.font, &at.font),
+                    (&mut mark.font_cs, &at.font_cs),
+                    (&mut mark.font_ea, &at.font_ea),
+                    (&mut mark.lang, &at.lang),
+                    (&mut mark.lang_ea, &at.lang_ea),
+                    (&mut mark.lang_bidi, &at.lang_bidi),
+                ] {
                     if from.is_some() {
                         to.clone_from(from);
                     }
+                }
+                if at.font_ea.is_some() || at.font_ea_theme.is_some() {
+                    mark.font_ea_theme = at.font_ea_theme;
+                }
+                if at.size.is_some() {
+                    mark.size = at.size;
+                }
+                if at.size_cs.is_some() {
+                    mark.size_cs = at.size_cs;
                 }
                 if at.no_proof.is_some() {
                     mark.no_proof = at.no_proof;
