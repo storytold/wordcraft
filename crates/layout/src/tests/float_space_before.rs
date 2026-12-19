@@ -34,3 +34,29 @@ fn space_before_does_not_push_a_page_top_float_anchor_onto_a_new_page() {
     assert_eq!(page_of(&spaced, 0), 0, "the anchor paragraph left the first page blank");
     assert_eq!(spaced.pages.len(), plain.pages.len(), "the space before added a page");
 }
+
+#[test]
+fn space_before_at_page_top_preserves_widow_orphan_control() {
+    crate::test_fonts();
+    // Default text height is 648 pt. A 3-line paragraph with a large space_before at page 0 top
+    // so only 1 line (orphan) or 2 lines (leaving 1 widow) fit on page 0 must move whole to page 1
+    // where space_before is dropped.
+    for (label, before) in [("orphan-1-of-3", 625.0), ("widow-2-of-3", 610.0)] {
+        let mut d = Document::new();
+        let mut p = Paragraph::with_text("Line one.\nLine two.\nLine three.", Default::default());
+        p.props.space_before = Some(before);
+        d.body = vec![para_block(p)];
+        let l = lay(&d);
+        assert_eq!(l.pages.len(), 2, "{label}: {l:?}");
+        assert_eq!(page_of(&l, 0), 1, "{label}: all lines move together to page 1");
+    }
+
+    // Space-before larger than the text height on a 1-line paragraph also moves to page 1
+    // instead of overflowing below the bottom margin on page 0.
+    let mut d = Document::new();
+    let mut p = Paragraph::with_text("Single line.", Default::default());
+    p.props.space_before = Some(d.last_section.text_height() + 40.0);
+    d.body = vec![para_block(p)];
+    let l = lay(&d);
+    assert_eq!(page_of(&l, 0), 1, "single line with oversized space_before moves to page 1");
+}

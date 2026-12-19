@@ -523,6 +523,13 @@ impl<'a> Flow<'a> {
         self.fresh(pb) || (self.l0 == 0 && self.fresh_at == Some((pb.pages.len(), pb.col)))
     }
 
+    /// Whether an unfitting first line may overflow this column instead of moving on: at a fresh
+    /// column top, or when a float pushes the line past the whole column height even without
+    /// space-before (#7468).
+    fn can_overflow(&self, pb: &PageBuilder, lead: f32) -> bool {
+        self.fresh(pb) || (self.fresh_start(pb) && lead > 0.0)
+    }
+
     fn n(&self) -> usize {
         self.pl.lines.len()
     }
@@ -789,7 +796,7 @@ impl<'a> Flow<'a> {
             if over && fit.l1 > l0 && !split {
                 break;
             }
-            let kept_over = over && fit.l1 == l0 && !self.fresh_start(pb) && !split;
+            let kept_over = over && fit.l1 == l0 && !self.can_overflow(pb, lead) && !split;
             if kept_over && !self.stays_at_bottom(pb, l) {
                 break;
             }
@@ -901,7 +908,7 @@ impl<'a> Flow<'a> {
                 l1 = l0;
             }
         }
-        let moved_on = strict && fit.l1 > l0 && l1 == l0;
+        let moved_on = fit.l1 > l0 && l1 == l0;
         // A row (text both sides of a floating object) stays together.
         while l1 > l0 && l1 < n && self.pl.lines.get(l1).is_some_and(|l| l.beside) {
             l1 -= 1;
@@ -1344,9 +1351,11 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
         fit.l1 = end;
         fit.l1 = f.kept_tail_end(ctx, pb, rooms, &fit);
         let kept_over = fit.l1 < settled;
-        // On a fresh column an unfitting line can overflow. Strict widow control instead moves
-        // the lines on without emitting anything and must release their late floats as well.
-        let overflow = fit.l1 == f.l0 && f.fresh_start(pb) && !widowed && !kept_over;
+        // On a fresh column an unfitting line can overflow. When space-before pushed the paragraph
+        // down from a fresh column top, only overflow if the line would not fit even without that
+        // space-before (e.g. pushed past the page by its own float, #7468), and never when
+        // widow/orphan control moved all lines on.
+        let overflow = fit.l1 == f.l0 && f.can_overflow(pb, lead) && !widowed && !kept_over;
         if f.settle_late(pb, fit.l1, overflow) {
             continue;
         }
