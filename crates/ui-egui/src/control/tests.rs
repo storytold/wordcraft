@@ -288,6 +288,48 @@ fn ui_clipboard_sets_each_flavour_it_is_given() {
     assert_eq!(r["ok"], false, "{r}");
 }
 
+/// #8220: a host can use a tab's reported bounds directly in a pointer request.
+#[test]
+fn inspect_controls_places_a_click_on_the_requested_tab() {
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut a = app().with_control(ControlChannel::new(rx));
+    a.ui.language = "en".into();
+    let mut h = harness(a);
+    let plain = send(&mut h, "ui.inspect", json!({}));
+    assert!(plain["result"].get("controls").is_none());
+    let r = send(&mut h, "ui.inspect", json!({"controls": {"role": "Tab", "query": "insert"}}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["document"], plain["result"]["document"]);
+    let controls = &r["result"]["controls"];
+    let insert = controls["widgets"].as_array().unwrap().iter().find(|w| w["label"] == "Insert").expect("Insert tab");
+    let [left, top, right, bottom]: [f64; 4] = serde_json::from_value(insert["rect"].clone()).unwrap();
+    assert_ne!(h.state().ui.tab, "Insert");
+    let click = send(&mut h, "ui.click", json!({"x": (left + right) / 2.0, "y": (top + bottom) / 2.0}));
+    assert_eq!(click["ok"], true, "{click}");
+    frames(&mut h, 6);
+    assert_eq!(h.state().ui.tab, "Insert");
+
+    let r = send(&mut h, "ui.inspect", json!({"controls": {"role": "Tab", "limit": 1}}));
+    let controls = &r["result"]["controls"];
+    assert_eq!(controls["widgets"].as_array().unwrap().len(), 1);
+    assert_eq!(controls["truncated"], true);
+    assert!(controls["count"].as_u64().unwrap() > 1);
+}
+
+#[test]
+fn inspect_controls_rejects_bad_filters_and_an_unavailable_tree() {
+    let ctx = installed();
+    let mut a = app();
+    for filter in [json!(false), json!({"role": 42}), json!({"limit": u64::MAX}), json!({"typo": 1})] {
+        let r = call(&mut a, &ctx, "ui.inspect", json!({"controls": filter}));
+        assert_eq!(r["ok"], false, "{r}");
+        assert_ne!(r["error"], craft::automation::access::NO_TREE);
+    }
+    let r = call(&mut a, &ctx, "ui.inspect", json!({"controls": {}}));
+    assert_eq!(r["error"], craft::automation::access::NO_TREE);
+    assert_eq!(call(&mut a, &ctx, "ui.inspect", json!({}))["ok"], true);
+}
+
 /// A queued request stays in the channel until the font warm-up frames have passed, rather than
 /// running against a layout with no usable font atlas.
 #[test]
