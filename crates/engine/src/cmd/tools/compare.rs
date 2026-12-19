@@ -8,10 +8,50 @@ use super::{
 use wordcraft_doc::para::OBJ;
 
 /// Parameters for `review.compare`.
-pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}; pre-existing tracked deletions in both inputs are accepted before diffing"#;
+pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "data"?: base64 (the revised document's bytes; `path` then only names it, for its format), "text"?: string (revised text), "original"?: string (original document; default: this one), "originalData"?: base64 (the original's bytes; `original` then only names it), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}; pre-existing tracked deletions in both inputs are accepted before diffing"#;
 
 /// Parameters for `review.combine`.
-pub(super) const COMBINE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
+pub(super) const COMBINE_PARAMS: &str = r#"{"path"?: string (revised document), "data"?: base64 (the revised document's bytes; `path` then only names it, for its format), "text"?: string (revised text), "original"?: string (original document; default: this one), "originalData"?: base64 (the original's bytes; `original` then only names it), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
+
+/// The document `v` names at `path_key`: the file there, or its bytes (base64 in `data_key`) with
+/// `path_key` only naming them for their format, as `file.open` takes a file from a page with no
+/// file system (#10969). Empty bytes are an empty file, a new blank document as `file.open` makes
+/// one (#1384). None when neither is given.
+fn given_document(s: &mut Session, v: &Value, path_key: &str, data_key: &str) -> Result<Option<Document>, CmdError> {
+    let path = p::str(v, path_key);
+    let Some(data) = p::str(v, data_key) else {
+        return path.map(|path| crate::io::open_path(std::path::Path::new(path))).transpose().map_err(CmdError::Failed);
+    };
+    let name = path.ok_or_else(|| CmdError::Params(format!("`{path_key}` is required with `{data_key}`: it names the document, for its format")))?;
+    if data.trim().is_empty() {
+        return Ok(Some(s.normal_document()));
+    }
+    // Not empty, so it must hold whole bytes: "A" or "=" decode to none and are refused.
+    let bytes = Some(data)
+        .filter(|data| whole_base64(data))
+        .and_then(crate::cmd::insert::base64_decode)
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or_else(|| CmdError::Params(format!("`{data_key}` is not base64")))?;
+    crate::io::open_bytes(name, &bytes).map(Some).map_err(CmdError::Failed)
+}
+
+/// Whether base64 `data` ends on whole bytes: no character after the padding, no single
+/// character left over (6 bits are no byte), and padding, if any, only closing the last group of
+/// four. The decoder ignores all three, so they are checked here.
+fn whole_base64(data: &str) -> bool {
+    let mut chars = 0usize;
+    let mut padding = 0usize;
+    for c in data.bytes().filter(|c| !c.is_ascii_whitespace()) {
+        if c == b'=' {
+            padding += 1;
+        } else if padding > 0 {
+            return false;
+        } else {
+            chars += 1;
+        }
+    }
+    chars % 4 != 1 && (padding == 0 || (padding <= 2 && (chars + padding).is_multiple_of(4)))
+}
 
 /// What Compare / Combine compares (the More >> settings of Word's dialog).
 struct CompareOptions {
@@ -57,7 +97,7 @@ struct DiffCtx<'a> {
 /// character level, so the comparison table stays small.
 const MAX_CHAR_DIFF: usize = 2000;
 
-/// Compare the current document (original, or `original` from a file) with a revised one:
+/// Compare the current document (original, or `original` from a file or its bytes) with a revised one:
 /// pre-existing tracked deletions in both inputs are accepted before diffing, and the result shows
 /// the differences as tracked insertions, deletions and formatting changes, labelled with `author`. Options Word offers that the comparison can't honour yet (moves, comments,
 /// headers and footers, text boxes, fields) are accepted and listed in the result. Footnotes and
@@ -74,7 +114,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     compare_impl(s, v, true)
 }
 
-/// Combine revisions from the current document (original, or `original` from a file) with a
+/// Combine revisions from the current document (original, or `original` from a file or its bytes) with a
 /// revised document without silently accepting pre-existing tracked deletions beforehand.
 pub(super) fn combine(s: &mut Session, v: &Value) -> CmdResult {
     compare_impl(s, v, false)
@@ -82,20 +122,23 @@ pub(super) fn combine(s: &mut Session, v: &Value) -> CmdResult {
 
 fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult {
     // A revised side given as plain text carries no real runs or properties; one opened from a
-    // path does. The diff takes the revised formatting only in the latter case.
+    // path or its bytes does. The diff takes the revised formatting only in the latter case.
+    // `text` would win over bytes and drop them, so the two don't go together.
+    if p::str(v, "text").is_some() && p::str(v, "data").is_some() {
+        return Err(CmdError::Params("`text` and `data` both give the revised document: give one".into()));
+    }
     let (revised, plain_revised) = if let Some(t) = p::str(v, "text") {
         (Document::from_text(t), true)
-    } else if let Some(path) = p::str(v, "path") {
-        (crate::io::open_path(std::path::Path::new(path)).map_err(CmdError::Failed)?, false)
+    } else if let Some(doc) = given_document(s, v, "path", "data")? {
+        (doc, false)
     } else {
-        return Err(CmdError::Params("`path` or `text` of the revised document is required".into()));
+        return Err(CmdError::Params("`path` (with `data` for its bytes) or `text` of the revised document is required".into()));
     };
     let show_in = p::str(v, "showIn").unwrap_or("original");
     if !matches!(show_in, "original" | "revised" | "new") {
         return Err(CmdError::Params("`showIn` is \"original\", \"revised\" or \"new\"".into()));
     }
-    if let Some(path) = p::str(v, "original") {
-        let doc = crate::io::open_path(std::path::Path::new(path)).map_err(CmdError::Failed)?;
+    if let Some(doc) = given_document(s, v, "original", "originalData")? {
         s.doc = doc;
         s.doc.ensure_nonempty();
         s.note_body_replaced();

@@ -192,11 +192,12 @@ config works across the suite) keep the agent to the folders you give it:
 - Every file a command reads must lie inside the **read root**: `open_document` and `file.open`,
   `file.newFromTemplate`, `insert.textFromFile` and `insert.object`, `insert.picture` and
   `picture.change` with a `path`, `mailings.recipients` with a `path` (csv, tsv, txt, xlsx, xlsm,
-  ods), `review.compare` (`path` and `original`), the templates and documents `tools.updateStyles`,
-  `styles.organizer` and `styles.copyFrom` read, and the folders `file.options` takes
-  (`dictionariesFolder`, `userTemplatesFolder`, `defaultFileLocation`). The pictures an opened HTML
-  file names are read from beside that file and must be inside the read root too, even when the
-  file was opened through a link (#3736).
+  ods), `review.compare` and `review.combine` (`path` and `original`, unless their bytes come as `data` and
+  `originalData`, when they only name the documents and nothing is read), the templates and
+  documents `tools.updateStyles`, `styles.organizer` and `styles.copyFrom` read, and the folders
+  `file.options` takes (`dictionariesFolder`, `userTemplatesFolder`, `defaultFileLocation`). The
+  pictures an opened HTML file names are read from beside that file and must be inside the read
+  root too, even when the file was opened through a link (#3736).
 - Every file a command writes must lie inside the **write root**: `save_document`, `file.save`,
   `file.saveAs`, `file.rename` (the file and its new name), `file.exportPdf`, `file.exportPng`, `file.printPdf`,
   `file.saveTemplate`, `mailings.finish` with a `path`, and `object.saveEmbedded` with a `path`. `font.add` and `font.remove` change the
