@@ -55,7 +55,7 @@ impl WordApp {
         }
         // Undo and Redo act on whole steps: a SmartArt typing run still open is folded into its one step first,
         // or Undo would take back only the last keystroke of it.
-        if matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
+        if matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo" | "edit.redoTo") {
             crate::dialogs_smart_art::close_typing_run(self);
         }
         // A refused Word conversion must also leave a pending edit in the comment pane untouched.
@@ -497,6 +497,7 @@ impl WordApp {
             "edit.undo" => self.session.stroke_undo_keeps_selection(),
             "edit.undoTo" if wordcraft_engine::p::u64(params, "count") == Some(1) => self.session.stroke_undo_keeps_selection(),
             "edit.redo" => self.session.stroke_redo_keeps_selection(),
+            "edit.redoTo" if wordcraft_engine::p::u64(params, "count") == Some(1) => self.session.stroke_redo_keeps_selection(),
             _ => false,
         }
     }
