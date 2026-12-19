@@ -2618,6 +2618,186 @@ fn compare_diff_table_unchanged_cell_strips_foreign_formatting_and_preserves_bas
 }
 
 #[test]
+fn compare_diff_table_preserves_base_table_row_cell_and_equal_block_fmt_changes() {
+    let solid_png = |rgba: [u8; 4]| {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
+        wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap()
+    };
+    let red_png = solid_png([220, 20, 20, 255]);
+    let blue_png = solid_png([20, 40, 220, 255]);
+    let shade = wordcraft_doc::props::Rgb(0xDD, 0xEE, 0xFF);
+
+    let build_doc = |png: Vec<u8>, with_fmt_rev: bool, rev_author: &str| {
+        let mut d = Document::new();
+        let rev_id = if with_fmt_rev {
+            d.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, rev_author, "2026-10-10T08:00:00Z"));
+            Some(0u32)
+        } else {
+            None
+        };
+        let k = d.add_media(png, "png");
+        let mut p0 = Paragraph::new();
+        p0.insert_object(
+            0,
+            InlineObject::Image {
+                media: k,
+                w: 32.0,
+                h: 32.0,
+                alt: "img".into(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        let mut c0 = wordcraft_doc::table::Cell::empty();
+        c0.blocks = vec![para_block(p0)];
+
+        let mut c1 = wordcraft_doc::table::Cell::empty();
+        c1.props.shading = Some(shade);
+        c1.props.fmt_change = rev_id.and_then(|r| wordcraft_doc::props::PropChange::boxed(r, wordcraft_doc::props::CellProps::default()));
+        c1.blocks = vec![para_block(Paragraph::with_text(
+            "keep",
+            CharProps {
+                bold: Some(true),
+                fmt_change: rev_id.and_then(|r| wordcraft_doc::props::PropChange::boxed(r, CharProps::default())),
+                ..Default::default()
+            },
+        ))];
+
+        let mut row = wordcraft_doc::table::Row { cells: vec![c0, c1], ..Default::default() };
+        row.props.cant_split = true;
+        row.props.fmt_change = rev_id.and_then(|r| wordcraft_doc::props::PropChange::boxed(r, wordcraft_doc::props::RowProps::default()));
+        let ex = wordcraft_doc::props::TableProps {
+            align: Some(wordcraft_doc::props::Align::Right),
+            fmt_change: rev_id.and_then(|r| wordcraft_doc::props::PropChange::boxed(r, wordcraft_doc::props::TableProps::default())),
+            ..Default::default()
+        };
+        row.props.exceptions = Some(Box::new(ex));
+
+        let mut tbl = wordcraft_doc::table::Table { grid: vec![150.0, 150.0], rows: vec![row], ..Default::default() };
+        tbl.props.align = Some(wordcraft_doc::props::Align::Center);
+        tbl.props.fmt_change = rev_id.and_then(|r| wordcraft_doc::props::PropChange::boxed(r, wordcraft_doc::props::TableProps::default()));
+        d.body = vec![Arc::new(Block::Table(tbl)), para_block(Paragraph::new())];
+        d
+    };
+
+    // Both cases enter `diff_table` (cell 0 image replaced):
+    // 1. Revised has no fmt_change; 2. Revised has identical fmt_change (so `ca.blocks == cb.blocks` hits the `else` branch).
+    let base = build_doc(red_png.clone(), true, "Prior Author");
+    for (label, rev) in
+        [("rev-plain", build_doc(blue_png.clone(), false, "Other")), ("rev-equal-blocks", build_doc(blue_png.clone(), true, "Foreign Author"))]
+    {
+        let (cmp, _) = compare_docs(&base, &rev, label);
+        assert_all_revision_indices_valid(&cmp.doc);
+
+        let t = cmp.doc.body[0].as_table().unwrap();
+        let t_ch = t.props.fmt_change.as_ref().unwrap_or_else(|| panic!("{label}: table fmt_change preserved"));
+        assert_eq!(cmp.doc.revisions[t_ch.rev as usize].author, "Prior Author", "{label}: table author");
+        let r_ch = t.rows[0].props.fmt_change.as_ref().unwrap_or_else(|| panic!("{label}: row fmt_change preserved"));
+        assert_eq!(cmp.doc.revisions[r_ch.rev as usize].author, "Prior Author", "{label}: row author");
+        let ex_ch = t.rows[0]
+            .props
+            .exceptions
+            .as_deref()
+            .and_then(|e| e.fmt_change.as_ref())
+            .unwrap_or_else(|| panic!("{label}: row exceptions fmt_change preserved"));
+        assert_eq!(cmp.doc.revisions[ex_ch.rev as usize].author, "Prior Author", "{label}: row exceptions author");
+        let c_ch = t.rows[0].cells[1].props.fmt_change.as_ref().unwrap_or_else(|| panic!("{label}: cell fmt_change preserved"));
+        assert_eq!(cmp.doc.revisions[c_ch.rev as usize].author, "Prior Author", "{label}: cell author");
+        let run_ch = t.rows[0].cells[1].blocks[0]
+            .as_para()
+            .unwrap()
+            .props_of_char(0)
+            .fmt_change
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: run fmt_change preserved"));
+        assert_eq!(cmp.doc.revisions[run_ch.rev as usize].author, "Prior Author", "{label}: run author");
+
+        let mut rej = Session::new(cmp.doc.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        let rej_t = rej.doc.body[0].as_table().unwrap();
+        let p0 = rej_t.rows[0].cells[0].blocks[0].as_para().unwrap();
+        let InlineObject::Image { media, .. } = &p0.objects[0] else { panic!("expected image") };
+        assert_eq!(rej.doc.media.get(media).map(|b| &**b), Some(&red_png), "{label}: Reject All restores base image");
+        assert_eq!(rej_t.props.align, None, "{label}: Reject All reverts table align");
+        assert!(!rej_t.rows[0].props.cant_split, "{label}: Reject All reverts row cant_split");
+        assert_eq!(rej_t.rows[0].cells[1].props.shading, None, "{label}: Reject All reverts cell shading");
+        assert_eq!(rej_t.rows[0].cells[1].blocks[0].as_para().unwrap().props_of_char(0).bold, None, "{label}: Reject All reverts bold");
+    }
+}
+
+#[test]
+fn compare_matched_table_preserves_base_merge_and_num_changes() {
+    let solid_png = |rgba: [u8; 4]| {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
+        wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap()
+    };
+    let red_png = solid_png([220, 20, 20, 255]);
+    let blue_png = solid_png([20, 40, 220, 255]);
+
+    let make_doc = |png: Vec<u8>, with_changes: bool, author: &str| {
+        let mut d = Document::new();
+        let rev_id = if with_changes {
+            d.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, author, "2026-10-10T08:00:00Z"));
+            Some(0u32)
+        } else {
+            None
+        };
+        let k = d.add_media(png, "png");
+        let mut p0 = Paragraph::new();
+        p0.insert_object(
+            0,
+            InlineObject::Image {
+                media: k,
+                w: 32.0,
+                h: 32.0,
+                alt: "img".into(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        let mut c0 = wordcraft_doc::table::Cell::empty();
+        c0.blocks = vec![para_block(p0)];
+
+        let mut p1 = Paragraph::with_text("item", CharProps::default());
+        p1.props.num_change = rev_id.map(|rev| Box::new(wordcraft_doc::props::NumChange { rev, original: "1.".into() }));
+        let mut c1 = wordcraft_doc::table::Cell::empty();
+        c1.props.merge_change = rev_id.map(|rev| wordcraft_doc::props::CellMergeChange {
+            rev,
+            v_merge: None,
+            v_merge_orig: Some(wordcraft_doc::props::MergeMark::Continue),
+        });
+        c1.blocks = vec![para_block(p1)];
+
+        let tbl = wordcraft_doc::table::Table {
+            grid: vec![150.0, 150.0],
+            rows: vec![wordcraft_doc::table::Row { cells: vec![c0, c1], ..Default::default() }],
+            ..Default::default()
+        };
+        d.body = vec![Arc::new(Block::Table(tbl)), para_block(Paragraph::new())];
+        d
+    };
+
+    let base = make_doc(red_png.clone(), true, "Prior Author");
+    for (label, rev) in [("media-identical", make_doc(red_png, false, "Other")), ("media-different", make_doc(blue_png, false, "Other"))] {
+        let (cmp, _) = compare_docs(&base, &rev, label);
+        assert_all_revision_indices_valid(&cmp.doc);
+        let c1 = &cmp.doc.body[0].as_table().unwrap().rows[0].cells[1];
+        let mc = c1.props.merge_change.unwrap_or_else(|| panic!("{label}: cell merge_change preserved"));
+        assert_eq!(cmp.doc.revisions[mc.rev as usize].author, "Prior Author", "{label}: merge_change author");
+        let nc = c1.blocks[0].as_para().unwrap().props.num_change.as_deref().unwrap_or_else(|| panic!("{label}: para num_change preserved"));
+        assert_eq!(cmp.doc.revisions[nc.rev as usize].author, "Prior Author", "{label}: num_change author");
+    }
+}
+
+#[test]
 fn compare_table_fallback_preserves_base_pending_insertions() {
     let solid_png = |rgba: [u8; 4]| {
         let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
