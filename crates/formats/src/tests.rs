@@ -1456,3 +1456,25 @@ fn unnamed_default_font_exports_as_times_new_roman_in_rtf_and_odt() {
         assert_eq!(first_font(&back), (body_font.clone(), body_font.clone()), "new doc {ext}");
     }
 }
+
+/// The RTF reader and writer live in craft-rtf. Paragraph direction must also survive
+/// WordCraft's two document conversions, including a direction reset in the same file.
+#[test]
+fn rtf_paragraph_direction_survives_the_wordcraft_round_trip() {
+    let source = br#"{\rtf1\ansi\pard\rtlpar RTL\par\pard\ltrpar LTR\par\pard plain\par}"#;
+    let directions = |doc: &Document| {
+        doc.body
+            .iter()
+            .filter_map(|block| match &**block {
+                Block::Para(p) => Some(p.props.bidi.unwrap_or(false)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let doc = import("rtf", source).unwrap().unwrap();
+    assert_eq!(directions(&doc), [true, false, false]);
+    let bytes = export("rtf", &doc).unwrap().unwrap();
+    assert_eq!(String::from_utf8_lossy(&bytes).matches(r"\rtlpar").count(), 1);
+    let reopened = import("rtf", &bytes).unwrap().unwrap();
+    assert_eq!(directions(&reopened), directions(&doc));
+}
