@@ -3150,6 +3150,46 @@ fn deleting_middle_text_box_splices_chain() {
     assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]]);
 }
 
+/// #11479: deleting the head box of a linked chain promotes the next box to head and moves the
+/// chain's text onto it so the surviving boxes keep rendering the text.
+#[test]
+fn deleting_head_text_box_promotes_successor_and_keeps_text() {
+    for command in ["text.delete", "text.backspace"] {
+        let (mut s, a, b) = create_link_fixture();
+        s.run("caret.set", &json!({"pos": Pos::body(0, 2 * wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+        let c = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("shape.link", &json!({"target": 1})).unwrap();
+        s.run("select.objects", &json!({"index": 1})).unwrap();
+        s.run("shape.link", &json!({"target": 2})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]]);
+
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        let expected_text = s.doc.plain_text(StoryRef::Part(a));
+        s.run(command, &json!({})).unwrap();
+        assert!(!s.doc.parts.contains_key(&a), "{command}: head should be removed");
+        assert_eq!(s.doc.text_box_chains(), vec![vec![b, c]], "{command}: B->C should remain linked");
+        assert_eq!(s.doc.plain_text(StoryRef::Part(b)), expected_text, "{command}: B should inherit the chain's text");
+
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]], "{command}: undo restores A->B->C");
+        assert_eq!(s.doc.plain_text(StoryRef::Part(a)), expected_text, "{command}: undo restores A's text");
+    }
+
+    // Two-box chain: deleting A leaves B standalone with the text.
+    let (mut s, a, b) = create_link_fixture();
+    let expected_text = s.doc.plain_text(StoryRef::Part(a));
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("text.delete", &json!({})).unwrap();
+    assert!(!s.doc.parts.contains_key(&a));
+    assert!(s.doc.parts.contains_key(&b));
+    assert!(s.doc.text_box_chains().is_empty());
+    assert_eq!(s.doc.plain_text(StoryRef::Part(b)), expected_text);
+}
+
 /// An ordinary unlinked box can still be removed.
 #[test]
 fn deleting_unlinked_text_box() {
