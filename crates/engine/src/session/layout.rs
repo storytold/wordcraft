@@ -29,7 +29,7 @@ impl Session {
         self.layout.iter().flatten().find(|e| e.0.0 == self.rev).map(|e| &*e.5)
     }
 
-    fn revision_layout_options(&self) -> LayoutOptions {
+    pub(crate) fn revision_layout_options(&self) -> LayoutOptions {
         LayoutOptions {
             hide_deleted: !self.view.show_markup,
             hide_marked: self.prefs.markup.hidden_deletions(),

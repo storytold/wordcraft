@@ -238,6 +238,16 @@ impl StyleIndex {
         self.by_path.get(path).copied()
     }
 
+    /// Where a header or footer drawn on `page`, a page laid out, is ([`StyleIndex::page_at`]):
+    /// among the body paragraphs on it.
+    pub fn on_page(&self, page: &crate::Page) -> At {
+        let paths = page.items.iter().filter_map(|it| match it {
+            crate::Placed::Lines { story: StoryRef::Body, path, .. } => Some(path),
+            _ => None,
+        });
+        self.page_at(paths, page.first_block)
+    }
+
     /// Where the header or footer of a page is, from the body paragraphs on the page (by path)
     /// and the page's first top-level block.
     pub fn page_at<'a>(&self, paths: impl Iterator<Item = &'a Path>, first_block: usize) -> At {

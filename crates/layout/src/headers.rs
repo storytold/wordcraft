@@ -500,13 +500,7 @@ pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(us
         ctx.fields.section_pages = totals.section(page.section);
         ctx.fields.section = page.section as u32 + 1;
         // STYLEREF: the body paragraphs on this page.
-        ctx.fields.styleref = styles.as_ref().map(|ix| {
-            let paths = page.items.iter().filter_map(|it| match it {
-                Placed::Lines { story: StoryRef::Body, path, .. } => Some(path),
-                _ => None,
-            });
-            (ix.clone(), ix.page_at(paths, page.first_block))
-        });
+        ctx.fields.styleref = styles.as_ref().map(|ix| (ix.clone(), ix.on_page(page)));
         let w = sect.text_width();
         let x = sect.margin_left + sect.gutter;
         if let Some(id) = hid

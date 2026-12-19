@@ -18,9 +18,10 @@ use wordcraft_doc::table::Table;
 use wordcraft_doc::{Block, CharProps, Document, Paragraph, PartKind, Path, Pos, StoryRef};
 use wordcraft_fonts::FontDb;
 use wordcraft_layout::para::{
-    ObjectEnv, SymbolRun, bidi_levels, context_digit_dirs, draws_something, drop_cap_format, is_mark, isolate_levels, object_texts, shaping_pieces,
+    ObjectEnv, ObjectText, SymbolRun, bidi_levels, context_digit_dirs, draws_check_box, draws_something, drop_cap_format, is_mark, isolate_levels,
+    left_out, object_texts, shaping_pieces,
 };
-use wordcraft_layout::{CellStyle, NumeralMode};
+use wordcraft_layout::{CellStyle, FieldCtx, HideDeleted, LayoutOptions, NumeralMode, Page, styleref};
 
 /// Most issues reported (a hostile document can't make the report huge).
 const MAX_ISSUES: usize = 500;
@@ -43,6 +44,13 @@ pub struct Shown {
     /// Hidden text is drawn (Show/Hide ¶, or File › Options › Display › Hidden text), so it is
     /// read too.
     pub show_hidden: bool,
+    /// Which tracked deletions layout leaves out, drawing nothing for them: every one in the
+    /// final text (no markup, [`LayoutOptions::hide_deleted`]), the body's with revisions in
+    /// balloons ([`LayoutOptions::deletions_in_balloons`]), else those Track Changes Options mark
+    /// hidden ([`LayoutOptions::hide_marked`]).
+    pub hide_deleted: bool,
+    pub hide_marked: HideDeleted,
+    pub deletions_in_balloons: bool,
     /// The document's file name and its full path, which FILENAME fields show; empty for none
     /// (the fields then show "Document1").
     pub filename: std::sync::Arc<str>,
@@ -50,20 +58,46 @@ pub struct Shown {
 }
 
 impl Default for Shown {
-    /// Western digits, field results, hidden text not drawn, no file name.
+    /// Western digits, field results, hidden text not drawn, deletions drawn (struck through, as
+    /// markup shows them), no file name.
     fn default() -> Shown {
-        Shown { numeral: NumeralMode::Arabic, field_codes: false, show_hidden: false, filename: "".into(), filepath: "".into() }
+        Shown {
+            numeral: NumeralMode::Arabic,
+            field_codes: false,
+            show_hidden: false,
+            hide_deleted: false,
+            hide_marked: HideDeleted::default(),
+            deletions_in_balloons: false,
+            filename: "".into(),
+            filepath: "".into(),
+        }
+    }
+}
+
+impl Shown {
+    /// Which tracked deletions in `story` layout leaves out ([`LayoutOptions::hides_deleted`]).
+    fn hides_deleted(&self, story: StoryRef) -> HideDeleted {
+        let Shown { hide_deleted, hide_marked, deletions_in_balloons, .. } = *self;
+        LayoutOptions { hide_deleted, hide_marked, deletions_in_balloons, ..LayoutOptions::default() }.hides_deleted(story)
     }
 }
 
 /// The checker's findings for `doc`, errors first, then warnings, then tips, with the document
 /// shown as `shown` says: a digit layout shows as an Arabic-Indic digit in a run with
 /// complex-script text is drawn in the complex-script size, and a field shows its code or its
-/// result.
+/// result. Headers' and footers' STYLEREF fields show their saved results; see
+/// [`check_laid_out`].
 pub fn check_shown(doc: &Document, shown: &Shown) -> Vec<Value> {
+    check_laid_out(doc, shown, None)
+}
+
+/// [`check_shown`] with `pages`, the document laid out in pages as `shown` says: a STYLEREF field
+/// in a header or footer shows, on each page the header or footer is drawn on, the heading layout
+/// gives it there (`styleref::StyleIndex::on_page`), and it is judged in each of those texts.
+pub fn check_laid_out(doc: &Document, shown: &Shown, pages: Option<&[Page]>) -> Vec<Value> {
     // The fields' context before pagination, as layout's first pass has it: the stored results,
     // page 1 of 1, the document's title, author and file name.
-    let fields = wordcraft_layout::fields::FieldCtx {
+    let fields = FieldCtx {
         page: 1,
         pages: 1,
         section_pages: 1,
@@ -74,12 +108,15 @@ pub fn check_shown(doc: &Document, shown: &Shown) -> Vec<Value> {
         filepath: shown.filepath.clone(),
         ..Default::default()
     };
+    let page_fields = pages.map(|pages| header_fields(doc, &fields, pages)).unwrap_or_default();
     let mut c = Checker {
         doc,
         numeral: shown.numeral,
         field_codes: shown.field_codes,
         show_hidden: shown.show_hidden,
+        shown,
         fields,
+        page_fields,
         issues: [Vec::new(), Vec::new(), Vec::new()],
     };
     c.document_language();
@@ -98,10 +135,48 @@ struct Checker<'a> {
     field_codes: bool,
     /// Hidden text is drawn ([`Shown::show_hidden`]).
     show_hidden: bool,
+    /// How the document is shown: which tracked deletions are left out ([`Shown::hides_deleted`]).
+    shown: &'a Shown,
     /// What layout computes field results from ([`check_shown`]).
-    fields: wordcraft_layout::fields::FieldCtx,
+    fields: FieldCtx,
+    /// What layout computes the field results of a header or footer from (by part id), one for
+    /// each place it is drawn at that gives its fields other results ([`header_fields`]);
+    /// `fields` for a story not here.
+    page_fields: HashMap<u32, Vec<FieldCtx>>,
     /// Findings by severity: errors, warnings, tips.
     issues: [Vec<Value>; 3],
+}
+
+/// What layout computes the fields of each header and footer (by part id) from on the pages of
+/// `pages` it is drawn on, as `headers::headers_footers` sets it, over `base`: each page's
+/// STYLEREF position (`styleref::StyleIndex::on_page`), once each. Empty when no header or footer
+/// has a STYLEREF field, as layout then leaves them their saved results.
+fn header_fields(doc: &Document, base: &FieldCtx, pages: &[Page]) -> HashMap<u32, Vec<FieldCtx>> {
+    let mut out: HashMap<u32, Vec<FieldCtx>> = HashMap::new();
+    if !styleref::headers_use_styleref(doc) {
+        return out;
+    }
+    let index = std::sync::Arc::new(styleref::StyleIndex::build(doc));
+    let mut seen = HashSet::new();
+    for page in pages {
+        let at = index.on_page(page);
+        for id in [page.header_story, page.footer_story].into_iter().flatten() {
+            if seen.insert((id, at)) {
+                out.entry(id).or_default().push(FieldCtx { styleref: Some((index.clone(), at)), ..base.clone() });
+            }
+        }
+    }
+    out
+}
+
+/// What the style of table `tp` in `story` of `doc` gives its cells, resolved once into `styles`;
+/// `None` when there is no such table.
+fn cell_style<'m, 'd>(
+    styles: &'m mut HashMap<Path, Option<CellStyle<'d>>>,
+    (doc, story): (&'d Document, StoryRef),
+    tp: Path,
+) -> Option<&'m CellStyle<'d>> {
+    styles.entry(tp).or_insert_with_key(|tp| doc.table(story, tp).map(|t| CellStyle::new(doc, t))).as_ref()
 }
 
 fn at(story: StoryRef, path: &Path, off: usize) -> Pos {
@@ -222,17 +297,20 @@ impl Checker<'_> {
                 seen_tables.insert(tp.clone());
                 tables.push(tp.clone());
             }
-            let cell = in_cell.filter(|_| !p.text.is_empty()).and_then(|(tp, r, c)| {
-                let style = cell_styles.entry(tp).or_insert_with_key(|tp| doc.table(story, tp).map(|t| CellStyle::new(doc, t)));
-                style.as_ref().map(|s| (s, r, c))
-            });
+            let in_cell = in_cell.filter(|_| !p.text.is_empty());
+            // Layout paints a cell's fill under everything in it, a nested table included: a cell
+            // with no fill (its own, its table style's or its table's) shows the fill of the
+            // cell its table is in.
+            let fill = std::iter::successors(in_cell.clone(), |(tp, _, _)| tp.cell())
+                .find_map(|(tp, r, c)| cell_style(&mut cell_styles, (doc, story), tp).and_then(|s| s.fill(r, c).or(s.table().props.shading)));
+            let cell = in_cell.and_then(|(tp, r, c)| cell_style(&mut cell_styles, (doc, story), tp).map(|s| (s, r, c)));
             self.objects(story, &path, p);
             let rp = doc.styles.resolve_para(&p.props);
             if story == StoryRef::Body {
                 self.body_structure(&path, p, rp.outline_level, &mut last_level, &mut blank);
             }
             self.links(story, &path, p);
-            self.contrast(story, &path, p, cell, background);
+            self.contrast(story, &path, p, cell, fill.unwrap_or(background));
         }
         self.blank_run(&blank);
         for tp in tables {
@@ -323,9 +401,12 @@ impl Checker<'_> {
     }
 
     /// Text whose colour is too close to what it's drawn on (WCAG 2: 4.5:1, 3:1 for large text):
-    /// each run's own text, and the text its objects draw. `cell` is the table cell `p` is in:
-    /// what its table's style gives the table's cells, and its row and column.
-    fn contrast(&mut self, story: StoryRef, path: &Path, p: &Paragraph, cell: Option<(&CellStyle, usize, usize)>, background: Rgb) {
+    /// each run's own text, and the text its objects draw; and a check box drawn in a colour too
+    /// close to it ([`check_box_issue`]). `cell` is the table cell `p` is in: what its table's
+    /// style gives the table's cells, and its row and column. `behind` is what the paragraph is
+    /// drawn on: its cell's fill, else the fill of a cell its table is in, else the page or text
+    /// box.
+    fn contrast(&mut self, story: StoryRef, path: &Path, p: &Paragraph, cell: Option<(&CellStyle, usize, usize)>, behind: Rgb) {
         if p.text.is_empty() {
             return;
         }
@@ -335,9 +416,9 @@ impl Checker<'_> {
         let table_chr = table_text.as_ref().map(|t| &t.chr);
         let rp = doc.styles.resolve_para_in(&p.props, table_text.as_ref().map(|t| &t.para));
         // Below a run's own highlight or shading, text is drawn on the paragraph's shading (its
-        // table style's included), else on the cell's (its own, else its table style's, else the
-        // table's), else on the page or text box.
-        let under = rp.shading.or_else(|| cell.and_then(|(s, r, c)| s.fill(r, c).or(s.table().props.shading))).unwrap_or(background);
+        // table style's included), else on what is behind the paragraph.
+        let under = rp.shading.unwrap_or(behind);
+        let hide_deleted = self.shown.hides_deleted(story);
         // The bidi levels of the paragraph's text, as layout computes them (`layout_para`): an
         // object's text is laid out in the direction around it, and Numeral › Context shows a
         // digit as Hindi by the levels around it.
@@ -349,21 +430,23 @@ impl Checker<'_> {
             let range = start..start.saturating_add(r.len);
             start = range.end;
             let rc = doc.styles.resolve_char_in(p.props.style.as_deref(), table_chr, &r.props);
-            // Hidden text isn't drawn (`left_out`), nor are the objects in it, unless hidden text
-            // is shown.
-            if rc.hidden && !self.show_hidden {
+            // Layout leaves out hidden text unless it is shown, and the tracked deletions it hides
+            // (`para::left_out`): neither they nor the objects in them are drawn.
+            if left_out(doc, &rc, self.show_hidden, hide_deleted) {
                 continue;
             }
             // A run that draws nothing (zero-width spaces, bidi marks) has no colour to read.
             let own = self.drawn_large_run(p, &rp, digit_levels, &rc, range.clone());
             let in_run = &objects[objects.partition_point(|(off, _)| *off < range.start)..objects.partition_point(|(off, _)| *off < range.end)];
-            let drawn = self.drawn_objects(in_run, &levels, (&rc, &r.props, (p.props.style.as_deref(), table_chr)));
-            let texts = own.map(|large| (&rc, large)).into_iter().chain(drawn.iter().map(|(rc, large)| (rc, *large)));
-            for (rc, large) in texts {
-                if let Some(issue) = contrast_issue(rc, large, under, at(story, path, 0)) {
-                    self.push(issue);
-                    return;
-                }
+            let drawn = self.drawn_objects(story, in_run, &levels, (&rc, &r.props, (p.props.style.as_deref(), table_chr)));
+            let mut texts = own.map(|large| (&rc, large)).into_iter().chain(drawn.iter().map(|(rc, large)| (rc, *large)));
+            let pos = at(story, path, 0);
+            let issue = texts
+                .find_map(|(rc, large)| contrast_issue(rc, large, under, pos.clone()))
+                .or_else(|| if in_run.iter().any(|(_, o)| draws_check_box(o, self.field_codes)) { check_box_issue(&rc, under, pos) } else { None });
+            if let Some(issue) = issue {
+                self.push(issue);
+                return;
             }
         }
     }
@@ -377,13 +460,19 @@ impl Checker<'_> {
     /// (`para::isolate_levels`), or with no bidi levels, as a ruby's annotation is.
     fn drawn_objects(
         &self,
+        story: StoryRef,
         objects: &[(usize, &InlineObject)],
         levels: &[u8],
         (rc, props, (style, table_chr)): (&ResolvedChar, &CharProps, (Option<&str>, Option<&CharProps>)),
     ) -> Vec<(ResolvedChar, bool)> {
         let doc = self.doc;
         let resolve = |c: &CharProps| doc.styles.resolve_char_in(style, table_chr, c);
-        let env = ObjectEnv { doc, fields: &self.fields, field_codes: self.field_codes, numeral: self.numeral };
+        // A header's or footer's fields show what each page they are drawn on gives them.
+        let contexts = match story {
+            StoryRef::Part(id) => self.page_fields.get(&id).map(Vec::as_slice),
+            StoryRef::Body => None,
+        };
+        let contexts = contexts.unwrap_or(std::slice::from_ref(&self.fields));
         let mut out = Vec::new();
         for &(off, o) in objects {
             if let InlineObject::Equation { linear, display, math } = o {
@@ -391,7 +480,18 @@ impl Checker<'_> {
                 continue;
             }
             let around = levels.get(off).is_some_and(|l| l % 2 == 1);
-            for t in object_texts(o, rc, (props, &resolve), env, around) {
+            // Only a field's text depends on its context; each distinct text is judged once.
+            let contexts = if matches!(o, InlineObject::Field { .. }) { contexts } else { &contexts[..1] };
+            let mut texts: Vec<ObjectText> = Vec::new();
+            for fields in contexts {
+                let env = ObjectEnv { doc, fields, field_codes: self.field_codes, numeral: self.numeral };
+                for t in object_texts(o, rc, (props, &resolve), env, around) {
+                    if !texts.iter().any(|seen| seen.text == t.text && seen.isolate == t.isolate) {
+                        texts.push(t);
+                    }
+                }
+            }
+            for t in texts {
                 let own_levels = if self.numeral == NumeralMode::Context && t.isolate { isolate_levels(&t.text, around) } else { Vec::new() };
                 let context = if own_levels.is_empty() { Vec::new() } else { context_digit_dirs(&t.text, &own_levels, 0) };
                 if let Some(large) = self.drawn_large_text(&t.format, &t.text, &context) {
@@ -565,9 +665,23 @@ fn contrast_issue(rc: &ResolvedChar, large: bool, under: Rgb, pos: Pos) -> Optio
     })
 }
 
+/// The contrast finding, placed at `pos`, for a legacy check box in a run formatted `rc`
+/// (`display::check_box`): a square, and an X when checked, drawn in the run's colour, automatic
+/// colour as black whatever is behind it, on the run's own highlight or shading, else on `under`.
+/// It isn't text: like any control it needs 3:1 (WCAG 2, non-text contrast), at any size.
+fn check_box_issue(rc: &ResolvedChar, under: Rgb, pos: Pos) -> Option<Value> {
+    let fg = wordcraft_layout::display::text_color(&rc.color, None);
+    let bg = rc.highlight.or(rc.shading).unwrap_or(under);
+    let ratio = contrast_ratio(fg, bg);
+    (ratio < 3.0).then(|| {
+        json!({"kind": "warning", "rule": "contrast", "issue": format!("Check box is hard to see: contrast {:.1}:1, 3:1 needed", ratio), "where": pos.path.0, "pos": pos, "fix": "Use a darker or lighter colour for it, or change the shading behind it"})
+    })
+}
+
 /// The glyphs an equation (`linear`, on a line of its own when `display`) in a run formatted `rc`
 /// draws, as `math::layout_equation` lays them out, each in the formatting it is drawn in (`rc`
-/// in the glyphs' own colour, automatic where it is the equation's) and whether it is large text
+/// in the glyph's colour: automatic colour is drawn black, `math::equation_color`, whatever is
+/// behind it) and whether it is large text
 /// (WCAG 2: 18 pt, or 14 pt drawn bold, [`MItem::drawn_bold`]) at its own size, smaller in scripts
 /// and limits. Glyphs of characters that draw nothing (`para::draws_something`) have no colour
 /// to read; a glyph picked by id (a stretched delimiter) is drawn.
@@ -578,15 +692,12 @@ fn equation_texts(doc: &Document, rc: &ResolvedChar, (linear, display, math): (&
     let props = doc.settings.math.clone().unwrap_or_default();
     // Only the width wrapping takes from the line: the glyphs' sizes don't depend on it.
     let ml = wordcraft_layout::math::layout_equation(math, linear, rc, display, 1e5, &props, &mut 0);
-    let own = wordcraft_layout::math::equation_color(rc);
     ml.items
         .iter()
         .filter_map(|item| match item {
             MItem::Glyphs { size, color, glyphs, text, .. } if !glyphs.is_empty() && (text.is_empty() || text.chars().any(draws_something)) => {
                 let mut format = rc.clone();
-                if !(matches!(rc.color, TextColor::Auto) && *color == own) {
-                    format.color = TextColor::Rgb(*color);
-                }
+                format.color = TextColor::Rgb(*color);
                 Some((format, *size >= 18.0 || (item.drawn_bold() && *size >= 14.0)))
             }
             _ => None,
@@ -1374,6 +1485,135 @@ mod tests {
         assert_eq!(contrast(&mut s), 1, "no edit, no new findings");
         wordcraft_fonts::FontDb::global().set_system_fallback(true);
         assert_eq!(contrast(&mut s), 0, "the fonts changed");
+    }
+
+    /// Text in a nested table's cell with no fill of its own is drawn on the fill of the cell
+    /// around its table, as layout paints it: white text there reads on the outer cell's black.
+    /// The inner cell's own shading, or the paragraph's, still covers that fill.
+    #[test]
+    fn contrast_reads_the_enclosing_cells_fill_behind_a_nested_table() {
+        use wordcraft_doc::Block;
+        let reported = |inner_cell: Option<Rgb>, para: Option<Rgb>| {
+            let mut d = Document::from_text("Intro");
+            d.core.title = "T".into();
+            let mut p = Paragraph::with_text("Some text", CharProps { color: Some(TextColor::Rgb(Rgb::WHITE)), ..Default::default() });
+            p.props.shading = para;
+            let mut inner = Table::new(1, 1, 200.0);
+            inner.rows[0].cells[0].props.shading = inner_cell;
+            inner.rows[0].cells[0].blocks = vec![para_block(p)];
+            let mut outer = Table::new(1, 1, 400.0);
+            outer.rows[0].cells[0].props.shading = Some(Rgb::BLACK);
+            outer.rows[0].cells[0].blocks = vec![std::sync::Arc::new(Block::Table(inner)), para_block(Paragraph::new())];
+            d.body.push(std::sync::Arc::new(Block::Table(outer)));
+            super::check(&d).iter().any(|i| i["rule"] == "contrast")
+        };
+        assert!(!reported(None, None), "white on the outer cell's black");
+        assert!(reported(Some(Rgb::WHITE), None), "the inner cell's own white shading");
+        assert!(reported(None, Some(Rgb::WHITE)), "the paragraph's white shading");
+    }
+
+    /// Layout leaves tracked deletions out with markup off (No Markup), hidden or not, whether
+    /// or not hidden text is shown: grey 11 pt deleted runs, one of them hidden, are drawn and
+    /// reported with Show/Hide ¶ on while markup is shown, and neither is with markup off.
+    #[test]
+    fn contrast_skips_deletions_layout_leaves_out() {
+        let mut d = Document::from_text("Intro");
+        d.core.title = "T".into();
+        d.body.push(para_block(Paragraph::with_text("Some text", grey(CharProps { hidden: Some(true), del: Some(0), ..Default::default() }))));
+        d.body.push(para_block(Paragraph::with_text("Some text", grey(CharProps { del: Some(0), ..Default::default() }))));
+        let mut s = Session::new(d);
+        let reported = |s: &mut Session| {
+            let mut w: Vec<u64> =
+                s.accessibility_findings().iter().filter(|i| i["rule"] == "contrast").filter_map(|i| i["where"][0].as_u64()).collect();
+            w.sort_unstable();
+            w
+        };
+        s.view.marks = true;
+        assert_eq!(reported(&mut s), [1, 2], "markup shows the deletions");
+        s.view.show_markup = false;
+        assert_eq!(reported(&mut s), Vec::<u64>::new(), "no markup: the deletions aren't drawn");
+    }
+
+    /// A legacy check box draws a square (and its X) in its run's colour, automatic colour as
+    /// black (`display::check_box`). It isn't text: it needs 3:1 against what is behind it,
+    /// whatever its size. In 11 pt runs, #BBBBBB on white (1.9:1) is reported, #888888 (3.5:1,
+    /// too little for 11 pt text) is not, and an automatic-colour box on black shading is black on
+    /// black. With View › Field Codes it shows its code, judged as text.
+    #[test]
+    fn contrast_judges_a_check_box_as_a_control() {
+        use wordcraft_doc::para::InlineObject;
+        let form = r#"<w:ffData><w:name w:val="Box"/><w:checkBox><w:sizeAuto/></w:checkBox></w:ffData>"#;
+        let check_box = || InlineObject::Field {
+            instr: "FORMCHECKBOX".into(),
+            result: String::new(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: form.into(),
+        };
+        let faint = CharProps { color: Some(TextColor::Rgb(Rgb(0xBB, 0xBB, 0xBB))), size: Some(11.0), ..Default::default() };
+        let small = grey(CharProps { size: Some(11.0), ..Default::default() });
+        let auto_on_black = CharProps { size: Some(11.0), shading: Some(Rgb::BLACK), ..Default::default() };
+        let shown = super::Shown::default();
+        assert_eq!(contrast_objects(&faint, vec![check_box()], &shown), [0], "#BBBBBB");
+        assert_eq!(contrast_objects(&small, vec![check_box()], &shown), Vec::<usize>::new(), "#888888");
+        assert_eq!(contrast_objects(&auto_on_black, vec![check_box()], &shown), [0], "black on black");
+        let codes = super::Shown { field_codes: true, ..Default::default() };
+        assert_eq!(contrast_objects(&small, vec![check_box()], &codes), [0], "its code, as text");
+        let mut d = Document::from_text("Intro");
+        d.core.title = "T".into();
+        let mut p = Paragraph::with_text("", faint.clone());
+        p.insert_object(0, check_box(), &faint).unwrap();
+        d.body.push(para_block(p));
+        let issues: Vec<_> = super::check(&d).into_iter().filter(|i| i["rule"] == "contrast").collect();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0]["issue"], "Check box is hard to see: contrast 1.9:1, 3:1 needed");
+        assert_eq!(issues[0]["kind"], "warning");
+    }
+
+    /// An equation is drawn in its glyphs' colours, automatic colour as black whatever is
+    /// behind it (`math::equation_color`): an automatic-colour equation on black shading is
+    /// black on black, as is a black run in it. Ordinary text in automatic colour is drawn white
+    /// there, and reads.
+    #[test]
+    fn contrast_judges_an_automatic_colour_equation_as_drawn() {
+        use wordcraft_doc::math::{MNode, MRun};
+        let on_black = CharProps { size: Some(20.0), shading: Some(Rgb::BLACK), ..Default::default() };
+        let black = MNode::Run(MRun { text: "y".into(), color: Some(Rgb::BLACK), ..Default::default() });
+        let equations = vec![equation(vec![MNode::Run(MRun::new("x"))]), equation(vec![black])];
+        assert_eq!(contrast_objects(&on_black, equations, &super::Shown::default()), [0, 1]);
+        assert_eq!(contrast_texts(&[("Some text", on_black)]), Vec::<usize>::new());
+    }
+
+    /// A STYLEREF field in a header shows, on each page, that page's heading, as layout draws it,
+    /// not its saved result: in grey 20 pt Small Caps, a heading "REPORT" is all capitals, large
+    /// text, where the saved "old" would be 16 pt small capitals. A heading "report" is drawn in
+    /// small capitals, and reported.
+    #[test]
+    fn contrast_reads_the_heading_a_header_styleref_shows() {
+        use wordcraft_doc::para::InlineObject;
+        let reported = |heading: &str| {
+            let mut d = Document::from_text(heading);
+            d.core.title = "T".into();
+            d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+            let run = grey(CharProps { size: Some(20.0), small_caps: Some(true), ..Default::default() });
+            let field = InlineObject::Field {
+                instr: "STYLEREF \"Heading 1\"".into(),
+                result: "old".into(),
+                locked: false,
+                dirty: false,
+                code: false,
+                form: String::new(),
+            };
+            let mut p = Paragraph::with_text("", run.clone());
+            p.insert_object(0, field, &run).unwrap();
+            let header = d.add_part(PartKind::Header, vec![para_block(p)]);
+            d.last_section.headers.default = Some(header);
+            let mut s = Session::new(d);
+            s.accessibility_findings().iter().any(|i| i["rule"] == "contrast" && i["pos"]["story"] == json!(StoryRef::Part(header)))
+        };
+        assert!(!reported("REPORT"), "REPORT");
+        assert!(reported("report"), "report");
     }
     const PROSE: &str = "The class will read the chapter before the first meeting and bring one question for discussion.";
 

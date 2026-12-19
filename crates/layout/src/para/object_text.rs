@@ -37,6 +37,13 @@ pub fn field_shows(o: &InlineObject, field_codes: bool) -> Option<FieldShows<'_>
     })
 }
 
+/// Whether inline object `o` draws a legacy check box with View › Field Codes `field_codes`
+/// ([`FieldShows::CheckBox`]): a square, and an X when checked, in its run's colour. It draws no
+/// text ([`object_texts`]).
+pub fn draws_check_box(o: &InlineObject, field_codes: bool) -> bool {
+    matches!(field_shows(o, field_codes), Some(FieldShows::CheckBox(_)))
+}
+
 /// The formatting a field's code is drawn in, in a run formatted `rc`: on grey, like Word's field
 /// shading, unless the run has its own highlight or shading.
 pub fn field_code_format(rc: &ResolvedChar) -> ResolvedChar {
