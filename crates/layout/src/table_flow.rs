@@ -795,7 +795,7 @@ fn float_table_x(pb: &PageBuilder, w: f32, f: &TableFloat, legacy: f32, mirror: 
     if f.h_align.is_none() { x - legacy } else { x }
 }
 
-/// Limit extra fit checks for complex contours, independently of the rectangular fallback.
+/// Limit extra fit checks for prefix/contour probes in a single fragment search.
 const MAX_CONTOUR_PROBES: usize = 16;
 
 struct FragmentStart {
@@ -865,7 +865,7 @@ fn fit_inline_fragment(
     let fixed_count = page_wraps.len() - pb.excl.len();
     let mut all: Vec<WrapArea> = Vec::new();
     let mut contour_edges = None;
-    let (mut prefix_probes, mut resume_probes) = (MAX_CONTOUR_PROBES, MAX_CONTOUR_PROBES);
+    let (mut rect_probes, mut prefix_probes, mut resume_probes) = (MAX_CONTOUR_PROBES, MAX_CONTOUR_PROBES, MAX_CONTOUR_PROBES);
     for _ in 0..64 {
         if fixed_x.is_some() && y >= bottom {
             return None;
@@ -931,7 +931,10 @@ fn fit_inline_fragment(
             all.iter().filter(|(r, ..)| reaches_column(r) && r.y > y && r.y - y >= min_height && r.y - y < height).map(|(r, ..)| r.y).collect();
         boundaries.sort_by(|a, b| b.total_cmp(a));
         boundaries.dedup();
-        let rectangular_prefix = boundaries.into_iter().find_map(|boundary| fit(boundary - y).map(|x| (x, boundary)));
+        let rectangular_prefix = boundaries.into_iter().take(rect_probes).find_map(|boundary| {
+            rect_probes -= 1;
+            fit(boundary - y).map(|x| (x, boundary))
+        });
         // Unlike a rectangle, an outline can start blocking usable width partway down.
         // Test its geometric edge with the same span and side rules. Leave the row-fit
         // tolerance between the cut and the inclusive contour edge.
@@ -1131,5 +1134,30 @@ mod tests {
             assert!(starts_at, "{words} words: the row can't start in the room a kept paragraph leaves it, {need}");
             assert!(!starts_below, "{words} words: the row starts in less room than its need, {need}");
         }
+    }
+
+    #[test]
+    fn fit_inline_fragment_caps_rectangular_boundary_probes() {
+        crate::test_fonts();
+        let t = make_long_table(4, 0, true);
+        let mut doc = Document::new();
+        doc.body = vec![wordcraft_doc::para_block(Paragraph::with_text("Anchor", Default::default())), Arc::new(wordcraft_doc::Block::Table(t))];
+        let Some(wordcraft_doc::Block::Table(t)) = doc.body.get(1).map(|b| &**b) else { panic!("no table") };
+
+        crate::pass::with_flow_page(&doc, |ctx, pb| {
+            let tl = table::layout_table(ctx, StoryRef::Body, t, &[1], 468.0, 1, false);
+            pb.y = 72.0;
+            // 200 staggered square-wrapped drawings across the column that block the full-width
+            // table, with distinct tops inside the band and bottoms past the page bottom.
+            for i in 0..200 {
+                let x = pb.col_x() + (i % 10) as f32 * 45.0;
+                let y = pb.y + 20.0 + i as f32 * 0.5;
+                pb.excl.push((Rect::new(x, y, 40.0, pb.bottom - y + 50.0), false, None, WrapText::BothSides, AreaKind::Object));
+            }
+            let first = tl.rows[0].height;
+            let remaining: f32 = tl.rows.iter().map(|r| r.height).sum();
+            let start = fit_inline_fragment(ctx, &pb, (&tl, 1), remaining, (first, 0.0), (pb.y, None), true);
+            assert!(start.is_none_or(|s| s.top >= pb.bottom), "full-width table cannot fit beside the staggered drawings above page bottom");
+        });
     }
 }
