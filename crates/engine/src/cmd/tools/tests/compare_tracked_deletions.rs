@@ -1985,6 +1985,47 @@ fn compare_pruning_respects_text_box_chain_links() {
 }
 
 #[test]
+fn compare_deletion_prepass_keeps_surviving_mark_formatting() {
+    let mut doc = Document::new();
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "Prior Author", "2026-10-15T09:31:00Z"));
+
+    let mut p1 = Paragraph::with_text("Title ", CharProps::default());
+    p1.mark = CharProps {
+        bold: Some(true),
+        size: Some(16.0),
+        del: Some(0),
+        fmt_change: wordcraft_doc::props::PropChange::boxed(1, CharProps { italic: Some(true), ..Default::default() }),
+        ..Default::default()
+    };
+
+    let mut p2 = Paragraph::with_text("Body", CharProps::default());
+    p2.mark = CharProps { size: Some(11.0), ..Default::default() };
+
+    doc.body = vec![para_block(p1), para_block(p2)];
+
+    let mut accepted = Session::new(doc.clone());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    let acc_p = accepted.doc.body[0].as_para().unwrap();
+    assert_eq!(acc_p.plain_text(), "Title Body");
+    assert_eq!(acc_p.mark.bold, None);
+    assert_eq!(acc_p.mark.size, Some(11.0));
+    assert!(acc_p.mark.fmt_change.is_none());
+
+    // Comparing the Accept-All-resolved copy against `doc` runs `accept_preexisting_deletions`
+    // on `doc` (the revised input): the merged paragraph must keep P2's surviving mark
+    // formatting and drop P1's deleted mark formatting + fmt_change, reporting 0 changes.
+    let (cmp, res) = compare_docs(&accepted.doc, &doc, "deleted-mark-fmt");
+    assert_eq!(res["changes"], 0, "pre-pass result must match Accept All with 0 changes: {res}");
+    assert_all_revision_indices_valid(&cmp.doc);
+    let out_p = cmp.doc.body[0].as_para().unwrap();
+    assert_eq!(out_p.plain_text(), "Title Body");
+    assert_eq!(out_p.mark.bold, None, "deleted mark bold must not survive");
+    assert_eq!(out_p.mark.size, Some(11.0), "surviving mark size must be kept");
+    assert!(out_p.mark.fmt_change.is_none(), "deleted mark fmt_change must not survive");
+}
+
+#[test]
 fn compare_deletion_prepass_matches_accept_all_for_sections_headers_footers_hyperlinks_and_fields() {
     let mut doc = Document::new();
     let del_rev = doc.revisions.len() as u32;

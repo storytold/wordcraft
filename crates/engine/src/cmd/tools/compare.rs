@@ -399,8 +399,7 @@ fn merge_deleted_mark_chain(
         return tail;
     };
 
-    let (tail_revs, tail_section) =
-        chain.get(tail_idx).and_then(|b| b.as_para()).map(|p| ((p.mark.ins, p.mark.del), p.section.clone())).unwrap_or_default();
+    let (tail_mark, tail_section) = chain.get(tail_idx).and_then(|b| b.as_para()).map(|p| (p.mark.clone(), p.section.clone())).unwrap_or_default();
     let slice = chain.get(first_idx..).unwrap_or_default();
     let total_text: usize = slice.iter().filter_map(|b| b.as_para()).map(|p| p.text.len()).sum();
     let total_runs: usize = slice.iter().filter_map(|b| b.as_para()).map(|p| p.runs.len()).sum();
@@ -424,7 +423,7 @@ fn merge_deleted_mark_chain(
             merged.objects.extend(p.objects);
         }
     }
-    (merged.mark.ins, merged.mark.del) = tail_revs;
+    merged.mark = tail_mark;
     merged.section = tail_section;
     for sec in &removed_sections {
         if let Some(dst) = merged.section.as_deref_mut() {
