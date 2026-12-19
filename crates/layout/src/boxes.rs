@@ -494,13 +494,18 @@ pub(crate) fn mark_alone(pl: &ParaLayout, k: usize) -> bool {
 
 /// The width a text frame without one takes: its widest line, with the paragraph's indents.
 pub(crate) fn natural_width(pl: &ParaLayout) -> f32 {
+    let allowance = pl.rp.indent_left.max(0.0) + pl.rp.indent_first.max(0.0);
+    let label_line = pl.label_line();
     let widest = pl
         .lines
         .iter()
         .enumerate()
         .map(|(li, line)| {
-            let text = if line.vis.is_empty() {
-                pl.x_of(li, line.start).zip(pl.x_of(li, line.stop)).map_or(0.0, |(start, end)| (end - start).abs())
+            let (has_text, left, right, text) = if line.vis.is_empty() {
+                match pl.x_of(li, line.start).zip(pl.x_of(li, line.stop)) {
+                    Some((start, end)) => (line.start < line.stop, start.min(end), start.max(end), (end - start).abs()),
+                    None => (false, 0.0, 0.0, 0.0),
+                }
             } else {
                 // A logical end caret can sit inside the visual line when its last run reverses.
                 let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -514,10 +519,27 @@ pub(crate) fn natural_width(pl: &ParaLayout) -> f32 {
                     left = left.min(x);
                     right = right.max(x + width);
                 }
-                right - left
+                (true, left, right, right - left)
+            };
+            let label_extra = if li == label_line
+                && let Some(lab) = &pl.label
+            {
+                let start_x = pl.rp.indent_left + pl.rp.indent_first;
+                let gap = if !has_text {
+                    0.0
+                } else if pl.rp.bidi {
+                    ((lab.x + lab.width) - right).max(0.0)
+                } else {
+                    (left - lab.x).max(0.0)
+                };
+                let text_excess = (start_x + gap - allowance).max(0.0);
+                let label_excess = (start_x + lab.width - allowance - text).max(0.0);
+                text_excess.max(label_excess)
+            } else {
+                0.0
             };
             // The first line reserves this room again when laid out at the smaller width.
-            text + if li == 0 { pl.rp.indent_first.max(0.0) } else { 0.0 }
+            text + if li == 0 { pl.rp.indent_first.max(0.0) } else { 0.0 } + label_extra
         })
         .fold(0.0f32, f32::max);
     widest + pl.rp.indent_left.max(0.0) + pl.rp.indent_right.max(0.0)

@@ -25357,6 +25357,39 @@ fn a_right_aligned_widthless_body_frame_fits_its_text() {
     assert!(flowing.top > first.top && flowing.top < implicit.top, "the unpositioned frame stays in the body flow: {flowing:?}");
 }
 
+/// A numbered, widthless, right-aligned body frame with zero indents reserves its list label gap
+/// so the text stays on one line and reaches the page's right edge.
+#[test]
+fn a_numbered_widthless_right_aligned_body_frame_fits_its_label_and_text() {
+    use wordcraft_doc::props::TextFrame;
+
+    crate::test_fonts();
+    let mut d = Document::from_text("Unframed\nalpha beta");
+    d.last_section.page_w = 432.0;
+    d.last_section.page_h = 600.0;
+    (d.last_section.margin_left, d.last_section.margin_right) = (36.0, 36.0);
+    let list = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    let p = d.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    p.props.numbering = Some(wordcraft_doc::props::NumRef { num: list, level: 0 });
+    p.props.indent_left = Some(0.0);
+    p.props.indent_first = Some(0.0);
+    p.props.frame = Some(TextFrame {
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "none".into(),
+        x_align: Some("right".into()),
+        y: 110.0,
+        ..Default::default()
+    });
+
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 1);
+    let start = l.caret(&Pos::body(1, 0)).unwrap();
+    let end = l.caret(&Pos::body(1, "alpha beta".len())).unwrap();
+    assert!((start.top - end.top).abs() < 0.5, "numbered frame must stay on one line: start={start:?}, end={end:?}");
+    assert!((end.x - 432.0).abs() < 0.5, "numbered frame text must reach the right page edge: end={end:?}");
+}
+
 fn right_aligned_widthless_body_frame(text: &str, first_indent: f32, spacing: Option<f32>) -> DocLayout {
     use wordcraft_doc::props::TextFrame;
 
