@@ -133,7 +133,9 @@ pub fn specs() -> Vec<CommandSpec> {
             // A .dotm keeps its name (#2852); anything else becomes a .dotx.
             let path = if crate::cmd::user_templates::is_template_name(path) { path.to_string() } else { format!("{path}.dotx") };
             let written = std::path::Path::new(&path);
-            let stamp = crate::io::save_path_checked(written, &s.doc, None, &Default::default(), None).map_err(CmdError::Failed)?;
+            // A document protected with Encrypt with Password stays protected in its template (#10091).
+            let password = s.password.as_ref().map(crate::io::Password::as_str);
+            let stamp = crate::io::save_path_checked(written, &s.doc, password, &Default::default(), None).map_err(CmdError::Failed)?;
             // A template over the document's own file is the file now: what AutoSave checks against
             // (#9865), as for a copy saved there.
             if s.path.as_deref() == Some(written) {
