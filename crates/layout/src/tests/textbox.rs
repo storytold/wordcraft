@@ -17,7 +17,13 @@ fn text_box(d: &mut Document, para: usize, text: &str, w: f32, h: f32, body: Tex
 
 /// [`text_box`] placed as `float` says.
 fn text_box_with(d: &mut Document, para: usize, text: &str, w: f32, h: f32, body: TextBody, float: wordcraft_doc::para::Float) -> u32 {
-    let id = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text(text, Default::default()))]);
+    story_box(d, para, vec![Paragraph::with_text(text, Default::default())], (w, h), body, float)
+}
+
+/// A text box `w` × `h` (`size`) showing the paragraphs `story`, placed as `float` says at the end
+/// of body paragraph `para`; its story id.
+fn story_box(d: &mut Document, para: usize, story: Vec<Paragraph>, (w, h): (f32, f32), body: TextBody, float: wordcraft_doc::para::Float) -> u32 {
+    let id = d.add_part(PartKind::TextBox, story.into_iter().map(para_block).collect());
     if let Some(p) = d.parts.get_mut(&id) {
         p.body = body;
     }
@@ -137,6 +143,116 @@ fn linked_boxes_continue_the_text() {
         _ => None,
     });
     assert_eq!(Some(total), all);
+}
+
+/// The text story `id`'s runs of lines show on the first page, top to bottom: (y, text).
+fn shown_text(l: &DocLayout, d: &Document, id: u32) -> Vec<(f32, String)> {
+    let mut out: Vec<(f32, String)> = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Part(s), path, para, l0, l1, y, .. } if *s == id && l1 > l0 => {
+                let p = d.para(StoryRef::Part(id), path)?;
+                let (from, to) = (para.lines.get(*l0)?.start, para.lines.get(*l1 - 1)?.stop);
+                Some((*y, p.text.get(from..to)?.to_string()))
+            }
+            _ => None,
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+/// Two linked boxes at the ends of body paragraphs 0 and 1: the first `wa` × 22 pt (a line
+/// deep) showing `story`, the second `wb` × 100 pt. The first box's id.
+fn linked_pair(d: &mut Document, story: Vec<Paragraph>, wa: f32, wb: f32) -> u32 {
+    let a = story_box(d, 0, story, (wa, 22.0), TextBody::default(), Default::default());
+    let b = text_box(d, 1, "", wb, 100.0, TextBody::default());
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    a
+}
+
+/// #4400: a box wider than the one before it goes on where that one stopped, as in Word: it
+/// doesn't show again the start of the line that holds the cut at its own width.
+#[test]
+fn a_wider_linked_box_goes_on_where_the_narrower_one_stopped() {
+    crate::test_fonts();
+    let text = "alpha beta gamma delta";
+    let mut d = Document::from_text("one\ntwo");
+    let a = linked_pair(&mut d, vec![Paragraph::with_text(text, Default::default())], 50.0, 300.0);
+    let l = lay(&d);
+    let shown = shown_text(&l, &d, a);
+    assert_eq!(shown.iter().map(|(_, s)| s.as_str()).collect::<String>(), text, "each word once: {shown:?}");
+    assert_eq!(shown.first().map(|(_, s)| s.as_str()), Some("alpha "), "{shown:?}");
+    assert_eq!(shown.last().map(|(_, s)| s.as_str()), Some("beta gamma delta"), "{shown:?}");
+}
+
+/// #4400: the rest of a list item goes on in the next, wider box without its label again (Word
+/// draws the number once, on the item's first line), at the left indent, and the next item takes
+/// the next number.
+#[test]
+fn a_list_item_going_on_in_a_wider_linked_box_shows_its_label_once() {
+    crate::test_fonts();
+    let mut d = Document::from_text("one\ntwo");
+    let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    let item = |text: &str| {
+        let mut p = Paragraph::with_text(text, Default::default());
+        p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+        p.touch();
+        p
+    };
+    let first = "alpha beta gamma delta epsilon";
+    let a = linked_pair(&mut d, vec![item(first), item("zeta")], 100.0, 300.0);
+    let l = lay(&d);
+    let shown = shown_text(&l, &d, a);
+    assert_eq!(shown.iter().map(|(_, s)| s.as_str()).collect::<String>(), format!("{first}zeta"), "each word once: {shown:?}");
+    let mut labels = Vec::new();
+    for it in &l.pages[0].items {
+        let Placed::Lines { story: StoryRef::Part(s), path, para, l0, l1, .. } = it else { continue };
+        if *s != a {
+            continue;
+        }
+        if let Some(label) = para.label.as_ref().filter(|_| (*l0..*l1).contains(&para.label_line())) {
+            labels.push(label.text.clone());
+        }
+        if *path == Path::top(0) && *l0 > 0 {
+            // The item's rest starts at its left indent, not at its first line's.
+            let x = para.lines[*l0].xs.first().copied().unwrap_or(f32::NAN);
+            assert!((x - para.rp.indent_left).abs() < 0.5, "the rest starts at {x}, the left indent is {}", para.rp.indent_left);
+        }
+    }
+    assert_eq!(labels, ["1.", "2."], "{shown:?}");
+}
+
+/// #4400: the caret and a click in the box that goes on with a paragraph find the text it shows.
+#[test]
+fn the_caret_and_a_click_find_the_text_a_wider_linked_box_goes_on_with() {
+    crate::test_fonts();
+    let mut d = Document::from_text("one\ntwo");
+    let a = linked_pair(&mut d, vec![Paragraph::with_text("alpha beta gamma delta", Default::default())], 50.0, 300.0);
+    let l = lay(&d);
+    let mut frames: Vec<Rect> = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Object { rect, text_box: Some(s), .. } if *s == a => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    frames.sort_by(|p, q| p.y.total_cmp(&q.y));
+    let (ra, rb) = (frames[0], frames[1]);
+    let at = |off: usize| Pos { story: StoryRef::Part(a), path: Path::top(0), off };
+    let inside = |r: Rect, off: usize| {
+        let c = l.caret(&at(off)).unwrap();
+        r.contains(wordcraft_geom::Point::new(c.x, c.top + c.height / 2.0))
+    };
+    assert!(inside(ra, 2), "al|pha is in the first box");
+    assert!(inside(rb, 8), "be|ta is in the second box");
+    assert!(inside(rb, 6), "|beta starts the second box");
+    // A click at the start of the second box's line lands before "beta".
+    let c = l.caret(&at(8)).unwrap();
+    let hit = l.hit(0, rb.x + BOX_INSET_X + 0.5, c.top + c.height / 2.0, StoryRef::Part(a)).unwrap();
+    assert_eq!((hit.path, hit.off), (Path::top(0), 6));
 }
 
 /// #6770: a linked box sized as a share of the page or a margin takes its share of the chain's

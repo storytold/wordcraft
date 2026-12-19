@@ -433,4 +433,8 @@ pub struct ParaEnv<'a> {
     /// The paragraph goes on from the line of the one before, whose mark is hidden (#3986): its
     /// list number is counted and sets its indents, but isn't drawn.
     pub joined: bool,
+    /// A byte of the paragraph a line must start at, whatever fits before it: where a linked
+    /// text box goes on with a paragraph the box before it cut (#4400). The line from there is
+    /// laid out as any line after the first: no list label, at the left indent.
+    pub break_at: Option<usize>,
 }

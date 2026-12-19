@@ -1573,6 +1573,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
                         fit_objects: false,
                         fitted: &[],
                         joined: false,
+                        break_at: None,
                     };
                     Arc::new(para::layout_para(p, &env))
                 }

@@ -31,6 +31,9 @@ pub(crate) struct Chains {
     /// Linked boxes sized as a share of the page or a margin that the pass before drew on an even
     /// page ([`chain_pages`]): their text is split at the size they have there.
     pages: Arc<ChainPages>,
+    /// While a chain's story is laid out for a box that goes on with a paragraph the box before it
+    /// cut: that paragraph (by address) and the byte its line starts at ([`Chains::break_in`]).
+    split: Option<(usize, usize)>,
 }
 
 /// Where the previous pass drew share-sized linked boxes.
@@ -44,6 +47,12 @@ pub(crate) struct ChainPages {
 impl Chains {
     pub(crate) fn with_pages(pages: Arc<ChainPages>) -> Self {
         Chains { pages, ..Default::default() }
+    }
+
+    /// The byte a line of `p` starts at, whatever fits before it, while a chain's story is laid
+    /// out for a box that goes on with `p` from there ([`flow`]).
+    pub(crate) fn break_in(&self, p: &wordcraft_doc::Paragraph) -> Option<usize> {
+        self.split.filter(|(at, _)| *at == std::ptr::from_ref(p).addr()).map(|(_, byte)| byte)
     }
 
     fn build(&mut self, doc: &wordcraft_doc::Document) {
@@ -401,10 +410,10 @@ struct Cut {
     byte: usize,
 }
 
-/// Most work a chain's story is laid out for, summed over its layouts. Each distinct line length
-/// (and text direction) lays the whole story out again and is kept while the chain is split, so
-/// a chain of boxes that each differ in width multiplies its story's layout work and memory by
-/// its widths. A layout costs the lines and other items it gives, or its story's text at
+/// Most work a chain's story is laid out for, summed over its layouts. Each box whose line length
+/// (or text direction) differs from the box before's lays the whole story out again, kept while
+/// the chain is split, so a chain of boxes that each differ in width multiplies its story's
+/// layout work and memory by its boxes. A layout costs the lines and other items it gives, or its story's text at
 /// [`STORY_BYTES_PER_WORK`] bytes a unit, whichever is more: text that gives few lines (hidden,
 /// deleted, very wide lines, or cut by a box inside) still costs what shaping it does. So the
 /// layouts of a chain shape at most about 64 MB of text, plus the one that crosses the cap and
@@ -412,7 +421,8 @@ struct Cut {
 /// [`wordcraft_doc::MAX_LINKED_BOXES`]) keeps its exact width; past it, a box whose length isn't
 /// among those laid out takes the nearest narrower one laid out in its text direction, so its
 /// lines still fit across it (they stop short of its far edge), else the narrowest, whose lines
-/// are longer than the box. Only a huge story gets there.
+/// are longer than the box; its text starts at that layout's line holding the cut, which can
+/// start before it. Only a huge story gets there.
 pub(crate) const MAX_FLOW_WORK: usize = 1_000_000;
 
 /// Bytes of story text that cost one unit of [`MAX_FLOW_WORK`]: about a line's worth.
@@ -478,11 +488,18 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
     let ids: BTreeSet<u32> = chain.iter().copied().collect();
     let sizes = chain_sizes(ctx, &ids);
     let blocks = ctx.doc.parts.get(&head).map(|p| p.blocks.clone()).unwrap_or_default();
-    // Each box lays the whole story out at its own line length (the same list numbers every
-    // time), sharing a layout with the boxes before it of the same length.
+    // A box goes on with the layout the box before took its text from when its line length is
+    // the same: that layout has a line starting right where the box before stopped. A box of
+    // another length lays the whole story out again at its own length (the same list numbers
+    // every time) with a line starting there, whatever fits before it: the rest of a paragraph
+    // the box before cut goes on at this box's length from the cut, as in Word, without its list
+    // label or first-line indent again. A layout at this length alone could start that line
+    // before the cut, and the box would show again what the box before showed (#4400).
     let snap = (ctx.counters.clone(), ctx.eq_count);
     let mut after = None;
     let mut layouts: Vec<((i32, TextVert), Vec<Placed>)> = Vec::new();
+    // The layout the box before took its text from (in `layouts`).
+    let mut prev: Option<usize> = None;
     // Work done by the layouts so far (see `MAX_FLOW_WORK`).
     let mut work = 0usize;
     let floor = story_work(&blocks);
@@ -499,23 +516,37 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
         let (len, across) = frame(&body, w, h);
         let key = flow_key(len, body.vert);
         // Past the work cap the box takes the nearest layout in its direction: the widest line length
-        // that fits it, else the narrowest. The first box in a direction is laid out (one more
-        // layout for each of the few directions at most).
-        let near = || layouts.iter().filter(|((_, v), _)| *v == key.1).min_by_key(|((k, _), _)| (*k > key.0, k.abs_diff(key.0)));
-        let kept = layouts.iter().find(|(k, _)| *k == key).or_else(|| if work >= flow_work_cap() { near() } else { None });
-        let items = match kept {
-            Some((_, items)) => items.clone(),
+        // that fits it, else the narrowest; its text then starts at the line of that layout
+        // holding the cut, which can start before it. The first box in a direction is laid out
+        // (one more layout for each of the few directions at most).
+        let near = || {
+            layouts
+                .iter()
+                .enumerate()
+                .filter(|(_, ((_, v), _))| *v == key.1)
+                .min_by_key(|(_, ((k, _), _))| (*k > key.0, k.abs_diff(key.0)))
+                .map(|(i, _)| i)
+        };
+        let same = prev.filter(|&i| layouts.get(i).is_some_and(|(k, _)| *k == key));
+        let kept = same.or_else(|| if work >= flow_work_cap() { near() } else { None });
+        let at = match kept {
+            Some(i) => i,
             None => {
                 (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
+                let split = cut.as_ref().and_then(|c| split_at(ctx.doc, head, c));
+                let outer = std::mem::replace(&mut ctx.chains.split, split);
                 let items = lay(ctx, head, &blocks, len, body.vert, depth);
+                ctx.chains.split = outer;
                 after.get_or_insert_with(|| (ctx.counters.clone(), ctx.eq_count));
                 #[cfg(test)]
                 FLOW_LAYOUTS.with(|c| c.set(c.get().saturating_add(1)));
                 work = work.saturating_add(flow_work(&items).max(floor));
-                layouts.push((key, items.clone()));
-                items
+                layouts.push((key, items));
+                layouts.len() - 1
             }
         };
+        prev = Some(at);
+        let items = layouts.get(at).map(|(_, items)| items.clone()).unwrap_or_default();
         let items = match &cut {
             None => items,
             Some(cut) => match cut_y(&items, cut) {
@@ -535,6 +566,13 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
     }
     ctx.boxes.leave();
     out
+}
+
+/// The paragraph of story `head` that `cut` is in (by address) and its byte, for a layout whose
+/// line starts there ([`Chains::break_in`]). None at a paragraph's start, where a line starts anyway.
+fn split_at(doc: &wordcraft_doc::Document, head: u32, cut: &Cut) -> Option<(usize, usize)> {
+    let p = doc.para(StoryRef::Part(head), &cut.path)?;
+    (cut.byte > 0).then(|| (std::ptr::from_ref(p).addr(), cut.byte))
 }
 
 /// Where `cut` is in a layout: the top of the line holding its byte.
