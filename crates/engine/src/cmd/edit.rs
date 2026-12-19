@@ -947,7 +947,11 @@ fn need_query(f: &crate::session::FindState, v: &Value) -> Result<(), CmdError> 
 /// Read a Replace or Replace All call into the find state. The call is checked first, on a copy of
 /// the state, and the state changes only when the call is accepted: a refused call leaves the
 /// search (text, Replace with, options, formatting) as it was.
-fn read_replace(s: &mut Session, v: &Value) -> Result<Option<super::find_format::FormatApply>, CmdError> {
+fn read_replace(
+    s: &mut Session,
+    v: &Value,
+    all_params: Option<&serde_json::Map<String, Value>>,
+) -> Result<Option<super::find_format::FormatApply>, CmdError> {
     let with = super::find_format::read_with(s, v)?;
     let filter = v.get("format").map(|x| super::find_format::parse_filter(s, x)).transpose()?;
     let mut f = s.find.clone();
@@ -955,6 +959,15 @@ fn read_replace(s: &mut Session, v: &Value) -> Result<Option<super::find_format:
         f.format = filter;
     }
     need_query(&f, v)?;
+    // Replace All reports a missing search before unknown keys. Check both before committing the new state.
+    if let Some(params) = all_params
+        && let Some(key) = params.keys().find(|key| {
+            let k = key.as_str();
+            !matches!(k, "withFormat" | "format") && !REPLACE_ALL_STR_PARAMS.contains(&k) && !REPLACE_ALL_BOOL_PARAMS.contains(&k)
+        })
+    {
+        return Err(CmdError::Params(format!("unknown parameter `{key}`")));
+    }
     read_opts(s.rev(), &mut f, v);
     super::find_format::check_replace(&f, with.as_ref())?;
     s.find = f;
@@ -964,7 +977,7 @@ fn read_replace(s: &mut Session, v: &Value) -> Result<Option<super::find_format:
 /// Replace the selected match and advance through the story without changing Navigation
 /// search scope. An unmatched selection only advances; the count covers the whole story.
 fn replace(s: &mut Session, v: &Value) -> CmdResult {
-    let with = read_replace(s, v)?;
+    let with = read_replace(s, v, None)?;
     let story = s.sel.focus.story;
     let results = search_full(s, story, true)?;
     let (a, b) = s.sel.ordered();
@@ -1029,13 +1042,7 @@ fn replace_all(s: &mut Session, v: &Value) -> CmdResult {
     let empty = json!({});
     let v = if v.is_null() { &empty } else { v };
     let params = validate_replace_all_params(v)?;
-    if let Some(key) = params.keys().find(|key| {
-        let k = key.as_str();
-        !matches!(k, "withFormat" | "format") && !REPLACE_ALL_STR_PARAMS.contains(&k) && !REPLACE_ALL_BOOL_PARAMS.contains(&k)
-    }) {
-        return Err(CmdError::Params(format!("unknown parameter `{key}`")));
-    }
-    let with_format = read_replace(s, v)?;
+    let with_format = read_replace(s, v, Some(params))?;
     // Replace with › Format and no text: the found text stays, only its formatting changes.
     let text_stays = super::find_format::keeps_text(s, with_format.as_ref());
     let mut found = Vec::new();
