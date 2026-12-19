@@ -166,7 +166,7 @@ struct MenuChoice {
 }
 
 /// The File page, shown in the shell's page slot: the side menu and the active page. Without a
-/// document only the Home, New, Open and Options pages work. Back and Escape close it.
+/// document only the Home, New, Open and Options pages work. Escape closes it. Back also closes it outside the Start screen.
 pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     let ctx = ui.ctx().clone();
     // No document open (#1129): only the pages that open or create one, and Options.
@@ -262,7 +262,7 @@ impl Glyph for BackArrow {
     }
 }
 
-fn back_button(ui: &mut Ui) {
+fn back_button(ui: &mut Ui, enabled: bool) {
     // Centre the hit square on the same leading column as Home. Its sides stay inert (#3041).
     let env = Env::of(ui);
     let pad = &env.tokens.space.pad;
@@ -275,7 +275,8 @@ fn back_button(ui: &mut Ui) {
     row.max.x = available.right();
     let (column, _) = Flow::new(row, env.direction.is_rtl()).take_start(width);
     let hit = egui::Rect::from_center_size(column.center(), egui::Vec2::splat(side));
-    let back = IconButton::command(IconSpec::glyph(&BackArrow), BackstagePageCommand::Back).variant(Variant::Custom(BACK)).show_at(ui, hit);
+    let back =
+        IconButton::command(IconSpec::glyph(&BackArrow), BackstagePageCommand::Back).enabled(enabled).variant(Variant::Custom(BACK)).show_at(ui, hit);
     if back.enabled() && back.hovered() {
         // The side menu's 10% hover and 18% press layers, confined to the inside of the ring.
         let ink = env.tokens.color.text.on_strong.with_alpha(if back.held { 46 } else { 26 });
@@ -299,7 +300,7 @@ fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_dis
         .scroll(Scroll::vertical())
         .header(move |ui, _| {
             ui.add_space(band);
-            back_button(ui);
+            back_button(ui, !back_disabled(has_document, current));
         })
         // The community link above About, both at the reading start, as production's bottom links: rows of the side
         // menu place too, so they read in the rail's white ink over the brand colour, not a panel button's dark ink.
@@ -389,6 +390,12 @@ pub(crate) fn go_to_page(app: &mut WordApp, id: &str) {
         }
         _ => app.ui.backstage_page = id.into(),
     }
+}
+
+/// Whether Back is greyed out (#6782): on the Start screen, where no document is open and the page
+/// is Home, New or Open, there is nothing to go back to.
+fn back_disabled(has_document: bool, page: &str) -> bool {
+    !has_document && matches!(page, "home" | "new" | "open")
 }
 
 /// The Backstage pages that work while no document is open (#1129).
