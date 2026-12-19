@@ -412,11 +412,10 @@ pub fn format_date_parts_in(fmt: &str, lang: Option<&str>, y: i64, m: usize, d: 
             i += 5;
             continue;
         }
-        // `A/P` (or `a/p`) is the other spelling of that token, and must be read before `A`, which
-        // is the Japanese day numeral ([MS-OE376] 2.16.4.1). The short spelling is Word's single
-        // letter, in the case the picture gives it.
+        // `A/P` or `a/p` (any case) is the same day-period token as `am/pm`: Word displays the
+        // Windows default, usually AM or PM, not a single letter.
         if chars.get(i..i + 3).is_some_and(|w| w.iter().collect::<String>().eq_ignore_ascii_case("a/p")) {
-            out.push(if hh < 12 { c } else { chars.get(i + 2).copied().unwrap_or('P') });
+            out.push_str(if hh < 12 { "AM" } else { "PM" });
             i += 3;
             continue;
         }
@@ -476,7 +475,7 @@ pub fn format_date_parts_in(fmt: &str, lang: Option<&str>, y: i64, m: usize, d: 
             // language and the user wrote the item, so it renders.
             ('a', 3) => out.push_str(weekday_ja),
             ('a', 4..) => out.push_str(&format!("{weekday_ja}曜日")),
-            // Bare `a`/`A` is literal; AM/PM is the `am/pm` token (#3488).
+            // Bare `a`/`A` is literal; AM/PM is the `am/pm` or `A/P` token (#3488, #8384).
             _ => {
                 for _ in 0..n {
                     out.push(c);
