@@ -1,5 +1,6 @@
 use super::filter::refresh_shown;
 use super::{CmdError, CmdResult, Session, Value, json, p};
+use wordcraft_formats::sheet::Cell;
 
 /// The field separator: whichever of `,` `;` and tab the first non-blank record (outside quotes) uses most.
 fn csv_separator(text: &str) -> char {
@@ -139,9 +140,14 @@ pub(super) fn cell(x: &Value) -> String {
     }
 }
 
+/// A JSON value as a recipient cell; a JSON number is a stored number.
+fn json_cell(x: &Value) -> Cell {
+    Cell { text: cell(x), number: x.is_number() }
+}
+
 /// A recipient table from `rows` (objects keyed by field, or arrays in `fields` order). Without
 /// `fields`, the columns are the objects' keys.
-fn table_from_rows(fields: Option<&Vec<Value>>, arr: &[Value]) -> Result<(Vec<String>, Vec<Vec<String>>), CmdError> {
+fn table_from_rows(fields: Option<&Vec<Value>>, arr: &[Value]) -> Result<(Vec<String>, Vec<Vec<Cell>>), CmdError> {
     let headers: Vec<String> = match fields {
         Some(f) => f.iter().take(MAX_FIELDS).map(|h| cell(h).trim().to_string()).collect(),
         None => {
@@ -163,8 +169,8 @@ fn table_from_rows(fields: Option<&Vec<Value>>, arr: &[Value]) -> Result<(Vec<St
         .iter()
         .take(MAX_RECORDS)
         .filter_map(|r| match r {
-            Value::Array(cells) => Some((0..headers.len()).map(|i| cells.get(i).map(cell).unwrap_or_default()).collect()),
-            Value::Object(o) => Some(headers.iter().map(|h| o.get(h).map(cell).unwrap_or_default()).collect()),
+            Value::Array(cells) => Some((0..headers.len()).map(|i| cells.get(i).map(json_cell).unwrap_or_default()).collect()),
+            Value::Object(o) => Some(headers.iter().map(|h| o.get(h).map(json_cell).unwrap_or_default()).collect()),
             _ => None,
         })
         .collect();
@@ -188,7 +194,7 @@ pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
     } else {
         let all = if let Some(c) = p::str(v, "csv") {
             let c = c.strip_prefix('\u{feff}').unwrap_or(c);
-            recipient_csv(c, p::bool(v, "headers").unwrap_or(true))?
+            text_cells(recipient_csv(c, p::bool(v, "headers").unwrap_or(true))?)
         } else {
             let (bytes, ext) = if let Some(d) = p::str(v, "data") {
                 let b = crate::cmd::insert::base64_decode(d.trim()).ok_or_else(|| CmdError::Params("`data` isn't valid base64".into()))?;
@@ -220,7 +226,7 @@ pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
                 }
             }
             if spreadsheet {
-                use wordcraft_formats::sheet::{Pick, read_rows, sheet_names};
+                use wordcraft_formats::sheet::{Pick, read_cells, sheet_names};
                 let pick = match v.get("sheet") {
                     Some(Value::String(n)) => Pick::Name(n.as_str()),
                     Some(x) if x.as_u64().is_some_and(|n| n >= 1) => {
@@ -235,7 +241,7 @@ pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
                     }
                     Some(_) => return Err(CmdError::Params("`sheet` must be a sheet name or positive integer (1 = the first sheet)".into())),
                 };
-                let (names, rows) = read_rows(&bytes, pick).map_err(CmdError::Failed)?;
+                let (names, rows) = read_cells(&bytes, pick).map_err(CmdError::Failed)?;
                 let chosen = match pick {
                     Pick::Index(i) => names.get(i).cloned(),
                     Pick::Name(n) => {
@@ -245,13 +251,16 @@ pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
                 sheet = json!(chosen);
                 rows
             } else {
-                recipient_csv(&decode(&bytes, v)?, p::bool(v, "headers").unwrap_or(true))?
+                text_cells(recipient_csv(&decode(&bytes, v)?, p::bool(v, "headers").unwrap_or(true))?)
             }
         };
         header_split(all, p::bool(v, "headers").unwrap_or(true))?
     };
+    let (rows, numbers): (Vec<Vec<String>>, Vec<Vec<bool>>) = rows.into_iter().map(|r| r.into_iter().map(|c| (c.text, c.number)).unzip()).unzip();
     s.merge.headers = headers;
     s.merge.source = rows.clone();
+    s.merge.numbers = numbers;
+    s.merge.order = (0..rows.len()).collect();
     s.merge.rows = rows;
     s.merge.filter.clear();
     s.merge.sort.clear();
@@ -265,6 +274,11 @@ pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
         r["sheet"] = sheet;
     }
     Ok(r)
+}
+
+/// A text list's records as cells: text, never a stored number.
+fn text_cells(rows: Vec<Vec<String>>) -> Vec<Vec<Cell>> {
+    rows.into_iter().map(|r| r.into_iter().map(|text| Cell { text, number: false }).collect()).collect()
 }
 
 /// A text recipient list's characters: in `encoding` when given (a label such as `gbk`,
@@ -297,20 +311,20 @@ fn read_file(path: &str) -> Result<Vec<u8>, CmdError> {
 /// Field names and records from a table's rows: with `headers`, the first row names the fields
 /// (blank names become `Column N`, repeats are numbered); otherwise every row is a record and
 /// the fields are `Column 1`…`Column N`. Records are padded or cut to the fields, and capped.
-fn header_split(mut all: Vec<Vec<String>>, headers: bool) -> Result<(Vec<String>, Vec<Vec<String>>), CmdError> {
+fn header_split(mut all: Vec<Vec<Cell>>, headers: bool) -> Result<(Vec<String>, Vec<Vec<Cell>>), CmdError> {
     if all.is_empty() {
         return Err(CmdError::Failed("the recipient list is empty".into()));
     }
     let fields = if headers {
-        let first = all.remove(0);
-        wordcraft_formats::sheet::field_names(&first[..first.len().min(MAX_FIELDS)])
+        let first: Vec<String> = all.remove(0).into_iter().take(MAX_FIELDS).map(|c| c.text).collect();
+        wordcraft_formats::sheet::field_names(&first)
     } else {
         let width = all.iter().map(Vec::len).max().unwrap_or(0).min(MAX_FIELDS);
         (1..=width).map(|i| format!("Column {i}")).collect()
     };
     all.truncate(MAX_RECORDS);
     for r in &mut all {
-        r.resize(fields.len(), String::new());
+        r.resize(fields.len(), Cell::default());
     }
     Ok((fields, all))
 }

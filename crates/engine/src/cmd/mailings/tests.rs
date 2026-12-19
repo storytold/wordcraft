@@ -385,6 +385,44 @@ fn numeric_pictures_read_recipient_amounts_in_the_document_language() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), expected.join("\n"));
 }
 
+/// A number a JSON list or a spreadsheet stores is the same amount in any document language:
+/// 12.346 stays 12.346 in a German letter, while a spreadsheet's text cell `12,35` is read as
+/// German. A rule without a picture compares the same values the same way.
+#[test]
+fn stored_recipient_numbers_keep_their_value_in_any_document_language() {
+    let mut s = Session::new(Document::new());
+    std::sync::Arc::make_mut(&mut s.doc.styles).default_chr.lang = Some("de-DE".into());
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    for instr in [r#"MERGEFIELD Cost \# "0.00""#, r#"IF { MERGEFIELD Cost } = "12,346" "|same" "|other""#] {
+        s.run("insert.field", &json!({"instr": instr, "result": ""})).unwrap();
+    }
+    s.run("mailings.recipients", &json!({"rows": [{"Cost": 12.346}]})).unwrap();
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "12.35|same");
+    let book = wordcraft_formats::sheet::ods_fixture(
+        r#"<table:table table:name="List"><table:table-row><table:table-cell office:value-type="string"><text:p>Cost</text:p></table:table-cell></table:table-row>
+        <table:table-row><table:table-cell office:value-type="float" office:value="12.346"><text:p>12,346</text:p></table:table-cell></table:table-row>
+        <table:table-row><table:table-cell office:value-type="string"><text:p>12,346</text:p></table:table-cell></table:table-row></table:table>"#,
+    )
+    .unwrap();
+    s.run("mailings.recipients", &json!({"path": "list.ods", "data": b64(&book)})).unwrap();
+    s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "12.35|same\n12.35|same");
+}
+
+/// #11453: a rule without a picture reads the recipient's amount and its typed value in the
+/// document's language, so `12,35` equals `12,350` in a German letter.
+#[test]
+fn unpictured_rules_compare_amounts_in_the_document_language() {
+    let mut s = Session::new(Document::new());
+    std::sync::Arc::make_mut(&mut s.doc.styles).default_chr.lang = Some("de-DE".into());
+    s.run("mailings.recipients", &json!({"csv": "Cost;Name\n12,35;Ana\n12,4;Bo"})).unwrap();
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    s.run("insert.field", &json!({"instr": r#"IF { MERGEFIELD Cost } = "12,350" "same" "other""#, "result": ""})).unwrap();
+    s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "same\nother");
+}
+
 #[test]
 fn merge_rules_read_unquoted_numbers() {
     let mut s = Session::new(Document::new());

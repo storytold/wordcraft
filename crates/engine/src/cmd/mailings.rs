@@ -38,6 +38,11 @@ pub struct MergeState {
     pub rows: Vec<Vec<String>>,
     /// Every record of the list, in file order (Edit Recipient List edits these).
     pub source: Vec<Vec<String>>,
+    /// Which cells of [`MergeState::source`] are numbers the list stores (a JSON number, a
+    /// spreadsheet's number cell), written with a point decimal in any document language.
+    pub numbers: Vec<Vec<bool>>,
+    /// The [`MergeState::source`] record each of [`MergeState::rows`] is.
+    pub order: Vec<usize>,
     /// Filter Recipients: which records merge (none: all).
     pub filter: Vec<FilterRule>,
     /// Sort Recipients: the order they merge in (none: the list's order).

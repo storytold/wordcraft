@@ -60,13 +60,37 @@ pub fn sheet_names(bytes: &[u8]) -> Result<Vec<String>, String> {
     Err("not an Excel or OpenDocument spreadsheet".into())
 }
 
+/// A cell as a recipient list reads it: its text, and whether it is a number the workbook stores
+/// (its text then has a point decimal and no grouping, whatever language the sheet shows it in).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cell {
+    pub text: String,
+    pub number: bool,
+}
+
+impl Cell {
+    fn text(text: String) -> Self {
+        Cell { text, number: false }
+    }
+
+    fn of(v: &Value) -> Self {
+        Cell { text: format_value(v), number: matches!(v, Value::Number(n) if n.is_finite()) }
+    }
+}
+
 pub fn read_rows(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
+    let (names, rows) = read_cells(bytes, pick)?;
+    Ok((names, rows.into_iter().map(|row| row.into_iter().map(|c| c.text).collect()).collect()))
+}
+
+/// [`read_rows`] with each cell saying whether it is a stored number.
+pub fn read_cells(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<Cell>>), String> {
     if craft_xls::is_xls(bytes) {
         let read = craft_xls::read(bytes).map_err(|e| e.to_string())?;
         let names: Vec<String> = read.workbook.sheets.iter().map(|s| s.name.clone()).collect();
         let i = resolve(&names, pick)?;
         let sheet = &read.workbook.sheets[i];
-        return Ok((names, cells_to_rows(&sheet.cells, |c| format_value(&c.value))));
+        return Ok((names, cells_to_rows(&sheet.cells, |c| Cell::of(&c.value))));
     }
     if let Ok(mut pkg) = craft_xlsx::Package::open(bytes, &craft_xlsx::Limits::default())
         && let Ok(wb) = pkg.workbook()
@@ -74,13 +98,13 @@ pub fn read_rows(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<S
         let names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
         let i = resolve(&names, pick)?;
         let strings = pkg.shared_strings().map_err(|e| e.to_string())?;
-        let mut grid: BTreeMap<(u32, u32), String> = BTreeMap::new();
+        let mut grid: BTreeMap<(u32, u32), Cell> = BTreeMap::new();
         pkg.sheet(&wb.sheets[i], |row| {
             if (row.index as usize) < MAX_ROWS {
                 for cell in &row.cells {
                     if (cell.at.col as usize) < MAX_COLS {
-                        let s = format_value(&cell.value.resolve(&strings, wb.date_1904));
-                        if !s.is_empty() {
+                        let s = Cell::of(&cell.value.resolve(&strings, wb.date_1904));
+                        if !s.text.is_empty() {
                             grid.insert((cell.at.row, cell.at.col), s);
                         }
                     }
@@ -105,6 +129,19 @@ pub fn read_rows(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<S
 #[doc(hidden)]
 pub fn xls_fixture(sheets: &[(&str, Vec<Vec<String>>)]) -> Result<Vec<u8>, String> {
     craft_xls::testing::workbook(sheets).map_err(|e| e.to_string())
+}
+
+/// An `.ods` workbook whose body is `tables` (`table:table` elements, with the `table`, `text`
+/// and `office` prefixes), for tests that need typed cells.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn ods_fixture(tables: &str) -> Result<Vec<u8>, String> {
+    let content = format!(
+        r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet>{tables}</office:spreadsheet></office:body></office:document-content>"#
+    );
+    let mut w = craft_odf::PackageWriter::new(craft_odf::mime::SPREADSHEET);
+    w.file("content.xml", "text/xml", content.as_bytes());
+    w.finish().map_err(|e| e.to_string())
 }
 
 pub fn field_names(row: &[String]) -> Vec<String> {
@@ -179,19 +216,19 @@ fn format_value(v: &Value) -> String {
 /// A float merges its value, not the text its number format shows: a ZIP code `01234` shown
 /// through the format `00000` merges as `1234`, and `1,234` shown with a thousands separator
 /// merges as `1234`.
-fn ods_value(c: &craft_ods::Cell) -> String {
+fn ods_value(c: &craft_ods::Cell) -> Cell {
     use craft_ods::ValueType as T;
     if c.covered {
-        return String::new();
+        return Cell::default();
     }
     let typed = match (c.value_type, c.raw.as_deref().map(str::trim)) {
-        (Some(T::Float | T::Boolean), Some(_)) => c.value().map(|v| format_value(&v)),
-        (Some(T::Date), Some(v)) => iso_datetime(v),
-        (Some(T::Time), Some(v)) => iso_time(v),
-        (Some(T::Percentage | T::Currency | T::String), Some(_)) if c.text.is_empty() => c.value().map(|v| format_value(&v)),
+        (Some(T::Float | T::Boolean), Some(_)) => c.value().map(|v| Cell::of(&v)),
+        (Some(T::Date), Some(v)) => iso_datetime(v).map(Cell::text),
+        (Some(T::Time), Some(v)) => iso_time(v).map(Cell::text),
+        (Some(T::Percentage | T::Currency | T::String), Some(_)) if c.text.is_empty() => c.value().map(|v| Cell::of(&v)),
         _ => None,
     };
-    typed.map(clamp_cell).unwrap_or_else(|| clamp_cell(c.text.clone()))
+    typed.map(|t| Cell { text: clamp_cell(t.text), ..t }).unwrap_or_else(|| Cell::text(clamp_cell(c.text.clone())))
 }
 
 /// An ISO 8601 date or date-time (`2024-03-05`, `2024-03-05T13:45:00.000`) as `yyyy-mm-dd`,
@@ -351,12 +388,12 @@ fn iso_time(v: &str) -> Option<String> {
     })
 }
 
-fn cells_to_rows<C>(cells: &BTreeMap<CellRef, C>, fmt: impl Fn(&C) -> String) -> Vec<Vec<String>> {
-    let mut grid: BTreeMap<(u32, u32), String> = BTreeMap::new();
+fn cells_to_rows<C>(cells: &BTreeMap<CellRef, C>, fmt: impl Fn(&C) -> Cell) -> Vec<Vec<Cell>> {
+    let mut grid: BTreeMap<(u32, u32), Cell> = BTreeMap::new();
     for (r, c) in cells {
         if (r.row as usize) < MAX_ROWS && (r.col as usize) < MAX_COLS {
             let s = fmt(c);
-            if !s.is_empty() {
+            if !s.text.is_empty() {
                 grid.insert((r.row, r.col), s);
             }
         }
@@ -364,8 +401,8 @@ fn cells_to_rows<C>(cells: &BTreeMap<CellRef, C>, fmt: impl Fn(&C) -> String) ->
     grid_to_rows(&grid)
 }
 
-fn grid_to_rows(grid: &BTreeMap<(u32, u32), String>) -> Vec<Vec<String>> {
-    let mut by_row: BTreeMap<u32, BTreeMap<u32, String>> = BTreeMap::new();
+fn grid_to_rows(grid: &BTreeMap<(u32, u32), Cell>) -> Vec<Vec<Cell>> {
+    let mut by_row: BTreeMap<u32, BTreeMap<u32, Cell>> = BTreeMap::new();
     for ((r, c), v) in grid {
         by_row.entry(*r).or_default().insert(*c, v.clone());
     }
@@ -373,7 +410,7 @@ fn grid_to_rows(grid: &BTreeMap<(u32, u32), String>) -> Vec<Vec<String>> {
         .into_values()
         .filter_map(|cols| {
             let last = *cols.keys().next_back()?;
-            let mut row = vec![String::new(); (last as usize) + 1];
+            let mut row = vec![Cell::default(); (last as usize) + 1];
             for (c, v) in cols {
                 row[c as usize] = v;
             }
