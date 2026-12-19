@@ -551,6 +551,65 @@ fn an_unusable_saved_folder_falls_back_to_the_apps_own() {
     let _ = std::fs::remove_dir_all(&own);
 }
 
+/// #10777: a missing file exercises the real reveal service without launching a file manager.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn show_in_folder_on_a_missing_recent_file_reports_the_failure_on_both_pages() {
+    let dir = personal_dir("reveal-missing");
+    let path = dir.join("Missing report.docx").to_string_lossy().into_owned();
+    for page in ["home", "open"] {
+        let jobs = Arc::new(craft::host::ManualJobs::new());
+        let host = craft::host::Host::builder(crate::APP).jobs(jobs.clone()).build();
+        let mut a = new_app().with_host(Arc::new(host));
+        a.ui.recent = vec![path.clone()];
+        let mut h = file_page(a, page);
+        let row = recent_row(&h, "Missing report.docx").expect("the recent file");
+        if page == "home" {
+            row.click_secondary();
+        } else {
+            row.focus();
+            h.run_steps(2);
+            h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+        }
+        h.run_steps(3);
+        let show = h.get_by_role_and_label(egui::accesskit::Role::MenuItem, "Show in Folder");
+        if page == "home" {
+            show.click();
+        } else {
+            // Shift+F10 starts on Open. Navigate to the last item.
+            h.key_press(egui::Key::End);
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+        }
+        h.run_steps(3);
+        assert!(h.state().backstage_state.open_error.is_none(), "the job has yet to run");
+        assert!(jobs.run_all() > 0);
+        h.run_steps(4);
+        let error = craft::platform::open::FILE_GONE.english;
+        assert!(page_text_exists(&h, error), "{page} shows the failure");
+        assert!(is_announced(&h, error), "{page} announces the failure");
+        assert!(h.state().ui.backstage);
+        assert_eq!(h.state().ui.recent, std::slice::from_ref(&path));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_linked_agent_cannot_launch_a_file_manager_from_recent() {
+    let mut a = new_app().with_agents(crate::agents::Agents::confined_for_test());
+    a.ui.recent = vec!["/tmp/report.docx".into()];
+    // Draw the page directly. The full frame would replace the test roots with
+    // the machine's live agent settings in sync_agents.
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1024.0, 768.0)).build_ui_state(super::home::open, a);
+    h.run_steps(4);
+    assert!(h.state().agent_roots().is_some());
+    recent_row(&h, "report.docx").unwrap().click_secondary();
+    h.run_steps(3);
+    h.get_by_label("Clear Recent Files");
+    assert!(h.query_by_label("Show in Folder").is_none());
+}
+
 /// A recent row's Remove (the Delete key on the focused row) and Clear Recent Files (the row's
 /// context menu) end in `ui.recentRemove` and `ui.recentClear`: the app's list loses one entry,
 /// then all of them, and the page stays open.

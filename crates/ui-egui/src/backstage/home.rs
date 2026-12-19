@@ -33,6 +33,51 @@ pub(super) fn template_cards(list: &[(&str, &str)]) -> Vec<Template> {
     list.iter().map(|(name, id)| Template::new(*id, crate::i18n::tc("template", name).to_string(), "")).collect()
 }
 
+/// Like recent timestamps, the file manager runs outside thread-local automation roots.
+/// Don't offer it on a confined frame or while an agent is linked.
+fn can_reveal(app: &WordApp) -> bool {
+    craft::platform::open::CAN_REVEAL && app.agent_roots().is_none() && wordcraft_engine::file_access::current().is_none()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reveal_recent(app: &mut WordApp, path: PathBuf) {
+    if !can_reveal(app) || app.backstage_state.reveal.is_some() {
+        return;
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    app.backstage_state.open_error = None;
+    app.backstage_state.reveal = Some(receive);
+    let ctx = app.ctx.clone();
+    let viewport = app.active_viewport();
+    app.host.jobs().spawn(
+        "show-in-folder",
+        Box::new(move || {
+            let _ = send.send(craft::platform::open::reveal(&path));
+            if let Some(ctx) = ctx {
+                ctx.request_repaint_of(viewport);
+            }
+        }),
+    );
+    // A failed worker spawn drops the sender without waking the window.
+    poll_reveal(app);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn poll_reveal(app: &mut WordApp) {
+    use std::sync::mpsc::TryRecvError;
+    let state = &mut app.backstage_state;
+    let Some(reply) = &state.reveal else { return };
+    state.open_error = match reply.try_recv() {
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => Some(tl!(craft::platform::open::REVEAL_FAILED.english).to_owned()),
+        Ok(result) => result.err().map(|message| tl!(&message).to_owned()),
+    };
+    state.reveal = None;
+    if let Some(message) = state.open_error.clone() {
+        crate::announce::say(app, message);
+    }
+}
+
 /// Runs what the user did on a start screen or recent list. A failed open stays on the page as its
 /// error (`BackstageState::open_error`); a later success clears it.
 fn run_actions(app: &mut WordApp, actions: Vec<StartAction>) {
@@ -43,6 +88,10 @@ fn run_actions(app: &mut WordApp, actions: Vec<StartAction>) {
                 let _ = app.run("ui.openFileDialog", json!({}));
             }
             StartAction::OpenRecent(path) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    app.backstage_state.reveal = None;
+                }
                 let failed = open_recent(app, &path.to_string_lossy()).err();
                 if failed.is_none() {
                     app.canvas.focus_page_after_pass();
@@ -60,7 +109,9 @@ fn run_actions(app: &mut WordApp, actions: Vec<StartAction>) {
                 app.ui.backstage = false;
                 app.canvas.focus_page_after_pass();
             }
-            // Pins, folders and reveal are not part of File.
+            #[cfg(not(target_arch = "wasm32"))]
+            StartAction::RevealRecent(path) => reveal_recent(app, path),
+            // Pins and pinned folders are not part of File.
             _ => {}
         }
     }
@@ -223,6 +274,7 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
             (StartRecentCommands::Open, Some(path)) => actions.push(StartAction::OpenRecent(path.clone())),
             (StartRecentCommands::Remove, Some(path)) => actions.push(StartAction::RemoveRecent(path.clone())),
             (StartRecentCommands::Clear, _) => actions.push(StartAction::ClearRecent),
+            (StartRecentCommands::Reveal, Some(path)) if can_reveal(app) => actions.push(StartAction::RevealRecent(path.clone())),
             _ => {}
         }
     }
@@ -286,6 +338,10 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
             let _ = MenuItem::command(StartRecentCommands::Open).show(ui);
             let _ = MenuItem::command(StartRecentCommands::Remove).show(ui);
             let _ = MenuItem::command(StartRecentCommands::Clear).show(ui);
+            #[cfg(not(target_arch = "wasm32"))]
+            if can_reveal(app) {
+                let _ = MenuItem::command(StartRecentCommands::Reveal).enabled(app.backstage_state.reveal.is_none()).show(ui);
+            }
         });
     }
     *cx.keep::<Option<PathBuf>>() = lead;

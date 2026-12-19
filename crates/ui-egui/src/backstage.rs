@@ -100,8 +100,11 @@ pub(crate) struct PersonalListing {
 /// template listing and the New page's search text.
 #[derive(Default)]
 pub(crate) struct BackstageState {
-    /// Why the last attempt to open a recent document failed.
+    /// Why the last attempt to open or reveal a recent document failed.
     pub(crate) open_error: Option<String>,
+    /// The file manager can take seconds to respond. Keep at most one outstanding request.
+    #[cfg(not(target_arch = "wasm32"))]
+    reveal: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     /// The Save As page's write-failure message ([`WordApp::fail_save_as`]): this page skips the
     /// status bar, so a failed write (no permission, disk full, a bad path) says why here.
     pub(crate) save_as_error: Option<String>,
@@ -118,6 +121,10 @@ impl BackstageState {
     /// Forgets every error message, so none comes back when File is opened next time.
     pub(crate) fn clear_errors(&mut self) {
         self.open_error = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.reveal = None;
+        }
         self.save_as_error = None;
         self.personal_error = None;
     }
@@ -168,6 +175,8 @@ struct MenuChoice {
 /// The File page, shown in the shell's page slot: the side menu and the active page. Without a
 /// document only the Home, New, Open and Options pages work. Back and Escape close it.
 pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    home::poll_reveal(app);
     let ctx = ui.ctx().clone();
     // No document open (#1129): only the pages that open or create one, and Options.
     let has_document = app.has_document();
