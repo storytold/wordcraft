@@ -46,6 +46,20 @@ impl Chains {
         Chains { pages, ..Default::default() }
     }
 
+    /// The chains whose text is split so far, for a layout that only measures to forget the
+    /// splits it makes ([`Chains::forget_splits_since`]).
+    pub(crate) fn split_chains(&self) -> Vec<usize> {
+        self.flows.keys().copied().collect()
+    }
+
+    /// Forget the chains split since `split` ([`Chains::split_chains`]): splitting a chain counts
+    /// its list numbers, equations and box, so the layout that is kept splits it again.
+    pub(crate) fn forget_splits_since(&mut self, split: &[usize]) {
+        if self.flows.len() > split.len() {
+            self.flows.retain(|ci, _| split.contains(ci));
+        }
+    }
+
     fn build(&mut self, doc: &wordcraft_doc::Document) {
         if self.built {
             return;
@@ -61,6 +75,27 @@ impl Chains {
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Boxes expanded inside the outermost box expanded last, and the most so far, for tests.
+    static NESTED_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static MOST_NESTED_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Start expanding text box story `id` on the layout's budget ([`wordcraft_doc::BoxBudget::enter`]).
+fn enter_box(ctx: &mut Ctx, id: u32) -> bool {
+    #[cfg(test)]
+    let nested = ctx.boxes.inside();
+    let entered = ctx.boxes.enter(id);
+    #[cfg(test)]
+    if entered {
+        let n = if nested { NESTED_EXPANSIONS.with(|c| c.get()) + 1 } else { 0 };
+        NESTED_EXPANSIONS.with(|c| c.set(n));
+        MOST_NESTED_EXPANSIONS.with(|c| c.set(c.get().max(n)));
+    }
+    entered
 }
 
 /// The story text box `id` shows: the first box's, for a box linked from another.
@@ -121,7 +156,7 @@ pub(crate) fn box_items(ctx: &mut Ctx, id: u32, rect: Rect, depth: usize) -> Vec
     let items = match chain_share(ctx, id, depth) {
         Some(items) => items,
         None => {
-            if !ctx.boxes.enter(id) {
+            if !enter_box(ctx, id) {
                 return Vec::new();
             }
             let blocks = ctx.doc.parts.get(&id).map(|p| p.blocks.clone()).unwrap_or_default();
@@ -144,7 +179,7 @@ pub(crate) fn fitted_height(ctx: &mut Ctx, id: u32, w: f32) -> Option<f32> {
         return None;
     }
     ctx.chains.build(ctx.doc);
-    if ctx.chains.member.contains_key(&id) || !ctx.boxes.enter(id) {
+    if ctx.chains.member.contains_key(&id) || !enter_box(ctx, id) {
         return None;
     }
     let blocks = ctx.doc.parts.get(&id).map(|p| p.blocks.clone()).unwrap_or_default();
@@ -472,7 +507,7 @@ fn flow_key(len: f32, vert: TextVert) -> (i32, TextVert) {
 /// Split the text of `chain`'s first box over its boxes.
 fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
     let Some(&head) = chain.first() else { return Vec::new() };
-    if !ctx.boxes.enter(head) {
+    if !enter_box(ctx, head) {
         return vec![Vec::new(); chain.len()];
     }
     let ids: BTreeSet<u32> = chain.iter().copied().collect();

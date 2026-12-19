@@ -1404,10 +1404,14 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     let text = cell_text.iter().find(|(r, _)| *r == tn.region).map(|(_, c)| c);
                     // Same list numbers as the first layout: lay it out from the same counters.
                     let now = (std::mem::replace(&mut ctx.counters, tn.snap.0), std::mem::replace(&mut ctx.eq_count, tn.snap.1));
-                    // In place of the first layout, not on top of it: its text boxes aren't counted twice.
-                    let (nested, total) = ctx.boxes.counts();
-                    ctx.boxes.restore_counts((nested.saturating_sub(tn.boxes.0), total.saturating_sub(tn.boxes.1)));
+                    // In place of the first layout, not on top of it: its text boxes are counted
+                    // once. They are given back while it is laid out again (so the budget lets
+                    // them all show again), then counted as the first layout left them: a linked
+                    // box's chain, split by that layout, isn't split or counted again.
+                    let counts = ctx.boxes.counts();
+                    ctx.boxes.restore_counts((counts.0.saturating_sub(tn.boxes.0), counts.1.saturating_sub(tn.boxes.1)));
                     let b = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
+                    ctx.boxes.restore_counts(counts);
                     (cell_items, across) = (b.items, b.height.max(b.floats_bottom));
                     (ctx.counters, ctx.eq_count) = now;
                     save
@@ -2166,7 +2170,7 @@ fn column_content(ctx: &mut Ctx, story: StoryRef, t: &Table, style: Option<&Tabl
             if cell.props.vmerge != VMerge::Continue {
                 let text = style.map(|st| region_text(st, region_of(t, style, ri, g, cell.span(), cols.len())));
                 let (lo, hi) = if cell.props.text_direction.is_turned() {
-                    let len = exact_turned_len(t, style, (ri, ci, g, span, ncols), margins_def);
+                    let len = exact_turned_len(ctx, story, t, style, (ri, ci, g, span, ncols), margins_def, depth);
                     turned_content(ctx, len, |len| BoxInput::cell(story, &cell.blocks, &[], len, text.as_ref(), depth))
                 } else {
                     blocks_content(ctx, story, &cell.blocks, text.as_ref(), depth)
@@ -2296,15 +2300,18 @@ fn turned_content<'a>(ctx: &mut Ctx, len: Option<f32>, input: impl Fn(f32) -> Bo
     (across, across)
 }
 
-/// Lay `input` out only to measure it: list numbers, the equation count, the text-box budget
-/// and a header's floats placed on the page ([`crate::ctx::Pin`]) are left as they were, for the
-/// table's own layout to count and place once.
+/// Lay `input` out only to measure it: list numbers, the equation count, the text boxes counted,
+/// linked boxes' chains split ([`crate::textbox::Chains`]) and a header's floats placed on the
+/// page ([`crate::ctx::Pin`]) are left as they were, for the table's own layout to count, split
+/// and place once. (The budget's work allowance stays spent: [`wordcraft_doc::BoxBudget`].)
 fn measure_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let snap = (ctx.counters.clone(), ctx.eq_count, ctx.boxes.counts());
+    let split = ctx.chains.split_chains();
     let pin = ctx.pin.as_ref().map(|p| (p.behind.len(), p.front.len(), p.seen.clone()));
     let b = layout_box(ctx, input);
     (ctx.counters, ctx.eq_count) = (snap.0, snap.1);
     ctx.boxes.restore_counts(snap.2);
+    ctx.chains.forget_splits_since(&split);
     if let (Some(p), Some((behind, front, seen))) = (ctx.pin.as_mut(), pin) {
         p.behind.truncate(behind);
         p.front.truncate(front);
@@ -2318,13 +2325,16 @@ fn measure_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
 /// the row's top margin and the cell's border bands (an exact height leaves the bottom margin
 /// out). A cell starting a vertical merge runs its lines over the rows it spans (the second pass
 /// lays it out again at that length): their exact heights and bottom margins, and for rows
-/// without an exact height the least they can be ([`merge_rest_min`]). `None` when the row's
-/// height isn't exact.
+/// without an exact height the least they can be ([`merge_rest_min`]); but not in a table that
+/// pages split. `None` when the row's height isn't exact.
 fn exact_turned_len(
+    ctx: &mut Ctx,
+    story: StoryRef,
     t: &Table,
     style: Option<&TableStyleProps>,
     (ri, ci, g, span, ncols): (usize, usize, usize, usize, usize),
     margins_def: [f32; 4],
+    depth: usize,
 ) -> Option<f32> {
     let row = t.rows.get(ri)?;
     let h = row.props.height.filter(|h| *h > 0.0 && row.props.height_rule == HeightRule::Exact)?;
@@ -2350,15 +2360,31 @@ fn exact_turned_len(
             ag += aspan;
         }
     }
-    let merged = if row.cells.get(ci).is_some_and(|c| c.props.vmerge == VMerge::Restart) { merge_rest_min(t, ri, g, margins_def) } else { 0.0 };
+    // A top-level body table's merge can end its page after this row: the text is laid out again
+    // in the merge's part on the page, only this row long (`TableLayout::align_row_in`, #8529),
+    // and the column has to hold it then too.
+    let paged = story == StoryRef::Body && depth == 1;
+    let merged = if !paged && row.cells.get(ci).is_some_and(|c| c.props.vmerge == VMerge::Restart) {
+        merge_rest_min(ctx, story, t, style, (ri, g, ncols), margins_def, depth)
+    } else {
+        0.0
+    };
     Some((h - row_top - band_t - band_b + merged).clamp(4.0, TURNED_LIMIT))
 }
 
 /// The least height the rows after row `ri` that go on with the vertical merge at grid column
 /// `g` add to it, as [`layout_table_rows`] sizes them: an exact height and the row's bottom
-/// margin, any other height and the row's top and bottom margins, nothing for a row without a
-/// height (it takes what its cells need).
-fn merge_rest_min(t: &Table, ri: usize, g: usize, margins_def: [f32; 4]) -> f32 {
+/// margin; any other height, or the height its other cells' text needs if more
+/// ([`row_content_min`]), and the row's top and bottom margins.
+fn merge_rest_min(
+    ctx: &mut Ctx,
+    story: StoryRef,
+    t: &Table,
+    style: Option<&TableStyleProps>,
+    (ri, g, ncols): (usize, usize, usize),
+    margins_def: [f32; 4],
+    depth: usize,
+) -> f32 {
     let mut total = 0.0f32;
     let mut k = ri + 1;
     while let Some(r) = t.rows.get(k)
@@ -2368,12 +2394,39 @@ fn merge_rest_min(t: &Table, ri: usize, g: usize, margins_def: [f32; 4]) -> f32 
             r.cells.iter().map(|c| c.props.resolved_margins(margins_def)).fold((0.0f32, 0.0f32), |(t, b), m| (t.max(m[0]), b.max(m[2])));
         total += match (r.props.height.filter(|h| h.is_finite() && *h > 0.0), r.props.height_rule) {
             (Some(h), HeightRule::Exact) => h + bottom,
-            (Some(h), _) => h + top + bottom,
-            (None, _) => 0.0,
+            (h, _) => h.unwrap_or(0.0).max(row_content_min(ctx, story, t, style, (k, ncols), depth)) + top + bottom,
         };
         k += 1;
     }
     total
+}
+
+/// The least height the text of row `ri`'s cells needs (margins and borders aside), however wide
+/// autofit makes their columns: each laid out as wide as a page can be (its lines wrap less there
+/// than in the cell, if at all). Cells the row's height doesn't follow, or not only, count for
+/// nothing: merged ones, turned ones and ones with a hidden end-of-cell mark.
+fn row_content_min(ctx: &mut Ctx, story: StoryRef, t: &Table, style: Option<&TableStyleProps>, (ri, ncols): (usize, usize), depth: usize) -> f32 {
+    let Some(row) = t.rows.get(ri) else { return 0.0 };
+    let width = TURNED_LIMIT.max(t.grid.iter().sum());
+    let mut g = row.first_grid();
+    let mut most = 0.0f32;
+    for cell in &row.cells {
+        let span = cell.span();
+        if cell.props.vmerge == VMerge::None && !cell.props.text_direction.is_turned() && !cell.props.hide_mark {
+            let text = style.map(|st| region_text(st, region_of(t, style, ri, g, span, ncols)));
+            let b = measure_box(ctx, BoxInput::cell(story, &cell.blocks, &[], width, text.as_ref(), depth));
+            // A cell ending with an empty paragraph right after a floating table may end with the
+            // table ([`hide_end_mark_below_float`]).
+            let n = cell.blocks.len();
+            let below_float = n.checked_sub(2).and_then(|i| cell.blocks.get(i)).and_then(|b| b.as_table()).is_some_and(|t| t.props.float.is_some());
+            let h = if below_float { b.last_top } else { b.height };
+            if h.is_finite() {
+                most = most.max(h.max(b.floats_bottom));
+            }
+        }
+        g += span;
+    }
+    most
 }
 
 /// How far a cell's border keeps its text in from its edge: Word puts the border's width on top
