@@ -602,6 +602,31 @@ impl WordApp {
         // ignored (the file is read from disk).
         if id == "file.open" && params.get("path").and_then(Value::as_str).is_some() && v.get("alreadyOpen").and_then(Value::as_bool) == Some(false) {
             self.read_from = if params.get("data").and_then(Value::as_str).is_some() { None } else { self.session.path.clone() };
+            self.canvas.pending_saved_view = None;
+            if self.read_from.as_ref() == self.session.path.as_ref()
+                && !self.session.view.read_mode
+                && self.session.view.mode == wordcraft_layout::ViewMode::Print
+                && let (Some(path), Some(stamp)) = (self.session.path.as_ref(), self.session.disk_stamp)
+                && let Some(revision) = crate::prefs::SavedFileRevision::from_stamp(stamp)
+            {
+                let path = crate::prefs::contract_recent_path(&path.to_string_lossy());
+                if let Some(saved) =
+                    self.ui.document_views.iter().find(|saved| crate::prefs::contract_recent_path(&saved.path) == path && saved.revision == revision)
+                    && self.session.doc.clamp(&saved.caret) == saved.caret
+                    && saved.offset.iter().all(|n| n.is_finite() && n.abs() <= 10_000_000.0)
+                    && saved.zoom.is_finite()
+                    && saved.zoom > 0.0
+                    && saved.viewport.iter().all(|n| n.is_finite() && *n > 0.0)
+                    && matches!(saved.caret.story, wordcraft_doc::StoryRef::Body)
+                {
+                    self.canvas.pending_saved_view = Some(crate::canvas::PendingSavedView {
+                        document: self.session.document_id(),
+                        saved: saved.clone(),
+                        selection: self.session.sel.clone(),
+                        offset: [self.canvas.view.offset.0, self.canvas.view.offset.1],
+                    });
+                }
+            }
         }
     }
 
@@ -1248,6 +1273,8 @@ impl WordApp {
                 if self.ui.recent.len() == before {
                     return Some(Err(format!("`{path}` is not on the recent list")));
                 }
+                let removed_path = crate::prefs::contract_recent_path(path);
+                self.ui.document_views.retain(|saved| crate::prefs::contract_recent_path(&saved.path) != removed_path);
                 let saved = self.flush_prefs();
                 if !matches!(saved, Some(Err(_))) {
                     let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(path.to_string());
@@ -1261,6 +1288,7 @@ impl WordApp {
                 // Clear the whole list, as Word's registry clear does for recent documents (#2716).
                 let removed = self.ui.recent.len();
                 self.ui.recent.clear();
+                self.ui.document_views.clear();
                 let saved = self.flush_prefs();
                 if !matches!(saved, Some(Err(_))) {
                     self.status(i18n::fmt(tl!("Removed {count} documents from the recent list"), &[("count", &removed.to_string())]));

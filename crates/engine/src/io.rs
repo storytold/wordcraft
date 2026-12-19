@@ -1000,6 +1000,11 @@ pub fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
 }
 
 impl FileStamp {
+    /// The metadata used to identify the on-disk revision without reading its contents.
+    pub fn metadata_parts(self) -> (u64, Option<std::time::SystemTime>) {
+        (self.len, self.modified)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn of(meta: &std::fs::Metadata) -> FileStamp {
         FileStamp { len: meta.len(), modified: meta.modified().ok() }
