@@ -4,6 +4,12 @@ use wordcraft_doc::Document;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod safe_save;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use safe_save::backup_file_fingerprint;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use safe_save::backup_open_file_fingerprint;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use safe_save::recovery_record_events;
 
 /// Formats WordCraft opens.
 pub const OPEN_EXTS: &[&str] = &[
@@ -42,7 +48,7 @@ const OLE_SIG: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
 /// The extension of a file name or path, lower-case; empty when the file name has none (a dot
 /// in a folder name doesn't count).
-fn ext_of(name: &str) -> String {
+pub(crate) fn ext_of(name: &str) -> String {
     let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
     file.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default()
 }
@@ -64,6 +70,8 @@ pub struct ExportOptions {
     /// An `.xml` copy is a Word 2003 XML Document (WordprocessingML 2003) instead of a Word XML
     /// Document (Flat OPC): `format: "wordml2003"` on the save commands.
     pub word2003: bool,
+    /// Allow a Word package copy to render ODT radio choices as locked text.
+    pub flatten_radio_controls: bool,
     /// How digits look in PDFs and page images (the Numeral setting, `System` resolved).
     pub numeral: wordcraft_layout::NumeralMode,
     /// How tracked changes are marked in PDFs and page images (Track Changes Options): the
@@ -250,7 +258,7 @@ fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft
         // Plain text goes through the formats importer: BOMs, unmarked UTF-16, Windows-1252.
         "txt" | "text" => wordcraft_formats::txt::import_on(bytes, page),
         "json" => {
-            let mut d = serde_json::from_slice::<Document>(bytes).map_err(|e| format!("{name}: {e}"))?;
+            let mut d = read_native(bytes).map_err(|e| format!("{name}: {e}"))?;
             d.normalize_runs();
             d
         }
@@ -261,6 +269,105 @@ fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft
     };
     opened(&mut doc);
     Ok((doc, false))
+}
+
+/// Nested JSON containers a native `.json` file may hold. serde_json's own limit (128) is below
+/// what a save can write: Word files open with tables 24 deep (six containers each) and
+/// equations 64 deep, so a save of one went past it and could not be reopened (#10209). Reading
+/// recurses once per level, and files open on the UI thread, whose stack is 1 MB on Windows and
+/// in the web build. The test build overflowed 1 MB at about 260 levels of nested tables, so the
+/// bound sits below that: above the roughly 150 levels of 24 nested tables, and short of what
+/// the smallest stack holds, so a deeper file is an error and not a crash.
+pub(crate) const NATIVE_MAX_DEPTH: usize = 192;
+
+#[derive(Default)]
+struct JsonDepth {
+    depth: usize,
+    deepest: usize,
+    in_str: bool,
+    escaped: bool,
+}
+impl JsonDepth {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.in_str {
+                match b {
+                    _ if self.escaped => self.escaped = false,
+                    b'\\' => self.escaped = true,
+                    b'"' => self.in_str = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_str = true,
+                b'[' | b'{' => {
+                    self.depth += 1;
+                    self.deepest = self.deepest.max(self.depth);
+                }
+                b']' | b'}' => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The deepest nesting of arrays and objects in `bytes`, read without recursion; strings skipped.
+pub(crate) fn json_depth(bytes: &[u8]) -> usize {
+    let mut scan = JsonDepth::default();
+    scan.feed(bytes);
+    scan.deepest
+}
+
+/// A native `.json` document, nested at most [`NATIVE_MAX_DEPTH`] deep.
+fn read_native(bytes: &[u8]) -> Result<Document, String> {
+    use serde::Deserialize;
+    if json_depth(bytes) > NATIVE_MAX_DEPTH {
+        return Err(format!("nested more than {NATIVE_MAX_DEPTH} levels deep"));
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    // The scan above bounds the depth serde_json would otherwise cap at 128.
+    de.disable_recursion_limit();
+    let doc = Document::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(doc)
+}
+
+/// Read JSON from `file` (at most `max_bytes` bytes) nested at most `max_depth` levels deep.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_json_file_bounded<T: serde::de::DeserializeOwned>(
+    file: &mut std::fs::File,
+    max_bytes: u64,
+    max_depth: usize,
+) -> Result<T, String> {
+    use std::io::{BufReader, Read, Seek};
+    let mut scan = JsonDepth::default();
+    let mut total = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    {
+        let mut limited = file.by_ref().take(max_bytes + 1);
+        loop {
+            let n = limited.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > max_bytes {
+                return Err(format!("file exceeds {max_bytes} bytes"));
+            }
+            scan.feed(&buf[..n]);
+        }
+    }
+    if scan.deepest > max_depth {
+        return Err(format!("nested more than {max_depth} levels deep"));
+    }
+    file.rewind().map_err(|e| e.to_string())?;
+    let mut de = serde_json::Deserializer::from_reader(BufReader::new(file.take(max_bytes + 1)));
+    // The scan above bounds the depth serde_json would otherwise cap at 128.
+    de.disable_recursion_limit();
+    let value = T::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(value)
 }
 
 /// Read a Word package (decrypted with `password` if it is encrypted), bringing in its
@@ -508,7 +615,6 @@ pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wor
 }
 
 /// Largest document file opened by path.
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_DOCUMENT: u64 = 2u64 << 30;
 
 /// The bytes of the document at `path`, read as `file.open` reads a path: inside the automation
@@ -688,7 +794,7 @@ fn read_bounded(file: std::fs::File, meta: &std::fs::Metadata, limit: u64) -> st
 
 /// Largest file [`read_file`] reads whole — the same 2 GB ceiling [`open_path_with`] gives a
 /// document.
-pub const MAX_READ_FILE: u64 = 2 << 30;
+pub const MAX_READ_FILE: u64 = MAX_DOCUMENT;
 
 /// The bytes of the file at `path`, for commands that take a path (pictures, mail-merge data).
 /// Every such read goes through here so the automation read root applies ([`crate::file_access`]).
@@ -876,6 +982,90 @@ pub fn package_title(path: &std::path::Path, max_file: u64, max_part: u64) -> Op
     wordcraft_docx::package_title(std::io::BufReader::new(file), max_part)
 }
 
+/// How a file looks on disk without reading it: its size and last-modified time. Another
+/// program's write changes one or both, so a document compares the stamp it took when it read or
+/// saved the file with the file's stamp now before AutoSave writes over it (#7069). A writer
+/// that keeps both (same size, and the modified time set back) goes unseen: the check reads no
+/// content, so AutoSave costs no read of the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// The [`FileStamp`] of the file at `path`, `None` when there is none (or it can't be looked at).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).map(|meta| FileStamp::of(&meta))
+}
+
+impl FileStamp {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn of(meta: &std::fs::Metadata) -> FileStamp {
+        FileStamp { len: meta.len(), modified: meta.modified().ok() }
+    }
+}
+
+/// Why a save that may write only over an unchanged file ([`save_path_checked`]) wrote nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct ChangedOnDisk(String);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Display for ChangedOnDisk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} was changed or removed by another program after it was opened or saved here", self.0)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for ChangedOnDisk {}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub(crate) struct DocumentSaveTarget<'a> {
+    pub(crate) allow_in_place: bool,
+    pub(crate) recovery_root: Option<&'a std::path::Path>,
+}
+
+/// Write `bytes` to `path` as [`save_path_with`] does, and return the written file's stamp. With
+/// `unchanged`, only while the file at `path` still has that stamp, checked once the new bytes
+/// are ready, just before they replace it (AutoSave, #7069): otherwise nothing is written.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_checked(
+    path: &std::path::Path,
+    bytes: &[u8],
+    unchanged: Option<FileStamp>,
+    policy: safe_save::FallbackPolicy,
+    recovery_root: Option<&std::path::Path>,
+) -> Result<FileStamp, String> {
+    let name = || path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()).to_string();
+    let check = |meta: Option<&std::fs::Metadata>| match unchanged {
+        Some(stamp) => {
+            let current = match meta {
+                Some(meta) if meta.is_file() => Some(FileStamp::of(meta)),
+                Some(_) => None,
+                None => file_stamp(path),
+            };
+            if current != Some(stamp) {
+                return Err(std::io::Error::other(ChangedOnDisk(name())));
+            }
+            Ok(())
+        }
+        None => Ok(()),
+    };
+    match safe_save::write_checked(path, bytes, policy, unchanged.is_some(), recovery_root, check) {
+        Ok(meta) => Ok(FileStamp::of(&meta)),
+        Err(e) if safe_save::has_error::<ChangedOnDisk>(&e) => Err(e.to_string()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn file_stamp(_path: &std::path::Path) -> Option<FileStamp> {
+    None
+}
+
 /// Rename without replacing another file, respecting both automation access roots.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn rename_file(source: &std::path::Path, destination: &std::path::Path) -> Result<(), String> {
@@ -910,6 +1100,38 @@ fn only_case_differs(source: &std::path::Path, destination: &std::path::Path) ->
     std::fs::read_dir(dir).is_ok_and(|entries| entries.filter_map(Result::ok).all(|entry| entry.file_name() != to))
 }
 
+/// The app's own file at `path` (the Normal template): `Ok(None)` when there is none, an error
+/// for anything but a regular file of at most `limit` bytes. Not for paths a command was given:
+/// those go through [`read_file`] and the automation read root.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_app_file(path: &std::path::Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(_) => {}
+    }
+    read_regular_file_within(path, limit).map(Some).ok_or_else(|| format!("{}: not a readable file of at most {limit} bytes", path.display()))
+}
+
+/// Replace the app's own file at `path` with `bytes`, making its folder first; the old file is
+/// replaced only once the new bytes are fully written.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_app_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    safe_save::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Delete the app's own file at `path`; a missing one is not an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn remove_app_file(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", path.display())),
+        _ => Ok(()),
+    }
+}
+
 /// Write `bytes` to the file at `path`, inside the automation write root when there is one.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
@@ -921,6 +1143,86 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
 #[cfg(target_arch = "wasm32")]
 pub fn write_file(path: &str, _bytes: &[u8]) -> Result<(), String> {
     Err(format!("{path}: files are saved through the browser on the web"))
+}
+
+/// What [`write_file_beside_open`] refuses with when `path` is an open document's file.
+pub const OPEN_DOCUMENT_FILE: &str = "that is an open document's file; choose another name";
+
+/// [`write_file`], refused when `path` is the file of an open document (`open`, their paths):
+/// that document would go on showing text its file no longer holds (#8823). The files are
+/// compared by the file system's identity for them, whatever the spelling, and whatever the
+/// automation roots allow reading. When the identity of a file that exists can't be read, the
+/// write is refused rather than risked. An open document whose file is missing (moved, deleted)
+/// still owns its path: its next save writes there (#11482).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_file_beside_open(path: &str, bytes: &[u8], open: &[std::path::PathBuf]) -> Result<(), String> {
+    crate::file_access::check_write(path)?;
+    if is_an_open_file(std::path::Path::new(path), open)? {
+        return Err(OPEN_DOCUMENT_FILE.into());
+    }
+    safe_save::write(std::path::Path::new(path), bytes).map_err(|e| format!("{path}: {e}"))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn write_file_beside_open(path: &str, bytes: &[u8], _open: &[std::path::PathBuf]) -> Result<(), String> {
+    write_file(path, bytes)
+}
+
+/// Whether `path` names one of the files `open`, by identity; an error when that can't be told.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_an_open_file(path: &std::path::Path, open: &[std::path::PathBuf]) -> Result<bool, String> {
+    use std::io::ErrorKind::NotFound;
+    let unknown = |p: &std::path::Path, e: std::io::Error| format!("{}: can't tell whether this is an open document's file: {e}", p.display());
+    if open.iter().any(|p| p == path) {
+        return Ok(true);
+    }
+    let wanted = match crate::file_access::file_identity(path) {
+        Ok(id) => id,
+        Err(e) if e.kind() == NotFound => return Ok(is_a_missing_open_file(path, open)),
+        Err(e) => return Err(unknown(path, e)),
+    };
+    for p in open {
+        match crate::file_access::file_identity(p) {
+            Ok(id) if id == wanted => return Ok(true),
+            Ok(_) => {}
+            // An open document whose file is gone can't be the file at `path`, which exists.
+            Err(e) if e.kind() == NotFound => {}
+            Err(e) => return Err(unknown(p, e)),
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `path`, where no file exists, is where one of the files `open` would be written again:
+/// the same name in the same folder. Names that differ only in case count as the same, as whether
+/// the folder tells them apart can't be seen without the file.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_a_missing_open_file(path: &std::path::Path, open: &[std::path::PathBuf]) -> bool {
+    // No folder: nothing can be written there.
+    let Some(wanted) = missing_file_place(path) else { return false };
+    // A file that exists isn't the one missing at `path`.
+    open.iter().any(|p| crate::file_access::file_identity(p).is_err() && missing_file_place(p).as_ref() == Some(&wanted))
+}
+
+/// Where the missing file `path` leads to would be: its folder's identity and its name in lower
+/// case. Links that lead to no file are followed as far as the folder they name exists. `None`
+/// when `path`'s own folder can't be found.
+#[cfg(not(target_arch = "wasm32"))]
+fn missing_file_place(path: &std::path::Path) -> Option<((u64, u64), String)> {
+    let place = |p: &std::path::Path| {
+        let folder = crate::file_access::file_identity(p.parent()?).ok()?;
+        Some((folder, p.file_name()?.to_string_lossy().to_lowercase()))
+    };
+    let mut at = std::path::absolute(path).ok()?;
+    let mut found = place(&at)?;
+    // As many links as Linux follows; more is a loop.
+    for _ in 0..40 {
+        let Ok(target) = std::fs::read_link(&at) else { break };
+        at = at.parent()?.join(target);
+        let Some(next) = place(&at) else { break };
+        found = next;
+    }
+    Some(found)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -940,9 +1242,93 @@ pub fn save_path(path: &std::path::Path, doc: &Document) -> Result<(), String> {
 /// [`save_path`], encrypted with `password` as [`save_bytes_with`] does.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_path_with(path: &std::path::Path, doc: &Document, password: Option<&str>, opts: &ExportOptions) -> Result<(), String> {
+    save_path_checked(path, doc, password, opts, None).map(|_| ())
+}
+
+/// [`save_path_with`], returning the written file's stamp; with `unchanged`, writing only over a
+/// file that still has that stamp (see [`write_checked`]). Uses replacement-only fallback (never
+/// in-place overwrite, and atomic-only when encrypting with a password).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_path_checked(
+    path: &std::path::Path,
+    doc: &Document,
+    password: Option<&str>,
+    opts: &ExportOptions,
+    unchanged: Option<FileStamp>,
+) -> Result<FileStamp, String> {
+    save_path_checked_for_document(path, doc, password, opts, unchanged, DocumentSaveTarget { allow_in_place: false, recovery_root: None })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn save_path_checked_for_document(
+    path: &std::path::Path,
+    doc: &Document,
+    password: Option<&str>,
+    opts: &ExportOptions,
+    unchanged: Option<FileStamp>,
+    target: DocumentSaveTarget<'_>,
+) -> Result<FileStamp, String> {
+    let policy = if password.is_some() && can_encrypt(&path.to_string_lossy()) {
+        safe_save::FallbackPolicy::AtomicOnly
+    } else if target.allow_in_place {
+        safe_save::FallbackPolicy::AllowInPlace
+    } else {
+        safe_save::FallbackPolicy::ReplaceOnly
+    };
+    save_generated_path(path, unchanged, policy, target.recovery_root, || save_bytes_with(&path.to_string_lossy(), doc, password, opts))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn save_path_checked_for_document(
+    path: &std::path::Path,
+    doc: &Document,
+    password: Option<&str>,
+    opts: &ExportOptions,
+    unchanged: Option<FileStamp>,
+    _allow_in_place: bool,
+) -> Result<FileStamp, String> {
+    save_path_checked(path, doc, password, opts, unchanged)
+}
+
+/// Write a PDF and report the non-metric substitutions used in that output.
+pub(crate) fn save_pdf_with_font_notices(
+    path: &std::path::Path,
+    doc: &Document,
+    opts: &ExportOptions,
+    unchanged: Option<FileStamp>,
+) -> Result<(FileStamp, Vec<(&'static str, String)>), String> {
+    let mut notices = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    let stamp = save_generated_path(path, unchanged, safe_save::FallbackPolicy::ReplaceOnly, None, || {
+        crate::io_ext::export_pdf(doc, opts, |layout| notices = crate::cmd::font::output_metric_font_notices(&layout.pages))
+    })?;
+    #[cfg(target_arch = "wasm32")]
+    let stamp = save_generated_path(path, unchanged, || {
+        crate::io_ext::export_pdf(doc, opts, |layout| notices = crate::cmd::font::output_metric_font_notices(&layout.pages))
+    })?;
+    Ok((stamp, notices))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_generated_path(
+    path: &std::path::Path,
+    unchanged: Option<FileStamp>,
+    policy: safe_save::FallbackPolicy,
+    recovery_root: Option<&std::path::Path>,
+    generate: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<FileStamp, String> {
     crate::file_access::check_write(&path.to_string_lossy())?;
-    let bytes = save_bytes_with(&path.to_string_lossy(), doc, password, opts)?;
-    safe_save::write(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
+    let bytes = generate()?;
+    write_checked(path, &bytes, unchanged, policy, recovery_root)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn save_generated_path(
+    path: &std::path::Path,
+    _unchanged: Option<FileStamp>,
+    _generate: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<FileStamp, String> {
+    Err(format!("{}: files are saved through the browser on the web", path.display()))
 }
 
 /// Saves a document to `path` with optional password and export options on web targets.
@@ -954,13 +1340,57 @@ pub fn save_path_with(path: &std::path::Path, _doc: &Document, _password: Option
 /// Write `text` to `path` as it is (a Markdown file's own text), as safely as [`save_path_with`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_text_path(path: &std::path::Path, text: &str) -> Result<(), String> {
+    save_text_path_checked(path, text, None).map(|_| ())
+}
+
+/// [`save_text_path`], returning the written file's stamp; with `unchanged`, writing only over a
+/// file that still has that stamp (see [`write_checked`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_text_path_checked(path: &std::path::Path, text: &str, unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
+    save_text_path_checked_for_document(path, text, unchanged, DocumentSaveTarget { allow_in_place: false, recovery_root: None })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn save_text_path_checked_for_document(
+    path: &std::path::Path,
+    text: &str,
+    unchanged: Option<FileStamp>,
+    target: DocumentSaveTarget<'_>,
+) -> Result<FileStamp, String> {
     crate::file_access::check_write(&path.to_string_lossy())?;
-    safe_save::write(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+    let policy = if target.allow_in_place { safe_save::FallbackPolicy::AllowInPlace } else { safe_save::FallbackPolicy::ReplaceOnly };
+    write_checked(path, text.as_bytes(), unchanged, policy, target.recovery_root)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn save_text_path_checked_for_document(
+    path: &std::path::Path,
+    text: &str,
+    unchanged: Option<FileStamp>,
+    _allow_in_place: bool,
+) -> Result<FileStamp, String> {
+    save_text_path_checked(path, text, unchanged)
 }
 
 /// Write `text` to `path` as it is (a Markdown file's own text), as safely as [`save_path_with`].
 #[cfg(target_arch = "wasm32")]
 pub fn save_text_path(path: &std::path::Path, _text: &str) -> Result<(), String> {
+    Err(format!("{}: files are saved through the browser on the web", path.display()))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn save_text_path_checked(path: &std::path::Path, _text: &str, _unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
+    Err(format!("{}: files are saved through the browser on the web", path.display()))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn save_path_checked(
+    path: &std::path::Path,
+    _doc: &Document,
+    _password: Option<&str>,
+    _opts: &ExportOptions,
+    _unchanged: Option<FileStamp>,
+) -> Result<FileStamp, String> {
     Err(format!("{}: files are saved through the browser on the web", path.display()))
 }
 

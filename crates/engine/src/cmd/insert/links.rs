@@ -75,11 +75,21 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
         s.sel = Selection::caret(end);
         s.pending = Some(CharProps::default());
     } else {
+        // A Text to display that differs from the selection but can't retype it is not applied:
+        // the caller is told so rather than left to think it was (#8541).
+        let kept = p::str(v, "text").is_some_and(|t| !t.is_empty() && one_line_selection(s) != Some(t) && s.selected_text() != t);
         let (a, b) = s.sel.ordered();
         s.doc.format_range(&a, &b, &|c| {
             c.link = Some(url.clone());
             c.style = style.clone();
         })?;
+        if kept {
+            const KEPT: &str = "Text to display was not applied: the selection is linked with its own text.";
+            s.status = KEPT.into();
+            let mut out = sel_result(s)?;
+            out["warning"] = json!(KEPT);
+            return Ok(out);
+        }
     }
     sel_result(s)
 }
@@ -150,13 +160,17 @@ pub fn bookmark_span(doc: &wordcraft_doc::Document, name: &str, start: &Pos) -> 
     let from = Pos { off: start.off.saturating_add(wordcraft_doc::para::OBJ.len_utf8()), ..start.clone() };
     let end = doc.para_paths(start.story).into_iter().skip_while(|p| *p != start.path).find_map(|path| {
         let para = doc.para(start.story, &path)?;
-        let off = para.object_offsets().into_iter().find(|o| {
-            (path != start.path || *o > start.off) && matches!(para.object_at(*o), Some(InlineObject::BookmarkEnd { name: n }) if n == name)
-        })?;
+        let off = bookmark_end_in_paragraph(para, name, (path == start.path).then_some(start.off))?;
         Some(Pos { story: start.story, path, off })
     });
     let end = end.unwrap_or_else(|| from.clone());
     (from, end)
+}
+
+pub(crate) fn bookmark_end_in_paragraph(para: &wordcraft_doc::Paragraph, name: &str, after: Option<usize>) -> Option<usize> {
+    para.objects_with_offsets().find_map(|(off, obj)| {
+        (after.is_none_or(|start| off > start) && matches!(obj, InlineObject::BookmarkEnd { name: found } if found == name)).then_some(off)
+    })
 }
 
 /// Remove bookmark `name`'s start and end marks, in whichever paragraphs and stories they are,

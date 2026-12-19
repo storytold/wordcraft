@@ -275,6 +275,22 @@ fn word_moves_follow_reading_order() {
 }
 
 #[test]
+fn word_moves_skip_hidden_deletions_in_rtl_text() {
+    let mut s = session("אב גדה וז", true);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "גדה "}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    let third_word = "אב גדה ".len();
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus.off, third_word, "Ctrl+Left skips the hidden deleted word in RTL text");
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus.off, 0, "Ctrl+Right skips back across the hidden deleted word in RTL text");
+}
+
+#[test]
 fn typing_persian_keeps_logical_order() {
     let mut s = session("", true);
     for w in ["سلام", " ", "WordCraft", " ", "۱۴۰۳"] {
