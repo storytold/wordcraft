@@ -19201,6 +19201,31 @@ fn copying_or_moving_a_radio_within_its_document_preserves_its_form() {
     }
 }
 
+/// RTF has no radio groups, and a save to it adopts the RTF file as the document's own (#11444):
+/// refused, nothing written, the document still unsaved and still the ODT's. A file named only
+/// `.rtf` or `.xml` is written in that format, so it is refused too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rtf_save_of_radio_groups_is_refused_and_keeps_the_odt() {
+    let dir = scratch_dir("radio-rtf");
+    let source = dir.join("directions.odt");
+    std::fs::write(&source, odt_radio_fixture()).unwrap();
+    let mut s = Session::new(crate::io::open_path(&source).unwrap());
+    s.path = Some(source.clone());
+    s.dirty = true;
+    for name in ["directions.rtf", ".rtf", ".xml"] {
+        let out = dir.join(name);
+        for (command, args) in [("file.saveAs", json!({"path": out})), ("file.save", json!({"path": out, "copy": true}))] {
+            let refused = s.run(command, &args).map_or_else(|e| e.to_string(), |r| format!("not refused: {r}"));
+            assert!(refused.contains("radio groups"), "{command} {name}: {refused}");
+            assert!(!out.exists(), "{command} {name}");
+            assert_eq!(s.path.as_ref(), Some(&source));
+            assert!(s.dirty);
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn docx_radio_export_refuses_before_writing_and_warns_only_on_flattened_copy() {
