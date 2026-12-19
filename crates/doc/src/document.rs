@@ -78,6 +78,7 @@ impl Document {
             media_index: MediaIndex::default(),
             kept: Default::default(),
             missing_pictures: Default::default(),
+            fit_state: None,
         }
     }
 
@@ -156,6 +157,7 @@ impl Document {
             media_index: _,
             kept: _,
             missing_pictures: _,
+            fit_state: _,
         } = self;
         let Document {
             body: other_body,
@@ -177,6 +179,7 @@ impl Document {
             media_index: _,
             kept: _,
             missing_pictures: _,
+            fit_state: _,
         } = other;
         same_blocks(body, other_body)
             && same_parts(parts, other_parts)
@@ -201,6 +204,22 @@ impl Document {
             StoryRef::Body => Some(&self.body),
             StoryRef::Part(id) => self.parts.get(&id).map(|p| &p.blocks),
         }
+    }
+
+    /// Whether `s` exists and contains nothing visible that linking a text box into it would hide:
+    /// every block is a paragraph with only zero-width markers and whitespace (no manual breaks).
+    pub fn story_is_empty(&self, s: StoryRef) -> bool {
+        self.story(s).is_some_and(|blocks| {
+            blocks.iter().all(|block| {
+                block.as_para().is_some_and(|para| {
+                    para.objects.iter().all(InlineObject::is_marker)
+                        && para.text.chars().all(|ch| {
+                            !matches!(ch, crate::para::LINE_BREAK | crate::para::PAGE_BREAK | crate::para::COLUMN_BREAK)
+                                && (ch.is_whitespace() || ch == crate::para::OBJ)
+                        })
+                })
+            })
+        })
     }
     pub fn story_mut(&mut self, s: StoryRef) -> Result<&mut Blocks> {
         match s {
@@ -300,6 +319,8 @@ impl Document {
         let stories = std::iter::once(StoryRef::Body).chain(self.parts.keys().filter(|k| **k != part).map(|k| StoryRef::Part(*k)));
         for story in stories {
             for path in self.para_paths(story) {
+                #[cfg(any(test, feature = "test-support"))]
+                crate::work::text_box_anchor_visit();
                 let Some(p) = self.para(story, &path) else { continue };
                 for (off, o) in p.objects_with_offsets() {
                     if o.text_boxes().contains(&part) {
@@ -429,6 +450,7 @@ impl Document {
         }
         let Some(Block::Para(p)) = self.body.get_mut(block).map(Arc::make_mut) else { return false };
         let Some(before) = p.section.take() else { return false };
+        p.touch();
         self.section_mut(block).absorb(&before);
         true
     }
@@ -436,7 +458,10 @@ impl Document {
     /// Allocate a new part id and insert the part. Part ids run out only past `u32::MAX` parts, more
     /// than memory holds; then nothing is added and the id is 0, which [`free_id`] never gives a part.
     pub fn add_part(&mut self, kind: PartKind, blocks: Blocks) -> u32 {
-        self.try_add_part(kind, blocks).unwrap_or(0)
+        self.try_add_part(kind, blocks).unwrap_or_else(|e| {
+            log::error!("add_part: {e}");
+            0
+        })
     }
 
     /// [`Document::add_part`], or an error, adding nothing, when every part id is taken.
@@ -471,7 +496,7 @@ impl Document {
     /// The body, then the text boxes, footnotes and endnotes it shows (nested ones too), in
     /// document order. Headers, footers, comments and stories nothing points at aren't included.
     pub fn counted_stories(&self) -> Vec<StoryRef> {
-        self.reachable(vec![StoryRef::Body], &notes_and_boxes)
+        self.reachable(vec![StoryRef::Body], &mut notes_and_boxes)
     }
 
     /// The stories a reader sees, in reading order: the body, then the headers and footers in
@@ -479,13 +504,18 @@ impl Document {
     /// a first-page or even-page header whose option is off, a linked text box's own text) and
     /// comment text aren't included.
     pub fn shown_stories(&self) -> Vec<StoryRef> {
+        self.shown_stories_with_text_boxes(InlineObject::text_boxes)
+    }
+
+    /// The same reading order and note/header reachability as [`Self::shown_stories`], with a
+    /// caller-provided list of text boxes to follow at each encountered drawing.
+    pub fn shown_stories_with_text_boxes(&self, mut text_boxes: impl FnMut(&InlineObject) -> Vec<u32>) -> Vec<StoryRef> {
         let followers: std::collections::BTreeSet<u32> = self.text_box_chains().into_iter().flat_map(|c| c.into_iter().skip(1)).collect();
-        let follow = |o: &InlineObject| {
-            let mut v = notes_and_boxes(o);
-            v.retain(|(id, _)| !followers.contains(id));
-            v
+        let mut follow = |o: &InlineObject| match o {
+            InlineObject::NoteRef { .. } => notes_and_boxes(o),
+            _ => text_boxes(o).into_iter().filter(|id| !followers.contains(id)).map(|id| (id, &[PartKind::TextBox][..])).collect(),
         };
-        let mut out = self.reachable(vec![StoryRef::Body], &follow);
+        let mut out = self.reachable(vec![StoryRef::Body], &mut follow);
         let mut seen: std::collections::BTreeSet<StoryRef> = out.iter().copied().collect();
         let mut roots = Vec::new();
         let mut root_seen = std::collections::BTreeSet::new();
@@ -507,7 +537,7 @@ impl Document {
                 }
             }
         }
-        for st in self.reachable(roots, &follow) {
+        for st in self.reachable(roots, &mut follow) {
             if seen.insert(st) {
                 out.push(st);
             }
@@ -515,19 +545,83 @@ impl Document {
         out
     }
 
-    /// Drop the text box stories no box shows any more (a deleted or cut box's text), nested
-    /// ones too. Undo snapshots and the clipboard keep their own copies. Free for a document
-    /// without text boxes; otherwise one pass over its paragraphs. Returns how many went.
+    /// The text box stories some box shows (in the body, another part or a shown text box),
+    /// nested ones too. [`Document::prune_text_boxes`] keeps these and the boxes they link to.
+    pub fn shown_text_boxes(&self) -> std::collections::BTreeSet<u32> {
+        self.shown_text_boxes_in(false)
+    }
+
+    /// [`Document::shown_text_boxes`] with every tracked change accepted: a box whose anchor is
+    /// only in a tracked deletion isn't counted.
+    pub fn accepted_text_boxes(&self) -> std::collections::BTreeSet<u32> {
+        self.shown_text_boxes_in(true)
+    }
+
+    fn shown_text_boxes_in(&self, accepted: bool) -> std::collections::BTreeSet<u32> {
+        let roots = std::iter::once(StoryRef::Body)
+            .chain(self.parts.iter().filter(|(_, p)| p.kind != PartKind::TextBox).map(|(id, _)| StoryRef::Part(*id)))
+            .collect();
+        let live = self.reachable_in(roots, &mut |o| o.text_boxes().into_iter().map(|id| (id, &[PartKind::TextBox][..])).collect(), accepted);
+        live.into_iter()
+            .filter_map(|s| match s {
+                StoryRef::Part(id) if self.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox) => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Drop the text box stories no box shows or links to any more (a deleted or cut box's text),
+    /// nested and chained ones too. Undo snapshots and the clipboard keep their own copies. Free
+    /// for a document without text boxes; otherwise one pass over its paragraphs. Returns how many
+    /// went.
     pub fn prune_text_boxes(&mut self) -> usize {
         if !self.parts.values().any(|p| p.kind == PartKind::TextBox) {
             return 0;
         }
-        let roots = std::iter::once(StoryRef::Body)
+        let mut queue: Vec<StoryRef> = std::iter::once(StoryRef::Body)
             .chain(self.parts.iter().filter(|(_, p)| p.kind != PartKind::TextBox).map(|(id, _)| StoryRef::Part(*id)))
             .collect();
-        let live = self.reachable(roots, &|o| o.text_boxes().into_iter().map(|id| (id, &[PartKind::TextBox][..])).collect());
+        let mut live: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for sep in [&self.footnote_separators, &self.endnote_separators] {
+            for blocks in [&sep.separator, &sep.continuation_separator, &sep.continuation_notice].into_iter().flatten() {
+                for b in blocks {
+                    edit::each_para(b, 0, &mut |p| {
+                        for o in &p.objects {
+                            for id in o.text_boxes() {
+                                if self.parts.get(&id).is_some_and(|part| part.kind == PartKind::TextBox) && live.insert(id) {
+                                    queue.push(StoryRef::Part(id));
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        let mut i = 0;
+        while let Some(s) = queue.get(i).copied() {
+            i += 1;
+            let mut found = Vec::new();
+            for b in self.story(s).into_iter().flatten() {
+                edit::each_para(b, 0, &mut |p| {
+                    for o in &p.objects {
+                        found.extend(o.text_boxes());
+                    }
+                });
+            }
+            if let StoryRef::Part(id) = s
+                && let Some(part) = self.parts.get(&id).filter(|p| p.kind == PartKind::TextBox)
+                && let Some(next) = part.body.next
+            {
+                found.push(next);
+            }
+            for id in found {
+                if self.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox) && live.insert(id) {
+                    queue.push(StoryRef::Part(id));
+                }
+            }
+        }
         let before = self.parts.len();
-        self.parts.retain(|id, p| p.kind != PartKind::TextBox || live.contains(&StoryRef::Part(*id)));
+        self.parts.retain(|id, p| p.kind != PartKind::TextBox || live.contains(id));
         let gone = before - self.parts.len();
         if gone > 0 {
             // A link to a box that went ends the chain there (its id may be reused).
@@ -678,7 +772,17 @@ impl Document {
 
     /// `roots`, then every story their objects lead to (`follow`: an object's story id and the
     /// part kinds that count), transitively, in the order found.
-    fn reachable(&self, roots: Vec<StoryRef>, follow: &dyn Fn(&InlineObject) -> Vec<(u32, &'static [PartKind])>) -> Vec<StoryRef> {
+    fn reachable(&self, roots: Vec<StoryRef>, follow: &mut dyn FnMut(&InlineObject) -> Vec<(u32, &'static [PartKind])>) -> Vec<StoryRef> {
+        self.reachable_in(roots, follow, false)
+    }
+
+    /// [`Self::reachable`]; `accepted`: the objects in tracked deletions don't lead anywhere.
+    fn reachable_in(
+        &self,
+        roots: Vec<StoryRef>,
+        follow: &mut dyn FnMut(&InlineObject) -> Vec<(u32, &'static [PartKind])>,
+        accepted: bool,
+    ) -> Vec<StoryRef> {
         let mut out = roots;
         let mut seen: std::collections::BTreeSet<StoryRef> = out.iter().copied().collect();
         let mut i = 0;
@@ -687,7 +791,11 @@ impl Document {
             let mut found = Vec::new();
             for b in self.story(s).into_iter().flatten() {
                 edit::each_para(b, 0, &mut |p| {
-                    found.extend(p.objects.iter().flat_map(follow));
+                    if accepted {
+                        found.extend(p.live_objects().into_iter().flat_map(&mut *follow));
+                    } else {
+                        found.extend(p.objects.iter().flat_map(&mut *follow));
+                    }
                 });
             }
             for (id, kinds) in found {
@@ -700,25 +808,44 @@ impl Document {
     }
 
     /// A drawing id no shape uses yet (for gluing a connector to a shape that has none).
+    ///
+    /// Returns one past the largest in-use shape id across the body, all secondary parts, and
+    /// footnote/endnote separator stories (walking nested groups and tables); if `u32::MAX` is
+    /// already in use, falls back via [`free_id`] to the smallest unused non-zero id (or `0` only
+    /// if every non-zero `u32` id is taken).
     pub fn next_shape_id(&self) -> u32 {
-        let mut max = 0u32;
+        let mut largest: Option<u32> = None;
+        let mut used: Vec<u32> = Vec::new();
+        let mut record = |id: u32| {
+            if id != 0 {
+                largest = largest.max(Some(id));
+                used.push(id);
+            }
+        };
         let mut see = |o: &InlineObject| match o {
-            InlineObject::Shape { extra, .. } => max = max.max(extra.id),
+            InlineObject::Shape { extra, .. } => record(extra.id),
             InlineObject::Group { children, .. } => {
-                for c in children {
-                    if let InlineObject::Shape { extra, .. } = &c.obj {
-                        max = max.max(extra.id);
+                let mut todo: Vec<&InlineObject> = children.iter().map(|c| &c.obj).collect();
+                while let Some(obj) = todo.pop() {
+                    match obj {
+                        InlineObject::Shape { extra, .. } => record(extra.id),
+                        InlineObject::Group { children, .. } => todo.extend(children.iter().map(|c| &c.obj)),
+                        _ => {}
                     }
                 }
             }
             _ => {}
         };
-        for blocks in std::iter::once(&self.body).chain(self.parts.values().map(|p| &p.blocks)) {
+        let sep_stories = [&self.footnote_separators, &self.endnote_separators]
+            .into_iter()
+            .flat_map(|s| [&s.separator, &s.continuation_separator, &s.continuation_notice])
+            .flatten();
+        for blocks in std::iter::once(&self.body).chain(self.parts.values().map(|p| &p.blocks)).chain(sep_stories) {
             for b in blocks {
                 edit::each_para(b, 0, &mut |p| p.objects.iter().for_each(&mut see));
             }
         }
-        max.saturating_add(1).max(1)
+        free_id(largest, used.into_iter(), 1).unwrap_or(0)
     }
 
     /// Change every inline object in every story (paragraphs inside tables too), copying only
@@ -791,11 +918,20 @@ impl Document {
     /// Repair every paragraph's runs (see [`Paragraph::normalize`]); for models from untrusted
     /// JSON, whose run lengths may overflow, fall short or split a character.
     pub fn normalize_runs(&mut self) {
-        let mut stories: Vec<&mut Blocks> = vec![&mut self.body];
-        stories.extend(self.parts.values_mut().map(|p| &mut p.blocks));
+        let separators = [&mut self.footnote_separators, &mut self.endnote_separators]
+            .into_iter()
+            .flat_map(|s| [&mut s.separator, &mut s.continuation_separator, &mut s.continuation_notice])
+            .flatten();
+        let stories = std::iter::once(&mut self.body)
+            .chain(self.parts.values_mut().map(|part| &mut part.blocks))
+            .chain(separators)
+            .chain(self.glossary.iter_mut().map(|entry| &mut entry.blocks));
         for blocks in stories {
             for b in blocks.iter_mut() {
-                edit::each_para_mut(Arc::make_mut(b), 0, &mut Paragraph::normalize);
+                edit::each_para_mut(Arc::make_mut(b), 0, &mut |p: &mut Paragraph| {
+                    p.normalize();
+                    p.reconcile_objects();
+                });
             }
         }
     }

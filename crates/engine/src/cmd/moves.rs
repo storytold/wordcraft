@@ -56,7 +56,7 @@ pub fn cut_tracked(s: &mut Session) -> Result<bool, CmdError> {
     if !s.doc.settings.track_changes || !s.doc.settings.track_moves || a == b || a.story != b.story || !move_sized(&s.clipboard_text) {
         return Ok(false);
     }
-    s.doc.revisions.push(Revision::new(RevisionKind::Delete, s.author.clone(), now_iso()));
+    s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, s.author.clone(), now_iso()));
     let rid = (s.doc.revisions.len() - 1) as u32;
     let at = track_delete_as(s, &a, &b, rid)?.at;
     s.sel = Selection::caret(at);
@@ -71,27 +71,34 @@ pub fn cut_tracked(s: &mut Session) -> Result<bool, CmdError> {
 /// returns the revision for the pasted text (the destination). `None` = an ordinary insertion.
 pub fn take_paste(s: &mut Session, frag: &Fragment) -> Option<u32> {
     let m = s.pending_move.take()?;
-    if !s.doc.settings.track_moves || m.author != s.author || frag.plain_text() != m.text || !in_use(s, m.rev) {
+    if !s.doc.settings.track_moves
+        || m.author != s.author
+        || frag.is_foreign_radio_copy(s.document_id())
+        || frag.plain_text() != m.text
+        || !in_use(s, m.rev)
+    {
         return None;
     }
     let src = s.doc.revisions.get(m.rev as usize).filter(|r| r.kind == RevisionKind::Delete && r.move_name.is_none())?;
-    let date = src.date.clone();
+    let (date, date_utc) = (src.date.clone(), src.date_utc.clone());
     let taken: BTreeSet<&str> = s.doc.revisions.iter().filter_map(|r| r.move_name.as_deref()).collect();
     let name = (1..).map(|n: u64| format!("move{n}")).find(|n| !taken.contains(n.as_str()))?;
     if let Some(r) = s.doc.revisions.get_mut(m.rev as usize) {
         r.move_name = Some(name.clone());
     }
-    s.doc.revisions.push(Revision { kind: RevisionKind::Insert, author: s.author.clone(), date, move_name: Some(name) });
+    s.doc.revisions.push(Revision { kind: RevisionKind::Insert, author: s.author.clone(), date, move_name: Some(name), date_utc });
     Some((s.doc.revisions.len() - 1) as u32)
 }
 
-/// The move names of the insertions and deletions in `a..b` (and of the paragraph marks it
+/// The move names and revision IDs in `a..b` (and on the paragraph marks it
 /// covers; `caret_mark` = the mark of the paragraph at that path, for a caret before it).
-pub fn names_in(s: &Session, a: &Pos, b: &Pos, caret_mark: Option<&wordcraft_doc::Path>) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+pub fn selected_moves(s: &Session, a: &Pos, b: &Pos, caret_mark: Option<&wordcraft_doc::Path>) -> (BTreeSet<String>, BTreeSet<u32>) {
+    let mut names = BTreeSet::new();
+    let mut revisions = BTreeSet::new();
     let mut add = |r: Option<u32>| {
-        if let Some(n) = s.doc.move_name(r) {
-            out.insert(n.to_string());
+        if let (Some(id), Some(n)) = (r, s.doc.move_name(r)) {
+            names.insert(n.to_string());
+            revisions.insert(id);
         }
     };
     for path in s.doc.paths_between(a, b) {
@@ -109,7 +116,7 @@ pub fn names_in(s: &Session, a: &Pos, b: &Pos, caret_mark: Option<&wordcraft_doc
             add(p.mark.del);
         }
     }
-    out
+    (names, revisions)
 }
 
 /// Accept or reject every end of the moves named `names`: accepting removes the source and
@@ -270,6 +277,22 @@ mod tests {
     }
 
     #[test]
+    fn accepting_a_moved_insertion_keeps_only_the_destination() {
+        for block in [0, 2] {
+            let mut s = moved();
+            let id = u32::try_from(s.doc.revisions.len()).unwrap();
+            s.doc.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Insert, "Bea", ""));
+            let source = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(2)).unwrap();
+            source.format(0, source.len(), &|c| c.ins = Some(id)).unwrap();
+            source.mark.ins = Some(id);
+            s.run("select.range", &json!({"anchor": {"block": block, "off": 0}, "focus": {"block": block + 1, "off": 0}})).unwrap();
+            s.run("review.accept", &json!({})).unwrap();
+            assert_eq!(texts(&s), ["Second one.", "First one.", "Third one."]);
+            assert!(kinds(&mut s).is_empty());
+        }
+    }
+
+    #[test]
     fn rejecting_a_move_puts_the_text_back() {
         let mut s = moved();
         // The caret in the moved text.
@@ -277,5 +300,26 @@ mod tests {
         s.run("review.reject", &json!({})).unwrap();
         assert_eq!(texts(&s), ["First one.", "Second one.", "Third one."]);
         assert!(kinds(&mut s).is_empty());
+    }
+
+    /// A command that fails between a tracked cut and its paste changed nothing, so the move
+    /// the cut recorded is still there: the paste is a move, as it was before the command.
+    #[test]
+    fn a_failed_command_between_a_tracked_cut_and_its_paste_leaves_the_move() {
+        let mut s = Session::new(Document::new());
+        s.run("document.setText", &json!({"text": "First one.\nSecond one.\nThird one."})).unwrap();
+        s.run("file.setAuthor", &json!({"name": "Ana"})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 2, "off": 0}})).unwrap();
+        s.run("edit.cut", &json!({})).unwrap();
+        // A command that fails: there is no such character style.
+        assert!(s.run("format.charStyle", &json!({"style": "NoSuchStyle"})).is_err());
+        s.run("caret.set", &json!({"pos": {"block": 0, "off": 0}})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        let k = kinds(&mut s);
+        assert!(k.iter().any(|(k, m)| k == "moveTo" && m == "move1"), "{k:?}");
+        assert!(k.iter().any(|(k, m)| k == "moveFrom" && m == "move1"), "{k:?}");
+        // And nothing else: no insertion or deletion recorded beside the move.
+        assert!(k.iter().all(|(k, m)| matches!(k.as_str(), "moveTo" | "moveFrom") && m == "move1"), "{k:?}");
     }
 }

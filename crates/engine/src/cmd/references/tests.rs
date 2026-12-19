@@ -1,6 +1,18 @@
 use super::properties::{new_property_value, text_result};
 use super::*;
 
+#[test]
+fn a_toc_title_is_capped() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let before = s.doc.body.len();
+    let long = "x".repeat(super::toc::MAX_TOC_TITLE + 1);
+    let r = s.run("references.toc", &json!({"title": long}));
+    assert!(matches!(r, Err(crate::CmdError::Params(_))), "{r:?}");
+    assert_eq!(s.doc.body.len(), before, "a rejected title changes nothing");
+    let at_cap = "x".repeat(super::toc::MAX_TOC_TITLE);
+    s.run("references.toc", &json!({"title": at_cap})).unwrap();
+}
+
 fn fields(s: &Session) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for path in s.doc.para_paths(StoryRef::Body) {
@@ -11,6 +23,274 @@ fn fields(s: &Session) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+fn caption_test_picture() -> String {
+    let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([30, 60, 90, 255]));
+    let bytes = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(pixels), image::ImageFormat::Png).unwrap();
+    super::super::insert::base64_encode(&bytes)
+}
+
+fn session_with_inline_picture_at_paragraph_start(tail: &str) -> Session {
+    let mut s = Session::new(wordcraft_doc::Document::from_text(tail));
+    s.sel = Selection::caret(Pos::body(0, 0));
+    s.run("insert.picture", &json!({"data": caption_test_picture()})).unwrap();
+    let start = Pos::body(0, 0);
+    let end = Pos { off: wordcraft_doc::para::OBJ.len_utf8(), ..start.clone() };
+    s.sel = Selection { anchor: start, focus: end };
+    assert!(crate::cmd::objects::object_selection(&s).is_some(), "the inline picture is selected");
+    s
+}
+
+fn caption_pagination_filler_leaving(room: f32) -> wordcraft_doc::Document {
+    use wordcraft_doc::props::LineSpacing;
+
+    let count = 22;
+    let text = (1..=count).map(|i| format!("Filler {i}")).collect::<Vec<_>>().join("\n");
+    let mut doc = wordcraft_doc::Document::from_text(&text);
+    let styles = std::sync::Arc::make_mut(&mut doc.styles);
+    styles.default_chr.font = Some("Source Sans 3".into());
+    styles.default_chr.size = Some(12.0);
+    for i in 0..count {
+        let p = doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+        p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+        p.props.space_before = Some(0.0);
+        p.props.space_after = Some(8.0);
+    }
+    let last_after = doc.last_section.text_height() - room - count as f32 * 14.0 - (count - 1) as f32 * 8.0;
+    assert!(last_after >= 8.0, "the last gap may add room-taking space, not remove filler content");
+    doc.para_mut(StoryRef::Body, &Path::top(count - 1)).unwrap().props.space_after = Some(last_after);
+
+    let mut probe = Session::new(doc.clone());
+    let layout = probe.layout();
+    assert_eq!(layout.pages.len(), 1, "all filler precedes the picture on page one");
+    let (para, y) = layout.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            wordcraft_layout::Placed::Lines { story: StoryRef::Body, path, para, y, .. } if *path == Path::top(count - 1) => Some((para, *y)),
+            _ => None,
+        })
+        .unwrap();
+    let remaining = layout.pages[0].body.bottom() - y - para.height - para.rp.space_after;
+    assert!((remaining - room).abs() < 0.02, "measured {remaining}pt of room, expected {room}pt");
+    doc
+}
+
+fn body_para_layout<'a>(layout: &'a wordcraft_layout::DocLayout, path: &Path) -> Option<(usize, f32, &'a wordcraft_layout::ParaLayout)> {
+    layout.pages.iter().enumerate().find_map(|(page, pg)| {
+        pg.items.iter().find_map(|item| match item {
+            wordcraft_layout::Placed::Lines { story: StoryRef::Body, path: placed, para, y, .. } if placed == path => Some((page, *y, para.as_ref())),
+            _ => None,
+        })
+    })
+}
+
+#[test]
+fn inline_picture_caption_below_splits_before_following_text_and_round_trips() {
+    let mut s = session_with_inline_picture_at_paragraph_start("Text after the picture.");
+    let before = s.doc.clone();
+    let depth = s.undo_depth();
+    let opts = json!({"label": "Figure", "text": "Below", "position": "below"});
+    let preview = super::caption_preview(&s, &opts).unwrap();
+    s.run("references.caption", &opts).unwrap();
+
+    assert_eq!(s.undo_depth(), depth + 1, "caption placement and paragraph split are one undo step");
+    assert_eq!(s.doc.body.len(), 3);
+    let picture = s.doc.body[0].as_para().unwrap();
+    assert_eq!(picture.objects.len(), 1);
+    assert_eq!(picture.text, wordcraft_doc::para::OBJ.to_string());
+    assert_eq!(picture.props.keep_next, Some(true), "the picture stays with its caption");
+    let caption = s.doc.body[1].as_para().unwrap();
+    assert_eq!(caption.props.style.as_deref(), Some("Caption"));
+    assert_eq!(caption.plain_text(), "Figure 1: Below");
+    assert_eq!(preview, "Figure 1", "preview contains the numbered label, not the caption description");
+    let tail = s.doc.body[2].as_para().unwrap();
+    assert_eq!(tail.plain_text(), "Text after the picture.");
+
+    let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    assert_eq!(reopened.body.len(), 3);
+    let reopened_picture = reopened.para(StoryRef::Body, &Path::top(0)).unwrap();
+    assert_eq!(reopened_picture.text, wordcraft_doc::para::OBJ.to_string());
+    assert_eq!(reopened_picture.objects.len(), 1);
+    assert_eq!(reopened_picture.props.keep_next, Some(true));
+    assert_eq!(reopened.para(StoryRef::Body, &Path::top(1)).unwrap().plain_text(), "Figure 1: Below");
+    assert_eq!(reopened.para(StoryRef::Body, &Path::top(2)).unwrap().plain_text(), "Text after the picture.");
+
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc, before, "one undo restores the original paragraph, picture and text");
+}
+
+#[test]
+fn inline_picture_caption_above_keeps_the_original_paragraph_together() {
+    let mut s = session_with_inline_picture_at_paragraph_start("Text after the picture.");
+    let original = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().clone();
+    let opts = json!({"label": "Figure", "text": "Above", "position": "above"});
+    let preview = super::caption_preview(&s, &opts).unwrap();
+    s.run("references.caption", &opts).unwrap();
+
+    assert_eq!(s.doc.body.len(), 2, "Above does not split the picture paragraph");
+    let caption = s.doc.body[0].as_para().unwrap();
+    assert_eq!(caption.plain_text(), "Figure 1: Above");
+    assert_eq!(preview, "Figure 1", "preview contains the numbered label, not the caption description");
+    assert_eq!(caption.props.keep_next, Some(true), "the caption stays with the picture paragraph");
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(1)), Some(&original));
+}
+
+#[test]
+fn inline_picture_caption_in_a_table_cell_keeps_existing_cell_placement() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+    s.run("insert.picture", &json!({"data": caption_test_picture()})).unwrap();
+    let (at, _) = crate::cmd::objects::selected(&s).expect("the inline picture is selected");
+    assert_eq!(at.path.depth(), 1, "a cell paragraph is nested below the story block");
+    let (table, row, col) = at.path.cell().expect("the inline picture is in a table cell");
+    let end = Pos { off: at.off + wordcraft_doc::para::OBJ.len_utf8(), ..at.clone() };
+    s.sel = Selection { anchor: at.clone(), focus: end };
+    assert!(crate::cmd::objects::object_selection(&s).is_some());
+
+    s.run("references.caption", &json!({"label": "Figure", "text": "Cell", "position": "below"})).unwrap();
+
+    let blocks = &s.doc.table(StoryRef::Body, &table).unwrap().rows[row].cells[col].blocks;
+    assert_eq!(blocks.len(), 2);
+    let picture = blocks[0].as_para().unwrap();
+    assert_eq!(picture.text, wordcraft_doc::para::OBJ.to_string());
+    assert_eq!(picture.objects.len(), 1);
+    assert_eq!(blocks[1].as_para().unwrap().plain_text(), "Figure 1: Cell");
+}
+
+#[test]
+fn inline_picture_caption_below_keeps_picture_and_caption_together_near_page_bottom() {
+    let filler = 22;
+    let room = 38.0;
+    let mut doc = caption_pagination_filler_leaving(room);
+    let mut following = wordcraft_doc::Paragraph::with_text("Text after the picture.", Default::default());
+    following.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(14.0));
+    following.props.space_before = Some(0.0);
+    following.props.space_after = Some(8.0);
+    doc.insert_block(StoryRef::Body, &Path::top(filler), wordcraft_doc::Block::Para(following)).unwrap();
+
+    let mut s = Session::new(doc);
+    s.sel = Selection::caret(Pos::body(filler, 0));
+    s.run("insert.picture", &json!({"data": caption_test_picture(), "width": 30.0})).unwrap();
+    let picture = s.doc.para_mut(StoryRef::Body, &Path::top(filler)).unwrap();
+    picture.props.line_spacing = None;
+    picture.touch();
+    let start = Pos::body(filler, 0);
+    let end = Pos { off: wordcraft_doc::para::OBJ.len_utf8(), ..start.clone() };
+    s.sel = Selection { anchor: start, focus: end };
+    assert!(crate::cmd::objects::object_selection(&s).is_some(), "the inline picture is selected at paragraph start");
+    s.run("references.caption", &json!({"label": "Figure", "text": "Below", "position": "below"})).unwrap();
+
+    let page_of = |layout: &wordcraft_layout::DocLayout, path: &Path| {
+        layout.pages.iter().position(|page| {
+            page.items.iter().any(|it| matches!(it, wordcraft_layout::Placed::Lines { story: StoryRef::Body, path: placed, .. } if placed == path))
+        })
+    };
+    let picture_path = Path::top(filler);
+    let caption_path = Path::top(filler + 1);
+    let layout = s.layout();
+    assert_eq!(page_of(&layout, &picture_path), Some(1), "the kept pair moves off the near-boundary page");
+    assert_eq!(page_of(&layout, &caption_path), Some(1), "the picture and caption are physically on the same page");
+
+    let mut control_doc = s.doc.clone();
+    let picture = control_doc.para_mut(StoryRef::Body, &picture_path).unwrap();
+    picture.props.keep_next = Some(false);
+    picture.touch();
+    let mut control = Session::new(control_doc);
+    let control_layout = control.layout();
+    assert_eq!(page_of(&control_layout, &picture_path), Some(0), "the picture alone fits in the measured room");
+    assert_eq!(page_of(&control_layout, &caption_path), Some(1), "without keep-next, the caption follows on page two");
+
+    let (_, last_y, last_filler) = body_para_layout(&control_layout, &Path::top(filler - 1)).unwrap();
+    let available = control_layout.pages[0].body.bottom() - last_y - last_filler.height - last_filler.rp.space_after;
+    let (_, _, picture) = body_para_layout(&control_layout, &picture_path).unwrap();
+    let (_, _, caption) = body_para_layout(&control_layout, &caption_path).unwrap();
+    assert!(picture.height >= 29.9, "the 30pt inline image contributes its natural line height: {}pt", picture.height);
+    // Whether a paragraph fits is judged by its lines; the space after it is not part of that.
+    let picture_cost = picture.rp.space_before + picture.height;
+    let caption_cost = caption.rp.space_before + caption.height;
+    let kept_pair_cost = picture_cost + caption.height;
+    assert!((available - room).abs() < 0.02, "measured {available}pt of room, expected {room}pt");
+    assert!(picture_cost + 4.0 <= available, "picture alone fits with margin: {picture_cost}pt in {available}pt");
+    assert!(caption_cost + 4.0 <= available, "caption alone fits with margin: {caption_cost}pt in {available}pt");
+    assert!(kept_pair_cost >= available + 4.0, "kept pair cannot fit with margin: {kept_pair_cost}pt in {available}pt");
+}
+
+#[test]
+fn below_caption_split_keeps_page_break_before_only_on_the_picture() {
+    let page_of = |layout: &wordcraft_layout::DocLayout, path: &Path| {
+        layout.pages.iter().position(|page| {
+            page.items.iter().any(|it| matches!(it, wordcraft_layout::Placed::Lines { story: StoryRef::Body, path: placed, .. } if placed == path))
+        })
+    };
+
+    for inherited in [false, true] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Before\nText after the picture.\nExisting page break"));
+        s.sel = Selection::caret(Pos::body(1, 0));
+        s.run("insert.picture", &json!({"data": caption_test_picture(), "width": 30.0})).unwrap();
+        let start = Pos::body(1, 0);
+        let end = Pos { off: wordcraft_doc::para::OBJ.len_utf8(), ..start.clone() };
+        s.sel = Selection { anchor: start, focus: end };
+        assert!(crate::cmd::objects::object_selection(&s).is_some());
+
+        if inherited {
+            std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(wordcraft_doc::Style {
+                id: "PageBreakBefore".into(),
+                name: "Page Break Before".into(),
+                based_on: Some("Normal".into()),
+                para: wordcraft_doc::props::ParaProps { page_break_before: Some(true), ..Default::default() },
+                ..Default::default()
+            });
+            let picture = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+            picture.props.style = Some("PageBreakBefore".into());
+            picture.touch();
+        } else {
+            let picture = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+            picture.props.page_break_before = Some(true);
+            picture.touch();
+        }
+        let following = s.doc.para_mut(StoryRef::Body, &Path::top(2)).unwrap();
+        following.props.page_break_before = Some(true);
+        following.touch();
+        s.run("references.caption", &json!({"label": "Figure", "text": "Below", "position": "below"})).unwrap();
+
+        let layout = s.layout();
+        assert_eq!(page_of(&layout, &Path::top(0)), Some(0), "the preceding paragraph stays before the intentional break");
+        assert_eq!(page_of(&layout, &Path::top(1)), Some(1), "the picture retains the direct or inherited break");
+        assert_eq!(page_of(&layout, &Path::top(2)), Some(1), "the caption remains with the picture");
+        assert_eq!(page_of(&layout, &Path::top(3)), Some(1), "the split tail does not repeat the break");
+        assert_eq!(page_of(&layout, &Path::top(4)), Some(2), "a separate existing page break is preserved");
+    }
+}
+
+#[test]
+fn below_caption_split_does_not_renumber_a_numbered_picture_paragraph() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::NumRef;
+
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Item one text\nItem two"));
+    let num = Arc::make_mut(&mut s.doc.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    for i in 0..2 {
+        let p = s.doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+        p.props.numbering = Some(NumRef { num, level: 0 });
+        p.touch();
+    }
+    s.sel = Selection::caret(Pos::body(0, 0));
+    s.run("insert.picture", &json!({"data": caption_test_picture(), "width": 30.0})).unwrap();
+    let start = Pos::body(0, 0);
+    let end = Pos { off: wordcraft_doc::para::OBJ.len_utf8(), ..start.clone() };
+    s.sel = Selection { anchor: start, focus: end };
+    assert!(crate::cmd::objects::object_selection(&s).is_some());
+    s.run("references.caption", &json!({"label": "Figure", "text": "Below", "position": "below"})).unwrap();
+
+    let numbers = super::numbers::para_numbers(&s.doc);
+    let mut numbered: Vec<_> = numbers.keys().cloned().collect();
+    numbered.sort_by_key(|p| p.last());
+    // The picture paragraph and the item after it are the only list items; the caption and the
+    // continuation text are not, so the second item stays number 2.
+    assert_eq!(numbered, [Path::top(0), Path::top(3)]);
+    assert!(format!("{:?}", numbers[&Path::top(3)]).contains("values: [2]"), "{:?}", numbers[&Path::top(3)]);
 }
 
 /// #775: body STYLEREF fields show the nearest paragraph of the style before them.
@@ -56,7 +336,7 @@ fn docx_styleref_header_shows_each_page_s_chapter() {
     );
     let root = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
     let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rIdS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
-    let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut zw = craft_zip::Writer::new();
     for (name, text) in [
         ("_rels/.rels", root),
         ("word/document.xml", body.as_str()),
@@ -64,10 +344,9 @@ fn docx_styleref_header_shows_each_page_s_chapter() {
         ("word/header1.xml", header.as_str()),
         ("word/styles.xml", styles.as_str()),
     ] {
-        zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-        std::io::Write::write_all(&mut zw, text.as_bytes()).unwrap();
+        zw.add(name, text.as_bytes(), craft_zip::Compression::Deflated).unwrap();
     }
-    let bytes = zw.finish().unwrap().into_inner();
+    let bytes = zw.finish().unwrap();
     let headers = |s: &mut Session| -> Vec<String> {
         s.layout()
             .pages
@@ -495,6 +774,76 @@ fn update_fields_all_covers_every_story() {
     s.run("references.updateFields", &json!({"all": "yes"})).unwrap();
 }
 
+/// CREATEDATE shows when the document was created (ECMA-376 §17.16.5.11), not today's date.
+#[test]
+fn createdate_keeps_the_creation_date_on_update() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.doc.core.created = "2019-05-05T12:00:00Z".into();
+    s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#, "result": "2019-05"})).unwrap();
+    s.run("insert.field", &json!({"instr": "CREATEDATE"})).unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+    let results: Vec<String> = fields(&s).into_iter().map(|f| f.1).collect();
+    // 12:00 UTC is 5 May from UTC-12 to UTC+11:59, the next day east of that.
+    let unix = 1_557_057_600;
+    let (_, _, day, _, _) = crate::cmd::local_civil(unix, crate::cmd::local_offset_secs(unix));
+    assert_eq!(results, ["2019-05".to_string(), format!("5/{day}/2019")]);
+    assert!(day == 5 || day == 6, "{day}");
+    // W3CDTF may leave out the seconds; that is the same instant.
+    for minutes in ["2019-05-05T12:00Z", "2019-05-05T14:00+02:00", "2019-05-05T07:00-05:00"] {
+        // From another date first, so an unread stamp, which keeps the result, shows.
+        s.doc.core.created = "2001-02-03".into();
+        s.run("references.updateFields", &json!({})).unwrap();
+        assert_eq!(fields(&s)[1].1, "2/3/2001");
+        s.doc.core.created = minutes.into();
+        s.run("references.updateFields", &json!({})).unwrap();
+        let results: Vec<String> = fields(&s).into_iter().map(|f| f.1).collect();
+        assert_eq!(results, ["2019-05".to_string(), format!("5/{day}/2019")], "{minutes}");
+    }
+    // A date without a time is that calendar day in every time zone.
+    s.doc.core.created = "2019-06-07".into();
+    s.run("references.updateFields", &json!({})).unwrap();
+    let results: Vec<String> = fields(&s).into_iter().map(|f| f.1).collect();
+    assert_eq!(results, ["2019-06", "6/7/2019"]);
+}
+
+/// A creation date that can't be read leaves the field's result as it was; a document that has
+/// never been saved is created now (saving stamps that time as its creation date).
+#[test]
+fn createdate_without_a_readable_creation_date() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.doc.core.created = "sometime in May".into();
+    s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#, "result": "2019-05"})).unwrap();
+    assert_eq!(fields(&s)[0].1, "2019-05");
+    // A file opened without a creation date keeps the result too.
+    s.doc.core.created.clear();
+    s.path = Some(std::env::temp_dir().join("opened.docx"));
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(fields(&s)[0].1, "2019-05");
+    s.path = None;
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(fields(&s)[0].1, crate::cmd::insert::format_date("yyyy-MM"));
+}
+
+/// Inserting CREATEDATE into an opened file that has no creation date (plain text, Markdown, or a
+/// DOCX without `dcterms:created`) shows today's date rather than an empty result, while an
+/// existing field with a cached result keeps it.
+#[test]
+fn createdate_inserted_into_opened_file_without_creation_date() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Notes"));
+    s.path = Some(std::env::temp_dir().join("notes.txt"));
+    s.doc.core.created.clear();
+    s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#, "result": "2019-05"})).unwrap();
+    s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#})).unwrap();
+    let expected = crate::cmd::insert::format_date("yyyy-MM");
+    let results: Vec<String> = fields(&s).into_iter().map(|f| f.1).collect();
+    assert_eq!(results, ["2019-05".to_string(), expected.clone()]);
+    // An unreadable creation date behaves the same way: cached results stay, empty ones fill in.
+    s.doc.core.created = "sometime in May".into();
+    s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#})).unwrap();
+    let results: Vec<String> = fields(&s).into_iter().map(|f| f.1).collect();
+    assert_eq!(results, ["2019-05".to_string(), expected.clone(), expected]);
+}
+
 #[test]
 fn toc_tabs_ignore_nonentries() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Before\nContents\nOld\t9\nAfter"));
@@ -547,6 +896,237 @@ fn caption_for_an_object_in_a_cell_stays_in_the_cell() {
     s.run("references.caption", &json!({})).unwrap();
     let texts: Vec<String> = s.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.plain_text()).collect();
     assert_eq!(texts.get(1).map(String::as_str), Some("Figure 1"), "{texts:?}");
+}
+
+/// A TOC inserted before a heading leaves the caret at the heading's first character, past the
+/// `_Toc` bookmark its entry links to: Delete then deletes that character, and the entry still
+/// finds its heading (Delete at offset zero took the bookmark).
+#[test]
+fn the_caret_after_a_toc_sits_past_the_headings_bookmark() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns\nBody text."));
+    s.run("para.style", &json!({"style": "Heading 1"})).unwrap();
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(0), off: 0 });
+    s.run("references.toc", &json!({"levels": 2})).unwrap();
+    let heading = s.doc.para_at(&s.sel.focus).cloned().unwrap();
+    assert_eq!(heading.plain_text(), "Kilns");
+    let marks = |p: &Paragraph| p.objects.iter().filter(|o| matches!(o, InlineObject::BookmarkStart { .. })).count();
+    assert_eq!(marks(&heading), 1, "the heading has its bookmark");
+    s.run("text.delete", &json!({})).unwrap();
+    let heading = s.doc.para_at(&s.sel.focus).cloned().unwrap();
+    assert_eq!(heading.plain_text(), "ilns", "Delete took the first character");
+    assert_eq!(marks(&heading), 1, "the bookmark stays");
+}
+
+/// Inserting a table of contents (Word itself warns when there's no heading yet, but still
+/// creates an empty one) must leave the caret in a fresh paragraph just after it, like Word
+/// does — not inside the table's own title, where typing the rest of the document (and later
+/// updating the table) would splice stray text into unrelated paragraphs and blank the title.
+#[test]
+fn a_toc_inserted_before_any_headings_exist_leaves_the_caret_after_it() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("references.toc", &json!({"levels": 2})).unwrap();
+    assert_eq!(s.sel.focus.path, Path::top(1), "the caret must land right after the table, not inside it");
+    s.run("text.insert", &json!({"text": "\r"})).unwrap();
+    s.run("para.style", &json!({"style": "Heading 1"})).unwrap();
+    s.run("text.insert", &json!({"text": "Kilns\r"})).unwrap();
+    s.run("para.style", &json!({"style": "Normal"})).unwrap();
+    s.run("text.insert", &json!({"text": "Body text."})).unwrap();
+    s.run("references.updateToc", &json!({})).unwrap();
+    assert_eq!(
+        s.doc.plain_text(StoryRef::Body).matches("Contents").count(),
+        1,
+        "the title stays where it was, it doesn't vanish and reappear elsewhere"
+    );
+    assert!(s.doc.plain_text(StoryRef::Body).contains("Body text."), "typed body content survives untouched");
+    let heading = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some("Heading1"));
+    assert_eq!(heading.map(|p| p.plain_text()), Some("Kilns".to_string()));
+}
+
+/// A settings-based replacement of a table whose last entry is directly followed by a table
+/// (nothing paragraph-shaped in between) must still land the caret in a real paragraph: the
+/// block "after" the table isn't always a paragraph just because it exists.
+#[test]
+fn a_toc_replaced_right_before_a_table_still_lands_the_caret_in_a_paragraph() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("references.toc", &json!({"levels": 2})).unwrap();
+    s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+    let (_, end) = toc_range(&s).unwrap();
+    while s.doc.body.get(end + 1).is_some_and(|b| b.as_para().is_some_and(|p| p.is_empty())) {
+        s.doc.remove_block(StoryRef::Body, &Path::top(end + 1)).unwrap();
+    }
+    assert!(matches!(&*s.doc.body[end + 1], Block::Table(_)), "test setup: a table must directly follow the table's entries");
+    // Replacing the table's settings must still land the caret in a fresh paragraph right
+    // after the table, not snap back into the table's own entries (a bogus position pointing
+    // at the table gets silently corrected by `clamp_selection` to the nearest *preceding*
+    // paragraph, so a weaker "is this some paragraph" check wouldn't catch the regression).
+    s.run("references.toc", &json!({"levels": 3})).unwrap();
+    let (_, new_end) = toc_range(&s).unwrap();
+    assert_eq!(s.sel.focus.path, Path::top(new_end + 1), "the caret must land right after the table, not snap back into the table");
+    assert!(matches!(&*s.doc.body[new_end + 1], Block::Para(_)));
+}
+
+/// #8301: a TOC whose next block is another generated list's title/field paragraph must put a
+/// fresh paragraph between them, not put the caret at the start of that list's title.
+#[test]
+fn a_toc_before_another_generated_list_leaves_the_caret_in_a_fresh_paragraph() {
+    for (command, params) in [
+        ("references.bibliography", json!({})),
+        ("references.index", json!({})),
+        ("references.tableOfAuthorities", json!({})),
+        ("references.tableOfFigures", json!({})),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run(command, &params).unwrap_or_else(|e| panic!("{command}: {e:?}"));
+        // Put the TOC at the very start of the list's title paragraph.
+        s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(0), off: 0 });
+        s.run("references.toc", &json!({"levels": 2})).unwrap();
+
+        let (_, end) = toc_range(&s).unwrap();
+        let after = s.doc.body.get(end + 1).and_then(|b| b.as_para()).expect("a fresh paragraph right after the TOC");
+        assert!(after.is_empty(), "{command}: the caret's paragraph is fresh, got {:?}", after.plain_text());
+        assert_eq!(s.sel.focus.path, Path::top(end + 1), "{command}: the caret is after the TOC, not in the list title");
+
+        let title = s.doc.body.get(end + 2).and_then(|b| b.as_para()).expect("the generated list's title paragraph");
+        let before = title.plain_text();
+        s.run("text.insert", &json!({"text": "Intro"})).unwrap();
+        let after = s.doc.body.get(end + 1).and_then(|b| b.as_para()).expect("the fresh paragraph");
+        assert_eq!(after.plain_text(), "Intro", "{command}: the typed text is in the fresh paragraph");
+        let title = s.doc.body.get(end + 2).and_then(|b| b.as_para()).unwrap();
+        assert_eq!(title.plain_text(), before, "{command}: typing after the TOC does not enter the list's title");
+
+        // Two undos: the typed text, then the whole TOC command (table + inserted paragraph).
+        s.run("edit.undo", &json!({})).unwrap();
+        s.run("edit.undo", &json!({})).unwrap();
+        assert!(toc_range(&s).is_none(), "{command}: one undo removes the table and the paragraph it added");
+    }
+}
+
+#[test]
+fn a_toc_before_a_wrapped_bibliography_leaves_room_for_body_text() {
+    let first_entry = "Cached first entry";
+    let last_entry = "Cached last entry";
+    let mut doc = wordcraft_doc::Document::from_text(&format!("{first_entry}\n{last_entry}\nBody after the list."));
+    let props = CharProps::default();
+    doc.para_mut(StoryRef::Body, &Path::top(0))
+        .unwrap()
+        .insert_object(0, InlineObject::FieldStart { instr: "BIBLIOGRAPHY".into(), locked: false, dirty: false }, &props)
+        .unwrap();
+    doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().insert_object(last_entry.len(), InlineObject::FieldEnd, &props).unwrap();
+
+    let mut s = Session::new(doc);
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(0), off: 0 });
+    s.run("references.toc", &json!({ "levels": 2 })).unwrap();
+
+    let (_, end) = toc_range(&s).unwrap();
+    assert_eq!(s.sel.focus, Pos { story: StoryRef::Body, path: Path::top(end + 1), off: 0 });
+    assert!(s.doc.para_at(&s.sel.focus).unwrap().is_empty());
+    let ranges = s.doc.field_ranges(StoryRef::Body);
+    let [bibliography] = ranges.as_slice() else { panic!("expected one balanced bibliography field, got {ranges:?}") };
+    assert_eq!(bibliography.instr, "BIBLIOGRAPHY");
+    assert_eq!(bibliography.start, Pos { story: StoryRef::Body, path: Path::top(end + 2), off: 0 });
+    assert_eq!(bibliography.end, Pos { story: StoryRef::Body, path: Path::top(end + 3), off: last_entry.len() });
+    assert_eq!(s.doc.para_at(&bibliography.start).unwrap().plain_text(), first_entry);
+    assert_eq!(s.doc.para_at(&bibliography.end).unwrap().plain_text(), last_entry);
+
+    let body_text = "A new paragraph after the contents.";
+    s.run("text.insert", &json!({ "text": body_text })).unwrap();
+    s.run("references.updateFields", &json!({ "all": true })).unwrap();
+
+    let (_, end) = toc_range(&s).unwrap();
+    assert_eq!(s.doc.body[end + 1].as_para().unwrap().plain_text(), body_text);
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(!text.contains(first_entry) && !text.contains(last_entry), "the bibliography must have been refreshed: {text:?}");
+    assert!(text.contains("Body after the list."));
+}
+
+/// Inserting a table of contents in the middle of a document places the caret in the paragraph
+/// right after the table and leaves the text above and below it unchanged.
+#[test]
+fn a_toc_inserted_in_the_middle_of_a_document_leaves_the_caret_after_it() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Intro\nAfter TOC\nChapter One\nBody below."));
+    s.run("select.text", &json!({"text": "Chapter One"})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(1), off: 0 });
+    s.run("references.toc", &json!({"levels": 2})).unwrap();
+    let (start, end) = toc_range(&s).unwrap();
+    assert_eq!(start, 1, "the TOC must immediately follow Intro without an extra blank paragraph");
+    assert_eq!(s.doc.body[0].as_para().map(|p| p.plain_text()).as_deref(), Some("Intro"));
+    assert_eq!(
+        s.sel.focus,
+        Pos { story: StoryRef::Body, path: Path::top(end + 1), off: 0 },
+        "the caret must land in the paragraph right after the TOC"
+    );
+    let below: Vec<String> = s.doc.body[end + 1..].iter().filter_map(|b| b.as_para()).map(|p| p.plain_text()).collect();
+    assert_eq!(below, ["After TOC", "Chapter One", "Body below."]);
+}
+
+/// One undo removes both the table of contents and the empty paragraph `caret_after_toc` adds
+/// when the table ends the document or comes right before a table, leaving no stray blank
+/// paragraph behind.
+#[test]
+fn undoing_a_toc_removes_both_the_table_and_the_added_paragraph() {
+    let toc_instr = |s: &Session, i: usize| {
+        s.doc.body[i].as_para().and_then(|p| {
+            p.objects.iter().find_map(|o| match o {
+                InlineObject::Field { instr, .. } => Some(instr.clone()),
+                _ => None,
+            })
+        })
+    };
+
+    // Fresh insert on an empty document undoes in one step.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("references.toc", &json!({"levels": 2})).unwrap();
+    assert!(toc_range(&s).is_some());
+    assert_eq!(s.undo_depth(), 1);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.undo_depth(), 0);
+    assert!(toc_range(&s).is_none());
+    assert_eq!(s.doc.body.len(), 1);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "");
+
+    // Table ending the document: `caret_after_toc` appends an empty paragraph, and one undo
+    // removes both the replaced table and that added paragraph.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("references.toc", &json!({"levels": 2})).unwrap();
+    let (start, end) = toc_range(&s).unwrap();
+    while s.doc.body.len() > end + 1 {
+        s.doc.remove_block(StoryRef::Body, &Path::top(end + 1)).unwrap();
+    }
+    let before_blocks = s.doc.body.len();
+    let depth = s.undo_depth();
+    s.run("references.toc", &json!({"levels": 3})).unwrap();
+    let (_, new_end) = toc_range(&s).unwrap();
+    assert!(s.doc.body.get(new_end + 1).is_some_and(|b| b.as_para().is_some_and(|p| p.is_empty())));
+    assert_eq!(s.doc.body.len(), before_blocks + 1);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.undo_depth(), depth);
+    assert_eq!(s.doc.body.len(), before_blocks, "undo must remove the added trailing paragraph");
+    assert_eq!(toc_range(&s), Some((start, end)));
+    assert!(toc_instr(&s, start).as_deref().is_some_and(|i| i.contains(r#"\o "1-2""#)));
+
+    // Table right before another table: `caret_after_toc` inserts an empty paragraph before the
+    // table, and one undo removes both the replaced TOC and that added paragraph.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("references.toc", &json!({"levels": 2})).unwrap();
+    s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+    let (start, end) = toc_range(&s).unwrap();
+    while s.doc.body.get(end + 1).is_some_and(|b| b.as_para().is_some_and(|p| p.is_empty())) {
+        s.doc.remove_block(StoryRef::Body, &Path::top(end + 1)).unwrap();
+    }
+    assert!(matches!(&*s.doc.body[end + 1], Block::Table(_)));
+    let before_blocks = s.doc.body.len();
+    let depth = s.undo_depth();
+    s.run("references.toc", &json!({"levels": 3})).unwrap();
+    let (_, new_end) = toc_range(&s).unwrap();
+    assert!(s.doc.body.get(new_end + 1).is_some_and(|b| b.as_para().is_some_and(|p| p.is_empty())));
+    assert_eq!(s.doc.body.len(), before_blocks + 1);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.undo_depth(), depth);
+    assert_eq!(s.doc.body.len(), before_blocks, "undo must remove the added paragraph before the table");
+    assert_eq!(toc_range(&s), Some((start, end)));
+    assert!(matches!(&*s.doc.body[end + 1], Block::Table(_)));
+    assert!(toc_instr(&s, start).as_deref().is_some_and(|i| i.contains(r#"\o "1-2""#)));
 }
 
 /// A fresh scratch directory for the file-name tests below.
@@ -714,12 +1294,11 @@ fn output_numbers_text_box_captions_where_their_boxes_are_anchored() {
     let body: String = paras.iter().map(|p| format!("<w:p>{p}</w:p>")).collect();
     let document = format!("<w:document {ns}><w:body>{body}<w:sectPr/></w:body></w:document>");
     let root = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
-    let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut zw = craft_zip::Writer::new();
     for (name, text) in [("_rels/.rels", root), ("word/document.xml", document.as_str())] {
-        zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-        std::io::Write::write_all(&mut zw, text.as_bytes()).unwrap();
+        zw.add(name, text.as_bytes(), craft_zip::Compression::Deflated).unwrap();
     }
-    let s = Session::new(crate::io::open_bytes("boxes.docx", &zw.finish().unwrap().into_inner()).unwrap());
+    let s = Session::new(crate::io::open_bytes("boxes.docx", &zw.finish().unwrap()).unwrap());
     let out = crate::cmd::references::output_fields(&s.doc).expect("fresh numbers");
     // The SEQ and REF results in reading order, text boxes where they are anchored.
     let mut results = Vec::new();
@@ -774,12 +1353,11 @@ fn output_shows_references_to_bookmarks_outside_the_body() {
         ("word/endnotes.xml", endnotes),
         ("word/comments.xml", comments),
     ];
-    let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut zw = craft_zip::Writer::new();
     for (name, text) in &files {
-        zw.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
-        std::io::Write::write_all(&mut zw, text.as_bytes()).unwrap();
+        zw.add(name, text.as_bytes(), craft_zip::Compression::Deflated).unwrap();
     }
-    let s = Session::new(crate::io::open_bytes("stories.docx", &zw.finish().unwrap().into_inner()).unwrap());
+    let s = Session::new(crate::io::open_bytes("stories.docx", &zw.finish().unwrap()).unwrap());
     let out = crate::cmd::references::output_fields(&s.doc).expect("fresh references");
     let mut results = Vec::new();
     for path in out.para_paths(StoryRef::Body) {
@@ -863,6 +1441,64 @@ fn output_shows_words_error_for_a_reference_to_a_missing_bookmark() {
     assert_eq!(shown(&s.export_layout()), [REFERENCE_NOT_FOUND, "stale"]);
     assert_eq!(shown(&s.layout()), ["stale", "stale"], "the editor shows the stored result");
     assert_eq!(fields(&s).iter().map(|f| f.1.as_str()).collect::<Vec<_>>(), ["stale", "stale"], "the document keeps it");
+}
+
+/// Word prints a REF's missing-bookmark error in its interface language: output takes the text
+/// the shell sets ([`crate::set_reference_error`]), and a REF to a bookmark the document has
+/// still shows the bookmark's text.
+#[test]
+fn a_missing_references_error_is_in_the_interface_language() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Target"));
+    s.run("select.text", &json!({"text": "Target"})).unwrap();
+    s.run("insert.bookmark", &json!({"name": "Here"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    for instr in ["REF NoSuchMark \\h", "REF Here \\h"] {
+        s.run("text.insert", &json!({"text": " "})).unwrap();
+        s.run("insert.field", &json!({"instr": instr, "result": "stale"})).unwrap();
+    }
+    let french = "Erreur ! Source du renvoi introuvable.";
+    let out = output_fields_with(&s.doc, french).expect("both results change");
+    let shown: Vec<String> = out
+        .para(StoryRef::Body, &wordcraft_doc::Path::top(0))
+        .unwrap()
+        .objects
+        .iter()
+        .filter_map(|o| match o {
+            InlineObject::Field { result, .. } => Some(result.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, [french, "Target"]);
+}
+
+#[test]
+fn full_context_ref_keeps_an_ancestor_when_the_label_contains_literal_percent_zero() {
+    use std::sync::Arc;
+    use wordcraft_doc::numbering::Level;
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::{Document, ListKind};
+
+    for (template, own, full) in [("%0-%2.", "%0-1", "1%0-1"), ("%1-%2.", "1-1", "1-1"), ("(%2).", "(1)", "1(1)")] {
+        let mut doc = Document::from_text("Parent\nTarget\nRefs ");
+        let numbering = Arc::make_mut(&mut doc.numbering);
+        let num = numbering.add_list(ListKind::Numbered);
+        numbering.nums[0].level_overrides = vec![(1, Level { text: template.into(), ..Default::default() })];
+        for level in 0..=1u8 {
+            doc.para_mut(StoryRef::Body, &Path::top(usize::from(level))).unwrap().props.numbering = Some(NumRef { num, level });
+        }
+
+        let mut s = Session::new(doc);
+        s.run("select.text", &json!({"text": "Target"})).unwrap();
+        s.run("insert.bookmark", &json!({"name": "Mark"})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        for instr in [r"REF Mark \n", r"REF Mark \w"] {
+            s.run("insert.field", &json!({"instr": instr})).unwrap();
+            s.run("text.insert", &json!({"text": " "})).unwrap();
+        }
+        let refs = stale_last_paragraph(&mut s, "stale");
+        update_fields(&mut s).unwrap();
+        assert_eq!(results_in(&s.doc, &refs), [own, full], "{template}");
+    }
 }
 
 /// A REF showing the bookmarked paragraph's number (`\r`, `\n`, `\w`), which output doesn't
@@ -1015,4 +1651,89 @@ fn output_gives_every_reference_its_bookmarks_text() {
     let expected: Vec<String> = targets.iter().map(|t| super::bookmark_text(&s.doc, t).unwrap_or_else(|| REFERENCE_NOT_FOUND.to_string())).collect();
     assert_eq!(results, expected);
     assert_eq!(results, ["First target", "Second target", "First target", REFERENCE_NOT_FOUND, "First target"]);
+}
+
+/// #9927: a file from elsewhere may not define the contents and caption styles. The commands that
+/// put paragraphs in them bring them in, so no paragraph names a style the document lacks.
+#[test]
+fn a_contents_table_and_a_caption_bring_the_styles_they_use() {
+    let mut doc = wordcraft_doc::Document::new();
+    let gone: Vec<String> =
+        doc.styles.styles.iter().map(|st| st.id.clone()).filter(|id| id.starts_with("TOC") || id == "Caption" || id == "Heading1").collect();
+    for id in &gone {
+        std::sync::Arc::make_mut(&mut doc.styles).remove(id);
+    }
+    let mut s = Session::new(doc);
+    for (text, style) in [("One", "Heading 2"), ("Two", "Heading 3"), ("Body", "Normal")] {
+        s.run("text.insert", &json!({"text": text})).unwrap();
+        s.run("para.style", &json!({"style": style})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+    }
+    s.run("references.caption", &json!({"label": "Table", "text": "A caption"})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    let used: std::collections::BTreeSet<String> =
+        s.doc.para_paths(StoryRef::Body).iter().filter_map(|p| s.doc.para(StoryRef::Body, p)?.props.style.clone()).collect();
+    for id in ["TOCHeading", "TOC2", "TOC3", "Caption"] {
+        assert!(used.contains(id), "{id} is used: {used:?}");
+    }
+    let undefined: Vec<&String> = used.iter().filter(|id| s.doc.styles.get(id).is_none()).collect();
+    assert!(undefined.is_empty(), "styles used without a definition: {undefined:?}");
+    // The contents heading's style is based on Heading 1, which comes with it; a level with no
+    // entry stays out.
+    assert!(s.doc.styles.get("Heading1").is_some());
+    assert!(s.doc.styles.get("TOC1").is_none() && s.doc.styles.get("TOC4").is_none());
+    let indent = |id: &str| s.doc.styles.get(id).and_then(|st| st.para.indent_left).unwrap_or(0.0);
+    assert!(indent("TOC3") > indent("TOC2"), "a deeper level is indented further");
+}
+
+/// Caption numbers stored long enough to fill more than a page, then a bookmarked paragraph and a
+/// page reference to it, which may be edited when the document is protected.
+fn stale_numbers_before_a_bookmark() -> Session {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Figure \nTarget\nSee page "));
+    s.run("select.text", &json!({"text": "Target"})).unwrap();
+    s.run("insert.bookmark", &json!({"name": "T"})).unwrap();
+    s.run("select.text", &json!({"text": "See page"})).unwrap();
+    s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+    let mut add = |block, off, instr: &str, result: String| {
+        let field = InlineObject::Field { instr: instr.into(), result, locked: false, dirty: false, code: false, form: String::new() };
+        s.doc.insert_object(&Pos::body(block, off), field, &wordcraft_doc::CharProps::default()).unwrap();
+    };
+    add(2, "See page ".len(), "PAGEREF T", "9".into());
+    for _ in 0..100 {
+        add(0, "Figure ".len(), "SEQ Figure", "0".repeat(50));
+    }
+    s.touch();
+    s
+}
+
+#[test]
+fn update_fields_reads_pages_laid_out_with_the_new_numbers() {
+    let mut s = stale_numbers_before_a_bookmark();
+    assert!(s.layout().pages.len() > 1, "the stored numbers fill more than a page");
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(s.layout().pages.len(), 1, "the new numbers fit on the first page");
+    assert_eq!(fields(&s).last().unwrap().1, "1", "where the reference finds its target");
+}
+
+#[test]
+fn a_refused_update_leaves_no_layout_of_its_results() {
+    let mut s = stale_numbers_before_a_bookmark();
+    s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+    let e = s.run("references.updateFields", &json!({})).unwrap_err();
+    assert!(e.to_string().contains("only the editable regions"), "{e}");
+    assert!(s.layout().pages.len() > 1, "the pages still show the stored numbers");
+}
+
+#[test]
+fn a_field_refused_in_a_header_leaves_no_layout_with_it() {
+    let mut s = stale_numbers_before_a_bookmark();
+    s.run("insert.header", &json!({"text": "Head"})).unwrap();
+    s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+    s.run("insert.editHeader", &json!({})).unwrap();
+    s.touch();
+    let e = s.run("insert.field", &json!({"instr": "QUOTE", "result": "Refused"})).unwrap_err();
+    assert!(e.to_string().contains("only the editable regions"), "{e}");
+    let page = format!("{:?}", s.layout().pages[0]);
+    assert!(page.contains("Head") && !page.contains("Refused"), "{page}");
 }

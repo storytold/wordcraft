@@ -17,9 +17,13 @@ mod properties;
 mod toc;
 
 use fields::caption;
+#[cfg(test)]
+use fields::output_fields_with;
 pub use fields::{
-    CHAPTER_SEPARATORS, REFERENCE_NOT_FOUND, output_fields, refresh_date_fields, seq_format, update_fields, update_fields_in, update_seq,
+    CHAPTER_SEPARATORS, REFERENCE_NOT_FOUND, caption_preview, output_fields, refresh_date_fields, seq_format, update_fields, update_fields_in,
+    update_seq,
 };
+pub(crate) use fields::{page_at, page_formats, page_label, page_text};
 pub(super) use notes::note_options;
 use notes::{note, note_refs};
 pub use properties::{bookmark_text, date_picture};
@@ -32,7 +36,7 @@ use toc::{insert_toc, remove_toc, toc_range};
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("references.toc", "Table of Contents", "References › Table of Contents", insert_toc).params(
-            r#"{"levels"?: 1-9, "title"?: string, "pageNumbers"?: bool, "rightAlign"?: bool, "tabLeader"?: "dot|hyphen|underscore|none", "hyperlinks"?: bool, "headingStyles"?: bool, "outlineLevels"?: bool, "tcFields"?: bool, "styleLevels"?: {style name: 1-9}} (replaces an existing table; {} updates it)"#,
+            r#"{"levels"?: 1-9, "title"?: string (at most 1024 characters), "pageNumbers"?: bool, "rightAlign"?: bool, "tabLeader"?: "dot|hyphen|underscore|none", "hyperlinks"?: bool, "headingStyles"?: bool, "outlineLevels"?: bool, "tcFields"?: bool, "styleLevels"?: {style name: 1-9}} (replaces an existing table; {} updates it)"#,
         ),
         CommandSpec::new("references.updateToc", "Update Table", "References › Table of Contents", |s, _| {
             update_toc(s)?;
@@ -116,35 +120,42 @@ pub struct FieldCode {
 
 /// A field instruction's words, each with whether it was quoted (see [`FieldCode`]).
 pub fn field_words(instr: &str) -> Vec<(String, bool)> {
-    let mut words: Vec<(String, bool)> = Vec::new();
-    let mut chars = instr.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        if c.is_whitespace() {
-            chars.next();
-        } else if c == '"' {
-            chars.next();
-            let mut w = String::new();
-            while let Some(c) = chars.next() {
+    field_words_with_offsets(instr).map(|word| (word.text, word.quoted)).collect()
+}
+
+pub(super) struct FieldWord {
+    pub(super) text: String,
+    pub(super) quoted: bool,
+    /// Byte offset of the word in the instruction, including the opening quote, if any.
+    pub(super) start: usize,
+}
+
+pub(super) fn field_words_with_offsets(instr: &str) -> impl Iterator<Item = FieldWord> + '_ {
+    let mut chars = instr.char_indices().peekable();
+    std::iter::from_fn(move || {
+        let (start, first) = chars.find(|(_, c)| !c.is_whitespace())?;
+        let quoted = first == '"';
+        let mut text = String::new();
+        if quoted {
+            while let Some((_, c)) = chars.next() {
                 match c {
                     '"' => break,
-                    '\\' if chars.peek().is_some() => w.extend(chars.next()),
-                    c => w.push(c),
+                    '\\' if chars.peek().is_some() => text.extend(chars.next().map(|(_, c)| c)),
+                    c => text.push(c),
                 }
             }
-            words.push((w, true));
         } else {
-            let mut w = String::new();
-            while let Some(&c) = chars.peek() {
-                if c.is_whitespace() || (c == '"' && !w.is_empty()) {
+            text.push(first);
+            while let Some(&(_, c)) = chars.peek() {
+                if c.is_whitespace() || c == '"' {
                     break;
                 }
-                w.push(c);
+                text.push(c);
                 chars.next();
             }
-            words.push((w, false));
         }
-    }
-    words
+        Some(FieldWord { text, quoted, start })
+    })
 }
 
 /// `s` as quoted field-code text, which [`field_words`] reads back as it was.

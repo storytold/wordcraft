@@ -123,6 +123,71 @@ fn citations_survive_docx_and_zotero_finds_them_again() {
 }
 
 #[test]
+fn zotero_finds_a_one_character_result_selected_with_its_field_markers() {
+    let mut z = Z::new("x", 0);
+    z.begin();
+    z.cite(0, r"{\rtf 7}");
+    z.ok("Document_complete", json!([1]));
+    let bytes = wordcraft_docx::write(&z.s.doc).unwrap();
+    let mut z = Z { b: Bridge::new(), s: Session::new(wordcraft_docx::read(&bytes).unwrap()), h: Headless::default() };
+    z.begin();
+    let id = z.ok("Document_getFields", json!([1, "ReferenceMark"]))[0][0].as_u64().unwrap();
+    let field = z.s.doc.field_ranges(StoryRef::Body)[0].clone();
+    let content_start = Pos { off: field.start.off + OBJ.len_utf8(), ..field.start.clone() };
+    let after = Pos { off: field.end.off + OBJ.len_utf8(), ..field.end.clone() };
+
+    // Layout may make the zero-width FieldStart the earlier caret stop at the digit's left edge.
+    z.s.sel = Selection { anchor: field.start.clone(), focus: field.end.clone() };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), json!([id, CITE, 0]));
+    z.s.sel = Selection { anchor: field.end.clone(), focus: field.start.clone() };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), json!([id, CITE, 0]));
+
+    // Canonical visible-result selection remains supported, while marker-only and partial ranges do not.
+    z.s.sel = Selection { anchor: content_start.clone(), focus: field.end.clone() };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), json!([id, CITE, 0]));
+    z.s.sel = Selection { anchor: field.start.clone(), focus: content_start.clone() };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), Value::Null);
+    z.s.sel = Selection { anchor: field.start.clone(), focus: Pos { off: after.off + 1, ..after.clone() } };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), Value::Null);
+    z.s.sel = Selection::caret(after);
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), Value::Null);
+}
+
+#[test]
+fn zotero_finds_a_nested_field_selected_with_its_field_markers() {
+    let mut z = Z::new("x", 0);
+    z.begin();
+    let r = z.ok("Document_insertField", json!([1, "ReferenceMark", 0]));
+    let outer_id = r[0].as_u64().unwrap();
+    z.ok("Field_setCode", json!([1, outer_id, BIBL]));
+    z.ok("Field_setText", json!([1, outer_id, r"{\rtf abcd}", true]));
+    let outer = z.s.doc.field_ranges(StoryRef::Body)[0].clone();
+    // A one-character citation in the middle of the bibliography's result.
+    z.s.sel = Selection::caret(Pos { off: outer.start.off + OBJ.len_utf8() + 2, ..outer.start.clone() });
+    let inner_id = z.cite(0, r"{\rtf 7}");
+    z.ok("Document_complete", json!([1]));
+
+    let ranges = z.s.doc.field_ranges(StoryRef::Body);
+    let inner = ranges.iter().find(|r| r.instr.ends_with(CITE)).unwrap().clone();
+    let outer = ranges.iter().find(|r| r.instr.ends_with(BIBL)).unwrap().clone();
+    assert!(outer.start < inner.start && inner.end < outer.end);
+    let after = |p: &Pos| Pos { off: p.off + OBJ.len_utf8(), ..p.clone() };
+
+    for (field, want) in [(&inner, json!([inner_id, CITE, 0])), (&outer, json!([outer_id, BIBL, 0]))] {
+        for to in [field.end.clone(), after(&field.end)] {
+            z.s.sel = Selection { anchor: field.start.clone(), focus: to.clone() };
+            assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), want);
+            z.s.sel = Selection { anchor: to, focus: field.start.clone() };
+            assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), want);
+        }
+    }
+    // A selection that only starts at the inner marker belongs to the enclosing field.
+    let past = after(&inner.end);
+    z.s.sel = Selection { anchor: inner.start.clone(), focus: Pos { off: past.off + 1, ..past } };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), json!([outer_id, BIBL, 0]));
+}
+
+#[test]
 fn bibliography_spans_paragraphs_with_its_style() {
     let mut z = Z::new("Text.", 5);
     z.begin();
@@ -307,7 +372,40 @@ fn frames_round_trip_and_bad_frames_are_errors() {
     assert!(wire::read_frame(&mut [0u8, 0, 0].as_slice()).is_err());
     // Length over the cap, and a truncated payload.
     assert!(matches!(wire::read_frame(&mut [0u8, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF].as_slice()), Err(ZoteroError::Protocol(_))));
+    let over_cap = (wire::MAX_FRAME as u32 + 1).to_be_bytes();
+    let over_cap_hdr = [0, 0, 0, 1, over_cap[0], over_cap[1], over_cap[2], over_cap[3]];
+    assert!(matches!(wire::read_frame(&mut over_cap_hdr.as_slice()), Err(ZoteroError::Protocol(_))));
     assert!(wire::read_frame(&mut [0u8, 0, 0, 1, 0, 0, 0, 9, b'x'].as_slice()).is_err());
+    // Zero-length payload frame.
+    let empty = wire::read_frame(&mut [0u8, 0, 0, 5, 0, 0, 0, 0].as_slice()).unwrap();
+    assert_eq!(empty, Some(Frame { txid: 5, payload: Vec::new() }));
+}
+
+#[test]
+fn frame_bounds_and_interrupted_reads() {
+    struct InterruptedOnce<'a>(&'a [u8], bool);
+    impl std::io::Read for InterruptedOnce<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.1 {
+                self.1 = true;
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "retry"));
+            }
+            let n = buf.len().min(self.0.len()).min(3);
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    let mut raw = Vec::new();
+    wire::write_frame(&mut raw, 9, b"ok").unwrap();
+    let mut reader = InterruptedOnce(&raw, false);
+    assert_eq!(wire::read_frame(&mut reader).unwrap(), Some(Frame { txid: 9, payload: b"ok".to_vec() }));
+
+    let oversized = vec![0u8; wire::MAX_FRAME + 1];
+    let mut sink = Vec::new();
+    assert!(matches!(wire::write_frame(&mut sink, 1, &oversized), Err(ZoteroError::Protocol(_))));
+    assert!(sink.is_empty());
 }
 
 #[test]
@@ -596,4 +694,36 @@ fn citation_at_document_end_stays_closed() {
     let bytes = wordcraft_engine::io::save_bytes("probe.docx", &z.s.doc).unwrap();
     let back = wordcraft_engine::io::open_bytes("probe.docx", &bytes).unwrap();
     assert_eq!(back.field_ranges(StoryRef::Body).len(), 1);
+}
+
+#[test]
+fn note_style_bibliography_populates_after_switching_citations_to_footnotes() {
+    let mut z = Z::new("Claim one.\n\nBibliography:\n", 9);
+    z.begin();
+    let cite = z.cite(0, "(Doe 2020)");
+    z.ok("Document_complete", json!([1]));
+
+    // Switch to a notes-and-bibliography style (e.g. Chicago 18th): citation moves to a footnote.
+    z.begin();
+    z.ok("Document_convert", json!([1, [cite], ["ReferenceMark"], [1], 1]));
+    z.ok("Document_complete", json!([1]));
+    assert_eq!(note_count(&z.s.doc, wordcraft_doc::PartKind::Footnote), 1);
+
+    // Place the caret at the end of the body and insert the bibliography.
+    let last_path = z.s.doc.para_paths(StoryRef::Body).pop().unwrap();
+    z.s.sel = Selection::caret(Pos::new(StoryRef::Body, last_path, 0));
+    z.begin();
+    let r = z.ok("Document_insertField", json!([1, "ReferenceMark", 0]));
+    let bib_id = r[0].as_u64().unwrap();
+    z.ok("Field_setCode", json!([1, bib_id, "TEMP"]));
+    assert!(!z.ok("Field_getText", json!([1, bib_id])).as_str().unwrap().is_empty());
+    z.ok("Field_setCode", json!([1, bib_id, BIBL]));
+    z.ok("Document_setBibliographyStyle", json!([1, -720, 720, 240, 240, [], 0]));
+    z.ok("Field_setText", json!([1, bib_id, r"{\rtf Doe, John. {\i Title}. 2020.\par}", true]));
+    z.ok("Document_complete", json!([1]));
+
+    assert!(z.text().contains("Doe, John. Title. 2020."), "body was {:?}", z.text());
+    let f = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(f[0], json!([cite, bib_id]));
+    assert_eq!(f[2], json!([1, 0]));
 }
