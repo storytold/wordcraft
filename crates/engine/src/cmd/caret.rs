@@ -705,8 +705,6 @@ fn select_text(s: &mut Session, v: &Value) -> CmdResult {
     let include_hidden = p::bool(v, "includeHidden").unwrap_or(false);
     let mut count = 0;
     let story = super::story_param(s, v);
-    // One projection buffer, reused across paragraphs.
-    let mut visible = String::new();
     for path in s.doc.para_paths(story) {
         let Some(p) = s.doc.para(story, &path) else { continue };
         if include_hidden {
@@ -725,14 +723,10 @@ fn select_text(s: &mut Session, v: &Value) -> CmdResult {
             }
             continue;
         }
+        // The same final visible projection `document.text` returns, including object
+        // text (field results, equation source, positional tabs).
         let style = p.props.style.as_deref();
-        visible.clear();
-        for (r, c) in p.run_ranges() {
-            if !r.is_empty() && (c.del.is_some() || s.doc.styles.resolve_char(style, c).hidden) {
-                continue;
-            }
-            visible.push_str(&p.text[r.clone()]);
-        }
+        let visible = p.final_visible_text(&s.doc.styles);
         for (vi, _) in visible.match_indices(needle) {
             count += 1;
             if count < n {
@@ -757,21 +751,26 @@ fn select_text(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 /// The raw (start, end) of the visible character whose projection covers byte `target`:
-/// the runs are walked again, skipping tracked-deleted and hidden ones. `target` must be a
-/// visible character boundary.
+/// the runs are walked again, skipping tracked-deleted and hidden ones and expanding inline
+/// objects the same way, so the offsets line up with that projection. `target` is a byte
+/// offset in it; a match's last byte may point inside a multi-byte character.
 fn visible_char_raw(p: &Paragraph, styles: &StyleSheet, style: Option<&str>, target: usize) -> Option<(usize, usize)> {
     let mut seen = 0;
+    let mut objects = p.objects.iter();
     for (r, c) in p.run_ranges() {
-        if c.del.is_some() || styles.resolve_char(style, c).hidden {
-            continue;
-        }
+        let hidden = c.del.is_some() || styles.resolve_char(style, c).hidden;
         for (i, ch) in p.text[r.clone()].char_indices() {
+            let o = r.start + i;
             let len = ch.len_utf8();
-            if target < seen + len {
-                let o = r.start + i;
+            // Objects are indexed over every raw marker, including hidden/deleted ones.
+            let projected = if ch == OBJ { objects.next().map_or("", |obj| obj.plain_text()) } else { &p.text[o..o + len] };
+            if hidden {
+                continue;
+            }
+            if target < seen + projected.len() {
                 return Some((o, o + len));
             }
-            seen += len;
+            seen += projected.len();
         }
     }
     None

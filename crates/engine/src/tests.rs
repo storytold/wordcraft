@@ -5466,6 +5466,30 @@ fn select_text_skips_hidden_occurrences() {
 }
 
 #[test]
+fn select_text_matches_inline_object_text_in_the_visible_projection() {
+    // `document.text` expands an inline object to its plain text (a field's result). The
+    // visible-projection search must find that text and map the match back to the raw object
+    // marker, whether the match is the object alone or spans text and object.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Page "}));
+    run(&mut s, "insert.field", json!({"instr": "PAGE", "result": "7"}));
+    assert_eq!(run(&mut s, "document.text", json!({}))["text"], "Page 7");
+    let r = run(&mut s, "select.text", json!({"text": "7"}));
+    assert_eq!(r["anchor"]["off"], json!(5), "{r}");
+    assert_eq!(r["focus"]["off"], json!(8), "{r}");
+    run(&mut s, "text.insert", json!({"text": "X"}));
+    assert_eq!(run(&mut s, "document.text", json!({}))["text"], "Page X");
+
+    run(&mut s, "document.setText", json!({"text": "Page "}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.field", json!({"instr": "PAGE", "result": "7"}));
+    assert_eq!(run(&mut s, "document.text", json!({}))["text"], "Page 7");
+    run(&mut s, "select.text", json!({"text": "Page 7"}));
+    run(&mut s, "text.insert", json!({"text": "Done"}));
+    assert_eq!(run(&mut s, "document.text", json!({}))["text"], "Done");
+}
+
+#[test]
 fn select_text_matches_a_match_straddling_hidden_characters() {
     // "ayya" with "yy" hidden reads "aa"; the projection match spans the hidden characters.
     let mut s = s();
