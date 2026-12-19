@@ -77,13 +77,18 @@ impl WordApp {
         if !ClipboardHandle::of(ctx).arrived() {
             return;
         }
-        if std::mem::take(&mut self.canvas.ignore_next_paste) {
+        if self.canvas.pending_paste_variant.is_none() && std::mem::take(&mut self.canvas.ignore_next_paste) {
             self.canvas.paste_wait_since = None;
             return;
         }
         // PLAN(canvas-w9): cv.A10 `CanvasState::focused(&self, &egui::Context) -> bool`
         if paste_target(self.canvas.focused(ctx), self.ui.backstage, self.modal_open()) {
-            let _ = self.run("edit.paste", json!({}));
+            if let Some(variant) = self.canvas.pending_paste_variant.take() {
+                let text = ClipboardHandle::of(ctx).read_text().ok().flatten().unwrap_or_default();
+                let _ = self.run(variant, json!({"text": text}));
+            } else {
+                let _ = self.run("edit.paste", json!({}));
+            }
         } else {
             log::debug!("pasted content ignored: the document is not the edit target");
         }

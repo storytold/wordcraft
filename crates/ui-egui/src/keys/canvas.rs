@@ -158,6 +158,9 @@ fn ignored_paste(app: &mut WordApp, ctx: &egui::Context, e: &EditorInput) -> boo
     if !matches!(e, EditorInput::Edit(EditCommand::Paste)) {
         return false;
     }
+    if app.canvas.pending_paste_variant.is_some() {
+        return false;
+    }
     if std::mem::take(&mut app.canvas.ignore_next_paste) {
         app.canvas.paste_wait_since = None;
         return true;
@@ -338,6 +341,10 @@ fn equation_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &E
             true
         }
         EditorInput::Edit(EditCommand::Paste) => {
+            if let Some(variant) = app.canvas.pending_paste_variant.take() {
+                let _ = app.run(variant, json!({"text": pass.pasted.as_deref().unwrap_or_default()}));
+                return true;
+            }
             // Prefer the paste event's text over the live clipboard, which an external tool may
             // have already restored (#10991).
             let text =
@@ -646,8 +653,14 @@ fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand, pasted
             }
         }
         EditCommand::Paste => {
-            let params = pasted.filter(|t| !t.is_empty()).map_or_else(|| json!({}), |t| json!({crate::system_clipboard::PASTE_EVENT_TEXT: t}));
-            let _ = app.run("edit.paste", params);
+            if let Some(variant) = app.canvas.pending_paste_variant.take() {
+                // An empty platform response records `""`, so the variant reports an empty
+                // clipboard instead of pasting a stale internal copy (#10255).
+                let _ = app.run(variant, json!({"text": pasted.unwrap_or_default()}));
+            } else {
+                let params = pasted.filter(|t| !t.is_empty()).map_or_else(|| json!({}), |t| json!({crate::system_clipboard::PASTE_EVENT_TEXT: t}));
+                let _ = app.run("edit.paste", params);
+            }
         }
         EditCommand::SelectAll => {
             let _ = app.run("select.all", json!({}));
