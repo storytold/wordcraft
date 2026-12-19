@@ -66,9 +66,13 @@ pub(super) fn typing_options(s: &mut Session, text: &str) -> bool {
         let joined = format!("{tail}{text}");
         cluster_starts(&joined).len().saturating_sub(cluster_starts(tail).len())
     };
+    if count == 0 || f.off >= para.text.len() {
+        return false;
+    }
+    let starts = cluster_starts(&para.text);
+    let first_after = starts.partition_point(|&start| start <= f.off);
     let mut end = f.off;
-    for _ in 0..count {
-        let next = next_cluster(&para.text, end);
+    for next in starts[first_after..].iter().copied().chain(std::iter::once(para.text.len())).take(count) {
         let Some(replaced) = para.text.get(end..next) else { break };
         if replaced.is_empty() || replaced.contains(OBJ) {
             break;
