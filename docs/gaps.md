@@ -6,6 +6,8 @@
 
 > **Selection toolbar update** · 2026-12-12 · A hover that would add or remove a page waits for a click before reflowing the document (#10591).
 
+> **Continuous view wrapping** · 2026-12-19 · Gap 4 narrowed. Web and Draft body text wraps around floating drawings (#11537).
+
 > **Pagination update** · 2026-12-17 · Gap 4 narrowed. A dropped initial now keeps following body paragraphs clear of the letter and its gap (#7934).
 
 > **Comments pane** · 2026-12-18 · Text in a read-only comment card can be copied. Margin balloons retain their existing selection behavior (#11351).
@@ -266,6 +268,8 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 > 2026-12-12 · The floating formatting toolbar stays within reach when a size change would open a new sheet beside the selection (#10591).
 
 > 2026-12-17 · [Drop caps](layout-parity.md) now wrap across a paragraph break in the body (#7934).
+
+> 2026-12-19 · Gap 4 narrowed. Web and Draft reserve wrap areas around body drawings without covering preceding text (#11537).
 
 > 2026-12-12 · Font rescans invalidate fallback searches that started against an older catalog (#8934).
 > 2026-12-11 · Gap 4 narrowed. Chart and SmartArt labels now share the body text fallback for missing check boxes (#8506).
