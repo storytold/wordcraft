@@ -4,6 +4,8 @@
 
 > **Syllable justification update** · 2026-12-15 · Gap 4 narrowed for justified Balinese, Javanese and Kawi text (#7869). The layout tests cover cluster positions. Visual comparison with native fonts remains open.
 
+> **Subpixel page text update** · 2026-12-19 · Newly requested page rasters await an exact settled pixel size before using LCD text (#9441).
+
 > **Selection toolbar update** · 2026-12-12 · A hover that would add or remove a page waits for a click before reflowing the document (#10591).
 
 > **Pagination update** · 2026-12-17 · Gap 4 narrowed. A dropped initial now keeps following body paragraphs clear of the letter and its gap (#7934).
@@ -258,6 +260,8 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 ## Revision history
 
 > 2026-12-19 · Insert Table keeps explicit caret font and size on new cells’ paragraph marks; regression covers typing and DOCX reopen (#11536).
+
+> 2026-12-19 · Newly rasterised pages use greyscale until the exact settled pixel size is known for subpixel text (#9441).
 
 > 2026-12-15 · Justification can wrap after a syllable and spread spare width across the line when spaces are scarce (#7869).
 
