@@ -166,10 +166,25 @@ pub(crate) fn anchored_text_boxes_before_delete(s: &Session) -> Option<std::coll
     Some(s.doc.shown_text_boxes())
 }
 
-/// Reconnect surviving anchors across newly removed followers. Existing hidden links
-/// and aliases of still-anchored boxes remain untouched.
+/// Promote surviving followers when a chain's head is removed, and reconnect surviving anchors
+/// across newly removed followers. Existing hidden links and aliases of still-anchored boxes
+/// remain untouched.
 pub(crate) fn repair_deleted_text_boxes(s: &mut Session, before: &std::collections::BTreeSet<u32>) {
     let after = s.doc.shown_text_boxes();
+    for chain in s.doc.text_box_chains() {
+        let Some(&head) = chain.first() else { continue };
+        if !before.contains(&head) || after.contains(&head) {
+            continue;
+        }
+        let Some(&succ) = chain.iter().skip(1).find(|id| after.contains(id)) else { continue };
+        let blocks = s.doc.parts.get_mut(&head).map(|p| std::mem::take(&mut p.blocks)).unwrap_or_default();
+        if let Some(p) = s.doc.parts.get_mut(&head) {
+            p.body.next = None;
+        }
+        if let Some(p) = s.doc.parts.get_mut(&succ) {
+            p.blocks = blocks;
+        }
+    }
     for id in before.intersection(&after) {
         let next = s.doc.parts.get(id).and_then(|p| p.body.next);
         if let Some(next) = next.filter(|n| before.contains(n) && !after.contains(n)) {
@@ -227,8 +242,10 @@ pub(crate) fn delete_selection_effect(s: &mut Session) -> Result<SelectionDelete
 /// Delete the selection (respecting track changes); returns the collapsed position. With a
 /// Drawing Canvas member picked (#2637) the selection is the whole canvas, which a command that
 /// replaces the selection (Insert › Table, Equation, Symbol, Field…) would take away: refused.
+/// A linked text box it removes leaves its chain (#11477); a cut, whose box may be pasted back
+/// linked, uses [`delete_selection_effect`].
 pub fn delete_selection(s: &mut Session) -> Result<Pos, CmdError> {
-    delete_selection_effect(s).map(|e| e.at)
+    text::delete_text_selection_effect(s).map(|e| e.at)
 }
 
 /// A revision record for the current author.

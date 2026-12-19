@@ -67,6 +67,58 @@ fn typed(keys: &str) -> Session {
     s
 }
 
+/// #11536: selecting a font and size before inserting a table applies to every new cell,
+/// including cells visited after pending caret formatting has been discarded and after reopening.
+#[test]
+fn new_table_cells_inherit_direct_caret_font_and_size() {
+    for existing_text in [false, true] {
+        let mut s = if existing_text { typed("Text") } else { s() };
+        if existing_text {
+            run(&mut s, "select.all", json!({}));
+        }
+        run(&mut s, "format.font", json!({"name": "DejaVu Serif", "eastAsia": "Noto Sans CJK JP"}));
+        run(&mut s, "format.size", json!({"size": 20}));
+        if existing_text {
+            run(&mut s, "caret.docEnd", json!({}));
+        }
+        run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+        let (table, _, _) = s.sel.focus.path.cell().unwrap();
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        for doc in [s.doc.clone(), reopened] {
+            let mut session = Session::new(doc);
+            for row in 0..2 {
+                for col in 0..2 {
+                    let mut path = table.clone();
+                    path.0.extend([row, col, 0]);
+                    let pos = Pos::new(StoryRef::Body, path, 0);
+                    run(&mut session, "caret.set", json!({"pos": pos}));
+                    typ(&mut session, "Ab");
+                    let p = session.doc.para_at(&pos).unwrap();
+                    assert_eq!(p.plain_text(), "Ab");
+                    let props = p.props_of_char(0);
+                    assert_eq!(props.font.as_deref(), Some("DejaVu Serif"));
+                    assert_eq!(props.font_cs.as_deref(), Some("DejaVu Serif"));
+                    assert_eq!(props.font_ea.as_deref(), Some("Noto Sans CJK JP"));
+                    assert_eq!(props.size, Some(20.0));
+                    assert_eq!(props.size_cs, Some(20.0));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn new_table_cells_leave_inherited_font_and_size_unset() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    let (path, _, _) = s.sel.focus.path.cell().unwrap();
+    let t = s.doc.table(StoryRef::Body, &path).unwrap();
+    for p in t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).filter_map(|b| b.as_para()) {
+        assert!(p.mark.font.is_none() && p.mark.font_cs.is_none() && p.mark.font_ea.is_none());
+        assert!(p.mark.size.is_none() && p.mark.size_cs.is_none());
+    }
+}
+
 #[test]
 fn sample_text_formulas_expand_on_enter() {
     for name in ["rand", "lorem"] {
@@ -5359,6 +5411,37 @@ fn enter_in_a_drop_cap_paragraph_makes_a_normal_paragraph() {
         assert_eq!(second.drop_cap_distance, None, "{position}");
         assert_eq!(second.drop_cap_font, None, "{position}");
     }
+}
+
+/// #6074, Word for Windows (build 16.0.20527): `a^b^c` + Space typed key by key, as the canvas
+/// sends each key to `equation.type` while an equation is edited, builds a^(b^c).
+#[test]
+fn stacked_scripts_typed_key_by_key_nest_to_the_right() {
+    use wordcraft_doc::InlineObject;
+    use wordcraft_doc::math::{MNode, ScriptKind, parse_linear};
+    let mut s = s();
+    run(&mut s, "insert.equation", json!({}));
+    for c in "a^b^c ".chars() {
+        run(&mut s, "equation.type", json!({"text": c.to_string()}));
+    }
+    let at = s.math.as_ref().expect("still editing the equation").at.clone();
+    let nodes = match s.doc.para_at(&at).and_then(|p| p.object_at(at.off)) {
+        Some(InlineObject::Equation { math, linear, .. }) => {
+            if math.nodes.is_empty() && !math.linear {
+                parse_linear(linear)
+            } else {
+                math.nodes.clone()
+            }
+        }
+        other => panic!("no equation at the caret: {other:?}"),
+    };
+    let [MNode::Script { kind: ScriptKind::Sup, base, sup, .. }] = &nodes[..] else { panic!("{nodes:#?}") };
+    assert!(matches!(base.as_slice(), [MNode::Run(r)] if r.text == "a"), "{nodes:#?}");
+    assert!(
+        matches!(sup.as_slice(), [MNode::Script { kind: ScriptKind::Sup, base, sup, .. }]
+            if matches!(base.as_slice(), [MNode::Run(r)] if r.text == "b") && matches!(sup.as_slice(), [MNode::Run(r)] if r.text == "c")),
+        "{nodes:#?}"
+    );
 }
 
 #[test]

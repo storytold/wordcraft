@@ -48,6 +48,8 @@ pub use model::{CellText, ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, Lin
 pub(crate) use paragraph::glue_objects;
 pub use paragraph::layout_para;
 #[cfg(test)]
+pub(crate) use paragraph::layout_para_in;
+#[cfg(test)]
 pub(crate) use paragraph::word_widths;
 pub use proof::{ProofRun, is_list_item, paragraph_issues, proof_runs, proof_text};
 
