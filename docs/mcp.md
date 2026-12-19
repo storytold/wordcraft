@@ -1,5 +1,7 @@
 # MCP server
 
+> **Update** · 2026-12-18 · Automation can selectively clear direct paragraph properties (#3581).
+
 > **Last updated:** 2026-12-12 · Command-line scripts document where a successful command reports a warning (#8927). Earlier: `insert_table` uses the normal table style when the imported document lacks GridTable1Light (#7669). Earlier: turning agents off in File › Options › Agents applies even while an agent sends input; with the flag, roots given to `mcp` are for headless work only and calls to the window work in its agent folders, as before. Earlier: `mcp` without the flag needs both roots also for the window, and goes to the window only when they are its agent folders (shared rule 18, RFC-0015 §6); two setups with the CLI alone: agents in the open window (File › Options › Agents › Let AI agents use this window, then `wordcraft-cli mcp`), or headless (`wordcraft-cli mcp --headless` with both roots). Earlier: command `format.set`/`para.set`/`styles.modify`/table-style `para` params refuse unknown field names, and a `null` keeps the current value (#8350). Earlier: agents in the open window (#8415); `--connect` is deprecated. Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: a `tools/call` with an extra top-level argument the tool's schema does not list still runs, while declared arguments are checked as before (#6972). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
 
 WordCraft speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so
@@ -406,3 +408,33 @@ the distance from the text). Missing fields are `none`, 0, no colour and 0, so a
 "right"?: pt}`: the alignment and indents as seen on the page, which each selected paragraph turns
 into its own start and end once `props` (a `bidi` in it, say) is applied. The Paragraph dialog sends
 only the fields that changed this way, as one command and so one undo step.
+
+### Clear direct paragraph properties
+
+Use `execute` with `para.clearDirect` and a list of the fields to unset.
+For example, `{"properties":["spaceBefore","pageBreakBefore"]}` removes those
+direct values from every selected paragraph, or the paragraph at the caret when
+there is no selection. The result inherits those values from the style again.
+Other overrides stay in place, and the change is one undo step. Missing and null
+fields still have the existing overlay meaning in `para.set`.
+
+The supported property names are:
+
+- Alignment and indents — `align`, `indentLeft`, `indentRight`, `indentFirst`,
+  `indentLeftChars`, `indentRightChars`, `indentFirstChars`, `mirrorIndents`,
+  `adjustRightIndent`.
+- Spacing — `spaceBefore`, `spaceAfter`, `spaceBeforeLines`, `spaceAfterLines`,
+  `spaceBeforeAuto`, `spaceAfterAuto`, `lineSpacing`, `contextualSpacing`.
+- Pagination and outline — `keepNext`, `keepLines`, `pageBreakBefore`, `widowControl`,
+  `outlineLevel`, `numbering`, `suppressHyphens`, `suppressLineNumbers`, `snapToGrid`.
+- Appearance and direction — `tabs`, `shading`, `borders`, `bidi`, `textDirection`,
+  `dropCap`, `dropCapMargin`, `dropCapDistance`, `dropCapFont`, `frame`,
+  `kinsoku`, `wordWrap`, `overflowPunct`, `topLinePunct`, `autoSpaceDE`,
+  `autoSpaceDN`, `textAlignment`.
+
+The list must contain 1–64 names. Unsupported names, including `style`, `listItem`,
+`numChange` and `fmtChange`, refuse the whole request.
+
+## Revision history
+
+- 2026-12-18 · Added the named-property clearing command and its supported fields (#3581).
