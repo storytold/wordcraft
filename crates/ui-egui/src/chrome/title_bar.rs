@@ -73,7 +73,7 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
         let span = if super::interface_direction().is_rtl() { l.min.x - t.min.x } else { t.max.x - l.max.x };
         // With the caption buttons on this row, shorten Discord before the document name
         // shrinks to its first letters. Reserve room in proportion to the title bar's text scale.
-        let title_room = if a.has_document() && super::search::in_strip(&a, ui) { 3.0 * Env::of(ui).tokens.size.bar.title } else { 0.0 };
+        let title_room = if a.has_document() && super::search::in_strip(&a) { 3.0 * Env::of(ui).tokens.size.bar.title } else { 0.0 };
         let room = span - TITLE_FIT_GAP - title_room;
         if a.chrome.title_fit.note(step, t.width(), room) {
             ui.ctx().request_repaint();
@@ -96,15 +96,14 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
 /// either side of the title's place.
 const TITLE_FIT_GAP: f32 = 16.0;
 
-/// AutoSave and the Quick Access Toolbar, at the start of the bar; returns the rect they took.
+/// The app icon, AutoSave and the Quick Access Toolbar. Their inner edge already includes the gaps between them.
 fn leading(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
-    if super::search::in_strip(app, ui) {
-        craft::ui::display::Picture::svg("", include_bytes!("../../../../assets/app-icon/wordcraft.svg")).show(ui);
-    }
+    let icon = super::search::in_strip(app)
+        .then(|| craft::ui::display::Picture::svg("", include_bytes!("../../../../assets/app-icon/wordcraft.svg")).show(ui).rect);
     let switch = autosave(app, ui);
     // Hidden (#1945): neither the buttons nor the … menu; the title centres as before.
     let toolbar = if app.ui.quick_access_toolbar { quick_access(app, ui) } else { None };
-    super::union([Some(switch), toolbar].into_iter().flatten())
+    super::union([icon, Some(switch), toolbar].into_iter().flatten())
 }
 
 /// The AutoSave switch: off and with the reason as its tooltip when AutoSave can't cover the document (#196,
@@ -284,7 +283,7 @@ fn trailing(app: &mut WordApp, ui: &mut Ui, step: usize) -> Option<egui::Rect> {
     let mut rects = Vec::new();
     // In the integrated frame the strip owns the trigger. The same palette serves the button
     // and the keyboard shortcut without occupying a second place in the title bar.
-    if !super::search::in_strip(app, ui) || app.chrome.search {
+    if !super::search::in_strip(app) || app.chrome.search {
         rects.push(super::search::show(app, ui, step >= 2));
     }
     if app.ui.show_discord {

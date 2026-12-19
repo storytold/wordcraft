@@ -85,10 +85,8 @@ pub(crate) fn is_open(app: &WordApp) -> bool {
 }
 
 /// Read mode has its own toolbar; in full screen the strip can be hidden.
-pub(crate) fn in_strip(app: &WordApp, ui: &Ui) -> bool {
-    use craft::ui::runtime::windows::WindowHost;
-    use craft::ui::shell::{Frame, ScreenMode};
-    !app.session.view.read_mode && app.screen_mode() == ScreenMode::Standard && matches!(WindowHost::of(ui.ctx()).frame(), Frame::Integrated(_))
+pub(crate) fn in_strip(app: &WordApp) -> bool {
+    app.chrome.integrated_frame && !app.session.view.read_mode && app.screen_mode() == craft::ui::shell::ScreenMode::Standard
 }
 
 /// Shows the search field, and its results while it is open, as the inspected region the keytips badge; returns the
@@ -101,7 +99,7 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, compact: bool) -> egui::Rect 
     let suggested: Vec<CommandRef> = crate::dialogs::SEARCH_SUGGESTIONS.iter().map(|id| CommandRef::new(*id)).collect();
     let mut open = app.chrome.search;
     let name = tl!("Search commands and help").to_string();
-    let strip = in_strip(app, ui);
+    let strip = in_strip(app);
     let commands: &WordApp = app;
     let ((rect, out, cache), _) = inspect::record(ui, crate::keytips::search_region(), |ui| {
         let mut rect = None;

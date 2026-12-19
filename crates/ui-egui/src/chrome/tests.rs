@@ -466,6 +466,41 @@ fn the_integrated_strip_keeps_search_reachable_at_minimum_width_with_large_contr
 }
 
 #[test]
+fn search_follows_a_live_frame_change_between_the_ribbon_and_title_bar() {
+    use craft::ui::runtime::windows::WindowHost;
+    use craft::ui::shell::Frame;
+    use craft::window::policy::{Decision, Desktop, DesktopKind};
+    let mut h = integrated_harness(new_app());
+    let host = WindowHost::of(&h.ctx);
+    let integrated = host.frame();
+    let desktop = Desktop { kind: DesktopKind::Other, ssd: None, gtk_theme: None, icon_theme: None };
+    let strip = search_on_strip(&h);
+    assert!(host.set_root_frame(Decision { frame: Frame::Native, overridden: None, desktop: desktop.clone() }));
+    crate::test_harness::frames(&mut h, 4);
+    assert!(h.query_by_label("Search (Alt+Q)").is_none(), "the ribbon must give up its trigger");
+    let field = h.get_by_label("Search commands and help").rect();
+    assert!(field.bottom() <= strip.top(), "the native frame leaves Search in the title bar: {field:?}");
+    assert!(host.set_root_frame(Decision { frame: integrated, overridden: None, desktop }));
+    crate::test_harness::frames(&mut h, 4);
+    search_on_strip(&h);
+    assert!(h.query_by_label("Search commands and help").is_none(), "no duplicate field");
+}
+
+#[test]
+fn the_title_bar_cannot_replay_the_strip_layout_in_focus_or_immersive_mode() {
+    use craft::ui::shell::ScreenMode;
+    let mut h = integrated_harness(new_app());
+    let app = h.state_mut();
+    let standard = app.title_bar_slot_version().expect("the settled bar is cached");
+    for mode in [ScreenMode::Focus, ScreenMode::Immersive] {
+        app.follow_screen_mode(mode);
+        assert_ne!(app.title_bar_slot_version(), Some(standard), "{mode:?}");
+    }
+    app.follow_screen_mode(ScreenMode::Standard);
+    assert_eq!(app.title_bar_slot_version(), Some(standard));
+}
+
+#[test]
 fn integrated_search_fits_between_tabs_and_actions_and_opens() {
     let mut h = integrated_harness(new_app());
     let search = search_on_strip(&h);
