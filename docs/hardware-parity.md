@@ -4,6 +4,8 @@
 
 > **Printing update:** 2026-12-11 · Desktop jobs request paper using the pagination of the printed text (#8443).
 
+> **Graphics diagnostics update:** 2026-12-19 · Desktop graphics startup records the selected adapter, driver, render target and requested presentation settings, with device-loss and sampled surface-recovery messages (#11252).
+
 Word is not a hardware-heavy app, but a few devices matter to its users: printers above all, then
 pens, microphones (Dictate) and speakers (Read Aloud), and displays.
 
@@ -22,6 +24,9 @@ pens, microphones (Dictate) and speakers (Read Aloud), and displays.
 | Scanners/cameras (Insert from device / Continuity Camera on Mac) | ✅ | ❌ | ❌ | ❌ | ❌ | 0% | 2–4 |
 
 Ink replay, eraser picking, lasso selection and arrow-candidate discovery reuse the paragraph prefixes they have already scanned (#3614). Page item order, stroke geometry and saved data retain their behavior. This narrows the stability work; ink import fidelity, native pen input and broader corpus qualification remain open.
+
+On desktop, `wordcraft.log` now records the selected adapter, graphics API, device type, driver name/version information and render target format when eframe has created the graphics device. The initial present mode and maximum frame latency are the requested values. Device loss and explicit device destruction are identified separately; surface reconfiguration and recreation requests report their cumulative counts at powers of two. Negotiated surface alpha mode, frame pacing and the Windows MPO investigation remain open (#11252).
+
 File > Print offers 2, 4, 6, 9 or 16 logical pages per physical sheet side and left/right-bound booklets (#641). Preview and print PDF share the sheet plan, selected pages, parity, copy padding and markup geometry. Custom-range changes reset the preview to the first sheet; Print Markup invalidates preview layout and textures. Native jobs omit link annotations as required by upstream #4734, while saved print PDFs keep their remapped links. Native printing submits copies to the spooler without multiplying them in the PDF. Ordinary PDF export remains single-page by default. Translations are reviewed separately in craft-i18n#38. Physical-printer qualification and driver-specific options remain unverified.
 
 ## Revision history
@@ -29,6 +34,7 @@ File > Print offers 2, 4, 6, 9 or 16 logical pages per physical sheet side and l
 | Date | Change | Summary |
 |---|---|---|
 | 2026-12-11 | trivial | Clarified where touchpad inertia works. Wayland supplies the end of a swipe. The X11 backend reports motion alone (#9185). |
+| 2026-12-19 | minor | Graphics diagnostics record the active adapter, driver, initial presentation settings and recovery events (#11252). |
 | 2026-12-11 | trivial | With Print Markup off, the first selected page determines the paper after tracked deletions have been hidden (#8443). |
 | 2026-12-04 | trivial | Windows: a document window maximizes (button, Win+Up, snap to the top) and goes full screen again (#8838, #8861); since v0.20.0 the window was sent back to its normal place after the system maximized it. Fixed in craft-libs#5339, repinned. |
 | 2026-11-09 | trivial | Touchpad and mouse-wheel scroll speed preferences (Slow, Normal, Fast): scales Wayland touchpad point input by default (4×) so swiping matches desktop speed, and scales mouse wheel line distance; File › Options › Advanced › Scrolling (#6146) |
