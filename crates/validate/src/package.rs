@@ -745,6 +745,7 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
     // not being the main document or not being an XML role target.
     let exclusion_sound = discovery_complete && !rels.iter().any(|rp| rp.incomplete);
     for rp in rels {
+        let mut has_chart_rel = false;
         for r in &rp.rels {
             if rp.name.eq_ignore_ascii_case("_rels/.rels")
                 && !r.external
@@ -762,6 +763,22 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
                 && let Some(t) = &r.target_abs
             {
                 role_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
+            }
+            if r.kind == CHART_REL_TYPE && r.target_abs.is_some() {
+                has_chart_rel = true;
+            }
+        }
+        // First-binding exact chart relationship targets are folded into `role_targets` so the
+        // single entry pass below resolves them without a per-target linear scan. Adding them here
+        // also preserves the former post-pass behaviour of keeping chart targets classified even
+        // when also referenced as an embedded altChunk zip.
+        if has_chart_rel {
+            for r in relationship_bindings(rp).values() {
+                if r.kind == CHART_REL_TYPE
+                    && let Some(t) = &r.target_abs
+                {
+                    role_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
+                }
             }
         }
     }
@@ -789,19 +806,6 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
             || role_targets.contains(&l)
         {
             set.insert(l);
-        }
-    }
-    for rp in rels {
-        for r in relationship_bindings(rp).values() {
-            if r.kind != CHART_REL_TYPE {
-                continue;
-            }
-            if let Some(target) = &r.target_abs {
-                let normalized = target.trim_start_matches('/');
-                if let Some(e) = entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(normalized)) {
-                    set.insert(e.name.to_ascii_lowercase());
-                }
-            }
         }
     }
     set
@@ -2299,4 +2303,89 @@ fn attr_plain(e: &BytesStart, name: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     include!("zip_name_tests.rs");
+
+    fn entry(name: &str, is_dir: bool, bytes: Option<Vec<u8>>) -> Entry {
+        Entry { name: name.to_string(), bytes, is_dir, decoded: None, decode_error: None, content_unavailable: false }
+    }
+
+    fn rel(id: &str, kind: &str, target_abs: Option<&str>) -> Rel {
+        Rel {
+            id: id.into(),
+            role: RelationKind::parse(kind),
+            kind: kind.to_string(),
+            target_abs: target_abs.map(str::to_string),
+            target_mode: None,
+            external: false,
+        }
+    }
+
+    #[test]
+    fn classified_xml_parts_chart_target_matching_parity() {
+        let entries = vec![
+            // Mixed-case target/entry match and duplicate non-dir names differing only in ASCII case.
+            entry("word/charts/Chart1.XML", false, None),
+            entry("word/charts/chart1.xml", false, None),
+            // Directory entry before a file entry of the same name: dir skipped, file matched.
+            entry("word/charts/dir_then_file.bin", true, None),
+            entry("word/charts/DIR_THEN_FILE.BIN", false, None),
+            // Directory-only entry must never be classified.
+            entry("word/charts/dir_only.bin", true, None),
+            // Multiple leading slashes stripped from target, not from entry name.
+            entry("word/charts/multi_slash.bin", false, None),
+            entry("/word/charts/leading_slash_entry.bin", false, None),
+            // Non-ASCII case must remain sensitive (eq_ignore_ascii_case / to_ascii_lowercase).
+            entry("word/charts/é.bin", false, None),
+            // Embedded altChunk zips: chart-targeted zip stays classified; untargeted zip stays excluded.
+            entry("word/charts/alt_chart.bin", false, Some(b"PK\x03\x04payload".to_vec())),
+            entry("word/afchunk_only.bin", false, Some(b"PK\x03\x04payload".to_vec())),
+            // First-binding duplicate rel IDs: winner is chart vs winner is non-chart.
+            entry("word/charts/dup_first_chart.bin", false, None),
+            entry("word/charts/dup_second_chart.bin", false, None),
+            // Non-exact chart relationship URI must not match via chart branch.
+            entry("word/charts/strict_chart.bin", false, None),
+        ];
+        let af_chunk_kind = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk";
+        let image_kind = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+        let strict_chart_kind = "http://purl.oclc.org/ooxml/officeDocument/relationships/chart";
+        let rels = vec![RelsPart {
+            name: "word/_rels/document.xml.rels".to_string(),
+            rels: vec![
+                rel("r1", CHART_REL_TYPE, Some("/WORD/CHARTS/chart1.xml")),
+                rel("r2", CHART_REL_TYPE, Some("/word/charts/dir_then_file.bin")),
+                rel("r3", CHART_REL_TYPE, Some("/word/charts/dir_only.bin")),
+                rel("r4", CHART_REL_TYPE, Some("//word/charts/multi_slash.bin")),
+                rel("r5", CHART_REL_TYPE, Some("/word/charts/leading_slash_entry.bin")),
+                rel("r6", CHART_REL_TYPE, Some("/word/charts/É.bin")),
+                rel("r7", CHART_REL_TYPE, Some("/word/charts/missing.bin")),
+                rel("r8", af_chunk_kind, Some("/word/charts/alt_chart.bin")),
+                rel("r9", CHART_REL_TYPE, Some("/word/charts/alt_chart.bin")),
+                rel("r10", af_chunk_kind, Some("/word/afchunk_only.bin")),
+                rel("rDup1", CHART_REL_TYPE, Some("/word/charts/dup_first_chart.bin")),
+                rel("rDup1", image_kind, Some("/word/charts/dup_first_chart.bin")),
+                rel("rDup2", image_kind, Some("/word/charts/dup_second_chart.bin")),
+                rel("rDup2", CHART_REL_TYPE, Some("/word/charts/dup_second_chart.bin")),
+                rel("rStrict", strict_chart_kind, Some("/word/charts/strict_chart.bin")),
+                rel("rNone", CHART_REL_TYPE, None),
+            ],
+            incomplete: false,
+            inventory_complete: true,
+        }];
+        let mut ct = ContentTypes::default();
+        ct.overrides.insert("word/charts/alt_chart.bin".to_string(), "application/xml".to_string());
+        ct.overrides.insert("word/afchunk_only.bin".to_string(), "application/xml".to_string());
+
+        let got = classified_xml_parts(&entries, &ct, &rels, true);
+        let expected: HashSet<String> = [
+            "[content_types].xml",
+            "word/charts/chart1.xml",
+            "word/charts/dir_then_file.bin",
+            "word/charts/multi_slash.bin",
+            "word/charts/alt_chart.bin",
+            "word/charts/dup_first_chart.bin",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(got, expected);
+    }
 }
