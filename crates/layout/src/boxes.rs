@@ -270,7 +270,11 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     // Where the last paragraph, whose mark is hidden, ended: the next one goes on from there.
     let mut joint: Option<Joint> = None;
     let outer_joined = ctx.joined;
+    // A linked text box's line start moved onto a copy taken up by the line before, to put back
+    // once the copy is laid out (`textbox::Chains::follow`).
+    let mut followed = None;
     for (i, b) in blocks.iter().enumerate() {
+        ctx.chains.put_back(followed.take());
         last_top = y;
         mark_top = None;
         let mut path = prefix.to_vec();
@@ -280,6 +284,8 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 // A paragraph after one whose mark is hidden goes on from that one's last line
                 // (Word, #3986; see `Joint`); one that shows nothing passes the place on.
                 let (mark_hidden, shows_nothing, taken) = Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table, cell_frame);
+                // A linked text box going on with the paragraph starts its line in the copy (#4400).
+                followed = ctx.chains.follow(p, taken.as_ref().map(|t| &t.para));
                 let p = taken.as_ref().map_or(p, |t| &t.para);
                 let label = ctx.next_label(p);
                 let listed = label.is_some();
@@ -470,6 +476,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
             }
         }
     }
+    ctx.chains.put_back(followed);
     y = y.max(legacy_header_reach(y, &legacy_reach));
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
@@ -671,11 +678,15 @@ pub(crate) const BOX_INSET_Y: f32 = 3.6;
 
 /// Keep what fits in a box `height` tall (items relative to its top): lines that don't fit are
 /// dropped (whole lines; a line that only partly fits too) and so is anything starting below.
-/// The first line always stays, so even a tiny box shows the start of its text.
+/// The first line always stays, so even a tiny box shows the start of its text. A paragraph's
+/// first line on the row it shares with the paragraph before, whose mark is hidden (#3986), stays
+/// with that row when its line stays: it is one line.
 pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
     let limit = height + 0.5;
     let mut out = Vec::with_capacity(items.len());
     let mut kept_line = false;
+    // Whether the last line looked at was kept.
+    let mut row_kept = false;
     for it in items {
         if let Some(r) = it.turned_bounds() {
             // Turned text (in a table cell) stays whole.
@@ -690,12 +701,14 @@ pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
                 let mut end = l0;
                 for k in l0..l1 {
                     let Some(l) = para.lines.get(k) else { break };
-                    if y + (l.top - first.top) + l.height > limit && kept_line {
+                    let shared = k == 0 && row_kept && para.shares_line();
+                    if y + (l.top - first.top) + l.height > limit && kept_line && !shared {
                         break;
                     }
                     end = k + 1;
                     kept_line = true;
                 }
+                row_kept = end == l1 && end > l0;
                 if end > l0 {
                     out.push(Placed::Lines { story, path, para, l0, l1: end, x, y, turn });
                 }

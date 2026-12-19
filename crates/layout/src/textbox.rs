@@ -55,6 +55,21 @@ impl Chains {
         self.split.filter(|(at, _)| *at == std::ptr::from_ref(p).addr()).map(|(_, byte)| byte)
     }
 
+    /// While `copy`, a copy of paragraph `p` laid out in its place (one going on from the line of
+    /// the paragraph before, whose mark is hidden), is laid out: its line starts where `p`'s
+    /// would ([`Chains::break_in`]). What to put back after it ([`Chains::put_back`]).
+    pub(crate) fn follow(&mut self, p: &wordcraft_doc::Paragraph, copy: Option<&wordcraft_doc::Paragraph>) -> Option<Option<(usize, usize)>> {
+        let (copy, byte) = (copy?, self.break_in(p)?);
+        Some(self.split.replace((std::ptr::from_ref(copy).addr(), byte)))
+    }
+
+    /// Put back the split [`Chains::follow`] replaced, if it did.
+    pub(crate) fn put_back(&mut self, followed: Option<Option<(usize, usize)>>) {
+        if let Some(split) = followed {
+            self.split = split;
+        }
+    }
+
     fn build(&mut self, doc: &wordcraft_doc::Document) {
         if self.built {
             return;
@@ -421,8 +436,9 @@ struct Cut {
 /// [`wordcraft_doc::MAX_LINKED_BOXES`]) keeps its exact width; past it, a box whose length isn't
 /// among those laid out takes the nearest narrower one laid out in its text direction, so its
 /// lines still fit across it (they stop short of its far edge), else the narrowest, whose lines
-/// are longer than the box; its text starts at that layout's line holding the cut, which can
-/// start before it. Only a huge story gets there.
+/// are longer than the box. That layout is taken only when a line of it starts at the cut;
+/// else the box goes on with the layout the box before took its text from, at that box's line
+/// length, so it never shows again what the box before showed. Only a huge story gets there.
 pub(crate) const MAX_FLOW_WORK: usize = 1_000_000;
 
 /// Bytes of story text that cost one unit of [`MAX_FLOW_WORK`]: about a line's worth.
@@ -515,10 +531,11 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
         let (w, h) = sizes.get(id).copied().unwrap_or((0.0, 0.0));
         let (len, across) = frame(&body, w, h);
         let key = flow_key(len, body.vert);
-        // Past the work cap the box takes the nearest layout in its direction: the widest line length
-        // that fits it, else the narrowest; its text then starts at the line of that layout
-        // holding the cut, which can start before it. The first box in a direction is laid out
-        // (one more layout for each of the few directions at most).
+        // Past the work cap the box takes the nearest layout in its direction (the widest line
+        // length that fits it, else the narrowest) when a line of it starts right at the cut;
+        // else the layout the box before took its text from, whose line does, at that box's
+        // length: a box never shows again what the box before showed. The first box in a
+        // direction is laid out (one more layout for each of the few directions at most).
         let near = || {
             layouts
                 .iter()
@@ -527,8 +544,12 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
                 .min_by_key(|(_, ((k, _), _))| (*k > key.0, k.abs_diff(key.0)))
                 .map(|(i, _)| i)
         };
+        let at_cut = |i: usize| match &cut {
+            Some(c) if !layouts.get(i).is_some_and(|(_, items)| starts_line(items, c)) => prev.unwrap_or(i),
+            _ => i,
+        };
         let same = prev.filter(|&i| layouts.get(i).is_some_and(|(k, _)| *k == key));
-        let kept = same.or_else(|| if work >= flow_work_cap() { near() } else { None });
+        let kept = same.or_else(|| if work >= flow_work_cap() { near().map(at_cut) } else { None });
         let at = match kept {
             Some(i) => i,
             None => {
@@ -545,17 +566,34 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
                 layouts.len() - 1
             }
         };
-        prev = Some(at);
-        let items = layouts.get(at).map(|(_, items)| items.clone()).unwrap_or_default();
-        let items = match &cut {
-            None => items,
-            Some(cut) => match cut_y(&items, cut) {
-                Some(top) => from_y(items, top),
-                None => {
-                    out.push(Vec::new());
-                    continue;
+        let before = prev.replace(at);
+        // A table the box before cut goes on with the column widths it had there, as in Word
+        // (#4400); what follows the table, at this box's length.
+        let table_rest = match (&cut, before) {
+            (Some(c), Some(b)) if b != at && c.path.0.len() > 1 => {
+                layouts.get(b).zip(layouts.get(at)).and_then(|((_, from), (_, own))| splice_table(from, own, c))
+            }
+            _ => None,
+        };
+        let items = match (table_rest, &cut) {
+            (Some(items), _) => {
+                // Kept as a layout of its own: the next box goes on from it.
+                work = work.saturating_add(flow_work(&items));
+                layouts.push((key, items.clone()));
+                prev = Some(layouts.len() - 1);
+                items
+            }
+            (None, None) => layouts.get(at).map(|(_, items)| items.clone()).unwrap_or_default(),
+            (None, Some(cut)) => {
+                let items = layouts.get(at).map(|(_, items)| items.clone()).unwrap_or_default();
+                match cut_y(&items, cut) {
+                    Some(top) => from_y(items, top),
+                    None => {
+                        out.push(Vec::new());
+                        continue;
+                    }
                 }
-            },
+            }
         };
         let (kept, next) = fit_flow(items, across);
         start = next.map(Some);
@@ -573,6 +611,17 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
 fn split_at(doc: &wordcraft_doc::Document, head: u32, cut: &Cut) -> Option<(usize, usize)> {
     let p = doc.para(StoryRef::Part(head), &cut.path)?;
     (cut.byte > 0).then(|| (std::ptr::from_ref(p).addr(), cut.byte))
+}
+
+/// Whether a line of `items` starts right at `cut`: a box going on from there with them shows
+/// nothing the box before showed.
+fn starts_line(items: &[Placed], cut: &Cut) -> bool {
+    items.iter().any(|it| match it {
+        Placed::Lines { path, para, l0, l1, .. } if *path == cut.path => {
+            para.lines.get(*l0..*l1).is_some_and(|ls| ls.iter().any(|l| l.start == cut.byte))
+        }
+        _ => false,
+    })
 }
 
 /// Where `cut` is in a layout: the top of the line holding its byte.
@@ -629,10 +678,15 @@ fn from_y(items: Vec<Placed>, top: f32) -> Vec<Placed> {
     out
 }
 
-/// What fits in `across` (see [`fit_box`]), and where the text left over starts.
+/// What fits in `across` (see [`fit_box`]), and where the text left over starts: the topmost
+/// line that doesn't fit. Lines from there down are left to the next box (which goes on from
+/// there, [`from_y`]) even where one fits: a shorter line in another table cell, say.
 fn fit_flow(items: Vec<Placed>, across: f32) -> (Vec<Placed>, Option<Cut>) {
     let limit = across + 0.5;
     let mut kept_line = false;
+    // Whether the last line looked at was kept: a paragraph's first line on the row it shares
+    // with it (#3986) stays with it, as `fit_box` keeps it.
+    let mut row_kept = false;
     let mut cut: Option<(f32, Cut)> = None;
     for it in &items {
         if it.turned_bounds().is_some() {
@@ -640,17 +694,108 @@ fn fit_flow(items: Vec<Placed>, across: f32) -> (Vec<Placed>, Option<Cut>) {
         }
         let Placed::Lines { path, para, l0, l1, y, .. } = it else { continue };
         let Some(first) = para.lines.get(*l0) else { continue };
+        let mut kept = *l0;
         for k in *l0..*l1 {
             let Some(l) = para.lines.get(k) else { break };
             let ly = y + l.top - first.top;
-            if ly + l.height > limit && kept_line {
+            let shared = k == 0 && row_kept && para.shares_line();
+            if ly + l.height > limit && kept_line && !shared {
                 if cut.as_ref().is_none_or(|(cy, _)| ly < *cy) {
                     cut = Some((ly, Cut { path: path.clone(), byte: l.start }));
                 }
                 break;
             }
             kept_line = true;
+            kept = k + 1;
+        }
+        row_kept = kept == *l1 && kept > *l0;
+    }
+    let kept = fit_box(items, across);
+    match cut {
+        Some((top, cut)) => (lines_above(kept, top), Some(cut)),
+        None => (kept, None),
+    }
+}
+
+/// `items` with the lines from `top` down left out (the next box shows them, [`from_y`]).
+fn lines_above(items: Vec<Placed>, top: f32) -> Vec<Placed> {
+    let lim = top - 0.5;
+    items
+        .into_iter()
+        .filter_map(|it| match it {
+            // Turned lines (a table cell's) are kept or left whole, as `fit_box` and `from_y` do.
+            Placed::Lines { story, path, para, l0, l1, x, y, turn } if turn == TextDirection::Horizontal => {
+                let first = para.lines.get(l0)?;
+                let end = (l0..l1).find(|k| para.lines.get(*k).is_none_or(|l| y + l.top - first.top >= lim)).unwrap_or(l1);
+                (end > l0).then_some(Placed::Lines { story, path, para, l0, l1: end, x, y, turn })
+            }
+            it => Some(it),
+        })
+        .collect()
+}
+
+/// Where item `it` starts, down its frame.
+fn top_of(it: &Placed) -> f32 {
+    if let Some(r) = it.turned_bounds() {
+        return r.y;
+    }
+    match it {
+        Placed::Lines { y, .. } => *y,
+        Placed::Rule { y0, y1, .. } => y0.min(*y1),
+        Placed::Fill { rect, .. }
+        | Placed::Image { rect, .. }
+        | Placed::Shape { rect, .. }
+        | Placed::Graphic { rect, .. }
+        | Placed::Clip { rect, .. }
+        | Placed::Cell { rect, .. }
+        | Placed::Object { rect, .. } => rect.y,
+    }
+}
+
+/// The bottom of top-level table `block` in a layout: of its cells, and its lines.
+fn table_bottom(items: &[Placed], block: u32) -> Option<f32> {
+    let mut bottom: Option<f32> = None;
+    for it in items {
+        let b = match it {
+            Placed::Cell { table, rect, .. } if table.0.first() == Some(&block) => rect.bottom(),
+            Placed::Lines { path, para, l0, l1, y, .. } if path.0.first() == Some(&block) => {
+                let (Some(first), Some(last)) = (para.lines.get(*l0), l1.checked_sub(1).and_then(|k| para.lines.get(k))) else { continue };
+                y + last.top + last.height - first.top
+            }
+            _ => continue,
+        };
+        if b.is_finite() {
+            bottom = Some(bottom.map_or(b, |m| m.max(b)));
         }
     }
-    (fit_box(items, across), cut.map(|(_, c)| c))
+    bottom
+}
+
+/// A box going on inside a table the box before cut (`cut` in a cell): the rest of the table
+/// from `from`, the layout that box took its text from, with the column widths it had there (Word
+/// keeps them in the next box, whatever its width, a table sized to the box too), then what
+/// follows the table from `own`, the layout at this box's length. Items from the cut down, at 0.
+fn splice_table(from: &[Placed], own: &[Placed], cut: &Cut) -> Option<Vec<Placed>> {
+    let block = *cut.path.0.first()?;
+    let top = cut_y(from, cut)?;
+    let (end, own_end) = (table_bottom(from, block)?, table_bottom(own, block)?);
+    let rest = (end - top).max(0.0);
+    // The table's rest: its lines above its bottom, its borders down to it.
+    let mut items: Vec<Placed> = lines_above(from_y(from.to_vec(), top), rest)
+        .into_iter()
+        .filter(|it| match it {
+            Placed::Rule { .. } => top_of(it) <= rest + 0.5,
+            Placed::Lines { .. } => true,
+            _ => top_of(it) < rest - 0.5,
+        })
+        .collect();
+    // What follows, without the table's own borders and cells at this box's length.
+    for mut it in from_y(own.to_vec(), own_end) {
+        let t = top_of(&it);
+        if t > 0.5 || (t >= -0.5 && !matches!(it, Placed::Rule { .. } | Placed::Cell { .. })) {
+            it.translate(0.0, rest);
+            items.push(it);
+        }
+    }
+    Some(items)
 }
