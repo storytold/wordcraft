@@ -1083,6 +1083,40 @@ fn queued_save_as_stays_with_its_requesting_window() {
     assert_eq!(a.file_panel_owner(), None);
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[test]
+fn documents_pane_picker_and_close_stay_with_the_requesting_window() {
+    use crate::panes::{self, Pane};
+    use craft::ui::patterns::dock::PaneRequest;
+
+    let (mut rig, app, files, second) = blank_beside_a_document();
+    let mut a = app.with_window_file_panels();
+    let first = a.windows.root_key();
+    let document = docx_on_disk("documents-pane", "A document in the shared folder");
+    let picked = document.parent().unwrap().to_path_buf();
+    let pane_open = |a: &WordApp| panes::open(a).contains(&Pane::Documents);
+
+    for (owner, other, other_was_open) in [(first, second, false), (second, first, true)] {
+        assert!(a.enter_window(owner));
+        assert!(!pane_open(&a));
+        a.pick_documents_folder();
+        assert!(a.enter_window(other));
+        assert_eq!(a.file_panel_owner(), Some(owner));
+        a.submit_file_panel(owner);
+        assert!(files.answer(Picked::Paths(vec![picked.clone()])).is_some());
+        rig.frames(&mut a, 2);
+        assert!(a.enter_window(other));
+        assert_eq!(pane_open(&a), other_was_open);
+        assert!(a.enter_window(owner));
+        assert!(pane_open(&a));
+    }
+
+    panes::apply(&mut a, PaneRequest::Close(Pane::Documents), false);
+    assert!(!pane_open(&a));
+    assert!(a.enter_window(first));
+    assert!(pane_open(&a));
+}
+
 #[test]
 fn queued_insert_picture_answers_only_the_requesting_document() {
     let (mut rig, app, files, second) = blank_beside_a_document();

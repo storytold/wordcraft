@@ -117,6 +117,8 @@ fn close(app: &mut WordApp, pane: Pane) {
             let _ = app.run(id, json!({"value": false}));
         }
         None if pane == Pane::Proofing => app.spelling_review = None,
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        None if pane == Pane::Documents => app.documents_pane_open = false,
         None => app.restrict.open = false,
     }
 }

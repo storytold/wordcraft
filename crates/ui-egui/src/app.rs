@@ -90,6 +90,7 @@ impl WordApp {
             options_state,
             print,
             shape_variation,
+            documents_pane_open,
             equation_symbol_set,
             md_source_visit,
             more_colors,
@@ -150,6 +151,8 @@ impl WordApp {
             read_from: None,
             saves_in_flight: Vec::new(),
             file_panel_queue: None,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            folder_documents: Default::default(),
             fallback_chooser: false,
             font_generation: wordcraft_fonts::FontDb::global().generation(),
             #[cfg(test)]
@@ -197,6 +200,7 @@ impl WordApp {
             options_state,
             print,
             shape_variation,
+            documents_pane_open,
             equation_symbol_set,
             md_source_visit,
             more_colors,
