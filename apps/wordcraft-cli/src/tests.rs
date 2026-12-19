@@ -577,6 +577,12 @@ fn run_save_refuses_radio_groups_in_a_word_file_unless_flattened() {
     assert!(e.text.contains("--flatten-radio-controls") && !e.text.contains("WriteOptions"), "{e}");
     assert!(!docx.exists() && !odt.exists(), "a refusal writes nothing");
 
+    // RTF cannot keep them either (#11444): refused before the ODT ahead of it is written.
+    let rtf = dir.join("out.rtf");
+    let e = run(&args(&["run", "--file", &input_path, "--save", &odt_path, "--save", &rtf.to_string_lossy()])).unwrap_err();
+    assert!(e.text.contains(".rtf file cannot keep editable radio groups"), "{e}");
+    assert!(!rtf.exists() && !odt.exists(), "a refusal writes nothing");
+
     run(&args(&["run", "--file", &input_path, "--flatten-radio-controls", "--save", &odt_path, "--save", &docx_path])).unwrap();
     assert!(docx.is_file() && odt.is_file());
 }

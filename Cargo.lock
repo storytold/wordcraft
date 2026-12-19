@@ -9102,6 +9102,7 @@ dependencies = [
  "craft-html",
  "craft-testkit",
  "craft-ui-test-kit",
+ "craft-xml",
  "craft-zip",
  "eframe",
  "egui",
