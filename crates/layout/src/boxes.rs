@@ -676,17 +676,54 @@ pub(crate) const BOX_INSET_X: f32 = 7.2;
 #[cfg(test)]
 pub(crate) const BOX_INSET_Y: f32 = 3.6;
 
+/// Which lines of a box's text stay in it, looked at in order ([`fit_box`]; where a linked box
+/// stops, `textbox::fit_flow`): those that fit, and the box's first row whatever its height.
+pub(crate) struct LineFit {
+    limit: f32,
+    /// The top of the first line kept. Lines on its row stay with it even when they don't fit (a
+    /// taller cell's beside it, say): even a tiny box shows the start of its text, the whole of
+    /// its first row, as in Word (measured: a box a line too short for a row's 28 pt cell shows
+    /// that cell's first line and the 10 pt one beside it).
+    first_row: Option<f32>,
+    /// Whether the last run of lines looked at was kept whole.
+    row_kept: bool,
+}
+
+impl LineFit {
+    pub(crate) fn new(height: f32) -> Self {
+        LineFit { limit: height + 0.5, first_row: None, row_kept: false }
+    }
+
+    /// Where lines `l0..l1` of `para`, placed at `y`, stop staying: the first that doesn't (`l1`
+    /// when all do). A paragraph's first line on the row it shares with the paragraph before,
+    /// whose mark is hidden (#3986), stays with that row when its line stays: it is one line.
+    pub(crate) fn fit(&mut self, para: &ParaLayout, (l0, l1): (usize, usize), y: f32) -> usize {
+        let Some(first) = para.lines.get(l0) else { return l0 };
+        let mut end = l0;
+        for k in l0..l1 {
+            let Some(l) = para.lines.get(k) else { break };
+            let ly = y + (l.top - first.top);
+            let first_row = self.first_row.is_none_or(|t| ly <= t + 0.5);
+            let shared = k == 0 && self.row_kept && para.shares_line();
+            if ly + l.height > self.limit && !first_row && !shared {
+                break;
+            }
+            self.first_row.get_or_insert(ly);
+            end = k + 1;
+        }
+        self.row_kept = end == l1 && end > l0;
+        end
+    }
+}
+
 /// Keep what fits in a box `height` tall (items relative to its top): lines that don't fit are
 /// dropped (whole lines; a line that only partly fits too) and so is anything starting below.
-/// The first line always stays, so even a tiny box shows the start of its text. A paragraph's
-/// first line on the row it shares with the paragraph before, whose mark is hidden (#3986), stays
-/// with that row when its line stays: it is one line.
+/// The first row of lines always stays, so even a tiny box shows the start of its text
+/// ([`LineFit`]).
 pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
     let limit = height + 0.5;
     let mut out = Vec::with_capacity(items.len());
-    let mut kept_line = false;
-    // Whether the last line looked at was kept.
-    let mut row_kept = false;
+    let mut fit = LineFit::new(height);
     for it in items {
         if let Some(r) = it.turned_bounds() {
             // Turned text (in a table cell) stays whole.
@@ -697,18 +734,7 @@ pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
         }
         match it {
             Placed::Lines { story, path, para, l0, l1, x, y, turn } => {
-                let Some(first) = para.lines.get(l0) else { continue };
-                let mut end = l0;
-                for k in l0..l1 {
-                    let Some(l) = para.lines.get(k) else { break };
-                    let shared = k == 0 && row_kept && para.shares_line();
-                    if y + (l.top - first.top) + l.height > limit && kept_line && !shared {
-                        break;
-                    }
-                    end = k + 1;
-                    kept_line = true;
-                }
-                row_kept = end == l1 && end > l0;
+                let end = fit.fit(&para, (l0, l1), y);
                 if end > l0 {
                     out.push(Placed::Lines { story, path, para, l0, l1: end, x, y, turn });
                 }

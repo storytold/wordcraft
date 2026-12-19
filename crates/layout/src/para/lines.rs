@@ -1068,8 +1068,13 @@ impl Scan {
 
     /// Put the cluster at `j` on the line. True when the line ends here.
     fn step(&mut self, bk: &mut Breaker, pl: &mut ParaLayout) -> bool {
-        // A line must start here ([`ParaEnv::break_at`]): the one before ends, as if it wrapped.
+        // A line must start here ([`ParaEnv::break_at`]): the one before ends, as if it wrapped,
+        // and so does its row. The line from here starts a row of its own, as the next box's text
+        // starts at its top. Were it to go on beside a floating object, on the row of the line
+        // before, the next box (which shows the rows from the one its first line is on) would
+        // show that line again.
         if bk.break_at == Some(self.j) && self.j > self.c0 {
+            bk.row_rest.clear();
             self.end = LineEnd::Wrap;
             return true;
         }

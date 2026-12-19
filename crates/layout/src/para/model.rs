@@ -435,6 +435,7 @@ pub struct ParaEnv<'a> {
     pub joined: bool,
     /// A byte of the paragraph a line must start at, whatever fits before it: where a linked
     /// text box goes on with a paragraph the box before it cut (#4400). The line from there is
-    /// laid out as any line after the first: no list label, at the left indent.
+    /// laid out as any line after the first: no list label, at the left indent, on a row of its
+    /// own (not beside a floating object on the row of the line before).
     pub break_at: Option<usize>,
 }
