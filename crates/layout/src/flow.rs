@@ -270,8 +270,9 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
         // paragraph with a hidden mark is laid out as nothing at all (#3982).
         let closes_section = p.section.is_some() && (ctx.opts.show_hidden || !ctx.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark).hidden);
         let mut y_left = y;
+        let below_content = !pb.at_top();
         if closes_section
-            && !pb.at_top()
+            && below_content
             && let Some(above) = prev.as_mut()
             && drops_space_after(above, &ctx.doc.styles.resolve_para(&p.props), ctx.has_label(p))
         {
@@ -288,8 +289,16 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
             // space after above it (`y_left`) drops only as it would before the mark itself.
             // (Only a section's visible closing mark: a hidden empty paragraph is no paragraph at all.)
             let (style, labelled) = (ctx.doc.styles.resolve_para(&p.props).style, ctx.has_label(p));
+            // Under a table (no paragraph above) it is the paragraph above all the same, with no
+            // space after left above it (#11436).
             let prev = if closes_section {
-                prev.map(|(above, ctxl, after, after_auto, listed)| (style.clone(), ctxl && above == style, after, after_auto && listed, labelled))
+                match prev {
+                    Some((above, ctxl, after, after_auto, listed)) => {
+                        Some((style.clone(), ctxl && above == style, after, after_auto && listed, labelled))
+                    }
+                    None if below_content => Some((style, false, 0.0, false, labelled)),
+                    None => None,
+                }
             } else {
                 prev
             };

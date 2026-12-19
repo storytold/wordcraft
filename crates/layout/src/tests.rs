@@ -719,6 +719,64 @@ fn an_empty_list_mark_under_plain_text_is_the_item_above_the_next_one() {
     assert!((top(3) - top(1) - line).abs() < 0.01, "the item right below the text: {} vs one line {line}", top(3) - top(1));
 }
 
+/// An empty mark closing a continuous section right under a table is still the paragraph above
+/// the next one (#11436): a same-style contextual paragraph drops its space before there, one under
+/// a mark of another style keeps it, and an empty list-item mark ends the next item's automatic
+/// space before, as they do under a mark with text above it.
+#[test]
+fn an_empty_closing_mark_under_a_table_is_the_paragraph_above() {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let top = |mark: Option<ParaProps>, below: ParaProps, list: bool| {
+        let mut d = Document::new();
+        for id in ["SpacingA", "SpacingB"] {
+            Arc::make_mut(&mut d.styles).upsert(wordcraft_doc::Style { id: id.into(), name: id.into(), ..Default::default() });
+        }
+        let list_id = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+        let numbered = |mut p: ParaProps| {
+            if list {
+                p.numbering = Some(wordcraft_doc::props::NumRef { num: list_id, level: 0 });
+            }
+            p
+        };
+        let para = |text: &str, props: ParaProps| {
+            let mut p = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            p.props = props;
+            p
+        };
+        let mut table = Table::new(1, 1, 468.0);
+        table.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(para("Cell", ParaProps::default()))];
+        let mut body = vec![Arc::new(Block::Table(table))];
+        if let Some(props) = mark {
+            let mut m = para("", numbered(props));
+            m.section = Some(Box::new(SectionProps::default()));
+            body.push(wordcraft_doc::para_block(m));
+        }
+        body.push(wordcraft_doc::para_block(para("Below", numbered(below))));
+        let last = body.len() - 1;
+        d.body = body;
+        d.last_section.start = SectionStart::Continuous;
+        let l = lay(&d);
+        l.caret(&Pos::body(last, 0)).unwrap().top
+    };
+    let style = |id: &str, contextual: bool| ParaProps {
+        style: Some(id.into()),
+        space_before: Some(12.0),
+        space_after: Some(0.0),
+        contextual_spacing: Some(contextual),
+        ..Default::default()
+    };
+    // With no mark at all the paragraph keeps its 12 pt under the table.
+    let bare = top(None, style("SpacingA", true), false);
+    let same = top(Some(style("SpacingA", true)), style("SpacingA", true), false);
+    assert!(same < bare - 11.99, "same style under the mark: {same} not above {bare} by the space before");
+    let other = top(Some(style("SpacingB", true)), style("SpacingA", true), false);
+    assert!((other - bare).abs() < 0.01, "another style's mark keeps the space before: {other} vs {bare}");
+    let auto = ParaProps { space_before_auto: Some(true), space_after_auto: Some(true), ..Default::default() };
+    let item_bare = top(None, auto.clone(), true);
+    let item = top(Some(auto.clone()), auto, true);
+    assert!(item < item_bare - 0.01, "an item under an empty list mark drops its automatic space before: {item} vs {item_bare}");
+}
+
 /// A framed empty mark of another style closing a continuous section is still the paragraph
 /// above: the same-style paragraph after it keeps its contextual space before (docxide-pdf
 /// `continuous-context-frame1-same0-ctx1`, 12 pt kept in Word). Guards the framed path too: a mark
