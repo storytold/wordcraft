@@ -7,6 +7,8 @@ pub(super) struct SegKey {
     pub(super) small: bool,
     /// Formatted with the complex-script properties (Persian, Arabic, Hebrew…).
     pub(super) complex: bool,
+    /// This segment uses the missing Arabic font line metrics when available.
+    pub(super) arabic: bool,
     /// Odd bidi level: shaped right to left.
     pub(super) rtl: bool,
     /// Fallback face keeps a Times New Roman twin's line height because Times New Roman covers the character.
@@ -18,6 +20,7 @@ impl SegKey {
         self.face.map(|f| f.id()) == o.face.map(|f| f.id())
             && self.small == o.small
             && self.complex == o.complex
+            && self.arabic == o.arabic
             && self.rtl == o.rtl
             && self.twin_height == o.twin_height
     }
