@@ -3211,6 +3211,32 @@ fn lists_get_labels_and_indent() {
 }
 
 #[test]
+fn parenthesized_upper_and_dotted_lower_letters_share_hanging_alignment() {
+    crate::test_fonts();
+    for (kind, expected) in
+        [(wordcraft_doc::ListKind::UpperLetterParen, ["A)", "B)", "C)"]), (wordcraft_doc::ListKind::LowerLetterDot, ["a.", "b.", "c."])]
+    {
+        let mut d = Document::from_text("one\ntwo\nthree");
+        let id = Arc::make_mut(&mut d.numbering).add_list(kind);
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(2, 5), &|p| p.numbering = Some(wordcraft_doc::props::NumRef { num: id, level: 0 })).unwrap();
+        let l = lay(&d);
+        assert_eq!(labels(&l), expected);
+        let starts: Vec<_> = (0..3).map(|i| l.caret(&Pos::body(i, 0)).unwrap().x).collect();
+        assert!(starts.iter().all(|x| (*x - 108.0).abs() < 0.5), "{kind:?}: {starts:?}");
+        let label_x: Vec<_> = l.pages[0]
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Lines { para, .. } => para.label.as_ref().map(|label| label.x),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(label_x.len(), 3);
+        assert!(label_x.iter().all(|x| (*x - label_x[0]).abs() < 0.5), "{kind:?}: {label_x:?}");
+    }
+}
+
+#[test]
 fn a_none_format_label_shows_its_text_and_tabs_to_the_indent() {
     crate::test_fonts();
     // #4985: Word draws a "none" level's literal text ("RESPONSE:"), and an empty one still tabs

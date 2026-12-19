@@ -2606,6 +2606,12 @@ fn the_numbering_menu_offers_a_dot_b_dot_c_dot() {
     for want in ["1. 2. 3.", "a) b) c)", "a. b. c.", "i. ii. iii."] {
         assert!(h.query(item(want)).is_some(), "the menu lists {want}");
     }
+    assert!(h.query(item("A) B) C)")).is_some());
+    h.get(item("A) B) C)")).click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(label(&mut h).as_deref(), Some("A)"));
+    h.query_all(By::new().role(egui::accesskit::Role::Button).label("Numbering options")).last().expect("the Numbering arrow").click();
+    crate::test_harness::frames(&mut h, 3);
     h.get(item("a. b. c.")).click();
     crate::test_harness::frames(&mut h, 3);
     assert_eq!(label(&mut h).as_deref(), Some("a."));
