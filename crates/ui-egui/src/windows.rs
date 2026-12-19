@@ -165,6 +165,12 @@ impl Windows {
         self.list.active().map(WindowId::get)
     }
 
+    /// The overlay layer the drawn window is itself, when it has one (every window but the root's
+    /// own viewport). It takes keys as a focus scope, yet it is the window, not something over it.
+    pub(crate) fn shown_layer(&self) -> egui::Id {
+        window_container_id(self.shown)
+    }
+
     /// The key of the window drawn now: `main` for the root entry, else one of its own, so two
     /// windows never share a placement or shell key.
     pub(crate) fn window_key(&self) -> WindowKey {
@@ -239,6 +245,19 @@ impl WordApp {
         if windowless_root(ctx) { own.or_else(|| self.windows.viewports(ctx).first().copied()) } else { own }.unwrap_or(ViewportId::ROOT)
     }
 
+    /// Whether the document page has the keyboard in the window drawn in `viewport`, as that window's last pass ended. The
+    /// page is a text editor to the framework (`WindowHost::typing` is true on it), but not a text field: a menu uses this
+    /// to tell the two apart, since egui's focus is per viewport and a menu runs in the root one.
+    pub fn page_has_keys(&self, viewport: ViewportId) -> bool {
+        let Some(ctx) = self.ctx.as_ref().filter(|_| self.windows.native) else { return self.canvas.page_has_keys };
+        let Some(id) = self.windows.list.ids().find(|id| self.windows.viewport_of(ctx, *id) == Some(viewport)) else { return false };
+        if id == self.windows.shown {
+            self.canvas.page_has_keys
+        } else {
+            self.windows.list.get(id).and_then(|w| w.ui.as_ref()).is_some_and(|ui| ui.canvas.page_has_keys)
+        }
+    }
+
     /// The viewport of the window with key `key` (the number `ui.inspect` windows gives: `current`, `others[].id`): `None` when there is no such window or its OS window isn't open yet.
     pub fn window_viewport(&self, key: u64) -> Option<ViewportId> {
         let ctx = self.ctx.as_ref().filter(|ctx| self.windows.native && WindowHost::of(ctx).opens_windows())?;
@@ -275,8 +294,13 @@ impl WordApp {
         self.windows.get(key).is_some_and(|w| w.doc == document)
     }
 
-    pub(crate) fn window_dialog_host_mut(&mut self, key: u64) -> Option<&mut craft::ui::dialog::DialogHost> {
+    /// Dialogs and picker fallback UI for the window that requested the action.
+    pub fn window_dialog_host_mut(&mut self, key: u64) -> Option<&mut craft::ui::dialog::DialogHost> {
         if key == self.windows.shown() { Some(&mut self.dialog_host) } else { self.windows.get_mut(key)?.ui.as_mut().map(|ui| &mut ui.dialog_host) }
+    }
+
+    pub(crate) fn window_file_dialog_mut(&mut self, key: u64) -> Option<&mut crate::file_dialogs::PendingDialog> {
+        if key == self.windows.shown() { self.file_dialog.as_mut() } else { self.windows.get_mut(key)?.ui.as_mut()?.file_dialog.as_mut() }
     }
 
     /// Put the drawn window's state away and draw window `key`, with its document active. False
@@ -342,7 +366,11 @@ impl WordApp {
             return;
         }
         let view = self.session.copy_view();
+        // The copy has the caret of this window, which has published it: the new window doesn't
+        // offer it to the primary selection again.
+        let shared = self.shared_selection.clone();
         self.open_window(self.shown_document, Some(view));
+        self.shared_selection = shared;
     }
 
     /// The window that comes forward when the drawn window closes and other windows show its
@@ -360,7 +388,12 @@ impl WordApp {
     /// Whether command `id` (File › Close) closes the drawn window alone, asking nothing: other
     /// windows show its document. Quitting closes documents, not windows.
     pub(crate) fn closes_only_its_window(&self, id: &str, params: &Value) -> bool {
-        id == "file.close" && params.get("quit").and_then(Value::as_bool) != Some(true) && self.other_window_on_document().is_some()
+        (id == "file.close"
+            || (id == "ui.backstage"
+                && params.get("page").and_then(Value::as_str) == Some("close")
+                && params.get("value").and_then(Value::as_bool) != Some(false)))
+            && params.get("quit").and_then(Value::as_bool) != Some(true)
+            && self.other_window_on_document().is_some()
     }
 
     /// Close the drawn window alone: other windows show its document, which stays open as it is.
@@ -551,16 +584,17 @@ impl WordApp {
     }
 
     /// Cascade from the last window with reported outer bounds and a usable client size.
-    /// The outer rect anchors the cascade and the builder sizes the client area.
+    /// The whole frame must fit on the monitor, but the builder sizes the client area.
     fn cascade_from(&self, ui: &egui::Ui, new: WindowId, step: f32) -> Option<egui::Rect> {
         let host = WindowHost::of(ui.ctx());
         let (outer, inner_size) = self.windows.list.recent().filter(|&id| id != new).find_map(|id| {
             let facts = host.facts(self.windows.viewport_of(ui.ctx(), id)?)?;
-            let outer = facts.outer.filter(|rect| rect.is_finite() && rect.is_positive())?;
+            let outer = facts.outer.filter(|rect| rect.is_finite() && rect.is_positive() && rect.size().is_finite())?;
             let inner_size = facts.inner.size();
             (facts.inner.is_positive() && inner_size.is_finite()).then_some((outer, inner_size))
         })?;
-        Some(DocumentWindow::cascaded(ui, outer, inner_size, step))
+        let placement = DocumentWindow::cascaded(ui, outer, outer.size().max(inner_size), step);
+        Some(egui::Rect::from_min_size(placement.min, inner_size))
     }
 
     /// Draw every window (see the module documentation): the root entry in the root viewport,

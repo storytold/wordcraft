@@ -4,6 +4,8 @@
 //! page's items, the revision authors, the sections, a table's rows) counts the elements it
 //! looks at, so a caller that walks it once per item again shows up as a quadratic count. Outside
 //! tests the count is nothing.
+//! Page-item inspections in object lookups instead use the document counter, which engine
+//! tests can read. The same inspection is counted only once.
 
 #[cfg(test)]
 thread_local! {
