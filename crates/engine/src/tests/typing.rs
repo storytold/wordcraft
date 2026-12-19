@@ -2522,6 +2522,36 @@ fn alt_numpad_codes_map_like_word_on_windows() {
 }
 
 #[test]
+fn alt_numpad_codes_follow_the_system_code_pages() {
+    use craft_codepage::{alt_code_char, windows_code_pages};
+    // Polish (1250/852): Alt+0185 and Alt+165 are both ą, not ¹ / Ñ.
+    assert_eq!(alt_code_char("0185", 1250, 852), Some('ą'));
+    assert_eq!(alt_code_char("165", 1250, 852), Some('ą'));
+    assert_eq!(alt_code_char("0185", 1252, 437), Some('¹'));
+    // Russian (1251/866), Greek (1253/737), Turkish (1254/857).
+    assert_eq!(alt_code_char("0207", 1251, 866), Some('П'));
+    assert_eq!(alt_code_char("143", 1251, 866), Some('П'));
+    assert_eq!(alt_code_char("0193", 1253, 737), Some('Α'));
+    assert_eq!(alt_code_char("128", 1253, 737), Some('Α'));
+    assert_eq!(alt_code_char("0253", 1254, 857), Some('ı'));
+    assert_eq!(alt_code_char("141", 1254, 857), Some('ı'));
+    // Above 255 the code page doesn't matter.
+    assert_eq!(alt_code_char("8364", 1251, 866), Some('€'));
+    // A byte the code page leaves unassigned types nothing.
+    assert_eq!(alt_code_char("213", 1254, 857), None);
+    assert_eq!(alt_code_char("0219", 874, 437), None);
+    assert_eq!(windows_code_pages(None), (1252, 437));
+    assert_eq!(windows_code_pages(Some("en-US")), (1252, 437));
+    assert_eq!(windows_code_pages(Some("de-DE")), (1252, 850));
+    assert_eq!(windows_code_pages(Some("pl-PL")), (1250, 852));
+    assert_eq!(windows_code_pages(Some("sr-Latn-RS")), (1250, 852));
+    assert_eq!(windows_code_pages(Some("ru_RU.UTF-8")), (1251, 866));
+    assert_eq!(windows_code_pages(Some("el-GR")), (1253, 737));
+    assert_eq!(windows_code_pages(Some("tr-TR")), (1254, 857));
+    assert_eq!(windows_code_pages(Some("ja-JP")), (1252, 437));
+}
+
+#[test]
 fn alt_numpad_code_types_one_character() {
     // `texts` lowercases; the capitals matter here.
     let raw = |s: &Session| paras(s).into_iter().map(|p| p.0).collect::<Vec<_>>();
@@ -3106,6 +3136,52 @@ fn plain_text_paste_keeps_an_empty_paragraph_in_a_list() {
 /// Each body paragraph's text and paragraph formatting.
 fn para_formats(s: &Session) -> Vec<(String, wordcraft_doc::props::ParaProps)> {
     s.doc.body.iter().filter_map(|b| b.as_para()).map(|p| (p.text.clone(), p.props.clone())).collect()
+}
+
+#[test]
+fn pasted_html_keeps_first_paragraph_character_formatting() {
+    let html = "<h2>First</h2><h2>Second</h2>";
+    let source = wordcraft_formats::html::import(html).unwrap();
+    let source_p = source.body.first().and_then(|b| b.as_para()).unwrap();
+    let expected = source.styles.resolve_char(source_p.props.style.as_deref(), source_p.props_of_char(0));
+    for (command, params) in [("edit.paste", json!({"html": html})), ("edit.pasteSpecial", json!({"as": "html", "html": html}))] {
+        for prefix in ["", "Before "] {
+            let mut s = s();
+            run(&mut s, "para.style", json!({"style": "Normal"}));
+            if !prefix.is_empty() {
+                run(&mut s, "text.insert", json!({"text": prefix, "raw": true}));
+            }
+            let before = s.doc.clone();
+            run(&mut s, command, params.clone());
+            let check = |s: &Session| {
+                assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{prefix}First\nSecond"));
+                for (i, b) in s.doc.body.iter().enumerate() {
+                    let p = b.as_para().unwrap();
+                    let c = s.doc.styles.resolve_char(p.props.style.as_deref(), p.props_of_char(0));
+                    assert_eq!(c.size, expected.size, "{command}, paragraph {i}");
+                    assert_eq!(c.bold, expected.bold, "{command}, paragraph {i}");
+                }
+            };
+            check(&s);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc, before);
+            run(&mut s, "edit.redo", json!({}));
+            check(&s);
+        }
+    }
+}
+
+#[test]
+fn reject_all_restores_the_style_of_a_paragraph_a_tracked_rich_paste_restyled() {
+    let mut s = s();
+    run(&mut s, "para.style", json!({"style": "Normal"}));
+    run(&mut s, "text.insert", json!({"text": "Before ", "raw": true}));
+    let before = para_formats(&s);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "edit.paste", json!({"html": "<h2>First</h2><h2>Second</h2>"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Before First\nSecond");
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(para_formats(&s), before);
 }
 
 /// Plain text from another program pastes as Keep Text Only does, as in Word: every pasted line
