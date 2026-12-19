@@ -7,12 +7,13 @@
 //! "params"}`) that fixes it, run with the caret at `pos` (or the object selected). The rules and
 //! their wording are our own; the contrast rule uses the WCAG 2 contrast ratio.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
 use wordcraft_doc::fill::Fill;
 use wordcraft_doc::para::{COLUMN_BREAK, InlineObject, OBJ, PAGE_BREAK, ShapeKind};
-use wordcraft_doc::props::{Rgb, TextColor, VMerge};
+use wordcraft_doc::props::{CharProps, ParaProps, Rgb, TextColor, VMerge};
+use wordcraft_doc::styles::{PartSet, TableStyleProps};
 use wordcraft_doc::table::Table;
 use wordcraft_doc::{Block, Document, Paragraph, PartKind, Path, Pos, StoryRef};
 
@@ -23,7 +24,7 @@ const BLANK_RUN: usize = 3;
 
 /// The checker's findings for `doc`, errors first, then warnings, then tips.
 pub fn check(doc: &Document) -> Vec<Value> {
-    let mut c = Checker { doc, issues: [Vec::new(), Vec::new(), Vec::new()] };
+    let mut c = Checker { doc, issues: [Vec::new(), Vec::new(), Vec::new()], tables: HashMap::new() };
     c.document_language();
     c.run();
     c.visual_headings();
@@ -36,6 +37,8 @@ struct Checker<'a> {
     doc: &'a Document,
     /// Findings by severity: errors, warnings, tips.
     issues: [Vec<Value>; 3],
+    /// Each table's [`TableCtx`], by its story and path, filled when a paragraph of it is first met.
+    tables: HashMap<(StoryRef, Path), TableCtx>,
 }
 
 fn at(story: StoryRef, path: &Path, off: usize) -> Pos {
@@ -72,6 +75,66 @@ fn visible_text_boxes(object: &InlineObject) -> impl Iterator<Item = (u32, Optio
             return Some((*id, color));
         }
     })
+}
+
+/// What the table cell holding paragraph `path` gives its text, as the layout draws it.
+struct CellLook {
+    /// The cell's own shading, else its table style's for the parts the cell is in. Not
+    /// `w:tblPr/w:shd`: Word keeps that without painting it, and so does the layout.
+    fill: Option<Rgb>,
+    /// The table style's character and paragraph formatting for those parts, under the
+    /// paragraph's own style and formatting.
+    chr: Option<CharProps>,
+    para: Option<ParaProps>,
+}
+
+/// What a table gives every cell's look, worked out once per table: its style with the based-on
+/// chain merged, the band sizes and the column count. Working these out per paragraph would merge
+/// the chain and walk every row once for each cell paragraph.
+struct TableCtx {
+    style: Option<TableStyleProps>,
+    sizes: (u32, u32),
+    cols: usize,
+}
+
+impl TableCtx {
+    fn of(doc: &Document, t: &Table) -> TableCtx {
+        let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
+        let sizes = style.as_ref().map_or((0, 0), |st| (st.parts.band_size.unwrap_or(0), st.parts.col_band_size.unwrap_or(0)));
+        TableCtx { style, sizes, cols: t.cols().max(1) }
+    }
+}
+
+fn cell_look(doc: &Document, tables: &mut HashMap<(StoryRef, Path), TableCtx>, story: StoryRef, path: &Path) -> Option<CellLook> {
+    let (tp, r, c) = path.cell()?;
+    let t = doc.table(story, &tp)?;
+    let cell = t.rows.get(r)?.cells.get(c)?;
+    let key = (story, tp.clone());
+    if !tables.contains_key(&key) {
+        tables.insert(key.clone(), TableCtx::of(doc, t));
+    }
+    let tl = tables.get(&key)?;
+    let mut look = CellLook { fill: None, chr: None, para: None };
+    if let Some(st) = &tl.style {
+        let mut chr = CharProps::default();
+        // Each part over the last, lowest precedence first (ECMA-376 §17.7.6), as the layout does.
+        for part in PartSet::of_cell(&t.props.look, tl.sizes, (r, t.rows.len()), (t.grid_col(r, c), cell.span(), tl.cols)).iter() {
+            let f = st.part(part);
+            look.fill = f.fill.or(look.fill);
+            chr.overlay(&f.chr);
+        }
+        look.chr = Some(chr);
+        // Only the style's own paragraph formatting, without its parts' `align` (which the layout
+        // does apply, see `region_text`): alignment changes neither the shading nor the contrast.
+        look.para = Some(st.para.clone());
+    }
+    look.fill = cell.props.shading.or(look.fill);
+    // A cell with no fill of its own shows what is under it: in a table inside another table's
+    // cell, that cell's fill.
+    if look.fill.is_none() && tp.cell().is_some() {
+        look.fill = cell_look(doc, tables, story, &tp).and_then(|l| l.fill);
+    }
+    Some(look)
 }
 
 impl Checker<'_> {
@@ -142,11 +205,12 @@ impl Checker<'_> {
         let doc = self.doc;
         let mut last_level = None;
         let mut tables = Vec::new();
+        let mut seen: HashSet<Path> = HashSet::new();
         let mut blank = Vec::new();
         for path in doc.para_paths(story) {
             let Some(p) = doc.para(story, &path) else { continue };
             if let Some((tp, _, _)) = path.cell()
-                && !tables.contains(&tp)
+                && seen.insert(tp.clone())
             {
                 tables.push(tp);
             }
@@ -156,7 +220,7 @@ impl Checker<'_> {
                 self.body_structure(&path, p, rp.outline_level, &mut last_level, &mut blank);
             }
             self.links(story, &path, p);
-            self.contrast(story, &path, p, rp.shading, background);
+            self.contrast(story, &path, p, background);
         }
         self.blank_run(&blank);
         for tp in tables {
@@ -247,24 +311,32 @@ impl Checker<'_> {
     }
 
     /// Text whose colour is too close to what it's drawn on (WCAG 2: 4.5:1, 3:1 for large text).
-    fn contrast(&mut self, story: StoryRef, path: &Path, p: &Paragraph, para_shading: Option<Rgb>, background: Rgb) {
+    /// In a table cell, both are what the layout draws: the table style's text formatting under
+    /// the paragraph's, and the cell's own shading or else its style's.
+    fn contrast(&mut self, story: StoryRef, path: &Path, p: &Paragraph, background: Rgb) {
         let doc = self.doc;
-        let cell = path.cell().and_then(|(tp, r, c)| {
-            let t = doc.table(story, &tp)?;
-            t.rows.get(r).and_then(|row| row.cells.get(c)).and_then(|c| c.props.shading).or(t.props.shading)
-        });
+        let look = cell_look(doc, &mut self.tables, story, path);
+        let table_chr = look.as_ref().and_then(|l| l.chr.as_ref());
+        let para_shading = doc.styles.resolve_para_in(&p.props, look.as_ref().and_then(|l| l.para.as_ref())).shading;
+        let cell = look.as_ref().and_then(|l| l.fill);
         let mut start = 0usize;
         for r in &p.runs {
             let text = p.text.get(start..start.saturating_add(r.len)).unwrap_or("");
             start = start.saturating_add(r.len);
-            if text.trim().is_empty() || r.props.hidden == Some(true) {
+            if text.trim().is_empty() {
                 continue;
             }
-            let rc = doc.styles.resolve_char(p.props.style.as_deref(), &r.props);
+            let rc = doc.styles.resolve_char_in(p.props.style.as_deref(), table_chr, &r.props);
+            // Hidden text isn't drawn, whether hidden directly or by a style (the layout's `left_out`).
+            if rc.hidden {
+                continue;
+            }
             let TextColor::Rgb(fg) = rc.color else { continue };
             let bg = rc.highlight.or(rc.shading).or(para_shading).or(cell).unwrap_or(background);
             let ratio = contrast_ratio(fg, bg);
-            let large = rc.size >= 18.0 || (rc.bold && rc.size >= 14.0);
+            // Large text is judged by the size it is drawn at: superscript and subscript are smaller.
+            let size = rc.draw_size();
+            let large = size >= 18.0 || (rc.bold && size >= 14.0);
             let need = if large { 3.0 } else { 4.5 };
             if ratio < need {
                 let kind = if ratio < 3.0 { "warning" } else { "tip" };
@@ -1116,6 +1188,184 @@ mod tests {
         s.run("select.range", &i["select"]).unwrap();
         s.run(i["action"]["command"].as_str().unwrap(), &i["action"]["params"]).unwrap();
         assert!(!rules(&mut s).iter().any(|(_, r)| r == "altText"));
+    }
+
+    /// In a table, contrast is against what the cell shows: its table style's shading (a dark
+    /// header, a whole table's colour), not `w:tblPr/w:shd`, which Word keeps without painting;
+    /// and the text colour its table style gives, under the paragraph's own.
+    #[test]
+    fn contrast_in_a_table_is_against_the_shading_the_cell_shows() {
+        use wordcraft_doc::props::{CharProps, TextColor};
+        use wordcraft_doc::styles::TableStyleParts;
+        use wordcraft_doc::table::Table;
+        use wordcraft_doc::{Block, Paragraph};
+        let navy = Rgb(0x1F, 0x38, 0x64);
+        let ink = |c: Rgb| CharProps { color: Some(TextColor::Rgb(c)), ..Default::default() };
+        // A 2×2 table in style "Probe": each cell's text in the colour given, or the style's.
+        // Each cell's text colour and shading, row by row.
+        type Four = [Option<Rgb>; 4];
+        let flagged = |parts: TableStyleParts, style_chr: CharProps, table_shading: Option<Rgb>, texts: Four, shades: Four| {
+            let mut d = Document::from_text("Intro");
+            d.core.title = "T".into();
+            std::sync::Arc::make_mut(&mut d.styles).upsert(wordcraft_doc::Style {
+                id: "Probe".into(),
+                name: "Probe".into(),
+                kind: wordcraft_doc::StyleKind::Table,
+                chr: style_chr,
+                table: Some(parts),
+                ..Default::default()
+            });
+            let mut t = Table::new(2, 2, 300.0);
+            t.props.style = Some("Probe".into());
+            t.props.look.header_row = true;
+            t.props.shading = table_shading;
+            for (i, c) in texts.iter().enumerate() {
+                let cell = &mut t.rows[i / 2].cells[i % 2];
+                cell.props.shading = shades[i];
+                cell.blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Some text", c.map(ink).unwrap_or_default()))];
+            }
+            d.body.push(std::sync::Arc::new(Block::Table(t)));
+            let mut s = Session::new(d);
+            let v = s.run("file.accessibility", &json!({})).unwrap();
+            let mut at: Vec<(u64, u64)> = v["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["rule"] == "contrast")
+                .map(|i| (i["where"][1].as_u64().unwrap(), i["where"][2].as_u64().unwrap()))
+                .collect();
+            at.sort_unstable();
+            at
+        };
+        let black = Some(Rgb::BLACK);
+        // Black text on the style's navy header: hard to read. The body rows are white.
+        let header = TableStyleParts { header_fill: Some(navy), ..Default::default() };
+        assert_eq!(flagged(header.clone(), CharProps::default(), None, [black; 4], [None; 4]), [(0, 0), (0, 1)]);
+        // The whole table navy, one cell with a light colour of its own.
+        let whole = TableStyleParts { fill: Some(navy), ..Default::default() };
+        let mut texts = [black; 4];
+        texts[3] = None;
+        assert_eq!(flagged(whole.clone(), CharProps::default(), None, texts, [None; 4]), [(0, 0), (0, 1), (1, 0)]);
+        // A cell's own shading beats its style's: black on a white cell in the navy table is fine.
+        assert_eq!(flagged(whole, CharProps::default(), None, [black; 4], [None, None, None, Some(Rgb::WHITE)]), [(0, 0), (0, 1), (1, 0)]);
+        // `w:tblPr/w:shd` paints nothing: grey text on it is read against the white page.
+        let grey = Some(Rgb(0x55, 0x55, 0x55));
+        assert_eq!(flagged(TableStyleParts::default(), CharProps::default(), Some(Rgb::BLACK), [grey; 4], [None; 4]), Vec::<(u64, u64)>::new());
+        // The style's own light text on white, except where the paragraph sets a dark colour.
+        let light = ink(Rgb(0xCC, 0xCC, 0xCC));
+        assert_eq!(flagged(TableStyleParts::default(), light, None, [None, black, None, black], [None; 4]), [(0, 0), (1, 0)]);
+    }
+
+    /// The cells of a 2×2 table in a style whose text formatting is `style_chr`, each holding text
+    /// with the direct formatting given, that the contrast rule reports, as (row, column).
+    fn contrast_cells(style_chr: CharProps, runs: [CharProps; 4]) -> Vec<(u64, u64)> {
+        let mut d = Document::from_text("Intro");
+        d.core.title = "T".into();
+        std::sync::Arc::make_mut(&mut d.styles).upsert(wordcraft_doc::Style {
+            id: "Probe".into(),
+            name: "Probe".into(),
+            kind: wordcraft_doc::StyleKind::Table,
+            chr: style_chr,
+            table: Some(Default::default()),
+            ..Default::default()
+        });
+        let mut t = Table::new(2, 2, 300.0);
+        t.props.style = Some("Probe".into());
+        for (i, run) in runs.into_iter().enumerate() {
+            t.rows[i / 2].cells[i % 2].blocks = vec![para_block(Paragraph::with_text("Some text", run))];
+        }
+        d.body.push(std::sync::Arc::new(wordcraft_doc::Block::Table(t)));
+        let v = Session::new(d).run("file.accessibility", &json!({})).unwrap();
+        let mut at: Vec<(u64, u64)> = v["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["rule"] == "contrast")
+            .map(|i| (i["where"][1].as_u64().unwrap(), i["where"][2].as_u64().unwrap()))
+            .collect();
+        at.sort_unstable();
+        at
+    }
+
+    /// Large text (3:1) is judged at the size the text is drawn: a table style's 20 pt superscript
+    /// is drawn at 13 pt and needs 4.5:1, while 20 pt on the baseline stays large.
+    #[test]
+    fn contrast_uses_the_drawn_size_of_superscript_text() {
+        use wordcraft_doc::props::VertAlign;
+        // #888888 on white is about 3.5:1: enough for large text, not for normal text.
+        let grey = |c: CharProps| CharProps { color: Some(TextColor::Rgb(Rgb(0x88, 0x88, 0x88))), ..c };
+        let style = CharProps { size: Some(20.0), vert_align: Some(VertAlign::Superscript), ..Default::default() };
+        let runs = [
+            grey(CharProps::default()),
+            grey(CharProps { vert_align: Some(VertAlign::Baseline), ..Default::default() }),
+            // 28 pt superscript is drawn at 18 pt: still large.
+            grey(CharProps { size: Some(28.0), ..Default::default() }),
+            grey(CharProps { vert_align: Some(VertAlign::Subscript), ..Default::default() }),
+        ];
+        assert_eq!(contrast_cells(style, runs), [(0, 0), (1, 1)]);
+    }
+
+    /// Text hidden by its table style isn't drawn, so its contrast isn't checked; text the
+    /// paragraph sets visible again is.
+    #[test]
+    fn contrast_skips_text_hidden_by_a_table_style() {
+        let pale = |hidden: Option<bool>| CharProps { color: Some(TextColor::Rgb(Rgb(0xCC, 0xCC, 0xCC))), hidden, ..Default::default() };
+        let style = CharProps { hidden: Some(true), ..Default::default() };
+        assert_eq!(contrast_cells(style, [pale(None), pale(Some(false)), pale(None), pale(Some(true))]), [(0, 1)]);
+        // Without the style hiding it, the same pale text is reported wherever it isn't hidden.
+        assert_eq!(contrast_cells(CharProps::default(), [pale(None), pale(Some(false)), pale(None), pale(Some(true))]), [(0, 0), (0, 1), (1, 0)]);
+    }
+
+    /// The table style is worked out once per table: each table still gets its own style's
+    /// shading, and a plain table inside a navy cell shows that navy under its text.
+    #[test]
+    fn each_table_is_checked_against_its_own_style() {
+        use wordcraft_doc::props::{CharProps, TextColor};
+        use wordcraft_doc::styles::TableStyleParts;
+        use wordcraft_doc::table::Table;
+        use wordcraft_doc::{Block, Paragraph};
+        let mut d = Document::from_text("Intro");
+        d.core.title = "T".into();
+        std::sync::Arc::make_mut(&mut d.styles).upsert(wordcraft_doc::Style {
+            id: "Navy".into(),
+            name: "Navy".into(),
+            kind: wordcraft_doc::StyleKind::Table,
+            table: Some(TableStyleParts { fill: Some(Rgb(0x1F, 0x38, 0x64)), ..Default::default() }),
+            ..Default::default()
+        });
+        let black = CharProps { color: Some(TextColor::Rgb(Rgb::BLACK)), ..Default::default() };
+        let table = |style: Option<&str>| {
+            let mut t = Table::new(2, 2, 300.0);
+            t.props.style = style.map(Into::into);
+            for row in &mut t.rows {
+                for cell in &mut row.cells {
+                    cell.blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Some text", black.clone()))];
+                }
+            }
+            t
+        };
+        // A navy table holding a plain table in its last cell, then a plain table on its own.
+        let mut navy = table(Some("Navy"));
+        navy.rows[1].cells[1].blocks.insert(0, std::sync::Arc::new(Block::Table(table(None))));
+        d.body.push(std::sync::Arc::new(Block::Table(navy)));
+        d.body.push(std::sync::Arc::new(Block::Table(table(None))));
+        let mut s = Session::new(d);
+        let v = s.run("file.accessibility", &json!({})).unwrap();
+        let mut at: Vec<Vec<u64>> = v["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["rule"] == "contrast")
+            .map(|i| i["where"].as_array().unwrap().iter().map(|n| n.as_u64().unwrap()).collect())
+            .collect();
+        at.sort_unstable();
+        // Black on navy in the navy table's four cells and in the plain table inside one of them;
+        // the plain table on its own is on white.
+        let nested = |r, c| vec![1, 1, 1, 0, r, c, 0];
+        assert_eq!(
+            at,
+            [vec![1, 0, 0, 0], vec![1, 0, 1, 0], vec![1, 1, 0, 0], nested(0, 0), nested(0, 1), nested(1, 0), nested(1, 1), vec![1, 1, 1, 1]]
+        );
     }
 
     fn add_drawing(s: &mut Session, story: StoryRef) {
