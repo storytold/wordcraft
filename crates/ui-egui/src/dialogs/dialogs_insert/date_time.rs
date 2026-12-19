@@ -167,7 +167,7 @@ impl WordForm for DateTimeForm {
 
     fn applied(&mut self, app: &mut WordApp, filed: Filed, outcome: Result<&[Value], &str>) {
         if matches!(filed, Filed::Extra(0)) && outcome.is_ok() {
-            if self.format.is_empty() || wordcraft_engine::cmd::insert::valid_date_picture(&self.format) {
+            if wordcraft_engine::cmd::insert::valid_date_picture(&self.format) {
                 app.ui.date_time_format = self.format.clone();
                 app.ui.date_time_language = self.language.clone();
                 app.ui.date_time_update = self.update;
@@ -206,7 +206,10 @@ mod tests {
     fn custom_picture_is_sent_and_empty_picture_uses_engine_default() {
         let mut form = DateTimeForm { format: "'Day 'dd/MM/yyyy".into(), language: "en-US".into(), update: false };
         assert_eq!(form.params(), json!({"format": "'Day 'dd/MM/yyyy", "language": "en-US", "update": false}));
-        assert_eq!(wordcraft_engine::cmd::insert::format_date_parts("'Day 'dd/MM/yyyy", 2026, 3, 4, (0, 0, 0), 20_519), "Day 04/03/2026");
+        assert_eq!(
+            wordcraft_engine::cmd::insert::format_date_parts("'Day 'dddd, dd/MM/yyyy", 2026, 3, 4, (0, 0, 0), 20_516),
+            "Day Wednesday, 04/03/2026"
+        );
         form.format.clear();
         assert_eq!(form.params(), json!({"language": "en-US", "update": false}));
     }
@@ -220,6 +223,10 @@ mod tests {
         assert_eq!(app.ui.date_time_format, "M/d/yyyy");
 
         form.format = "'Day 'dd/MM/yyyy".into();
+        form.applied(&mut app, Filed::Extra(0), Ok(&[]));
+        assert_eq!(app.ui.date_time_format, "'Day 'dd/MM/yyyy");
+
+        form.format.clear();
         form.applied(&mut app, Filed::Extra(0), Ok(&[]));
         assert_eq!(app.ui.date_time_format, "'Day 'dd/MM/yyyy");
 
