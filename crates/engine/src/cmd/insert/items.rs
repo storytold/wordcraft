@@ -146,7 +146,8 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Insert date and time at the caret or selection, formatted with a Word picture or default format.
 pub(super) fn date_time(s: &mut Session, v: &Value) -> CmdResult {
-    let language = p::str(v, "language").map(|lang| if lang == "fi" { "fi-FI" } else { lang });
+    let language =
+        p::str(v, "language").map(|lang| if ["fi", "fi-FI", "fi_FI"].iter().any(|alias| lang.eq_ignore_ascii_case(alias)) { "fi-FI" } else { lang });
     if language.is_some_and(|l| !matches!(l, "en-US" | "pt-BR" | "fi-FI")) {
         return Err(CmdError::Params("language must be en-US, pt-BR, fi-FI, or fi".into()));
     }
@@ -706,7 +707,7 @@ mod date_time_locale_tests {
 
     #[test]
     fn insert_date_time_accepts_finnish_for_automation_and_sets_document_language() {
-        for alias in ["fi", "fi-FI"] {
+        for alias in ["fi", "fi-FI", "FI", "fi-fi", "fi_FI"] {
             let mut session = Session::new(wordcraft_doc::Document::new());
             session.run("insert.dateTime", &json!({"language":alias, "format":"'Finnish'"})).unwrap();
             let path = session.doc.para_paths(StoryRef::Body).remove(0);

@@ -90,14 +90,18 @@ impl DateTimeForm {
     /// Restore a saved format/language or choose a sensible default for the UI language.
     pub fn new(app: &WordApp) -> Self {
         let language = if app.ui.date_time_language.is_empty() {
-            if crate::i18n::current().code().to_ascii_lowercase().starts_with("pt") { "pt-BR" } else { "en-US" }.to_string()
-        } else if app.ui.date_time_language.to_ascii_lowercase().starts_with("pt") {
-            "pt-BR".to_string()
-        } else if app.ui.date_time_language.to_ascii_lowercase().starts_with("fi") {
-            "fi-FI".to_string()
+            if crate::i18n::current().code().to_ascii_lowercase().starts_with("pt") { "pt-BR" } else { "en-US" }
         } else {
-            "en-US".to_string()
-        };
+            let primary = app.ui.date_time_language.trim().split(['-', '_']).next().unwrap_or_default();
+            if primary.eq_ignore_ascii_case("pt") {
+                "pt-BR"
+            } else if primary.eq_ignore_ascii_case("fi") {
+                "fi-FI"
+            } else {
+                "en-US"
+            }
+        }
+        .to_string();
         let mut formats = date_formats(&language);
         let format = formats.clone().find(|picture| *picture == app.ui.date_time_format).or_else(|| formats.next()).unwrap_or_default().to_string();
         Self { format, language, update: app.ui.date_time_update }
@@ -216,10 +220,18 @@ mod tests {
         assert!(finnish.contains(&"H.mm"));
 
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
-        app.ui.date_time_language = "fi".into();
-        let form = DateTimeForm::new(&app);
-        assert_eq!(form.language, "fi-FI");
-        assert_eq!(form.format, "d.M.yyyy");
-        assert_eq!(form.params()["language"], "fi-FI");
+        for alias in ["fi", "fi_FI", "FI-fi"] {
+            app.ui.date_time_language = alias.into();
+            let form = DateTimeForm::new(&app);
+            assert_eq!(form.language, "fi-FI");
+            assert_eq!(form.format, "d.M.yyyy");
+            assert_eq!(form.params()["language"], "fi-FI");
+        }
+        for tag in ["fil", "fil-PH"] {
+            app.ui.date_time_language = tag.into();
+            let form = DateTimeForm::new(&app);
+            assert_eq!(form.params()["language"], "en-US");
+            assert_eq!(form.format, "M/d/yyyy");
+        }
     }
 }
