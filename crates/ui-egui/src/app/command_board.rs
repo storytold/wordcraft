@@ -249,6 +249,13 @@ impl WordApp {
                 }
                 defs.push(def);
             }
+            for name in self.ui.saved_macros.keys() {
+                let command = crate::app::macro_command(name);
+                defs.push(
+                    CommandDef::new(command, crate::i18n::fmt(tl!("Run saved macro: {name}"), &[("name", name)]), Scope::app())
+                        .with_path(vec!["View".to_string(), "Macros".to_string()]),
+                );
+            }
             let mut interface = |command: CommandRef, label: &str, chord: &str| {
                 let mut def = CommandDef::new(command, tl!(label), Scope::app());
                 if let Ok(binding) = Binding::parse(chord) {

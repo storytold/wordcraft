@@ -126,6 +126,10 @@ pub struct Prefs {
     /// Custom ribbon tabs and groups, hidden tabs and the Quick Access Toolbar (Customize Ribbon,
     /// #379); the session owns them while running.
     pub ribbon: wordcraft_engine::RibbonLayout,
+    /// Command sequences explicitly saved from the Macros dialog. They belong to the app, not a document.
+    pub saved_macros: std::collections::BTreeMap<String, Vec<(String, Value)>>,
+    /// Saved macros shown as parameterized commands on the Quick Access Toolbar.
+    pub macro_qat: Vec<String>,
     /// Caption labels the user added (References › Insert Caption › New Label), kept between
     /// runs like Word keeps them in its Normal template (#402).
     pub caption_labels: Vec<String>,
@@ -238,6 +242,8 @@ impl Default for Prefs {
             caret_animation: true,
             keyboard: Shortcuts::default(),
             ribbon: wordcraft_engine::RibbonLayout::default(),
+            saved_macros: Default::default(),
+            macro_qat: Vec::new(),
             caption_labels: Vec::new(),
             last_caption_label: String::new(),
             ink_pens: Vec::new(),
@@ -275,7 +281,9 @@ impl Settings for Prefs {
     /// groups key by key, and every other setting as a whole: this process's value wins.
     fn merge_rule(path: &[&str]) -> MergeRule {
         match path {
-            [] | ["editing" | "keyboard" | "ribbon" | "panePlaces"] | ["editing", "markup" | "marks" | "autocorrect"] => MergeRule::ByKey,
+            [] | ["editing" | "keyboard" | "ribbon" | "panePlaces" | "savedMacros"] | ["editing", "markup" | "marks" | "autocorrect"] => {
+                MergeRule::ByKey
+            }
             ["recent"] => MergeRule::Recent { cap: MAX_RECENT, key: text_key },
             ["recentSymbols"] => MergeRule::Recent { cap: dialogs_insert::RECENT_SYMBOLS, key: text_key },
             ["recentColors"] => MergeRule::Recent { cap: crate::colors::RECENT_MAX, key: text_key },
@@ -285,7 +293,7 @@ impl Settings for Prefs {
             ["editing", "autocorrect", "removed" | "exceptions" | "exceptionsRemoved" | "initialCapsExceptions"]
             | ["fontPicker", "favorites"]
             | ["ribbon", "qat"]
-            | ["captionLabels" | "inkPens" | "dictionary"] => MergeRule::Entries { key: whole_entry },
+            | ["captionLabels" | "inkPens" | "dictionary" | "macroQat"] => MergeRule::Entries { key: whole_entry },
             _ => MergeRule::Whole,
         }
     }
