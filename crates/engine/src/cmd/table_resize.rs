@@ -723,6 +723,16 @@ fn move_start_edge(t: &mut Table, by: f32, first_narrows: bool) -> bool {
 pub(super) fn regrid(t: &mut Table, cols: &[f32], rows: &[(usize, Vec<f32>)]) -> Result<(), CmdError> {
     let left = cols.first().copied().unwrap_or(0.0);
     let last = cols.len().saturating_sub(1);
+    // Each row's new cell widths, looked up by row (the first that fits its cells).
+    let mut new_widths: Vec<Option<&[f32]>> = vec![None; t.rows.len()];
+    for (i, w) in rows {
+        if let Some(slot) = new_widths.get_mut(*i)
+            && slot.is_none()
+            && t.rows.get(*i).is_some_and(|row| row.cells.len() == w.len())
+        {
+            *slot = Some(w.as_slice());
+        }
+    }
     // Every row's cell borders, measured from the table's left edge: the first is where the row
     // starts, after the grid columns it skips.
     let borders: Vec<Vec<f32>> = t
@@ -732,8 +742,8 @@ pub(super) fn regrid(t: &mut Table, cols: &[f32], rows: &[(usize, Vec<f32>)]) ->
         .map(|(r, row)| {
             let first = row.first_grid();
             let start = cols.get(first.min(last)).copied().unwrap_or(left) - left;
-            match rows.iter().find(|(i, w)| *i == r && w.len() == row.cells.len()) {
-                Some((_, w)) => std::iter::once(start)
+            match new_widths.get(r).copied().flatten() {
+                Some(w) => std::iter::once(start)
                     .chain(w.iter().scan(start, |x, cw| {
                         *x += cw;
                         Some(*x)
@@ -752,10 +762,14 @@ pub(super) fn regrid(t: &mut Table, cols: &[f32], rows: &[(usize, Vec<f32>)]) ->
     // The grid starts at the table's start edge, even when every row skips its first column.
     // It ends where the farthest row now ends (a drag can move the table's end in), unless no
     // row's cells reached the end before either: every row leaves its last columns empty
-    // (`gridAfter`), and those empty columns stay.
+    // (`gridAfter`), and those empty columns stay, each as it was: the lines between them stay
+    // too, those past where the farthest row's cells now end.
     lines.push(0.0);
     if !t.rows.is_empty() && t.rows.iter().all(|r| r.props.grid_after > 0) {
         lines.push(cols.last().copied().unwrap_or(left) - left);
+        let ended = t.rows.iter().map(|r| r.cells.iter().fold(r.first_grid(), |g, c| g.saturating_add(c.span()))).max().unwrap_or(last);
+        let reach = borders.iter().filter_map(|b| b.last().copied()).fold(0.0f32, f32::max);
+        lines.extend(cols.iter().skip(ended.saturating_add(1)).map(|x| x - left).filter(|x| *x > reach + 0.01));
     }
     lines.sort_by(f32::total_cmp);
     lines.dedup_by(|a, b| (*a - *b).abs() < 0.01);

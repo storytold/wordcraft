@@ -720,3 +720,32 @@ fn a_selected_last_cells_border_dragged_in_moves_the_tables_end() {
     let b2 = cell_rect(&mut s, 0, 2);
     assert!((b2.w - (b1.w - 10.0)).abs() < 0.5, "{b1:?} → {b2:?}");
 }
+
+/// Cells whose borders no longer line up once a selected border moves: the first row has cells
+/// 0-100 (A) and 100-200 (B), the second 0-150 (C) and 150-200 (D), and B, C and D are selected.
+/// C's right border dragged to 90 leaves no grid columns that pick just B, C and D; the selection
+/// doesn't take in A, which wasn't selected: C, now out of line with the rest, drops out.
+#[test]
+fn a_selection_that_no_longer_lines_up_takes_in_no_other_cell() {
+    let mut s = table_session(2, 3);
+    let i = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap();
+    let wordcraft_doc::Block::Table(t) = std::sync::Arc::make_mut(&mut s.doc.body[i]) else { panic!("no table") };
+    t.grid = vec![100.0, 50.0, 50.0];
+    t.rows[0].cells.pop();
+    t.rows[0].cells[1].props.span = 2;
+    t.rows[1].cells.pop();
+    t.rows[1].cells[0].props.span = 2;
+    crate::cmd::table::sync_cell_widths(t);
+    s.touch();
+    let tp = wordcraft_doc::Path(vec![u32::try_from(i).unwrap()]);
+    crate::cmd::table::select_range(&mut s, wordcraft_doc::StoryRef::Body, &tp, (0, 1), (1, 2)).unwrap();
+    let t = first_table(&s);
+    assert_eq!(s.cell_range().unwrap().cells(&t), vec![(0, 1), (1, 0), (1, 1)]);
+    let d = cell_rect(&mut s, 1, 1);
+    let y = d.y + d.h / 2.0;
+    s.run("table.resizeDrag", &json!({"page": 0, "x": d.x, "y": y, "toX": d.x - 60.0, "toY": y})).unwrap();
+    let t = first_table(&s);
+    assert_eq!(t.grid.len(), 3, "{:?}", t.grid);
+    let range = s.cell_range().expect("still whole cells").clone();
+    assert_eq!(range.cells(&t), vec![(0, 1), (1, 1)], "{range:?}");
+}

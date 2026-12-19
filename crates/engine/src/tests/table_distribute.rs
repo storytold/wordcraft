@@ -172,6 +172,82 @@ fn a_trailing_empty_grid_column_keeps_its_width() {
     assert!(near(&cell_widths(&s), &[vec![75.0, 75.0], vec![75.0, 75.0], vec![75.0, 75.0]]), "{:?}", cell_widths(&s));
 }
 
+/// Rows that all leave their last two grid columns empty: both columns keep their own widths
+/// (the line between them stays), not one column as wide as the two.
+#[test]
+fn trailing_empty_grid_columns_each_keep_their_width() {
+    let mut t = Table::new(2, 4, 400.0);
+    t.grid = vec![60.0, 140.0, 100.0, 100.0];
+    for row in &mut t.rows {
+        row.cells.truncate(2);
+        row.props.grid_after = 2;
+    }
+    crate::cmd::table::sync_cell_widths(&mut t);
+    let mut s = session_with(t);
+    select(&mut s, (0, 0), (0, 1));
+    run(&mut s, "table.distributeColumns");
+    let t = table(&s);
+    assert_eq!(t.grid, vec![60.0, 40.0, 100.0, 100.0, 100.0]);
+    assert!(t.rows.iter().all(|r| r.props.grid_after == 2), "{:?}", t.rows.iter().map(|r| r.props.grid_after).collect::<Vec<_>>());
+    assert!(near(&grid_widths(&s), &[vec![100.0, 100.0], vec![60.0, 140.0]]), "{:?}", grid_widths(&s));
+}
+
+/// A session with table `t` and the caret in its first cell.
+fn session_with(t: Table) -> Session {
+    let mut d = Document::new();
+    d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+    let mut s = Session::new(d);
+    s.sel = Selection::caret(cell_pos(0, 0));
+    s
+}
+
+/// The selected cells (row, cell) as the selection now holds them.
+fn selected(s: &Session) -> Vec<(usize, usize)> {
+    s.cell_range().expect("still whole cells").cells(table(s))
+}
+
+/// Grid lines at 0, 100, 150 and 200 points: the first row has cells 0-100 (A) and 100-200 (B),
+/// the second 0-150 (C) and 150-200 (D). The selection's columns run from 100 to 200: B, C and
+/// D. C and D share 200 points, so C now ends at 100, where the selection's columns start: as in
+/// Word (measured), C drops out of the selection and A, which never was selected, stays out.
+#[test]
+fn a_selected_cell_distributed_out_of_the_selections_columns_drops_out() {
+    let mut t = Table::new(2, 3, 200.0);
+    t.grid = vec![100.0, 50.0, 50.0];
+    t.rows[0].cells.pop();
+    t.rows[0].cells[1].props.span = 2;
+    t.rows[1].cells.pop();
+    t.rows[1].cells[0].props.span = 2;
+    crate::cmd::table::sync_cell_widths(&mut t);
+    let mut s = session_with(t);
+    select(&mut s, (0, 1), (1, 2));
+    assert_eq!(selected(&s), vec![(0, 1), (1, 0), (1, 1)]);
+    run(&mut s, "table.distributeColumns");
+    assert!(near(&grid_widths(&s), &[vec![100.0, 100.0], vec![100.0, 100.0]]), "{:?}", grid_widths(&s));
+    assert_eq!(selected(&s), vec![(0, 1), (1, 1)], "B and D stay selected, A doesn't come in");
+}
+
+/// The same with the first row starting at 100 points (B alone in it): grid columns could still
+/// pick B, C and D after, but Word keeps the selection on the part of the table it covered, so
+/// C drops out here too.
+#[test]
+fn the_selection_keeps_its_columns_rather_than_its_cells() {
+    let mut t = Table::new(2, 3, 200.0);
+    t.grid = vec![100.0, 50.0, 50.0];
+    t.rows[0].cells.truncate(1);
+    t.rows[0].cells[0].props.span = 2;
+    t.rows[0].props.grid_before = 1;
+    t.rows[1].cells.pop();
+    t.rows[1].cells[0].props.span = 2;
+    crate::cmd::table::sync_cell_widths(&mut t);
+    let mut s = session_with(t);
+    select(&mut s, (0, 1), (1, 2));
+    assert_eq!(selected(&s), vec![(0, 0), (1, 0), (1, 1)]);
+    run(&mut s, "table.distributeColumns");
+    assert!(near(&grid_widths(&s), &[vec![100.0], vec![100.0, 100.0]]), "{:?}", grid_widths(&s));
+    assert_eq!(selected(&s), vec![(0, 0), (1, 1)]);
+}
+
 /// Distributing cells of some rows splits grid columns, so the same cells are at new grid
 /// columns: the selection still holds them, and a command after it (shading) reaches them all.
 #[test]
@@ -193,9 +269,10 @@ fn the_selected_cells_stay_selected_when_the_grid_changes() {
     assert_eq!(shaded, picked);
 }
 /// When no grid columns pick just the selected cells any more (their borders stop lining up
-/// across their rows), the selection still holds every one of them.
+/// across their rows), the selection keeps its columns, as in Word: the first row's first cell
+/// now ends before them and drops out, and no other cell comes in.
 #[test]
-fn the_selection_keeps_every_cell_when_no_columns_pick_just_them() {
+fn a_cell_that_no_longer_reaches_the_selections_columns_drops_out() {
     let mut t = Table::new(2, 3, 300.0);
     t.grid = vec![180.0, 20.0, 40.0, 60.0];
     // The first row: cells 0-200 and 200-300; the second: 0-180, 180-240 and 240-300.
@@ -213,8 +290,7 @@ fn the_selection_keeps_every_cell_when_no_columns_pick_just_them() {
     assert_eq!(picked, vec![(0, 0), (0, 1), (1, 1), (1, 2)]);
     run(&mut s, "table.distributeColumns");
     assert!(near(&grid_widths(&s), &[vec![150.0, 150.0], vec![180.0, 60.0, 60.0]]), "{:?}", grid_widths(&s));
-    let got = s.cell_range().expect("still whole cells").cells(table(&s));
-    assert!(picked.iter().all(|c| got.contains(c)), "{got:?}");
+    assert_eq!(selected(&s), vec![(0, 1), (1, 1), (1, 2)]);
 }
 
 /// A row whose last selected cell is its last cell (the rest of the row empty, `w:gridAfter`)

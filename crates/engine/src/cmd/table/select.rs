@@ -110,7 +110,7 @@ pub(crate) fn select_range(s: &mut Session, story: StoryRef, tp: &Path, rows: (u
 /// joined), keep its selected cells `picked` (row, cell) selected when they are selected whole:
 /// a `CellRange` counts grid columns, and those have moved. The grid columns that pick just those
 /// cells, when there are some; otherwise (the cells' borders no longer line up across their
-/// rows) the columns from the leftmost to the rightmost of them, so none of them drops out.
+/// rows) the columns that keep as many of them as they can without taking in any other cell.
 pub(crate) fn keep_selected_cells(s: &mut Session, story: StoryRef, tp: &Path, picked: &[(usize, usize)]) -> Result<(), CmdError> {
     let Some(range) = s.cell_range().filter(|r| r.story == story && r.table == *tp).cloned() else { return Ok(()) };
     let Some(t) = s.doc.table(range.story, &range.table) else { return Ok(()) };
@@ -155,8 +155,74 @@ pub(crate) fn keep_selected_cells(s: &mut Session, story: StoryRef, tp: &Path, p
         }
         return Ok(());
     }
-    // Otherwise the columns from the leftmost of the cells to the rightmost, so none drops out.
-    select_range(s, story, tp, range.rows, (left.min(right), right)).map(|_| ())
+    // Otherwise no band holds just them: the selection can't take in a cell that wasn't selected,
+    // so the cells that moved out of line with the rest drop out, as in Word, where a selection
+    // holds the cells within its columns (`keep_selected_extent`).
+    let (rows, cols) = fewer_selected_cells(t, &range, &want, (left.min(right), right));
+    select_range(s, story, tp, rows, cols).map(|_| ())
+}
+
+/// The rows and grid columns that select as many of the cells `want` (sorted) as one band can
+/// without any other cell: of the bands between grid columns `within`, the one picking the most,
+/// leftmost and narrowest first; when every band takes in another cell, the first cell alone.
+fn fewer_selected_cells(
+    t: &wordcraft_doc::Table,
+    range: &crate::CellRange,
+    want: &[(usize, usize)],
+    within: (usize, usize),
+) -> ((usize, usize), (usize, usize)) {
+    let only_wanted = |cols: (usize, usize)| {
+        let got = crate::CellRange { cols, ..range.clone() }.cells(t);
+        (!got.is_empty() && got.iter().all(|c| want.binary_search(c).is_ok())).then_some((std::cmp::Reverse(got.len()), cols))
+    };
+    let best = (within.0..=within.1).flat_map(|a| (a..=within.1).map(move |b| (a, b))).filter_map(only_wanted).min_by_key(|(n, _)| *n);
+    match (best, want.first()) {
+        (Some((_, cols)), _) => (range.rows, cols),
+        (None, Some(&(r, c))) => ((r, r), grid_cols(t, r, c)),
+        (None, None) => (range.rows, range.cols),
+    }
+}
+
+/// After a command changed the widths of table `tp`'s cells (Distribute Columns), keep its whole
+/// cells selected the way Word does: rows `rows` and the cells that reach into `x`, the part of
+/// the table (points from its start edge) the selected grid columns spanned before. The cells
+/// stay put but for the selected ones in a row, which share their width between the same outer
+/// borders, so no other cell comes in; a selected cell that now ends at the part's start (or
+/// starts at its end) drops out, as in Word. `picked` (row, cell) are the cells selected before:
+/// when they are still the ones, the selection's text and corners stay as they are.
+pub(crate) fn keep_selected_extent(s: &mut Session, story: StoryRef, tp: &Path, picked: &[(usize, usize)], x: (f32, f32)) -> Result<(), CmdError> {
+    let Some(range) = s.cell_range().filter(|r| r.story == story && r.table == *tp).cloned() else { return Ok(()) };
+    let Some(t) = s.doc.table(range.story, &range.table) else { return Ok(()) };
+    let mut at = 0.0;
+    let mut band: Option<(usize, usize)> = None;
+    for (g, w) in t.grid.iter().enumerate() {
+        let (l, r) = (at, at + w);
+        at = r;
+        if r > x.0 + 0.01 && l < x.1 - 0.01 {
+            band = Some(band.map_or((g, g), |(a, _)| (a, g)));
+        }
+    }
+    let Some(cols) = band else { return Ok(()) };
+    let mut got = crate::CellRange { cols, ..range.clone() }.cells(t);
+    got.sort_unstable();
+    let mut want = picked.to_vec();
+    want.sort_unstable();
+    want.dedup();
+    if got == want {
+        if let Some(c) = s.column.as_mut().and_then(|b| b.cells.as_mut()) {
+            c.cols = cols;
+        }
+        return Ok(());
+    }
+    select_range(s, story, tp, range.rows, cols).map(|_| ())
+}
+
+/// Where grid columns `cols` (both inclusive) of a table with grid `grid` run, in points from its
+/// start edge.
+pub(crate) fn grid_extent(grid: &[f32], cols: (usize, usize)) -> (f32, f32) {
+    let x0: f32 = grid.iter().take(cols.0).sum();
+    let x1: f32 = grid.iter().take(cols.1.saturating_add(1)).sum();
+    (x0, x1)
 }
 
 /// Extend the selection from its anchor to `to` the way Word does around tables: from one cell

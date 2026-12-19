@@ -90,7 +90,10 @@ pub(super) fn distribute_columns(s: &mut Session, _: &Value) -> CmdResult {
         });
     }
     let (tp, _, _) = cell(s)?;
-    let mut t = s.doc.table(s.sel.focus.story, &tp).cloned().ok_or_else(|| CmdError::Disabled("the cursor isn't in a table".into()))?;
+    let story = s.sel.focus.story;
+    let mut t = s.doc.table(story, &tp).cloned().ok_or_else(|| CmdError::Disabled("the cursor isn't in a table".into()))?;
+    // The part of the table the selected grid columns span, which the selection keeps.
+    let extent = s.cell_range().filter(|r| r.story == story && r.table == tp).map(|r| super::select::grid_extent(&t.grid, r.cols));
     let rows = distributed_rows(&t, &cells);
     if rows.is_empty() {
         return sel_result(s);
@@ -118,10 +121,13 @@ pub(super) fn distribute_columns(s: &mut Session, _: &Value) -> CmdResult {
         }
         sync_cell_widths(&mut t);
     }
-    let story = s.sel.focus.story;
     with_table(s, |x| *x = t.clone())?;
-    // The grid's columns may be new ones: the same cells stay selected.
-    super::keep_selected_cells(s, story, &tp, &cells)?;
+    // The grid's columns may be new ones: the selection keeps the part of the table it covered,
+    // as in Word. That is the same cells, unless a selected cell's share now ends where that
+    // part starts (or starts where it ends): Word drops that cell from the selection.
+    if let Some(x) = extent {
+        super::select::keep_selected_extent(s, story, &tp, &cells, x)?;
+    }
     sel_result(s)
 }
 
