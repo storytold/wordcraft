@@ -1670,3 +1670,41 @@ fn the_app_chooser_opens_over_the_window_that_asked() {
     a.set_chooser_parents(Vec::new());
     assert_eq!(a.chooser_parent(), "", "no name (Wayland, the web): the system places the chooser");
 }
+
+#[test]
+fn startup_maximized_maximizes_windowless_main_window_once() {
+    let mut rig = Rig::windowless();
+    let mut a = app("Hello").with_startup_maximized(true);
+    rig.frame(&mut a);
+    let main_vp = a.active_viewport();
+    assert_ne!(main_vp, ViewportId::ROOT);
+    assert!(
+        rig.commands.iter().any(|(vp, cmd)| *vp == main_vp && matches!(cmd, ViewportCommand::Maximized(true))),
+        "expected Maximized(true) on first frame, got {:?}",
+        rig.commands
+    );
+
+    rig.frame(&mut a);
+    assert!(
+        !rig.commands.iter().any(|(vp, cmd)| *vp == main_vp && matches!(cmd, ViewportCommand::Maximized(true))),
+        "startup maximize should not re-issue once the window has reported facts"
+    );
+}
+
+#[test]
+fn startup_maximized_maximizes_visible_root_once() {
+    let mut rig = Rig::new();
+    let mut a = app("Hello").with_startup_maximized(true);
+    rig.frame(&mut a);
+    assert!(
+        rig.commands.iter().any(|(vp, cmd)| *vp == ViewportId::ROOT && matches!(cmd, ViewportCommand::Maximized(true))),
+        "expected Maximized(true) on root viewport, got {:?}",
+        rig.commands
+    );
+
+    rig.frame(&mut a);
+    assert!(
+        !rig.commands.iter().any(|(vp, cmd)| *vp == ViewportId::ROOT && matches!(cmd, ViewportCommand::Maximized(true))),
+        "startup maximize should not re-issue on subsequent frames"
+    );
+}
