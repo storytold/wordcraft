@@ -7,11 +7,19 @@ use std::sync::Arc;
 use craft::keymap::Overrides;
 use craft::ui::runtime::commands::CommandSet as _;
 use craft::ui::runtime::commands::{
-    AppCatalog, Binding, CommandDef, CommandInput, CommandRef, CommandState, CommandStates, FireSource, Scope, TypingRule,
+    AppCatalog, Binding, CommandDef, CommandInput, CommandRef, CommandState, CommandStates, FireSource, Fired, Scope, TypingRule,
 };
 use craft::ui::runtime::frame::FrameOutput;
 
 use super::{Value, WordApp, json};
+
+/// A dialog a page's key asked for, waiting for the next frame, with the window and document the key
+/// was pressed in.
+pub(crate) struct DeferredDialog {
+    pub(crate) window: u64,
+    pub(crate) doc: u64,
+    pub(crate) fired: Fired,
+}
 
 /// A pointer release on the ribbon's Format Painter button, noted by the ribbon pass that drew it.
 /// The button's command stays constant, so the originating window travels here, in release order,
@@ -400,6 +408,16 @@ impl WordApp {
     pub(crate) fn run_fired(&mut self, ctx: &egui::Context, output: &FrameOutput) {
         let mut releases =
             ctx.data_mut(|data| data.remove_temp::<VecDeque<RibbonPainterRelease>>(RibbonPainterRelease::pending_key())).unwrap_or_default();
+        for DeferredDialog { window, doc, fired } in std::mem::take(&mut self.deferred_dialogs) {
+            if let Some(active) = self.windows.active() {
+                self.enter_window(active);
+            }
+            // A later key of the same pass moved on to another window or document, or opened a modal
+            // dialog or Backstage: the request is dropped, not kept for when its window returns.
+            if self.windows.shown() == window && self.session.document_id() == doc && !self.modal_open() && !self.ui.backstage {
+                self.run_fired_command(ctx, &fired, None);
+            }
+        }
         for fired in &output.fired {
             let painter_release =
                 if fired.source == FireSource::Pointer && fired.command.id == "edit.formatPainter" { releases.pop_front() } else { None };
@@ -410,45 +428,7 @@ impl WordApp {
             } else if let Some(window) = self.windows.active() {
                 self.enter_window(window);
             }
-            let id = fired.command.id.as_str();
-            let params = if fired.command.params.is_null() { json!({}) } else { fired.command.params.clone() };
-            let from_key = fired.source == FireSource::Key;
-            let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
-
-            let (id, params) = if id == "edit.pasteFormat" && from_key { self.paste_format_command(ctx, fired.mods, params) } else { (id, params) };
-            if from_key && id != "edit.pasteFormat" {
-                self.canvas.ignore_next_paste = false;
-                self.canvas.paste_wait_since = None;
-            }
-            // An Undo or Redo that is not a focused field's own edit (S-L187 sends that one to the
-            // field) first takes back the gesture under way and every running one (S-L364).
-            if matches!(id, "edit.undo" | "edit.redo") {
-                let mut host = std::mem::take(&mut self.edits);
-                host.before_undo(ctx, self);
-                self.edits = host;
-                self.edits_gesture = None;
-            }
-            let result = if painter_release.is_some_and(|release| release.double) {
-                // The first release can already have armed the ordinary toggle.
-                if self.session.painter.is_some() {
-                    let _ = self.run(id, json!({}));
-                }
-                self.run(id, json!({"sticky": true}))
-            } else if fired.source == FireSource::Automation {
-                self.execute(id, params)
-            } else {
-                self.run(id, params)
-            };
-            if from_key && result.is_ok() {
-                crate::announce::after_shortcut(self, id, ctx);
-            }
-            let took_comment_focus = empty_comment && result.is_ok();
-            if let Err(error) = result {
-                log::debug!("command {id}: {error}");
-            }
-            if !from_key && !id.starts_with("ui.") && !took_comment_focus {
-                self.canvas.focus_page(ctx);
-            }
+            self.run_fired_command(ctx, fired, painter_release);
             if painter_release.is_some()
                 && let Some(active) = self.windows.active()
             {
@@ -457,6 +437,50 @@ impl WordApp {
         }
         self.canvas.paste_event_consumed_same_frame = false;
         self.canvas.mod_shift_v_pressed = false;
+    }
+
+    /// Run one command fired by the runtime (from [`Self::run_fired`] or interleaved in
+    /// [`crate::keys::page_input`]).
+    pub(crate) fn run_fired_command(&mut self, ctx: &egui::Context, fired: &Fired, painter_release: Option<RibbonPainterRelease>) {
+        let id = fired.command.id.as_str();
+        let params = if fired.command.params.is_null() { json!({}) } else { fired.command.params.clone() };
+        let from_key = fired.source == FireSource::Key;
+        let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
+
+        let (id, params) = if id == "edit.pasteFormat" && from_key { self.paste_format_command(ctx, fired.mods, params) } else { (id, params) };
+        if from_key && id != "edit.pasteFormat" {
+            self.canvas.ignore_next_paste = false;
+            self.canvas.paste_wait_since = None;
+        }
+        // An Undo or Redo that is not a focused field's own edit (S-L187 sends that one to the
+        // field) first takes back the gesture under way and every running one (S-L364).
+        if matches!(id, "edit.undo" | "edit.redo") {
+            let mut host = std::mem::take(&mut self.edits);
+            host.before_undo(ctx, self);
+            self.edits = host;
+            self.edits_gesture = None;
+        }
+        let result = if painter_release.is_some_and(|release| release.double) {
+            // The first release can already have armed the ordinary toggle.
+            if self.session.painter.is_some() {
+                let _ = self.run(id, json!({}));
+            }
+            self.run(id, json!({"sticky": true}))
+        } else if fired.source == FireSource::Automation {
+            self.execute(id, params)
+        } else {
+            self.run(id, params)
+        };
+        if from_key && result.is_ok() {
+            crate::announce::after_shortcut(self, id, ctx);
+        }
+        let took_comment_focus = empty_comment && result.is_ok();
+        if let Err(error) = result {
+            log::debug!("command {id}: {error}");
+        }
+        if !from_key && !id.starts_with("ui.") && !took_comment_focus {
+            self.canvas.focus_page(ctx);
+        }
     }
 
     /// Paste Formatting from its key. Mod+Shift+V pastes the formatting Mod+Shift+C (or the Format

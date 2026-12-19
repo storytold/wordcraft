@@ -820,6 +820,182 @@ fn quitting_from_the_empty_window_asks_about_the_other_windows() {
     assert!(a.quit_requested);
 }
 
+fn mod_w_and_text(text: &str) -> Vec<egui::Event> {
+    let mac = cfg!(target_os = "macos");
+    let chord = egui::Modifiers { ctrl: !mac, mac_cmd: mac, command: true, ..Default::default() };
+    vec![
+        egui::Event::ModifiersChanged(chord),
+        egui::Event::Key { key: egui::Key::W, physical_key: Some(egui::Key::W), pressed: true, repeat: false, modifiers: chord },
+        egui::Event::Key { key: egui::Key::W, physical_key: Some(egui::Key::W), pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        egui::Event::Text(text.into()),
+    ]
+}
+
+/// Regression test for #10135 (restored under #7317): Mod+W and typed text delivered to a child
+/// window in the same frame must close the child without letting the remaining text reach the
+/// closing document or the document behind it.
+#[test]
+fn keys_after_closing_a_window_go_nowhere() {
+    let mut rig = Rig::new();
+    let mut a = app("First");
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+    let child = a.active_viewport();
+    assert_ne!(child, ViewportId::ROOT);
+    rig.focus(child);
+    rig.frames(&mut a, 2);
+
+    rig.frame_events(&mut a, Vec::new(), mod_w_and_text("x"));
+    rig.frames(&mut a, 1);
+    assert_eq!(a.window_count(), 1, "the child window closed");
+    rig.frames(&mut a, 2);
+    assert_eq!(text(&a), "First", "keys after closing a window go nowhere");
+}
+
+/// #10135: typing before Mod+W lands in the child (so Save Changes prompts for it), while text
+/// after Mod+W in the same frame is dropped and never reaches the closing document or the prompt.
+#[test]
+fn typing_before_same_frame_close_lands_while_typing_after_is_dropped() {
+    let mut rig = Rig::new();
+    let mut a = app("First");
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+    let child = a.active_viewport();
+    assert_ne!(child, ViewportId::ROOT);
+    rig.focus(child);
+    rig.frames(&mut a, 2);
+
+    let mut same_frame = vec![egui::Event::Text("a".into())];
+    same_frame.extend(mod_w_and_text("b"));
+    rig.frame_events(&mut a, Vec::new(), same_frame);
+    rig.frames(&mut a, 1);
+    assert_eq!(a.window_count(), 2, "dirty child prompts to save before closing");
+    assert_eq!(prompt(&a).as_deref(), Some("saveChanges"));
+    assert_eq!(text(&a), "a", "only typing before Mod+W reached the child");
+    a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 1);
+    assert_eq!(text(&a), "First");
+}
+
+/// #10135: same-frame Mod+W and text on a dirty child window opens the Save Changes prompt
+/// without editing the child document.
+#[test]
+fn same_frame_close_and_text_on_dirty_child_does_not_edit_before_prompt() {
+    let mut rig = Rig::new();
+    let mut a = app("First");
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Draft"})).unwrap();
+    rig.frames(&mut a, 2);
+    let child = a.active_viewport();
+    assert_ne!(child, ViewportId::ROOT);
+    rig.focus(child);
+    rig.frames(&mut a, 2);
+
+    rig.frame_events(&mut a, Vec::new(), mod_w_and_text("x"));
+    rig.frames(&mut a, 1);
+    assert_eq!(prompt(&a).as_deref(), Some("saveChanges"));
+    assert_eq!(text(&a), "Draft", "text after Mod+W must not edit the closing dirty child");
+}
+
+/// #10135: same-frame Mod+W and text on the sole clean window closes the document without typing
+/// into the empty placeholder.
+#[test]
+fn same_frame_close_and_text_on_last_window_leaves_no_document_clean() {
+    let mut rig = Rig::new();
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 3);
+    assert!(a.has_document());
+
+    rig.frame_events(&mut a, mod_w_and_text("x"), Vec::new());
+    rig.frames(&mut a, 1);
+    assert!(!a.has_document(), "Mod+W closed the sole clean document");
+    assert_eq!(text(&a), "", "text after Mod+W must not reach the placeholder document");
+}
+
+/// #10135: in single-window mode (web), same-frame Mod+W and text closes the active clean document
+/// without typing into the underlying document.
+#[test]
+fn same_frame_close_and_text_in_single_window_mode_leaves_previous_document_clean() {
+    let mut rig = Rig::new();
+    let mut a = app("First");
+    a.windows.single();
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+
+    rig.frame_events(&mut a, mod_w_and_text("x"), Vec::new());
+    rig.frames(&mut a, 1);
+    assert_eq!(a.session.documents().len(), 1, "clean second document closed");
+    assert_eq!(text(&a), "First", "text after Mod+W must not reach the underlying document");
+}
+
+/// Alt+Q, then `key` with the platform's command modifier, in one frame.
+#[cfg(not(target_os = "macos"))]
+fn alt_q_then(key: egui::Key) -> Vec<egui::Event> {
+    let press = |key, modifiers| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    vec![
+        egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+        press(egui::Key::Q, egui::Modifiers::ALT),
+        egui::Event::ModifiersChanged(ctrl),
+        press(key, ctrl),
+        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+    ]
+}
+
+/// Whether Search Commands was asked for: its dialog, or the title bar's search box.
+#[cfg(not(target_os = "macos"))]
+fn search_open(a: &WordApp) -> bool {
+    crate::chrome::search::is_open(a) || a.dialog_host.open_dialogs().into_iter().any(|d| d.key.as_deref() == Some("commands"))
+}
+
+/// #10135: a key after Alt+Q that opens another window cancels the search: it opens neither there nor
+/// in its own window when that one is shown again.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_search_key_followed_by_a_new_window_does_not_open_later() {
+    let mut rig = Rig::new();
+    let mut a = app("First");
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 3);
+    let first = a.windows.shown();
+    rig.frame_events(&mut a, alt_q_then(egui::Key::N), Vec::new());
+    assert_ne!(a.windows.shown(), first, "Ctrl+N opened a window");
+    rig.frame(&mut a);
+    assert!(!search_open(&a), "not in the new window");
+    a.focus_window(first);
+    for _ in 0..3 {
+        rig.frame(&mut a);
+        assert_eq!(a.windows.shown(), first);
+        assert!(!search_open(&a), "not when its window returns");
+    }
+}
+
+/// #10135: a key after Alt+Q that opens Save Changes cancels the search: nothing opens over the prompt.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_search_key_followed_by_a_close_does_not_open_over_the_prompt() {
+    let mut rig = Rig::new();
+    let mut a = app("First");
+    a.run("text.insert", json!({"text": "Draft"})).unwrap();
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 3);
+    rig.frame_events(&mut a, alt_q_then(egui::Key::W), Vec::new());
+    assert_eq!(prompt(&a).as_deref(), Some("saveChanges"));
+    for _ in 0..3 {
+        rig.frame(&mut a);
+        assert!(!search_open(&a));
+        assert_eq!(prompt(&a).as_deref(), Some("saveChanges"));
+    }
+}
+
 /// A window whose document closed without the windows following (an agent closed it) isn't
 /// drawn or made active; the next frame closes it.
 #[test]

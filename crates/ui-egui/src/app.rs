@@ -130,6 +130,7 @@ impl WordApp {
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
             pass_roots: None,
+            deferred_dialogs: Vec::new(),
             capture_token: 0,
             native_scale: 1.0,
             software_drawing: false,
