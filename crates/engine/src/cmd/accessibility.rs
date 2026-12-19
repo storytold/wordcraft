@@ -469,33 +469,42 @@ impl Checker<'_> {
     /// A repeated label/prose pattern provides stronger evidence than a single prominent line.
     fn visual_headings(&mut self) {
         let doc = self.doc;
-        let mut pending = None;
-        let mut previous: Option<(usize, f32, bool)> = None;
+        let mut pending: Vec<(usize, f32)> = Vec::new();
+        let mut previous: Vec<(usize, f32, bool)> = Vec::new();
         for (index, block) in doc.body.iter().enumerate() {
             match block.as_para().and_then(|para| visual_heading_paragraph(doc, para)) {
                 Some(VisualParagraph::Label(size)) => {
-                    if pending.replace((index, size)).is_some() {
-                        previous = None;
-                    }
+                    pending.push((index, size));
                 }
                 Some(VisualParagraph::Prose { size: prose_size, substantial }) => {
-                    let Some((at, size)) = pending.take() else { continue };
-                    if !substantial || size < prose_size * 1.25 {
-                        previous = None;
+                    if pending.is_empty() {
                         continue;
                     }
-                    let matched = previous.filter(|&(_, last_size, _)| (size - last_size).abs() < 0.1);
-                    if let Some((last, _, reported)) = matched {
-                        if !reported {
-                            self.visual_heading_at(last);
-                        }
-                        self.visual_heading_at(at);
+                    let labels = std::mem::take(&mut pending);
+                    if !substantial {
+                        previous.clear();
+                        continue;
                     }
-                    previous = Some((at, size, matched.is_some()));
+                    for (at, size) in labels {
+                        if size < prose_size * 1.25 {
+                            previous.retain(|&(_, last_size, _)| (size - last_size).abs() >= 0.1);
+                            continue;
+                        }
+                        if let Some(prev) = previous.iter_mut().find(|&&mut (_, last_size, _)| (size - last_size).abs() < 0.1) {
+                            let (last, _, reported) = *prev;
+                            if !reported {
+                                self.visual_heading_at(last);
+                            }
+                            self.visual_heading_at(at);
+                            *prev = (at, size, true);
+                        } else {
+                            previous.push((at, size, false));
+                        }
+                    }
                 }
                 None => {
-                    pending = None;
-                    previous = None;
+                    pending.clear();
+                    previous.clear();
                 }
             }
         }
@@ -957,6 +966,19 @@ mod tests {
         let mut interrupted = Document::from_text(&text);
         style_heading_labels(&mut interrupted, &[0, 3], 20.0);
         assert!(visual_heading_paths(interrupted).is_empty(), "blank paragraphs break the repeated pattern");
+    }
+
+    #[test]
+    fn accessibility_reports_stacked_visual_heading_labels() {
+        let text = ["Part one", "Chapter 1", PROSE, "Part two", "Chapter 2", PROSE].join("\n");
+        let mut hierarchical = Document::from_text(&text);
+        style_heading_labels(&mut hierarchical, &[0, 3], 20.0);
+        style_heading_labels(&mut hierarchical, &[1, 4], 16.0);
+        assert_eq!(visual_heading_paths(hierarchical), [json!([0]), json!([3]), json!([1]), json!([4])]);
+
+        let mut same_size = Document::from_text(&text);
+        style_heading_labels(&mut same_size, &[0, 1, 3, 4], 20.0);
+        assert_eq!(visual_heading_paths(same_size), [json!([0]), json!([1]), json!([3]), json!([4])]);
     }
 
     #[test]
