@@ -341,6 +341,50 @@ fn formatting_controls_stack_into_two_rows() {
     assert!(align_left.min.y >= size.max.y, "Align Left ({align_left:?}) must sit strictly below Font Size ({size:?})");
 }
 
+/// #9350: each wheel step in the floating Font box changes the selection's font when the wheel stops.
+#[test]
+fn the_wheel_in_the_floating_font_box_steps_the_font_and_keeps_focus() {
+    let mut h = bar_over("brown fox");
+    h.state_mut().run("format.font", json!({"name": "Inter"})).unwrap();
+    steps(&mut h);
+    let viewport = canvas(&h);
+    let box_node = h
+        .query_all_by_role(Role::ComboBox)
+        .find(|n| viewport.contains_rect(n.rect()) && n.accesskit_node().label().as_deref() == Some("Font"))
+        .expect("the floating toolbar has a Font box");
+    box_node.focus();
+    steps(&mut h);
+
+    let box_focused = |h: &H| {
+        h.query_all_by_role(Role::ComboBox)
+            .find(|n| viewport.contains_rect(n.rect()) && n.accesskit_node().label().as_deref() == Some("Font"))
+            .expect("the floating toolbar has a Font box")
+            .is_focused()
+    };
+    assert!(box_focused(&h), "the floating Font box has the keyboard before the wheel");
+
+    let notch = |h: &mut H, dy| {
+        h.event(egui::Event::PointerMoved(font_box(h).center()));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        crate::test_harness::frames(h, 8);
+    };
+    assert_eq!(format_state(&mut h)["font"], "Inter");
+    notch(&mut h, -1.0);
+    // A notch with a negative delta steps to the next family in the catalog's list after Inter.
+    assert_eq!(format_state(&mut h)["font"], "JetBrains Mono", "one notch steps to the next font");
+    assert!(!h.state().canvas.focused(&h.ctx), "a wheel commit leaves the keyboard in the toolbar");
+    assert!(box_focused(&h), "the floating Font box keeps the keyboard after the first notch");
+    notch(&mut h, 1.0);
+    assert_eq!(format_state(&mut h)["font"], "Inter", "the opposite notch steps back while the box keeps focus");
+    assert!(box_focused(&h), "the floating Font box keeps the keyboard after the second notch");
+}
+
 /// #7482: Hovering the split buttons for highlight and font colour previews their command.
 #[test]
 fn hovering_the_colour_buttons_previews_their_colour() {
@@ -437,6 +481,32 @@ fn the_bar_stays_put_under_an_alignment_preview() {
     hover_at(&mut h, align_right.center());
     assert_eq!(h.state().canvas.command_previewed, Some(("para.alignRight".to_string(), json!({}))));
     assert_eq!(h.state().canvas.mini_anchor, Some(anchor), "the alignment preview must not move the toolbar");
+}
+
+/// #10591: a wide window has room for a second sheet beside the first. Hovering Grow Font
+/// must not move the button out from under the pointer when the larger text spills onto it.
+#[test]
+fn grow_font_waits_for_a_click_before_adding_a_sheet() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("layout.margins", json!({"top":36,"bottom":36,"left":36,"right":36})).unwrap();
+    a.run("layout.size", json!({"width":360,"height":360})).unwrap();
+    a.run("text.insert", json!({"text":"Delivery schedule\nMonday\nTuesday\nWednesday\nThursday\nFriday\nSaturday\nSunday"})).unwrap();
+    a.run("select.all", json!({})).unwrap();
+    a.run("format.size", json!({"size":26})).unwrap();
+    let mut h = bar_over_app(a);
+    let sheets = h.state().canvas.laid_page_rects().to_vec();
+    assert_eq!(sheets.len(), 1);
+    let grow = member(&h, "Increase Font Size").unwrap();
+    h.event(egui::Event::PointerMoved(grow.center()));
+    for _ in 0..8 {
+        crate::test_harness::frame(&mut h);
+        assert_eq!(h.state().canvas.laid_page_rects(), sheets, "the preview keeps the sheet in place");
+        assert_eq!(member(&h, "Increase Font Size"), Some(grow));
+    }
+    assert_eq!(format_state(&mut h)["size"], json!(26.0));
+    click_at(&mut h, grow.center());
+    assert_eq!(format_state(&mut h)["size"], json!(28.0));
+    assert_eq!(h.state().canvas.laid_page_rects().len(), 2, "committing the edit adds the second sheet");
 }
 
 /// While a preview is shown the page holds its scroll position, though the previewed text
@@ -1005,24 +1075,41 @@ fn automatic_and_no_color_preview_on_hover() {
     }
 }
 
-/// A size typed into the bar's size box applies when Enter is pressed. The box's
-/// text was rebuilt from the selection on every pass, so what was typed was gone by then.
+fn type_size(h: &mut H, typed: &str) {
+    let at = size_box(h).center();
+    click_at(h, at);
+    press_key(h, egui::Key::A, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
+    h.event(egui::Event::Text(typed.into()));
+    steps(h);
+}
+
+/// Enter takes the field's text even when it also matches the start of a listed size.
 #[test]
 fn a_size_typed_into_the_bar_size_box_applies_on_enter() {
     let mut h = bar_over("brown fox");
-    for typed in ["20", "16.5"] {
+    for typed in ["20", "16.5", "4", "4", "1"] {
         h.state_mut().run("select.text", json!({"text": "brown fox"})).unwrap();
         steps(&mut h);
         let selection = h.state().session.sel.clone();
         let before = format_state(&mut h).get("size").and_then(Value::as_f64);
-        let at = size_box(&h).center();
-        click_at(&mut h, at);
-        press_key(&mut h, egui::Key::A, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
-        h.event(egui::Event::Text(typed.into()));
-        steps(&mut h);
+        type_size(&mut h, typed);
         assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), before, "typing {typed} alone changes nothing");
         press_key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
         assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), typed.parse::<f64>().ok(), "Enter applies the typed size {typed}");
         assert_eq!(h.state().session.sel, selection, "the selection stays");
     }
+}
+
+#[test]
+fn an_explicit_pick_from_the_filtered_size_box_applies() {
+    let mut h = bar_over("brown fox");
+    type_size(&mut h, "1");
+    press_key(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    press_key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), Some(10.5));
+
+    type_size(&mut h, "4");
+    let row = h.get_by_label("48").rect().center();
+    click_at(&mut h, row);
+    assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), Some(48.0));
 }
