@@ -30,6 +30,12 @@ pub struct ViewState {
     #[serde(default)]
     pub style_inspector: bool,
     pub comments_pane: bool,
+    /// Review › Comments › Show Comments (#10943): whether comments are currently displayed (in `comments_mode`).
+    #[serde(default = "on")]
+    pub show_comments: bool,
+    /// Review › Comments › Show Comments ▾ (#10943): contextual margin balloons vs. side-pane list.
+    #[serde(default)]
+    pub comments_mode: CommentViewMode,
     /// The Clipboard pane (Home › Clipboard): items collected by Copy and Cut.
     #[serde(default)]
     pub clipboard_pane: bool,
@@ -172,6 +178,34 @@ impl ViewState {
     }
 }
 
+/// How comments appear when `ViewState::show_comments` is on (#10943).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommentViewMode {
+    /// Balloons in the margin beside their anchored text.
+    #[default]
+    Contextual,
+    /// All comments listed in the Comments side pane.
+    List,
+}
+
+impl CommentViewMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            CommentViewMode::Contextual => "contextual",
+            CommentViewMode::List => "list",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "contextual" => Some(CommentViewMode::Contextual),
+            "list" => Some(CommentViewMode::List),
+            _ => None,
+        }
+    }
+}
+
 impl Default for ViewState {
     fn default() -> Self {
         ViewState {
@@ -189,6 +223,8 @@ impl Default for ViewState {
             styles_pane_dock: StylesPaneDock::Right,
             style_inspector: false,
             comments_pane: false,
+            show_comments: true,
+            comments_mode: CommentViewMode::Contextual,
             clipboard_pane: false,
             smart_art_pane: false,
             accessibility_pane: false,

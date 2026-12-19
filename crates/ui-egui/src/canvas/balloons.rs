@@ -337,7 +337,8 @@ fn collect_items(app: &WordApp, layout: &DocLayout, only_shown: bool, shown: Opt
         palette.get(ai % palette.len().max(1)).copied().unwrap_or(Color32::GRAY)
     };
     let markup = &app.session.prefs.markup;
-    let comments = if markup.comments { wordcraft_engine::cmd::review::comment_list(&app.session) } else { Vec::new() };
+    let comments =
+        if app.session.view.show_comments && markup.comments { wordcraft_engine::cmd::review::comment_list(&app.session) } else { Vec::new() };
     for (id, pos) in comments {
         let Some(pos) = pos else { continue };
         let Some(comment) = comments_by_id.get(&id) else { continue };
