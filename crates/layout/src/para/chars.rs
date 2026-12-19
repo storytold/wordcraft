@@ -9,11 +9,17 @@ pub(super) struct SegKey {
     pub(super) complex: bool,
     /// Odd bidi level: shaped right to left.
     pub(super) rtl: bool,
+    /// Fallback face keeps a Times New Roman twin's line height because Times New Roman covers the character.
+    pub(super) twin_height: bool,
 }
 
 impl SegKey {
     pub(super) fn same(&self, o: &SegKey) -> bool {
-        self.face.map(|f| f.id()) == o.face.map(|f| f.id()) && self.small == o.small && self.complex == o.complex && self.rtl == o.rtl
+        self.face.map(|f| f.id()) == o.face.map(|f| f.id())
+            && self.small == o.small
+            && self.complex == o.complex
+            && self.rtl == o.rtl
+            && self.twin_height == o.twin_height
     }
 }
 
@@ -149,20 +155,33 @@ pub(super) const MISSING_SANS_FONT: &str = "Calibri";
 /// Rules 2 to 4 skip a Thai font (drawn in a Thai face, #1549), a symbol font, and a font with
 /// substitutes of its own (Times New Roman is roman in every font table, and where it isn't
 /// installed Liberation Serif has its metrics; Word never meets it missing): those keep `font`,
-/// which [`wordcraft_fonts::word::resolve`] substitutes. Rules 2 and 4 also skip a fallback list
+/// which [`wordcraft_fonts::word::resolve`] substitutes. Aptos is one of these on purpose: Word would
+/// draw it per rule 4, but we draw it in the bundled Inter (docs/adr/0002-inter-default-font.md). Rules 2 and 4 also skip a fallback list
 /// (`Liberation Sans;Arial`, #5843), which its own candidates draw.
 pub(super) fn lookup_family<'f>(doc: &'f Document, font: &'f str) -> &'f str {
-    lookup(doc, font, true)
+    lookup_family_in(wordcraft_fonts::FontDb::global(), doc, font)
+}
+
+#[cfg(test)]
+/// The family to look a run's East Asian (`w:eastAsia`) or complex-script (`w:cs`) font up as:
+/// rules 1 and 3 of [`lookup_family`], not the core fonts of rule 2 nor the Calibri of rule 4,
+/// which have no CJK; a missing one keeps its name, and the script's own fallback draws it.
+pub(super) fn lookup_script_family<'f>(doc: &'f Document, font: &'f str) -> &'f str {
+    lookup_script_family_in(wordcraft_fonts::FontDb::global(), doc, font)
+}
+
+pub(super) fn lookup_family_in<'f>(db: &wordcraft_fonts::FontDb, doc: &'f Document, font: &'f str) -> &'f str {
+    lookup_in(db, doc, font, true)
 }
 
 /// The family to look a run's East Asian (`w:eastAsia`) or complex-script (`w:cs`) font up as:
 /// rules 1 and 3 of [`lookup_family`], not the core fonts of rule 2 nor the Calibri of rule 4,
 /// which have no CJK; a missing one keeps its name, and the script's own fallback draws it.
-pub(super) fn lookup_script_family<'f>(doc: &'f Document, font: &'f str) -> &'f str {
-    lookup(doc, font, false)
+pub(super) fn lookup_script_family_in<'f>(db: &wordcraft_fonts::FontDb, doc: &'f Document, font: &'f str) -> &'f str {
+    lookup_in(db, doc, font, false)
 }
 
-fn lookup<'f>(doc: &'f Document, font: &'f str, run_font: bool) -> &'f str {
+fn lookup_in<'f>(db: &wordcraft_fonts::FontDb, doc: &'f Document, font: &'f str, run_font: bool) -> &'f str {
     let settings = &doc.settings;
     // A fallback list (`Liberation Serif;Times New Roman`) is in a class when one of its
     // candidates is.
@@ -174,16 +193,15 @@ fn lookup<'f>(doc: &'f Document, font: &'f str, run_font: bool) -> &'f str {
     if alternate.is_none() && !roman && (!run_font || font.trim().is_empty()) {
         return font;
     }
-    let db = wordcraft_fonts::FontDb::global();
     let installed = |f: &str| db.has_family(f) || db.has_family(wordcraft_fonts::word::charset_base_family(f));
     // A fallback list is there when one of its candidates is.
-    let missing = if font.contains(';') { wordcraft_fonts::word::resolve(font, false, false).substituted } else { !installed(font) };
+    let missing = if font.contains(';') { wordcraft_fonts::word::resolve_in(db, font, false, false).substituted } else { !installed(font) };
     if !missing {
         return font;
     }
     // Calibri has no list of its own because the generic sans list is its (Carlito first).
     let drawable =
-        |f: &&str| !f.is_empty() && (installed(f) || wordcraft_fonts::word::has_installed_substitute(f) || f.eq_ignore_ascii_case("Calibri"));
+        |f: &&str| !f.is_empty() && (installed(f) || wordcraft_fonts::word::has_installed_substitute_in(db, f) || f.eq_ignore_ascii_case("Calibri"));
     // ECMA-376 calls the alternate a comma-separated list, but Word reads the whole value as one
     // name (MS-OE376 2.1.264), so a value with a comma names a font that isn't there.
     if let Some(alt) = alternate.map(str::trim).filter(drawable) {
@@ -231,7 +249,20 @@ fn core_font_named_by(font: &str) -> Option<&'static str> {
 /// table alternate, #2702), and its stand-in `primary` lacks some of the run's Thai or Latin
 /// characters; then the first face covering all of them, if one does. Other families keep Latin
 /// text in their own substitute, as Word does.
+#[cfg(test)]
 pub(crate) fn thai_run_face(font: &str, substituted: bool, primary: FaceRef, text: &str, bold: bool, italic: bool) -> Option<FaceRef> {
+    thai_run_face_in(wordcraft_fonts::FontDb::global(), font, substituted, primary, text, bold, italic)
+}
+
+pub(crate) fn thai_run_face_in(
+    db: &wordcraft_fonts::FontDb,
+    font: &str,
+    substituted: bool,
+    primary: FaceRef,
+    text: &str,
+    bold: bool,
+    italic: bool,
+) -> Option<FaceRef> {
     if !substituted || !wordcraft_fonts::word::is_thai_family(font) {
         return None;
     }
@@ -239,7 +270,7 @@ pub(crate) fn thai_run_face(font: &str, substituted: bool, primary: FaceRef, tex
     if run.iter().all(|c| primary.covers(*c)) {
         return None;
     }
-    wordcraft_fonts::FontDb::global().fallback_for_run(&run, primary.id(), bold, italic).map(|f| FaceRef::of(&f))
+    db.fallback_for_run(&run, primary.id(), bold, italic).map(|f| FaceRef::of(&f))
 }
 
 /// Text a Thai substitute draws: Thai letters, digits and signs (฿), and Latin letters, digits
@@ -274,31 +305,7 @@ fn theme_ea_face(doc: &Document, major: bool) -> Option<&str> {
             (k == key && t == kind && w == which && !face.trim().is_empty()).then_some(face)
         })
     };
-    find("face", "ea").or_else(|| {
-        let settings = craft_xml::parse(doc.passthrough.get("wordcraft:settings.orig")?).ok()?;
-        let lang = settings.child(craft_xml::Local("themeFontLang"))?.attr_local("eastAsia")?;
-        find("script", theme_ea_script(lang)?)
-    })
-}
-
-/// The East Asian scripts used by theme font entries. An explicit script takes precedence
-/// over the language's usual script, including Traditional Chinese outside Taiwan/Hong Kong.
-fn theme_ea_script(lang: &str) -> Option<&'static str> {
-    let mut parts = lang.trim().split(['-', '_']);
-    let language = parts.next()?;
-    let rest: Vec<_> = parts.collect();
-    if let Some(script) = rest.iter().find_map(|p| ["Hans", "Hant", "Jpan", "Hang"].into_iter().find(|s| s.eq_ignore_ascii_case(p))) {
-        return Some(script);
-    }
-    if language.eq_ignore_ascii_case("ja") {
-        Some("Jpan")
-    } else if language.eq_ignore_ascii_case("ko") {
-        Some("Hang")
-    } else if language.eq_ignore_ascii_case("zh") {
-        Some(if rest.iter().any(|p| ["TW", "HK", "MO"].iter().any(|r| r.eq_ignore_ascii_case(p))) { "Hant" } else { "Hans" })
-    } else {
-        None
-    }
+    find("face", "ea").or_else(|| find("script", doc.settings.theme_ea_script.as_deref()?))
 }
 
 /// The East Asian font effective for a run (`w:eastAsiaTheme` takes precedence over `w:eastAsia`,

@@ -84,7 +84,7 @@ impl From<&CharProps> for ResolvedChar {
     fn from(c: &CharProps) -> Self {
         ResolvedChar {
             // A symbol character is shown in its own font (`w:sym`), whatever the run's font.
-            font: c.shown_font().map(str::to_string).unwrap_or_else(|| crate::styles::BODY_FONT.to_string()),
+            font: c.shown_font().map(str::to_string).unwrap_or_else(|| crate::styles::UNNAMED_FONT.to_string()),
             size: c.size.unwrap_or(crate::props::DEFAULT_FONT_SIZE).clamp(1.0, 1638.0),
             bold: c.bold.unwrap_or(false),
             italic: c.italic.unwrap_or(false),
@@ -119,7 +119,7 @@ impl From<&CharProps> for ResolvedChar {
             lang: c.lang.clone(),
             rtl: c.rtl.unwrap_or(false),
             cs: c.cs.unwrap_or(false),
-            font_cs: c.font_cs.clone().or_else(|| c.font.clone()).unwrap_or_else(|| crate::styles::BODY_FONT.to_string()),
+            font_cs: c.font_cs.clone().or_else(|| c.font.clone()).unwrap_or_else(|| crate::styles::UNNAMED_FONT.to_string()),
             font_ea: c.font_ea.clone(),
             font_ea_theme: c.font_ea_theme,
             size_cs: c.size_cs.or(c.size).unwrap_or(crate::props::DEFAULT_FONT_SIZE).clamp(1.0, 1638.0),
@@ -239,6 +239,10 @@ pub struct ResolvedPara {
     /// point values; see [`ResolvedPara::set_char_unit`].
     #[serde(default)]
     pub indent_chars: [f32; 3],
+    /// Space before and after in lines (0 = in points), which wins over the point values; see
+    /// [`ResolvedPara::set_line_unit`].
+    #[serde(default)]
+    pub space_lines: [f32; 2],
 }
 
 const MAX_INDENT: f32 = 1584.0; // 22"
@@ -262,9 +266,28 @@ impl ResolvedPara {
             }
         }
     }
+
+    /// Turn the space before and after given in lines into points, one line being `line` points:
+    /// 12 pt, or the line pitch of a document grid with lines (as Word measures `w:beforeLines`).
+    /// Automatic (HTML-style) spacing keeps its own size.
+    pub fn set_line_unit(&mut self, line: f32) {
+        let line = if line.is_finite() { line.clamp(1.0, 1584.0) } else { LINE_UNIT };
+        let [b, a] = self.space_lines;
+        for (lines, pts, auto) in [(b, &mut self.space_before, self.before_auto), (a, &mut self.space_after, self.after_auto)] {
+            if lines != 0.0 && !auto {
+                *pts = (lines * line).clamp(0.0, MAX_SPACE);
+            }
+        }
+    }
 }
 
+/// One line of paragraph spacing in lines without a line grid (Word's fixed 12 pt).
+pub const LINE_UNIT: f32 = 12.0;
+const MAX_SPACE: f32 = 1584.0;
+
 impl ResolvedPara {
+    /// The resolved form of the cascaded properties `p` of a paragraph in style `style`: defaults
+    /// filled in and values clamped. Character and line units stay as given until converted.
     fn from(p: &ParaProps, style: &str) -> ResolvedPara {
         let clampi = |v: Option<f32>| v.unwrap_or(0.0).clamp(-MAX_INDENT, MAX_INDENT);
         let mut tabs: Vec<TabStop> =
@@ -323,12 +346,15 @@ impl ResolvedPara {
             snap_to_grid: p.snap_to_grid.unwrap_or(true),
             indent_chars: [p.indent_left_chars, p.indent_right_chars, p.indent_first_chars]
                 .map(|c| c.filter(|c| c.is_finite()).unwrap_or(0.0).clamp(-MAX_CHARS, MAX_CHARS)),
+            space_lines: [p.space_before_lines, p.space_after_lines].map(|l| l.filter(|l| l.is_finite()).unwrap_or(0.0).clamp(0.0, MAX_LINES)),
         }
     }
 }
 
 /// The largest indent in characters (Word allows indents up to 22").
 const MAX_CHARS: f32 = 1584.0;
+/// The most space in lines (Word allows spacing up to 1584 pt, 132 lines of 12 pt).
+const MAX_LINES: f32 = 132.0;
 
 impl StyleSheet {
     /// Paragraph properties after defaults and the style chain (without direct formatting).
@@ -356,6 +382,7 @@ impl StyleSheet {
             }
         }
         pp.style = None;
+        cp.fmt_change = None;
         (pp, cp)
     }
 
@@ -384,10 +411,11 @@ impl StyleSheet {
                     }
                 }
             }
+            cp.fmt_change = None;
             cp
         };
         let mut with = self.default_chr.clone();
-        with.overlay(&CharProps { style: None, ..table.clone() });
+        with.overlay(&CharProps { style: None, fmt_change: None, ..table.clone() });
         diff_patch(&chain(with), &chain(self.default_chr.clone()))
     }
 
@@ -421,6 +449,10 @@ impl StyleSheet {
         if rp.indent_chars.iter().any(|c| *c != 0.0) {
             rp.set_char_unit(self.resolve_char(Some(&style), &CharProps::default()).size);
         }
+        // Spacing in lines: 12 pt lines here; layout uses the section's line grid if it has one.
+        if rp.space_lines.iter().any(|l| *l != 0.0) {
+            rp.set_line_unit(LINE_UNIT);
+        }
         rp
     }
 
@@ -436,7 +468,7 @@ impl StyleSheet {
     pub fn resolve_char_in(&self, para_style: Option<&str>, table: Option<&CharProps>, c: &CharProps) -> ResolvedChar {
         let mut defaults = self.default_chr.clone();
         if let Some(t) = table {
-            defaults.overlay(&CharProps { style: None, ..t.clone() });
+            defaults.overlay(&CharProps { style: None, fmt_change: None, ..t.clone() });
         }
         let (_, mut cp) = self.para_style_props_over(para_style.unwrap_or("Normal"), ParaProps::default(), defaults);
         if let Some(cs) = c.style.as_deref() {
@@ -448,6 +480,7 @@ impl StyleSheet {
         }
         // Only a character itself has a symbol font of its own (`w:sym`); a style never gives one.
         cp.sym_font = None;
+        cp.fmt_change = None;
         let mut direct = c.clone();
         direct.style = None;
         cp.overlay(&direct);
@@ -638,5 +671,30 @@ mod tests {
         let back: ResolvedPara = serde_json::from_value(v).unwrap();
         assert_eq!(back.padding, [0.0; 4]);
         assert_eq!(back, ResolvedPara { padding: [0.0; 4], ..p });
+    }
+
+    #[test]
+    fn style_formatting_change_does_not_mark_resolved_runs_as_revised() {
+        let mut s = StyleSheet::builtin();
+        if let Some(h) = s.get_mut("Heading1") {
+            h.chr.fmt_change = crate::props::PropChange::boxed(3, CharProps { bold: Some(true), ..Default::default() });
+        }
+        if let Some(st) = s.get_mut("Strong") {
+            st.chr.fmt_change = crate::props::PropChange::boxed(4, CharProps { italic: Some(true), ..Default::default() });
+        }
+
+        // Paragraph style Heading 1 run with no direct change:
+        let run_heading = s.resolve_char(Some("Heading1"), &CharProps::default());
+        assert_eq!(run_heading.fmt, None, "style definition fmt_change must not propagate to run rc.fmt");
+
+        // Character style Strong run with no direct change:
+        let run_strong = s.resolve_char(None, &CharProps { style: Some("Strong".into()), ..Default::default() });
+        assert_eq!(run_strong.fmt, None, "character style definition fmt_change must not propagate to run rc.fmt");
+
+        // Run that has its OWN direct formatting change:
+        let direct =
+            CharProps { style: Some("Strong".into()), fmt_change: crate::props::PropChange::boxed(7, CharProps::default()), ..Default::default() };
+        let run_direct = s.resolve_char(Some("Heading1"), &direct);
+        assert_eq!(run_direct.fmt, Some(7), "direct formatting fmt_change on run must be preserved");
     }
 }
