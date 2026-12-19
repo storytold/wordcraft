@@ -10,6 +10,8 @@
 
 > **Comments pane** · 2026-12-18 · Text in a read-only comment card can be copied. Margin balloons retain their existing selection behavior (#11351).
 
+> **Interface scaling update** · 2026-12-19 · The Options interface size dropdown includes a 110% quick pick (#11574).
+
 > **View windows update** · 2026-12-11 · Gap 27 now distinguishes monitor-edge wrapping from fitting above the taskbar (#8943).
 
 > **Equation preservation update:** 2026-10-28 · The equation editor refuses newly excessive nesting before save (#3618), including typed build-up and build-up on caret movement. Empty and hidden arguments count toward a reader-safe budget, with room for native matrix/list containers and enclosing table cells. Existing deeper trees can be reduced. This does not change table/content-control import limits or readiness estimates.
@@ -265,6 +267,8 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 > 2026-12-12 · Font rescans invalidate fallback searches that started against an older catalog (#8934).
 > 2026-12-11 · Gap 4 narrowed. Chart and SmartArt labels now share the body text fallback for missing check boxes (#8506).
+
+> 2026-12-19 · The interface size preset list includes 110% between 100% and 125% (#11574).
 
 > 2026-11-10 · Gap 1: the opt-in `cargo xtask docx-corpus` runner opens, renders, saves and reopens a local `.docx` directory and reports text and page-count differences; no corpus is checked in and no Word comparison exists, so the gap stays open and readiness is unchanged.
 
