@@ -546,6 +546,25 @@ mod tests {
         assert!(app.edits_gesture.is_none());
     }
 
+    /// The pictures of pasted HTML are fetched only for the person's own paste: the same paste run by a
+    /// pass that plays injected input (an agent's Enter on a Paste Special dialog it filled) makes no
+    /// request.
+    #[test]
+    fn injected_input_never_fetches_the_pictures_of_pasted_html() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let html = format!(r#"<p>Hi</p><img src="http://127.0.0.1:{port}/photo.png" alt="pic">"#);
+        let requested = |injected: bool| {
+            let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), Default::default());
+            app.pass_injected = injected;
+            app.run("edit.paste", json!({"text": "Hi", "html": html})).unwrap();
+            listener.accept().is_ok()
+        };
+        assert!(!requested(true), "an injected pass made WordCraft request the URL");
+        assert!(requested(false), "the person's own paste fetches the picture");
+    }
+
     /// #7310: unimplemented Word feature catalog commands publish a disabled state so ribbon
     /// buttons and keytips bound to them resolve disabled instead of falling back to enabled.
     #[test]
