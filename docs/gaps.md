@@ -4,6 +4,8 @@
 
 > **Syllable justification update** · 2026-12-15 · Gap 4 narrowed for justified Balinese, Javanese and Kawi text (#7869). The layout tests cover cluster positions. Visual comparison with native fonts remains open.
 
+> **Subpixel page text update** · 2026-12-19 · Newly requested page rasters await an exact settled pixel size before using LCD text (#9441).
+
 > **Selection toolbar update** · 2026-12-12 · A hover that would add or remove a page waits for a click before reflowing the document (#10591).
 
 > **Pagination update** · 2026-12-17 · Gap 4 narrowed. A dropped initial now keeps following body paragraphs clear of the letter and its gap (#7934).
@@ -11,6 +13,8 @@
 > **Comments pane** · 2026-12-18 · Text in a read-only comment card can be copied. Margin balloons retain their existing selection behavior (#11351).
 
 > **View windows update** · 2026-12-11 · Gap 27 now distinguishes monitor-edge wrapping from fitting above the taskbar (#8943).
+
+> **Table typing update** · 2026-12-19 · Newly inserted tables retain explicit font and size settings when typing in any cell (#11536).
 
 > **Equation preservation update:** 2026-10-28 · The equation editor refuses newly excessive nesting before save (#3618), including typed build-up and build-up on caret movement. Empty and hidden arguments count toward a reader-safe budget, with room for native matrix/list containers and enclosing table cells. Existing deeper trees can be reduced. This does not change table/content-control import limits or readiness estimates.
 
@@ -254,6 +258,10 @@ Table rows and cells inside `mc:AlternateContent` use the same selected-branch p
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
 ## Revision history
+
+> 2026-12-19 · Insert Table keeps explicit caret font and size on new cells’ paragraph marks; regression covers typing and DOCX reopen (#11536).
+
+> 2026-12-19 · Newly rasterised pages use greyscale until the exact settled pixel size is known for subpixel text (#9441).
 
 > 2026-12-15 · Justification can wrap after a syllable and spread spare width across the line when spaces are scarce (#7869).
 

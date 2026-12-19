@@ -624,7 +624,7 @@ const FAMILY_CACHE_MAX: usize = 4096;
 /// Family names longer than this (bytes) are resolved but never remembered as string keys.
 const FAMILY_KEY_MAX: usize = 256;
 /// Maximum number of direct `FontDb::has_family` catalog scans per uncached fallback list
-/// for candidate names not present in [`FontDb::families`].
+/// for candidate names not present in [`FontDb::family_set`].
 const MAX_DIRECT_CANDIDATE_PROBES: usize = 32;
 
 /// Memoised fallback-list resolutions and installed-family lookups for the current [`FontDb::generation`].
@@ -680,7 +680,7 @@ fn candidate_has_family(db: &FontDb, local_families: Option<&std::collections::H
             *c = FallbackListMemo { generation, ..Default::default() };
         }
         if c.families.is_empty() {
-            c.families = db.families().into_iter().map(|f| f.to_ascii_lowercase()).collect();
+            c.families = db.family_set().as_ref().clone();
         }
         if c.families.contains(&lower) {
             return true;
@@ -1500,6 +1500,37 @@ mod tests {
         let r = resolve_in(&db, &list, false, false);
         assert!(!r.substituted);
         assert_eq!(r.face.family, "Source Serif 4");
+    }
+
+    /// #11435: a cataloged (not loaded) font named in a fallback list by a name `has_family`
+    /// accepts but [`FontDb::families`] leaves out (its PostScript name) still resolves after more
+    /// than `MAX_DIRECT_CANDIDATE_PROBES` absent candidates.
+    #[test]
+    fn private_db_resolves_installed_alias_past_probe_budget() {
+        let dir = std::env::temp_dir().join(format!("dc-word-alias-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let family = "Sysfont Alias";
+        // The PostScript name, renamed too (same length) so it doesn't name the bundled Source Sans 3.
+        let alias = "SysfontAliasRegular";
+        let mut data = crate::fontdb::tests::sysfonts::renamed_to("SourceSans3-Regular.ttf", family);
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+        for (from, to) in [(b"SourceSans3-Regular".to_vec(), alias.as_bytes().to_vec()), (utf16("SourceSans3-Regular"), utf16(alias))] {
+            while let Some(at) = data.windows(from.len()).position(|w| w == from) {
+                data[at..at + to.len()].copy_from_slice(&to);
+            }
+        }
+        std::fs::write(dir.join("Alias-Regular.ttf"), data).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir]);
+        let alias = alias.to_string();
+        assert!(db.has_family(&alias) && !db.is_loaded(&alias), "the full name is installed, not loaded");
+        assert!(!db.families().iter().any(|f| f.eq_ignore_ascii_case(&alias)), "the full name is not a family name");
+
+        let mut candidates: Vec<String> = (0..MAX_DIRECT_CANDIDATE_PROBES + 8).map(|i| format!("MissingAliasCandidate{i}")).collect();
+        candidates.push(alias);
+        let r = resolve_in(&db, &candidates.join(";"), false, false);
+        assert!(!r.substituted);
+        assert_eq!(r.face.family, family);
     }
 
     /// #9843: `heavy`, the condensed widths and the Powerline/no-ligature `pl`/`nl` variants leave the

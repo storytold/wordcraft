@@ -187,7 +187,7 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
         if a == b {
             return Err(CmdError::Params("select the content to save".into()));
         }
-        let frag = s.doc.copy_range(&a, &b);
+        let mut frag = s.doc.copy_range(&a, &b);
         if in_document {
             if name.trim().is_empty() {
                 return Err(CmdError::Params("a building block needs a name".into()));
@@ -204,6 +204,7 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
                 }),
             }
         } else {
+            frag.record_radio_origin(s.document_id());
             s.building_blocks.insert(name.to_string(), frag);
         }
     }
@@ -215,7 +216,11 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
     }
     if let Some(name) = p::str(v, "insert") {
         let frag = match s.building_blocks.get(name) {
-            Some(f) => f.clone(),
+            Some(f) => {
+                let mut frag = f.clone();
+                s.remap_pasted_radio_forms(&mut frag)?;
+                frag
+            }
             None => {
                 let e = document_entry(&s.doc, name, gallery).and_then(|i| s.doc.glossary.get(i));
                 let e = e.ok_or_else(|| CmdError::Params(format!("no Quick Part `{name}`")))?;

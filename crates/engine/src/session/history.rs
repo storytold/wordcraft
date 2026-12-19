@@ -1,9 +1,27 @@
 use super::doc_state::{MAX_UNDO, Selection, UNDO_LIST_MAX, Undo, next_math_session};
 use super::{Arc, Document, Pos, Session, StoryRef};
+use wordcraft_doc::edit::{Fragment, document_radio_form_ids};
 use wordcraft_doc::para::OBJ;
 use wordcraft_doc::{InlineObject, Paragraph};
 
 impl Session {
+    /// Allocate foreign form identities away from forms that can reappear in this document.
+    /// Clipboard and session building blocks are shared by all open documents. Undo and Redo
+    /// belong to this one.
+    pub(crate) fn remap_pasted_radio_forms(&self, fragment: &mut Fragment) -> wordcraft_doc::Result<()> {
+        let origin = self.document_id();
+        if !fragment.needs_radio_form_remap(origin) {
+            return Ok(());
+        }
+        let documents = std::iter::once(&self.doc).chain(self.history.iter().chain(&self.redo).map(|entry| &entry.doc));
+        let mut used = document_radio_form_ids(documents);
+        let clipboard = self.clipboard.iter().chain(self.clip_history.items().iter().map(|item| &item.fragment));
+        for copied in clipboard.chain(self.building_blocks.values()) {
+            copied.reserve_local_radio_forms(origin, &mut used);
+        }
+        fragment.remap_pasted_radio_forms(origin, used)
+    }
+
     /// Snapshot for undo before a change. Returns whether it took a step: typing that is
     /// already in an open step is not a new one.
     pub fn checkpoint(&mut self, label: &str) -> bool {

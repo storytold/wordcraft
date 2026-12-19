@@ -58,6 +58,22 @@ impl WordApp {
         if matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
             crate::dialogs_smart_art::close_typing_run(self);
         }
+        // A refused Word conversion must also leave a pending edit in the comment pane untouched.
+        if matches!(id, "file.save" | "file.saveAs") && self.session.doc.has_radio_controls() {
+            let target = params.get("path").and_then(Value::as_str).map(str::to_owned).or_else(|| {
+                if self.browser_saves() {
+                    Some(self.web_save_name(id))
+                } else {
+                    self.session.path.as_ref().filter(|_| id == "file.save").map(|path| path.to_string_lossy().into_owned())
+                }
+            });
+            if let Some(target) = target
+                && let Err(error) = wordcraft_engine::cmd::file::radio_export_warning(&self.session.doc, &target, &params)
+            {
+                self.status(error.clone());
+                return Err(error);
+            }
+        }
         // Comment text still being typed is written first, so a save or export has it and a
         // close, New or Open counts it as a change (#1348). A draft the document refuses is not
         // part of it: saving and exporting go on without it (the refusal stays on the status
@@ -303,6 +319,7 @@ impl WordApp {
             // `copy` (File › Export, #6131) writes a copy: the document keeps its unsaved changes,
             // its name and its save stamps, as for a PDF.
             let as_copy = self.copy_save(id, &name, &params)?;
+            let radio_warning = wordcraft_engine::cmd::file::radio_export_warning(&self.session.doc, &name, &params)?;
             // A save with a password encrypts this and later saves (`file.save`'s `password`).
             if matches!(id, "file.save" | "file.saveAs")
                 && let Some(pw) = params.get("password").filter(|v| !v.is_null())
@@ -408,7 +425,11 @@ impl WordApp {
                 undo_stamp,
                 embedded_file: false,
             });
-            return Ok(json!({"downloaded": name, "bytes": len, "pendingSave": pending}));
+            let mut result = json!({"downloaded": name, "bytes": len, "pendingSave": pending});
+            if let Some(warning) = radio_warning {
+                result["warning"] = json!(warning);
+            }
+            return Ok(result);
         }
         let document = self.session.document_id();
         let body_epoch = self.session.ime_body_epoch();
@@ -777,6 +798,35 @@ impl WordApp {
         log::warn!("dropped a request for document {document}, which no window shows: {req}");
     }
 
+    /// `ui.recoveryReclaim`: no `answer` opens the reclaim confirmation; `answer`
+    /// (`reclaim` or `cancel`) answers it.
+    fn recovery_reclaim_command(&mut self, answer: Option<&str>) -> Result<Value, String> {
+        let Some(answer) = answer else {
+            let count = self.session.recovery_retained_backup_count();
+            dialogs::prompts::open_reclaim_backups(self, count as u64);
+            return Ok(json!({"pending": "reclaimBackups"}));
+        };
+        let Some(id) = dialogs::prompts::pending_reclaim_backups(self) else {
+            return Err("no backup reclaim is pending".into());
+        };
+        let Some(ctx) = self.ctx.clone() else {
+            return Err("no window to answer in".into());
+        };
+        match answer {
+            "cancel" => {
+                self.dialog_host.cancel_by_id(&ctx, id);
+            }
+            "reclaim" => {
+                if let Some(prompt) = self.dialog_host.get_mut_by_id::<dialogs::host::Keyed<craft::ui::dialog::StandardPrompt>>(id) {
+                    prompt.inner_mut().set_choice(craft::ui::dialog::PromptChoice::Proceed);
+                }
+                self.dialog_host.confirm_by_id(&ctx, id);
+            }
+            _ => return Err("`answer` must be reclaim or cancel".into()),
+        }
+        Ok(json!({"answered": answer}))
+    }
+
     /// Commands that live in the UI layer.
     pub(crate) fn ui_command(&mut self, id: &str, p: &Value) -> Option<Result<Value, String>> {
         let s = |k: &str| p.get(k).and_then(Value::as_str);
@@ -1073,6 +1123,7 @@ impl WordApp {
                     json!({"pending": "discardRecovery"})
                 }
             }
+            "ui.recoveryReclaim" => return Some(self.recovery_reclaim_command(s("answer"))),
             "ui.saveChanges" => {
                 let answer = match s("answer") {
                     Some("save") => CloseAnswer::Save,
