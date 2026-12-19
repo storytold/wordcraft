@@ -156,14 +156,14 @@ pub(crate) fn placeholder_linears() -> impl Iterator<Item = String> {
         .chain(symbols)
 }
 
-/// One button whose picture is an equation over its label; the button opens `body` as a menu.
+/// A button with an equation above its localized label that opens `body` as a menu.
 fn math_menu_button(ui: &mut Ui, picture: &str, label: &str, body: impl FnMut(&mut Ui, &mut BodyCx<'_>)) {
     let thumbs = math_thumbnails(ui.ctx());
     let source = MathSource::new(parse_linear(picture), false, 12.0, [5, 4], ink(ui));
-    let face = Button::new(tl!(label).to_string())
-        .picture(source.thumb_aspect(), math_picture(tl!(label).to_string(), math_key(&format!("btn:{picture}")), &thumbs, &source))
+    let face = Button::new(label.to_string())
+        .picture(source.thumb_aspect(), math_picture(label.to_string(), math_key(&format!("btn:{picture}")), &thumbs, &source))
         .arrangement(Arrangement::Stacked);
-    let _ = menu_button(ui, face, tl!(label).to_string(), None, body);
+    let _ = menu_button(ui, face, label.to_string(), None, body);
 }
 
 /// The size a symbol is set at. The strip's tiles are 24 pt wide and the picture is fitted to them, so it reads at
@@ -225,10 +225,10 @@ fn structure_menu_with_width(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp
 fn quick_insert_button(ui: &mut Ui, app: &mut WordApp, id: &str, label: &str, picture: &str) {
     let thumbs = math_thumbnails(ui.ctx());
     let source = MathSource::new(parse_linear(picture), false, 12.0, [5, 4], ink(ui));
-    let face = Button::new(tl!(label).to_string())
-        .picture(source.thumb_aspect(), math_picture(tl!(label).to_string(), math_key(&format!("quick:{id}")), &thumbs, &source))
+    let face = Button::new(label.to_string())
+        .picture(source.thumb_aspect(), math_picture(label.to_string(), math_key(&format!("quick:{id}")), &thumbs, &source))
         .arrangement(Arrangement::Stacked)
-        .tooltip(tl!(label).to_string());
+        .tooltip(label.to_string());
     if face.show(ui).response.clicked() {
         let _ = app.run("equation.insertStructure", json!({"id": id}));
         app.canvas.focus_page(ui.ctx());
@@ -238,7 +238,7 @@ fn quick_insert_button(ui: &mut Ui, app: &mut WordApp, id: &str, label: &str, pi
 /// The compact toolbar's structures picker, with each existing gallery kept in its own menu.
 fn quick_structures_menu(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
     for g in STRUCTURES {
-        let label = g.label.replace('\n', " ");
+        let label = tl!(g.label).replace('\n', " ");
         math_menu_button(ui, button_picture(g.id), &label, |ui, cx| {
             let width = ui.available_width().min(ui.clip_rect().width());
             structure_menu_with_width(ui, cx, app, g.id, Some(width));
@@ -281,16 +281,20 @@ fn quick_symbols_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
 /// Compact one-click equation tools and the full existing category galleries.
 pub(crate) fn quick_toolbar(ui: &mut Ui, app: &mut WordApp) {
     Row::new().wrap(true).gap(Gap::Tight).show(ui, |ui, _| {
-        for (id, label) in [("frac.stacked", "Quick fraction"), ("script.sup", "Superscript"), ("rad.sqrt", "Square Root"), ("int.plain", "Integral")]
-        {
+        for (id, label) in [
+            ("frac.stacked", tl!("Quick fraction")),
+            ("script.sup", tl!("Superscript")),
+            ("rad.sqrt", tl!("Square Root")),
+            ("int.plain", tl!("Quick integral")),
+        ] {
             if let Some(picture) = structure_picture(id) {
                 quick_insert_button(ui, app, id, label, picture);
             }
         }
         let structures = Button::new(tl!("More structures").to_string()).tooltip(tl!("More structures").to_string());
         let _ = menu_button(ui, structures, tl!("More structures").to_string(), None, |ui, cx| quick_structures_menu(ui, cx, app));
-        let symbols = Button::new(tl!("Symbols").to_string()).icon(crate::icons::spec("symbol"));
-        let _ = menu_button(ui, symbols, tl!("Symbols").to_string(), None, |ui, cx| quick_symbols_menu(ui, cx, app));
+        let symbols = Button::new(tl!("Quick symbols").to_string()).icon(crate::icons::spec("symbol"));
+        let _ = menu_button(ui, symbols, tl!("Quick symbols").to_string(), None, |ui, cx| quick_symbols_menu(ui, cx, app));
     });
 }
 
@@ -400,7 +404,7 @@ pub fn show(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     let normal_text = app.session.math_normal_text;
     row.group(RibbonGroup::new("tools", tl!("Tools").to_string(), crate::icons::spec("equation")), |ui| {
         labelled(ui, |ui| {
-            math_menu_button(ui, EQUATION_PICTURE, "Equation", |ui, cx| builtin_menu(ui, cx, app));
+            math_menu_button(ui, EQUATION_PICTURE, tl!("Equation"), |ui, cx| builtin_menu(ui, cx, app));
             Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
                 ToggleButton::command(CommandRef::with_params("equation.inputFormat", json!({"format": "unicode"})))
                     .label(tl!("Unicode").to_string())
@@ -442,7 +446,7 @@ pub fn show(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     row.group(RibbonGroup::new("structures", tl!("Structures").to_string(), crate::icons::spec("equation")), |ui| {
         for g in STRUCTURES {
             let id = g.id;
-            math_menu_button(ui, button_picture(id), g.label, |ui, cx| structure_menu(ui, cx, app, id));
+            math_menu_button(ui, button_picture(id), tl!(g.label), |ui, cx| structure_menu(ui, cx, app, id));
         }
     });
     row.group(RibbonGroup::new("equationOptions", tl!("Equation Options").to_string(), crate::icons::spec("equation")), |ui| {

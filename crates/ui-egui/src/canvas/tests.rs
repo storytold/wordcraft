@@ -1982,6 +1982,8 @@ fn quick_math_fraction_inserts_at_the_active_equation_and_undoes_once() {
     }
     let before = h.state_mut().run("equation.get", json!({})).unwrap()["linear"].as_str().unwrap_or_default().to_string();
     assert!(before.contains("x+y"));
+    assert!(h.query_by_label("Quick integral").is_some());
+    assert!(h.query_by_label("Quick symbols").is_some());
     h.get_by_role_and_label(Role::Button, "Quick fraction").click();
     h.app_frame();
     assert!(h.state().session.math.is_some(), "the equation edit session remains active");
