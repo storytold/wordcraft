@@ -829,6 +829,15 @@ impl TableLayout {
         self.merges.binary_search_by_key(&ri, |(r, _)| *r).is_ok()
     }
 
+    /// Whether row `ri` has any vertically merged restart cell with turned text.
+    pub(crate) fn has_turned_merge(&self, ri: usize) -> bool {
+        self.merges
+            .binary_search_by_key(&ri, |(r, _)| *r)
+            .ok()
+            .and_then(|idx| self.merges.get(idx))
+            .is_some_and(|(_, restarts)| restarts.iter().any(|m| m.turned.is_some()))
+    }
+
     /// Row `ri` of the body table adjusted for where it lands on a page, `room` points above the
     /// bottom of the page body: each merged cell starting in it that runs on past `room` is
     /// aligned (and its turned text laid out) within `room`, as its text is drawn with this row.
