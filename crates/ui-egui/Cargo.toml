@@ -17,6 +17,9 @@ craft = { workspace = true, features = [
     "text-find", "web-api", "web-host", "window",
 ] }
 craft-html = { workspace = true }
+# Open With… checks that an embedded Office file is the kind its name says (`open_with.rs`).
+craft-xml = { workspace = true }
+craft-zip = { workspace = true }
 craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84" }
 wordcraft-geom = { workspace = true, features = ["image"] }
 wordcraft-doc = { workspace = true }
@@ -71,7 +74,6 @@ egui_kittest = { workspace = true, features = ["wgpu", "snapshot", "eframe"] }
 # The app-window tests run `WordApp` as an `eframe::App` (`test_harness`), so the runtime gets the app's input before
 # every pass as on the desktop. The desktop app's feature set, so a workspace build shares one eframe.
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "wayland", "x11", "links"] }
-craft-zip = { workspace = true }
 # The window tests' frame driver for child viewports; it is not part of the `craft` facade.
 craft-ui-test-kit = { workspace = true }
 # Shared test-skip helper under `CRAFT_FONTS_REQUIRED`.

@@ -329,6 +329,22 @@ fn recovery_page_keeps_dismissed_copies_and_confirms_discard() {
 
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
+fn reclaiming_save_backups_is_confirmed_first() {
+    let (app, root) = recovery_app();
+    let mut h = recovery_harness(app);
+    settle_recovery(&mut h);
+    h.state_mut().run("ui.recoveryReclaim", json!({})).unwrap();
+    h.run_steps(4);
+    assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("reclaimBackups")), "reclaiming is confirmed first");
+    h.state_mut().run("ui.recoveryReclaim", json!({"answer": "cancel"})).unwrap();
+    h.run_steps(4);
+    assert!(h.state().dialog_host.open_dialogs().iter().all(|d| d.key.as_deref() != Some("reclaimBackups")));
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
 fn recovery_restore_opens_beside_unsaved_work_without_autosave_permission() {
     let (app, root) = recovery_app();
     let mut h = recovery_harness(app);

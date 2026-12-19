@@ -719,6 +719,64 @@ fn an_empty_list_mark_under_plain_text_is_the_item_above_the_next_one() {
     assert!((top(3) - top(1) - line).abs() < 0.01, "the item right below the text: {} vs one line {line}", top(3) - top(1));
 }
 
+/// An empty mark closing a continuous section right under a table is still the paragraph above
+/// the next one (#11436): a same-style contextual paragraph drops its space before there, one under
+/// a mark of another style keeps it, and an empty list-item mark ends the next item's automatic
+/// space before, as they do under a mark with text above it.
+#[test]
+fn an_empty_closing_mark_under_a_table_is_the_paragraph_above() {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let top = |mark: Option<ParaProps>, below: ParaProps, list: bool| {
+        let mut d = Document::new();
+        for id in ["SpacingA", "SpacingB"] {
+            Arc::make_mut(&mut d.styles).upsert(wordcraft_doc::Style { id: id.into(), name: id.into(), ..Default::default() });
+        }
+        let list_id = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+        let numbered = |mut p: ParaProps| {
+            if list {
+                p.numbering = Some(wordcraft_doc::props::NumRef { num: list_id, level: 0 });
+            }
+            p
+        };
+        let para = |text: &str, props: ParaProps| {
+            let mut p = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            p.props = props;
+            p
+        };
+        let mut table = Table::new(1, 1, 468.0);
+        table.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(para("Cell", ParaProps::default()))];
+        let mut body = vec![Arc::new(Block::Table(table))];
+        if let Some(props) = mark {
+            let mut m = para("", numbered(props));
+            m.section = Some(Box::new(SectionProps::default()));
+            body.push(wordcraft_doc::para_block(m));
+        }
+        body.push(wordcraft_doc::para_block(para("Below", numbered(below))));
+        let last = body.len() - 1;
+        d.body = body;
+        d.last_section.start = SectionStart::Continuous;
+        let l = lay(&d);
+        l.caret(&Pos::body(last, 0)).unwrap().top
+    };
+    let style = |id: &str, contextual: bool| ParaProps {
+        style: Some(id.into()),
+        space_before: Some(12.0),
+        space_after: Some(0.0),
+        contextual_spacing: Some(contextual),
+        ..Default::default()
+    };
+    // With no mark at all the paragraph keeps its 12 pt under the table.
+    let bare = top(None, style("SpacingA", true), false);
+    let same = top(Some(style("SpacingA", true)), style("SpacingA", true), false);
+    assert!(same < bare - 11.99, "same style under the mark: {same} not above {bare} by the space before");
+    let other = top(Some(style("SpacingB", true)), style("SpacingA", true), false);
+    assert!((other - bare).abs() < 0.01, "another style's mark keeps the space before: {other} vs {bare}");
+    let auto = ParaProps { space_before_auto: Some(true), space_after_auto: Some(true), ..Default::default() };
+    let item_bare = top(None, auto.clone(), true);
+    let item = top(Some(auto.clone()), auto, true);
+    assert!(item < item_bare - 0.01, "an item under an empty list mark drops its automatic space before: {item} vs {item_bare}");
+}
+
 /// A framed empty mark of another style closing a continuous section is still the paragraph
 /// above: the same-style paragraph after it keeps its contextual space before (docxide-pdf
 /// `continuous-context-frame1-same0-ctx1`, 12 pt kept in Word). Guards the framed path too: a mark
@@ -4703,17 +4761,77 @@ fn an_earlier_merge_stops_at_a_fitting_row_whose_merge_overflows_a_drawing_band(
             .unwrap();
         // Row 1 moved past the drawing, so row 0's merge fragment closed at row 0's bottom.
         assert!((restart_rect.h - 30.0).abs() < 1.0, "{valign:?}: expected row 0 fragment height ~30, got {restart_rect:?}");
-        let Placed::Lines { para, l1, y: top, .. } =
-            page.items.iter().find(|item| matches!(item, Placed::Lines { path, .. } if path.0 == [1, 0, 0, 0])).unwrap()
-        else {
-            panic!("{valign:?}: expected lines for EARLIER");
-        };
-        let bottom = para.lines[*l1 - 1].top + para.lines[*l1 - 1].height;
+        let text = page.items.iter().find(|item| matches!(item, Placed::Lines { path, .. } if path.0 == [1, 0, 0, 0])).unwrap();
+        let (top, bottom) = text.vertical_span();
         assert!(
-            *top >= restart_rect.y - 0.01 && bottom <= restart_rect.bottom() + 0.01,
+            top >= restart_rect.y - 0.01 && bottom <= restart_rect.bottom() + 0.01,
             "{valign:?}: text {top}..{bottom} outside closed merge rect {restart_rect:?}"
         );
     }
+}
+
+/// Lays out a two-column table on a page whose body is 100 pt tall, its second column one
+/// bottom-aligned merge over all `rows` (height, rule, keep with next), and returns the bottom of
+/// the merge's label and of the rows on the first page.
+fn merge_label_and_rows_bottom(rows: &[(f32, wordcraft_doc::props::HeightRule, bool)]) -> (f32, f32) {
+    crate::test_fonts();
+    use wordcraft_doc::props::{VAlign, VMerge};
+    let mut d = Document::new();
+    d.last_section.margin_top = 36.0;
+    d.last_section.margin_bottom = 36.0;
+    d.last_section.page_h = 36.0 + 100.0 + 36.0;
+    let mut t = Table::new(rows.len(), 2, 300.0);
+    for (i, (row, &(height, rule, keep))) in t.rows.iter_mut().zip(rows).enumerate() {
+        row.props.height = Some(height);
+        row.props.height_rule = rule;
+        let para = |text: &str| {
+            let mut p = Paragraph::with_text(text, Default::default());
+            p.props.keep_next = Some(keep);
+            wordcraft_doc::para_block(p)
+        };
+        // Word takes a row's keep flag from its first cell: the merge is in the second.
+        row.cells[0].blocks = vec![para("row")];
+        row.cells[1].blocks = vec![para(if i == 0 { "LABEL" } else { "" })];
+        row.cells[1].props.vmerge = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+    }
+    t.rows[0].cells[1].props.valign = Some(VAlign::Bottom);
+    d.body = vec![std::sync::Arc::new(Block::Table(t)), wordcraft_doc::para_block(Paragraph::with_text("after", Default::default()))];
+    let l = lay(&d);
+    let items = &l.pages[0].items;
+    let rows_bottom = items
+        .iter()
+        .filter_map(|item| match item {
+            Placed::Cell { rect, cell: 0, .. } => Some(rect.bottom()),
+            _ => None,
+        })
+        .fold(f32::MIN, f32::max);
+    let Some(Placed::Lines { para, l0, l1, y, .. }) = items.iter().find(|item| matches!(item, Placed::Lines { path, .. } if path.0 == [0, 0, 1, 0]))
+    else {
+        panic!("no label on the first page");
+    };
+    let label_bottom = y + para.lines[*l1 - 1].top + para.lines[*l1 - 1].height - para.lines[*l0].top;
+    (label_bottom, rows_bottom)
+}
+
+/// A merge's part on a page ends above rows that fit there but move on with the row they are kept
+/// with, so its bottom-aligned label lines up with the last row that stays (#8529 CodeRabbit).
+#[test]
+fn a_merge_aligns_above_fitting_rows_that_move_on_with_a_kept_row() {
+    use wordcraft_doc::props::HeightRule::Exact;
+    let (label, rows) = merge_label_and_rows_bottom(&[(40.0, Exact, false), (40.0, Exact, true), (100.0, Exact, false)]);
+    assert!(rows < 60.0 + 36.0, "the kept rows should move on: the rows end at {rows}");
+    assert!(label <= rows + 0.01, "the label ends at {label}, below the rows on the page, which end at {rows}");
+}
+
+/// A merge's part on a page ends above an at-least row that moves on whole for want of its
+/// minimum height, so its bottom-aligned label lines up with the last row that stays (#8529
+/// CodeRabbit).
+#[test]
+fn a_merge_aligns_above_an_at_least_row_that_moves_on_whole() {
+    use wordcraft_doc::props::HeightRule::{AtLeast, Exact};
+    let (label, rows) = merge_label_and_rows_bottom(&[(40.0, Exact, false), (100.0, AtLeast, false)]);
+    assert!(rows < 60.0 + 36.0, "the at-least row should move on: the rows end at {rows}");
+    assert!(label <= rows + 0.01, "the label ends at {label}, below the rows on the page, which end at {rows}");
 }
 
 /// #8526: adjusting only the restart row's merged cells keeps multi-page grouped merges aligned
