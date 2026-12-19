@@ -491,9 +491,9 @@ fn refused(s: &mut Session, id: &str) -> String {
 fn evening_the_grid_columns_keeps_the_selection_on_its_columns() {
     let mut t = Table::new(3, 3, 300.0);
     t.grid = vec![20.0, 80.0, 200.0];
-    for r in 1..3 {
-        t.rows[r].cells.pop();
-        t.rows[r].cells[0].props.span = 2;
+    for row in &mut t.rows[1..3] {
+        row.cells.pop();
+        row.cells[0].props.span = 2;
     }
     t.rows[1].cells[0].props.vmerge = VMerge::Restart;
     t.rows[2].cells[0].props.vmerge = VMerge::Continue;
@@ -507,4 +507,80 @@ fn evening_the_grid_columns_keeps_the_selection_on_its_columns() {
     assert_eq!(selected(&s), picked, "no unselected cell came in");
     s.run("table.shading", &json!({"color": "FF0000"})).unwrap();
     assert!(table(&s).rows[0].cells[0].props.shading.is_none(), "the first row's first cell isn't shaded");
+}
+
+/// A table without borders or margins whose rows are `heights` points high, exactly, each cell
+/// holding a short line; columns 100 points wide.
+fn plain_table(heights: &[f32], cols: usize) -> Table {
+    let mut t = Table::new(heights.len(), cols, 100.0 * cols as f32);
+    t.props.style = None;
+    t.props.borders = None;
+    t.grid = vec![100.0; cols];
+    crate::cmd::table::sync_cell_widths(&mut t);
+    for (r, (row, h)) in t.rows.iter_mut().zip(heights).enumerate() {
+        row.props.height = Some(*h);
+        row.props.height_rule = HeightRule::Exact;
+        for (c, cell) in row.cells.iter_mut().enumerate() {
+            cell.blocks = Cell::with_text(&format!("c{r}{c}")).blocks;
+        }
+    }
+    t
+}
+
+/// Two 100-point rows, every cell of the first merged down into the second: each cell box of
+/// the first row runs over both rows, but the row itself is 100 points high, so both stay 100.
+#[test]
+fn a_row_of_merged_cells_is_measured_by_the_row_not_the_merge() {
+    let mut t = plain_table(&[100.0, 100.0], 2);
+    for c in 0..2 {
+        t.rows[0].cells[c].props.vmerge = VMerge::Restart;
+        t.rows[1].cells[c].props.vmerge = VMerge::Continue;
+    }
+    let mut s = session_with(t);
+    run(&mut s, "table.distributeRows");
+    assert_eq!(heights(&s), vec![(Some(100.0), HeightRule::AtLeast); 2]);
+}
+
+/// A header row repeated at the top of the next page counts once, as in Word (measured: a 20
+/// and a 40-point row, the first a repeated header, get 29.5 with half-point borders; 30 here,
+/// without borders).
+#[test]
+fn a_repeated_header_row_counts_once() {
+    let mut heights_set = vec![20.0, 40.0];
+    heights_set.extend([30.0; 38]);
+    let mut t = plain_table(&heights_set, 2);
+    t.rows[0].props.header = true;
+    let mut s = session_with(t);
+    let pages = s.layout().pages.len();
+    assert!(pages > 1, "the table runs over {pages} page(s)");
+    select(&mut s, (0, 1), (0, 1));
+    run(&mut s, "table.distributeRows");
+    assert_eq!(heights(&s)[..3], [(Some(30.0), HeightRule::AtLeast), (Some(30.0), HeightRule::AtLeast), (Some(30.0), HeightRule::Exact)]);
+}
+
+/// Rows 610 points high, ten lines and 400 points high, exactly, at the top of the page: the
+/// second row starts near the bottom and breaks into the next column of the page (two text
+/// columns) or the next page (one). The rows' average is above what the ten lines need, so the
+/// drawn heights decide; the second row's two parts count in both cases, so both give the same.
+#[test]
+fn a_row_split_across_columns_counts_both_parts() {
+    let distributed = |columns: u32| {
+        let mut t = plain_table(&[610.0, 20.0, 400.0], 2);
+        t.rows[1].props.height = None;
+        t.rows[1].props.height_rule = HeightRule::Auto;
+        t.rows[1].cells[0].blocks = Cell::with_text(&(1..=10).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n")).blocks;
+        let mut d = Document::new();
+        d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+        d.last_section.columns.count = columns;
+        let mut s = Session::new(d);
+        s.sel = Selection::caret(cell_pos(0, 0));
+        let parts =
+            s.layout().pages.iter().flat_map(|p| &p.items).filter(|it| matches!(it, wordcraft_layout::Placed::Cell { row: 1, cell: 0, .. })).count();
+        assert_eq!(parts, 2, "the second row breaks in {columns} column(s)");
+        run(&mut s, "table.distributeRows");
+        table(&s).rows[0].props.height.unwrap()
+    };
+    let (one, two) = (distributed(1), distributed(2));
+    assert!(one > 340.0, "the rows' average decides: {one}");
+    assert!((one - two).abs() < 0.06, "one column {one}, two columns {two}");
 }

@@ -234,7 +234,8 @@ pub(super) fn distribute_rows(s: &mut Session, _: &Value) -> CmdResult {
     }
     // Without a drawn table (none of its rows laid out), the tallest height set among them.
     let set = rows.iter().filter_map(|&r| t.rows.get(r)?.props.height).fold(0.0f32, f32::max).max(18.0);
-    let insets: Vec<(f32, f32)> = rows.iter().map(|&r| row_insets(&s.doc, t, r)).collect();
+    let borders = wordcraft_layout::CellBorders::new(&s.doc, t);
+    let insets: Vec<(f32, f32)> = rows.iter().map(|&r| row_insets(&s.doc, t, &borders, r)).collect();
     let last = t.rows.len().saturating_sub(1);
     let drawn = drawn_row_heights(s, story, &tp, &rows);
     // What their content alone needs: the rows laid out again without a height.
@@ -272,10 +273,10 @@ pub(super) fn distribute_rows(s: &mut Session, _: &Value) -> CmdResult {
 
 /// How much taller than its "at least" height row `r` of `t` draws: its cells' largest top and
 /// bottom margins and its top border (or the bottom border above it, where it has none); and,
-/// apart, its bottom border, which only the table's last row adds.
-fn row_insets(doc: &wordcraft_doc::Document, t: &Table, r: usize) -> (f32, f32) {
+/// apart, its bottom border, which only the table's last row adds. `borders` resolves `t`'s
+/// cell borders, built once for all its rows.
+fn row_insets(doc: &wordcraft_doc::Document, t: &Table, borders: &wordcraft_layout::CellBorders, r: usize) -> (f32, f32) {
     let Some(row) = t.rows.get(r) else { return (0.0, 0.0) };
-    let borders = wordcraft_layout::CellBorders::new(doc, t);
     let band = |b: Option<Border>| b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
     let (mut top, mut bottom, mut edge, mut below) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     for c in 0..row.cells.len() {
@@ -304,34 +305,85 @@ fn row_insets(doc: &wordcraft_doc::Document, t: &Table, r: usize) -> (f32, f32) 
     (top + bottom + edge, below)
 }
 
-/// The drawn heights of rows `rows` of table `tp` in the current layout, each the sum of its parts
-/// on every page it runs over; `None` when one of them isn't drawn.
+/// One part of a row as drawn: on one page, in one column (or the copy of a header row).
+struct RowPart {
+    /// Index in the rows measured.
+    i: usize,
+    top: f32,
+    bottom: f32,
+    left: f32,
+    right: f32,
+    /// The cells drawn in it, each once.
+    cells: Vec<usize>,
+    /// Every cell in it starts a vertical merge, so each box runs past the row.
+    all_merges: bool,
+}
+
+/// The drawn heights of rows `rows` (sorted) of table `tp` in the current layout, each the sum of
+/// its parts on every page and in every column it runs over; `None` when one of them isn't
+/// drawn. A header row repeated on later pages counts once, where the table starts.
 fn drawn_row_heights(s: &mut Session, story: wordcraft_doc::StoryRef, tp: &Path, rows: &[usize]) -> Option<Vec<f32>> {
     let l = s.layout();
+    let t = s.doc.table(story, tp)?;
+    let headers = t.rows.iter().take_while(|r| r.props.header).count();
+    let starts_merge = |r: usize, c: usize| t.rows.get(r).and_then(|x| x.cells.get(c)).is_some_and(|x| x.props.vmerge == VMerge::Restart);
     let mut heights = vec![None::<f32>; rows.len()];
     for page in &l.pages {
-        // (top, bottom) of each row on this page; a vertically merged cell's box runs over all its
-        // rows, so a row ends at its shortest box.
-        let mut parts: Vec<Option<(f32, f32)>> = vec![None; rows.len()];
+        let mut parts: Vec<RowPart> = Vec::new();
+        // Every cell box of the table on this page: (row, top, left, right).
+        let mut boxes: Vec<(usize, f32, f32, f32)> = Vec::new();
         for it in &page.items {
-            if let wordcraft_layout::Placed::Cell { rect, table, row, story: st, .. } = it
-                && *st == story
-                && table == tp
-                && let Ok(i) = rows.binary_search(row)
-            {
-                let p = parts[i].get_or_insert((rect.y, rect.bottom()));
-                *p = (p.0.min(rect.y), p.1.min(rect.bottom()));
+            let wordcraft_layout::Placed::Cell { rect, table, row, cell, story: st, .. } = it else { continue };
+            if *st != story || table != tp {
+                continue;
+            }
+            boxes.push((*row, rect.y, rect.x, rect.right()));
+            let Ok(i) = rows.binary_search(row) else { continue };
+            // A box starting where a part of its row starts, of a cell not in it yet, is in that
+            // part; the row's next part (another column, a header's copy) starts anew.
+            let merge = starts_merge(*row, *cell);
+            match parts.iter_mut().rev().find(|p| p.i == i && (p.top - rect.y).abs() < 0.01 && !p.cells.contains(cell)) {
+                Some(p) => {
+                    // A merged cell's box runs over all its rows: the row ends at its shortest box.
+                    p.bottom = p.bottom.min(rect.bottom());
+                    p.left = p.left.min(rect.x);
+                    p.right = p.right.max(rect.right());
+                    p.cells.push(*cell);
+                    p.all_merges &= merge;
+                }
+                None => parts.push(RowPart {
+                    i,
+                    top: rect.y,
+                    bottom: rect.bottom(),
+                    left: rect.x,
+                    right: rect.right(),
+                    cells: vec![*cell],
+                    all_merges: merge,
+                }),
             }
         }
-        for (h, p) in heights.iter_mut().zip(parts) {
-            if let Some((top, bottom)) = p {
-                *h = Some(h.unwrap_or(0.0) + (bottom - top).max(0.0));
+        for p in parts {
+            let r = rows[p.i];
+            // A header row's copy at the top of a later page or column: the row is measured once.
+            if r < headers && heights[p.i].is_some() {
+                continue;
             }
+            // Only merged cells in the row: it ends where the next row starts below it.
+            let bottom = if p.all_merges {
+                boxes
+                    .iter()
+                    .filter(|&&(br, y, x0, x1)| br == r + 1 && y > p.top + 0.01 && y < p.bottom && x0 < p.right && x1 > p.left)
+                    .map(|&(_, y, _, _)| y)
+                    .fold(p.bottom, f32::min)
+            } else {
+                p.bottom
+            };
+            let h = &mut heights[p.i];
+            *h = Some(h.unwrap_or(0.0) + (bottom - p.top).max(0.0));
         }
     }
     heights.into_iter().collect()
 }
-
 /// Horizontal float alignment corresponding to table alignment and direction.
 fn float_align_for_table(align: Option<Align>, bidi: bool) -> Option<wordcraft_doc::para::FloatAlign> {
     match (align, bidi) {
