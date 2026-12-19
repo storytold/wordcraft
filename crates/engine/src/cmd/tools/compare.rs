@@ -1209,6 +1209,9 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         // `revised.revisions` is not imported into `doc.revisions`, so source
                         // revision marks must be cleared before formatting comparison or output.
                         strip_para_revisions(&mut p, ctx.preserve_del);
+                        if ctx.preserve_del.is_some() && preserve_base_para_pending_deletions(pa, &mut p) {
+                            ctx.changes = ctx.changes.saturating_add(1);
+                        }
                         if ctx.opts.formatting && pa.text == p.text {
                             if crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date) {
                                 ctx.changes = ctx.changes.saturating_add(1);
@@ -2225,9 +2228,14 @@ fn push_run_segment(runs: &mut Vec<wordcraft_doc::para::Run>, len: usize, props:
     }
 }
 
-/// Walks `base.runs` and `out.runs` in one pass, returning a complete run list for `out` with
-/// matching base `fmt_change` records applied (or `None` if no segment matched).
-fn preserve_base_run_fmt_changes(base: &Paragraph, out: &Paragraph) -> Option<Vec<wordcraft_doc::para::Run>> {
+/// Walks `base.runs` and `out.runs` in one pass (for equal `text`), applying `f` to each
+/// overlapping `(base_run.props, out_run.props)` pair and returning a complete run list for
+/// `out` if at least one segment changed.
+fn map_overlapping_base_runs(
+    base: &Paragraph,
+    out: &Paragraph,
+    mut f: impl FnMut(&CharProps, &CharProps) -> Option<CharProps>,
+) -> Option<Vec<wordcraft_doc::para::Run>> {
     if base.runs.is_empty() || out.runs.is_empty() {
         return None;
     }
@@ -2253,13 +2261,11 @@ fn preserve_base_run_fmt_changes(base: &Paragraph, out: &Paragraph) -> Option<Ve
             let seg_len = seg_end - cursor;
             if seg_len > 0 {
                 let want = (seg_end <= out.text.len() && out.text.is_char_boundary(cursor) && out.text.is_char_boundary(seg_end))
-                    .then(|| preserve_base_fmt(&base_run.props, &out_run.props, CharProps::formatting, |c| &c.fmt_change))
+                    .then(|| f(&base_run.props, &out_run.props))
                     .flatten();
-                if let Some(want) = want {
-                    let mut props = out_run.props.clone();
-                    props.fmt_change = Some(want);
+                if let Some(props) = want {
                     changed = true;
-                    new_runs.push(wordcraft_doc::para::Run { len: seg_len, props });
+                    push_run_segment(&mut new_runs, seg_len, &props);
                 } else {
                     push_run_segment(&mut new_runs, seg_len, &out_run.props);
                 }
@@ -2278,6 +2284,45 @@ fn preserve_base_run_fmt_changes(base: &Paragraph, out: &Paragraph) -> Option<Ve
         y_start = y_end;
     }
     changed.then_some(new_runs)
+}
+
+/// Walks `base.runs` and `out.runs` in one pass, returning a complete run list for `out` with
+/// matching base `fmt_change` records applied (or `None` if no segment matched).
+fn preserve_base_run_fmt_changes(base: &Paragraph, out: &Paragraph) -> Option<Vec<wordcraft_doc::para::Run>> {
+    map_overlapping_base_runs(base, out, |base_props, out_props| {
+        preserve_base_fmt(base_props, out_props, CharProps::formatting, |c| &c.fmt_change).map(|want| {
+            let mut props = out_props.clone();
+            props.fmt_change = Some(want);
+            props
+        })
+    })
+}
+
+/// Carries base-side pending deletion marks (`del`) onto `out` for runs (when `base.text ==
+/// out.text`) and the paragraph mark wherever `out` has no deletion mark of its own, preserving
+/// the base revision index under `review.combine`.
+fn preserve_base_para_pending_deletions(base: &Paragraph, out: &mut Paragraph) -> bool {
+    let mut changed = false;
+    if base.text == out.text
+        && let Some(runs) = map_overlapping_base_runs(base, out, |base_props, out_props| {
+            let del = base_props.del.filter(|_| out_props.del.is_none())?;
+            Some(CharProps { del: Some(del), ..out_props.clone() })
+        })
+    {
+        out.runs = runs;
+        changed = true;
+    }
+    if out.mark.del.is_none()
+        && let Some(del) = base.mark.del
+    {
+        out.mark.del = Some(del);
+        changed = true;
+    }
+    if changed {
+        out.normalize();
+        out.touch();
+    }
+    changed
 }
 
 /// Preserves base-side formatting revision records on `out` (same text as `base`) at run,
@@ -3363,17 +3408,25 @@ fn emit_same_multi(
             continue;
         }
         let a0 = map_b_to_a.get(b0).copied().unwrap_or(0);
-        let old_props = strip_char_props(advance_run(runs_a, &mut idx_a, &mut acc_a, a0, fallback));
+        let src_a = advance_run(runs_a, &mut idx_a, &mut acc_a, a0, fallback);
+        let old_props = strip_char_props(src_a);
         let props = if plain_revised {
             old_props
         } else {
             let src = advance_run(runs_b, &mut idx_b, &mut acc_b, b0, fallback_b);
             let mut p_b = strip_char_props(src);
             p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
-            match mode {
+            let mut out_props = match mode {
                 Some(mode) => revised_seg_props(&p_b, src, mode),
                 None => p_b,
+            };
+            if mode.is_some()
+                && out_props.del.is_none()
+                && let Some(base_del) = src_a.del
+            {
+                out_props.del = Some(base_del);
             }
+            out_props
         };
         slices.push((slice, props));
     }
@@ -3525,7 +3578,12 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     p.mark = if plain_revised {
         CharProps { ins: None, del: None, fmt_change: None, ..a.mark.clone() }
     } else {
-        CharProps { ins: None, del: b.mark.del.and(revised_preserve_del), fmt_change: None, ..b.mark.clone() }
+        CharProps {
+            ins: None,
+            del: b.mark.del.and(revised_preserve_del).or_else(|| revised_preserve_del.and(a.mark.del)),
+            fmt_change: None,
+            ..b.mark.clone()
+        }
     };
     p.mark.fmt_change = fmt_prop_change(doc, ctx, a.mark.formatting(), &p.mark.formatting());
     let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
@@ -3548,15 +3606,23 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 // a plain-text revised side has no runs to speak of, so the original run's
                 // formatting is kept instead.
                 let old_props = tok_props(ta.get(i), &fallback);
+                let base_del = tok_source_props(ta.get(i)).and_then(|c| c.del);
                 let props = if plain_revised {
                     old_props
                 } else {
                     let mut p_b = tok_props(tb.get(j), &fallback_b);
                     p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
-                    match (mode, tok_source_props(tb.get(j))) {
+                    let mut out_props = match (mode, tok_source_props(tb.get(j))) {
                         (Some(mode), Some(src)) => revised_seg_props(&p_b, src, mode),
                         _ => p_b,
+                    };
+                    if mode.is_some()
+                        && out_props.del.is_none()
+                        && let Some(del) = base_del
+                    {
+                        out_props.del = Some(del);
                     }
+                    out_props
                 };
                 put(&mut p, tb.get(j), &props);
             }

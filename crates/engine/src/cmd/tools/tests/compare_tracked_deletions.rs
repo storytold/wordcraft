@@ -241,6 +241,103 @@ fn combine_preserves_revised_pending_deletions_on_matched_paragraphs() {
 }
 
 #[test]
+fn combine_preserves_base_pending_deletions_on_matched_paragraphs() {
+    // 1. Whole-paragraph pending deletion in base on a matched paragraph.
+    let rev_whole = Document::from_text("North\nReview deletion\nSouth");
+    let mut base_whole = rev_whole.clone();
+    base_whole.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let p1 = base_whole.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    let len = p1.len();
+    p1.format(0, len, &|c| c.del = Some(0)).unwrap();
+    p1.mark.del = Some(0);
+
+    let (combined_whole, res_whole) = combine_docs(&base_whole, &rev_whole, "combine-base-matched-whole");
+    assert!(res_whole["changes"].as_u64().unwrap() >= 1, "carrying base deletion counts as a change: {res_whole}");
+    assert_all_revision_indices_valid(&combined_whole.doc);
+    assert_eq!(combined_whole.doc.body.len(), 3);
+    let out_p1 = combined_whole.doc.body[1].as_para().unwrap();
+    assert_eq!(out_p1.plain_text(), "Review deletion");
+    assert!(!out_p1.runs.is_empty());
+    for r in &out_p1.runs {
+        let del = r.props.del.expect("matched base deleted paragraph run must remain marked deleted under combine");
+        assert_eq!(combined_whole.doc.revisions[del as usize].kind, RevisionKind::Delete);
+        assert_eq!(combined_whole.doc.revisions[del as usize].author, "Prior Author");
+    }
+    let mark_del = out_p1.mark.del.expect("matched base deleted paragraph mark must remain marked deleted under combine");
+    assert_eq!(combined_whole.doc.revisions[mark_del as usize].kind, RevisionKind::Delete);
+    assert_eq!(combined_whole.doc.revisions[mark_del as usize].author, "Prior Author");
+    assert_eq!(accept_all_text(&combined_whole.doc, StoryRef::Body), "North\nSouth");
+    assert_eq!(reject_all_text(&combined_whole.doc, StoryRef::Body), "North\nReview deletion\nSouth");
+
+    // 2. Run-level pending deletion inside a matched paragraph in base.
+    let rev_run = Document::from_text("The draft audit timetable was agreed.");
+    let mut base_run = Document::from_text("The draft audit timetable was agreed.");
+    base_run.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let p0 = base_run.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let d_start = p0.text.find("draft ").unwrap();
+    p0.format(d_start, d_start + "draft ".len(), &|c| c.del = Some(0)).unwrap();
+
+    let (combined_run, res_run) = combine_docs(&base_run, &rev_run, "combine-base-matched-run");
+    assert!(res_run["changes"].as_u64().unwrap() >= 1, "carrying base run deletion counts as a change: {res_run}");
+    assert_all_revision_indices_valid(&combined_run.doc);
+    let out_p0 = combined_run.doc.body[0].as_para().unwrap();
+    let draft_start = out_p0.text.find("draft ").unwrap();
+    let del_idx =
+        out_p0.props_of_char(draft_start).del.expect("pending deleted run in matched base paragraph must remain marked deleted under combine");
+    assert_eq!(combined_run.doc.revisions[del_idx as usize].kind, RevisionKind::Delete);
+    assert_eq!(combined_run.doc.revisions[del_idx as usize].author, "Prior Author");
+    assert!(out_p0.props_of_char(0).del.is_none(), "live prefix run must stay unmarked");
+    assert!(out_p0.props_of_char(draft_start + "draft ".len()).del.is_none(), "live suffix run must stay unmarked");
+    assert_eq!(accept_all_text(&combined_run.doc, StoryRef::Body), "The audit timetable was agreed.");
+    assert_eq!(reject_all_text(&combined_run.doc, StoryRef::Body), "The draft audit timetable was agreed.");
+
+    // 3. `word_diff` `Op::Same` token path when objects differ on a matched paragraph.
+    let solid_png = |rgba: [u8; 4]| {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
+        wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap()
+    };
+    let make_obj_doc = |png: Vec<u8>, with_base_del: bool| {
+        let mut d = Document::from_text("The draft audit ");
+        let k = d.add_media(png, "png");
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let end = p.len();
+        p.insert_object(
+            end,
+            InlineObject::Image {
+                media: k,
+                w: 24.0,
+                h: 24.0,
+                alt: "img".into(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        if with_base_del {
+            d.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+            let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+            let s = p.text.find("draft ").unwrap();
+            p.format(s, s + "draft ".len(), &|c| c.del = Some(0)).unwrap();
+        }
+        d
+    };
+    let base_obj = make_obj_doc(solid_png([220, 20, 20, 255]), true);
+    let rev_obj = make_obj_doc(solid_png([20, 40, 220, 255]), false);
+    let (combined_obj, res_obj) = combine_docs(&base_obj, &rev_obj, "combine-base-matched-word-diff");
+    assert!(res_obj["changes"].as_u64().unwrap() >= 1);
+    assert_all_revision_indices_valid(&combined_obj.doc);
+    let out_obj_p = combined_obj.doc.body[0].as_para().unwrap();
+    let obj_draft_start = out_obj_p.text.find("draft ").unwrap();
+    let obj_del = out_obj_p.props_of_char(obj_draft_start).del.expect("word_diff Op::Same token must preserve base pending deletion under combine");
+    assert_eq!(combined_obj.doc.revisions[obj_del as usize].author, "Prior Author");
+    assert_eq!(accept_all_text(&combined_obj.doc, StoryRef::Body), "The audit ");
+    assert_eq!(reject_all_text(&combined_obj.doc, StoryRef::Body), "The draft audit ");
+}
+
+#[test]
 fn combine_preserves_revised_pending_deletions_on_inserted_blocks() {
     let base = Document::from_text("North\nSouth");
 
