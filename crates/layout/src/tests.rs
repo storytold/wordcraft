@@ -4716,6 +4716,70 @@ fn an_earlier_merge_stops_at_a_fitting_row_whose_merge_overflows_a_drawing_band(
     }
 }
 
+/// Lays out a two-column table on a page whose body is 100 pt tall, its second column one
+/// bottom-aligned merge over all `rows` (height, rule, keep with next), and returns the bottom of
+/// the merge's label and of the rows on the first page.
+fn merge_label_and_rows_bottom(rows: &[(f32, wordcraft_doc::props::HeightRule, bool)]) -> (f32, f32) {
+    crate::test_fonts();
+    use wordcraft_doc::props::{VAlign, VMerge};
+    let mut d = Document::new();
+    d.last_section.margin_top = 36.0;
+    d.last_section.margin_bottom = 36.0;
+    d.last_section.page_h = 36.0 + 100.0 + 36.0;
+    let mut t = Table::new(rows.len(), 2, 300.0);
+    for (i, (row, &(height, rule, keep))) in t.rows.iter_mut().zip(rows).enumerate() {
+        row.props.height = Some(height);
+        row.props.height_rule = rule;
+        let para = |text: &str| {
+            let mut p = Paragraph::with_text(text, Default::default());
+            p.props.keep_next = Some(keep);
+            wordcraft_doc::para_block(p)
+        };
+        // Word takes a row's keep flag from its first cell: the merge is in the second.
+        row.cells[0].blocks = vec![para("row")];
+        row.cells[1].blocks = vec![para(if i == 0 { "LABEL" } else { "" })];
+        row.cells[1].props.vmerge = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+    }
+    t.rows[0].cells[1].props.valign = Some(VAlign::Bottom);
+    d.body = vec![std::sync::Arc::new(Block::Table(t)), wordcraft_doc::para_block(Paragraph::with_text("after", Default::default()))];
+    let l = lay(&d);
+    let items = &l.pages[0].items;
+    let rows_bottom = items
+        .iter()
+        .filter_map(|item| match item {
+            Placed::Cell { rect, cell: 0, .. } => Some(rect.bottom()),
+            _ => None,
+        })
+        .fold(f32::MIN, f32::max);
+    let Some(Placed::Lines { para, l0, l1, y, .. }) = items.iter().find(|item| matches!(item, Placed::Lines { path, .. } if path.0 == [0, 0, 1, 0]))
+    else {
+        panic!("no label on the first page");
+    };
+    let label_bottom = y + para.lines[*l1 - 1].top + para.lines[*l1 - 1].height - para.lines[*l0].top;
+    (label_bottom, rows_bottom)
+}
+
+/// A merge's part on a page ends above rows that fit there but move on with the row they are kept
+/// with, so its bottom-aligned label lines up with the last row that stays (#8529 CodeRabbit).
+#[test]
+fn a_merge_aligns_above_fitting_rows_that_move_on_with_a_kept_row() {
+    use wordcraft_doc::props::HeightRule::Exact;
+    let (label, rows) = merge_label_and_rows_bottom(&[(40.0, Exact, false), (40.0, Exact, true), (100.0, Exact, false)]);
+    assert!(rows < 60.0 + 36.0, "the kept rows should move on: the rows end at {rows}");
+    assert!(label <= rows + 0.01, "the label ends at {label}, below the rows on the page, which end at {rows}");
+}
+
+/// A merge's part on a page ends above an at-least row that moves on whole for want of its
+/// minimum height, so its bottom-aligned label lines up with the last row that stays (#8529
+/// CodeRabbit).
+#[test]
+fn a_merge_aligns_above_an_at_least_row_that_moves_on_whole() {
+    use wordcraft_doc::props::HeightRule::{AtLeast, Exact};
+    let (label, rows) = merge_label_and_rows_bottom(&[(40.0, Exact, false), (100.0, AtLeast, false)]);
+    assert!(rows < 60.0 + 36.0, "the at-least row should move on: the rows end at {rows}");
+    assert!(label <= rows + 0.01, "the label ends at {label}, below the rows on the page, which end at {rows}");
+}
+
 /// #8526: adjusting only the restart row's merged cells keeps multi-page grouped merges aligned
 /// inside the page where each restart row lands, without disturbing adjacent non-merged cells.
 #[test]
