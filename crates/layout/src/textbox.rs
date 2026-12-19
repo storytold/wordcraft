@@ -8,11 +8,12 @@
 //! sizes come from the boxes' shapes, so a box shows the same text wherever it is laid out (one
 //! sized as a share of the page or a margin, at its size on the page the pass before drew it on).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use wordcraft_doc::para::{Float, InlineObject, Wrap};
 use wordcraft_doc::props::{TextDirection, TextVert, VAlign};
+use wordcraft_doc::section::SectionStart;
 use wordcraft_doc::{Block, Blocks, Path, StoryRef, TextBody};
 use wordcraft_geom::Rect;
 
@@ -29,13 +30,20 @@ pub(crate) struct Chains {
     flows: HashMap<usize, Vec<Vec<Placed>>>,
     /// Linked boxes sized as a share of the page or a margin that the pass before drew on an even
     /// page ([`chain_pages`]): their text is split at the size they have there.
-    even: Arc<BTreeSet<u32>>,
+    pages: Arc<ChainPages>,
+}
+
+/// Where the previous pass drew share-sized linked boxes.
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct ChainPages {
+    even: BTreeSet<u32>,
+    /// First-page parts first shown by a continuous/next-column section, per box.
+    headers: BTreeMap<u32, (usize, bool)>,
 }
 
 impl Chains {
-    /// Chains for a layout pass, with the boxes `even` the pass before drew on an even page.
-    pub(crate) fn with_even(even: Arc<BTreeSet<u32>>) -> Self {
-        Chains { even, ..Default::default() }
+    pub(crate) fn with_pages(pages: Arc<ChainPages>) -> Self {
+        Chains { pages, ..Default::default() }
     }
 
     fn build(&mut self, doc: &wordcraft_doc::Document) {
@@ -226,13 +234,19 @@ fn shared_box<'d>(o: &'d InlineObject, ids: Option<&BTreeSet<u32>>) -> Option<(u
 /// its page, as it is drawn there ([`crate::floats::relative_size`]). The text is split before the
 /// boxes are placed, so a body box's page is the one the pass before drew it on ([`chain_pages`]),
 /// at first an odd one: only inside and outside margins, and left and right ones with mirror
-/// margins, tell the two apart. A header's or footer's box takes the first section naming its
-/// part, on an even page when that is the even pages' part (#9786).
+/// margins, tell the two apart. A first page's part takes the first section that shows it (one
+/// with a different first page, its own part or one it inherits, that starts a page: a continuous
+/// one only when no such section shows it), on an even page when that
+/// section's numbers restart at an even one once its odd- or even-page start has moved them, or
+/// when it starts on an even page without restarting, as pagination does ([`crate::headers::section_side`]). Other parts take the first section naming
+/// them, on an even page when that is the even pages' part (#9786). If the first use of a
+/// first-page part is in a continuous/next-column section, use the section of that page as
+/// found by the previous pass.
 fn chain_sizes(ctx: &Ctx, ids: &BTreeSet<u32>) -> std::collections::BTreeMap<u32, (f32, f32)> {
     let mut sizes = ctx.doc.text_box_sizes(ids);
     let sections = ctx.doc.sections();
     let mut share = |id: u32, w: f32, h: f32, float: &Float, sect: &wordcraft_doc::SectionProps, even: bool| {
-        let number = if even || ctx.chains.even.contains(&id) { 2 } else { 1 };
+        let number = if even || ctx.chains.pages.even.contains(&id) { 2 } else { 1 };
         let page = crate::page::PageFrame { sect, margin_area: None, origin: (0.0, 0.0), number, mirror: ctx.mirror };
         sizes.insert(id, crate::floats::relative_size(&page, float, w, h));
     };
@@ -240,17 +254,46 @@ fn chain_sizes(ctx: &Ctx, ids: &BTreeSet<u32>) -> std::collections::BTreeMap<u32
         let sect = sections.iter().find(|(end, _)| *end >= bi).map_or(&ctx.doc.last_section, |(_, s)| *s);
         share(id, w, h, float, sect, false);
     }
+    let mut size_part = |part: &wordcraft_doc::Part, sect: &wordcraft_doc::SectionProps, even: bool| {
+        for b in &part.blocks {
+            let Block::Para(p) = &**b else { continue };
+            for (id, w, h, float) in p.objects.iter().filter_map(|o| shared_box(o, Some(ids))) {
+                let (sect, even) =
+                    ctx.chains.pages.headers.get(&id).and_then(|&(si, even)| sections.get(si).map(|(_, s)| (*s, even))).unwrap_or((sect, even));
+                share(id, w, h, float, sect, even);
+            }
+        }
+    };
     let mut named = BTreeSet::new();
+    let header_sets: [fn(&wordcraft_doc::SectionProps) -> wordcraft_doc::section::HeaderSet; 2] = [|s| s.headers, |s| s.footers];
+    // A section that starts part-way down a page shows no first page's part
+    // ([`crate::headers::begins_section`]), and whether a continuous one starts at the top of a
+    // page is only known once the pages are laid out: so a part takes such a section only when no
+    // section that starts a page of its own shows it.
+    for may_share_page in [false, true] {
+        for set_of in header_sets {
+            let mut first = None;
+            for (si, (_, sect)) in sections.iter().enumerate() {
+                first = set_of(sect).first.or(first);
+                // The first section starts on a new page whatever its start says.
+                let start = if si == 0 { SectionStart::NextPage } else { sect.start };
+                let shares_page = matches!(start, SectionStart::Continuous | SectionStart::NextColumn);
+                if !sect.title_page || shares_page && !may_share_page {
+                    continue;
+                }
+                let Some(part) = first.filter(|p| named.insert(*p)).and_then(|p| ctx.doc.parts.get(&p)) else { continue };
+                let restart = crate::headers::section_side(start, sect.page_num_start, 0, 0, false, false).1;
+                // Without a restart, an even-page start still begins on an even page.
+                let even = restart.map_or(start == SectionStart::EvenPage, |n| n.is_multiple_of(2));
+                size_part(part, sect, even);
+            }
+        }
+    }
     for (_, sect) in &sections {
         for set in [sect.headers, sect.footers] {
             for (part, even) in [(set.first, false), (set.default, false), (set.even, true)] {
                 let Some(part) = part.filter(|p| named.insert(*p)).and_then(|p| ctx.doc.parts.get(&p)) else { continue };
-                for b in &part.blocks {
-                    let Block::Para(p) = &**b else { continue };
-                    for (id, w, h, float) in p.objects.iter().filter_map(|o| shared_box(o, Some(ids))) {
-                        share(id, w, h, float, sect, even);
-                    }
-                }
+                size_part(part, sect, even);
             }
         }
     }
@@ -261,16 +304,74 @@ fn chain_sizes(ctx: &Ctx, ids: &BTreeSet<u32>) -> std::collections::BTreeMap<u32
 /// the other kind can move back, so the passes stop.
 pub(crate) const MAX_CHAIN_PASSES: usize = 2;
 
-/// The linked boxes sized as a share of the page or a margin that `pages` draw on an even page,
-/// for the next pass to split their chains' text at the size they have there ([`chain_sizes`]).
-pub(crate) fn chain_pages(doc: &wordcraft_doc::Document, pages: &[crate::Page]) -> BTreeSet<u32> {
+/// Whether this is the first use of a first-page part and its section can begin a page
+/// despite a continuous/next-column start. Remember other first-page uses too, so a later
+/// section inheriting the part cannot replace the earlier use.
+fn first_page_section(page: &crate::Page, part: u32, sections: &[(usize, &wordcraft_doc::SectionProps)], seen: &mut BTreeSet<u32>) -> bool {
+    if page.hf_slot != crate::HfSlot::First || !seen.insert(part) || page.section == 0 {
+        return false;
+    }
+    sections.get(page.section).is_some_and(|(_, s)| matches!(s.start, SectionStart::Continuous | SectionStart::NextColumn))
+}
+
+#[cfg(test)]
+mod first_page_tests {
+    use super::*;
+    use crate::{HfSlot, Page};
+
+    #[test]
+    fn only_the_first_use_of_a_first_page_part_can_select_a_shared_start() {
+        let props = |start| wordcraft_doc::SectionProps { start, ..Default::default() };
+        let sections =
+            [props(SectionStart::NextPage), props(SectionStart::Continuous), props(SectionStart::NextColumn), props(SectionStart::NextPage)];
+        let sections: Vec<_> = sections.iter().map(|s| (0, s)).collect();
+        let page = |section, hf_slot| Page { section, hf_slot, ..Default::default() };
+        let mut seen = BTreeSet::new();
+        for slot in [HfSlot::Default, HfSlot::Even] {
+            assert!(!first_page_section(&page(1, slot), 10, &sections, &mut seen));
+        }
+        assert!(first_page_section(&page(1, HfSlot::First), 10, &sections, &mut seen));
+        assert!(first_page_section(&page(2, HfSlot::First), 11, &sections, &mut seen));
+        assert!(!first_page_section(&page(0, HfSlot::First), 12, &sections, &mut seen));
+        assert!(!first_page_section(&page(1, HfSlot::First), 12, &sections, &mut seen));
+        assert!(!first_page_section(&page(3, HfSlot::First), 13, &sections, &mut seen));
+        assert!(!first_page_section(&page(2, HfSlot::First), 13, &sections, &mut seen));
+    }
+}
+
+/// Find the even-page body boxes and first-page parts that need their drawn section's size.
+/// The next pass splits their chains at the sizes found here ([`chain_sizes`]).
+pub(crate) fn chain_pages(doc: &wordcraft_doc::Document, pages: &[crate::Page]) -> ChainPages {
     let linked: BTreeSet<u32> = doc.text_box_chains().into_iter().flatten().collect();
     if linked.is_empty() {
-        return BTreeSet::new();
+        return ChainPages::default();
     }
     let shared: HashMap<u32, usize> = shared_boxes(doc, Some(&linked)).into_iter().map(|(id, .., bi)| (id, bi)).collect();
     let mut even = BTreeSet::new();
-    for page in pages.iter().filter(|p| p.number.is_multiple_of(2)) {
+    let mut headers = BTreeMap::new();
+    let sections = doc.sections();
+    let mut seen = BTreeSet::new();
+    for page in pages {
+        for (part, items) in [(page.header_story, &page.header), (page.footer_story, &page.footer)] {
+            let Some(part) = part else { continue };
+            if !first_page_section(page, part, &sections, &mut seen) {
+                continue;
+            }
+            for it in items {
+                let Placed::Object { story: StoryRef::Part(story), path, off, .. } = it else { continue };
+                if *story != part || path.0.len() != 1 {
+                    continue;
+                }
+                let Some((id, ..)) = doc.para(StoryRef::Part(part), path).and_then(|p| p.object_at(*off)).and_then(|o| shared_box(o, Some(&linked)))
+                else {
+                    continue;
+                };
+                headers.insert(id, (page.section, page.number.is_multiple_of(2)));
+            }
+        }
+        if !page.number.is_multiple_of(2) {
+            continue;
+        }
         for it in &page.items {
             let Placed::Object { story: StoryRef::Body, path, off, .. } = it else { continue };
             let Some(InlineObject::Shape { story: Some(id), .. }) = doc.para(StoryRef::Body, path).and_then(|p| p.object_at(*off)) else { continue };
@@ -279,7 +380,7 @@ pub(crate) fn chain_pages(doc: &wordcraft_doc::Document, pages: &[crate::Page]) 
             }
         }
     }
-    even
+    ChainPages { even, headers }
 }
 
 /// Box `id`'s share of its chain's text (items in its unturned frame), if it is linked.

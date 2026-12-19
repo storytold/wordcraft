@@ -53,6 +53,15 @@ fn linked(dir: &Folder, switch: AgentSwitch) -> WordApp {
     app
 }
 
+impl Agents {
+    /// A confined link for ordinary UI passes without starting a server.
+    pub(crate) fn confined_for_test() -> Self {
+        let mut agents = Self::new(AgentLink::new(None, "WordCraft test"), AgentSwitch::fixed(true, true));
+        agents.roots = Some(AutomationRoots::none());
+        agents
+    }
+}
+
 fn port(app: &WordApp) -> Option<u16> {
     app.agents.as_ref().and_then(|agents| agents.status().port)
 }
