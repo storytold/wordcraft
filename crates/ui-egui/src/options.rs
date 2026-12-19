@@ -10,7 +10,6 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show, ShowCollection, ShowContainer};
 use craft::ui::display::{Elide, Shade, Text};
-use craft::ui::form::{FieldDecimals, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow};
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -293,6 +292,7 @@ impl<'a> OptionsModel<'a> {
             ],
             "advanced" => vec![
                 ("advanced.typingReplacesSelection", Bool(prefs.typing_replaces_selection)),
+                ("advanced.pasteAdjustsSpacing", Bool(prefs.paste_adjusts_spacing)),
                 ("advanced.insertKeyOvertype", Bool(prefs.insert_key_overtype)),
                 ("advanced.overtype", Bool(prefs.overtype)),
                 ("advanced.alignmentGuides", Bool(ui.alignment_guides)),
@@ -575,6 +575,9 @@ impl PreferencesModel for OptionsModel<'_> {
                 Some(tl!("Editing")),
                 vec![
                     b("advanced.typingReplacesSelection", tl!("Typing replaces selected text"), prefs.typing_replaces_selection),
+                    b("advanced.pasteAdjustsSpacing", tl!("Adjust spaces when pasting after punctuation"), prefs.paste_adjusts_spacing).help(tl!(
+                        "On: words pasted right after . ! or ? get the missing space in front of them. Turn it off to paste code, addresses or data exactly as copied."
+                    )),
                     b("advanced.insertKeyOvertype", tl!("Use the Insert key to switch overtype on and off"), prefs.insert_key_overtype),
                     b("advanced.overtype", tl!("Overtype (typing replaces the characters after the caret)"), prefs.overtype),
                     b("advanced.alignmentGuides", tl!("Show alignment guides when moving pictures and shapes"), app.ui.alignment_guides).help(tl!(
@@ -719,6 +722,7 @@ impl PreferencesModel for OptionsModel<'_> {
             ("accessibility.readAloudSpeed", Float(v)) => self.run("readAloud.speed", json!({"value": v})),
             ("accessibility.skipCitations", Bool(v)) => self.run("readAloud.skipCitations", json!({"value": v})),
             ("advanced.typingReplacesSelection", Bool(v)) => self.options(json!({"typingReplacesSelection": v})),
+            ("advanced.pasteAdjustsSpacing", Bool(v)) => self.options(json!({"pasteAdjustsSpacing": v})),
             ("advanced.insertKeyOvertype", Bool(v)) => self.options(json!({"insertKeyOvertype": v})),
             ("advanced.overtype", Bool(v)) => self.options(json!({"overtype": v})),
             ("advanced.alignmentGuides", Bool(v)) => self.run("ui.alignmentGuides", json!({"value": v})),
@@ -955,17 +959,7 @@ impl OptionsModel<'_> {
 
     /// The Read Aloud speed: a slider with its number, as the player's.
     fn read_aloud_speed(&mut self, ui: &mut Ui) -> bool {
-        use wordcraft_engine::speech::{MAX_RATE, MIN_RATE};
-        let rate = f64::from(self.app.session.read_aloud.rate());
-        let out = SliderField::new(tl!("Speed"), Bind::given(rate), f64::from(MIN_RATE)..=f64::from(MAX_RATE))
-            .step(0.05)
-            .field_decimals(FieldDecimals::Fixed(2))
-            .layout(SliderFieldLayout::Inline)
-            .short(true)
-            .unit(tl!("×"))
-            .show(ui);
-        // Committed, not live, so a drag doesn't restart the sentence on every frame.
-        let committed = out.edit.events.committed().copied();
+        let committed = crate::read_aloud::speed_control(ui, self.app.session.read_aloud.rate());
         if let Some(v) = committed {
             self.set("accessibility.readAloudSpeed", PrefValue::Float(v));
         }

@@ -1,0 +1,1 @@
+- 2026-12-16 · Fields: an Update Field or Insert Field refused in a protected document no longer leaves its result showing on the pages, and page references read the pages as laid out with the new caption numbers after one update instead of two. Readiness estimates unchanged.
