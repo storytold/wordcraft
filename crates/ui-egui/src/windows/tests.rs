@@ -330,6 +330,48 @@ fn replacing_a_guarded_document_does_not_leave_a_permanent_close_hold() {
 }
 
 #[test]
+fn screenshot_settles_while_another_document_window_draws() {
+    use craft::automation::control::ControlChannel;
+    use craft::automation::screenshot::{DocumentId, SETTLE_PASSES, ScreenshotRequest};
+    use craft::ui::runtime::motion::now;
+
+    let mut rig = Rig::new();
+    let mut a = app("Root").with_control(ControlChannel::new(std::sync::mpsc::channel().1));
+    let root = a.windows.shown();
+    a.run("file.new", json!({})).unwrap();
+    rig.frames(&mut a, 3);
+    let child = a.windows.shown();
+    assert_ne!(child, root);
+    for window in [child, root] {
+        a.show_window(window);
+        let viewport = a.active_viewport();
+        assert_eq!(viewport == ViewportId::ROOT, window == root);
+        // Admit without an animation delay. The rig draws both windows on each pass.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut request = ScreenshotRequest::new(window, viewport, tx);
+        request.document = Some(DocumentId::new(a.session.document_id(), a.session.rev()));
+        a.control.as_mut().unwrap().captures.admit(request, now()).unwrap();
+        for _ in 0..=SETTLE_PASSES {
+            rig.frame(&mut a);
+            if let Some((target, callback)) = rig.commands.iter().find_map(|(id, cmd)| match cmd {
+                ViewportCommand::Screenshot(callback) => Some((*id, callback.clone())),
+                _ => None,
+            }) {
+                assert_eq!(target, viewport);
+                let size = a.control.as_ref().unwrap().captures.last_geometry(target).unwrap().expected_pixels().unwrap();
+                callback.complete(Arc::new(egui::ColorImage::filled(size, egui::Color32::WHITE)));
+                rig.frame(&mut a);
+                break;
+            }
+        }
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["result"]["mime"], "image/png");
+        assert!(reply["result"]["base64"].as_str().is_some_and(|png| !png.is_empty()));
+    }
+}
+
+#[test]
 fn a_queued_request_wakes_the_window_that_must_handle_it() {
     let mut rig = Rig::new();
     let mut a = app("Root");
