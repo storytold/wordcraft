@@ -471,13 +471,10 @@ impl<'e> Breaker<'e> {
         };
     }
 
-    /// The pitch of the line slots below an object: the last line laid out here, else the first
-    /// line's height from the spacing (at-least spacing keeps its minimum, the document grid
-    /// rounds up to its pitch).
+    /// The pitch of the line slots below an object, derived from the paragraph's spacing and
+    /// typical line height (at-least spacing keeps its minimum, the document grid rounds up to
+    /// its pitch).
     fn line_pitch(&self) -> f32 {
-        if let Some(l) = self.lines.last().filter(|l| l.height > 0.0) {
-            return l.height;
-        }
         match (self.rp.line_spacing, self.grid.as_ref()) {
             (LineSpacing::Exactly(v), _) => v,
             (LineSpacing::AtLeast(v), Some(g)) => g.snap_height(self.est_h).max(v),

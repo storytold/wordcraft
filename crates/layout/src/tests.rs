@@ -15515,6 +15515,63 @@ fn tight_text_below_an_object_starts_on_a_line_slot() {
     }
 }
 
+/// #11483: a tall run on the line above a Tight/Through object must not inflate the slot pitch
+/// below the object; text resumes on the paragraph's spacing-derived slot grid.
+#[test]
+fn tight_text_below_a_tall_line_starts_on_normal_pitch_slot() {
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    let text = "Words flow around the shape here. ".repeat(400);
+    for spacing in [LineSpacing::AtLeast(5.0), LineSpacing::Multiple(1.5)] {
+        let uniform = tops_around(Wrap::Square, spacing, &[(100.0, 100.0, 468.0)]);
+        let pitch = uniform[2] - uniform[1];
+
+        // Put a 36pt run on an early line, then place a column-wide Tight rectangle just below it.
+        let mut d = Document::from_text(&text);
+        Arc::make_mut(&mut d.styles).default_chr.font = Some(WRAP_TEST_FONT.into());
+        Arc::make_mut(&mut d.styles).default_para.line_spacing = Some(spacing);
+        d.settings.compat_mode = Some(15);
+        d.format_range(&Pos::body(0, 70), &Pos::body(0, 80), &|c| c.size = Some(36.0)).unwrap();
+
+        let spans_without_rect = line_spans(&lay(&d));
+        let tall = spans_without_rect.iter().find(|l| l.1 - l.0 > pitch * 1.5).expect("expected a tall line");
+        let tall_bottom = tall.1;
+        let y = tall_bottom + 2.0;
+        let h = 100.0 + pitch * 0.4;
+
+        let float = Float {
+            wrap: Wrap::Tight,
+            y,
+            h_rel: Anchor::Column,
+            v_rel: Anchor::Paragraph,
+            dist: 9.0,
+            ..Default::default()
+        };
+        let shape = InlineObject::Shape {
+            kind: ShapeKind::Rectangle,
+            w: 468.0,
+            h,
+            fill: None,
+            stroke: None,
+            stroke_width: 1.0,
+            float,
+            story: None,
+            effects: Default::default(),
+            freeform: None,
+            extra: Default::default(),
+        };
+        d.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
+
+        let below = line_spans(&lay(&d)).into_iter().map(|l| l.0).find(|t| *t >= y + h - 0.01).unwrap();
+        let expected = tall_bottom + ((y + h - tall_bottom) / pitch - 1e-3).ceil() * pitch;
+        assert!(
+            (below - expected).abs() < 0.5,
+            "{spacing:?}: first line below should be on normal-pitch slot {expected} (pitch {pitch}, tall_bottom {tall_bottom}), got {below}",
+        );
+    }
+}
+
 /// #6354: many Tight objects one under the other (more single steps than the loop's guard) all
 /// are cleared: text never runs over the last of them.
 #[test]
