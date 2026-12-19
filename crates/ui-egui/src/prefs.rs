@@ -83,6 +83,9 @@ pub struct Prefs {
     /// The docked Styles pane's width this run; like the other panes' widths, not kept between runs.
     #[serde(skip)]
     pub styles_pane_width: Option<f32>,
+    /// Which styles the Styles pane shows. Saved so the person's choice survives a restart.
+    #[serde(default)]
+    pub styles_pane_filter: crate::dialogs::StyleFilter,
     /// Where each of the other task panes sits, by [`panes::Pane::key`] (#1756).
     #[serde(deserialize_with = "panes::lenient_places")]
     pub pane_places: std::collections::BTreeMap<String, panes::SavedPane>,
@@ -222,6 +225,7 @@ impl Default for Prefs {
             styles_pane_dock: wordcraft_engine::StylesPaneDock::Right,
             styles_pane_float: None,
             styles_pane_width: None,
+            styles_pane_filter: crate::dialogs::StyleFilter::InUse,
             pane_places: Default::default(),
             pane_order: Vec::new(),
             nav_collapsed: Default::default(),
