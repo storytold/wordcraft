@@ -143,12 +143,16 @@ fn clear_resets(para: &mut wordcraft_doc::Paragraph, a: usize, b: usize, mark: b
 /// - A selection inside one paragraph: only the selection loses that formatting. Outside it,
 ///   nothing changes, however much of the paragraph it covers.
 fn reset_direct_formatting(s: &mut Session) -> Result<(), CmdError> {
-    let story = s.sel.focus.story;
     let (a, b) = s.sel.ordered();
-    let paths = crate::cmd::selected_paths(s);
-    let Some(first) = paths.first() else { return Ok(()) };
+    // Resolve every target in its own story. A `tools.selectAllTables` selection spans tables in
+    // body/header/footer with a merged `s.sel`, so the style application (via `fmt`, which uses
+    // `selected_para_targets`) touches only the cell paragraphs while an offset range in the focus
+    // story would reset formatting on ordinary paragraphs between the tables (#10127 review,
+    // outside-diff). Keep the partial-range path for an ordinary single-paragraph selection.
+    let targets = crate::cmd::selected_para_targets(s);
+    let Some(&(story, ref first)) = targets.first() else { return Ok(()) };
     let all: Vec<fn(&mut CharProps)> = RESETS.iter().map(|(_, clear)| *clear).collect();
-    if a != b && a.path == b.path && paths.len() == 1 {
+    if a != b && a.path == b.path && a.story == b.story && targets.len() == 1 && a.path == *first {
         let para = s.doc.para_mut(story, first)?;
         let (from, to) = (para.clamp(a.off), para.clamp(b.off));
         if from > 0 || to < para.len() {
@@ -158,7 +162,7 @@ fn reset_direct_formatting(s: &mut Session) -> Result<(), CmdError> {
     // Characters of the first paragraph from `start`, the mark included, and how many of them set
     // each property.
     let para = s.doc.para(story, first).ok_or_else(|| CmdError::Failed("the selected paragraph is gone".into()))?;
-    let start = if a != b && a.path == *first { para.clamp(a.off) } else { 0 };
+    let start = if a != b && a.story == story && a.path == *first { para.clamp(a.off) } else { 0 };
     let total = para.text.get(start..).map_or(0, |t| t.chars().count()).saturating_add(1);
     let mut set = [0usize; RESETS.len()];
     let runs = para.run_ranges().map(|(r, c)| (para.text.get(r.start.max(start)..r.end.max(start)).map_or(0, |t| t.chars().count()), c));
@@ -171,8 +175,8 @@ fn reset_direct_formatting(s: &mut Session) -> Result<(), CmdError> {
     }
     let reset: Vec<fn(&mut CharProps)> =
         set.iter().zip(RESETS.iter()).filter(|(count, _)| count.saturating_mul(2) >= total).map(|(_, (_, clear))| *clear).collect();
-    for path in &paths {
-        let para = s.doc.para_mut(story, path)?;
+    for (story, path) in targets {
+        let para = s.doc.para_mut(story, &path)?;
         let len = para.len();
         clear_resets(para, 0, len, true, &reset)?;
     }

@@ -7,10 +7,13 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
     let kind = p::str(v, "kind").and_then(ListKind::parse).unwrap_or(default);
     let off = p::bool(v, "off").unwrap_or(false);
     let a = s.sel.ordered().0;
-    // Toggle: if every selected paragraph already has this kind of list, remove it.
-    let current: Vec<Option<NumRef>> = crate::cmd::selected_paths(s)
-        .iter()
-        .map(|p| s.doc.para(a.story, p).and_then(|x| s.doc.styles.resolve_para(&x.props).numbering).filter(|n| n.num != 0))
+    // Toggle: if every selected paragraph already has this kind of list, remove it. Resolve each
+    // target in its own story so a `tools.selectAllTables` selection covering body and header
+    // tables decides the toggle from the actual cells, not an empty focus-story path list
+    // (#10127 review, outside-diff).
+    let current: Vec<Option<NumRef>> = crate::cmd::selected_para_targets(s)
+        .into_iter()
+        .map(|(story, path)| s.doc.para(story, &path).and_then(|x| s.doc.styles.resolve_para(&x.props).numbering).filter(|n| n.num != 0))
         .collect();
     let same_kind = |n: &NumRef| {
         let want = wordcraft_doc::numbering::levels_for(kind);

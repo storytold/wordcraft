@@ -241,15 +241,19 @@ fn selected_text_box(s: &Session) -> Option<(Pos, Pos)> {
     s.doc.parts.get(id).filter(|p| p.kind == PartKind::TextBox).map(|_| (s.doc.start_of(story), s.doc.end_of(story)))
 }
 
-/// The non-empty rows of a column selection, if one is active. Of whole cells, every paragraph:
-/// an empty one's mark takes the formatting.
+/// The rows of a column selection, if one is active. Of whole cells, every paragraph: an empty
+/// one's mark takes the formatting. `tools.selectAllTables` keeps one segment per table-cell
+/// paragraph across several tables/stories: a collapsed segment is a real empty cell and must be
+/// kept, and the live stream selection spans body text between the tables, so it must never be
+/// used as the fallback target.
 fn column_rows(s: &Session) -> Option<Vec<(Pos, Pos)>> {
     let segs = s.column_segments()?;
     let cells = s.cell_range().is_some();
+    let table_paragraphs = s.column.as_ref().is_some_and(|c| c.table_paragraphs);
     let rows: Vec<(Pos, Pos)> = segs
         .iter()
         .map(|(a, b)| (s.doc.clamp(a), s.doc.clamp(b)))
-        .filter(|(a, b)| (a != b || cells) && a.path == b.path && a.story == b.story)
+        .filter(|(a, b)| (a != b || cells || table_paragraphs) && a.path == b.path && a.story == b.story)
         .map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
         .collect();
     // An empty block (column mode just started) formats like a caret.
@@ -272,6 +276,17 @@ fn apply_to(s: &mut Session, target: fn(&Session) -> Option<(Pos, Pos)>, f: &dyn
     // A column selection formats each row's piece.
     if let Some(rows) = column_rows(s) {
         for (a, b) in rows {
+            // `selectAllTables` can admit a collapsed cell paragraph nested past
+            // `PARA_WALK_DEPTH`, but `format_range` walks no deeper and silently skips it; the
+            // following `touch()` would still report success. Refuse the selection instead of
+            // claiming a format that was never applied (#10127 current-head review).
+            let depth = a.path.0.len().saturating_sub(1) / 3;
+            if depth > wordcraft_doc::PARA_WALK_DEPTH {
+                return Err(CmdError::Failed(format!(
+                    "selection contains a paragraph nested {depth} tables deep (limit {})",
+                    wordcraft_doc::PARA_WALK_DEPTH
+                )));
+            }
             s.doc.format_range(&a, &b, f)?;
             // An empty cell's paragraph only had its mark formatted: lay it out again.
             if a == b {

@@ -137,15 +137,36 @@ impl Session {
         let ime_text_join = self.ime_text_join.take();
         let reg = self.registry.clone();
         let Some(spec) = reg.get(id) else { return Err(CmdError::Unknown(id.to_string())) };
+        // A mutating command clears the selected review target before dispatch. Keep the old one
+        // so a refused command (e.g. cleanup rejecting an unknown style) leaves Reject pointed at
+        // the revision the user selected instead of navigating to another one (#10127 review).
+        let review_target_before = self.review_target.clone();
         self.forget_review_target(id, spec.mutates);
+        // Snapshot right after this frame's own invalidation. A later change to the target can
+        // only have come from a nested edit; a direct refusal leaves this snapshot untouched.
+        let review_target_after_forget = self.review_target.clone();
         let join = join
             || (equation_join && matches!(id, "equation.type" | "equation.backspace"))
             || (id == "text.insert" && ime_text_join.as_ref().is_some_and(|sel| sel == &self.sel));
         if let Some(why) = (spec.enabled)(self) {
+            // A guard refuses before the handler, so the handler error path below never runs.
+            // Restore the target cleared above or the next Reject navigates instead of resolving
+            // the revision the user selected (#10127 current-head review).
+            self.review_target = review_target_before;
             return Err(CmdError::Disabled(format!("{id}: {why}")));
         }
         // Restrict Editing: refused outright, or allowed as long as it only edits the exceptions.
-        let guard = if spec.mutates { crate::cmd::protect::check_before(self, id, params)? } else { false };
+        let guard = if spec.mutates {
+            // Formatting-only protection can refuse here, after the target was cleared and before
+            // the handler error path. Restore on that early refusal too (#10127 current-head review).
+            match crate::cmd::protect::check_before(self, id, params) {
+                Ok(g) => g,
+                Err(e) => {
+                    self.review_target = review_target_before;
+                    return Err(e);
+                }
+            }
+        } else { false };
         // Quick Parts aren't part of the document, so a refused edit puts them back itself (the Spike).
         let blocks_before = guard.then(|| self.building_blocks.clone());
         let forced_tracking = spec.mutates && self.doc.settings.protection.as_deref() == Some("trackedChanges") && !self.doc.settings.track_changes;
@@ -297,6 +318,12 @@ impl Session {
         if let Err(e) = self.settle_template(id, template_before, result.is_ok()) {
             result = Err(e);
         }
+        // Selection-only commands that a macro must keep are recorded after success, so a failed
+        // one is never saved into the recording (#10127 review).
+        if result.is_ok() {
+            self.note_successful_selection_for_macro(id, params);
+            self.note_successful_cleanup_for_repeat(id, params);
+        }
         match &result {
             Ok(_) => self.finish_success(SuccessContext {
                 id,
@@ -319,6 +346,14 @@ impl Session {
             }),
             Err(e) => {
                 self.edit_after = edit_after_before;
+                // Restore for a direct refusal (nothing changed the target after this frame's
+                // own `forget_review_target`) and for a frame that rolls its edit back. A pure
+                // macro whose earlier nested edit stayed applied really invalidated the target;
+                // resurrecting it here makes the next Reject resolve a stale revision (#10127
+                // round-9 review).
+                if mutates || self.review_target == review_target_after_forget {
+                    self.review_target = review_target_before;
+                }
                 self.ime_edit_outcome = ImeEditOutcome::default();
                 self.pending_ime_application_change = pending_application_change_before;
                 self.autocap = None;
@@ -385,7 +420,10 @@ impl Session {
         // Set As Default and Reset change the Normal template, not the document: Repeat or a macro
         // replaying one would rewrite the person's defaults unasked (#4237 review).
         let template_command = id.ends_with(".setDefault") || id == "defaults.reset";
-        let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat")
+        // `tools.cleanUnusedStyles` is recorded only after the protection post-check accepts
+        // it (see note_successful_cleanup_for_repeat); recording it here would save a cleanup
+        // that the post-check later rejects and rolls back (#10127 review).
+        let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat" | "tools.cleanUnusedStyles")
             && !template_command
             && (mutates || id.starts_with("caret.") || id.starts_with("select."));
         // A password never lands in a recorded macro or Repeat.
@@ -399,8 +437,52 @@ impl Session {
         if record && let Some((_, steps)) = self.recording.as_mut() {
             steps.push((id.to_string(), kept()));
         }
-        if mutates && !template_command && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
+        // `tools.cleanUnusedStyles` validates its allowlist inside the handler, so setting the
+        // Repeat target here would make F4 retry a rejected cleanup instead of the earlier edit
+        // (#10127 full-review finding 4897523212). Its successful handler updates the target.
+        if mutates
+            && !template_command
+            && id != "tools.cleanUnusedStyles"
+            && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat")
+        {
             self.last_command = Some((id.to_string(), kept()));
+        }
+    }
+
+    /// Promote a successful cleanup to the Repeat target. A rejected allowlist must leave the
+    /// previous Repeat command in place, but a successful cleanup is still what F4 should redo.
+    fn note_successful_cleanup_for_repeat(&mut self, id: &str, params: &Value) {
+        if id != "tools.cleanUnusedStyles" {
+            return;
+        }
+        let mut kept = params.clone();
+        if let Some(m) = kept.as_object_mut() {
+            m.remove("password");
+        }
+        // Cleanup is only recorded once the protection post-check has accepted it. The
+        // pre-run recorder excludes cleanUnusedStyles, so a cleanup that the post-check
+        // rejects (and rolls back) never becomes a saved macro step or Repeat target
+        // (#10127 review, finding on run.rs:291).
+        if let Some((_, steps)) = self.recording.as_mut() {
+            steps.push((id.to_string(), kept.clone()));
+        }
+        self.last_command = Some((id.to_string(), kept));
+    }
+
+    /// A pure selection command such as `tools.selectAllTables` must be recorded only when it
+    /// succeeds: a failed selection left in a macro would replay before the following formatting
+    /// step and silently format a stale selection (#10127 review). It is recorded after the
+    /// handler returns Ok, never made a Repeat target (it is not an edit), and keeps passwords out.
+    fn note_successful_selection_for_macro(&mut self, id: &str, params: &Value) {
+        if id != "tools.selectAllTables" {
+            return;
+        }
+        let mut kept = params.clone();
+        if let Some(m) = kept.as_object_mut() {
+            m.remove("password");
+        }
+        if let Some((_, steps)) = self.recording.as_mut() {
+            steps.push((id.to_string(), kept));
         }
     }
 

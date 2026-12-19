@@ -3,6 +3,25 @@ use super::{Align, CmdError, CmdResult, LineSpacing, NumRef, ParaProps, Pos, Ses
 /// Resolved paragraph props of the selection: those of the paragraph the caret is in, or of the
 /// last paragraph a selection covers when it ends at the next paragraph's start.
 pub fn cur(s: &Session) -> wordcraft_doc::resolve::ResolvedPara {
+    // A table-paragraph selection (CellRange / selectAllTables) stores its real targets in
+    // `column.segments`. Sampling through `para_paths_in` drops the final empty-cell paragraph at
+    // a stream endpoint, so the last covered path can be an ordinary paragraph *between* tables;
+    // an align toggle then reads that paragraph's state instead of the selected cell's (#10127
+    // review). Sample the actual segment targets so every selected cell paragraph, empty ones
+    // included, is eligible.
+    if s.cell_range().is_some() || s.column.as_ref().is_some_and(|c| c.table_paragraphs) {
+        if let Some(segs) = s.column_segments() {
+            let focus = &s.sel.focus;
+            let sample = segs.iter()
+                .find(|(a, b)| a.story == focus.story && a.path == focus.path && b.story == focus.story)
+                .or_else(|| segs.first())
+                .map(|(a, _)| (a.story, a.path.clone()));
+            if let Some((story, path)) = sample {
+                let props = s.doc.para(story, &path).map(|p| p.props.clone()).unwrap_or_default();
+                return s.doc.styles.resolve_para(&props);
+            }
+        }
+    }
     // A selection ending at the next paragraph's start doesn't format that paragraph (#418), so
     // its state comes from the last paragraph it does cover.
     let (a, b) = s.sel.ordered();
@@ -50,10 +69,26 @@ pub(super) fn cancel_line_spacing(s: &mut Session, before: bool, after: bool) ->
 }
 
 pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
+    for (story, path) in crate::cmd::selected_para_targets(s) {
         let para = s.doc.para_mut(story, &path)?;
         f(&mut para.props);
+        para.touch();
+    }
+    sel_result(s)
+}
+
+/// Like [`fmt`], but the callback also receives each target's *resolved* reading order. Alignment
+/// is visual, so a paragraph with no direct `bidi` must be interpreted in its own effective
+/// direction, not the focused paragraph's: a table-paragraph selection can span an LTR body cell
+/// and an RTL header cell, and using the focus direction for both aligns the body cell wrong
+/// (#10127 review).
+fn fmt_directional(s: &mut Session, f: &dyn Fn(&mut ParaProps, bool)) -> CmdResult {
+    for (story, path) in crate::cmd::selected_para_targets(s) {
+        let bidi = s.doc.para(story, &path)
+            .map(|p| s.doc.styles.resolve_para(&p.props).bidi)
+            .unwrap_or(false);
+        let para = s.doc.para_mut(story, &path)?;
+        f(&mut para.props, bidi);
         para.touch();
     }
     sel_result(s)
@@ -66,17 +101,14 @@ pub(super) fn align(s: &mut Session, a: Align) -> CmdResult {
     // Clicking the active alignment again returns to the start edge (Word).
     let logical = a.visual(r.bidi);
     let target = if r.align == logical && logical != Align::Left { None } else { Some(a) };
-    let focus_rtl = r.bidi;
-    fmt(s, &|p| {
-        let rtl = p.bidi.unwrap_or(focus_rtl);
+    fmt_directional(s, &|p, rtl| {
         p.align = Some(target.map_or(Align::Left, |a| a.visual(rtl)));
     })
 }
 
 /// Set the alignment as seen on the page in every selected paragraph, in its own direction.
 pub(super) fn set_align(s: &mut Session, a: Align) -> CmdResult {
-    let focus_rtl = cur(s).bidi;
-    fmt(s, &|p| p.align = Some(a.visual(p.bidi.unwrap_or(focus_rtl))))
+    fmt_directional(s, &|p, rtl| p.align = Some(a.visual(rtl)))
 }
 
 /// Paragraph reading order (Word's Right-to-Left / Left-to-Right Text Direction buttons). Only
@@ -151,8 +183,7 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
     };
     let indent = |k: &str| p::f32(&page, k).map(|x| x.clamp(-1584.0, 1584.0));
     let (left, right) = (indent("left"), indent("right"));
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
+    for (story, path) in crate::cmd::selected_para_targets(s) {
         let Some(para) = s.doc.para(story, &path) else { continue };
         let rtl = s.doc.styles.resolve_para(&para.props.clone().overlaid(&props)).bidi;
         let anchor_lock = props
@@ -209,15 +240,14 @@ pub(in crate::cmd) fn drop_direct_indents(p: &mut ParaProps) {
 }
 
 pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
-    let a = s.sel.ordered().0;
-    let paths = crate::cmd::selected_paths(s);
+    let targets = crate::cmd::selected_para_targets(s);
     let tab = s.doc.settings.default_tab.max(1.0);
-    for path in paths {
+    for (story, path) in targets {
         let (num, left) = {
-            let Some(p) = s.doc.para(a.story, &path) else { continue };
+            let Some(p) = s.doc.para(story, &path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
         };
-        let para = s.doc.para_mut(a.story, &path)?;
+        let para = s.doc.para_mut(story, &path)?;
         match num {
             Some(n) => {
                 let level = n.level.saturating_add(1).min(8);
@@ -237,15 +267,14 @@ pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
 }
 
 pub fn outdent(s: &mut Session, _: &Value) -> CmdResult {
-    let a = s.sel.ordered().0;
-    let paths = crate::cmd::selected_paths(s);
+    let targets = crate::cmd::selected_para_targets(s);
     let tab = s.doc.settings.default_tab.max(1.0);
-    for path in paths {
+    for (story, path) in targets {
         let (num, left) = {
-            let Some(p) = s.doc.para(a.story, &path) else { continue };
+            let Some(p) = s.doc.para(story, &path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
         };
-        let para = s.doc.para_mut(a.story, &path)?;
+        let para = s.doc.para_mut(story, &path)?;
         match num {
             Some(n) => {
                 let level = n.level.saturating_sub(1);

@@ -615,6 +615,95 @@ fn hold_scroll_for_preview(app: &mut WordApp, offset: &mut (f64, f64)) -> bool {
     true
 }
 
+/// A single empty table cell has identical selection endpoints, so the text-highlight path draws
+/// nothing. Paint the cell's own bounds from its disjoint segment instead (#10127 review).
+fn collapsed_table_cell_rects(
+    layout: &DocLayout,
+    doc: &wordcraft_doc::Document,
+    segments: &[(Pos, Pos)],
+    table_paragraphs: bool,
+    page_hint: usize,
+) -> Vec<(usize, wordcraft_geom::Rect)> {
+    let mut out = Vec::new();
+    // A collapsed caret inside a cell (plain column selection) has a segment here too, but no
+    // cell contents are selected: only `tools.selectAllTables` should paint full-cell geometry.
+    if !table_paragraphs {
+        return out;
+    }
+    // Index every placed cell once, keyed by its logical location, so each collapsed segment is
+    // a single lookup instead of rescanning every placed item on every paint. `tools.selectAllTables`
+    // can produce thousands of empty segments over a layout with thousands of items; the old
+    // nested scan was quadratic in the number of cells (#10127 review, finding 4897960761).
+    // Header/footer cells are placed in their own vectors, outside `page.items`.
+    type CellKey = (wordcraft_doc::StoryRef, wordcraft_doc::Path, usize, usize);
+    let mut by_cell: std::collections::HashMap<CellKey, Vec<(usize, wordcraft_geom::Rect)>> = std::collections::HashMap::new();
+    for (pi, page) in layout.pages.iter().enumerate() {
+        let mut index = |placed: &[Placed]| {
+            for item in placed {
+                if let Placed::Cell { rect, table, row, cell, story, covered: false, .. } = item {
+                    by_cell.entry((*story, table.clone(), *row, *cell)).or_default().push((pi, *rect));
+                }
+            }
+        };
+        index(&page.items);
+        index(&page.header);
+        index(&page.footer);
+    }
+    for (a, b) in segments {
+        if a != b {
+            continue;
+        }
+        let Some((table, row, cell)) = a.path.cell() else { continue };
+        let Some(t) = doc.table(a.story, &table) else { continue };
+        if t.rows.get(row).and_then(|r| r.cells.get(cell)).is_none() {
+            continue;
+        }
+        if let Some(rects) = by_cell.get(&(a.story, table, row, cell)) {
+            // A repeated header/footer is painted on every page, but the text path (part_pieces)
+            // selects only the hinted page: a complete repeated header paragraph is finished on
+            // that page. Use the same preferred-page policy for an empty cell so a two-page header
+            // table with one empty and one text cell does not show only the empty cell selected on
+            // the second page. Body cells spanning pages keep every placement (#10127 review).
+            let repeated = match a.story {
+                wordcraft_doc::StoryRef::Part(id) => doc.parts.get(&id)
+                    .is_some_and(|part| matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer)),
+                wordcraft_doc::StoryRef::Body => false,
+            };
+            if repeated && rects.iter().any(|(pi, _)| *pi == page_hint) {
+                out.extend(rects.iter().copied().filter(|(pi, _)| *pi == page_hint));
+            } else {
+                out.extend(rects.iter().copied());
+            }
+        }
+    }
+    out
+}
+
+/// Column-segment rectangles: text highlights plus whole-cell geometry for any empty (collapsed)
+/// segment. `selectAllTables` gives two empty cells different live endpoints, so the overall
+/// selection is noncollapsed even though each segment is empty (#10127 full-review finding
+/// 4897523221). Keep the `table_paragraphs` guard so ordinary column carets stay unpainted.
+fn column_segment_rects(
+    layout: &DocLayout,
+    doc: &wordcraft_doc::Document,
+    segments: &[(wordcraft_doc::Pos, wordcraft_doc::Pos)],
+    table_paragraphs: bool,
+    page_hint: usize,
+) -> Vec<(usize, wordcraft_geom::Rect)> {
+    // `selectAllTables` yields one collapsed segment per cell paragraph. Calling
+    // `selection_rects` on a collapsed segment routes `paths_between` -> `walk_between`, which
+    // enumerates every cell in the table just to locate one path: a 1000x63 empty table makes
+    // billions of iterations before any rectangle is drawn (#10127 full-review finding
+    // 4899000731). A collapsed segment renders no text highlight at all; its whole-cell
+    // geometry comes from the indexed `collapsed_table_cell_rects` pass below. Skip it here.
+    let mut out: Vec<(usize, wordcraft_geom::Rect)> = segments.iter()
+        .filter(|(a, b)| a != b)
+        .flat_map(|(a, b)| layout.selection_rects(doc, a, b, page_hint))
+        .collect();
+    out.extend(collapsed_table_cell_rects(layout, doc, segments, table_paragraphs, page_hint));
+    out
+}
+
 /// The selection's rects by page, in page points, from the layout `layout` is of (the preview's while one shows).
 fn selection_page_rects(app: &mut WordApp, layout: &DocLayout) -> Vec<(usize, wordcraft_geom::Rect)> {
     if let Some(sel) = preview_sel(app) {
@@ -626,12 +715,18 @@ fn selection_page_rects(app: &mut WordApp, layout: &DocLayout) -> Vec<(usize, wo
         wordcraft_engine::cmd::table_mouse::cell_rects(layout, &app.session.doc, range)
     } else if !app.session.sel.is_collapsed() {
         match app.session.column_segments() {
-            Some(segs) => segs.iter().flat_map(|(a, b)| layout.selection_rects(&app.session.doc, a, b, app.session.page_hint)).collect(),
+            Some(segs) => {
+                let table_paragraphs = app.session.column.as_ref().is_some_and(|c| c.table_paragraphs);
+                column_segment_rects(layout, &app.session.doc, segs, table_paragraphs, app.session.page_hint)
+            }
             None => {
                 let (a, b) = app.session.sel.ordered();
                 wordcraft_engine::cmd::table_mouse::selection_rects(layout, &app.session.doc, &a, &b, app.session.page_hint)
             }
         }
+    } else if let Some(segs) = app.session.column_segments() {
+        let table_paragraphs = app.session.column.as_ref().is_some_and(|c| c.table_paragraphs);
+        collapsed_table_cell_rects(layout, &app.session.doc, segs, table_paragraphs, app.session.page_hint)
     } else {
         Vec::new()
     }
@@ -647,12 +742,18 @@ fn live_selection_screen_rects(app: &mut WordApp, pages: &[PlacedPage]) -> Vec<R
         wordcraft_engine::cmd::table_mouse::cell_rects(&layout, &app.session.doc, range)
     } else if !app.session.sel.is_collapsed() {
         match app.session.column_segments() {
-            Some(segs) => segs.iter().flat_map(|(a, b)| layout.selection_rects(&app.session.doc, a, b, app.session.page_hint)).collect(),
+            Some(segs) => {
+                let table_paragraphs = app.session.column.as_ref().is_some_and(|c| c.table_paragraphs);
+                column_segment_rects(&layout, &app.session.doc, segs, table_paragraphs, app.session.page_hint)
+            }
             None => {
                 let (a, b) = app.session.sel.ordered();
                 wordcraft_engine::cmd::table_mouse::selection_rects(&layout, &app.session.doc, &a, &b, app.session.page_hint)
             }
         }
+    } else if let Some(segs) = app.session.column_segments() {
+        let table_paragraphs = app.session.column.as_ref().is_some_and(|c| c.table_paragraphs);
+        collapsed_table_cell_rects(&layout, &app.session.doc, segs, table_paragraphs, app.session.page_hint)
     } else {
         Vec::new()
     };
