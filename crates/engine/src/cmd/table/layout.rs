@@ -79,12 +79,12 @@ pub(super) fn set_column_widths(t: &mut Table, cells: &[(usize, usize)], w: f32)
 /// evenly between them". With cells selected (#11402), each selected row's selected cells share
 /// the width they had and the other cells and rows keep theirs; with the caret alone (or text in
 /// one cell) every column gets an equal share of the table's width. One whole cell selected (or a
-/// column, or a row of one cell) leaves the table as it is, as in Word ("You must select multiple
-/// columns").
+/// column, or a row of one cell) is refused and the table stays as it is, as in Word ("You must
+/// select multiple columns").
 pub(super) fn distribute_columns(s: &mut Session, _: &Value) -> CmdResult {
     let cells = selected_cells(s);
     if cells.len() < 2 && whole_cells_selected(s) {
-        return sel_result(s);
+        return Err(CmdError::Disabled(SELECT_COLUMNS.into()));
     }
     if cells.len() < 2 {
         return with_table(s, |t| {
@@ -101,7 +101,8 @@ pub(super) fn distribute_columns(s: &mut Session, _: &Value) -> CmdResult {
     let extent = s.cell_range().filter(|r| r.story == story && r.table == tp).map(|r| super::select::grid_extent(&t.grid, r.cols));
     let rows = distributed_rows(&t, &cells);
     if rows.is_empty() {
-        return sel_result(s);
+        // One cell in each selected row (a column): nothing to share.
+        return Err(CmdError::Disabled(SELECT_COLUMNS.into()));
     }
     let regrid = merges_stay_whole(&t, &rows);
     if regrid {
@@ -205,10 +206,17 @@ fn merges_stay_whole(t: &Table, rows: &[(usize, Vec<f32>)]) -> bool {
     })
 }
 
+/// What Distribute Columns says when the selection has no two cells side by side to share.
+const SELECT_COLUMNS: &str = "select two or more columns first";
+/// What Distribute Rows says when the selection is within one row.
+const SELECT_ROWS: &str = "select two or more rows first";
+
 /// Table Layout › Distribute Rows: the selected rows (#11402), or with the caret alone every row,
-/// get the same height, the tallest set among them (at least 18 points). Whole cells of one row
-/// selected (one cell, say) leave the rows as they are, as in Word ("You must select multiple
-/// rows").
+/// get one "at least" height, as Word sets it (measured): the rows' drawn heights evened out, less
+/// what such a row adds to its height (its cells' top and bottom margins and top border), and at
+/// least what the tallest content among them needs; whole points twentieths, rounded down. Whole
+/// cells of one row selected (one cell, say) are refused and the rows stay as they are, as in Word
+/// ("You must select multiple rows").
 pub(super) fn distribute_rows(s: &mut Session, _: &Value) -> CmdResult {
     let cells = selected_cells(s);
     let mut rows: Vec<usize> = cells.iter().map(|&(r, _)| r).collect();
@@ -216,15 +224,112 @@ pub(super) fn distribute_rows(s: &mut Session, _: &Value) -> CmdResult {
     rows.dedup();
     let whole = cells.len() < 2 && !whole_cells_selected(s);
     if !whole && rows.len() < 2 {
-        return sel_result(s);
+        return Err(CmdError::Disabled(SELECT_ROWS.into()));
     }
+    let (tp, _, _) = cell(s)?;
+    let story = s.sel.focus.story;
+    let t = s.doc.table(story, &tp).ok_or_else(|| CmdError::Disabled("the cursor isn't in a table".into()))?;
+    if whole {
+        rows = (0..t.rows.len()).collect();
+    }
+    // Without a drawn table (none of its rows laid out), the tallest height set among them.
+    let set = rows.iter().filter_map(|&r| t.rows.get(r)?.props.height).fold(0.0f32, f32::max).max(18.0);
+    let insets: Vec<(f32, f32)> = rows.iter().map(|&r| row_insets(&s.doc, t, r)).collect();
+    let last = t.rows.len().saturating_sub(1);
+    let drawn = drawn_row_heights(s, story, &tp, &rows);
+    // What their content alone needs: the rows laid out again without a height.
     with_table(s, |t| {
-        let picked = |r: &usize| whole || rows.binary_search(r).is_ok();
-        let h = t.rows.iter().enumerate().filter(|(r, _)| picked(r)).filter_map(|(_, x)| x.props.height).fold(0.0f32, f32::max).max(18.0);
-        for (_, row) in t.rows.iter_mut().enumerate().filter(|(r, _)| picked(r)) {
-            row.props.height = Some(h);
+        for &r in &rows {
+            if let Some(row) = t.rows.get_mut(r) {
+                row.props.height = None;
+                row.props.height_rule = HeightRule::Auto;
+            }
+        }
+    })?;
+    s.touch();
+    let natural = drawn_row_heights(s, story, &tp, &rows);
+    let h = match (drawn, natural) {
+        (Some(drawn), Some(natural)) => {
+            let n = rows.len().max(1) as f32;
+            let even = drawn.iter().sum::<f32>() / n - insets.iter().map(|i| i.0).sum::<f32>() / n;
+            // A row's content: its drawn height less its insets (the last row's bottom border too).
+            let content =
+                rows.iter().zip(natural.iter().zip(&insets)).map(|(&r, (h, i))| h - i.0 - if r == last { i.1 } else { 0.0 }).fold(0.0f32, f32::max);
+            (even.max(content) * 20.0 + 1e-3).floor() / 20.0
+        }
+        _ => set,
+    };
+    let h = h.clamp(1.0, 1584.0);
+    with_table(s, |t| {
+        for &r in &rows {
+            if let Some(row) = t.rows.get_mut(r) {
+                row.props.height = Some(h);
+                row.props.height_rule = HeightRule::AtLeast;
+            }
         }
     })
+}
+
+/// How much taller than its "at least" height row `r` of `t` draws: its cells' largest top and
+/// bottom margins and its top border (or the bottom border above it, where it has none); and,
+/// apart, its bottom border, which only the table's last row adds.
+fn row_insets(doc: &wordcraft_doc::Document, t: &Table, r: usize) -> (f32, f32) {
+    let Some(row) = t.rows.get(r) else { return (0.0, 0.0) };
+    let borders = wordcraft_layout::CellBorders::new(doc, t);
+    let band = |b: Option<Border>| b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
+    let (mut top, mut bottom, mut edge, mut below) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for c in 0..row.cells.len() {
+        let m = wordcraft_layout::cell_margins(doc, t, r, c);
+        top = top.max(m[0]);
+        bottom = bottom.max(m[2]);
+        let own = borders.of(r, c);
+        let (g0, g1) = grid_cols(t, r, c);
+        // No top border of its own: the bottom border of a cell above it still clears its text.
+        let above = || {
+            let up = r.checked_sub(1).and_then(|u| t.rows.get(u).map(|x| (u, x)));
+            up.map_or(0.0, |(u, x)| {
+                (0..x.cells.len())
+                    .filter(|&a| {
+                        let (a0, a1) = grid_cols(t, u, a);
+                        a0 <= g1 && g0 <= a1
+                    })
+                    .map(|a| band(borders.of(u, a).bottom))
+                    .fold(0.0, f32::max)
+            })
+        };
+        let own_top = band(own.top);
+        edge = edge.max(if own_top > 0.0 { own_top } else { above() });
+        below = below.max(band(own.bottom));
+    }
+    (top + bottom + edge, below)
+}
+
+/// The drawn heights of rows `rows` of table `tp` in the current layout, each the sum of its parts
+/// on every page it runs over; `None` when one of them isn't drawn.
+fn drawn_row_heights(s: &mut Session, story: wordcraft_doc::StoryRef, tp: &Path, rows: &[usize]) -> Option<Vec<f32>> {
+    let l = s.layout();
+    let mut heights = vec![None::<f32>; rows.len()];
+    for page in &l.pages {
+        // (top, bottom) of each row on this page; a vertically merged cell's box runs over all its
+        // rows, so a row ends at its shortest box.
+        let mut parts: Vec<Option<(f32, f32)>> = vec![None; rows.len()];
+        for it in &page.items {
+            if let wordcraft_layout::Placed::Cell { rect, table, row, story: st, .. } = it
+                && *st == story
+                && table == tp
+                && let Ok(i) = rows.binary_search(row)
+            {
+                let p = parts[i].get_or_insert((rect.y, rect.bottom()));
+                *p = (p.0.min(rect.y), p.1.min(rect.bottom()));
+            }
+        }
+        for (h, p) in heights.iter_mut().zip(parts) {
+            if let Some((top, bottom)) = p {
+                *h = Some(h.unwrap_or(0.0) + (bottom - top).max(0.0));
+            }
+        }
+    }
+    heights.into_iter().collect()
 }
 
 /// Horizontal float alignment corresponding to table alignment and direction.

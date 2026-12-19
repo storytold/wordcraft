@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use wordcraft_doc::props::VMerge;
+use wordcraft_doc::props::{Border, Borders, HeightRule, VMerge};
 use wordcraft_doc::{Block, Cell, Document, Paragraph, Path, Pos, StoryRef, Table, para_block};
 
 use crate::{Selection, Session};
@@ -133,22 +133,124 @@ fn a_cell_merged_down_past_the_selection_evens_the_selected_columns_everywhere()
     assert!(near(&cell_widths(&s), &[vec![60.0, 120.0, 120.0], vec![60.0, 120.0, 120.0], vec![60.0, 120.0, 120.0]]));
 }
 
-/// Distribute Rows evens the selected rows only, and with the caret alone every row.
+/// Exact rows 20, 40 and 80 points high, as in Word's measurements (the Table Grid's half-point
+/// borders, no top or bottom cell margins).
+fn rows_20_40_80(s: &mut Session) {
+    if let Some(Block::Table(t)) = s.doc.body.first_mut().map(Arc::make_mut) {
+        for (row, h) in t.rows.iter_mut().zip([20.0, 40.0, 80.0]) {
+            row.props.height = Some(h);
+            row.props.height_rule = HeightRule::Exact;
+        }
+    }
+}
+
+/// Each row's height and rule.
+fn heights(s: &Session) -> Vec<(Option<f32>, HeightRule)> {
+    table(s).rows.iter().map(|r| (r.props.height, r.props.height_rule)).collect()
+}
+
+/// Distribute Rows evens the selected rows only, and with the caret alone every row, to the
+/// "at least" height Word gives them (measured): their drawn heights evened out, less the half
+/// point of top border such a row adds, in twentieths of a point rounded down. Rows 20 and 40
+/// points high: 29.5 each; all three (20, 40, 80): 46.15.
 #[test]
 fn distribute_rows_follows_the_selection() {
     let mut s = doc();
-    if let Some(Block::Table(t)) = s.doc.body.first_mut().map(Arc::make_mut) {
-        t.rows[0].props.height = Some(20.0);
-        t.rows[1].props.height = Some(40.0);
-    }
-    let heights = |s: &Session| table(s).rows.iter().map(|r| r.props.height).collect::<Vec<_>>();
+    rows_20_40_80(&mut s);
     select(&mut s, (0, 1), (0, 2));
     run(&mut s, "table.distributeRows");
-    assert_eq!(heights(&s), vec![Some(40.0), Some(40.0), None], "the third row isn't selected");
+    let at_least = |h: f32| (Some(h), HeightRule::AtLeast);
+    assert_eq!(heights(&s), vec![at_least(29.5), at_least(29.5), (Some(80.0), HeightRule::Exact)], "the third row isn't selected");
     run(&mut s, "edit.undo");
     s.sel = Selection::caret(cell_pos(0, 0));
     run(&mut s, "table.distributeRows");
-    assert_eq!(heights(&s), vec![Some(40.0); 3]);
+    assert_eq!(heights(&s), vec![at_least(46.15); 3]);
+}
+
+/// The last two rows of 20, 40 and 80: 59.5 each (Word), the last row's bottom border not taken
+/// off.
+#[test]
+fn distribute_rows_with_the_last_row_leaves_out_its_bottom_border() {
+    let mut s = doc();
+    rows_20_40_80(&mut s);
+    select(&mut s, (1, 2), (0, 2));
+    run(&mut s, "table.distributeRows");
+    assert_eq!(heights(&s), vec![(Some(20.0), HeightRule::Exact), (Some(59.5), HeightRule::AtLeast), (Some(59.5), HeightRule::AtLeast)]);
+}
+
+/// Without borders nothing is taken off (Word: 46.65); a three-point top border on the second
+/// row takes off a third of the borders' 4 points (Word: 45.3); five-point top and bottom cell
+/// margins add their bottom margin to each exact row's drawn height and come off whole (Word:
+/// 41.15).
+#[test]
+fn distribute_rows_takes_off_the_rows_borders_and_margins_as_word() {
+    let cases: [(&str, fn(&mut Table), f32); 3] = [
+        (
+            "no borders",
+            |t| {
+                t.props.style = None;
+                t.props.borders = None;
+            },
+            46.65,
+        ),
+        (
+            "a 3pt top border on the second row",
+            |t| {
+                for c in &mut t.rows[1].cells {
+                    c.props.borders = Some(Borders { top: Some(Border::single(3.0)), ..Borders::default() });
+                }
+            },
+            45.3,
+        ),
+        ("5pt top and bottom margins", |t| t.props.cell_margins = Some([5.0, 5.4, 5.0, 5.4]), 41.15),
+    ];
+    for (name, tweak, want) in cases {
+        let mut s = doc();
+        rows_20_40_80(&mut s);
+        if let Some(Block::Table(t)) = s.doc.body.first_mut().map(Arc::make_mut) {
+            tweak(t);
+        }
+        run(&mut s, "table.distributeRows");
+        assert_eq!(heights(&s), vec![(Some(want), HeightRule::AtLeast); 3], "{name}");
+    }
+}
+
+/// Each row's drawn height in the layout.
+fn drawn_heights(s: &mut Session) -> Vec<f32> {
+    let l = s.layout();
+    let n = table(s).rows.len();
+    (0..n)
+        .map(|r| {
+            l.pages
+                .iter()
+                .flat_map(|p| &p.items)
+                .filter_map(|it| match it {
+                    wordcraft_layout::Placed::Cell { rect, row, story: StoryRef::Body, .. } if *row == r => Some(rect.h),
+                    _ => None,
+                })
+                .fold(f32::INFINITY, f32::min)
+        })
+        .collect()
+}
+
+/// Content taller than the even share: Word gives every row the height the tallest content
+/// needs (an exact 20-point row holding four paragraphs, measured 90.6), so no row cuts its
+/// text off and all are as tall.
+#[test]
+fn distribute_rows_makes_room_for_the_tallest_content() {
+    let mut s = doc();
+    rows_20_40_80(&mut s);
+    if let Some(Block::Table(t)) = s.doc.body.first_mut().map(Arc::make_mut) {
+        t.rows[0].cells[0].blocks = Cell::with_text("one\ntwo\nthree\nfour").blocks;
+    }
+    run(&mut s, "table.distributeRows");
+    let h = heights(&s);
+    let (Some(each), HeightRule::AtLeast) = h[0] else { panic!("{h:?}") };
+    assert!(h.iter().all(|x| *x == h[0]), "{h:?}");
+    assert!(each > 46.15, "the content needs more than the even share: {each}");
+    let drawn = drawn_heights(&mut s);
+    assert!((drawn[0] - (each + 0.5)).abs() < 0.06, "the first row holds its content at that height: {drawn:?}, {each}");
+    assert!((drawn[1] - drawn[0]).abs() < 0.06, "{drawn:?}");
 }
 
 /// Rows that leave their last grid column empty (`w:gridAfter`): their selected cells share
@@ -331,16 +433,16 @@ fn one_selected_cell_is_not_distributed_but_text_in_it_is_the_whole_table() {
     let before = table(&s).clone();
     select(&mut s, (1, 1), (1, 1));
     assert_eq!(selected(&s), vec![(1, 1)]);
-    run(&mut s, "table.distributeColumns");
+    assert_eq!(refused(&mut s, "table.distributeColumns"), "select two or more columns first");
     assert_eq!(table(&s), &before, "Distribute Columns left the table");
-    run(&mut s, "table.distributeRows");
+    assert_eq!(refused(&mut s, "table.distributeRows"), "select two or more rows first");
     assert_eq!(table(&s), &before, "Distribute Rows left the table");
     // Text inside the cell is not a whole cell: the whole table, as with the caret.
     s.sel = Selection { anchor: cell_pos(1, 1), focus: Pos::new(StoryRef::Body, Path(vec![0, 1, 1, 0]), 2) };
     run(&mut s, "table.distributeColumns");
     assert_eq!(table(&s).grid, vec![100.0; 3]);
     run(&mut s, "table.distributeRows");
-    assert_eq!(table(&s).rows.iter().map(|r| r.props.height).collect::<Vec<_>>(), vec![Some(40.0); 3]);
+    assert!(table(&s).rows.iter().all(|r| r.props.height_rule == HeightRule::AtLeast && r.props.height == table(&s).rows[0].props.height));
 }
 
 /// One row of a one-column table selected: Word distributes nothing (one row, one column), so
@@ -354,10 +456,30 @@ fn one_selected_row_of_a_one_column_table_is_not_distributed() {
     let mut s = session_with(t);
     let before = table(&s).clone();
     select(&mut s, (1, 1), (0, 0));
-    run(&mut s, "table.distributeRows");
+    assert_eq!(refused(&mut s, "table.distributeRows"), "select two or more rows first");
     assert_eq!(table(&s), &before, "Distribute Rows left the table");
-    run(&mut s, "table.distributeColumns");
+    assert_eq!(refused(&mut s, "table.distributeColumns"), "select two or more columns first");
     assert_eq!(table(&s), &before, "Distribute Columns left the table");
+}
+
+/// One column selected, or cells of one row for Distribute Rows: refused, as in Word.
+#[test]
+fn one_selected_column_or_row_is_refused() {
+    let mut s = doc();
+    let before = table(&s).clone();
+    select(&mut s, (0, 2), (1, 1));
+    assert_eq!(refused(&mut s, "table.distributeColumns"), "select two or more columns first");
+    select(&mut s, (1, 1), (1, 2));
+    assert_eq!(refused(&mut s, "table.distributeRows"), "select two or more rows first");
+    assert_eq!(table(&s), &before);
+}
+
+/// The message a refused command gives (shown on the status bar as "not available: …").
+fn refused(s: &mut Session, id: &str) -> String {
+    match s.run(id, &json!({})) {
+        Err(crate::CmdError::Disabled(m)) => m,
+        r => panic!("{id} wasn't refused: {r:?}"),
+    }
 }
 
 /// Grid 20, 80, 200; the first row has three cells, the other two a cell over the first two
