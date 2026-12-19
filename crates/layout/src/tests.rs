@@ -25024,6 +25024,39 @@ fn a_body_text_frame_respects_its_anchors() {
     assert!(at.top > 180.0, "margin-anchored frame should remain in body flow: {}", at.top);
 }
 
+/// Read view reflows the text onto pages as narrow as the window, where a page-anchored frame's
+/// print-page position means nothing: it stays in the text flow, as in the continuous views,
+/// instead of landing past the page's edge or over its text (#8533).
+#[test]
+fn a_page_anchored_frame_stays_in_the_flow_in_read_view() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let mut d = Document::from_text("Body line\nBody line\nBody line");
+    let mut framed = wordcraft_doc::Paragraph::with_text("Framed line", Default::default());
+    framed.props.frame = Some(TextFrame {
+        w: Some(150.0),
+        x: 340.0,
+        y: 180.0,
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "notBeside".into(),
+        ..Default::default()
+    });
+    d.insert_block(StoryRef::Body, &Path::top(3), (*wordcraft_doc::para_block(framed)).clone()).unwrap();
+    let start = Pos { story: StoryRef::Body, path: Path::top(3), off: 0 };
+    let end = Pos { off: "Framed line".len(), ..start.clone() };
+    let opts = LayoutOptions { view: ViewMode::Read, web_width: 230.0, read_height: 390.0, ..Default::default() };
+    let read = layout(&d, &mut LayoutCache::new(), &opts);
+    let (a, b) = (read.caret(&start).unwrap(), read.caret(&end).unwrap());
+    let page = &read.pages[a.page];
+    assert!(a.x >= 0.0 && b.x <= page.w, "frame inside the {} pt page: {} to {}", page.w, a.x, b.x);
+    let above = read.caret(&Pos { story: StoryRef::Body, path: Path::top(2), off: 0 }).unwrap();
+    assert!(a.page > above.page || a.top >= above.top + above.height - 0.5, "frame below the text before it: {} vs {}", a.top, above.top);
+    // Print Layout still puts it where its frame says, past the reading page's width.
+    let print = lay(&d).caret(&start).unwrap();
+    assert!(print.x > page.w && (print.top - a.top).abs() > 1.0, "print frame at its page position: {} {}", print.x, print.top);
+}
+
 /// A page-anchored body frame with no vertical offset or alignment (`<w:framePr w:wrap="around"/>`,
 /// which reads as page anchors at 0) stays where its paragraph is: consecutive ones one below the
 /// other, not all at the page's top edge (#10287).
