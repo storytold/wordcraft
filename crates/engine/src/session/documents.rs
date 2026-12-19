@@ -291,6 +291,8 @@ impl Session {
             keymap: _,
             // Stamped with the document id and revision, so one cache serves every document.
             findings: _,
+            // Stamped with the document id, and dropped for another document.
+            checker_layout: _,
             ribbon: _,
             editing_lang: _,
             math_left: _,

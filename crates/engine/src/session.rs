@@ -250,6 +250,10 @@ pub struct Session {
     /// document and font generation ([`wordcraft_fonts::FontDb::generation`]) they were made for,
     /// so the pane reading them every frame runs the checker only after a change.
     findings: Option<((u64, u64, crate::cmd::accessibility::Shown, u64), Vec<Value>)>,
+    /// The paragraph cache and layouts the Accessibility checker lays the document out in pages
+    /// with in a view other than Print Layout ([`Session::checker_pages`]), and the document
+    /// (`document_id`) they are for: kept apart from the view's, so neither evicts the other.
+    checker_layout: Option<(u64, LayoutCache, LayoutSlots)>,
     /// Custom ribbon and Quick Access Toolbar (`tools.customizeRibbon`); the front end saves it too.
     pub ribbon: crate::RibbonLayout,
     /// The language new blank documents (and opened plain text) are written in, a BCP 47 tag;
@@ -338,11 +342,12 @@ impl Session {
     }
 
     /// The Accessibility checker's findings for the document shown as `shown` says
-    /// ([`crate::cmd::accessibility::check_laid_out`]). A header or footer with a STYLEREF field
-    /// shows each page's heading there, so the checker then reads the document laid out in pages,
-    /// as Print Layout lays it out ([`Session::page_layout`]).
+    /// ([`crate::cmd::accessibility::check_laid_out`]). A field whose text depends on the page
+    /// (page numbers and counts, a header's STYLEREF heading) shows what each page gives it, so
+    /// the checker then reads the document laid out in pages, as Print Layout lays it out
+    /// ([`Session::checker_pages`]).
     pub(crate) fn accessibility_check(&mut self, shown: &crate::cmd::accessibility::Shown) -> Vec<Value> {
-        let pages = wordcraft_layout::styleref::headers_use_styleref(&self.doc).then(|| self.page_layout());
+        let pages = wordcraft_layout::fields::shows_page_text(&self.doc).then(|| self.checker_pages());
         crate::cmd::accessibility::check_laid_out(&self.doc, shown, pages.as_deref().map(|l| l.pages.as_slice()))
     }
 

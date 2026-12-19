@@ -21,7 +21,7 @@ use wordcraft_layout::para::{
     ObjectEnv, ObjectText, SymbolRun, bidi_levels, context_digit_dirs, draws_check_box, draws_something, drop_cap_format, is_mark, isolate_levels,
     left_out, object_texts, shaping_pieces,
 };
-use wordcraft_layout::{CellStyle, FieldCtx, HideDeleted, LayoutOptions, NumeralMode, Page, styleref};
+use wordcraft_layout::{CellStyle, FieldCtx, HideDeleted, LayoutOptions, NumeralMode, Page, Placed};
 
 /// Most issues reported (a hostile document can't make the report huge).
 const MAX_ISSUES: usize = 500;
@@ -85,15 +85,16 @@ impl Shown {
 /// The checker's findings for `doc`, errors first, then warnings, then tips, with the document
 /// shown as `shown` says: a digit layout shows as an Arabic-Indic digit in a run with
 /// complex-script text is drawn in the complex-script size, and a field shows its code or its
-/// result. Headers' and footers' STYLEREF fields show their saved results; see
-/// [`check_laid_out`].
+/// result. A field whose text depends on the page shows what layout's first pass gives it (page 1
+/// of 1, saved STYLEREF results); see [`check_laid_out`].
 pub fn check_shown(doc: &Document, shown: &Shown) -> Vec<Value> {
     check_laid_out(doc, shown, None)
 }
 
-/// [`check_shown`] with `pages`, the document laid out in pages as `shown` says: a STYLEREF field
-/// in a header or footer shows, on each page the header or footer is drawn on, the heading layout
-/// gives it there (`styleref::StyleIndex::on_page`), and it is judged in each of those texts.
+/// [`check_shown`] with `pages`, the document laid out in pages as `shown` says: a field is judged
+/// in each text layout draws for it there ([`drawn_field_texts`]), as its page gives it (a page
+/// number in its section's format, page counts, a header's STYLEREF heading, in headers, footers
+/// and the text boxes in them too).
 pub fn check_laid_out(doc: &Document, shown: &Shown, pages: Option<&[Page]>) -> Vec<Value> {
     // The fields' context before pagination, as layout's first pass has it: the stored results,
     // page 1 of 1, the document's title, author and file name.
@@ -108,7 +109,6 @@ pub fn check_laid_out(doc: &Document, shown: &Shown, pages: Option<&[Page]>) -> 
         filepath: shown.filepath.clone(),
         ..Default::default()
     };
-    let page_fields = pages.map(|pages| header_fields(doc, &fields, pages)).unwrap_or_default();
     let mut c = Checker {
         doc,
         numeral: shown.numeral,
@@ -116,7 +116,7 @@ pub fn check_laid_out(doc: &Document, shown: &Shown, pages: Option<&[Page]>) -> 
         show_hidden: shown.show_hidden,
         shown,
         fields,
-        page_fields,
+        drawn_fields: pages.map(drawn_field_texts).unwrap_or_default(),
         issues: [Vec::new(), Vec::new(), Vec::new()],
     };
     c.document_language();
@@ -139,34 +139,57 @@ struct Checker<'a> {
     shown: &'a Shown,
     /// What layout computes field results from ([`check_shown`]).
     fields: FieldCtx,
-    /// What layout computes the field results of a header or footer from (by part id), one for
-    /// each place it is drawn at that gives its fields other results ([`header_fields`]);
-    /// `fields` for a story not here.
-    page_fields: HashMap<u32, Vec<FieldCtx>>,
+    /// The texts layout draws for objects in laid-out pages, by story, paragraph and offset
+    /// ([`drawn_field_texts`]); empty without pages.
+    drawn_fields: DrawnTexts,
     /// Findings by severity: errors, warnings, tips.
     issues: [Vec<Value>; 3],
 }
 
-/// What layout computes the fields of each header and footer (by part id) from on the pages of
-/// `pages` it is drawn on, as `headers::headers_footers` sets it, over `base`: each page's
-/// STYLEREF position (`styleref::StyleIndex::on_page`), once each. Empty when no header or footer
-/// has a STYLEREF field, as layout then leaves them their saved results.
-fn header_fields(doc: &Document, base: &FieldCtx, pages: &[Page]) -> HashMap<u32, Vec<FieldCtx>> {
-    let mut out: HashMap<u32, Vec<FieldCtx>> = HashMap::new();
-    if !styleref::headers_use_styleref(doc) {
-        return out;
-    }
-    let index = std::sync::Arc::new(styleref::StyleIndex::build(doc));
-    let mut seen = HashSet::new();
+/// Texts drawn for objects, by story, paragraph path and the object's offset, each distinct text
+/// once.
+type DrawnTexts = HashMap<(StoryRef, Path, usize), Vec<String>>;
+
+/// The texts layout draws in `pages` for the objects that show text (field results, note marks,
+/// `ParaLayout::shown`), on the pages' bodies, headers and footers, the text boxes on them
+/// included: for a field, what it shows on each page it is drawn on.
+fn drawn_field_texts(pages: &[Page]) -> DrawnTexts {
+    let mut out = DrawnTexts::new();
     for page in pages {
-        let at = index.on_page(page);
-        for id in [page.header_story, page.footer_story].into_iter().flatten() {
-            if seen.insert((id, at)) {
-                out.entry(id).or_default().push(FieldCtx { styleref: Some((index.clone(), at)), ..base.clone() });
-            }
+        for items in [&page.items, &page.header, &page.footer] {
+            collect_drawn_texts(items, &mut out);
         }
     }
     out
+}
+
+fn collect_drawn_texts(items: &[Placed], out: &mut DrawnTexts) {
+    for item in items {
+        match item {
+            Placed::Lines { story, path, para, l0, l1, .. } => {
+                // The text an object's clusters draw, by the object's offset, on these lines.
+                let mut texts: Vec<(usize, String)> = Vec::new();
+                for line in para.lines.get(*l0..*l1).into_iter().flatten() {
+                    for k in line.c0..line.c1 {
+                        let (Some(cluster), Ok(i)) = (para.clusters.get(k), para.shown.binary_search_by_key(&k, |s| s.0)) else { continue };
+                        let Some((_, text, _)) = para.shown.get(i) else { continue };
+                        match texts.last_mut() {
+                            Some((off, drawn)) if *off == cluster.start => drawn.push_str(text),
+                            _ => texts.push((cluster.start, text.clone())),
+                        }
+                    }
+                }
+                for (off, text) in texts {
+                    let known = out.entry((*story, path.clone(), off)).or_default();
+                    if !known.contains(&text) {
+                        known.push(text);
+                    }
+                }
+            }
+            Placed::Clip { items, .. } => collect_drawn_texts(items, out),
+            _ => {}
+        }
+    }
 }
 
 /// What the style of table `tp` in `story` of `doc` gives its cells, resolved once into `styles`;
@@ -438,7 +461,7 @@ impl Checker<'_> {
             // A run that draws nothing (zero-width spaces, bidi marks) has no colour to read.
             let own = self.drawn_large_run(p, &rp, digit_levels, &rc, range.clone());
             let in_run = &objects[objects.partition_point(|(off, _)| *off < range.start)..objects.partition_point(|(off, _)| *off < range.end)];
-            let drawn = self.drawn_objects(story, in_run, &levels, (&rc, &r.props, (p.props.style.as_deref(), table_chr)));
+            let drawn = self.drawn_objects((story, path), in_run, &levels, (&rc, &r.props, (p.props.style.as_deref(), table_chr)));
             let mut texts = own.map(|large| (&rc, large)).into_iter().chain(drawn.iter().map(|(rc, large)| (rc, *large)));
             let pos = at(story, path, 0);
             let issue = texts
@@ -457,22 +480,19 @@ impl Checker<'_> {
     /// weight ([`equation_texts`]). `run` is the run's formatting and its direct formatting, and
     /// the paragraph's style and table style text formatting it is resolved in; `levels` the
     /// paragraph's bidi levels. Text an object draws is laid out on its own: as an isolate
-    /// (`para::isolate_levels`), or with no bidi levels, as a ruby's annotation is.
+    /// (`para::isolate_levels`), or with no bidi levels, as a ruby's annotation is. A field that
+    /// shows one text is judged in each text layout draws for it on the pages, when the checker
+    /// has them ([`check_laid_out`]): what it shows can depend on the page it is drawn on.
     fn drawn_objects(
         &self,
-        story: StoryRef,
+        (story, path): (StoryRef, &Path),
         objects: &[(usize, &InlineObject)],
         levels: &[u8],
         (rc, props, (style, table_chr)): (&ResolvedChar, &CharProps, (Option<&str>, Option<&CharProps>)),
     ) -> Vec<(ResolvedChar, bool)> {
         let doc = self.doc;
         let resolve = |c: &CharProps| doc.styles.resolve_char_in(style, table_chr, c);
-        // A header's or footer's fields show what each page they are drawn on gives them.
-        let contexts = match story {
-            StoryRef::Part(id) => self.page_fields.get(&id).map(Vec::as_slice),
-            StoryRef::Body => None,
-        };
-        let contexts = contexts.unwrap_or(std::slice::from_ref(&self.fields));
+        let env = ObjectEnv { doc, fields: &self.fields, field_codes: self.field_codes, numeral: self.numeral };
         let mut out = Vec::new();
         for &(off, o) in objects {
             if let InlineObject::Equation { linear, display, math } = o {
@@ -480,16 +500,12 @@ impl Checker<'_> {
                 continue;
             }
             let around = levels.get(off).is_some_and(|l| l % 2 == 1);
-            // Only a field's text depends on its context; each distinct text is judged once.
-            let contexts = if matches!(o, InlineObject::Field { .. }) { contexts } else { &contexts[..1] };
-            let mut texts: Vec<ObjectText> = Vec::new();
-            for fields in contexts {
-                let env = ObjectEnv { doc, fields, field_codes: self.field_codes, numeral: self.numeral };
-                for t in object_texts(o, rc, (props, &resolve), env, around) {
-                    if !texts.iter().any(|seen| seen.text == t.text && seen.isolate == t.isolate) {
-                        texts.push(t);
-                    }
-                }
+            let mut texts = object_texts(o, rc, (props, &resolve), env, around);
+            if let ([only], true, Some(drawn)) =
+                (texts.as_slice(), matches!(o, InlineObject::Field { .. }), self.drawn_fields.get(&(story, path.clone(), off)))
+            {
+                let drawn: Vec<ObjectText> = drawn.iter().map(|text| ObjectText { text: text.clone(), ..only.clone() }).collect();
+                texts = drawn;
             }
             for t in texts {
                 let own_levels = if self.numeral == NumeralMode::Context && t.isolate { isolate_levels(&t.text, around) } else { Vec::new() };
@@ -1614,6 +1630,115 @@ mod tests {
         };
         assert!(!reported("REPORT"), "REPORT");
         assert!(reported("report"), "report");
+    }
+
+    /// A PAGE field shows the page's number in its section's format, as layout draws it on that
+    /// page, in the body and in a footer: with lowercase Roman page numbers, grey 20 pt Small
+    /// Caps draws "i" as a 16 pt small capital, and is reported; with Arabic numbers "1" is large
+    /// text.
+    #[test]
+    fn contrast_reads_the_page_numbers_layout_draws() {
+        use wordcraft_doc::para::InlineObject;
+        use wordcraft_doc::section::NumFormat;
+        let reported = |format: NumFormat, view: wordcraft_layout::ViewMode| {
+            let mut d = Document::from_text("Intro");
+            d.core.title = "T".into();
+            d.last_section.page_num_format = format;
+            let run = grey(CharProps { size: Some(20.0), small_caps: Some(true), ..Default::default() });
+            let page = || {
+                let field =
+                    InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
+                let mut p = Paragraph::with_text("", run.clone());
+                p.insert_object(0, field, &run).unwrap();
+                para_block(p)
+            };
+            d.body.push(page());
+            let footer = d.add_part(PartKind::Footer, vec![page()]);
+            d.last_section.footers.default = Some(footer);
+            let mut s = Session::new(d);
+            s.view.mode = view;
+            s.layout();
+            let issues = s.accessibility_findings().to_vec();
+            let found = |story: StoryRef| issues.iter().any(|i| i["rule"] == "contrast" && i["pos"]["story"] == json!(story));
+            (found(StoryRef::Body), found(StoryRef::Part(footer)))
+        };
+        // In Web Layout too the checker reads the pages as Print Layout draws them.
+        for view in [wordcraft_layout::ViewMode::Print, wordcraft_layout::ViewMode::Web] {
+            assert_eq!(reported(NumFormat::LowerRoman, view), (true, true), "i, {view:?}");
+            assert_eq!(reported(NumFormat::Decimal, view), (false, false), "1, {view:?}");
+        }
+    }
+
+    /// In a view other than Print Layout, the pages the checker reads are laid out apart from the
+    /// view's own layout: after the check, the view's layout is still the one cached, and the
+    /// pages are still cached for the next check.
+    #[test]
+    fn accessibility_pages_leave_the_views_layout_cached() {
+        let mut d = Document::from_text("Intro");
+        d.core.title = "T".into();
+        let field = wordcraft_doc::para::InlineObject::Field {
+            instr: "PAGE".into(),
+            result: "1".into(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        let mut p = Paragraph::new();
+        p.insert_object(0, field, &CharProps::default()).unwrap();
+        d.body.push(para_block(p));
+        let mut s = Session::new(d);
+        s.view.mode = wordcraft_layout::ViewMode::Web;
+        let view = s.layout();
+        let pages = s.checker_pages();
+        assert!(std::sync::Arc::ptr_eq(&view, &s.layout()), "the view's layout stays cached");
+        assert!(std::sync::Arc::ptr_eq(&pages, &s.checker_pages()), "so do the checker's pages");
+        assert!(!std::sync::Arc::ptr_eq(&view, &pages));
+        s.view.mode = wordcraft_layout::ViewMode::Print;
+        assert!(std::sync::Arc::ptr_eq(&s.layout(), &s.checker_pages()), "Print Layout: the layout shown");
+    }
+
+    /// A text box in a header is drawn on each page with the header, and its fields show what
+    /// that page gives them: a STYLEREF field in it shows the page's heading, "REPORT", large
+    /// text in grey 20 pt Small Caps, not its saved result "old". A heading "report" is drawn in
+    /// small capitals, and reported.
+    #[test]
+    fn contrast_reads_the_heading_a_styleref_shows_in_a_header_text_box() {
+        assert!(!header_text_box_reported("REPORT"), "REPORT");
+        assert!(header_text_box_reported("report"), "report");
+    }
+
+    /// Whether the contrast rule reports a STYLEREF field in a text box in a header, the saved
+    /// result "old" in grey 20 pt Small Caps, under a heading `heading`.
+    fn header_text_box_reported(heading: &str) -> bool {
+        use wordcraft_doc::para::InlineObject;
+        // A text box shape, as Insert › Text Box makes it.
+        let mut maker = Session::new(Document::from_text("Body"));
+        add_text_box(&mut maker, StoryRef::Body);
+        let mut shape = maker.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects.last().unwrap().clone();
+        let mut d = Document::from_text(heading);
+        d.core.title = "T".into();
+        d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+        let run = grey(CharProps { size: Some(20.0), small_caps: Some(true), ..Default::default() });
+        let field = InlineObject::Field {
+            instr: "STYLEREF \"Heading 1\"".into(),
+            result: "old".into(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        let mut p = Paragraph::with_text("", run.clone());
+        p.insert_object(0, field, &run).unwrap();
+        let text_box = d.add_part(PartKind::TextBox, vec![para_block(p)]);
+        let InlineObject::Shape { story, .. } = &mut shape else { panic!("text box shape") };
+        *story = Some(text_box);
+        let header = d.add_part(PartKind::Header, vec![para_block(Paragraph::new())]);
+        d.last_section.headers.default = Some(header);
+        let at = d.end_of(StoryRef::Part(header));
+        d.insert_object(&at, shape, &CharProps::default()).unwrap();
+        let mut s = Session::new(d);
+        s.accessibility_findings().iter().any(|i| i["rule"] == "contrast" && i["pos"]["story"] == json!(StoryRef::Part(text_box)))
     }
     const PROSE: &str = "The class will read the chapter before the first meeting and bring one question for discussion.";
 

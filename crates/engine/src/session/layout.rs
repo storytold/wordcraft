@@ -24,6 +24,29 @@ impl Session {
         l
     }
 
+    /// The document laid out in pages as Print Layout lays it out, for the Accessibility checker
+    /// ([`Session::accessibility_check`]): in Print Layout, the layout shown, already laid out
+    /// for this revision. In another view, a Print Layout laid out with a paragraph cache and
+    /// layout slots of its own ([`Session::page_layout`] on them), kept for the next check: the
+    /// view's own cached paragraphs, at other widths, aren't evicted by it, and an edit lays out
+    /// again only what changed in both.
+    pub(crate) fn checker_pages(&mut self) -> Arc<DocLayout> {
+        if self.view.mode == ViewMode::Print && !self.view.read_mode {
+            return self.layout();
+        }
+        let id = self.document_id;
+        let (cache, slots) = match self.checker_layout.take() {
+            Some((doc, cache, slots)) if doc == id => (cache, slots),
+            _ => (LayoutCache::new(), Default::default()),
+        };
+        let view_cache = std::mem::replace(&mut self.cache, cache);
+        let view_slots = std::mem::replace(&mut self.layout, slots);
+        let pages = self.page_layout();
+        let own = (std::mem::replace(&mut self.cache, view_cache), std::mem::replace(&mut self.layout, view_slots));
+        self.checker_layout = Some((id, own.0, own.1));
+        pages
+    }
+
     /// Most recently computed layout for the current document revision, if any.
     pub(crate) fn cached_layout(&self) -> Option<&DocLayout> {
         self.layout.iter().flatten().find(|e| e.0.0 == self.rev).map(|e| &*e.5)
