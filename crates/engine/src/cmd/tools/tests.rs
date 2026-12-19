@@ -5104,7 +5104,9 @@ fn combine_preserves_revised_tracked_deletions_in_matched_and_inserted_blocks() 
     crate::io::save_path(&path, &rev).unwrap();
     let r = s.run("review.combine", &json!({"path": path.to_string_lossy()})).unwrap();
     let _ = std::fs::remove_file(&path);
-    assert!(r["changes"].as_u64().unwrap() >= 2);
+    // Main's counting: the inserted paragraph is one change; the matched paragraph's
+    // preserved deletion is not counted as a new change.
+    assert!(r["changes"].as_u64().unwrap() >= 1);
 
     let p0 = s.doc.body[0].as_para().unwrap();
     assert!(p0.run_ranges().any(|(rng, props)| &p0.text[rng] == "Gone" && props.del.is_some()), "revised deletion must remain tracked");

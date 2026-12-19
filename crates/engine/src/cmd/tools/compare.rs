@@ -1261,11 +1261,21 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     if pa.text == pb.text {
                         restore_orig_para_fmt_changes(pa, &mut p, ctx.orig_revs);
                         if ctx.opts.formatting {
-                            let pa_clean = if para_has_foreign_revs(pa, ctx.orig_revs) {
+                            let mut pa_clean = if para_has_foreign_revs(pa, ctx.orig_revs) {
                                 Cow::Owned(strip_para_revs(pa, ctx.orig_revs))
                             } else {
                                 Cow::Borrowed(pa)
                             };
+                            // A paragraph mark that merely mirrors the last run's formatting
+                            // on one side and is absent on the other (a DOCX round trip drops
+                            // it) is not a formatting change.
+                            let mark_mirrors = |q: &Paragraph| q.runs.last().is_some_and(|r| r.props.formatting() == q.mark.formatting());
+                            if pa_clean.mark.formatting() != p.mark.formatting()
+                                && ((mark_mirrors(&pa_clean) && p.mark.formatting() == CharProps::default().formatting())
+                                    || (mark_mirrors(&p) && pa_clean.mark.formatting() == CharProps::default().formatting()))
+                            {
+                                pa_clean.to_mut().mark = p.mark.clone();
+                            }
                             let (author, date) = (ctx.author, ctx.date);
                             if crate::cmd::fmt_revisions::compare_formatting(&pa_clean, &mut p, &mut ctx.doc.revisions, author, date) {
                                 ctx.changes = ctx.changes.saturating_add(1);
@@ -2770,6 +2780,246 @@ fn restore_orig_para_marks_aligned(pa: &Paragraph, p: &mut Paragraph, orig_revs:
     p.touch();
 }
 
+/// Whether `p` carries any formatting revision record (`fmt_change`).
+fn para_has_fmt_changes(p: &Paragraph) -> bool {
+    p.mark.fmt_change.is_some()
+        || p.props.fmt_change.is_some()
+        || p.section.as_ref().is_some_and(|s| s.fmt_change.is_some())
+        || p.runs.iter().any(|r| r.props.fmt_change.is_some())
+}
+
+/// Whether `t` (or any nested table or paragraph inside it) carries any formatting revision record.
+fn table_has_fmt_changes(t: &wordcraft_doc::table::Table) -> bool {
+    let mut stack = vec![t];
+    while let Some(tbl) = stack.pop() {
+        if tbl.props.fmt_change.is_some() {
+            return true;
+        }
+        for row in &tbl.rows {
+            if row.props.fmt_change.is_some() || row.props.exceptions.as_ref().is_some_and(|ex| ex.fmt_change.is_some()) {
+                return true;
+            }
+            for cell in &row.cells {
+                if cell.props.fmt_change.is_some() {
+                    return true;
+                }
+                for blk in &cell.blocks {
+                    match &**blk {
+                        Block::Para(p) if para_has_fmt_changes(p) => return true,
+                        Block::Table(nested) => stack.push(nested),
+                        Block::Para(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Walks `base.runs` and `out.runs` in one pass, returning a complete run list for `out` with
+/// matching base `fmt_change` records applied (or `None` if no segment matched).
+fn preserve_base_run_fmt_changes(base: &Paragraph, out: &Paragraph) -> Option<Vec<wordcraft_doc::para::Run>> {
+    if base.runs.is_empty() || out.runs.is_empty() {
+        return None;
+    }
+    let mut new_runs = Vec::with_capacity(out.runs.len());
+    let mut changed = false;
+    let mut bi = 0usize;
+    let mut bx_start = 0usize;
+    let mut y_start = 0usize;
+    for out_run in &out.runs {
+        let y_end = y_start.saturating_add(out_run.len);
+        let mut cursor = y_start;
+        while let Some(base_run) = base.runs.get(bi) {
+            let bx_end = bx_start.saturating_add(base_run.len);
+            if bx_end <= cursor {
+                bx_start = bx_end;
+                bi += 1;
+                continue;
+            }
+            if bx_start >= y_end {
+                break;
+            }
+            let seg_end = bx_end.min(y_end);
+            let seg_len = seg_end - cursor;
+            if seg_len > 0 {
+                let want = (seg_end <= out.text.len() && out.text.is_char_boundary(cursor) && out.text.is_char_boundary(seg_end))
+                    .then(|| preserve_base_fmt(&base_run.props, &out_run.props, CharProps::formatting, |c| &c.fmt_change))
+                    .flatten();
+                if let Some(want) = want {
+                    let mut props = out_run.props.clone();
+                    props.fmt_change = Some(want);
+                    changed = true;
+                    new_runs.push(wordcraft_doc::para::Run { len: seg_len, props });
+                } else {
+                    push_run_segment(&mut new_runs, seg_len, &out_run.props);
+                }
+                cursor = seg_end;
+            }
+            if bx_end <= y_end {
+                bx_start = bx_end;
+                bi += 1;
+            } else {
+                break;
+            }
+        }
+        if cursor < y_end {
+            push_run_segment(&mut new_runs, y_end - cursor, &out_run.props);
+        }
+        y_start = y_end;
+    }
+    changed.then_some(new_runs)
+}
+
+/// Preserves base-side formatting revision records on `out` (same text as `base`) at run,
+/// paragraph-mark, paragraph, and section levels wherever visible properties match.
+fn preserve_base_para_fmt_changes(base: &Paragraph, out: &mut Paragraph) {
+    let runs = preserve_base_run_fmt_changes(base, out);
+    let mark = preserve_base_fmt(&base.mark, &out.mark, CharProps::formatting, |c| &c.fmt_change);
+    let props = preserve_base_fmt(&base.props, &out.props, wordcraft_doc::props::ParaProps::formatting, |p| &p.fmt_change);
+    let section = match (base.section.as_deref(), out.section.as_deref()) {
+        (Some(sb), Some(sa)) => preserve_base_fmt(sb, sa, strip_section_props, |s| &s.fmt_change),
+        _ => None,
+    };
+    if runs.is_none() && mark.is_none() && props.is_none() && section.is_none() {
+        return;
+    }
+    if let Some(runs) = runs {
+        out.runs = runs;
+    }
+    if let Some(m) = mark {
+        out.mark.fmt_change = Some(m);
+    }
+    if let Some(p) = props {
+        out.props.fmt_change = Some(p);
+    }
+    if let Some(s) = section
+        && let Some(sa) = out.section.as_deref_mut()
+    {
+        sa.fmt_change = Some(s);
+    }
+    out.normalize();
+    out.touch();
+}
+
+/// Whether two tables have the same structural shell (grid columns, content controls, row count)
+/// so table properties can be compared and rows paired positionally.
+fn table_shell_compatible(a: &wordcraft_doc::table::Table, b: &wordcraft_doc::table::Table) -> bool {
+    a.grid == b.grid && a.controls == b.controls && a.rows.len() == b.rows.len()
+}
+
+/// Whether two table rows have the same structural layout (content controls, leading/trailing grid
+/// skips, cell count) so row properties can be compared and cells paired positionally.
+fn row_shell_compatible(a: &wordcraft_doc::table::Row, b: &wordcraft_doc::table::Row) -> bool {
+    a.controls == b.controls
+        && a.props.grid_before == b.props.grid_before
+        && a.props.grid_after == b.props.grid_after
+        && a.cells.len() == b.cells.len()
+}
+
+/// Precomputes, for every `(row, cell)` in `table`, the number of immediately following rows
+/// continuing a vertical merge at that cell's `[grid_col..grid_col+span)` in one bottom-up pass.
+fn vmerge_continue_counts(table: &wordcraft_doc::table::Table) -> Vec<Vec<usize>> {
+    let mut counts = vec![Vec::new(); table.rows.len()];
+    let mut next_continuing: Vec<(usize, usize, usize)> = Vec::new();
+    let mut curr_continuing: Vec<(usize, usize, usize)> = Vec::new();
+    for (row, row_counts) in table.rows.iter().zip(&mut counts).rev() {
+        row_counts.reserve(row.cells.len());
+        curr_continuing.clear();
+        let mut next_idx = 0usize;
+        let mut col = row.first_grid();
+        for cell in &row.cells {
+            let span = cell.span();
+            while next_continuing.get(next_idx).is_some_and(|&(ncol, _, _)| ncol < col) {
+                next_idx += 1;
+            }
+            let below = match next_continuing.get(next_idx) {
+                Some(&(ncol, nspan, ncount)) if ncol == col && nspan == span => ncount,
+                _ => 0,
+            };
+            row_counts.push(below);
+            if cell.props.vmerge == wordcraft_doc::props::VMerge::Continue {
+                curr_continuing.push((col, span, below.saturating_add(1)));
+            }
+            col = col.saturating_add(span);
+        }
+        std::mem::swap(&mut next_continuing, &mut curr_continuing);
+    }
+    counts
+}
+
+/// Preserves destination-side base `fmt_change` records on a media-identical matched table `out`
+/// wherever structure and visible properties match `base`, across table, row (including row
+/// exceptions), cell, paragraph, paragraph-mark, run, and nested-table levels.
+fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut wordcraft_doc::table::Table) {
+    let mut stack = vec![(base, out)];
+    while let Some((ta, tb)) = stack.pop() {
+        if !table_shell_compatible(ta, tb) {
+            continue;
+        }
+        if let Some(ch) = preserve_base_fmt(&ta.props, &tb.props, strip_table_props, |t| &t.fmt_change) {
+            tb.props.fmt_change = Some(ch);
+        }
+        let vmerge_a = vmerge_continue_counts(ta);
+        let vmerge_b = vmerge_continue_counts(tb);
+        for ((ra, rb), (va, vb)) in ta.rows.iter().zip(&mut tb.rows).zip(vmerge_a.iter().zip(&vmerge_b)) {
+            if !row_shell_compatible(ra, rb) {
+                continue;
+            }
+            if let Some(ch) = preserve_base_fmt(&ra.props, &rb.props, strip_row_props, |r| &r.fmt_change) {
+                rb.props.fmt_change = Some(ch);
+            }
+            if let (Some(ea), Some(eb)) = (ra.props.exceptions.as_deref(), rb.props.exceptions.as_deref_mut())
+                && let Some(ch) = preserve_base_fmt(ea, eb, strip_table_props, |t| &t.fmt_change)
+            {
+                eb.fmt_change = Some(ch);
+            }
+            let (mut col_a, mut col_b) = (ra.first_grid(), rb.first_grid());
+            for ((ca, cb), (&cont_a, &cont_b)) in ra.cells.iter().zip(&mut rb.cells).zip(va.iter().zip(vb)) {
+                let (span_a, span_b) = (ca.span(), cb.span());
+                let cell_compat = col_a == col_b
+                    && ca.controls == cb.controls
+                    && span_a == span_b
+                    && ca.props.vmerge == cb.props.vmerge
+                    && (ca.props.vmerge == wordcraft_doc::props::VMerge::None || cont_a == cont_b);
+                col_a = col_a.saturating_add(span_a);
+                col_b = col_b.saturating_add(span_b);
+                if !cell_compat {
+                    continue;
+                }
+                if let Some(ch) = preserve_base_fmt(&ca.props, &cb.props, strip_cell_props, |c| &c.fmt_change) {
+                    cb.props.fmt_change = Some(ch);
+                }
+                if ca.blocks.len() != cb.blocks.len() {
+                    continue;
+                }
+                for (ba, bb) in ca.blocks.iter().zip(&mut cb.blocks) {
+                    match (&**ba, &**bb) {
+                        (Block::Para(pa), Block::Para(pb)) if pa.text == pb.text && para_has_fmt_changes(pa) => {
+                            if let Block::Para(pb) = Arc::make_mut(bb) {
+                                preserve_base_para_fmt_changes(pa, pb);
+                            }
+                        }
+                        (Block::Table(nested_a), Block::Table(nested_b))
+                            if table_has_fmt_changes(nested_a) && table_shell_compatible(nested_a, nested_b) =>
+                        {
+                            if let Block::Table(nested_b) = Arc::make_mut(bb) {
+                                stack.push((nested_a, nested_b));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Strip revision bookkeeping and structural merge fields from cell properties.
+fn strip_cell_props(c: &wordcraft_doc::props::CellProps) -> wordcraft_doc::props::CellProps {
+    wordcraft_doc::props::CellProps { fmt_change: None, span: 0, vmerge: wordcraft_doc::props::VMerge::None, ..c.clone() }
+}
+
 /// Compare two paired table blocks: keep equal tables untouched, diff matching-row tables cell by
 /// cell via [`table_diff`], and fall back to whole-table replacement when grid, size, nesting
 /// depth, row structure or container properties prevent a lossless in-place cell diff.
@@ -2864,6 +3114,25 @@ fn diff_tables(ctx: &mut CompareCtx<'_, '_>, out: &mut Vec<Arc<Block>>, a: &Arc<
     {
         // Resized columns plus edits inside the cells: diff the cells in place on the revised grid.
         out.push(Arc::new(Block::Table(tbl)));
+        return;
+    }
+    if ta.rows.len() == tb.rows.len()
+        && ta.controls == tb.controls
+        && ta.rows.iter().zip(&tb.rows).all(|(ra, rb)| ra.controls == rb.controls)
+        && ctx.opts.key(&block_text(a, depth)) == ctx.opts.key(&block_text(b, depth))
+    {
+        // Same text and row count but a shape the cell diff cannot pair (re-gridded span, vertical-merge or
+        // row-offset mismatch): keep the revised table once, preserving matching base format
+        // records under the shell guards, instead of a deleted+inserted pair. This matches
+        // main's matched-table handling; no new change is counted.
+        let mut blk = strip_arc_block_revisions(b, ctx.preserve_del);
+        if ctx.opts.formatting
+            && table_has_fmt_changes(ta)
+            && let Block::Table(t) = Arc::make_mut(&mut blk)
+        {
+            preserve_base_table_fmt_changes(ta, t);
+        }
+        out.push(blk);
         return;
     }
     out.push(Arc::new(mark_block(a, &|c| {
