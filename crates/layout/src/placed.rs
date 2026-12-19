@@ -109,6 +109,9 @@ pub enum Placed {
         /// moves with the group; [`Placed::turn`] turns it with the group) and the story it shows.
         /// Empty for anything else.
         group_boxes: Vec<(Rect, u32)>,
+        /// The text box (or group) whose text holds it, by its place: it is drawn with that box.
+        /// `None` outside text boxes. Linked boxes show one story, so the story can't tell which.
+        host: Option<wordcraft_doc::Pos>,
     },
 }
 
