@@ -361,6 +361,164 @@ fn rule_conditions_apply_the_tested_fields_numeric_picture() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "rounded more");
 }
 
+/// A numeric picture reads a recipient's amount in the document's language: in a German letter
+/// `1,234` from a semicolon list is 1.234, not 1234, and `12,35` is a number. A rule compares
+/// the same amount, and its typed value, the same way.
+#[test]
+fn numeric_pictures_read_recipient_amounts_in_the_document_language() {
+    let mut s = Session::new(Document::new());
+    std::sync::Arc::make_mut(&mut s.doc.styles).default_chr.lang = Some("de-DE".into());
+    s.run("mailings.recipients", &json!({"csv": "Cost;Name\n1,234;Ana\n12,35;Bo\n1.234,50;Cy"})).unwrap();
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    for instr in [r#"MERGEFIELD Cost \# "0.000""#, r#"IF { MERGEFIELD Cost \# "0.00" } > "100,5" "|big" "|small""#] {
+        s.run("insert.field", &json!({"instr": instr, "result": ""})).unwrap();
+    }
+    let expected = ["1.234|small", "12.350|small", "1234.500|big"];
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    for (i, record) in expected.iter().enumerate() {
+        assert_eq!(s.doc.plain_text(StoryRef::Body), *record, "record {}", i + 1);
+        if i + 1 < expected.len() {
+            s.run("mailings.next", &json!({})).unwrap();
+        }
+    }
+    s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), expected.join("\n"));
+}
+
+/// A number a JSON list or a spreadsheet stores is the same amount in any document language:
+/// 12.346 stays 12.346 in a German letter, while a spreadsheet's text cell `12,35` is read as
+/// German. A rule without a picture compares the same values the same way.
+#[test]
+fn stored_recipient_numbers_keep_their_value_in_any_document_language() {
+    let mut s = Session::new(Document::new());
+    std::sync::Arc::make_mut(&mut s.doc.styles).default_chr.lang = Some("de-DE".into());
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    for instr in [r#"MERGEFIELD Cost \# "0.00""#, r#"IF { MERGEFIELD Cost } = "12,346" "|same" "|other""#] {
+        s.run("insert.field", &json!({"instr": instr, "result": ""})).unwrap();
+    }
+    s.run("mailings.recipients", &json!({"rows": [{"Cost": 12.346}]})).unwrap();
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "12.35|same");
+    let book = wordcraft_formats::sheet::ods_fixture(
+        r#"<table:table table:name="List"><table:table-row><table:table-cell office:value-type="string"><text:p>Cost</text:p></table:table-cell></table:table-row>
+        <table:table-row><table:table-cell office:value-type="float" office:value="12.346"><text:p>12,346</text:p></table:table-cell></table:table-row>
+        <table:table-row><table:table-cell office:value-type="string"><text:p>12,346</text:p></table:table-cell></table:table-row></table:table>"#,
+    )
+    .unwrap();
+    s.run("mailings.recipients", &json!({"path": "list.ods", "data": b64(&book)})).unwrap();
+    s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "12.35|same\n12.35|same");
+}
+
+/// Edit Recipient List keeps the numbers the list stores in the cells it leaves as they were,
+/// even when records are renamed, moved or removed, while a typed amount is read in the
+/// document's language.
+#[test]
+fn edited_recipient_lists_keep_their_stored_numbers() {
+    let mut s = Session::new(Document::new());
+    std::sync::Arc::make_mut(&mut s.doc.styles).default_chr.lang = Some("de-DE".into());
+    s.run("mailings.recipients", &json!({"rows": [{"Cost": 12.346, "Name": "Ana"}, {"Cost": 7.5, "Name": "Bo"}, {"Cost": 3, "Name": "Cy"}]}))
+        .unwrap();
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    s.run("insert.field", &json!({"instr": r#"MERGEFIELD Cost \# "0.00""#, "result": ""})).unwrap();
+    let list = s.run("mailings.editRecipients", &json!({})).unwrap();
+    let rows = list["rows"].as_array().unwrap();
+    // Bo moves first, Ana is renamed, Cy goes, and a typed German amount is added.
+    let edited = json!([rows[1], [rows[0][0], "Anna"], ["1,5", "Dee"]]);
+    s.run("mailings.editRecipients", &json!({"fields": list["headers"], "rows": edited, "rowsFrom": [1, 0, null]})).unwrap();
+    s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "7.50\n12.35\n1.50");
+}
+
+/// A German directory of `rows` merging `MERGEFIELD field \# "0.00"`, and the list as Edit
+/// Recipient List gives it.
+fn german_amounts(rows: Value, field: &str) -> (Session, Value) {
+    let mut s = Session::new(Document::new());
+    std::sync::Arc::make_mut(&mut s.doc.styles).default_chr.lang = Some("de-DE".into());
+    s.run("mailings.recipients", &json!({"rows": rows})).unwrap();
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    s.run("insert.field", &json!({"instr": format!(r#"MERGEFIELD {field} \# "0.00""#), "result": ""})).unwrap();
+    let list = s.run("mailings.editRecipients", &json!({})).unwrap();
+    (s, list)
+}
+
+/// The merged directory's text.
+fn merged(s: &mut Session) -> String {
+    s.run("mailings.finish", &json!({})).unwrap();
+    s.doc.plain_text(StoryRef::Body)
+}
+
+/// A field renamed in Edit Recipient List keeps the numbers its cells store.
+#[test]
+fn a_renamed_recipient_field_keeps_its_stored_numbers() {
+    let (mut s, list) = german_amounts(json!([{"Cost": 12.346}]), "Price");
+    s.run("mailings.editRecipients", &json!({"fields": ["Price"], "rows": list["rows"], "rowsFrom": [0], "fieldsFrom": [0]})).unwrap();
+    assert_eq!(merged(&mut s), "12.35");
+}
+
+/// Two records that read the same stay apart: the one left after the other goes keeps its own
+/// text, not the removed one's stored number.
+#[test]
+fn a_kept_recipient_is_itself_not_a_removed_one_that_reads_the_same() {
+    let (mut s, list) = german_amounts(json!([{"Cost": 12.346}, {"Cost": "12.346"}]), "Cost");
+    assert_eq!(list["rows"][0], list["rows"][1], "both records read the same");
+    s.run("mailings.editRecipients", &json!({"fields": list["headers"], "rows": [list["rows"][1]], "rowsFrom": [1]})).unwrap();
+    assert_eq!(merged(&mut s), "12346.00");
+}
+
+/// A record whose other field is edited keeps its stored amount though another record has the
+/// same amount as text.
+#[test]
+fn an_edited_recipient_keeps_its_stored_amount_beside_the_same_text() {
+    let (mut s, list) = german_amounts(json!([{"Cost": 12.346, "Name": "Ana"}, {"Cost": "12.346", "Name": "Bo"}]), "Cost");
+    let name = list["headers"].as_array().unwrap().iter().position(|h| h == "Name").unwrap();
+    let mut rows = list["rows"].clone();
+    rows[0][name] = json!("Anna");
+    s.run("mailings.editRecipients", &json!({"fields": list["headers"], "rows": rows, "rowsFrom": [0, 1]})).unwrap();
+    assert_eq!(merged(&mut s), "12.35\n12346.00");
+}
+
+/// An amount typed into a record is text in the document's language, even when another record
+/// stores a number that reads the same.
+#[test]
+fn a_typed_recipient_amount_is_text_though_another_record_stores_it() {
+    let (mut s, list) = german_amounts(json!([{"Cost": 12.346, "Name": "Ana"}, {"Cost": 7.5, "Name": "Bo"}]), "Cost");
+    let cost = list["headers"].as_array().unwrap().iter().position(|h| h == "Cost").unwrap();
+    let mut rows = list["rows"].clone();
+    rows[1][cost] = json!("12.346");
+    s.run("mailings.editRecipients", &json!({"fields": list["headers"], "rows": rows, "rowsFrom": [0, 1]})).unwrap();
+    assert_eq!(merged(&mut s), "12.35\n12346.00");
+}
+
+/// #11453 review: record indexes read from one list never reach another. An edit that names the
+/// revision it read is refused once the list was replaced, and the new list stays as it was.
+#[test]
+fn a_recipient_edit_read_from_a_replaced_list_is_refused() {
+    let (mut s, list) = german_amounts(json!([{"Cost": "12.346"}]), "Cost");
+    s.run("mailings.recipients", &json!({"rows": [{"Cost": 12.346}]})).unwrap();
+    let now = s.run("mailings.editRecipients", &json!({})).unwrap();
+    assert_ne!(now["revision"], list["revision"], "a new list is a new revision");
+    let stale = json!({"fields": list["headers"], "rows": list["rows"], "rowsFrom": [0], "revision": list["revision"]});
+    assert!(s.run("mailings.editRecipients", &stale).is_err(), "the edit read another list");
+    // The same edit of the list it read applies, and the record keeps its stored number.
+    let fresh = json!({"fields": now["headers"], "rows": now["rows"], "rowsFrom": [0], "revision": now["revision"]});
+    s.run("mailings.editRecipients", &fresh).unwrap();
+    assert_eq!(merged(&mut s), "12.35");
+}
+
+/// #11453: a rule without a picture reads the recipient's amount and its typed value in the
+/// document's language, so `12,35` equals `12,350` in a German letter.
+#[test]
+fn unpictured_rules_compare_amounts_in_the_document_language() {
+    let mut s = Session::new(Document::new());
+    std::sync::Arc::make_mut(&mut s.doc.styles).default_chr.lang = Some("de-DE".into());
+    s.run("mailings.recipients", &json!({"csv": "Cost;Name\n12,35;Ana\n12,4;Bo"})).unwrap();
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    s.run("insert.field", &json!({"instr": r#"IF { MERGEFIELD Cost } = "12,350" "same" "other""#, "result": ""})).unwrap();
+    s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "same\nother");
+}
+
 #[test]
 fn merge_rules_read_unquoted_numbers() {
     let mut s = Session::new(Document::new());
@@ -508,9 +666,10 @@ fn merge_kinds_and_edit_list_needs_recipients() {
     assert_eq!(s.merge.kind, "directory", "a rejected kind leaves the current one");
     assert!(matches!(s.run("mailings.editRecipients", &json!({})), Err(CmdError::Disabled(_))));
     s.run("mailings.recipients", &json!({"csv": "Name\nAda"})).unwrap();
+    let revision = s.merge.revision;
     assert_eq!(
         s.run("mailings.editRecipients", &json!({})).unwrap(),
-        json!({"headers": ["Name"], "rows": [["Ada"]], "records": 1, "rules": [], "sort": []})
+        json!({"headers": ["Name"], "rows": [["Ada"]], "records": 1, "rules": [], "sort": [], "revision": revision})
     );
 }
 
