@@ -5993,6 +5993,57 @@ fn a_chain_refused_inside_a_spent_text_box_still_flows_into_the_body() {
     assert!(l.pages.iter().any(|p| shown(&p.items)), "box `b` in the body shows the chain's text");
 }
 
+/// A document with a list whose labels are long and followed by a space ("999999." for its first
+/// item, "101010101010." for its second), and its items "a" and "x y".
+fn long_labelled_items(d: &mut Document) -> (Paragraph, Paragraph) {
+    use wordcraft_doc::numbering::LevelSuffix;
+    let mut items = numbered(d, &["a", "x y"], ParaProps::default());
+    let numbering = Arc::make_mut(&mut d.numbering);
+    let num = items[0].props.numbering.unwrap().num;
+    let abs = numbering.nums.iter().find(|n| n.id == num).unwrap().abstract_id;
+    let level = &mut numbering.abstracts.iter_mut().find(|a| a.id == abs).unwrap().levels[0];
+    (level.start, level.text, level.suffix, level.indent, level.hanging) = (9, "%1%1%1%1%1%1.".into(), LevelSuffix::Space, 0.0, 0.0);
+    let x = items.pop().unwrap();
+    (items.pop().unwrap(), x)
+}
+
+/// #11411 review: turned text is measured for its autofit column with the list numbers it is laid
+/// out with: a list item counted in the first row makes the turned item in the second (a row of an
+/// exact height) "101010101010. x y", which takes two lines there, not "999999. x y" on one.
+#[test]
+fn an_autofit_column_measures_turned_text_with_the_list_numbers_before_it() {
+    use wordcraft_doc::props::HeightRule;
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    let (a, x) = long_labelled_items(&mut d);
+    let mut t = Table::new(2, 2, 320.0);
+    t.props.style = None;
+    t.props.cell_margins = Some([0.0, 2.0, 0.0, 2.0]);
+    t.grid = vec![12.0, 308.0];
+    for row in &mut t.rows {
+        for (c, w) in row.cells.iter_mut().zip([12.0, 308.0]) {
+            c.props.width = Some(w);
+        }
+    }
+    t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(a)];
+    t.rows[1].props.height = Some(75.0);
+    t.rows[1].props.height_rule = HeightRule::Exact;
+    t.rows[1].cells[0].props.text_direction = TextDirection::Up;
+    t.rows[1].cells[0].blocks = vec![wordcraft_doc::para_block(x)];
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    let items = lay(&d).pages.swap_remove(0).items;
+    let cell = items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row: 1, cell: 0, .. } if table.0 == [0] => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    let (left, right) = turned_reach(&items, &[0, 1, 0]).unwrap();
+    assert!(right - left > 30.0, "the item takes two lines: {left}..{right}");
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds both lines: {left}..{right} in {cell:?}");
+}
+
 /// #11411 review: the widths fitted for a table nested in turned text are kept only for the list
 /// numbers they were fitted with. Here the nested table's turned cell holds a list item whose label
 /// is long ("999999." before the outer table's first row counts an item, "101010101010." after):
@@ -6001,17 +6052,10 @@ fn a_chain_refused_inside_a_spent_text_box_still_flows_into_the_body() {
 /// label and holds both lines.
 #[test]
 fn a_nested_table_s_widths_follow_the_list_numbers_it_is_laid_out_with() {
-    use wordcraft_doc::numbering::LevelSuffix;
     use wordcraft_doc::props::HeightRule;
     crate::test_fonts();
     let mut d = Document::from_text("Body");
-    let mut items = numbered(&mut d, &["a", "x y"], ParaProps::default());
-    let numbering = Arc::make_mut(&mut d.numbering);
-    let num = items[0].props.numbering.unwrap().num;
-    let abs = numbering.nums.iter().find(|n| n.id == num).unwrap().abstract_id;
-    let level = &mut numbering.abstracts.iter_mut().find(|a| a.id == abs).unwrap().levels[0];
-    (level.start, level.text, level.suffix, level.indent, level.hanging) = (9, "%1%1%1%1%1%1.".into(), LevelSuffix::Space, 0.0, 0.0);
-    let (x, a) = (items.pop().unwrap(), items.pop().unwrap());
+    let (a, x) = long_labelled_items(&mut d);
     let two_cols = |cells: [Vec<Arc<Block>>; 2]| {
         let mut t = Table::new(1, 2, 320.0);
         t.props.style = None;
