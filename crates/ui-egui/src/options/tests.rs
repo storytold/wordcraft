@@ -972,13 +972,40 @@ fn interface_size_accepts_free_number_between_presets() {
 
     field.click();
     options_frames(&mut h, 2);
-    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface size:").type_text("110");
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface size:").type_text("112");
     h.key_press(egui::Key::Enter);
     options_frames(&mut h, 3);
 
-    assert_eq!(h.state().ui.interface_size.percent(), Some(110), "free interface size 110% between 100% and 125%");
+    assert_eq!(h.state().ui.interface_size.percent(), Some(112), "free interface size 112% between 110% and 125%");
     let manual_texts = painted_texts(&h.output().shapes);
-    assert!(manual_texts.iter().any(|t| t == "110%"), "manual 110% should paint with inline %: {manual_texts:?}");
+    assert!(manual_texts.iter().any(|t| t == "112%"), "manual 112% should paint with inline %: {manual_texts:?}");
+}
+
+#[test]
+fn interface_size_menu_offers_the_requested_110_percent_preset() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = app();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface size:").focus();
+    options_frames(&mut h, 1);
+    h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::ArrowDown);
+    options_frames(&mut h, 3);
+    let y = |label| h.get_by_label(label).rect().center().y;
+    assert!(y("100%") < y("110%") && y("110%") < y("125%"));
+    h.get_by_label("110%").click();
+    options_frames(&mut h, 3);
+    assert_eq!(h.state().ui.interface_size.percent(), Some(110));
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface size:").value().as_deref(), Some("110%"));
 }
 
 #[test]
