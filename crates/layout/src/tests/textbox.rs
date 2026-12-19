@@ -17,7 +17,13 @@ fn text_box(d: &mut Document, para: usize, text: &str, w: f32, h: f32, body: Tex
 
 /// [`text_box`] placed as `float` says.
 fn text_box_with(d: &mut Document, para: usize, text: &str, w: f32, h: f32, body: TextBody, float: wordcraft_doc::para::Float) -> u32 {
-    let id = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text(text, Default::default()))]);
+    story_box(d, para, vec![para_block(Paragraph::with_text(text, Default::default()))], (w, h), body, float)
+}
+
+/// A text box `w` × `h` (`size`) showing the blocks `story`, placed as `float` says at the end of
+/// body paragraph `para`; its story id.
+fn story_box(d: &mut Document, para: usize, story: Vec<Arc<Block>>, (w, h): (f32, f32), body: TextBody, float: wordcraft_doc::para::Float) -> u32 {
+    let id = d.add_part(PartKind::TextBox, story);
     if let Some(p) = d.parts.get_mut(&id) {
         p.body = body;
     }
@@ -137,6 +143,433 @@ fn linked_boxes_continue_the_text() {
         _ => None,
     });
     assert_eq!(Some(total), all);
+}
+
+/// The text story `id`'s runs of lines show on the first page, top to bottom: (y, text).
+fn shown_text(l: &DocLayout, d: &Document, id: u32) -> Vec<(f32, String)> {
+    let mut out: Vec<(f32, String)> = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Part(s), path, para, l0, l1, y, .. } if *s == id && l1 > l0 => {
+                let p = d.para(StoryRef::Part(id), path)?;
+                let (from, to) = (para.lines.get(*l0)?.start, para.lines.get(*l1 - 1)?.stop);
+                Some((*y, p.text.get(from..to)?.to_string()))
+            }
+            _ => None,
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+/// Two linked boxes at the ends of body paragraphs 0 and 1: the first `wa` × 22 pt (a line
+/// deep) showing `story`, the second `wb` × 100 pt. The first box's id.
+fn linked_pair(d: &mut Document, story: Vec<Paragraph>, wa: f32, wb: f32) -> u32 {
+    linked_blocks(d, story.into_iter().map(para_block).collect(), (wa, 22.0), (wb, 100.0))
+}
+
+/// [`linked_pair`] showing the blocks `story`, the boxes `a` and `b` in size.
+fn linked_blocks(d: &mut Document, story: Vec<Arc<Block>>, a: (f32, f32), b: (f32, f32)) -> u32 {
+    let first = story_box(d, 0, story, a, TextBody::default(), Default::default());
+    let next = text_box(d, 1, "", b.0, b.1, TextBody::default());
+    d.parts.get_mut(&first).unwrap().body.next = Some(next);
+    first
+}
+
+/// Each of the paragraphs `paths` of story `id` shows on the first page once, all of it: the
+/// lines its runs of lines show, in order of their text, follow on from each other.
+fn assert_each_once(l: &DocLayout, d: &Document, id: u32, paths: &[Path]) {
+    for path in paths {
+        let mut ranges: Vec<(usize, usize)> = l.pages[0]
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Lines { story: StoryRef::Part(s), path: p, para, l0, l1, .. } if *s == id && p == path && l1 > l0 => {
+                    Some((para.lines.get(*l0)?.start, para.lines.get(*l1 - 1)?.stop))
+                }
+                _ => None,
+            })
+            .collect();
+        ranges.sort_unstable();
+        let text = &d.para(StoryRef::Part(id), path).unwrap().text;
+        let shown: Vec<&str> = ranges.iter().filter_map(|&(a, b)| text.get(a..b)).collect();
+        let mut at = 0;
+        for &(a, b) in &ranges {
+            assert_eq!(a, at, "paragraph {path:?} shows {shown:?}: not each word once");
+            at = b;
+        }
+        assert_eq!(at, text.len(), "paragraph {path:?} shows {shown:?}: not all of it");
+    }
+}
+
+/// #4400: a paragraph going on from the line of one whose mark is hidden (laid out from a copy)
+/// goes on in a wider linked box where the box before stopped.
+#[test]
+fn a_paragraph_going_on_from_a_hidden_mark_goes_on_in_a_wider_linked_box_where_it_stopped() {
+    crate::test_fonts();
+    let mut go = Paragraph::with_text("go", Default::default());
+    go.mark = wordcraft_doc::props::CharProps { hidden: Some(true), ..Default::default() };
+    go.touch();
+    let mut d = Document::from_text("one\ntwo");
+    let a = linked_pair(&mut d, vec![go, Paragraph::with_text("alpha beta gamma delta", Default::default())], 70.0, 300.0);
+    let l = lay(&d);
+    // The first box shows the shared line, which ends inside the second paragraph.
+    let first = shown_text(&l, &d, a);
+    assert!(first.iter().any(|(_, s)| s.starts_with("alpha") && s.len() < 22), "the first box cuts the second paragraph: {first:?}");
+    assert_each_once(&l, &d, a, &[Path::top(0), Path::top(1)]);
+}
+
+/// #4400: past the chain's work cap, a box whose nearest layout has no line starting at the cut
+/// still goes on exactly where the box before stopped.
+#[test]
+fn past_the_work_cap_a_linked_box_still_goes_on_where_the_box_before_stopped() {
+    crate::test_fonts();
+    let text = (1..=60).map(|k| format!("w{k:02}")).collect::<Vec<_>>().join(" ");
+    let mut d = Document::from_text("one\ntwo\nthree");
+    let a = story_box(
+        &mut d,
+        0,
+        vec![para_block(Paragraph::with_text(&text, Default::default()))],
+        (120.0, 22.0),
+        TextBody::default(),
+        Default::default(),
+    );
+    // A turned box, a line deep: it is laid out on its own (the first in its direction), with
+    // lines of another length than the first box's.
+    let b = text_box(&mut d, 1, "", 22.0, 200.0, TextBody { vert: TextVert::Vert, ..Default::default() });
+    // Past the cap this one takes the first box's layout, nearest its width.
+    let c = text_box(&mut d, 2, "", 130.0, 150.0, TextBody::default());
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    d.parts.get_mut(&b).unwrap().body.next = Some(c);
+    crate::textbox::FLOW_WORK_CAP.with(|cap| cap.set(1));
+    let l = lay(&d);
+    crate::textbox::FLOW_WORK_CAP.with(|cap| cap.set(crate::textbox::MAX_FLOW_WORK));
+    assert_each_once(&l, &d, a, &[Path::top(0)]);
+}
+
+/// #4400: a table row split across linked boxes of different widths shows each cell's text once.
+/// Word keeps the table's column widths in the next box and each cell goes on where it stopped
+/// (a fixed-width table and one sized to the window, measured with two linked boxes 120 and
+/// 300 pt wide).
+#[test]
+fn a_table_row_split_across_linked_boxes_of_different_widths_shows_each_cell_once() {
+    crate::test_fonts();
+    for pct in [None, Some(100.0)] {
+        let mut t = wordcraft_doc::Table::new(1, 2, 105.0);
+        t.props.width_pct = pct;
+        for (c, text) in ["alpha beta gamma delta epsilon zeta eta theta iota kappa", "lambda mu nu xi omicron pi rho sigma"].into_iter().enumerate()
+        {
+            t.rows[0].cells[c].blocks = vec![para_block(Paragraph::with_text(text, Default::default()))];
+        }
+        let mut d = Document::from_text("one\ntwo");
+        let a = linked_blocks(&mut d, vec![Arc::new(Block::Table(t))], (120.0, 60.0), (300.0, 150.0));
+        let l = lay(&d);
+        // Both boxes show the cells at the widths the first gave them.
+        let widths: Vec<f32> = l.pages[0]
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Lines { story: StoryRef::Part(s), path, para, .. } if *s == a && path.0.get(2) == Some(&0) => {
+                    para.lines.first().map(|l| l.right)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(widths.len() == 2 && (widths[0] - widths[1]).abs() < 0.01, "first cell's line lengths in the two boxes ({pct:?}): {widths:?}");
+        assert_each_once(&l, &d, a, &[Path(vec![0, 0, 0, 0]), Path(vec![0, 0, 1, 0])]);
+    }
+}
+
+/// #4400: a box wider than the one before it goes on where that one stopped, as in Word: it
+/// doesn't show again the start of the line that holds the cut at its own width.
+#[test]
+fn a_wider_linked_box_goes_on_where_the_narrower_one_stopped() {
+    crate::test_fonts();
+    let text = "alpha beta gamma delta";
+    let mut d = Document::from_text("one\ntwo");
+    let a = linked_pair(&mut d, vec![Paragraph::with_text(text, Default::default())], 50.0, 300.0);
+    let l = lay(&d);
+    let shown = shown_text(&l, &d, a);
+    assert_eq!(shown.iter().map(|(_, s)| s.as_str()).collect::<String>(), text, "each word once: {shown:?}");
+    assert_eq!(shown.first().map(|(_, s)| s.as_str()), Some("alpha "), "{shown:?}");
+    assert_eq!(shown.last().map(|(_, s)| s.as_str()), Some("beta gamma delta"), "{shown:?}");
+}
+
+/// #4400: the rest of a list item goes on in the next, wider box without its label again (Word
+/// draws the number once, on the item's first line), at the left indent, and the next item takes
+/// the next number.
+#[test]
+fn a_list_item_going_on_in_a_wider_linked_box_shows_its_label_once() {
+    crate::test_fonts();
+    let mut d = Document::from_text("one\ntwo");
+    let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    let item = |text: &str| {
+        let mut p = Paragraph::with_text(text, Default::default());
+        p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+        p.touch();
+        p
+    };
+    let first = "alpha beta gamma delta epsilon";
+    let a = linked_pair(&mut d, vec![item(first), item("zeta")], 100.0, 300.0);
+    let l = lay(&d);
+    let shown = shown_text(&l, &d, a);
+    assert_eq!(shown.iter().map(|(_, s)| s.as_str()).collect::<String>(), format!("{first}zeta"), "each word once: {shown:?}");
+    let mut labels = Vec::new();
+    for it in &l.pages[0].items {
+        let Placed::Lines { story: StoryRef::Part(s), path, para, l0, l1, .. } = it else { continue };
+        if *s != a {
+            continue;
+        }
+        if let Some(label) = para.label.as_ref().filter(|_| (*l0..*l1).contains(&para.label_line())) {
+            labels.push(label.text.clone());
+        }
+        if *path == Path::top(0) && *l0 > 0 {
+            // The item's rest starts at its left indent, not at its first line's.
+            let x = para.lines[*l0].xs.first().copied().unwrap_or(f32::NAN);
+            assert!((x - para.rp.indent_left).abs() < 0.5, "the rest starts at {x}, the left indent is {}", para.rp.indent_left);
+        }
+    }
+    assert_eq!(labels, ["1.", "2."], "{shown:?}");
+}
+
+/// #4400: the caret and a click in the box that goes on with a paragraph find the text it shows.
+#[test]
+fn the_caret_and_a_click_find_the_text_a_wider_linked_box_goes_on_with() {
+    crate::test_fonts();
+    let mut d = Document::from_text("one\ntwo");
+    let a = linked_pair(&mut d, vec![Paragraph::with_text("alpha beta gamma delta", Default::default())], 50.0, 300.0);
+    let l = lay(&d);
+    let mut frames: Vec<Rect> = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Object { rect, text_box: Some(s), .. } if *s == a => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    frames.sort_by(|p, q| p.y.total_cmp(&q.y));
+    let (ra, rb) = (frames[0], frames[1]);
+    let at = |off: usize| Pos { story: StoryRef::Part(a), path: Path::top(0), off };
+    let inside = |r: Rect, off: usize| {
+        let c = l.caret(&at(off)).unwrap();
+        r.contains(wordcraft_geom::Point::new(c.x, c.top + c.height / 2.0))
+    };
+    assert!(inside(ra, 2), "al|pha is in the first box");
+    assert!(inside(rb, 8), "be|ta is in the second box");
+    assert!(inside(rb, 6), "|beta starts the second box");
+    // A click at the start of the second box's line lands before "beta".
+    let c = l.caret(&at(8)).unwrap();
+    let hit = l.hit(0, rb.x + BOX_INSET_X + 0.5, c.top + c.height / 2.0, StoryRef::Part(a)).unwrap();
+    assert_eq!((hit.path, hit.off), (Path::top(0), 6));
+}
+
+/// The frames of the boxes showing story `id` on the first page, top to bottom.
+fn frames_of(l: &DocLayout, id: u32) -> Vec<Rect> {
+    let mut frames: Vec<Rect> = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Object { rect, text_box: Some(s), .. } if *s == id => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    frames.sort_by(|p, q| p.y.total_cmp(&q.y));
+    frames
+}
+
+/// The paragraphs of story `id` with lines starting in frame `r` on the first page.
+fn paths_in(l: &DocLayout, id: u32, r: Rect) -> Vec<Path> {
+    l.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Part(s), path, y, l1, l0, .. } if *s == id && l1 > l0 && *y >= r.y - 0.5 && *y < r.bottom() => {
+                Some(path.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// #4400: a linked box too short for a table row's taller cell shows the row whole, the shorter
+/// cell's line beside it too, and the next box, as short, goes on below it: no box goes empty.
+/// Measured in Word: two linked boxes 30 pt tall, a row of a 10 pt cell and a 28 pt one; the
+/// first shows the row's first line in both cells, the second goes on with the taller one.
+#[test]
+fn a_linked_box_too_short_for_a_rows_taller_cell_shows_the_row_and_the_next_goes_on() {
+    crate::test_fonts();
+    let mut t = wordcraft_doc::Table::new(1, 2, 180.0);
+    let big = wordcraft_doc::props::CharProps { size: Some(28.0), ..Default::default() };
+    t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("alpha beta", Default::default()))];
+    t.rows[0].cells[1].blocks = vec![para_block(Paragraph::with_text("lambda mu nu xi omicron", big))];
+    let mut d = Document::from_text("one\ntwo\nthree");
+    let a = linked_blocks(&mut d, vec![Arc::new(Block::Table(t))], (200.0, 30.0), (200.0, 30.0));
+    let c = text_box(&mut d, 2, "", 200.0, 200.0, TextBody::default());
+    let b = d.parts[&a].body.next.unwrap();
+    d.parts.get_mut(&b).unwrap().body.next = Some(c);
+    let l = lay(&d);
+    let (cells, frames) = ([Path(vec![0, 0, 0, 0]), Path(vec![0, 0, 1, 0])], frames_of(&l, a));
+    assert_eq!(frames.len(), 3);
+    let shown = shown_text(&l, &d, a);
+    let first = paths_in(&l, a, frames[0]);
+    assert!(cells.iter().all(|c| first.contains(c)), "the first box shows the row's first line in both cells: {shown:?}");
+    assert!(!paths_in(&l, a, frames[1]).is_empty(), "the second box goes on: {shown:?}");
+    assert_each_once(&l, &d, a, &cells);
+}
+
+/// #4400: a box's first row is that of its topmost line, not of the first cell laid out: a short
+/// cell aligned to its bottom, laid out before a taller cell whose lines start above it, doesn't
+/// keep the taller cell's lines that don't fit in the box; they go on in the next one.
+#[test]
+fn a_bottom_aligned_short_cell_leaves_the_lines_beside_it_that_dont_fit_to_the_next_linked_box() {
+    crate::test_fonts();
+    let mut t = wordcraft_doc::Table::new(1, 2, 180.0);
+    t.rows[0].cells[0].props.valign = Some(VAlign::Bottom);
+    t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("x", Default::default()))];
+    let long = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen";
+    t.rows[0].cells[1].blocks = vec![para_block(Paragraph::with_text(long, Default::default()))];
+    let mut d = Document::from_text("one\ntwo");
+    let a = linked_blocks(&mut d, vec![Arc::new(Block::Table(t))], (200.0, 30.0), (200.0, 200.0));
+    let l = lay(&d);
+    let (cells, frames) = ([Path(vec![0, 0, 0, 0]), Path(vec![0, 0, 1, 0])], frames_of(&l, a));
+    let shown = shown_text(&l, &d, a);
+    assert!(paths_in(&l, a, frames[1]).contains(&cells[1]), "the taller cell goes on in the second box: {shown:?}");
+    assert_each_once(&l, &d, a, &cells);
+}
+
+/// #4400: before Word 2013 mode, a tab that runs behind a floating object on the line the box
+/// before stopped after doesn't send the next box's text past the object: its first line starts
+/// at the left indent, on a row of its own.
+#[test]
+fn a_tab_behind_a_floating_object_before_the_cut_doesnt_move_the_next_linked_boxs_text() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    crate::test_fonts();
+    let text = "aaa\tbbbbbbbbbbbb cccc dddd eeee ffff gggg hhhh";
+    let mut p = Paragraph::with_text(text, Default::default());
+    p.props.tabs = Some(vec![wordcraft_doc::props::TabStop { pos: 200.0, align: Default::default(), leader: Default::default() }]);
+    let float = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 150.0, y: 0.0, dist: 0.0, ..Default::default() };
+    p.insert_object(text.len(), super::rect_shape(30.0, 40.0, float), &Default::default()).unwrap();
+    let mut d = Document::from_text("one\ntwo");
+    d.settings.compat_mode = Some(14);
+    let a = linked_pair(&mut d, vec![p], 205.0 + 2.0 * BOX_INSET_X, 300.0 + 2.0 * BOX_INSET_X);
+    let l = lay(&d);
+    let frames = frames_of(&l, a);
+    let shown = shown_text(&l, &d, a);
+    let first = l.pages[0].items.iter().find_map(|it| match it {
+        Placed::Lines { story: StoryRef::Part(s), para, l0, x, y, .. } if *s == a && *y >= frames[1].y - 0.5 => {
+            para.lines.get(*l0).and_then(|line| line.xs.first()).map(|lx| x + lx)
+        }
+        _ => None,
+    });
+    let left = frames[1].x + BOX_INSET_X;
+    assert!(first.is_some_and(|x| (x - left).abs() < 1.0), "the second box's text starts at {first:?}, its left edge is {left}: {shown:?}");
+    assert_each_once(&l, &d, a, &[Path::top(0)]);
+}
+
+/// #4400: a box goes on with an earlier layout at its line length when a line of it starts
+/// where the box's text starts: boxes taking turns between two widths, each showing one
+/// paragraph, lay the story out once for each width, not once for each box.
+#[test]
+fn linked_boxes_taking_turns_between_two_widths_lay_the_story_out_once_for_each() {
+    crate::test_fonts();
+    let mut d = Document::from_text("p0\np1\np2\np3\np4\np5");
+    let story: Vec<Arc<Block>> = (0..6).map(|k| para_block(Paragraph::with_text(&format!("item {k:02}"), Default::default()))).collect();
+    let mut ids = vec![story_box(&mut d, 0, story, (120.0, 40.0), TextBody::default(), Default::default())];
+    for k in 1..6 {
+        let w = if k % 2 == 1 { 300.0 } else { 120.0 };
+        ids.push(story_box(&mut d, k, vec![para_block(Paragraph::new())], (w, 40.0), TextBody::default(), Default::default()));
+    }
+    for w in ids.windows(2) {
+        d.parts.get_mut(&w[0]).unwrap().body.next = Some(w[1]);
+    }
+    crate::textbox::FLOW_KEPT.with(|k| k.set(0));
+    let l = lay(&d);
+    let kept = crate::textbox::FLOW_KEPT.with(|k| k.get());
+    assert_eq!(kept, 2, "layouts of the story kept at once");
+    let paths: Vec<Path> = (0..6).map(Path::top).collect();
+    assert_each_once(&l, &d, ids[0], &paths);
+}
+
+/// #4400: a linked box goes on where the box before stopped when, at its own width, a floating
+/// object beside the text splits the row the cut is on: the line from the cut starts a row of
+/// its own, and the start of the row's line before it isn't shown again.
+#[test]
+fn a_linked_box_goes_on_where_the_box_before_stopped_beside_a_floating_object() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    crate::test_fonts();
+    let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
+    let mut p = Paragraph::with_text(text, Default::default());
+    let float = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 150.0, y: 0.0, ..Default::default() };
+    p.insert_object(text.len(), super::rect_shape(30.0, 40.0, float), &Default::default()).unwrap();
+    let mut d = Document::from_text("one\ntwo");
+    let a = linked_pair(&mut d, vec![p], 50.0, 300.0);
+    let l = lay(&d);
+    let shown = shown_text(&l, &d, a);
+    assert_eq!(shown.first().map(|(_, s)| s.as_str()), Some("alpha "), "{shown:?}");
+    assert_each_once(&l, &d, a, &[Path::top(0)]);
+}
+
+/// #4400: past the work cap, boxes that keep cutting a table and take turns between two
+/// layouts keep one rest of the table at a time, not one for each box.
+#[test]
+fn linked_boxes_that_keep_cutting_a_table_keep_one_rest_of_it() {
+    crate::test_fonts();
+    let rows = 14;
+    let mut t = wordcraft_doc::Table::new(rows, 1, 100.0);
+    for (r, row) in t.rows.iter_mut().enumerate() {
+        row.cells[0].blocks = vec![para_block(Paragraph::with_text(&format!("row {r}"), Default::default()))];
+    }
+    let mut d = Document::from_text("one");
+    let box_at = |d: &mut Document, k: usize, story: Vec<Arc<Block>>, (w, h): (f32, f32), vert: TextVert| {
+        let float = super::page_float(20.0 + (k % 4) as f32 * 150.0, 20.0 + (k / 4) as f32 * 180.0);
+        story_box(d, 0, story, (w, h), TextBody { vert, ..Default::default() }, float)
+    };
+    // Turned boxes take turns with upright ones: each is the nearest of the two layouts in its
+    // direction past the cap, and goes on in the table the box before cut.
+    let mut ids = vec![box_at(&mut d, 0, vec![Arc::new(Block::Table(t))], (140.0, 50.0), TextVert::Horz)];
+    for k in 1..8 {
+        let (size, vert) = if k % 2 == 1 { ((50.0, 140.0), TextVert::Vert) } else { ((140.0, 50.0), TextVert::Horz) };
+        ids.push(box_at(&mut d, k, vec![para_block(Paragraph::new())], size, vert));
+    }
+    ids.push(box_at(&mut d, 8, vec![para_block(Paragraph::new())], (140.0, 260.0), TextVert::Horz));
+    for w in ids.windows(2) {
+        d.parts.get_mut(&w[0]).unwrap().body.next = Some(w[1]);
+    }
+    crate::textbox::FLOW_WORK_CAP.with(|cap| cap.set(1));
+    crate::textbox::FLOW_KEPT.with(|k| k.set(0));
+    let l = lay(&d);
+    crate::textbox::FLOW_WORK_CAP.with(|cap| cap.set(crate::textbox::MAX_FLOW_WORK));
+    let kept = crate::textbox::FLOW_KEPT.with(|k| k.get());
+    // A layout in each direction, and the rest of the table one box goes on with.
+    assert!(kept <= 3, "{kept} layouts kept at once");
+    let cells: Vec<Path> = (0..rows as u32).map(|r| Path(vec![0, r, 0, 0])).collect();
+    assert_each_once(&l, &d, ids[0], &cells);
+}
+
+/// #4400: the rest of a table a linked box cut ends at the table's bottom when a cell's text is
+/// turned to run up: what follows the table goes on at the next box's own width.
+#[test]
+fn what_follows_a_table_with_text_turned_up_goes_on_at_the_next_linked_boxs_width() {
+    crate::test_fonts();
+    let mut t = wordcraft_doc::Table::new(1, 2, 105.0);
+    t.rows[0].cells[0].props.text_direction = wordcraft_doc::props::TextDirection::Up;
+    t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("up", Default::default()))];
+    t.rows[0].cells[1].blocks = vec![para_block(Paragraph::with_text("lambda mu nu xi omicron pi rho sigma", Default::default()))];
+    let after = Paragraph::with_text("tau upsilon phi chi psi omega", Default::default());
+    let mut d = Document::from_text("one\ntwo");
+    let a = linked_blocks(&mut d, vec![Arc::new(Block::Table(t)), para_block(after)], (120.0, 40.0), (300.0, 200.0));
+    let l = lay(&d);
+    assert_each_once(&l, &d, a, &[Path(vec![0, 0, 1, 0]), Path::top(1)]);
+    let after_lines: usize = l.pages[0]
+        .items
+        .iter()
+        .map(|it| match it {
+            Placed::Lines { story: StoryRef::Part(s), path, l0, l1, .. } if *s == a && *path == Path::top(1) => l1 - l0,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(after_lines, 1, "the paragraph after the table is one line, at the second box's width");
 }
 
 /// #6770: a linked box sized as a share of the page or a margin takes its share of the chain's

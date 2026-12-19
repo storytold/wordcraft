@@ -34,6 +34,9 @@ pub(crate) struct Key {
     /// A copy of the paragraph going on from the line of the one before (`ctx::Joining`): its
     /// space before and whether it shares that line ([`ParaEnv::joined`](crate::para::ParaEnv)).
     pub(crate) joined: Option<(u32, bool)>,
+    /// The byte a line must start at, where a linked text box goes on with the paragraph
+    /// ([`ParaEnv::break_at`](crate::para::ParaEnv)).
+    pub(crate) break_at: Option<usize>,
 }
 
 pub(crate) struct StylesEnv {
