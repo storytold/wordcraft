@@ -260,6 +260,16 @@ impl WordApp {
         }
     }
 
+    /// The native scale of the window being painted. `frame_input` runs on the root, which
+    /// can have no screen at all, or a different screen from this document window.
+    pub(crate) fn document_window_scale(&self) -> f32 {
+        self.ctx
+            .as_ref()
+            .and_then(egui::Context::native_pixels_per_point)
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .unwrap_or(self.native_scale)
+    }
+
     /// Whether the interface draws in dark mode, `System` resolved.
     pub(crate) fn ui_is_dark(&self) -> bool {
         self.resolved_root().mode == craft::theme::Mode::Dark

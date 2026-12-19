@@ -79,9 +79,14 @@ pub(crate) fn normal_stamp(store: &Option<std::sync::Arc<dyn wordcraft_engine::n
 }
 
 impl ThumbSource<ThumbKey> for TemplateThumbs {
-    fn revision(&self, key: &ThumbKey, _request: &ThumbRequest) -> Revision {
+    fn revision(&self, key: &ThumbKey, request: &ThumbRequest) -> Revision {
         match key {
-            ThumbKey::Template(id) => Revision::of(&(id, format!("{:?}", self.region), if id == "blank" { self.normal_stamp } else { 0 })),
+            ThumbKey::Template(id) => {
+                // Two displays can request the same rounded pixel size but draw borders at different weights.
+                let light_rules = crate::canvas::thumbnail_render_options(request.pixels_per_point).light_rules;
+                let stamp = if id == "blank" { self.normal_stamp } else { 0 };
+                Revision::of(&(id, format!("{:?}", self.region), stamp, light_rules))
+            }
             _ => Revision::new(0),
         }
     }
@@ -98,7 +103,7 @@ impl ThumbSource<ThumbKey> for TemplateThumbs {
         let Some(page) = layout.pages.first() else { return ThumbRender::Blank };
         // The longest side of the page is `request.side` pixels; the store never asks for zero.
         let scale = request.side as f32 / page.w.max(page.h).max(1.0);
-        let image = wordcraft_render::render_page(&session.doc, page, scale, &crate::canvas::thumbnail_render_options());
+        let image = wordcraft_render::render_page(&session.doc, page, scale, &crate::canvas::thumbnail_render_options(request.pixels_per_point));
         let pixels = image.to_straight();
         ThumbRender::Ready(egui::ColorImage::from_rgba_unmultiplied([image.width as usize, image.height as usize], &pixels))
     }
@@ -107,6 +112,22 @@ impl ThumbSource<ThumbKey> for TemplateThumbs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_revision_tracks_rule_weight_even_when_the_requested_size_stays_the_same() {
+        let app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let source = TemplateThumbs::of(&app, &egui::Context::default());
+        let request = |density| ThumbRequest::for_cell(150.0, density);
+        let (below, at, above) = (request(1.99), request(2.0), request(2.01));
+        assert_eq!(below.side, at.side);
+        assert_eq!(at.side, above.side);
+        for id in ["blank", "letter"] {
+            let key = ThumbKey::Template(id.into());
+            let revision = |request| source.revision(&key, request);
+            assert!(revision(&below) != revision(&at), "{id}: crossing the density threshold changes the rule weight");
+            assert!(revision(&at) == revision(&above), "{id}: the same weight and size can reuse the picture");
+        }
+    }
 
     /// #4237: the blank tile follows the stored template, so one saved by another window redraws it (and shows its
     /// page); the other templates' pictures stay.

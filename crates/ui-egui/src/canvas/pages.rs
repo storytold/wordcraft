@@ -33,6 +33,8 @@ pub(super) fn view_key(app: &WordApp, dim_body: bool, hidden: Option<&Pos>) -> u
     app.session.doc.settings.page_color.map(|c| (c.0, c.1, c.2)).hash(&mut h);
     let _ = write!(HashFmt(&mut h), "{:?}|{:?}", app.session.doc.settings.page_picture, app.session.doc.settings.watermark);
     app.session.doc.media.len().hash(&mut h);
+    // Moving to a screen of another density can change how borders are drawn.
+    screen_render_options(app.document_window_scale()).light_rules.hash(&mut h);
     // A page drawn without a dragged object must not pass for the page with it: the drag starts
     // and ends change the key once each, so the page is rendered again then and only then.
     hidden.hash(&mut h);
@@ -177,7 +179,7 @@ pub(crate) fn dark_page(app: &WordApp) -> bool {
 
 /// Render options for this view's page rasters: marks, markup, dark page, header/body dimming.
 pub(super) fn page_render_options(app: &WordApp, dim_body: bool) -> wordcraft_render::RenderOptions {
-    let mut opts = screen_render_options();
+    let mut opts = screen_render_options(app.document_window_scale());
     // Pages, and only pages, follow the system's own text settings once they are known ([`crate::screen_text`]);
     // `view_key` has them, so a change redraws the pages.
     crate::screen_text::current().apply(&mut opts);
@@ -298,18 +300,18 @@ pub(super) fn picture_pixels(page: egui::Rect, region: Option<egui::Rect>, ppp: 
 /// draws it there (not darkened: hinted text already has FreeType's weight, and darkening made it look semi-bold).
 /// Baselines sit on whole device pixels (hinting does that; unhinted text is moved there). These are fixed per
 /// platform: such rasters are cached without the system's text settings in their keys, so they must not follow
-/// them. Pages do ([`page_render_options`]).
-pub(crate) fn screen_render_options() -> wordcraft_render::RenderOptions {
-    let mut opts = wordcraft_render::RenderOptions { baseline_snap: true, ..Default::default() };
+/// them. Pages do ([`page_render_options`]). On screens of 2 or more pixels per point (`screen_ppp`), borders and
+/// rules are drawn a pixel lighter ([`wordcraft_render::RenderOptions::light_rules`]); pages start from these options,
+/// so that holds for them too.
+pub(crate) fn screen_render_options(screen_ppp: f32) -> wordcraft_render::RenderOptions {
+    let mut opts = wordcraft_render::RenderOptions { baseline_snap: true, light_rules: screen_ppp >= 2.0, ..Default::default() };
     crate::screen_text::ScreenText::PLATFORM.apply(&mut opts);
     opts
 }
 
-/// Render options for the template thumbnails of File › New: the platform's text, as [`screen_render_options`],
-/// without the baseline snapping. A thumbnail is a page shrunk to a tile, drawn as it was before pages were
-/// sharpened.
-pub(crate) fn thumbnail_render_options() -> wordcraft_render::RenderOptions {
-    let mut opts = wordcraft_render::RenderOptions::default();
-    crate::screen_text::ScreenText::PLATFORM.apply(&mut opts);
-    opts
+/// Render options for the template thumbnails of File › New, on a screen of `screen_ppp` device pixels per point:
+/// the platform's text and rules, as [`screen_render_options`], without the baseline snapping. A thumbnail is a page
+/// shrunk to a tile, drawn as it was before pages were sharpened.
+pub(crate) fn thumbnail_render_options(screen_ppp: f32) -> wordcraft_render::RenderOptions {
+    wordcraft_render::RenderOptions { baseline_snap: false, ..screen_render_options(screen_ppp) }
 }
