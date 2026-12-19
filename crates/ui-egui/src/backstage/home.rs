@@ -154,8 +154,14 @@ pub(super) fn open(ui: &mut Ui, app: &mut WordApp) {
         let _ = app.run("ui.fileBrowser", json!({"purpose": "open"}));
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
-    if app.object_pick_pending() && clicked(&Button::new(label("Continue Insert Object…")).id_salt("open-recover-object").show(ui)) {
-        let _ = app.run("ui.fileBrowser", json!({"purpose": "object"}));
+    if let Some(purpose) = app.insert_pick_pending() {
+        let text = match purpose {
+            "object" => label("Continue Insert Object…"),
+            _ => label("Continue Text from File…"),
+        };
+        if clicked(&Button::new(text).id_salt("open-recover-object").show(ui)) {
+            let _ = app.run("ui.fileBrowser", json!({"purpose": purpose}));
+        }
     }
     if let Some(error) = app.backstage_state.open_error.clone() {
         error_line(ui, &error);

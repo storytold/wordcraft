@@ -555,6 +555,19 @@ impl WordApp {
                 file_dialogs::Asked::Busy => Ok(json!({"saved": false})),
             };
         }
+        // Insert › Text › Object › Text from File asks for a document when the
+        // menu calls it without a path (#8843): the engine needs `path`, so a
+        // user launch opens the picker here instead of erroring on it. Scripts
+        // and agents use [`WordApp::execute`], which never reaches this
+        // intercept and keeps the engine's missing-path error.
+        if id == "insert.textFromFile" && params.get("path").and_then(Value::as_str).is_none_or(str::is_empty) && self.has_document() {
+            return match self.pick_text_from_file() {
+                file_dialogs::Asked::Done(r) => r,
+                file_dialogs::Asked::Pending => Ok(json!({"pending": "textFromFile"})),
+                // A dialog is already open, so nothing was asked and nothing is pending.
+                file_dialogs::Asked::Busy => Ok(json!({"pending": false})),
+            };
+        }
         // Opening a file, or a new document from a template, reads a file that may be protected.
         let retry = matches!(id, "file.open" | "file.newFromTemplate").then(|| params.clone());
         let retry_path = retry.clone();
@@ -726,6 +739,9 @@ impl WordApp {
                 "exportPng" => self.export_dialog("png"),
                 "saveEmbedded" => self.save_embedded_dialog(req.get("part").and_then(Value::as_str)),
                 "insertPicture" => self.pick_picture(),
+                "insertTextFromFile" => {
+                    let _ = self.pick_text_from_file();
+                }
                 "addFont" => self.pick_font(),
                 "loadSystemFonts" => self.load_system_fonts(),
                 "print" => {
@@ -1153,7 +1169,7 @@ impl WordApp {
             }
             // The built-in file browser (#576), for when the system's file dialog doesn't show up
             // (desktop only). The default document request can recover a pending insertion.
-            // Use open to open a document explicitly, or object to continue that insertion.
+            // Use open to open a document explicitly, or object/textFromFile to continue it.
             #[cfg(not(target_arch = "wasm32"))]
             "ui.fileBrowser" => {
                 return Some(self.ask_file_browser(s("purpose").unwrap_or("document"), s("folder")));
@@ -1349,17 +1365,18 @@ impl WordApp {
         let _ = self.ask_file(Self::recipients_request(), file_dialogs::AfterPick::Recipients);
     }
 
-    /// `ui.fileBrowser`: document, open, object, picture, recipients, save or export.
-    /// An explicit open gives up a pending system dialog as cancelled. An object request
-    /// continues only a pending insertion. A starting folder must lie inside the automation root.
+    /// `ui.fileBrowser`: document, open, object, textFromFile, picture, recipients, save or
+    /// export. An explicit open gives up a pending system dialog as cancelled. An object or
+    /// textFromFile request continues only a pending insertion. A starting folder must lie
+    /// inside the automation root.
     #[cfg(not(target_arch = "wasm32"))]
     fn ask_file_browser(&mut self, purpose: &str, folder: Option<&str>) -> Result<Value, String> {
-        if matches!(purpose, "document" | "object")
-            && let Some(result) = self.recover_object_picker(folder)
+        if matches!(purpose, "document" | "object" | "textFromFile")
+            && let Some(result) = self.recover_insert_picker(folder)
         {
             return result;
         }
-        if purpose == "object" {
+        if matches!(purpose, "object" | "textFromFile") {
             return Ok(json!({"open": false}));
         }
         // An export that was waiting on the system dialog keeps its format.
