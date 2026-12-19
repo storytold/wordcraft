@@ -1026,22 +1026,34 @@ impl DocLayout {
         let mut out = Vec::new();
         let mut pages = PartPages::new(a.story);
         for path in doc.paths_between(a, b) {
+            let start = if path == a.path { a.off } else { 0 };
+            let end = if path == b.path { b.off } else { usize::MAX };
             for (pi, it) in self.pieces_in(&mut pages, &path, page_hint) {
                 let Placed::Lines { para, l0, l1, x, y, turn, .. } = it else { continue };
-                let Some(first) = para.lines.get(*l0) else { continue };
+                let lines = para.lines.get(*l0..(*l1).min(para.lines.len())).unwrap_or_default();
+                let (Some(first), Some(last)) = (lines.first(), lines.last()) else { continue };
+                // Line offsets are in document order, even in bidi text. Keep both edges inclusive
+                // because adjacent lines can share an offset, including at a wrap.
+                crate::work::steps(1);
+                if last.stop < start || first.start > end {
+                    continue;
+                }
+                let skip = if first.stop < start {
+                    lines.partition_point(|line| {
+                        crate::work::steps(1);
+                        line.stop < start
+                    })
+                } else {
+                    0
+                };
                 // Rectangles in the lines' own frame, turned onto the page.
                 let (ox, oy, turn) = (*x, *y, *turn);
                 let mut put = |r: Rect| out.push((pi, crate::turn_rect(turn, ox, oy, r)));
-                for li in *l0..*l1 {
-                    let Some(l) = para.lines.get(li) else { continue };
-                    let from = if path == a.path { a.off.max(l.start) } else { l.start };
-                    let to = if path == b.path { b.off.min(l.stop) } else { l.stop };
-                    if path == a.path && a.off > l.stop {
-                        continue;
-                    }
-                    if path == b.path && b.off < l.start {
-                        continue;
-                    }
+                for (i, l) in lines.iter().enumerate().skip(skip).take_while(|(_, line)| line.start <= end) {
+                    crate::work::steps(1);
+                    let li = *l0 + i;
+                    let from = start.max(l.start);
+                    let to = end.min(l.stop);
                     if from > to {
                         continue;
                     }
