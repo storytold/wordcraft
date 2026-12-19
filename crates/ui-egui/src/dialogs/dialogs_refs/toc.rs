@@ -368,6 +368,7 @@ pub struct FiguresForm {
     pub include_label: bool,
     pub page_numbers: bool,
     pub right_align: bool,
+    pub hyperlinks: bool,
     pub leader: String,
 }
 
@@ -380,6 +381,7 @@ impl FiguresForm {
             include_label: true,
             page_numbers: true,
             right_align: true,
+            hyperlinks: true,
             leader: "dot".into(),
         }
     }
@@ -391,6 +393,7 @@ impl FiguresForm {
             "includeLabel": self.include_label,
             "pageNumbers": self.page_numbers,
             "rightAlign": self.right_align,
+            "hyperlinks": self.hyperlinks,
             "tabLeader": self.leader,
         })
     }
@@ -437,6 +440,7 @@ impl WordForm for FiguresForm {
             .label(Label::from(tl!("Page numbers at the right margin").to_string()))
             .enabled(self.page_numbers)
             .show(ui);
+        Checkbox::new(Bind::bound(&mut self.hyperlinks)).label(Label::from(tl!("Link entries to their captions").to_string())).show(ui);
         let title = Label::from(tl!("Tab leader:").to_string());
         let entries = leaders();
         let leader = Field::new(title.clone())

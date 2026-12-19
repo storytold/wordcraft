@@ -524,13 +524,23 @@ pub(crate) fn toc_bookmark(s: &mut Session, i: usize, lead: usize) -> Result<Str
     bookmark_heading(s, &Path::top(i), lead)
 }
 
-fn bookmark_heading(s: &mut Session, path: &Path, lead: usize) -> Result<String, CmdError> {
+pub(crate) fn bookmark_heading(s: &mut Session, path: &Path, lead: usize) -> Result<String, CmdError> {
     const MARK: usize = wordcraft_doc::para::OBJ.len_utf8();
     let para = s.doc.para(StoryRef::Body, path).ok_or_else(|| CmdError::Failed("heading is gone".into()))?;
-    if let Some(InlineObject::BookmarkStart { name }) = para.object_at(lead)
-        && name.starts_with("_Toc")
-    {
-        return Ok(name.clone());
+    for from in [lead].into_iter().chain((lead > 0).then_some(0)) {
+        let mut scan = from;
+        while let Some(o) = para.object_at(scan) {
+            if let InlineObject::BookmarkStart { name } = o
+                && name.starts_with("_Toc")
+            {
+                return Ok(name.clone());
+            }
+            if o.is_marker() {
+                scan += MARK;
+            } else {
+                break;
+            }
+        }
     }
     let next =
         s.doc.bookmarks().iter().filter_map(|(n, _)| n.strip_prefix("_Toc").and_then(|d| d.parse::<u64>().ok())).max().unwrap_or(0).saturating_add(1);
@@ -639,22 +649,8 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
             let page = page_at(&l, &formats, &Pos { story: StoryRef::Body, path: target, off: e.lead })
                 .map_or_else(|| "1".into(), |(_, n, fmt)| page_text(n, fmt));
             let show_page = no_pages.is_none_or(|(a, b)| !(a..=b).contains(&(e.level + 1)));
-            let link = links.get(k).cloned().flatten();
-            // With a bookmark to point at, the page number is a `PAGEREF` field, as Word writes
-            // it, so updating it in Word follows the heading to its new page.
-            let pageref = link.as_deref().and_then(|l| l.strip_prefix('#')).filter(|_| show_page).map(|b| format!("PAGEREF {b} \\h"));
-            let text = match (show_page, &pageref) {
-                (true, None) => format!("{}{sep}{page}", e.text),
-                (true, Some(_)) => format!("{}{sep}", e.text),
-                (false, _) => e.text.clone(),
-            };
-            let props = CharProps { link, ..Default::default() };
-            let mut para = Paragraph::with_text(&text, props.clone()).styled(&format!("TOC{}", e.level + 1));
-            if let Some(instr) = pageref {
-                let field = InlineObject::Field { instr, result: page.clone(), locked: false, dirty: false, code: false, form: String::new() };
-                para.insert_object(para.len(), field, &props)?;
-            }
-            para.mark = CharProps::default();
+            let bookmark = links.get(k).and_then(|l| l.as_deref()).and_then(|l| l.strip_prefix('#'));
+            let mut para = linked_entry_para(e.text.clone(), &sep, &page, show_page, bookmark, &format!("TOC{}", e.level + 1))?;
             if e.text.contains('\t') {
                 let cached = tabs.iter().find(|(style, _)| Some(style) == para.props.style.as_ref()).map(|(_, tabs)| tabs.clone());
                 para.props.tabs = number_tab(s, &para.props, cached.as_deref().unwrap_or_default(), &e.text, width - 0.5).or(cached);
@@ -668,6 +664,35 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     }
     s.touch();
     Ok(())
+}
+
+/// Builds a TOC / table-of-figures entry paragraph with optional `#bookmark` hyperlink on the
+/// entry text and a `PAGEREF <bookmark> \h` field for the page number.
+pub(crate) fn linked_entry_para(
+    text: String,
+    sep: &str,
+    page: &str,
+    show_page: bool,
+    bookmark: Option<&str>,
+    style: &str,
+) -> Result<Paragraph, CmdError> {
+    let link = bookmark.map(|b| format!("#{b}"));
+    // With a bookmark to point at, the page number is a `PAGEREF` field, as Word writes it, so
+    // updating it in Word follows the target to its new page.
+    let pageref = bookmark.filter(|_| show_page).map(|b| format!("PAGEREF {b} \\h"));
+    let line = match (show_page, &pageref) {
+        (true, None) => format!("{text}{sep}{page}"),
+        (true, Some(_)) => format!("{text}{sep}"),
+        (false, _) => text,
+    };
+    let props = CharProps { link, ..Default::default() };
+    let mut para = Paragraph::with_text(&line, props.clone()).styled(style);
+    if let Some(instr) = pageref {
+        let field = InlineObject::Field { instr, result: page.to_string(), locked: false, dirty: false, code: false, form: String::new() };
+        para.insert_object(para.len(), field, &props)?;
+    }
+    para.mark = CharProps::default();
+    Ok(para)
 }
 
 /// The tab stops of a numbered entry (`1.1<tab>Title`) whose number's tab has no stop to go to

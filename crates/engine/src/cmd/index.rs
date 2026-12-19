@@ -442,6 +442,7 @@ pub fn rebuild_from(s: &mut Session, i: usize, leader: Option<TabLeader>, instr:
             old_sect = p.section.clone();
         }
         s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
+        super::citations::shift_sel_body_block(s, i + 1, -1);
     }
     if s.doc.body.len() != old_len {
         s.touch();
@@ -508,6 +509,7 @@ pub fn rebuild_from(s: &mut Session, i: usize, leader: Option<TabLeader>, instr:
             para.props.tabs = Some(vec![TabStop { pos: (col_w - 0.5).max(18.0), align: TabAlign::Right, leader }]);
         }
         s.doc.insert_block(StoryRef::Body, &Path::top(i + 1 + k), Block::Para(para))?;
+        super::citations::shift_sel_body_block(s, i + 1 + k, 1);
     }
     columns(s, i, n, cols, old_sect.map(|b| *b))?;
     s.touch();
@@ -523,6 +525,7 @@ fn columns(s: &mut Session, i: usize, n: usize, cols: u32, old: Option<wordcraft
         // A paragraph after the index keeps the following section from being empty.
         if last + 1 >= s.doc.body.len() {
             s.doc.insert_block(StoryRef::Body, &Path::top(last + 1), Block::Para(Paragraph::new()))?;
+            super::citations::shift_sel_body_block(s, last + 1, 1);
         }
         let after = s.doc.sections().get(s.doc.section_index_of(last + 1)).map(|(_, x)| (*x).clone()).unwrap_or_default();
         let head = s.doc.para_mut(StoryRef::Body, &Path::top(i))?;
