@@ -1197,6 +1197,10 @@ impl WordApp {
                 self.canvas.open_url = Some("https://discord.gg/artcraft".into());
                 json!({})
             }
+            "ui.wiki" => {
+                self.canvas.open_url = Some("https://craft.wiki/apps/wordcraft/overview/".into());
+                json!({})
+            }
             "ui.caretAnimation" => {
                 // File › Options › Advanced › Animation: `value` true or false turns the caret's
                 // glide and fading blink on or off; no value reads it.
@@ -1608,6 +1612,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.fileBrowser"
             | "ui.makeDefaultApp"
             | "ui.discord"
+            | "ui.wiki"
             | "ui.caretAnimation"
             | "ui.startScreen"
             | "ui.citations.provider"

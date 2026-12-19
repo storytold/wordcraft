@@ -356,7 +356,7 @@ fn start_screen_shows_file_home_and_esc_leaves_no_document() {
     for id in ["format.bold", "text.insert", "file.save", "file.saveAs", "file.print", "edit.paste", "insert.table", "ui.print"] {
         assert!(!enabled(&ctx, id), "{id} is off with no document");
     }
-    for id in ["file.new", "file.open", "ui.backstage", "ui.tab", "ui.discord", "file.options", "ui.theme", "ui.statusCount"] {
+    for id in ["file.new", "file.open", "ui.backstage", "ui.tab", "ui.discord", "ui.wiki", "file.options", "ui.theme", "ui.statusCount"] {
         assert!(enabled(&ctx, id), "{id} works with no document");
     }
     assert!(!crate::chrome::qat_enabled(&ctx, a, "file.save"));
