@@ -510,12 +510,14 @@ pub(crate) fn open_new_child(app: &mut WordApp, based_on: &str, parent: DialogId
 /// `None` before the first frame: the dialog reads its remembered values through the egui context.
 fn open_new_with(app: &mut WordApp, based_on: &str, parent: Option<DialogId>) -> Option<DialogId> {
     let ctx = app.ctx.clone()?;
-    let fields = DialogFields::from_pairs([("name", "Style1"), ("basedOn", based_on)]);
+    let mut fields = DialogFields::from_pairs([("name", "Style1"), ("basedOn", based_on)]);
+    fields.set("newDocuments", false);
     let (name_default, based_default) = ("Style1".to_string(), based_on.to_string());
     let dialog = HostedParamDialog::command(&ctx, NEW_KEY, fields, move |_| {
         let params = vec![
             Param::new("name", label(tl!("Name:")), ParamKind::text(name_default.clone())),
             Param::new("basedOn", label(tl!("Style based on:")), ParamKind::text(based_default.clone())),
+            Param::new("newDocuments", label(tl!("Save style for all new documents")), ParamKind::bool(false)),
         ];
         ParamDialog::new(NEW_KEY, label(tl!("Create New Style")), params)
             .footer_note(label(tl!("The new style takes the formatting of the current paragraph.")))
@@ -532,19 +534,20 @@ fn new_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
     let Some(d) = app.dialog_host.get_mut_by_id::<HostedParamDialog>(id) else { return Settle::Done };
     let Some(ok) = d.take_ok() else { return Settle::Keep };
     let text = |k: &str| ok.fields.text(k).unwrap_or_default().to_string();
-    let result = app.run("styles.create", json!({"name": text("name"), "basedOn": text("basedOn")}));
-    let answer = match result {
-        Ok(v) => {
-            let created = v.get("id").and_then(Value::as_str).map(str::to_string);
-            if let (Some(created), Some(parent)) = (created, app.dialog_host.stack().parent(id))
-                && let Some(manage) = app.dialog_host.get_mut_by_id::<ManageStylesDialog>(parent)
-            {
-                manage.select(created);
-            }
-            Ok(())
-        }
-        Err(e) => Err(label(e)),
-    };
+    let name = text("name");
+    let new_documents = ok.fields.bool("newDocuments").unwrap_or(false);
+    let mut commands = vec![("styles.create".to_string(), json!({"name": name, "basedOn": text("basedOn")}))];
+    if new_documents {
+        commands.push(("styles.setDefault".to_string(), json!({"style": name, "scope": "new"})));
+    }
+    let answer = run_as_one_step(app, commands).map_err(label);
+    if answer.is_ok()
+        && let Some(parent) = app.dialog_host.stack().parent(id)
+        && let Some(manage) = app.dialog_host.get_mut_by_id::<ManageStylesDialog>(parent)
+        && let Some(created) = app.session.doc.styles.styles.iter().find(|st| st.name.eq_ignore_ascii_case(&name)).map(|st| st.id.clone())
+    {
+        manage.select(created);
+    }
     if let Some(d) = app.dialog_host.get_mut_by_id::<HostedParamDialog>(id) {
         d.answer_ok(answer);
     }
