@@ -339,9 +339,9 @@ fn missing(app: &mut WordApp, now: f64) -> Offers {
         return m.clone();
     }
     let packs = packs::missing(&app.session);
-    let document = app.session.document_id();
     let unlisted = if packs.is_empty() {
-        let dismissed_tags = dismissed_unlisted_tags(app, document);
+        // Let saved dismissals steer alias selection. A temporary close hides the chosen notice.
+        let dismissed_tags = saved_unlisted_dismissals(app);
         packs::unlisted_after_dismissals(&app.session, &dismissed_tags)
     } else {
         Vec::new()
@@ -354,7 +354,7 @@ fn missing(app: &mut WordApp, now: f64) -> Offers {
     m
 }
 
-fn dismissed_unlisted_tags(app: &WordApp, document: u64) -> Vec<String> {
+fn saved_unlisted_dismissals(app: &WordApp) -> Vec<String> {
     app.ui
         .proofing_pack_dismissals
         .iter()
@@ -362,7 +362,6 @@ fn dismissed_unlisted_tags(app: &WordApp, document: u64) -> Vec<String> {
             crate::prefs::ProofingPackDismissal::Tag(tag) => Some(tag.clone()),
             crate::prefs::ProofingPackDismissal::Pack(_) => None,
         })
-        .chain(app.packs_rt.dismissed_tags.iter().filter(|entry| entry.0 == document).map(|entry| entry.1.clone()))
         .collect()
 }
 
@@ -552,9 +551,7 @@ fn remember_dismissal(app: &mut WordApp, dismissal: crate::prefs::ProofingPackDi
     }
     if !app.ui.proofing_pack_dismissals.contains(&dismissal) {
         app.ui.proofing_pack_dismissals.push(dismissal);
-        if let Some(Err(error)) = app.flush_prefs() {
-            app.status(error);
-        }
+        let _ = app.flush_prefs();
     }
     app.packs_rt.missing = None;
 }
@@ -594,9 +591,7 @@ fn reset_dismissals(app: &mut WordApp) {
     app.ui.proofing_pack_dismissals.clear();
     app.packs_rt.acknowledged_errors.clear();
     app.packs_rt.missing = None;
-    if let Some(Err(error)) = app.flush_prefs() {
-        app.status(error);
-    }
+    let _ = app.flush_prefs();
 }
 
 /// Whether the bar for `pack` was closed in `document`: for the pack itself, or for a language
@@ -2112,16 +2107,53 @@ mod tests {
     }
 
     #[test]
-    fn unlisted_dismissals_include_normalized_preferences_and_only_current_document_closes() {
+    fn unlisted_alias_selection_uses_saved_dismissals_only() {
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
         let document = app.session.document_id();
         super::remember_dismissal(&mut app, crate::prefs::ProofingPackDismissal::Tag("IT_it".into()), None);
         app.packs_rt.dismissed_tags.insert((document, "it_CH".into()));
         app.packs_rt.dismissed_tags.insert((document.wrapping_add(1), "it-AT".into()));
-        assert_eq!(super::dismissed_unlisted_tags(&app, document), ["it-it", "it_CH"]);
+        assert_eq!(super::saved_unlisted_dismissals(&app), ["it-it"]);
         assert!(super::unlisted_tag_temporarily_dismissed(&app, document, "it-ch"), "case and separator changes retain a temporary close");
         assert!(!super::unlisted_tag_temporarily_dismissed(&app, document, "it-at"), "a close in another document does not apply here");
         assert!(super::unlisted_tag_temporarily_dismissed(&app, document.wrapping_add(1), "it_AT"), "the owning document retains its close");
+    }
+
+    #[test]
+    fn closing_the_no_catalog_offer_hides_both_aliases_in_the_document() {
+        let _guard = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                packs::set_background(None);
+                packs::set_backend(None);
+            }
+        }
+        let _reset = Reset;
+        packs::set_background(None);
+        packs::set_backend(Some(std::sync::Arc::new(Uncached(FixedBackend::sample()))));
+
+        let ctx = egui::Context::default();
+        craft::ui::shell::embed::install(&ctx, crate::test_harness::install_spec(), &crate::ui_fonts(crate::i18n::Lang::EN)).unwrap();
+        ctx.run_ui(egui::RawInput::default(), |_| {}).drop_without_applying_deltas();
+        ctx.enable_accesskit();
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.run("document.setText", json!({"text":"Aluu\nAjoraluartumik"})).unwrap();
+        for (block, lang) in [(0, "kl-GL"), (1, "kl-GL-x-local")] {
+            app.run("caret.set", json!({"pos":{"block":block,"off":0}})).unwrap();
+            app.run("select.paragraph", json!({})).unwrap();
+            app.run("review.language", json!({"lang":lang})).unwrap();
+        }
+        assert_eq!(packs::document_languages(&app.session), ["kl-GL", "kl-GL-x-local"]);
+        assert!(matches!(super::shown_bar(&mut app), Some(super::Bar::Unlisted(tag)) if tag == "kl-GL"));
+
+        let close = settled_spot(&mut app, &ctx, "Dismiss").expect("no-catalog notice has a close button");
+        user_click(&mut app, &ctx, close);
+        let document = app.session.document_id();
+        assert!(super::unlisted_tag_temporarily_dismissed(&app, document, "kl-GL"));
+        assert!(!super::bar_offer(&mut app), "closing the notice must not surface its sibling alias");
+        assert!(app.ui.proofing_pack_dismissals.is_empty());
+        assert!(!packs::fetched() && !packs::fetching());
     }
 
     #[test]
