@@ -120,6 +120,8 @@ impl WordApp {
         if !update.changed {
             return;
         }
+        // Drop the worker's result slot even when no window is currently showing Recent.
+        self.recent_details = Default::default();
         agents.roots = None;
         if agents.link.status().port.is_some() && !agents.link.status().launch_flags {
             let (roots, problem) = roots_for(&self.ui.integrations.agents, agents.default_folder.as_deref());

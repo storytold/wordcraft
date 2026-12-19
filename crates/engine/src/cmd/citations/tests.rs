@@ -320,6 +320,34 @@ fn table_of_figures_options() {
     }
 }
 
+/// #10814: the References update command refreshes an Equation list after a new caption is added.
+#[test]
+fn update_generated_lists_refreshes_equation_table() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Keep selection\nFormula\n"));
+    s.run("select.text", &json!({"text": "Formula"})).unwrap();
+    s.run("references.caption", &json!({"label": "Equation", "text": "Formula"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Equation"})).unwrap();
+    assert_eq!(list_entries(&s).iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), ["Equation 1: Formula\t1"]);
+
+    // Add a caption after the generated list: it must remain stale until the user updates it.
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "Second formula"})).unwrap();
+    s.run("select.text", &json!({"text": "Second formula"})).unwrap();
+    s.run("references.caption", &json!({"label": "Equation", "text": "Second formula"})).unwrap();
+    assert_eq!(list_entries(&s).iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), ["Equation 1: Formula\t1"]);
+
+    // Use a unique selection before the generated list so rebuilding it does not shift the selection.
+    s.run("select.text", &json!({"text": "Keep selection"})).unwrap();
+    s.run("references.updateFigures", &json!({})).unwrap();
+    assert_eq!(
+        list_entries(&s).iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(),
+        ["Equation 1: Formula\t1", "Equation 2: Second formula\t1"]
+    );
+    assert_eq!(s.selected_text(), "Keep selection");
+}
+
 /// #3013: a table of figures from Word (`TOC \h \z \c "Figure"`, switches in any order) and
 /// hand-typed captions are listed (the label in any case); a caption whose label only starts
 /// with another's is not.

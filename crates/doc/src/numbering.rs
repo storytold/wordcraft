@@ -526,6 +526,37 @@ impl Counters {
         }
         numbering.level(num, level.min(8)).map(|def| template_levels(&def.text)).unwrap_or_default()
     }
+
+    /// Copy only the counter state needed to advance the list `num`s in `nums`, so replaying
+    /// those lists produces the same labels without retaining earlier unrelated lists.
+    pub fn subset(&self, numbering: &NumberingIndex<'_>, nums: &[u32]) -> Self {
+        if nums.is_empty() {
+            return Self::default();
+        }
+        let mut out = Self::default();
+        for &num in nums {
+            let Some(abs) = numbering.abstract_of(num) else { continue };
+            if let std::collections::hash_map::Entry::Vacant(e) = out.state.entry(abs.id) {
+                if let Some(&s) = self.state.get(&abs.id) {
+                    e.insert(s);
+                }
+                if let Some(&f) = self.flags.get(&abs.id) {
+                    out.flags.insert(abs.id, f);
+                }
+                for lv in 0..9u8 {
+                    if let Some(l) = self.labels.get(&(abs.id, lv)) {
+                        out.labels.insert((abs.id, lv), l.clone());
+                    }
+                }
+            }
+            for lv in 0..9u8 {
+                if let Some(&v) = self.seen.get(&(num, lv)) {
+                    out.seen.insert((num, lv), v);
+                }
+            }
+        }
+        out
+    }
 }
 
 fn placeholder_level(digit: char) -> Option<usize> {
@@ -1108,5 +1139,35 @@ mod tests {
         assert_eq!(indexed.next_label_indexed(&index, none, 0), linear.next_label(&n, none, 0));
         assert_eq!(indexed.current_label(&n, none, 0), None);
         assert_eq!(indexed.current_label(&n, a, 0), linear.current_label(&n, a, 0));
+    }
+
+    #[test]
+    fn subset_retains_only_requested_lists_and_replays_identically() {
+        let mut n = Numbering::default();
+        let earlier: Vec<u32> = (0..25).map(|_| n.add_list(ListKind::Numbered)).collect();
+        let target = n.add_list(ListKind::Numbered);
+        let shared_restart = n.restart(target).unwrap();
+        let index = NumberingIndex::new(&n);
+        let mut c = Counters::default();
+        for &id in &earlier {
+            c.next_label_indexed(&index, id, 0);
+        }
+        assert_eq!(c.next_label_indexed(&index, target, 0).unwrap().0, "1.");
+        assert_eq!(c.next_label_indexed(&index, target, 0).unwrap().0, "2.");
+
+        let empty = c.subset(&index, &[]);
+        assert!(empty.state.is_empty() && empty.flags.is_empty() && empty.seen.is_empty() && empty.labels.is_empty());
+
+        let mut replayed_target = c.subset(&index, &[target]);
+        assert_eq!(replayed_target.state.len(), 1);
+        assert_eq!(replayed_target.flags.len(), 1);
+        assert_eq!(replayed_target.seen.len(), 1);
+        assert_eq!(replayed_target.next_label_indexed(&index, target, 0).unwrap().0, "3.");
+        assert_eq!(replayed_target.next_label_indexed(&index, target, 0).unwrap().0, "4.");
+
+        let mut replayed_restart = c.subset(&index, &[shared_restart]);
+        assert_eq!(replayed_restart.state.len(), 1);
+        assert!(replayed_restart.seen.is_empty());
+        assert_eq!(replayed_restart.next_label_indexed(&index, shared_restart, 0).unwrap().0, "1.");
     }
 }

@@ -135,7 +135,6 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("highlight", include_bytes!("../icons/highlight.svg")),
     ("highlightFields", include_bytes!("../icons/highlightFields.svg")),
     ("highlightNoColor", include_bytes!("../icons/highlightNoColor.svg")),
-    ("homeFolder", include_bytes!("../icons/homeFolder.svg")),
     ("hyphenation", include_bytes!("../icons/hyphenation.svg")),
     ("icons", include_bytes!("../icons/icons.svg")),
     ("immersive", include_bytes!("../icons/immersive.svg")),
@@ -214,6 +213,10 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("wordcraft.pencil", include_bytes!("../icons/pencil.svg")),
     ("phonetic", include_bytes!("../icons/phonetic.svg")),
     ("picture", include_bytes!("../icons/picture.svg")),
+    ("pictureColor", include_bytes!("../icons/pictureColor.svg")),
+    ("pictureCorrections", include_bytes!("../icons/pictureCorrections.svg")),
+    ("pictureStyles", include_bytes!("../icons/pictureStyles.svg")),
+    ("pictureTransparency", include_bytes!("../icons/pictureTransparency.svg")),
     ("wordcraft.pilcrow", include_bytes!("../icons/pilcrow.svg")),
     ("wordcraft.pin", include_bytes!("../icons/pin.svg")),
     ("wordcraft.plus", include_bytes!("../icons/plus.svg")),
@@ -228,6 +231,20 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("properties", include_bytes!("../icons/properties.svg")),
     ("protect", include_bytes!("../icons/protect.svg")),
     ("quickParts", include_bytes!("../icons/quickParts.svg")),
+    ("railAbout", include_bytes!("../icons/railAbout.svg")),
+    ("railBack", include_bytes!("../icons/railBack.svg")),
+    ("railBackRtl", include_bytes!("../icons/railBackRtl.svg")),
+    ("railClose", include_bytes!("../icons/railClose.svg")),
+    ("railExport", include_bytes!("../icons/railExport.svg")),
+    ("railHome", include_bytes!("../icons/railHome.svg")),
+    ("railInfo", include_bytes!("../icons/railInfo.svg")),
+    ("railNew", include_bytes!("../icons/railNew.svg")),
+    ("railOpen", include_bytes!("../icons/railOpen.svg")),
+    ("railOptions", include_bytes!("../icons/railOptions.svg")),
+    ("railPrint", include_bytes!("../icons/railPrint.svg")),
+    ("railRecover", include_bytes!("../icons/railRecover.svg")),
+    ("railSave", include_bytes!("../icons/railSave.svg")),
+    ("railSaveAs", include_bytes!("../icons/railSaveAs.svg")),
     ("readAloud", include_bytes!("../icons/readAloud.svg")),
     ("readMode", include_bytes!("../icons/readMode.svg")),
     ("recipients", include_bytes!("../icons/recipients.svg")),
@@ -347,8 +364,10 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
 ];
 
 /// The app icon set. Every document is drawn with the pen width 1.25 of the 20-unit view box,
-/// which the framework scales to its own stroke. The Format Painter's yellow bar is a fill drawn
-/// under the icon, so its outline keeps its full stroke instead of the fixed layer covering it.
+/// which the framework scales to its own stroke, except `railBack` and `railBackRtl`: the Back
+/// arrow is drawn 1.6 times larger, so they use 0.8 to keep the same weight on screen. The Format
+/// Painter's yellow bar is a fill drawn under the icon, so its outline keeps its full stroke
+/// instead of the fixed layer covering it.
 pub static WORDCRAFT_ICONS: AppIcons = AppIcons::new("wordcraft", Some(1.25), WORDCRAFT_ICONS_TABLE).with_fills(&[(
     "painter",
     include_bytes!("../icons/painter-fill.svg"),

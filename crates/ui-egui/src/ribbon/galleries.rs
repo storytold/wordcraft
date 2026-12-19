@@ -20,7 +20,7 @@ use serde_json::json;
 use wordcraft_doc::props::CharProps;
 use wordcraft_doc::{Block, Document, Paragraph, Table, para_block};
 
-use super::common::{body_gallery, gallery_rows};
+use super::common::gallery_rows;
 use crate::WordApp;
 use crate::previews::{SnippetOptions, dim, picture_key, preview_revision, snippet_blocks, style_revision, style_snippet};
 
@@ -157,16 +157,16 @@ pub(crate) fn styles(ui: &mut Ui, app: &mut WordApp, current: Option<&str>) {
         let items = image_items("style", &entries, &makers, ppp, revision);
         // Each tile shows the sample's first letters at their size: a large thumbnail as wide as `STYLE_TILE_W` crops
         // them (68 by 48 points), so the sample is not scaled down, with the style's name under it.
-        body_gallery(ui, |ui| {
-            Gallery::new(tl!("Styles"), &items, Some(&current))
-                .tiles(6, 3)
-                .thumb(ThumbSize::Large)
-                .aspect(ThumbAspect::new(17, 12))
-                .caption(CaptionPlace::Below)
-                .framed()
-                .more(GalleryMore::Command(CommandRef::with_params("view.stylesPane", json!({"value": true}))))
-                .show(ui)
-        })
+        // The gallery takes the ribbon's own row height, so its column of three scroll buttons is as tall as the
+        // three small rows beside it and the gallery fills the body.
+        Gallery::new(tl!("Styles"), &items, Some(&current))
+            .tiles(6, 3)
+            .thumb(ThumbSize::Large)
+            .aspect(ThumbAspect::new(17, 12))
+            .caption(CaptionPlace::Below)
+            .framed()
+            .more(GalleryMore::Command(CommandRef::with_params("view.stylesPane", json!({"value": true}))))
+            .show(ui)
     };
     if let Some(id) = out.picked {
         let _ = app.run("para.style", json!({"style": id}));

@@ -71,7 +71,12 @@ pub fn cut_tracked(s: &mut Session) -> Result<bool, CmdError> {
 /// returns the revision for the pasted text (the destination). `None` = an ordinary insertion.
 pub fn take_paste(s: &mut Session, frag: &Fragment) -> Option<u32> {
     let m = s.pending_move.take()?;
-    if !s.doc.settings.track_moves || m.author != s.author || frag.plain_text() != m.text || !in_use(s, m.rev) {
+    if !s.doc.settings.track_moves
+        || m.author != s.author
+        || frag.is_foreign_radio_copy(s.document_id())
+        || frag.plain_text() != m.text
+        || !in_use(s, m.rev)
+    {
         return None;
     }
     let src = s.doc.revisions.get(m.rev as usize).filter(|r| r.kind == RevisionKind::Delete && r.move_name.is_none())?;
@@ -85,13 +90,15 @@ pub fn take_paste(s: &mut Session, frag: &Fragment) -> Option<u32> {
     Some((s.doc.revisions.len() - 1) as u32)
 }
 
-/// The move names of the insertions and deletions in `a..b` (and of the paragraph marks it
+/// The move names and revision IDs in `a..b` (and on the paragraph marks it
 /// covers; `caret_mark` = the mark of the paragraph at that path, for a caret before it).
-pub fn names_in(s: &Session, a: &Pos, b: &Pos, caret_mark: Option<&wordcraft_doc::Path>) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+pub fn selected_moves(s: &Session, a: &Pos, b: &Pos, caret_mark: Option<&wordcraft_doc::Path>) -> (BTreeSet<String>, BTreeSet<u32>) {
+    let mut names = BTreeSet::new();
+    let mut revisions = BTreeSet::new();
     let mut add = |r: Option<u32>| {
-        if let Some(n) = s.doc.move_name(r) {
-            out.insert(n.to_string());
+        if let (Some(id), Some(n)) = (r, s.doc.move_name(r)) {
+            names.insert(n.to_string());
+            revisions.insert(id);
         }
     };
     for path in s.doc.paths_between(a, b) {
@@ -109,7 +116,7 @@ pub fn names_in(s: &Session, a: &Pos, b: &Pos, caret_mark: Option<&wordcraft_doc
             add(p.mark.del);
         }
     }
-    out
+    (names, revisions)
 }
 
 /// Accept or reject every end of the moves named `names`: accepting removes the source and
@@ -267,6 +274,22 @@ mod tests {
         s.run("review.accept", &json!({})).unwrap();
         assert_eq!(texts(&s), ["Second one.", "First one.", "Third one."]);
         assert!(kinds(&mut s).is_empty());
+    }
+
+    #[test]
+    fn accepting_a_moved_insertion_keeps_only_the_destination() {
+        for block in [0, 2] {
+            let mut s = moved();
+            let id = u32::try_from(s.doc.revisions.len()).unwrap();
+            s.doc.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Insert, "Bea", ""));
+            let source = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(2)).unwrap();
+            source.format(0, source.len(), &|c| c.ins = Some(id)).unwrap();
+            source.mark.ins = Some(id);
+            s.run("select.range", &json!({"anchor": {"block": block, "off": 0}, "focus": {"block": block + 1, "off": 0}})).unwrap();
+            s.run("review.accept", &json!({})).unwrap();
+            assert_eq!(texts(&s), ["Second one.", "First one.", "Third one."]);
+            assert!(kinds(&mut s).is_empty());
+        }
     }
 
     #[test]

@@ -261,7 +261,7 @@ References|Citations|Style|references.citationStyle
 References|Citations|Bibliography|references.bibliography
 References|Captions|Insert Caption|references.caption
 References|Captions|Insert Table of Figures|references.tableOfFigures
-References|Captions|Update Table of Figures|references.updateFigures
+References|Captions|Update Generated Lists|references.updateFigures
 References|Captions|Cross-reference|insert.crossReference
 References|Index|Mark Entry|references.markEntry
 References|Index|Insert Index|references.index

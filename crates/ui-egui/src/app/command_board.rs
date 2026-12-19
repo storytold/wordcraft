@@ -478,11 +478,11 @@ impl WordApp {
         let eff = fired_mods.effective(platform);
         let mod_shift = eff.cmd && eff.shift && !eff.alt && !eff.ctrl;
         let default = Binding::parse("Mod+Shift+V").ok().map(|binding| binding.trigger.chord);
-        let chord = std::mem::take(&mut self.canvas.mod_shift_v_pressed)
-            && mod_shift
+        let chord = mod_shift
             && craft::ui::runtime::commands::bindings(ctx, &CommandRef::new("edit.pasteFormat"))
                 .iter()
-                .any(|binding| Some(binding.trigger.chord.effective(platform)) == default);
+                .any(|binding| Some(binding.trigger.chord.effective(platform)) == default)
+            && std::mem::take(&mut self.canvas.mod_shift_v_pressed);
         if formatting && chord && self.canvas.paste_event_follows_chord && !std::mem::take(&mut self.canvas.paste_event_consumed_same_frame) {
             self.canvas.ignore_next_paste = true;
             self.canvas.paste_wait_since = Some(ctx.input(|i| i.time));
@@ -499,6 +499,18 @@ mod tests {
     use wordcraft_engine::Session;
 
     use super::{WordApp, json};
+
+    #[test]
+    fn linked_tabs_follow_the_builtin_registry() {
+        use craft::ui::runtime::commands::CommandSet as _;
+        let registry = wordcraft_engine::cmd::registry();
+        for command in super::LINKED_EDIT {
+            let id = command.id();
+            assert!(registry.get(id).is_some(), "missing linked command {id}");
+            assert_eq!(super::linked_command_tab(id), super::linked_command_tab_in(id, &registry), "{id}");
+        }
+        assert_eq!(super::linked_command_tab("format.bold"), None);
+    }
 
     /// A size-field gesture is live through `apply_edits`; a fired Undo takes the gesture back first
     /// (`GestureHost::before_undo`), then undoes the step from before it. The gesture's later

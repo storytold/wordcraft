@@ -146,9 +146,13 @@ impl CompareForm {
         let mut v = json!({
             "path": revised,
             "author": self.author.trim(),
-            "level": if self.character_level { "character" } else { "word" },
             "showIn": self.show_in,
         });
+        // Word level is the engine's default, so it is left out: an explicit "word" also turns
+        // off the character diff of mostly-CJK paragraphs.
+        if self.character_level {
+            v["level"] = json!("character");
+        }
         if !self.original_current {
             v["original"] = json!(self.original.trim());
         }
@@ -815,6 +819,14 @@ mod tests {
         // The next column starts after the widest of them.
         let (left, right) = (h.get_by_label("Character level").rect(), h.get_by_label("Show changes in:").rect());
         assert!(right.left() >= left.right(), "the columns overlap: {left:?} {right:?}");
+    }
+
+    #[test]
+    fn compare_word_level_leaves_the_level_to_the_engine() {
+        let mut form = CompareForm { revised: "revised.docx".into(), ..CompareForm::default() };
+        assert_eq!(form.params().unwrap().get("level"), None);
+        form.character_level = true;
+        assert_eq!(form.params().unwrap()["level"], "character");
     }
 
     #[test]

@@ -120,35 +120,42 @@ pub struct FieldCode {
 
 /// A field instruction's words, each with whether it was quoted (see [`FieldCode`]).
 pub fn field_words(instr: &str) -> Vec<(String, bool)> {
-    let mut words: Vec<(String, bool)> = Vec::new();
-    let mut chars = instr.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        if c.is_whitespace() {
-            chars.next();
-        } else if c == '"' {
-            chars.next();
-            let mut w = String::new();
-            while let Some(c) = chars.next() {
+    field_words_with_offsets(instr).map(|word| (word.text, word.quoted)).collect()
+}
+
+pub(super) struct FieldWord {
+    pub(super) text: String,
+    pub(super) quoted: bool,
+    /// Byte offset of the word in the instruction, including the opening quote, if any.
+    pub(super) start: usize,
+}
+
+pub(super) fn field_words_with_offsets(instr: &str) -> impl Iterator<Item = FieldWord> + '_ {
+    let mut chars = instr.char_indices().peekable();
+    std::iter::from_fn(move || {
+        let (start, first) = chars.find(|(_, c)| !c.is_whitespace())?;
+        let quoted = first == '"';
+        let mut text = String::new();
+        if quoted {
+            while let Some((_, c)) = chars.next() {
                 match c {
                     '"' => break,
-                    '\\' if chars.peek().is_some() => w.extend(chars.next()),
-                    c => w.push(c),
+                    '\\' if chars.peek().is_some() => text.extend(chars.next().map(|(_, c)| c)),
+                    c => text.push(c),
                 }
             }
-            words.push((w, true));
         } else {
-            let mut w = String::new();
-            while let Some(&c) = chars.peek() {
-                if c.is_whitespace() || (c == '"' && !w.is_empty()) {
+            text.push(first);
+            while let Some(&(_, c)) = chars.peek() {
+                if c.is_whitespace() || c == '"' {
                     break;
                 }
-                w.push(c);
+                text.push(c);
                 chars.next();
             }
-            words.push((w, false));
         }
-    }
-    words
+        Some(FieldWord { text, quoted, start })
+    })
 }
 
 /// `s` as quoted field-code text, which [`field_words`] reads back as it was.

@@ -144,6 +144,27 @@ impl Paragraph {
     pub fn deleted_ranges(&self) -> Vec<std::ops::Range<usize>> {
         self.run_ranges().filter(|(_, c)| c.del.is_some()).map(|(r, _)| r).collect()
     }
+    /// The objects not in a tracked deletion: the ones left with every change accepted.
+    pub fn live_objects(&self) -> Vec<&InlineObject> {
+        let dead = self.deleted_ranges();
+        if dead.is_empty() {
+            return self.objects.iter().collect();
+        }
+        let mut k = 0;
+        let mut out = Vec::new();
+        for (i, c) in self.text.char_indices() {
+            if c != OBJ {
+                continue;
+            }
+            if let Some(o) = self.objects.get(k)
+                && !dead.iter().any(|r| r.contains(&i))
+            {
+                out.push(o);
+            }
+            k += 1;
+        }
+        out
+    }
     /// [`Self::plain_text`] without the text in the byte ranges `dropped` (in any order, overlapping
     /// or not).
     pub fn text_without(&self, dropped: &[std::ops::Range<usize>]) -> String {
@@ -553,6 +574,44 @@ impl Paragraph {
         self.objects.extend(objects);
         if section.is_some() {
             self.section = section;
+        }
+        self.normalize();
+        self.touch();
+    }
+
+    /// Append `text` with pre-segmented `(byte_len, CharProps)` runs, normalizing once.
+    ///
+    /// Drops any `U+FFFC` object markers just like [`Self::insert_text`].
+    pub fn append_text_runs<I>(&mut self, text: &str, runs: I)
+    where
+        I: IntoIterator<Item = (usize, CharProps)>,
+    {
+        if text.is_empty() {
+            return;
+        }
+        if !text.contains(OBJ) {
+            self.text.push_str(text);
+            for (len, props) in runs {
+                if len > 0 {
+                    self.runs.push(Run { len, props });
+                }
+            }
+            self.normalize();
+            self.touch();
+            return;
+        }
+        let mut off = 0usize;
+        for (len, props) in runs {
+            let end = off.saturating_add(len).min(text.len());
+            if let Some(slice) = text.get(off..end) {
+                let clean: std::borrow::Cow<str> =
+                    if slice.contains(OBJ) { slice.chars().filter(|c| *c != OBJ).collect::<String>().into() } else { slice.into() };
+                if !clean.is_empty() {
+                    self.text.push_str(&clean);
+                    self.runs.push(Run { len: clean.len(), props });
+                }
+            }
+            off = end;
         }
         self.normalize();
         self.touch();

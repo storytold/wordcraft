@@ -38,7 +38,7 @@ pub(crate) fn figure_alt(alt: &str, kind: Option<GraphicKind>) -> &str {
 pub(crate) struct TagEntry {
     pub(crate) kind: TagKind,
     pub(crate) children: Vec<Node>,
-    /// Paragraph `(story, path)` this entry belongs to, used to nest table cell entries under `Table`/`TR`/`TH` or `TD`.
+    /// Paragraph this entry belongs to, for grouping text boxes and nesting table cells.
     pub(crate) source: Option<(StoryRef, DocPath)>,
     /// Where it is first read: the page (in the order pages are drawn) and the place there of
     /// the item it came from (`Page::reading`). The tree is in this order, not the drawing order.
@@ -59,6 +59,7 @@ pub(crate) enum Role<'a> {
 enum StructNode {
     Leaf(TagGroup),
     Table(TableNode),
+    TextBox { part: u32, page: usize, children: Vec<StructNode> },
 }
 
 struct TableNode {
@@ -79,16 +80,35 @@ struct CellNode {
     children: Vec<StructNode>,
 }
 
-/// Build the PDF structure tree, nesting table cell entries under `Table` -> `TR` -> `TH` / `TD`.
+/// Build the structure tree in reading order. A text box has its own section at its anchor.
+/// Within it, paragraphs, figures and tables keep the same structure as in the body.
 pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
     let mut roots = Vec::new();
     for e in tags {
         let group = (!e.children.is_empty()).then(|| TagGroup::with_children(e.kind, e.children));
-        match (e.source, group) {
-            // A blank cell still gets its TD/TH, so the row keeps every column's position.
-            (Some((story, path)), group) if path.0.len() >= 4 => insert_into_nodes(&mut roots, story, &path, e.at.0, group),
-            (_, Some(group)) => roots.push(StructNode::Leaf(group)),
-            _ => {}
+        // Skip empty paragraphs before opening a section. A blank cell still needs its TD/TH.
+        if group.is_none() && e.source.as_ref().is_none_or(|(_, path)| path.0.len() < 4) {
+            continue;
+        }
+        let nodes = if let Some((StoryRef::Part(id), _)) = &e.source
+            && doc.parts.get(id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox)
+        {
+            // Only join consecutive entries on the same output page. A repeated page gets
+            // its own section even when the box is the only content on it.
+            if !matches!(roots.last(), Some(StructNode::TextBox { part, page, .. }) if part == id && *page == e.at.0) {
+                roots.push(StructNode::TextBox { part: *id, page: e.at.0, children: Vec::new() });
+            }
+            let Some(StructNode::TextBox { children, .. }) = roots.last_mut() else { continue };
+            children
+        } else {
+            &mut roots
+        };
+        if let Some((story, path)) = e.source
+            && path.0.len() >= 4
+        {
+            insert_into_nodes(nodes, story, &path, e.at.0, group);
+        } else if let Some(group) = group {
+            nodes.push(StructNode::Leaf(group));
         }
     }
     // Where each later part of a table split across pages starts, in reading order: a part's row
@@ -118,7 +138,14 @@ struct Parts {
 /// `copy`: inside a repeated header row, drawn whole again on a later page, so not a part.
 fn part_starts(doc: &Document, nodes: &[StructNode], copy: bool, parts: &mut Parts) {
     for node in nodes {
-        let StructNode::Table(t) = node else { continue };
+        let t = match node {
+            StructNode::Leaf(_) => continue,
+            StructNode::TextBox { children, .. } => {
+                part_starts(doc, children, copy, parts);
+                continue;
+            }
+            StructNode::Table(t) => t,
+        };
         let key = (t.story, t.path.clone());
         let later = !parts.seen.insert(key.clone());
         // A part starts at its first body row: header rows repeat at the top of each page.
@@ -193,6 +220,10 @@ fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &Do
 fn into_tag_group(doc: &Document, node: StructNode, copy: bool, parts: &mut Parts) -> TagGroup {
     match node {
         StructNode::Leaf(g) => g,
+        StructNode::TextBox { children, .. } => {
+            let children = children.into_iter().map(|n| Node::Group(into_tag_group(doc, n, copy, parts))).collect();
+            TagGroup::with_children(Tag::Section, children)
+        }
         StructNode::Table(t) => {
             let doc_table = doc.table(t.story, &t.path);
             // Only the unbroken run of header rows at the top of the table are headers, as layout

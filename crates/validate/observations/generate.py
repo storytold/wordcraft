@@ -322,6 +322,8 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
         ('package.rs', 'classified_xml_parts', 'alt_chunk_targets'),
         ('package.rs', 'classified_xml_parts', 'office_document_targets'),
         ('package.rs', 'is_xml_part', 'pkg.xml_parts'),
+        ('package.rs', 'could_be', 'values'),
+        ('package.rs', 'established', 'values'),
         ('ownership.rs', 'with_budget', 'roots'),
         ('ownership.rs', 'parts', 'owners'),
         # Traversal state of the TIFF directory graph, not an observed definition set.
