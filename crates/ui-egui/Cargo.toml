@@ -60,6 +60,7 @@ js-sys = "0.3"
 
 [dev-dependencies]
 cfb = { workspace = true }
+wordcraft-doc = { workspace = true, features = ["test-support"] }
 # Producer tests simulate a globally exhausted IME revision allocator through the engine's
 # explicit test-support feature; production builds of this crate never enable it.
 wordcraft-engine = { workspace = true, features = ["test-support"] }
@@ -73,6 +74,8 @@ eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "
 craft-zip = { workspace = true }
 # The window tests' frame driver for child viewports; it is not part of the `craft` facade.
 craft-ui-test-kit = { workspace = true }
+# Shared test-skip helper under `CRAFT_FONTS_REQUIRED`.
+craft-testkit = { workspace = true }
 # The interface tests' fixture and access tree (`craft::ui::testing`).
 craft = { workspace = true, features = ["ui-testing"] }
 
