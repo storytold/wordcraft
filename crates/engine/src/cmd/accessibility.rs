@@ -18,8 +18,8 @@ use wordcraft_doc::table::Table;
 use wordcraft_doc::{Block, CharProps, Document, Paragraph, PartKind, Path, Pos, StoryRef};
 use wordcraft_fonts::FontDb;
 use wordcraft_layout::para::{
-    ObjectEnv, ObjectText, SymbolRun, bidi_levels, context_digit_dirs, draws_check_box, draws_something, drop_cap_format, is_mark, isolate_levels,
-    left_out, object_texts, shaping_pieces,
+    ClKind, ObjectEnv, ObjectText, SymbolRun, bidi_levels, context_digit_dirs, draws_check_box, draws_something, drop_cap_format, is_mark,
+    isolate_levels, left_out, object_texts, shaping_pieces,
 };
 use wordcraft_layout::{CellStyle, FieldCtx, HideDeleted, LayoutOptions, NumeralMode, Page, Placed};
 
@@ -77,8 +77,14 @@ impl Default for Shown {
 impl Shown {
     /// Which tracked deletions in `story` layout leaves out ([`LayoutOptions::hides_deleted`]).
     fn hides_deleted(&self, story: StoryRef) -> HideDeleted {
+        self.revision_options().hides_deleted(story)
+    }
+
+    /// The layout options that say which tracked deletions are left out, as the checker reads
+    /// them: what the pages it reads are laid out with too ([`crate::Session::checker_pages`]).
+    pub(crate) fn revision_options(&self) -> LayoutOptions {
         let Shown { hide_deleted, hide_marked, deletions_in_balloons, .. } = *self;
-        LayoutOptions { hide_deleted, hide_marked, deletions_in_balloons, ..LayoutOptions::default() }.hides_deleted(story)
+        LayoutOptions { hide_deleted, hide_marked, deletions_in_balloons, ..LayoutOptions::default() }
     }
 }
 
@@ -152,7 +158,9 @@ type DrawnTexts = HashMap<(StoryRef, Path, usize), Vec<String>>;
 
 /// The texts layout draws in `pages` for the objects that show text (field results, note marks,
 /// `ParaLayout::shown`), on the pages' bodies, headers and footers, the text boxes on them
-/// included: for a field, what it shows on each page it is drawn on.
+/// included: for a field, what it shows on each page it is drawn on. An object layout draws no
+/// text for (an empty field result, `Builder::shape_atomic`'s marker) is drawn empty there: its
+/// text is recorded as empty, not left out, so the checker doesn't judge its saved result.
 fn drawn_field_texts(pages: &[Page]) -> DrawnTexts {
     let mut out = DrawnTexts::new();
     for page in pages {
@@ -171,11 +179,15 @@ fn collect_drawn_texts(items: &[Placed], out: &mut DrawnTexts) {
                 let mut texts: Vec<(usize, String)> = Vec::new();
                 for line in para.lines.get(*l0..*l1).into_iter().flatten() {
                     for k in line.c0..line.c1 {
-                        let (Some(cluster), Ok(i)) = (para.clusters.get(k), para.shown.binary_search_by_key(&k, |s| s.0)) else { continue };
-                        let Some((_, text, _)) = para.shown.get(i) else { continue };
+                        let Some(cluster) = para.clusters.get(k) else { continue };
+                        let text = match para.shown.binary_search_by_key(&k, |s| s.0) {
+                            Ok(i) => para.shown.get(i).map_or("", |s| s.1.as_str()),
+                            Err(_) if cluster.kind == ClKind::Marker => "",
+                            Err(_) => continue,
+                        };
                         match texts.last_mut() {
                             Some((off, drawn)) if *off == cluster.start => drawn.push_str(text),
-                            _ => texts.push((cluster.start, text.clone())),
+                            _ => texts.push((cluster.start, text.to_owned())),
                         }
                     }
                 }
@@ -1674,6 +1686,21 @@ mod tests {
     /// pages are still cached for the next check.
     #[test]
     fn accessibility_pages_leave_the_views_layout_cached() {
+        let mut s = Session::new(page_field_document());
+        s.view.mode = wordcraft_layout::ViewMode::Web;
+        let shown = s.accessibility_shown();
+        let view = s.layout();
+        let pages = s.checker_pages(&shown);
+        assert!(std::sync::Arc::ptr_eq(&view, &s.layout()), "the view's layout stays cached");
+        assert!(std::sync::Arc::ptr_eq(&pages, &s.checker_pages(&shown)), "so do the checker's pages");
+        assert!(!std::sync::Arc::ptr_eq(&view, &pages));
+        s.view.mode = wordcraft_layout::ViewMode::Print;
+        let shown = s.accessibility_shown();
+        assert!(std::sync::Arc::ptr_eq(&s.layout(), &s.checker_pages(&shown)), "Print Layout: the layout shown");
+    }
+
+    /// A document with a PAGE field in the body, so the checker reads the pages.
+    fn page_field_document() -> Document {
         let mut d = Document::from_text("Intro");
         d.core.title = "T".into();
         let field = wordcraft_doc::para::InlineObject::Field {
@@ -1687,15 +1714,102 @@ mod tests {
         let mut p = Paragraph::new();
         p.insert_object(0, field, &CharProps::default()).unwrap();
         d.body.push(para_block(p));
+        d
+    }
+
+    /// The checker's pages are dropped whenever the view's layout is ([`Session::relayout`]: the
+    /// file renamed, fonts changed), and laid out again for other fonts: in Web Layout, a grey
+    /// 20 pt Small Caps FILENAME field shows "report.docx" in 16 pt small capitals, reported;
+    /// renamed "REPORT.DOCX", with no edit, it is all capitals, large text, as the pages show it.
+    #[test]
+    fn accessibility_pages_are_laid_out_again_with_the_views_layout() {
+        use wordcraft_doc::para::InlineObject;
+        let mut d = page_field_document();
+        let run = grey(CharProps { size: Some(20.0), small_caps: Some(true), ..Default::default() });
+        let field =
+            InlineObject::Field { instr: "FILENAME".into(), result: String::new(), locked: false, dirty: false, code: false, form: String::new() };
+        let mut p = Paragraph::with_text("", run.clone());
+        p.insert_object(0, field, &run).unwrap();
+        d.body.push(para_block(p));
         let mut s = Session::new(d);
         s.view.mode = wordcraft_layout::ViewMode::Web;
-        let view = s.layout();
-        let pages = s.checker_pages();
-        assert!(std::sync::Arc::ptr_eq(&view, &s.layout()), "the view's layout stays cached");
-        assert!(std::sync::Arc::ptr_eq(&pages, &s.checker_pages()), "so do the checker's pages");
-        assert!(!std::sync::Arc::ptr_eq(&view, &pages));
-        s.view.mode = wordcraft_layout::ViewMode::Print;
-        assert!(std::sync::Arc::ptr_eq(&s.layout(), &s.checker_pages()), "Print Layout: the layout shown");
+        s.file_name = Some("report.docx".into());
+        let contrast = |s: &mut Session| s.accessibility_findings().iter().filter(|i| i["rule"] == "contrast").count();
+        assert_eq!(contrast(&mut s), 1, "report.docx");
+        let rev = s.rev();
+        s.run("file.rename", &json!({"name": "REPORT.DOCX"})).unwrap();
+        assert_eq!(s.rev(), rev, "a rename is no edit");
+        assert_eq!(contrast(&mut s), 0, "REPORT.DOCX");
+        // The pages are kept until the view's layout is dropped, or the fonts change.
+        let shown = s.accessibility_shown();
+        let pages = s.checker_pages(&shown);
+        assert!(std::sync::Arc::ptr_eq(&pages, &s.checker_pages(&shown)));
+        s.relayout();
+        let again = s.checker_pages(&shown);
+        assert!(!std::sync::Arc::ptr_eq(&pages, &again), "relayout drops them");
+        // System fallback is on in this process already: turning it on again moves the generation.
+        wordcraft_fonts::FontDb::global().set_system_fallback(true);
+        assert!(!std::sync::Arc::ptr_eq(&again, &s.checker_pages(&shown)), "other fonts lay them out again");
+    }
+
+    /// The pages the checker reads page numbers and counts from leave out the tracked deletions
+    /// the rest of the report leaves out, and only those: with revisions in balloons, Print
+    /// Layout takes a long deletion out of the text, but Web Layout shows it inline, and the
+    /// checker judges it there, so NUMPAGES counts the pages the deletion fills.
+    #[test]
+    fn accessibility_pages_keep_the_deletions_the_report_reads() {
+        use wordcraft_doc::para::InlineObject;
+        let mut d = Document::from_text(&format!("{}\nEnd", "Deleted words fill the page. ".repeat(250)));
+        d.core.title = "T".into();
+        let field =
+            InlineObject::Field { instr: "NUMPAGES".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
+        d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().insert_object(3, field, &CharProps::default()).unwrap();
+        let mut s = Session::new(d);
+        s.author = "Ana".into();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        let len = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().text.len();
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": len}})).unwrap();
+        s.run("text.delete", &json!({})).unwrap();
+        s.run("review.trackingOptions", &json!({"balloons": "revisions"})).unwrap();
+        let numpages = |l: &wordcraft_layout::DocLayout| super::drawn_field_texts(&l.pages).get(&(StoryRef::Body, Path::top(1), 3)).cloned();
+        assert!(s.revisions_in_balloons());
+        assert_eq!(numpages(&s.layout()), Some(vec!["1".to_owned()]), "Print Layout: the deletion is in a balloon");
+        s.view.mode = wordcraft_layout::ViewMode::Web;
+        let shown = s.accessibility_shown();
+        assert!(!shown.deletions_in_balloons, "Web Layout shows deletions inline");
+        let pages = s.checker_pages(&shown);
+        assert!(pages.pages.len() > 1, "the deletion fills a page");
+        assert_eq!(numpages(&pages), Some(vec![pages.pages.len().to_string()]), "counted with the deletion in the text");
+    }
+
+    /// A field layout draws empty on the pages draws nothing to read, whatever its saved result:
+    /// a header STYLEREF under an empty Heading 1 shows nothing, so its saved "old", 16 pt small
+    /// capitals in grey 20 pt Small Caps, isn't judged.
+    #[test]
+    fn contrast_skips_a_field_layout_draws_empty() {
+        use wordcraft_doc::para::InlineObject;
+        let mut d = Document::from_text("");
+        d.core.title = "T".into();
+        d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+        let run = grey(CharProps { size: Some(20.0), small_caps: Some(true), ..Default::default() });
+        let field = InlineObject::Field {
+            instr: "STYLEREF \"Heading 1\"".into(),
+            result: "old".into(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        let mut p = Paragraph::with_text("", run.clone());
+        p.insert_object(0, field, &run).unwrap();
+        let header = d.add_part(PartKind::Header, vec![para_block(p)]);
+        d.last_section.headers.default = Some(header);
+        let mut s = Session::new(d);
+        let shown = s.accessibility_shown();
+        let pages = s.checker_pages(&shown);
+        let drawn = super::drawn_field_texts(&pages.pages);
+        assert_eq!(drawn.get(&(StoryRef::Part(header), Path::top(0), 0)), Some(&vec![String::new()]), "drawn empty: {drawn:?}");
+        assert!(!s.accessibility_findings().iter().any(|i| i["rule"] == "contrast"));
     }
 
     /// A text box in a header is drawn on each page with the header, and its fields show what

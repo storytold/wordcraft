@@ -10,40 +10,55 @@ impl Session {
     /// The current layout (recomputed when the document or view changed).
     pub fn layout(&mut self) -> Arc<DocLayout> {
         let typing = self.typing_word();
-        self.layout_with(typing)
+        let revisions = self.revision_layout_options();
+        self.layout_with(typing, revisions)
     }
 
     /// [`Session::layout`] as Print Layout lays the document out, whatever view is showing: where
     /// page numbers stored in the document come from (#9871), since Web Layout, Draft and Outline
     /// have one continuous page. The view's own layout stays cached beside it.
     pub(crate) fn page_layout(&mut self) -> Arc<DocLayout> {
+        self.print_layout_with(None)
+    }
+
+    /// [`Session::page_layout`], with the tracked deletions `revisions` says left out of the text
+    /// ([`LayoutOptions::hides_deleted`]); `None`: as Print Layout leaves them out.
+    fn print_layout_with(&mut self, revisions: Option<LayoutOptions>) -> Arc<DocLayout> {
         let (mode, read_mode) = (self.view.mode, self.view.read_mode);
         (self.view.mode, self.view.read_mode) = (ViewMode::Print, false);
-        let l = self.layout();
+        let typing = self.typing_word();
+        let revisions = revisions.unwrap_or_else(|| self.revision_layout_options());
+        let l = self.layout_with(typing, revisions);
         (self.view.mode, self.view.read_mode) = (mode, read_mode);
         l
     }
 
     /// The document laid out in pages as Print Layout lays it out, for the Accessibility checker
-    /// ([`Session::accessibility_check`]): in Print Layout, the layout shown, already laid out
-    /// for this revision. In another view, a Print Layout laid out with a paragraph cache and
-    /// layout slots of its own ([`Session::page_layout`] on them), kept for the next check: the
-    /// view's own cached paragraphs, at other widths, aren't evicted by it, and an edit lays out
-    /// again only what changed in both.
-    pub(crate) fn checker_pages(&mut self) -> Arc<DocLayout> {
+    /// ([`Session::accessibility_check`]), with the tracked deletions `shown` leaves out, and only
+    /// those, left out of the text ([`crate::cmd::accessibility::Shown::revision_options`]): the
+    /// pages a field's page number or count is read from have the text the rest of the report is
+    /// judged in, even where Print Layout would move deletions to balloons. In Print Layout, the
+    /// layout shown, already laid out for this revision. In another view, laid out with a
+    /// paragraph cache and layout slots of its own, kept for the next check: the view's own
+    /// cached paragraphs, at other widths, aren't evicted by it, and an edit lays out again only
+    /// what changed in both. They are for this document and these fonts only, and
+    /// [`Session::relayout`] drops them with the view's.
+    pub(crate) fn checker_pages(&mut self, shown: &crate::cmd::accessibility::Shown) -> Arc<DocLayout> {
+        let revisions = shown.revision_options();
         if self.view.mode == ViewMode::Print && !self.view.read_mode {
-            return self.layout();
+            let typing = self.typing_word();
+            return self.layout_with(typing, revisions);
         }
-        let id = self.document_id;
+        let stamp = (self.document_id, wordcraft_fonts::FontDb::global().generation());
         let (cache, slots) = match self.checker_layout.take() {
-            Some((doc, cache, slots)) if doc == id => (cache, slots),
+            Some((made_for, cache, slots)) if made_for == stamp => (cache, slots),
             _ => (LayoutCache::new(), Default::default()),
         };
         let view_cache = std::mem::replace(&mut self.cache, cache);
         let view_slots = std::mem::replace(&mut self.layout, slots);
-        let pages = self.page_layout();
+        let pages = self.print_layout_with(Some(revisions));
         let own = (std::mem::replace(&mut self.cache, view_cache), std::mem::replace(&mut self.layout, view_slots));
-        self.checker_layout = Some((id, own.0, own.1));
+        self.checker_layout = Some((stamp, own.0, own.1));
         pages
     }
 
@@ -84,13 +99,13 @@ impl Session {
         self.view.marks || self.prefs.marks.hidden
     }
 
-    /// [`Session::layout`] with `typing` as the word being typed.
-    fn layout_with(&mut self, typing: Option<wordcraft_layout::TypingWord>) -> Arc<DocLayout> {
+    /// [`Session::layout`] with `typing` as the word being typed, and the tracked deletions
+    /// `revisions` says left out ([`Session::revision_layout_options`] for the view's).
+    fn layout_with(&mut self, typing: Option<wordcraft_layout::TypingWord>, revisions: LayoutOptions) -> Arc<DocLayout> {
         let LayoutOptions { view: mode, web_width: width, read_height: height, .. } = self.view_layout_options();
         let spacing = if self.view.read_mode { self.view.read_line_spacing.map(f32::to_bits) } else { None };
         // Deletions in balloons depend on the view (the Comments pane, Read Mode, side by side), so
         // a view change that moves them in or out of the text lays it out again.
-        let revisions = self.revision_layout_options();
         let deleted = (revisions.hide_deleted, revisions.hide_marked, revisions.deletions_in_balloons);
         let outline = (mode == ViewMode::Outline).then(|| self.view.outline.view());
         let shown = (self.shows_hidden(), self.view.field_codes);
@@ -223,7 +238,8 @@ impl Session {
                 let p = copy.doc.para_at(&at)?;
                 (t.end <= p.len()).then_some(wordcraft_layout::TypingWord { rev: p.rev, ..t })
             });
-            copy.layout_with(typing)
+            let revisions = copy.revision_layout_options();
+            copy.layout_with(typing, revisions)
         });
         std::mem::swap(&mut copy.cache, &mut self.cache);
         layout.map(|l| (copy.doc, copy.sel, l))
@@ -312,10 +328,13 @@ impl Session {
         if room.is_finite() && room >= 1.0 { room } else { first }
     }
 
-    /// Invalidate the cached layout (fonts changed etc.).
+    /// Invalidate the cached layout (fonts changed, the file renamed etc.): the view's and the
+    /// pages the Accessibility checker reads ([`Session::checker_pages`]), paragraphs included,
+    /// so nothing laid out before is read again.
     pub fn relayout(&mut self) {
         self.layout = Default::default();
         self.cache.clear();
+        self.checker_layout = None;
     }
 
     /// Set the language new documents are written in ([`Session::editing_lang`]; `None` or a
