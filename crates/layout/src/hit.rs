@@ -345,6 +345,51 @@ pub fn page_lines(page: &Page, story: StoryRef) -> Vec<LineHit<'_>> {
     v
 }
 
+/// The part of a column still to search and the line across its boundary, if any.
+struct ColumnRun<'a, 'p> {
+    local: &'a [LineHit<'p>],
+    edge: Option<&'a LineHit<'p>>,
+    origin: f32,
+}
+
+fn has_columns(page: &Page) -> bool {
+    page.sect_frames.iter().any(|(_, s)| s.columns.count > 1)
+}
+
+/// Body paragraphs are placed in reading order, including right-to-left columns. At
+/// the edge the next line can be above the caret, or level with it after an explicit
+/// column break (#11183). Cell and frame origins do not mark text columns.
+fn column_run<'a, 'p>(page: &Page, lines: &'a [LineHit<'p>], path: &Path, li: usize, dir: i32) -> Option<ColumnRun<'a, 'p>> {
+    let here = lines.iter().position(|l| l.path == path && l.li == li)?;
+    let (before, after) = lines.split_at_checked(here)?;
+    let current = after.first().filter(|l| l.para.rp.frame.is_none())?;
+    let origin = column_x(page, current);
+    let other = |l: &LineHit<'_>| l.path.depth() == 0 && l.para.rp.frame.is_none() && (column_x(page, l) - origin).abs() > 0.01;
+    let (local, edge) = if dir < 0 {
+        let start = before.iter().rposition(other).map_or(0, |i| i + 1);
+        let (previous, local) = before.split_at_checked(start)?;
+        (local, previous.last())
+    } else {
+        let end = after.iter().position(other).unwrap_or(after.len());
+        let (local, next) = after.split_at_checked(end)?;
+        (local, next.first())
+    };
+    Some(ColumnRun { local, edge, origin })
+}
+
+/// The column origin before the paragraph's own mirrored indents shifted its placement.
+/// Only used for upright body text on pages with newspaper columns (never reflowed).
+fn column_x(page: &Page, line: &LineHit<'_>) -> f32 {
+    line.x - crate::flow::mirror_shift(&line.para.rp, page.number, false)
+}
+
+/// Keep the desired distance into the column, even across a line too short to reach it.
+fn at_column_x(page: &Page, line: &LineHit<'_>, distance: f32) -> (Pos, f32) {
+    let gx = column_x(page, line) + distance;
+    let off = line.para.off_at_x(line.li, gx - line.x);
+    (Pos { story: line.story, path: line.path.clone(), off }, gx)
+}
+
 /// Whether line `l` is above (`dir < 0`) or below the caret `c`: past the caret's middle, and
 /// not the caret's own line.
 fn beyond(l: &LineHit, c: &Caret, dir: i32) -> bool {
@@ -751,6 +796,10 @@ impl DocLayout {
     }
 
     pub fn caret_on(&self, pos: &Pos, page_hint: usize) -> Option<Caret> {
+        self.caret_line_on(pos, page_hint).map(|(caret, _)| caret)
+    }
+
+    fn caret_line_on(&self, pos: &Pos, page_hint: usize) -> Option<(Caret, usize)> {
         for (pi, it) in self.pieces(pos.story, &pos.path, page_hint) {
             let Placed::Lines { para, l0, l1, x, y, turn, .. } = it else { continue };
             let li = para.line_of(pos.off);
@@ -768,7 +817,7 @@ impl DocLayout {
             let base = top + (l.baseline - l.top);
             let ctop = (base - asc).max(top);
             let r = crate::turn_rect(*turn, *x, *y, Rect::new(cx, ctop, 0.0, (base + desc - ctop).max(4.0)));
-            return Some(Caret { page: pi, x: r.x, top: r.y, height: r.h, width: r.w });
+            return Some((Caret { page: pi, x: r.x, top: r.y, height: r.h, width: r.w }, li));
         }
         None
     }
@@ -857,13 +906,17 @@ impl DocLayout {
         Some((Pos { story: pos.story, path: (*path).clone(), off }, gx))
     }
 
-    /// The position one line up (`dir < 0`) or down from `pos`, keeping `goal_x` (page x).
+    /// The position one line up (`dir < 0`) or down from `pos`, keeping `goal_x` (page x,
+    /// translated to the new column when text flows across a column boundary).
     pub fn vertical(&self, pos: &Pos, goal_x: Option<f32>, dir: i32, page_hint: usize) -> Option<(Pos, f32)> {
-        let c = self.caret_on(pos, page_hint)?;
+        let (c, li) = self.caret_line_on(pos, page_hint)?;
         let gx = goal_x.unwrap_or(c.x);
         let page = self.pages.get(c.page)?;
         let lines = page_lines(page, pos.story);
-        let cands: Vec<&LineHit> = lines.iter().filter(|l| beyond(l, &c, dir)).collect();
+        let body = pos.story == StoryRef::Body && pos.path.depth() == 0;
+        let column = if body && has_columns(page) { column_run(page, &lines, &pos.path, li, dir) } else { None };
+        let local = column.as_ref().map_or(lines.as_slice(), |run| run.local);
+        let cands: Vec<&LineHit> = local.iter().filter(|l| beyond(l, &c, dir)).collect();
         let across: Vec<&LineHit> = cands.iter().copied().filter(|l| gx >= l.left - 2.0 && gx <= l.right + 2.0).collect();
         let target = match nearest(&across, dir) {
             // The nearest line across `gx`, unless lines between the caret's paragraph and that
@@ -884,11 +937,24 @@ impl DocLayout {
             let off = l.para.off_at_x(l.li, gx - l.x);
             return Some((Pos { story: l.story, path: l.path.clone(), off }, gx));
         }
+        if let Some(ColumnRun { edge: Some(line), origin, .. }) = &column {
+            return Some(at_column_x(page, line, gx - origin));
+        }
         // Next/previous page.
         let np = if dir < 0 { c.page.checked_sub(1)? } else { c.page + 1 };
         let p = self.pages.get(np)?;
-        let lines = page_lines(p, pos.story);
-        let l = if dir < 0 { lines.iter().max_by(|a, b| a.top.total_cmp(&b.top))? } else { lines.iter().min_by(|a, b| a.top.total_cmp(&b.top))? };
+        let adjacent = page_lines(p, pos.story);
+        if body
+            && (column.is_some() || has_columns(p))
+            && let Some(line) = if dir < 0 { adjacent.last() } else { adjacent.first() }
+            && line.path.depth() == 0
+            && line.para.rp.frame.is_none()
+        {
+            let origin = column.map_or(page.body.x, |run| run.origin);
+            return Some(at_column_x(p, line, gx - origin));
+        }
+        let l =
+            if dir < 0 { adjacent.iter().max_by(|a, b| a.top.total_cmp(&b.top))? } else { adjacent.iter().min_by(|a, b| a.top.total_cmp(&b.top))? };
         let off = l.para.off_at_x(l.li, gx - l.x);
         Some((Pos { story: l.story, path: l.path.clone(), off }, gx))
     }
