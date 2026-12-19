@@ -1551,9 +1551,16 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
     }
     match ctx.doc.body.get(block + 1).map(|b| &**b) {
         // An empty paragraph closing the section before a new page stays at the bottom of a full
-        // page (`stays_at_bottom`): it needs no room (#3934, measured in Word). Unless it keeps its
-        // lines together, which moves it first (`keep_together`).
-        Some(Block::Para(p)) if new_page && p.section.is_some() && p.text.is_empty() && !ctx.doc.styles.resolve_para(&p.props).keep_lines => 0.0,
+        // page (`stays_at_bottom`): it needs no room (#3934, measured in Word), unless it keeps
+        // its lines together, draws (a list label, shading or borders), or takes space before it.
+        Some(Block::Para(p))
+            if new_page && p.section.is_some() && p.text.is_empty() && !ctx.has_label(p) && {
+                let rp = ctx.resolve_spaced(&p.props);
+                !rp.keep_lines && rp.space_before <= 0.0 && rp.shading.is_none() && rp.borders.is_none()
+            } =>
+        {
+            0.0
+        }
         Some(Block::Para(p)) => {
             // Keep list indents and label metrics without consuming the document counters.
             let rp = ctx.doc.styles.resolve_para(&p.props);

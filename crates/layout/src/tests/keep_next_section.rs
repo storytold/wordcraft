@@ -141,6 +141,36 @@ fn a_kept_heading_stays_before_an_empty_closing_paragraph() {
             }
         }
     }
+
+    // An empty closing paragraph that draws (shading, borders, list label) or has space_before
+    // must move with the kept heading to the next page instead of rendering in the bottom margin.
+    #[derive(Clone, Copy, Debug)]
+    enum Variant {
+        SpaceBefore,
+        Shading,
+        Borders,
+        Label,
+    }
+    for variant in [Variant::SpaceBefore, Variant::Shading, Variant::Borders, Variant::Label] {
+        let mut d = build(9, true, SectionStart::NextPage, true, true);
+        let list =
+            if matches!(variant, Variant::Label) { Some(Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered)) } else { None };
+        if let Some(Block::Para(last)) = d.body.get_mut(9).map(Arc::make_mut) {
+            match variant {
+                Variant::SpaceBefore => last.props.space_before = Some(24.0),
+                Variant::Shading => last.props.shading = Some(wordcraft_doc::props::Rgb(0xEE, 0xEE, 0xEE)),
+                Variant::Borders => {
+                    last.props.borders =
+                        Some(wordcraft_doc::props::Borders { bottom: Some(wordcraft_doc::props::Border::single(1.0)), ..Default::default() });
+                }
+                Variant::Label => last.props.numbering = list.map(|num| wordcraft_doc::props::NumRef { num, level: 0 }),
+            }
+        }
+        d.body.insert(9, wordcraft_doc::para_block(exact("Heading", 20.0, true)));
+        let l = lay(&d);
+        assert_eq!(page_of(&l, 9), Some(1), "{variant:?}: heading moves to page 1");
+        assert_eq!(page_of(&l, 10), Some(1), "{variant:?}: closing paragraph moves to page 1");
+    }
 }
 
 /// A double-spaced empty kept closing paragraph after a kept heading: wherever the heading ends,
