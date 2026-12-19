@@ -42,8 +42,16 @@ pub const ADDRESS_PARTS: [(&str, &str); 9] = [
 pub const NEW_LIST_FIELDS: [&str; 5] = ["First Name", "Last Name", "Address", "City", "Postal Code"];
 
 /// A typed recipient list ready for `mailings.recipients`: field names trimmed, blank rows
-/// dropped. An error says what to fix.
-pub fn recipient_table(fields: &[String], rows: &[Vec<String>]) -> Result<Value, &'static str> {
+/// dropped. An error says what to fix. With `fields_from` (an edit of the session's list, for
+/// `mailings.editRecipients`), each kept row's record before (`rowsFrom`, from `rows_from`) and
+/// each field's field before (`fieldsFrom`) go too, so the cells left as they were keep the
+/// numbers the list stores.
+pub fn recipient_table(
+    fields: &[String],
+    rows: &[Vec<String>],
+    rows_from: &[Option<usize>],
+    fields_from: Option<&[Option<usize>]>,
+) -> Result<Value, &'static str> {
     let fields: Vec<&str> = fields.iter().map(|f| f.trim()).collect();
     if fields.is_empty() {
         return Err("Add at least one field.");
@@ -56,11 +64,19 @@ pub fn recipient_table(fields: &[String], rows: &[Vec<String>]) -> Result<Value,
             return Err("Field names must be different.");
         }
     }
-    let rows: Vec<&Vec<String>> = rows.iter().filter(|r| r.iter().any(|c| !c.trim().is_empty())).collect();
+    let (rows, from): (Vec<&Vec<String>>, Vec<Option<usize>>) = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.iter().any(|c| !c.trim().is_empty()))
+        .map(|(i, r)| (r, rows_from.get(i).copied().flatten()))
+        .unzip();
     if rows.is_empty() {
         return Err("Type at least one recipient.");
     }
-    Ok(json!({"fields": fields, "rows": rows}))
+    Ok(match fields_from {
+        Some(ff) => json!({"fields": fields, "rows": rows, "rowsFrom": from, "fieldsFrom": ff}),
+        None => json!({"fields": fields, "rows": rows}),
+    })
 }
 
 /// The Recipient List dialog's Filter and Sort section (#778).
@@ -252,6 +268,10 @@ pub struct RecipientDraft {
     pub fields: Vec<String>,
     pub rows: Vec<Vec<String>>,
     pub filter: RecipientFilter,
+    /// Each row's record in the session's list (`None`: a new entry).
+    pub rows_from: Vec<Option<usize>>,
+    /// Each field's field in the session's list (`None`: an added field); a rename keeps it.
+    pub fields_from: Vec<Option<usize>>,
 }
 
 /// The Recipient List dialog: a typed table of recipients, Find in list, and Filter and Sort. OK
@@ -285,11 +305,17 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
     let edits = name == "recipientList" && !m.headers.is_empty();
     let draft = if edits {
         // Every record (not only the filtered ones), with the filter to edit.
-        RecipientDraft { fields: m.headers.clone(), rows: m.source.clone(), filter: RecipientFilter::from_session(m) }
+        RecipientDraft {
+            fields: m.headers.clone(),
+            rows: m.source.clone(),
+            filter: RecipientFilter::from_session(m),
+            rows_from: (0..m.source.len()).map(Some).collect(),
+            fields_from: (0..m.headers.len()).map(Some).collect(),
+        }
     } else {
         let fields: Vec<String> = NEW_LIST_FIELDS.iter().map(ToString::to_string).collect();
         let rows = vec![vec![String::new(); fields.len()]];
-        RecipientDraft { fields, rows, filter: RecipientFilter::default() }
+        RecipientDraft { fields, rows, filter: RecipientFilter::default(), rows_from: Vec::new(), fields_from: Vec::new() }
     };
     Some(open_with(app, parent, RecipientListDialog::new(draft, edits), DialogHooks { prepare: None, settle }))
 }
@@ -311,7 +337,8 @@ fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
     }
     let Some(draft) = filed else { return Settle::Keep };
     let edits = edits && !app.session.merge.headers.is_empty();
-    let result = recipient_table(&draft.fields, &draft.rows)
+    let ids = edits.then_some(draft.fields_from.as_slice());
+    let result = recipient_table(&draft.fields, &draft.rows, &draft.rows_from, ids)
         .map_err(|e| tl!(e).to_string())
         .and_then(|params| if edits { app.run("mailings.editRecipients", params) } else { app.load_recipients(params) })
         // A new list starts unfiltered, an edited one keeps its filter; the dialog's filter and
@@ -372,7 +399,7 @@ impl ConditionFields for RecipientFields {
 
 /// A recipient grid cell's edit and the rows it must hold, in one place.
 fn recipient_body(ui: &mut egui::Ui, d: &mut RecipientDraft, editing: &mut bool, pick: &mut bool) -> bool {
-    let RecipientDraft { fields, rows, filter } = d;
+    let RecipientDraft { fields, rows, filter, rows_from, fields_from } = d;
     Text::new(tl!("Type the recipients, or load them from a file.")).show(ui);
     if Button::new(tl!("Use an Existing List…")).show(ui).clicked() {
         *pick = true;
@@ -477,6 +504,9 @@ fn recipient_body(ui: &mut egui::Ui, d: &mut RecipientDraft, editing: &mut bool,
             }
             Act::RemoveField(i) if fields.len() > 1 && i < fields.len() => {
                 fields.remove(i);
+                if i < fields_from.len() {
+                    fields_from.remove(i);
+                }
                 for r in rows.iter_mut() {
                     if i < r.len() {
                         r.remove(i);
@@ -488,6 +518,9 @@ fn recipient_body(ui: &mut egui::Ui, d: &mut RecipientDraft, editing: &mut bool,
             }
             Act::RemoveRow(r) if r < rows.len() => {
                 rows.remove(r);
+                if r < rows_from.len() {
+                    rows_from.remove(r);
+                }
                 *editing = false;
                 filter.held = None;
             }
@@ -499,9 +532,13 @@ fn recipient_body(ui: &mut egui::Ui, d: &mut RecipientDraft, editing: &mut bool,
         filter.show_all();
         *editing = false;
         rows.push(vec![String::new(); fields.len()]);
+        rows_from.resize(rows.len() - 1, None);
+        rows_from.push(None);
     }
     if Button::new(tl!("Add Field")).show(ui).clicked() {
         fields.push(String::new());
+        fields_from.resize(fields.len() - 1, None);
+        fields_from.push(None);
         for r in rows.iter_mut() {
             r.push(String::new());
         }
@@ -586,14 +623,33 @@ impl StackDialog for RecipientListDialog {
 
     fn json_fields(&self) -> Option<Value> {
         let message = self.held.refusal().map(|(m, _)| m.as_str().to_string()).unwrap_or_default();
-        Some(json!({"fields": self.draft.fields, "rows": self.draft.rows, "filter": self.draft.filter, "message": message}))
+        let d = &self.draft;
+        Some(
+            json!({"fields": d.fields, "rows": d.rows, "rowsFrom": d.rows_from, "fieldsFrom": d.fields_from, "filter": d.filter, "message": message}),
+        )
     }
 
     fn set_json_field(&mut self, _ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         let bad = |what: &str| format!("`{field}` needs {what}");
         match field {
-            "fields" => self.draft.fields = serde_json::from_value(value).map_err(|_| bad("a list of names"))?,
-            "rows" => self.draft.rows = serde_json::from_value(value).map_err(|_| bad("a list of rows"))?,
+            // The grid edited in place: field and row N stay what they were (extra ones are new);
+            // `rowsFrom` and `fieldsFrom` say otherwise (an index in the session's list, or null).
+            "fields" => {
+                self.draft.fields = serde_json::from_value(value).map_err(|_| bad("a list of names"))?;
+                self.draft.fields_from.resize(self.draft.fields.len(), None);
+            }
+            "rows" => {
+                self.draft.rows = serde_json::from_value(value).map_err(|_| bad("a list of rows"))?;
+                self.draft.rows_from.resize(self.draft.rows.len(), None);
+            }
+            "rowsFrom" => {
+                let from: Vec<Option<usize>> = serde_json::from_value(value).map_err(|_| bad("a list of indexes or nulls"))?;
+                self.draft.rows_from = from;
+            }
+            "fieldsFrom" => {
+                let from: Vec<Option<usize>> = serde_json::from_value(value).map_err(|_| bad("a list of indexes or nulls"))?;
+                self.draft.fields_from = from;
+            }
             "find" => self.draft.filter.find = value.as_str().ok_or_else(|| bad("text"))?.to_string(),
             "onlyMerged" => self.draft.filter.only_merged = value.as_bool().ok_or_else(|| bad("true or false"))?,
             _ => return Err(format!("no field `{field}`")),

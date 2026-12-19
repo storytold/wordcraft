@@ -118,7 +118,7 @@ fn text_size(bytes: usize) -> String {
 }
 
 /// Most records and fields a recipient list keeps.
-const MAX_RECORDS: usize = 100_000;
+pub(super) const MAX_RECORDS: usize = 100_000;
 
 pub const MAX_FIELDS: usize = 1_000;
 
@@ -282,42 +282,39 @@ fn text_cells(rows: Vec<Vec<String>>) -> Vec<Vec<Cell>> {
     rows.into_iter().map(|r| r.into_iter().map(|text| Cell { text, number: None }).collect()).collect()
 }
 
-/// After Edit Recipient List: a cell whose text is as it was keeps the number the list before
-/// stored for it (`headers`, `source`, `numbers`); a typed cell stays text, read in the
-/// document's language. A record is the one before with the same text in every field the two
-/// lists share; an edited, added or moved record's cell keeps a field's stored number when that
-/// text in that field was always the same stored number before.
-pub(super) fn keep_stored_numbers(m: &mut super::MergeState, headers: &[String], source: &[Vec<String>], numbers: &[Vec<Option<f64>>]) {
-    use std::collections::{HashMap, VecDeque};
-    if numbers.iter().all(|r| r.iter().all(Option::is_none)) {
-        return;
-    }
-    // For each field now, its column before.
-    let was: Vec<Option<usize>> = m.headers.iter().map(|h| headers.iter().position(|o| o.eq_ignore_ascii_case(h))).collect();
-    let stored = |j: usize, c: usize| numbers.get(j).and_then(|r| r.get(c)).copied().flatten();
-    // Records before by their text in the shared fields (in the order of the fields now).
-    let mut same: HashMap<Vec<&str>, VecDeque<usize>> = HashMap::new();
-    // A field's text before and the number it stored, if every cell with that text stored it.
-    let mut by_text: HashMap<(usize, &str), Option<f64>> = HashMap::new();
-    for (j, row) in source.iter().enumerate() {
-        let key = was.iter().map(|c| c.and_then(|c| row.get(c)).map_or("", String::as_str)).collect();
-        same.entry(key).or_default().push_back(j);
-        for (c, t) in row.iter().enumerate() {
-            let n = stored(j, c);
-            by_text.entry((c, t.as_str())).and_modify(|k| *k = k.filter(|k| Some(*k) == n)).or_insert(n);
-        }
-    }
-    for (i, row) in m.source.iter().enumerate() {
-        let key: Vec<&str> = was.iter().zip(row).map(|(c, t)| if c.is_some() { t.as_str() } else { "" }).collect();
-        let j = same.get_mut(&key).and_then(VecDeque::pop_front);
-        let Some(now) = m.numbers.get_mut(i) else { continue };
-        for ((n, t), c) in now.iter_mut().zip(row).zip(&was) {
+/// `key` of `v` as one entry per item: a 0-based index below `len`, or `None` (`null`, or past
+/// the end of a short list); absent: `None`.
+pub(super) fn index_list(v: &Value, key: &str, len: usize) -> Result<Option<Vec<Option<usize>>>, CmdError> {
+    let Some(x) = v.get(key).filter(|x| !x.is_null()) else { return Ok(None) };
+    let bad = || CmdError::Params(format!("`{key}` must be a list of indexes (0 = the first, below {len}) or null"));
+    let list = x.as_array().ok_or_else(bad)?;
+    list.iter()
+        .map(|e| match e {
+            Value::Null => Ok(None),
+            e => e.as_u64().and_then(|i| usize::try_from(i).ok()).filter(|&i| i < len).map(Some).ok_or_else(bad),
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
+/// After Edit Recipient List: a cell left as it was keeps the number it stored. `rows_from` is
+/// the record before (of `source` and `numbers`) each record now is, `fields_from` the field
+/// before each field now is (`None`: new). A cell keeps its number only when its text is still
+/// that record's text in that field; a typed cell stays text, read in the document's language,
+/// even when it matches another record's.
+pub(super) fn keep_stored_numbers(
+    m: &mut super::MergeState,
+    rows_from: &[Option<usize>],
+    fields_from: &[Option<usize>],
+    source: &[Vec<String>],
+    numbers: &[Vec<Option<f64>>],
+) {
+    for ((now, row), j) in m.numbers.iter_mut().zip(&m.source).zip(rows_from) {
+        let Some(j) = *j else { continue };
+        for ((n, t), c) in now.iter_mut().zip(row).zip(fields_from) {
             let Some(c) = *c else { continue };
-            if n.is_none() {
-                *n = match j {
-                    Some(j) => stored(j, c),
-                    None => by_text.get(&(c, t.as_str())).copied().flatten(),
-                };
+            if n.is_none() && source.get(j).and_then(|r| r.get(c)) == Some(t) {
+                *n = numbers.get(j).and_then(|r| r.get(c)).copied().flatten();
             }
         }
     }

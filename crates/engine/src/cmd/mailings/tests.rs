@@ -425,9 +425,69 @@ fn edited_recipient_lists_keep_their_stored_numbers() {
     let rows = list["rows"].as_array().unwrap();
     // Bo moves first, Ana is renamed, Cy goes, and a typed German amount is added.
     let edited = json!([rows[1], [rows[0][0], "Anna"], ["1,5", "Dee"]]);
-    s.run("mailings.editRecipients", &json!({"fields": list["headers"], "rows": edited})).unwrap();
+    s.run("mailings.editRecipients", &json!({"fields": list["headers"], "rows": edited, "rowsFrom": [1, 0, null]})).unwrap();
     s.run("mailings.finish", &json!({})).unwrap();
     assert_eq!(s.doc.plain_text(StoryRef::Body), "7.50\n12.35\n1.50");
+}
+
+/// A German directory of `rows` merging `MERGEFIELD field \# "0.00"`, and the list as Edit
+/// Recipient List gives it.
+fn german_amounts(rows: Value, field: &str) -> (Session, Value) {
+    let mut s = Session::new(Document::new());
+    std::sync::Arc::make_mut(&mut s.doc.styles).default_chr.lang = Some("de-DE".into());
+    s.run("mailings.recipients", &json!({"rows": rows})).unwrap();
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    s.run("insert.field", &json!({"instr": format!(r#"MERGEFIELD {field} \# "0.00""#), "result": ""})).unwrap();
+    let list = s.run("mailings.editRecipients", &json!({})).unwrap();
+    (s, list)
+}
+
+/// The merged directory's text.
+fn merged(s: &mut Session) -> String {
+    s.run("mailings.finish", &json!({})).unwrap();
+    s.doc.plain_text(StoryRef::Body)
+}
+
+/// A field renamed in Edit Recipient List keeps the numbers its cells store.
+#[test]
+fn a_renamed_recipient_field_keeps_its_stored_numbers() {
+    let (mut s, list) = german_amounts(json!([{"Cost": 12.346}]), "Price");
+    s.run("mailings.editRecipients", &json!({"fields": ["Price"], "rows": list["rows"], "rowsFrom": [0], "fieldsFrom": [0]})).unwrap();
+    assert_eq!(merged(&mut s), "12.35");
+}
+
+/// Two records that read the same stay apart: the one left after the other goes keeps its own
+/// text, not the removed one's stored number.
+#[test]
+fn a_kept_recipient_is_itself_not_a_removed_one_that_reads_the_same() {
+    let (mut s, list) = german_amounts(json!([{"Cost": 12.346}, {"Cost": "12.346"}]), "Cost");
+    assert_eq!(list["rows"][0], list["rows"][1], "both records read the same");
+    s.run("mailings.editRecipients", &json!({"fields": list["headers"], "rows": [list["rows"][1]], "rowsFrom": [1]})).unwrap();
+    assert_eq!(merged(&mut s), "12346.00");
+}
+
+/// A record whose other field is edited keeps its stored amount though another record has the
+/// same amount as text.
+#[test]
+fn an_edited_recipient_keeps_its_stored_amount_beside_the_same_text() {
+    let (mut s, list) = german_amounts(json!([{"Cost": 12.346, "Name": "Ana"}, {"Cost": "12.346", "Name": "Bo"}]), "Cost");
+    let name = list["headers"].as_array().unwrap().iter().position(|h| h == "Name").unwrap();
+    let mut rows = list["rows"].clone();
+    rows[0][name] = json!("Anna");
+    s.run("mailings.editRecipients", &json!({"fields": list["headers"], "rows": rows, "rowsFrom": [0, 1]})).unwrap();
+    assert_eq!(merged(&mut s), "12.35\n12346.00");
+}
+
+/// An amount typed into a record is text in the document's language, even when another record
+/// stores a number that reads the same.
+#[test]
+fn a_typed_recipient_amount_is_text_though_another_record_stores_it() {
+    let (mut s, list) = german_amounts(json!([{"Cost": 12.346, "Name": "Ana"}, {"Cost": 7.5, "Name": "Bo"}]), "Cost");
+    let cost = list["headers"].as_array().unwrap().iter().position(|h| h == "Cost").unwrap();
+    let mut rows = list["rows"].clone();
+    rows[1][cost] = json!("12.346");
+    s.run("mailings.editRecipients", &json!({"fields": list["headers"], "rows": rows, "rowsFrom": [0, 1]})).unwrap();
+    assert_eq!(merged(&mut s), "12.35\n12346.00");
 }
 
 /// #11453: a rule without a picture reads the recipient's amount and its typed value in the

@@ -195,7 +195,7 @@ fn recipient_list_dialog_carries_the_filter() {
     .unwrap();
     a.run("mailings.editRecipients", json!({})).unwrap();
     pump(&mut a, &crate::test_harness::context());
-    let Some(RecipientListDialog { draft: RecipientDraft { rows, filter, fields }, .. }) = a.dialog_host.get::<RecipientListDialog>() else {
+    let Some(RecipientListDialog { draft: RecipientDraft { rows, filter, fields, .. }, .. }) = a.dialog_host.get::<RecipientListDialog>() else {
         panic!("no recipient dialog")
     };
     assert_eq!(rows.len(), 3, "every record, not only the filtered ones");
@@ -310,6 +310,51 @@ fn recipient_list_dialog_keeps_stored_amounts() {
     assert_eq!(h.state().session.merge.source[0][name], "Anna");
     h.state_mut().run("mailings.preview", json!({"value": true})).unwrap();
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "12.35");
+}
+
+/// #11453 review: Edit Recipient List knows which record each row is and which field each
+/// column is, so removing one of two records that read the same keeps the other's text, and a
+/// renamed field keeps the amounts it stores.
+#[test]
+fn recipient_list_dialog_keeps_record_and_field_identity() {
+    use crate::dialogs::host::testing;
+    use egui_kittest::kittest::Queryable;
+    let mut a = app();
+    Arc::make_mut(&mut a.session.doc.styles).default_chr.lang = Some("de-DE".into());
+    let rows = json!([{"Cost": 12.346, "Name": "Ana"}, {"Cost": "12.346", "Name": "Ana"}, {"Cost": 1.234, "Name": "Bo"}]);
+    a.run("mailings.recipients", json!({"rows": rows, "fields": ["Name", "Cost"]})).unwrap();
+    a.run("mailings.start", json!({"kind": "directory"})).unwrap();
+    a.run("insert.field", json!({"instr": r#"MERGEFIELD Price \# "0.00""#, "result": ""})).unwrap();
+    dialogs::open(&mut a, "recipientList", &json!({})).expect("the dialog opens");
+    let mut h = testing::harness(a);
+    h.run_steps(4);
+    // The first record goes, by its Remove part: the grid's two Ana rows read the same.
+    h.query_all_by_label("Remove recipient").next().expect("a row's Remove part").click();
+    h.run_steps(3);
+    // The Cost field is renamed Price in its header.
+    h.query_all_by_role(egui::accesskit::Role::TextInput).find(|n| n.value().as_deref() == Some("Cost")).expect("the Cost header").click();
+    h.run_steps(2);
+    h.event(egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers { command: true, ..Default::default() },
+    });
+    h.query_all_by_role(egui::accesskit::Role::TextInput).find(|n| n.value().as_deref() == Some("Cost")).unwrap().type_text("Price");
+    h.run_steps(3);
+    let id = craft::ui::dialog::dialog_id("recipientList");
+    let d = h.state_mut().dialog_host.get_mut_by_id::<RecipientListDialog>(id).expect("the recipient dialog is open");
+    assert_eq!(d.draft.fields, ["Name", "Price"], "the header edit renamed the field");
+    assert_eq!(d.draft.rows.len(), 2, "one record went");
+    testing::confirm(&mut h, id);
+    assert!(h.state().dialog_host.get::<RecipientListDialog>().is_none(), "OK closed the dialog");
+    // The text record reads in German; Bo's stored amount is the same in any language.
+    let a = h.state_mut();
+    a.run("mailings.preview", json!({"value": true})).unwrap();
+    assert_eq!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "12346.00");
+    a.run("mailings.next", json!({})).unwrap();
+    assert_eq!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "1.23");
 }
 
 /// #1576: the real Edit Recipient List grid in a harness (the dialog body, without the app
