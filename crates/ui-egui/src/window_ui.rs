@@ -153,6 +153,7 @@ impl WordApp {
             services: _,
             host: _,
             settings: _,
+            saved_recent_paths: _,
             settings_notices: _,
             command_catalog: _,
             command_catalog_mac: _,
