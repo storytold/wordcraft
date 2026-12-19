@@ -270,6 +270,7 @@ fn text_width(s: &Session, text: &str, size: f32, bold: bool) -> f32 {
 fn insert(s: &mut Session, v: &Value) -> CmdResult {
     let wants_box = v.get("text").is_some_and(|t| !t.is_null()) || p::str(v, "transform").is_some_and(|t| t != "none");
     if !wants_box && !s.sel.is_collapsed() && super::objects::object_selection(s).is_none() {
+        super::protect::check_before(s, "format.textEffects", v)?;
         return text_effects(s, &json!({"style": p::str(v, "style").unwrap_or("solid")}));
     }
     let text: String = p::str(v, "text").unwrap_or("Your text here").chars().filter(|c| !c.is_control()).take(1000).collect();
