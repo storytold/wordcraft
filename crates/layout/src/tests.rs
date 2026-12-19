@@ -4717,6 +4717,47 @@ fn a_vertical_merge_keeps_center_bottom_and_turned_text_in_first_page_body() {
     }
 }
 
+/// #11411 review: turned text in a vertical merge running past the page bottom is laid out again
+/// for the room left on the page, in place of its first layout: its text box counts once.
+#[test]
+fn turned_text_laid_out_again_for_a_page_counts_its_text_boxes_once() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{HeightRule, VMerge};
+    let mut d = Document::from_text("before");
+    let inner = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::with_text("X", Default::default()))]);
+    let shape = InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w: 12.0,
+        h: 12.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: Some(inner),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let mut label = Paragraph::with_text("MERGED LABEL", Default::default());
+    label.insert_object(0, shape, &Default::default()).unwrap();
+    let mut t = Table::new(60, 2, 468.0);
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.props.height = Some(40.0);
+        row.props.height_rule = HeightRule::Exact;
+        row.cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("row", Default::default()))];
+        row.cells[0].props.vmerge = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+    }
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(label)];
+    t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+    d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    assert!(
+        l.pages[0].items.iter().any(|it| matches!(it, Placed::Lines { story, .. } if *story == StoryRef::Part(inner))),
+        "the text box shows on the first page"
+    );
+    assert_eq!(l.text_boxes, 1, "one text box laid out");
+}
+
 /// #11328: next to a drawing, a fitting row whose own merge's content overflows the band moves on
 /// (`defer_merge`). An earlier merge spanning that row must stop its `merge_room` before it so its
 /// bottom/center-aligned text stays inside the rows actually placed in the band.
@@ -5393,6 +5434,1352 @@ fn turned_text_in_a_narrow_cell_keeps_its_unwrapped_length() {
         assert!(b.w < 20.0, "{turn:?}: one line across the cell, not a stack spilling sideways: {b:?}");
         assert!(b.h > 80.0, "{turn:?}: the text keeps its unwrapped length and the row grows: {b:?}");
     }
+}
+
+/// #11191: an autofit table 100% wide whose cells ask for point widths, with rotated headers over
+/// narrow columns and long text in the first column. Turned text needs only its lines' height
+/// across a column, so the narrow columns keep their widths and the first column keeps its share
+/// of the table (Word: about 3.6 cm, not 1.8 cm with its text wrapping word by word).
+#[test]
+fn turned_headers_leave_an_autofit_tables_preferred_widths_alone() {
+    use wordcraft_doc::props::VMerge;
+    crate::test_fonts();
+    let twips = [2800.0, 313.0, 597.0, 436.0, 312.0, 354.0, 597.0, 434.0, 354.0, 354.0, 516.0, 556.0, 339.0, 339.0, 1287.0];
+    let widths: Vec<f32> = twips.iter().map(|w| w / 20.0).collect();
+    let small = wordcraft_doc::props::CharProps { size: Some(7.0), ..Default::default() };
+    let text = |s: &str| vec![wordcraft_doc::para_block(Paragraph::with_text(s, Default::default()))];
+    let small_text = |s: &str| vec![wordcraft_doc::para_block(Paragraph::with_text(s, small.clone()))];
+    let mut t = Table::new(5, 15, 400.0);
+    t.props.style = None;
+    t.props.width_pct = Some(100.0);
+    t.props.cell_margins = Some([0.0, 2.85, 0.0, 2.85]);
+    t.grid = [2698.0, 313.0, 597.0, 436.0, 312.0, 354.0, 597.0, 434.0, 354.0, 354.0, 516.0, 556.0, 339.0, 339.0, 1287.0]
+        .iter()
+        .map(|w| w / 20.0)
+        .collect();
+    for row in &mut t.rows {
+        for (c, w) in row.cells.iter_mut().zip(&widths) {
+            c.props.width = Some(*w);
+        }
+    }
+    // Header rows: the first column merged down, a heading over columns 1 and 2, turned headings.
+    t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[0].cells[0].blocks = text("Description");
+    t.rows[1].cells[0].props.vmerge = VMerge::Continue;
+    t.rows[0].cells[1].props.span = 2;
+    t.rows[0].cells[1].props.width = Some(widths[1] + widths[2]);
+    t.rows[0].cells.remove(2);
+    for (ri, heading) in [(0, "Temperature"), (1, "Pressure")] {
+        for c in t.rows[ri].cells.iter_mut().skip(1) {
+            c.props.text_direction = TextDirection::Up;
+            c.blocks = small_text(heading);
+        }
+    }
+    for row in t.rows.iter_mut().skip(2) {
+        row.cells[0].blocks = text("Inspection of the main entrance area");
+        for c in row.cells.iter_mut().skip(1) {
+            c.blocks = small_text("1");
+        }
+    }
+    let mut d = Document::from_text("After");
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let tw = d.sections().first().map_or(0.0, |(_, s)| s.text_width());
+    let l = lay(&d);
+    let cell = |row: usize, cell: usize| {
+        l.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Cell { rect, row: r, cell: c, .. } if (*r, *c) == (row, cell) => Some(*rect),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let share = |w: f32| w * tw / widths.iter().sum::<f32>();
+    let first = cell(2, 0);
+    assert!(first.w > share(widths[0]) - 4.0, "the first column keeps its share {}: {first:?}", share(widths[0]));
+    for ci in [1, 4, 12] {
+        let w = cell(2, ci).w;
+        assert!((w - share(widths[ci])).abs() < 4.0, "column {ci} keeps its share {}: {w}", share(widths[ci]));
+    }
+    let lines = l.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { path, l0, l1, .. } if path.0 == [0, 2, 0, 0] => Some(l1 - l0),
+            _ => None,
+        })
+        .unwrap();
+    assert!(lines <= 2, "the first column's text isn't wrapped word by word: {lines} lines");
+}
+
+/// Turned text still needs its lines' height across its column: a column narrower than one line
+/// of it widens to hold the line, in an autofit table with preferred widths and in one without.
+#[test]
+fn turned_text_widens_its_autofit_column_to_its_line_height() {
+    crate::test_fonts();
+    let big = wordcraft_doc::props::CharProps { size: Some(24.0), ..Default::default() };
+    for automatic in [false, true] {
+        let mut t = Table::new(1, 2, 320.0);
+        t.props.style = None;
+        t.props.cell_margins = Some([0.0, 2.0, 0.0, 2.0]);
+        t.grid = vec![12.0, 308.0];
+        for (c, w) in t.rows[0].cells.iter_mut().zip([12.0, 308.0]) {
+            c.props.width = (!automatic).then_some(w);
+        }
+        t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+        t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Heading", big.clone()))];
+        t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+        let mut d = Document::from_text("After");
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let first = l.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Cell { rect, row: 0, cell: 0, .. } => Some(*rect),
+                _ => None,
+            })
+            .unwrap();
+        let across = l.pages[0].items.iter().find_map(|it| it.turned_bounds()).unwrap().w;
+        assert!(across > 20.0, "one 24pt line: {across}");
+        assert!(first.w >= across + 4.0 - 0.5, "automatic {automatic}: the column holds the line ({across}) and margins: {first:?}");
+        // Not as wide as the word laid flat.
+        assert!(first.w < 60.0, "automatic {automatic}: {first:?}");
+    }
+}
+
+/// How far across the page the turned lines under `prefix` reach: (left, right).
+fn turned_reach(items: &[Placed], prefix: &[u32]) -> Option<(f32, f32)> {
+    let mut reach: Option<(f32, f32)> = None;
+    let mut add = |(a, b): (f32, f32)| reach = Some(reach.map_or((a, b), |(x, y)| (x.min(a), y.max(b))));
+    for it in items {
+        match it {
+            Placed::Clip { items, .. } => {
+                if let Some(r) = turned_reach(items, prefix) {
+                    add(r);
+                }
+            }
+            Placed::Lines { path, .. } if path.0.starts_with(prefix) => {
+                if let Some(b) = it.turned_bounds() {
+                    add((b.x, b.x + b.w));
+                }
+            }
+            _ => {}
+        }
+    }
+    reach
+}
+
+/// A body table of one row, autofit with preferred widths: a 12pt column of turned text holding
+/// `blocks` (in a row of exactly `exact` points when given) and a wide column. Returns the turned
+/// cell's rectangle and how far its lines reach across the page.
+fn turned_cell_in_autofit_table(blocks: Vec<Arc<Block>>, exact: Option<f32>) -> (Rect, (f32, f32)) {
+    let (l, cell) = lay_turned_cell_in_autofit_table(blocks, exact);
+    (cell, turned_reach(&l.pages[0].items, &[0, 0, 0]).unwrap())
+}
+
+/// The layout of [`turned_cell_in_autofit_table`]'s table, and the turned cell's rectangle.
+fn lay_turned_cell_in_autofit_table(blocks: Vec<Arc<Block>>, exact: Option<f32>) -> (DocLayout, Rect) {
+    lay_turned_cell_in_autofit_table_at(blocks, exact, |_| {})
+}
+
+/// [`lay_turned_cell_in_autofit_table`] without an exact height, `cell` setting the turned cell up.
+fn lay_turned_cell_in_autofit_table_with(blocks: Vec<Arc<Block>>, cell: impl FnOnce(&mut wordcraft_doc::Cell)) -> (DocLayout, Rect) {
+    lay_turned_cell_in_autofit_table_at(blocks, None, cell)
+}
+
+/// [`lay_turned_cell_in_autofit_table`], `cell` setting the turned cell up.
+fn lay_turned_cell_in_autofit_table_at(
+    blocks: Vec<Arc<Block>>,
+    exact: Option<f32>,
+    cell: impl FnOnce(&mut wordcraft_doc::Cell),
+) -> (DocLayout, Rect) {
+    use wordcraft_doc::props::HeightRule;
+    crate::test_fonts();
+    let mut t = Table::new(1, 2, 320.0);
+    t.props.style = None;
+    t.props.cell_margins = Some([0.0, 2.0, 0.0, 2.0]);
+    t.grid = vec![12.0, 308.0];
+    for (c, w) in t.rows[0].cells.iter_mut().zip([12.0, 308.0]) {
+        c.props.width = Some(w);
+    }
+    if let Some(h) = exact {
+        t.rows[0].props.height = Some(h);
+        t.rows[0].props.height_rule = HeightRule::Exact;
+    }
+    t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+    t.rows[0].cells[0].blocks = blocks;
+    cell(&mut t.rows[0].cells[0]);
+    t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+    let mut d = Document::from_text("After");
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let cell = autofit_turned_cell(&l.pages[0].items);
+    (l, cell)
+}
+
+/// The rectangle of the first cell of the body's first table.
+fn autofit_turned_cell(items: &[Placed]) -> Rect {
+    items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row: 0, cell: 0, .. } if table.0 == [0] => Some(*rect),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// #11411 review: a nested table in a cell of turned text stacks its rows across the column, so
+/// an autofit column widens to hold them, as it does for the cell's own lines.
+#[test]
+fn an_autofit_column_holds_a_nested_table_in_turned_text() {
+    let mut inner = Table::new(3, 1, 40.0);
+    inner.props.style = None;
+    for row in &mut inner.rows {
+        row.cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Row", Default::default()))];
+    }
+    let blocks = vec![Arc::new(Block::Table(inner)), wordcraft_doc::para_block(Paragraph::new())];
+    let (cell, (left, right)) = turned_cell_in_autofit_table(blocks, None);
+    assert!(right - left > 36.0, "three rows of the nested table across the cell: {left}..{right}");
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds the nested table: {left}..{right} in {cell:?}");
+}
+
+/// #11411 review: in a row of an exact height turned text wraps at that height, so its autofit
+/// column holds all the lines it wraps into, not the one line it would take unwrapped.
+#[test]
+fn an_autofit_column_holds_turned_text_wrapped_by_an_exact_row_height() {
+    let p = Paragraph::with_text("ab ab ab ab ab ab ab ab ab ab", Default::default());
+    let (cell, (left, right)) = turned_cell_in_autofit_table(vec![wordcraft_doc::para_block(p)], Some(40.0));
+    assert!(right - left > 24.0, "the text wraps into several lines at 40pt: {left}..{right}");
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds every line: {left}..{right} in {cell:?}");
+}
+
+/// #11411 review: the space between paragraphs of turned text runs across the cell too, so an
+/// autofit column holds it with the lines.
+#[test]
+fn an_autofit_column_holds_the_spacing_between_turned_paragraphs() {
+    let para = |s: &str| {
+        let mut p = Paragraph::with_text(s, Default::default());
+        p.props.space_after = Some(24.0);
+        wordcraft_doc::para_block(p)
+    };
+    let (cell, (left, right)) = turned_cell_in_autofit_table(vec![para("One"), para("Two")], None);
+    assert!(right - left > 40.0, "two lines 24pt apart: {left}..{right}");
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds both paragraphs: {left}..{right} in {cell:?}");
+}
+
+/// #11411 review: a nested table as wide as the cell gets the line length the row gives the
+/// turned text, not the length it is first laid out at: an autofit column holds its rows as they
+/// wrap at that length.
+#[test]
+fn an_autofit_column_holds_a_full_width_nested_table_in_turned_text() {
+    let mut inner = Table::new(1, 1, 40.0);
+    inner.props.style = None;
+    inner.props.width_pct = Some(100.0);
+    inner.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Nested cell text", Default::default()))];
+    let blocks = vec![Arc::new(Block::Table(inner)), wordcraft_doc::para_block(Paragraph::new())];
+    let (cell, (left, right)) = turned_cell_in_autofit_table(blocks, None);
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds the nested table's lines: {left}..{right} in {cell:?}");
+}
+
+/// #11411 review: a paragraph's bottom border lies beyond its lines (its space and width), so an
+/// autofit column holds the border of turned text with its lines.
+#[test]
+fn an_autofit_column_holds_the_bottom_border_of_turned_text() {
+    use wordcraft_doc::props::{Border, BorderStyle, Borders};
+    fn rules(items: &[Placed], out: &mut Vec<(f32, f32, f32)>) {
+        for it in items {
+            match it {
+                Placed::Clip { items, .. } => rules(items, out),
+                Placed::Rule { x0, x1, border, .. } => out.push((x0.min(*x1), x0.max(*x1), border.width)),
+                _ => {}
+            }
+        }
+    }
+    let mut p = Paragraph::with_text("One", Default::default());
+    let border = Border { style: BorderStyle::Single, width: 3.0, color: None, space: 6.0 };
+    p.props.borders = Some(Borders { bottom: Some(border), ..Default::default() });
+    let (l, cell) = lay_turned_cell_in_autofit_table(vec![wordcraft_doc::para_block(p)], None);
+    let mut found = Vec::new();
+    rules(&l.pages[0].items, &mut found);
+    let (lo, hi, _) = found.into_iter().find(|r| (r.2 - 3.0).abs() < 0.01).expect("the paragraph's border");
+    assert!(lo - 1.5 >= cell.x - 0.5 && hi + 1.5 <= cell.x + cell.w + 0.5, "the column holds the border: {lo}..{hi} in {cell:?}");
+}
+
+/// An autofit table of two rows, a 12pt column and a wide one: turned text ("ab ab ab ab", which
+/// wraps at 40pt and fits on one line at 80pt) in the first column starts a vertical merge of
+/// both rows. The first row is exactly 40pt tall; the second too, or without a height (`auto`)
+/// with four lines of text in its other cell.
+fn merged_turned_table(auto: bool) -> Table {
+    use wordcraft_doc::props::{HeightRule, VMerge};
+    let mut t = Table::new(2, 2, 320.0);
+    t.props.style = None;
+    t.props.cell_margins = Some([0.0, 2.0, 0.0, 2.0]);
+    t.grid = vec![12.0, 308.0];
+    for row in &mut t.rows {
+        row.props.height = Some(40.0);
+        row.props.height_rule = HeightRule::Exact;
+        for (c, w) in row.cells.iter_mut().zip([12.0, 308.0]) {
+            c.props.width = Some(w);
+        }
+        row.cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+    }
+    if auto {
+        t.rows[1].props.height = None;
+        t.rows[1].cells[1].blocks = (0..4).map(|_| wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))).collect();
+    }
+    t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+    t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("ab ab ab ab", Default::default()))];
+    t.rows[1].cells[0].props.vmerge = VMerge::Continue;
+    t
+}
+
+/// The first page's items with `t` laid out as the body's first block.
+fn laid_in_body(t: Table) -> Vec<Placed> {
+    let mut d = Document::from_text("After");
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let mut l = lay(&d);
+    l.pages.swap_remove(0).items
+}
+
+/// #11411 review: turned text starting a vertical merge of rows of exact heights runs the whole
+/// merge, so its autofit column is measured at that length, not at its first row's height.
+/// (Word 16 via COM, this table: both columns autofit to 19.35pt and 24.15pt, the turned text on
+/// one line.)
+#[test]
+fn an_autofit_column_measures_merged_turned_text_at_the_merge_length() {
+    crate::test_fonts();
+    let items = laid_in_body(merged_turned_table(false));
+    let cell = autofit_turned_cell(&items);
+    let (left, right) = turned_reach(&items, &[0, 0, 0]).unwrap();
+    assert!(right - left < 20.0, "one line over the merge's 80pt: {left}..{right}");
+    assert!(cell.w <= right - left + 4.0 + 1.0, "the column is as wide as that line and its margins: {left}..{right} in {cell:?}");
+}
+
+/// #11411 review: measuring turned text for its column doesn't use up the text-box budget of the
+/// text box the table is in: every text box in the cell still shows its text.
+#[test]
+fn measuring_turned_text_leaves_the_text_box_budget_alone() {
+    crate::test_fonts();
+    fn shown(items: &[Placed], story: StoryRef) -> usize {
+        items
+            .iter()
+            .map(|it| match it {
+                Placed::Clip { items, .. } => shown(items, story),
+                Placed::Lines { story: s, .. } if *s == story => 1,
+                _ => 0,
+            })
+            .sum()
+    }
+    let mut d = Document::from_text("Body");
+    let inner = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::with_text("X", Default::default()))]);
+    let shape = |story, w, h| InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w,
+        h,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let mut p = Paragraph::with_text("", Default::default());
+    for _ in 0..33 {
+        p.insert_object(0, shape(inner, 8.0, 8.0), &Default::default()).unwrap();
+    }
+    // The row as long as the turned text, or taller (its text laid out again at the row's height).
+    for tall in [false, true] {
+        let mut t = Table::new(1, 2, 320.0);
+        t.props.style = None;
+        t.props.cell_margins = Some([0.0, 2.0, 0.0, 2.0]);
+        t.grid = vec![12.0, 308.0];
+        for (c, w) in t.rows[0].cells.iter_mut().zip([12.0, 308.0]) {
+            c.props.width = Some(w);
+        }
+        t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+        t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p.clone())];
+        let lines = if tall { 12 } else { 1 };
+        t.rows[0].cells[1].blocks = (0..lines).map(|_| wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))).collect();
+        let mut d = d.clone();
+        let outer = d.add_part(wordcraft_doc::PartKind::TextBox, vec![Arc::new(Block::Table(t)), wordcraft_doc::para_block(Paragraph::new())]);
+        d.insert_object(&Pos::body(0, 0), shape(outer, 360.0, 600.0), &Default::default()).unwrap();
+        let l = lay(&d);
+        assert_eq!(shown(&l.pages[0].items, StoryRef::Part(inner)), 33, "tall {tall}: every text box in the turned cell shows its text");
+    }
+}
+
+/// A body table at block 1 of `d` ("Body", table, "after") with one turned cell (in the first
+/// row) and the given rows; the turned cell holds an empty paragraph with a text box `a` and
+/// then `rest`, and box `b` in the paragraph after the table continues `a` (linked). `a`'s
+/// story is `story`, and it is `w` × `h`. Returns (a, b).
+fn linked_box_in_turned_cell(d: &mut Document, mut t: Table, (story, (w, h)): (Vec<Arc<Block>>, (f32, f32)), rest: Vec<Arc<Block>>) -> (u32, u32) {
+    t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+    t.rows[0].cells[0].blocks = std::iter::once(wordcraft_doc::para_block(Paragraph::new())).chain(rest).collect();
+    d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+    let a = text_box_at(d, &Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 }, "", w, h, Default::default());
+    let b = text_box_at(d, &Pos::body(2, 0), "", 100.0, 60.0, Default::default());
+    let part = d.parts.get_mut(&a).unwrap();
+    part.blocks = story;
+    part.body.next = Some(b);
+    (a, b)
+}
+
+/// #11411 review: turned text laid out again over its vertical merge reuses the split of a linked
+/// box's chain that its first layout made: the chain stays counted once.
+#[test]
+fn turned_text_laid_out_again_over_a_merge_keeps_its_linked_box_counted() {
+    use wordcraft_doc::props::{HeightRule, VMerge};
+    crate::test_fonts();
+    let mut d = Document::from_text("Body\nafter");
+    let mut t = Table::new(2, 2, 320.0);
+    t.props.style = None;
+    t.props.fixed = true;
+    t.grid = vec![40.0, 280.0];
+    for row in &mut t.rows {
+        row.props.height = Some(40.0);
+        row.props.height_rule = HeightRule::Exact;
+        for (c, w) in row.cells.iter_mut().zip([40.0, 280.0]) {
+            c.props.width = Some(w);
+        }
+    }
+    t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[1].cells[0].props.vmerge = VMerge::Continue;
+    let story = vec![wordcraft_doc::para_block(Paragraph::with_text("Linked", Default::default()))];
+    let (a, _) = linked_box_in_turned_cell(&mut d, t, (story, (40.0, 24.0)), Vec::new());
+    let l = lay(&d);
+    assert!(l.pages[0].items.iter().any(|it| matches!(it, Placed::Lines { story, .. } if *story == StoryRef::Part(a))), "the chain's text shows");
+    assert_eq!(l.text_boxes, 1, "the chain is laid out once");
+}
+
+/// #11411 review: measuring turned text for its autofit column doesn't keep the split of a linked
+/// box's chain it makes: the cell's own layout splits it, counting the chain's list numbers
+/// (and the chain) once.
+#[test]
+fn measuring_turned_text_leaves_a_linked_box_to_the_cell_s_layout() {
+    crate::test_fonts();
+    let mut d = Document::from_text("Body\nafter");
+    let items = numbered(&mut d, &["one", "two"], ParaProps::default());
+    let mut t = Table::new(1, 2, 320.0);
+    t.props.style = None;
+    t.grid = vec![40.0, 280.0];
+    for (c, w) in t.rows[0].cells.iter_mut().zip([40.0, 280.0]) {
+        c.props.width = Some(w);
+    }
+    t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+    let mut items = items.into_iter().map(wordcraft_doc::para_block);
+    let story = vec![items.next().unwrap()];
+    let (a, _) = linked_box_in_turned_cell(&mut d, t, (story, (100.0, 40.0)), items.collect());
+    let l = lay(&d);
+    // Each story's numbered paragraphs' labels. (The chain's story fits in its first box.)
+    let label_of = |story: StoryRef| -> Vec<String> {
+        l.pages[0]
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Lines { story: s, para, l0: 0, .. } if *s == story => para.label.as_ref().map(|lb| lb.text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(label_of(StoryRef::Part(a)), ["1."], "the chain's item");
+    assert_eq!(label_of(StoryRef::Body), ["2."], "the cell's item comes after it");
+    assert_eq!(l.text_boxes, 1, "the chain is laid out once");
+}
+
+/// #11411 review: a row without a height that goes on with a vertical merge is at least as tall
+/// as its other cells' text, so turned text starting the merge in a row of an exact height is
+/// measured over that too, not over the exact row alone.
+#[test]
+fn an_autofit_column_measures_merged_turned_text_over_a_row_without_a_height() {
+    crate::test_fonts();
+    let items = laid_in_body(merged_turned_table(true));
+    let cell = autofit_turned_cell(&items);
+    let (left, right) = turned_reach(&items, &[0, 0, 0]).unwrap();
+    assert!(cell.h > 80.0, "the merge runs over both rows: {cell:?}");
+    assert!(right - left < 20.0, "one line over the merge: {left}..{right}");
+    assert!(cell.w <= right - left + 4.0 + 1.0, "the column is as wide as that line and its margins: {left}..{right} in {cell:?}");
+}
+
+/// #11411 review: turned text starting a vertical merge that runs past the bottom of the page is
+/// laid out again in the room left there (#8529), in shorter lines than the merge's. Its column
+/// keeps the width it has when the merge fits, and the lines that stack past the column are cut
+/// off at the cell's edge instead of running across the next column. Word 16 via COM, this table
+/// with room for the first row only: the same 19.35pt column as when the whole merge fits, the
+/// text wrapped shorter and cut off at the cell's edge.
+#[test]
+fn merged_turned_text_cut_short_by_the_page_stays_in_its_column() {
+    crate::test_fonts();
+    let at = |room: f32| {
+        let mut d = Document::from_text("Before\nAfter");
+        d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.space_after = Some(room);
+        d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(merged_turned_table(false))).unwrap();
+        let mut l = lay(&d);
+        let items = l.pages.swap_remove(0).items;
+        let (rect, clip) = items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Cell { rect, table, row: 0, cell: 0, clip, .. } if table.0 == [1] => Some((*rect, *clip)),
+                _ => None,
+            })
+            .expect("the merge starts on the first page");
+        let rows = items.iter().filter(|it| matches!(it, Placed::Cell { table, cell: 1, .. } if table.0 == [1])).count();
+        let reach = turned_reach(&items, &[1, 0, 0]).unwrap();
+        (rect, clip, rows, reach)
+    };
+    let (whole, clip, rows, (left, right)) = at(0.0);
+    assert_eq!(rows, 2);
+    assert!(!clip && left >= whole.x - 0.5 && right <= whole.x + whole.w + 0.5, "the whole merge fits its column: {left}..{right} in {whole:?}");
+    // Room for the first row only at the bottom of the first page.
+    let (cut, clip, rows, (left, right)) = at(560.0);
+    assert_eq!(rows, 1, "only the first row fits on the first page");
+    assert!((cut.w - whole.w).abs() < 0.01, "the same column: {cut:?} {whole:?}");
+    assert!(right - left > cut.w, "the shorter lines stack wider than the column: {left}..{right} in {cut:?}");
+    assert!(clip, "the cell cuts them off at its edge");
+}
+
+/// #11411 review: the boxes expanded inside a text box are bounded across the layouts that only
+/// measure turned text (which give their boxes back to the budget) and the final layout: nested
+/// tables of turned text each measured several times don't multiply the work past
+/// [`wordcraft_doc::BoxBudget::MAX_NESTED_WORK`].
+#[test]
+fn measuring_nested_turned_text_keeps_text_box_work_bounded() {
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    let inner = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::with_text("X", Default::default()))]);
+    let shape = |story, w, h| InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w,
+        h,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let mut p = Paragraph::with_text("", Default::default());
+    for _ in 0..60 {
+        p.insert_object(0, shape(inner, 8.0, 8.0), &Default::default()).unwrap();
+    }
+    let mut blocks = vec![wordcraft_doc::para_block(p)];
+    // Three tables, each in the turned cell of the next.
+    for _ in 0..3 {
+        let mut t = Table::new(1, 2, 320.0);
+        t.props.style = None;
+        t.grid = vec![12.0, 308.0];
+        for (c, w) in t.rows[0].cells.iter_mut().zip([12.0, 308.0]) {
+            c.props.width = Some(w);
+        }
+        t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+        t.rows[0].cells[0].blocks = blocks;
+        t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+        blocks = vec![Arc::new(Block::Table(t)), wordcraft_doc::para_block(Paragraph::new())];
+    }
+    let outer = d.add_part(wordcraft_doc::PartKind::TextBox, blocks);
+    d.insert_object(&Pos::body(0, 0), shape(outer, 400.0, 600.0), &Default::default()).unwrap();
+    crate::textbox::MOST_NESTED_EXPANSIONS.with(|c| c.set(0));
+    let l = lay(&d);
+    let most = crate::textbox::MOST_NESTED_EXPANSIONS.with(|c| c.get());
+    assert!(most > 0, "the nested boxes are expanded");
+    // Measuring stops at MAX_NESTED_WORK; the layout kept then expands the boxes it shows, at
+    // most MAX_NESTED of them in one layout (here each of the 60 once).
+    let bound = wordcraft_doc::BoxBudget::MAX_NESTED_WORK + wordcraft_doc::BoxBudget::MAX_NESTED;
+    assert!(most <= bound, "{most} boxes expanded inside the outer box");
+    assert!(l.text_boxes <= 1 + wordcraft_doc::BoxBudget::MAX_NESTED, "{} boxes laid out", l.text_boxes);
+}
+
+/// [`merged_turned_table`] with a row without a height whose other cell's text wraps at the width
+/// its column gets (60pt) though not as wide as a page: turned text over the merge, `turned`.
+fn merged_turned_table_wrapping(turned: &str) -> Table {
+    let mut t = merged_turned_table(true);
+    t.grid = vec![12.0, 60.0];
+    for row in &mut t.rows {
+        for (c, w) in row.cells.iter_mut().zip([12.0, 60.0]) {
+            c.props.width = Some(w);
+        }
+    }
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(turned, Default::default()))];
+    t.rows[1].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text Text Text Text Text Text", Default::default()))];
+    t
+}
+
+/// #11411 review: a row without a height that goes on with a vertical merge is as tall as its
+/// other cells' text wrapped at the width autofit gives their columns, not as wide as a page: turned
+/// text starting the merge is measured over the merge as it ends up, so its column is as wide as
+/// its lines (and their margins) and holds them.
+#[test]
+fn an_autofit_column_measures_merged_turned_text_over_a_row_wrapped_at_its_width() {
+    crate::test_fonts();
+    let items = laid_in_body(merged_turned_table_wrapping("ab ab ab ab ab ab"));
+    let cell = autofit_turned_cell(&items);
+    let (left, right) = turned_reach(&items, &[0, 0, 0]).unwrap();
+    let other = items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row: 1, cell: 1, .. } if table.0 == [0] => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    assert!(other.h > 40.0, "the other cell's text wraps at its column's width: {other:?}");
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds the lines: {left}..{right} in {cell:?}");
+    assert!(cell.w <= right - left + 4.0 + 1.0, "the column is as wide as the lines and their margins: {left}..{right} in {cell:?}");
+}
+
+/// #11411 review: the rows several merges of turned text go on through are measured once for all
+/// of them: three merges over the same row cost what one does.
+#[test]
+fn merges_of_turned_text_over_one_row_measure_it_once() {
+    use wordcraft_doc::props::{HeightRule, VMerge};
+    crate::test_fonts();
+    let measures = |merges: usize| {
+        let cols = merges + 1;
+        let mut t = Table::new(2, cols, 320.0);
+        t.props.style = None;
+        t.props.cell_margins = Some([0.0, 2.0, 0.0, 2.0]);
+        t.grid = std::iter::repeat_n(12.0, merges).chain([100.0]).collect();
+        for row in &mut t.rows {
+            for (c, w) in row.cells.iter_mut().zip(t.grid.clone()) {
+                c.props.width = Some(w);
+            }
+        }
+        t.rows[0].props.height = Some(40.0);
+        t.rows[0].props.height_rule = HeightRule::Exact;
+        t.rows[0].cells[merges].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+        t.rows[1].cells[merges].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text Text Text Text", Default::default()))];
+        for c in 0..merges {
+            t.rows[0].cells[c].props.text_direction = TextDirection::Up;
+            t.rows[0].cells[c].props.vmerge = VMerge::Restart;
+            t.rows[0].cells[c].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("ab ab ab", Default::default()))];
+            t.rows[1].cells[c].props.vmerge = VMerge::Continue;
+        }
+        crate::table::ROW_MEASURES.with(|c| c.set(0));
+        laid_in_body(t);
+        crate::table::ROW_MEASURES.with(|c| c.get())
+    };
+    let one = measures(1);
+    assert!(one > 0, "the row is measured");
+    assert_eq!(measures(3), one, "three merges over the row measure it as often as one");
+}
+
+/// An ordinary text box shape (no outline) `w` × `h` showing `story`.
+fn box_shape(story: u32, w: f32, h: f32) -> InlineObject {
+    InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w,
+        h,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    }
+}
+
+/// Whether text of `story` is drawn among `items` (in clipped groups too).
+fn shows_story(items: &[Placed], story: StoryRef) -> bool {
+    items.iter().any(|it| match it {
+        Placed::Clip { items, .. } => shows_story(items, story),
+        Placed::Lines { story: s, .. } => *s == story,
+        _ => false,
+    })
+}
+
+/// A paragraph holding `n` 8pt text boxes each showing `story`.
+fn paragraph_of_boxes(story: u32, n: usize) -> Paragraph {
+    let mut p = Paragraph::with_text("", Default::default());
+    for _ in 0..n {
+        p.insert_object(0, box_shape(story, 8.0, 8.0), &Default::default()).unwrap();
+    }
+    p
+}
+
+/// Three tables of turned text, each in the turned cell of the next, the innermost holding
+/// `inner`: measuring them inside a text box spends its work allowance.
+fn nested_turned_tables(inner: Vec<Arc<Block>>) -> Vec<Arc<Block>> {
+    let mut blocks = inner;
+    for _ in 0..3 {
+        let mut t = Table::new(1, 2, 320.0);
+        t.props.style = None;
+        t.grid = vec![12.0, 308.0];
+        for (c, w) in t.rows[0].cells.iter_mut().zip([12.0, 308.0]) {
+            c.props.width = Some(w);
+        }
+        t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+        t.rows[0].cells[0].blocks = blocks;
+        t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+        blocks = vec![Arc::new(Block::Table(t)), wordcraft_doc::para_block(Paragraph::new())];
+    }
+    blocks
+}
+
+/// #11411 review: the work measuring spends inside an outermost text box doesn't refuse the boxes
+/// the layout kept shows (only `MAX_NESTED` bounds those): a text box in a table whose turned
+/// cell holds nested tables of turned text, laid out after measuring them spent the allowance,
+/// still shows its text. (A linked chain split
+/// by the layout kept so has every box its 64 let in, wherever a later box of it is.)
+#[test]
+fn measuring_s_work_doesn_t_blank_a_box_the_layout_kept_shows() {
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    let inner = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::with_text("X", Default::default()))]);
+    let later = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::with_text("Later", Default::default()))]);
+    let mut blocks = nested_turned_tables(vec![wordcraft_doc::para_block(paragraph_of_boxes(inner, 60))]);
+    // The later box in the outermost table's other cell: laid out after its turned cell is
+    // measured.
+    let mut last = Paragraph::new();
+    last.insert_object(0, box_shape(later, 60.0, 20.0), &Default::default()).unwrap();
+    if let Block::Table(t) = Arc::make_mut(&mut blocks[0]) {
+        t.rows[0].cells[1].blocks.push(wordcraft_doc::para_block(last));
+    }
+    let outer = d.add_part(wordcraft_doc::PartKind::TextBox, blocks);
+    d.insert_object(&Pos::body(0, 0), box_shape(outer, 400.0, 600.0), &Default::default()).unwrap();
+    crate::textbox::MOST_NESTED_EXPANSIONS.with(|c| c.set(0));
+    let l = lay(&d);
+    let most = crate::textbox::MOST_NESTED_EXPANSIONS.with(|c| c.get());
+    assert!(most >= wordcraft_doc::BoxBudget::MAX_NESTED_WORK, "measuring spends the allowance: {most}");
+    assert!(shows_story(&l.pages[0].items, StoryRef::Part(later)), "the later box shows its text");
+}
+
+/// #11411 review: turned text laid out again over its merge lets in the same text boxes its first
+/// layout did. With 63 boxes before it in its outer text box, a linked box takes the 64th place
+/// and the box after it is refused; laid out again, the chain is split again on the same budget,
+/// so the box after it stays refused.
+#[test]
+fn turned_text_laid_out_again_over_a_merge_lets_in_the_same_boxes() {
+    use wordcraft_doc::props::{HeightRule, VMerge};
+    crate::test_fonts();
+    let mut d = Document::from_text("Body\nafter");
+    let inner = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::with_text("X", Default::default()))]);
+    let a = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::with_text("A", Default::default()))]);
+    let b = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::new())]);
+    let u = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::with_text("U", Default::default()))]);
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    let mut t = Table::new(3, 2, 320.0);
+    t.props.style = None;
+    t.props.fixed = true;
+    t.grid = vec![100.0, 220.0];
+    for row in &mut t.rows {
+        for (c, w) in row.cells.iter_mut().zip([100.0, 220.0]) {
+            c.props.width = Some(w);
+        }
+    }
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(paragraph_of_boxes(inner, 63))];
+    for row in &mut t.rows[1..3] {
+        row.props.height = Some(40.0);
+        row.props.height_rule = HeightRule::Exact;
+    }
+    t.rows[1].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[2].cells[0].props.vmerge = VMerge::Continue;
+    t.rows[1].cells[0].props.text_direction = TextDirection::Up;
+    let mut p = Paragraph::new();
+    p.insert_object(0, box_shape(u, 30.0, 12.0), &Default::default()).unwrap();
+    p.insert_object(0, box_shape(a, 30.0, 12.0), &Default::default()).unwrap();
+    t.rows[1].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    let outer = d.add_part(wordcraft_doc::PartKind::TextBox, vec![Arc::new(Block::Table(t)), wordcraft_doc::para_block(Paragraph::new())]);
+    d.insert_object(&Pos::body(0, 0), box_shape(outer, 400.0, 600.0), &Default::default()).unwrap();
+    d.insert_object(&Pos::body(1, 0), box_shape(b, 100.0, 60.0), &Default::default()).unwrap();
+    let l = lay(&d);
+    let items = &l.pages[0].items;
+    assert!(shows_story(items, StoryRef::Part(a)), "the chain takes the 64th place");
+    assert!(!shows_story(items, StoryRef::Part(u)), "the box after it is refused, laid out again too");
+}
+
+/// #11411 review: turned text laid out again over its merge shows the text boxes its first
+/// layout showed without laying them out again: ten boxes in it are expanded ten times inside the
+/// outer text box, not twenty, so the layout kept never expands more than `MAX_NESTED` boxes in
+/// an outermost box.
+#[test]
+fn turned_text_laid_out_again_shows_its_boxes_without_expanding_them_again() {
+    use wordcraft_doc::props::{HeightRule, VMerge};
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    let inner = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::with_text("X", Default::default()))]);
+    let mut t = Table::new(2, 2, 320.0);
+    t.props.style = None;
+    t.props.fixed = true;
+    t.grid = vec![100.0, 220.0];
+    for row in &mut t.rows {
+        row.props.height = Some(40.0);
+        row.props.height_rule = HeightRule::Exact;
+        for (c, w) in row.cells.iter_mut().zip([100.0, 220.0]) {
+            c.props.width = Some(w);
+        }
+    }
+    t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[1].cells[0].props.vmerge = VMerge::Continue;
+    t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(paragraph_of_boxes(inner, 10))];
+    let outer = d.add_part(wordcraft_doc::PartKind::TextBox, vec![Arc::new(Block::Table(t)), wordcraft_doc::para_block(Paragraph::new())]);
+    d.insert_object(&Pos::body(0, 0), box_shape(outer, 400.0, 600.0), &Default::default()).unwrap();
+    crate::textbox::MOST_NESTED_EXPANSIONS.with(|c| c.set(0));
+    let l = lay(&d);
+    let most = crate::textbox::MOST_NESTED_EXPANSIONS.with(|c| c.get());
+    assert!(shows_story(&l.pages[0].items, StoryRef::Part(inner)), "the boxes show their text");
+    assert_eq!(most, 10, "each box is expanded once");
+}
+
+/// #11411 review: nested tables of turned text, two turned cells to a table, seven deep: the
+/// tables laid out stay at what fitting each table once per width costs (10451 before measuring
+/// was isolated in one pass). A turned cell whose text needs the whole length is measured with one
+/// layout, kept when the cells after it need its counts.
+#[test]
+fn seven_levels_of_two_turned_cells_lay_out_no_more_tables() {
+    crate::test_fonts();
+    let mut blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Turned", Default::default()))];
+    for _ in 0..7 {
+        let mut t = Table::new(1, 3, 320.0);
+        t.props.style = None;
+        t.grid = vec![12.0, 12.0, 296.0];
+        for (c, w) in t.rows[0].cells.iter_mut().zip([12.0, 12.0, 296.0]) {
+            c.props.width = Some(w);
+        }
+        for c in &mut t.rows[0].cells[..2] {
+            c.props.text_direction = TextDirection::Up;
+            c.blocks = blocks.clone();
+        }
+        t.rows[0].cells[2].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+        blocks = vec![Arc::new(Block::Table(t)), wordcraft_doc::para_block(Paragraph::new())];
+    }
+    let mut d = Document::from_text("Body");
+    d.insert_block(StoryRef::Body, &Path::top(0), blocks[0].as_ref().clone()).unwrap();
+    crate::table::TABLE_LAYOUTS.with(|c| c.set(0));
+    lay(&d);
+    let layouts = crate::table::TABLE_LAYOUTS.with(|c| c.get());
+    assert!(layouts <= 10451, "{layouts} tables laid out");
+}
+/// #11411 review: measuring turned text for its column doesn't keep the heights it found for
+/// text boxes that resize to fit their text: the layout kept works them out on its own budget. In
+/// a text box whose first row shows 64 boxes, a resizing box in turned text after them can't be
+/// let in, so it keeps its own height (it used to take the height measuring found, with no text).
+#[test]
+fn a_resizing_box_measured_in_turned_text_keeps_its_own_height_when_refused() {
+    use wordcraft_doc::props::HeightRule;
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    let inner = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::with_text("X", Default::default()))]);
+    let tall: Vec<_> = (0..6).map(|_| wordcraft_doc::para_block(Paragraph::with_text("Tall", Default::default()))).collect();
+    let fit = d.add_part(wordcraft_doc::PartKind::TextBox, tall);
+    d.parts.get_mut(&fit).unwrap().body.auto_fit = true;
+    let mut t = Table::new(2, 2, 320.0);
+    t.props.style = None;
+    t.grid = vec![12.0, 308.0];
+    for row in &mut t.rows {
+        for (c, w) in row.cells.iter_mut().zip([12.0, 308.0]) {
+            c.props.width = Some(w);
+        }
+    }
+    t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(paragraph_of_boxes(inner, 64))];
+    t.rows[1].props.height = Some(60.0);
+    t.rows[1].props.height_rule = HeightRule::Exact;
+    t.rows[1].cells[0].props.text_direction = TextDirection::Up;
+    let mut p = Paragraph::new();
+    p.insert_object(0, box_shape(fit, 30.0, 10.0), &Default::default()).unwrap();
+    t.rows[1].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    let outer = d.add_part(wordcraft_doc::PartKind::TextBox, vec![Arc::new(Block::Table(t)), wordcraft_doc::para_block(Paragraph::new())]);
+    d.insert_object(&Pos::body(0, 0), box_shape(outer, 400.0, 600.0), &Default::default()).unwrap();
+    let l = lay(&d);
+    fn frame_of(items: &[Placed], id: u32) -> Option<Rect> {
+        items.iter().find_map(|it| match it {
+            Placed::Clip { items, .. } => frame_of(items, id),
+            Placed::Object { rect, text_box: Some(s), .. } if *s == id => Some(*rect),
+            _ => None,
+        })
+    }
+    let frame = frame_of(&l.pages[0].items, fit).expect("the resizing box's frame");
+    assert!(!shows_story(&l.pages[0].items, StoryRef::Part(fit)), "the box is refused");
+    assert!(frame.w.min(frame.h) < 10.5, "it keeps its own 10pt height: {frame:?}");
+}
+
+/// #11411 review: measuring turned text goes through the cells before it as the table's layout
+/// does: two boxes of one linked chain in earlier cells split the chain once, so its story's list
+/// item ("98989898.") counts once and the turned item after it is "99999999. x y", one line at
+/// its row's exact height (not "100100100100. x y", two), and its column is as wide as that line.
+#[test]
+fn measuring_turned_text_splits_a_linked_chain_once_for_the_cells_before_it() {
+    use wordcraft_doc::numbering::LevelSuffix;
+    use wordcraft_doc::props::HeightRule;
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    let mut items = numbered(&mut d, &["a", "x y"], ParaProps::default());
+    let numbering = Arc::make_mut(&mut d.numbering);
+    let num = items[0].props.numbering.unwrap().num;
+    let abs = numbering.nums.iter().find(|n| n.id == num).unwrap().abstract_id;
+    let level = &mut numbering.abstracts.iter_mut().find(|a| a.id == abs).unwrap().levels[0];
+    (level.start, level.text, level.suffix, level.indent, level.hanging) = (98, "%1%1%1%1.".into(), LevelSuffix::Space, 0.0, 0.0);
+    let (x, a) = (items.pop().unwrap(), items.pop().unwrap());
+    let head = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(a)]);
+    let rest = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::new())]);
+    d.parts.get_mut(&head).unwrap().body.next = Some(rest);
+    let mut t = Table::new(3, 2, 320.0);
+    t.props.style = None;
+    t.props.cell_margins = Some([0.0, 2.0, 0.0, 2.0]);
+    t.grid = vec![12.0, 308.0];
+    for row in &mut t.rows {
+        for (c, w) in row.cells.iter_mut().zip([12.0, 308.0]) {
+            c.props.width = Some(w);
+        }
+    }
+    for (ri, id) in [(0, head), (1, rest)] {
+        let mut p = Paragraph::new();
+        p.insert_object(0, box_shape(id, 100.0, 40.0), &Default::default()).unwrap();
+        t.rows[ri].cells[1].blocks = vec![wordcraft_doc::para_block(p)];
+    }
+    t.rows[2].props.height = Some(85.0);
+    t.rows[2].props.height_rule = HeightRule::Exact;
+    t.rows[2].cells[0].props.text_direction = TextDirection::Up;
+    t.rows[2].cells[0].blocks = vec![wordcraft_doc::para_block(x)];
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    let items = lay(&d).pages.swap_remove(0).items;
+    let (cell, (left, right)) = turned_cell_and_reach(&items, 2);
+    assert!(right - left < 20.0, "one line: {left}..{right}");
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds the line: {left}..{right} in {cell:?}");
+    assert!(cell.w <= right - left + 4.0 + 1.0, "the column is as wide as that line and its margins: {left}..{right} in {cell:?}");
+}
+
+/// #11411 review: measuring a cell for its column's width doesn't count its equations; only the
+/// layout that goes through the cells before turned text does, once: an automatic equation in the
+/// first row makes the turned cell's measured with one equation counted before it, as it is laid
+/// out (not two).
+#[test]
+fn turned_text_is_measured_after_the_equations_before_it_counted_once() {
+    use wordcraft_doc::props::HeightRule;
+    crate::test_fonts();
+    let eq_para = || {
+        let mut p = Paragraph::new();
+        p.insert_object(
+            0,
+            InlineObject::Equation {
+                linear: "a=b#".into(),
+                display: true,
+                math: wordcraft_doc::math::Math { nodes: wordcraft_doc::math::parse_linear("a=b#"), ..Default::default() },
+            },
+            &Default::default(),
+        )
+        .unwrap();
+        wordcraft_doc::para_block(p)
+    };
+    let mut d = Document::from_text("Body");
+    let mut t = Table::new(2, 2, 320.0);
+    t.props.style = None;
+    t.grid = vec![12.0, 308.0];
+    for row in &mut t.rows {
+        for (c, w) in row.cells.iter_mut().zip([12.0, 308.0]) {
+            c.props.width = Some(w);
+        }
+    }
+    t.rows[0].cells[1].blocks = vec![eq_para()];
+    t.rows[1].props.height = Some(60.0);
+    t.rows[1].props.height_rule = HeightRule::Exact;
+    t.rows[1].cells[0].props.text_direction = TextDirection::Up;
+    t.rows[1].cells[0].blocks = vec![eq_para()];
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    crate::table::TURNED_MEASURED_EQ.with(|v| v.borrow_mut().clear());
+    lay(&d);
+    let seen = crate::table::TURNED_MEASURED_EQ.with(|v| v.borrow().clone());
+    assert!(!seen.is_empty(), "the turned cell is measured");
+    assert!(seen.iter().all(|&n| n == 1), "measured after one equation: {seen:?}");
+}
+
+/// #11411 review: a text box in turned text that the page cuts short (laid out again in the room
+/// left, its cell cut off at its edge) has its text cut off with the cell's: the box's lines, a
+/// story of their own, are drawn in the cell's clip like the cell's own lines.
+#[test]
+fn a_text_box_in_turned_text_cut_short_by_the_page_is_cut_off_with_its_cell() {
+    crate::test_fonts();
+    let mut d = Document::from_text("Before\nAfter");
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.space_after = Some(560.0);
+    d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(merged_turned_table(false))).unwrap();
+    text_box_at(&mut d, &Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 }, "Zz", 30.0, 14.0, Default::default());
+    let l = lay(&d);
+    let clipped = l.pages[0].items.iter().any(|it| matches!(it, Placed::Cell { table, row: 0, cell: 0, clip: true, .. } if table.0 == [1]));
+    assert!(clipped, "the page cuts the merge short and its cell is cut off");
+    /// The texts of the glyph runs among `draws`, and whether each is drawn in a clip.
+    fn texts(draws: &[display::Draw], clipped: bool, out: &mut Vec<(String, bool)>) {
+        for d in draws {
+            match d {
+                display::Draw::Glyphs { text, .. } => out.push((text.clone(), clipped)),
+                display::Draw::Clip { items, .. } => texts(items, true, out),
+                display::Draw::Rotated { items, .. } | display::Draw::Turned { items, .. } => texts(items, clipped, out),
+                _ => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    texts(&display::page_display(&d, &l.pages[0], &display::DisplayOptions::default()), false, &mut found);
+    let boxed: Vec<_> = found.iter().filter(|(t, _)| t.contains("Zz")).collect();
+    assert!(!boxed.is_empty(), "the box's text is drawn: {found:?}");
+    assert!(boxed.iter().all(|(_, c)| *c), "and cut off with the cell: {boxed:?}");
+}
+/// #11411 review: a linked box the work allowance of the outermost text box it is in leaves blank
+/// doesn't leave its chain blank for the layout: a later box of the chain anchored in the body
+/// gets its share of the text.
+#[test]
+fn a_chain_refused_inside_a_spent_text_box_still_flows_into_the_body() {
+    crate::test_fonts();
+    let mut d = Document::from_text("Body\nafter");
+    let inner = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::with_text("X", Default::default()))]);
+    let shape = |story, w, h| InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w,
+        h,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let mut p = Paragraph::with_text("", Default::default());
+    for _ in 0..60 {
+        p.insert_object(0, shape(inner, 8.0, 8.0), &Default::default()).unwrap();
+    }
+    // Three tables of turned text, each in the turned cell of the next: measuring them spends the
+    // outer box's work allowance.
+    let mut blocks = vec![wordcraft_doc::para_block(p)];
+    for _ in 0..3 {
+        let mut t = Table::new(1, 2, 320.0);
+        t.props.style = None;
+        t.grid = vec![12.0, 308.0];
+        for (c, w) in t.rows[0].cells.iter_mut().zip([12.0, 308.0]) {
+            c.props.width = Some(w);
+        }
+        t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+        t.rows[0].cells[0].blocks = blocks;
+        t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+        blocks = vec![Arc::new(Block::Table(t)), wordcraft_doc::para_block(Paragraph::new())];
+    }
+    let outer = d.add_part(wordcraft_doc::PartKind::TextBox, blocks);
+    d.insert_object(&Pos::body(0, 0), shape(outer, 400.0, 600.0), &Default::default()).unwrap();
+    // Linked box `a` after the tables in the outer box, `b` in the body after it.
+    let end = d.parts[&outer].blocks.len() - 1;
+    let a = text_box_at(&mut d, &Pos { story: StoryRef::Part(outer), path: Path::top(end), off: 0 }, "", 60.0, 20.0, Default::default());
+    let b = text_box_at(&mut d, &Pos::body(1, 0), "", 200.0, 200.0, Default::default());
+    let story: Vec<_> = ["One", "Two", "Three", "Four", "Five", "Six"]
+        .iter()
+        .map(|s| wordcraft_doc::para_block(Paragraph::with_text(s, Default::default())))
+        .collect();
+    let part = d.parts.get_mut(&a).unwrap();
+    part.blocks = story;
+    part.body.next = Some(b);
+    crate::textbox::MOST_NESTED_EXPANSIONS.with(|c| c.set(0));
+    let l = lay(&d);
+    let most = crate::textbox::MOST_NESTED_EXPANSIONS.with(|c| c.get());
+    assert!(most >= wordcraft_doc::BoxBudget::MAX_NESTED_WORK, "the outer box spends its allowance: {most}");
+    let shown = |items: &[Placed]| items.iter().any(|it| matches!(it, Placed::Lines { story, .. } if *story == StoryRef::Part(a)));
+    assert!(l.pages.iter().any(|p| shown(&p.items)), "box `b` in the body shows the chain's text");
+}
+
+/// A document with a list whose labels are long and followed by a space ("999999." for its first
+/// item, "101010101010." for its second), and its items "a" and "x y".
+fn long_labelled_items(d: &mut Document) -> (Paragraph, Paragraph) {
+    use wordcraft_doc::numbering::LevelSuffix;
+    let mut items = numbered(d, &["a", "x y"], ParaProps::default());
+    let numbering = Arc::make_mut(&mut d.numbering);
+    let num = items[0].props.numbering.unwrap().num;
+    let abs = numbering.nums.iter().find(|n| n.id == num).unwrap().abstract_id;
+    let level = &mut numbering.abstracts.iter_mut().find(|a| a.id == abs).unwrap().levels[0];
+    (level.start, level.text, level.suffix, level.indent, level.hanging) = (9, "%1%1%1%1%1%1.".into(), LevelSuffix::Space, 0.0, 0.0);
+    let x = items.pop().unwrap();
+    (items.pop().unwrap(), x)
+}
+
+/// #11411 review: turned text is measured for its autofit column with the list numbers it is laid
+/// out with: a list item counted in the first row makes the turned item in the second (a row of an
+/// exact height) "101010101010. x y", which takes two lines there, not "999999. x y" on one.
+#[test]
+fn an_autofit_column_measures_turned_text_with_the_list_numbers_before_it() {
+    use wordcraft_doc::props::HeightRule;
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    let (a, x) = long_labelled_items(&mut d);
+    let mut t = Table::new(2, 2, 320.0);
+    t.props.style = None;
+    t.props.cell_margins = Some([0.0, 2.0, 0.0, 2.0]);
+    t.grid = vec![12.0, 308.0];
+    for row in &mut t.rows {
+        for (c, w) in row.cells.iter_mut().zip([12.0, 308.0]) {
+            c.props.width = Some(w);
+        }
+    }
+    t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(a)];
+    t.rows[1].props.height = Some(75.0);
+    t.rows[1].props.height_rule = HeightRule::Exact;
+    t.rows[1].cells[0].props.text_direction = TextDirection::Up;
+    t.rows[1].cells[0].blocks = vec![wordcraft_doc::para_block(x)];
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    let items = lay(&d).pages.swap_remove(0).items;
+    let cell = items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row: 1, cell: 0, .. } if table.0 == [0] => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    let (left, right) = turned_reach(&items, &[0, 1, 0]).unwrap();
+    assert!(right - left > 30.0, "the item takes two lines: {left}..{right}");
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds both lines: {left}..{right} in {cell:?}");
+}
+
+/// A body table of `rows` rows (an autofit grid of a 12pt column and a `wide` one, no style, 2pt
+/// side margins) for the list-number tests below, first in a document with
+/// [`long_labelled_items`]; `fill` sets its rows up with the items ("a", "x y").
+fn lay_list_table(rows: usize, wide: f32, fill: impl FnOnce(&mut Table, Paragraph, Paragraph)) -> Vec<Placed> {
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    let (a, x) = long_labelled_items(&mut d);
+    let mut t = Table::new(rows, 2, 320.0);
+    t.props.style = None;
+    t.props.cell_margins = Some([0.0, 2.0, 0.0, 2.0]);
+    t.grid = vec![12.0, wide];
+    for row in &mut t.rows {
+        for (c, w) in row.cells.iter_mut().zip([12.0, wide]) {
+            c.props.width = Some(w);
+        }
+    }
+    fill(&mut t, a, x);
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    lay(&d).pages.swap_remove(0).items
+}
+
+/// Row `ri` of `t`: exactly `h` points tall, or without a height.
+fn set_row_height(t: &mut Table, ri: usize, h: Option<f32>) {
+    t.rows[ri].props.height = h;
+    t.rows[ri].props.height_rule = if h.is_some() { wordcraft_doc::props::HeightRule::Exact } else { Default::default() };
+}
+
+/// Make cell 0 of rows `rows` (from the first) a vertical merge of turned text holding `blocks`.
+fn turned_merge(t: &mut Table, rows: std::ops::Range<usize>, blocks: Vec<Arc<Block>>) {
+    use wordcraft_doc::props::VMerge;
+    let first = rows.start;
+    for ri in rows {
+        t.rows[ri].cells[0].props.vmerge = if ri == first { VMerge::Restart } else { VMerge::Continue };
+    }
+    t.rows[first].cells[0].props.text_direction = TextDirection::Up;
+    t.rows[first].cells[0].blocks = blocks;
+}
+
+/// The rectangle of cell 0 of row `ri` of the body's first table, and how far the turned lines
+/// in it reach across the page.
+fn turned_cell_and_reach(items: &[Placed], ri: u32) -> (Rect, (f32, f32)) {
+    let cell = items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row, cell: 0, .. } if table.0 == [0] && *row == ri as usize => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    (cell, turned_reach(items, &[0, ri, 0]).unwrap())
+}
+
+/// #11411 review: turned text starting a vertical merge over a row without a height (measured
+/// again once the columns are fitted) is measured with the list numbers it is laid out with: an
+/// item counted in the first row makes the merge's item "101010101010. x y", two lines over the
+/// merge, not "999999. x y" on one.
+#[test]
+fn a_turned_merge_is_measured_with_the_list_numbers_of_the_rows_before_it() {
+    let items = lay_list_table(3, 308.0, |t, a, x| {
+        t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(a)];
+        set_row_height(t, 1, Some(60.0));
+        turned_merge(t, 1..3, vec![wordcraft_doc::para_block(x)]);
+        t.rows[1].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+        t.rows[2].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+    });
+    let (cell, (left, right)) = turned_cell_and_reach(&items, 1);
+    assert!(right - left > 30.0, "the item takes two lines: {left}..{right}");
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds both lines: {left}..{right} in {cell:?}");
+}
+
+/// #11411 review: a list item in a row a turned merge goes on through is measured for the row's
+/// height with its own list number: "101010101010. x y" (after "a" in the first row) takes two
+/// lines in its 90pt column, so the merge is long enough for its turned text on one line, and
+/// the column is as wide as that line.
+#[test]
+fn a_list_item_in_a_row_a_turned_merge_goes_on_through_is_measured_with_its_number() {
+    let items = lay_list_table(2, 90.0, |t, a, x| {
+        set_row_height(t, 0, Some(60.0));
+        turned_merge(t, 0..2, vec![wordcraft_doc::para_block(Paragraph::with_text("ab ab ab ab ab ab", Default::default()))]);
+        t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(a)];
+        t.rows[1].cells[1].blocks = vec![wordcraft_doc::para_block(x)];
+    });
+    let other = items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row: 1, cell: 1, .. } if table.0 == [0] => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    assert!(other.h > 30.0, "the item takes two lines in its column: {other:?}");
+    let (cell, (left, right)) = turned_cell_and_reach(&items, 0);
+    assert!(right - left < 20.0, "one line over the merge: {left}..{right}");
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds the line: {left}..{right} in {cell:?}");
+    assert!(cell.w <= right - left + 4.0 + 1.0, "the column is as wide as that line and its margins: {left}..{right} in {cell:?}");
+}
+
+/// #11411 review: a list item in a row a turned merge goes on through counts for the turned text
+/// after it: the item there ("999999. a") makes the turned item in the next row "101010101010.
+/// x y", two lines at that row's exact height, and its column holds both.
+#[test]
+fn a_list_item_in_a_row_a_turned_merge_goes_on_through_counts_for_the_cells_after_it() {
+    let items = lay_list_table(3, 308.0, |t, a, x| {
+        set_row_height(t, 0, Some(60.0));
+        turned_merge(t, 0..2, vec![wordcraft_doc::para_block(Paragraph::with_text("ab", Default::default()))]);
+        t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+        t.rows[1].cells[1].blocks = vec![wordcraft_doc::para_block(a)];
+        set_row_height(t, 2, Some(75.0));
+        t.rows[2].cells[0].props.text_direction = TextDirection::Up;
+        t.rows[2].cells[0].blocks = vec![wordcraft_doc::para_block(x)];
+    });
+    let (cell, (left, right)) = turned_cell_and_reach(&items, 2);
+    assert!(right - left > 30.0, "the item takes two lines: {left}..{right}");
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds both lines: {left}..{right} in {cell:?}");
+}
+
+/// #11411 review, with #11458: a hidden end-of-cell mark takes no room across a turned cell, so
+/// an autofit column is measured without it: "Tx" and a closing line break (12pt after) in a cell
+/// that hides its mark gets the column "Tx" alone gets, not room for the mark's line too.
+#[test]
+fn an_autofit_column_leaves_out_a_hidden_mark_of_turned_text() {
+    let br = wordcraft_doc::para::LINE_BREAK.to_string();
+    let width = |text: &str, hide: bool| {
+        let mut p = Paragraph::with_text(text, Default::default());
+        p.props.space_after = Some(12.0);
+        lay_turned_cell_in_autofit_table_with(vec![wordcraft_doc::para_block(p)], |c| c.props.hide_mark = hide).1.w
+    };
+    let plain = width("Tx", false);
+    let hidden = width(&format!("Tx{br}"), true);
+    let shown = width(&format!("Tx{br}"), false);
+    assert!((hidden - plain).abs() < 0.5, "the hidden mark's line takes no room: {hidden} vs {plain}");
+    assert!(shown > plain + 10.0, "a mark that shows takes its line: {shown} vs {plain}");
+}
+/// #11411 review: the widths fitted for a table nested in turned text are kept only for the list
+/// numbers they were fitted with. Here the nested table's turned cell holds a list item whose label
+/// is long ("999999." before the outer table's first row counts an item, "101010101010." after):
+/// measured for the outer column before the first row, the item takes one line at the nested row's
+/// exact height, laid out after it two. The nested column is fitted again for the item's real
+/// label and holds both lines.
+#[test]
+fn a_nested_table_s_widths_follow_the_list_numbers_it_is_laid_out_with() {
+    use wordcraft_doc::props::HeightRule;
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    let (a, x) = long_labelled_items(&mut d);
+    let two_cols = |cells: [Vec<Arc<Block>>; 2]| {
+        let mut t = Table::new(1, 2, 320.0);
+        t.props.style = None;
+        t.props.cell_margins = Some([0.0, 2.0, 0.0, 2.0]);
+        t.grid = vec![12.0, 308.0];
+        for ((c, w), blocks) in t.rows[0].cells.iter_mut().zip([12.0, 308.0]).zip(cells) {
+            c.props.width = Some(w);
+            c.blocks = blocks;
+        }
+        t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+        t
+    };
+    let text = || vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+    let mut nested = two_cols([vec![wordcraft_doc::para_block(x)], text()]);
+    nested.rows[0].props.height = Some(75.0);
+    nested.rows[0].props.height_rule = HeightRule::Exact;
+    let mut outer = two_cols([vec![Arc::new(Block::Table(nested)), wordcraft_doc::para_block(Paragraph::new())], text()]);
+    // The first row counts the list's first item.
+    let mut first = outer.rows[0].clone();
+    first.cells[0].props.text_direction = TextDirection::Horizontal;
+    first.cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::new())];
+    first.cells[1].blocks = vec![wordcraft_doc::para_block(a)];
+    outer.rows.insert(0, first);
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(outer)).unwrap();
+    let items = lay(&d).pages.swap_remove(0).items;
+    let nested_at = [0u32, 1, 0, 0];
+    let cell = items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row: 0, cell: 0, .. } if table.0 == nested_at => Some(*rect),
+            _ => None,
+        })
+        .expect("the nested table's turned cell");
+    // The nested table turns with the outer cell: its turned column runs across the page's
+    // height, so compare the narrow sides of the cell and of its lines.
+    let lines = items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { path, .. } if path.0.starts_with(&[0, 1, 0, 0, 0, 0]) => it.turned_bounds(),
+            _ => None,
+        })
+        .reduce(|a, b| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            Rect::new(x, y, (a.x + a.w).max(b.x + b.w) - x, (a.y + a.h).max(b.y + b.h) - y)
+        })
+        .expect("the item's lines");
+    let (across, column) = (lines.w.min(lines.h), cell.w.min(cell.h));
+    assert!(across > 30.0, "the item takes two lines: {lines:?}");
+    assert!(column + 0.5 >= across, "the nested column holds both lines: {lines:?} in {cell:?}");
+}
+/// #11411 review: a table nested in turned text is fitted to its columns once for each width it is
+/// laid out at, not again each time the turned cell is measured: a level more of nested tables of
+/// turned text about doubles the tables laid out (the cell's probe and its layout), as it does
+/// when the columns aren't measured, instead of multiplying them by four.
+#[test]
+fn nested_tables_of_turned_text_are_fitted_once_per_width() {
+    crate::test_fonts();
+    let layouts = |n: usize| {
+        let mut blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Turned", Default::default()))];
+        for _ in 0..n {
+            let mut t = Table::new(1, 2, 320.0);
+            t.props.style = None;
+            t.grid = vec![12.0, 308.0];
+            for (c, w) in t.rows[0].cells.iter_mut().zip([12.0, 308.0]) {
+                c.props.width = Some(w);
+            }
+            t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+            t.rows[0].cells[0].blocks = blocks;
+            t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+            blocks = vec![Arc::new(Block::Table(t)), wordcraft_doc::para_block(Paragraph::new())];
+        }
+        let mut d = Document::from_text("Body");
+        d.insert_block(StoryRef::Body, &Path::top(0), blocks[0].as_ref().clone()).unwrap();
+        crate::table::TABLE_LAYOUTS.with(|c| c.set(0));
+        lay(&d);
+        crate::table::TABLE_LAYOUTS.with(|c| c.get())
+    };
+    let (five, six) = (layouts(5), layouts(6));
+    assert!(six < 3 * five, "a level more: {five} → {six} tables laid out");
+}
+
+/// #11411 review: measuring a header table's turned text for its column doesn't place the
+/// cell's page-positioned floats on the page: the header draws each one once.
+#[test]
+fn a_header_float_in_turned_text_is_placed_once() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    crate::test_fonts();
+    let mut doc = Document::from_text("Body");
+    let mut cell = Paragraph::with_text("Cell", Default::default());
+    let float =
+        Float { wrap: Wrap::BehindText, h_rel: Anchor::Page, v_rel: Anchor::Page, outside_cell: true, x: 300.0, y: 20.0, ..Default::default() };
+    cell.insert_object(0, rect_shape(40.0, 10.0, float), &Default::default()).unwrap();
+    let mut t = Table::new(1, 2, 320.0);
+    t.props.style = None;
+    t.grid = vec![12.0, 308.0];
+    for (c, w) in t.rows[0].cells.iter_mut().zip([12.0, 308.0]) {
+        c.props.width = Some(w);
+    }
+    t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(cell)];
+    t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+    let header = doc.add_part(wordcraft_doc::PartKind::Header, vec![Arc::new(Block::Table(t)), wordcraft_doc::para_block(Paragraph::new())]);
+    doc.last_section.headers.default = Some(header);
+    let laid = lay(&doc);
+    assert_eq!(shapes(&laid.pages[0].header).len(), 1, "the float once");
 }
 
 /// The probe is skipped inside a text box: the box's own layout decides its size, so turned text

@@ -26,8 +26,9 @@ pub(crate) struct Chains {
     /// Box → (chain, place in it).
     member: HashMap<u32, (usize, usize)>,
     chains: Vec<Vec<u32>>,
-    /// Each chain's text split over its boxes: per box, items in its unturned frame.
-    flows: HashMap<usize, Vec<Vec<Placed>>>,
+    /// Each chain's text split over its boxes: per box, items in its unturned frame. A layout made
+    /// only to measure takes back the splits it adds ([`crate::ctx::Retained`]).
+    flows: crate::ctx::Journaled<usize, Vec<Vec<Placed>>>,
     /// Linked boxes sized as a share of the page or a margin that the pass before drew on an even
     /// page ([`chain_pages`]): their text is split at the size they have there.
     pages: Arc<ChainPages>,
@@ -46,6 +47,17 @@ impl Chains {
         Chains { pages, ..Default::default() }
     }
 
+    /// Where the chains split from now on start ([`Chains::rollback`]).
+    pub(crate) fn mark(&self) -> usize {
+        self.flows.mark()
+    }
+
+    /// Forget the chains split since `mark`: splitting a chain counts its list numbers, equations
+    /// and box, so the layout that is kept splits it again.
+    pub(crate) fn rollback(&mut self, mark: usize) {
+        self.flows.rollback(mark);
+    }
+
     fn build(&mut self, doc: &wordcraft_doc::Document) {
         if self.built {
             return;
@@ -61,6 +73,27 @@ impl Chains {
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Boxes expanded inside the outermost box expanded last, and the most so far, for tests.
+    static NESTED_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static MOST_NESTED_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Start expanding text box story `id` on the layout's budget ([`wordcraft_doc::BoxBudget::enter`]).
+fn enter_box(ctx: &mut Ctx, id: u32) -> bool {
+    #[cfg(test)]
+    let nested = ctx.boxes.inside();
+    let entered = ctx.boxes.enter(id);
+    #[cfg(test)]
+    if entered {
+        let n = if nested { NESTED_EXPANSIONS.with(|c| c.get()) + 1 } else { 0 };
+        NESTED_EXPANSIONS.with(|c| c.set(n));
+        MOST_NESTED_EXPANSIONS.with(|c| c.set(c.get().max(n)));
+    }
+    entered
 }
 
 /// The story text box `id` shows: the first box's, for a box linked from another.
@@ -118,21 +151,99 @@ fn lay(ctx: &mut Ctx, id: u32, blocks: &Blocks, len: f32, vert: TextVert, depth:
 pub(crate) fn box_items(ctx: &mut Ctx, id: u32, rect: Rect, depth: usize) -> Vec<Placed> {
     let body = ctx.doc.parts.get(&id).map(|p| p.body).unwrap_or_default();
     let (len, across) = frame(&body, rect.w, rect.h);
-    let items = match chain_share(ctx, id, depth) {
-        Some(items) => items,
-        None => {
-            if !ctx.boxes.enter(id) {
-                return Vec::new();
+    // The layout kept shows a box laid out again as the first layout showed it ([`Takes`]).
+    let key = (id, [rect.w.to_bits(), rect.h.to_bits()]);
+    let kept = !ctx.boxes.measuring();
+    let shown = match kept.then(|| ctx.takes.next(key)).flatten() {
+        Some(shown) => shown,
+        None => match chain_share(ctx, id, depth) {
+            Some(items) => Some(items),
+            None if !enter_box(ctx, id) => None,
+            None => {
+                let blocks = ctx.doc.parts.get(&id).map(|p| p.blocks.clone()).unwrap_or_default();
+                let inner = lay(ctx, id, &blocks, len, body.vert, depth);
+                ctx.boxes.leave();
+                // Text that doesn't fit inside the margins is hidden, as in Word; a box that
+                // resizes to fit its text shows it all (#743).
+                Some(if body.auto_fit { inner } else { fit_box(inner, across) })
             }
-            let blocks = ctx.doc.parts.get(&id).map(|p| p.blocks.clone()).unwrap_or_default();
-            let inner = lay(ctx, id, &blocks, len, body.vert, depth);
-            ctx.boxes.leave();
-            // Text that doesn't fit inside the margins is hidden, as in Word; a box that resizes
-            // to fit its text shows it all (#743).
-            if body.auto_fit { inner } else { fit_box(inner, across) }
-        }
+        },
     };
-    place(items, &body, rect, across)
+    if kept {
+        ctx.takes.record(key, &shown);
+    }
+    shown.map_or_else(Vec::new, |items| place(items, &body, rect, across))
+}
+
+/// A text box shown by a layout: its story and frame size (as bits), and its text in its frame,
+/// or `None` if the budget left it blank.
+pub(crate) type Shown = (u32, [u32; 2], Option<Vec<Placed>>);
+
+/// The text boxes the layout kept shows while a turned table cell is laid out, in order, so that
+/// laying the cell out again (at another length, [`crate::table::lay_out_again`]) shows the same
+/// ones with the same text without laying them out, or counting them, again: the budget the first
+/// layout spent isn't spent twice, and boxes it left blank stay blank. Layouts that only measure
+/// leave them alone.
+#[derive(Default)]
+pub(crate) struct Takes {
+    open: Vec<Take>,
+}
+
+enum Take {
+    /// A first layout: the boxes it shows.
+    Record(Vec<Shown>),
+    /// A layout again: the boxes the first one showed, the next one, and whether they still match.
+    Play(Vec<Shown>, usize, bool),
+}
+
+impl Takes {
+    /// Start noting the boxes a layout shows ([`Takes::end_record`]).
+    pub(crate) fn start_record(&mut self) {
+        self.open.push(Take::Record(Vec::new()));
+    }
+
+    /// The boxes shown since [`Takes::start_record`].
+    pub(crate) fn end_record(&mut self) -> Vec<Shown> {
+        match self.open.pop() {
+            Some(Take::Record(shown)) => shown,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Show `shown` (noted by a first layout) again in order, until [`Takes::end_play`].
+    pub(crate) fn start_play(&mut self, shown: Vec<Shown>) {
+        self.open.push(Take::Play(shown, 0, true));
+    }
+
+    pub(crate) fn end_play(&mut self) {
+        self.open.pop();
+    }
+
+    /// The box `key` shows next in the layouts being done again: from the innermost one whose
+    /// boxes still match (each moves on to its next box).
+    fn next(&mut self, key: (u32, [u32; 2])) -> Option<Option<Vec<Placed>>> {
+        let mut found = None;
+        for take in &mut self.open {
+            if let Take::Play(shown, at, ok) = take {
+                let here = shown.get(*at).filter(|(id, size, _)| (*id, *size) == key);
+                *ok &= here.is_some();
+                *at += 1;
+                if *ok {
+                    found = here.map(|(.., items)| items.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// Note box `key` showing `shown` in the first layouts being done.
+    fn record(&mut self, key: (u32, [u32; 2]), shown: &Option<Vec<Placed>>) {
+        for take in &mut self.open {
+            if let Take::Record(all) = take {
+                all.push((key.0, key.1, shown.clone()));
+            }
+        }
+    }
 }
 
 /// The height of a `w` wide text box `id` that resizes to fit its text (`a:spAutoFit`): its text's
@@ -144,7 +255,7 @@ pub(crate) fn fitted_height(ctx: &mut Ctx, id: u32, w: f32) -> Option<f32> {
         return None;
     }
     ctx.chains.build(ctx.doc);
-    if ctx.chains.member.contains_key(&id) || !ctx.boxes.enter(id) {
+    if ctx.chains.member.contains_key(&id) || !enter_box(ctx, id) {
         return None;
     }
     let blocks = ctx.doc.parts.get(&id).map(|p| p.blocks.clone()).unwrap_or_default();
@@ -383,13 +494,16 @@ pub(crate) fn chain_pages(doc: &wordcraft_doc::Document, pages: &[crate::Page]) 
     ChainPages { even, headers }
 }
 
-/// Box `id`'s share of its chain's text (items in its unturned frame), if it is linked.
+/// Box `id`'s share of its chain's text (items in its unturned frame), if it is linked. A chain
+/// the budget doesn't let in here ([`wordcraft_doc::BoxBudget::enter`]) gives the box nothing and
+/// isn't split: whether it is let in depends on where the box is (inside which boxes, after how
+/// much work in its outermost box), so a box of the chain elsewhere (in the body) tries again.
 fn chain_share(ctx: &mut Ctx, id: u32, depth: usize) -> Option<Vec<Placed>> {
     ctx.chains.build(ctx.doc);
     let (ci, k) = *ctx.chains.member.get(&id)?;
     if !ctx.chains.flows.contains_key(&ci) {
         let chain = ctx.chains.chains.get(ci).cloned().unwrap_or_default();
-        let flow = flow(ctx, &chain, depth);
+        let Some(flow) = flow(ctx, &chain, depth) else { return Some(Vec::new()) };
         ctx.chains.flows.insert(ci, flow);
     }
     Some(ctx.chains.flows.get(&ci).and_then(|f| f.get(k)).cloned().unwrap_or_default())
@@ -469,11 +583,12 @@ fn flow_key(len: f32, vert: TextVert) -> (i32, TextVert) {
     ((len * 20.0).round() as i32, vert)
 }
 
-/// Split the text of `chain`'s first box over its boxes.
-fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
-    let Some(&head) = chain.first() else { return Vec::new() };
-    if !ctx.boxes.enter(head) {
-        return vec![Vec::new(); chain.len()];
+/// Split the text of `chain`'s first box over its boxes; `None` if the budget doesn't let the
+/// chain in here.
+fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Option<Vec<Vec<Placed>>> {
+    let Some(&head) = chain.first() else { return Some(Vec::new()) };
+    if !enter_box(ctx, head) {
+        return None;
     }
     let ids: BTreeSet<u32> = chain.iter().copied().collect();
     let sizes = chain_sizes(ctx, &ids);
@@ -534,7 +649,7 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
         (ctx.counters, ctx.eq_count) = a;
     }
     ctx.boxes.leave();
-    out
+    Some(out)
 }
 
 /// Where `cut` is in a layout: the top of the line holding its byte.
