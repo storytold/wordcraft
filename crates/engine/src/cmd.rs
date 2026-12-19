@@ -27,6 +27,7 @@ pub mod lists;
 pub mod mailings;
 pub mod md_source;
 pub mod moves;
+pub mod nav;
 pub mod objects;
 pub mod options;
 pub mod outline;
@@ -66,6 +67,7 @@ pub fn registry() -> Registry {
     let mut v = Vec::new();
     v.extend(text::specs());
     v.extend(caret::specs());
+    v.extend(nav::specs());
     v.extend(column::specs());
     v.extend(edit::specs());
     v.extend(paste::specs());
@@ -144,17 +146,34 @@ pub fn sel_result(s: &Session) -> CmdResult {
     Ok(json!({"anchor": pos_json(&s.sel.anchor), "focus": pos_json(&s.sel.focus)}))
 }
 
-/// The paragraphs the selection covers: those between its ends (not the next one when it ends at
-/// that one's start, #418) or, for whole table cells that aren't one run of the text (part of a
-/// column), just the cells' own.
+/// The paths the selection covers, without their stories. Only for read-only checks that do not
+/// resolve a paragraph: a disjoint column can span stories, so editing consumers must use
+/// [`selected_positions`] and resolve each paragraph with its own story.
 pub fn selected_paths(s: &Session) -> Vec<wordcraft_doc::Path> {
-    if s.cell_range().is_some()
-        && let Some(segs) = s.column_segments()
-    {
-        return segs.iter().map(|(a, _)| a.path.clone()).collect();
+    selected_positions(s).into_iter().map(|p| p.path).collect()
+}
+
+/// The paragraphs the selection covers, with the story each one belongs to. A disjoint column can
+/// span stories (a body table and a header table at the same cell coordinates), so callers that
+/// edit paragraphs must not resolve every path in the focus story.
+pub fn selected_positions(s: &Session) -> Vec<Pos> {
+    // WordCraft-Nav: a style "Select All Instances" is a disjoint column of paragraphs, not a
+    // table cell range. Honour its segments whatever produced them, so formatting applies only to
+    // the matching paragraphs and not to everything between the first and last instance.
+    if let Some(segs) = s.column_segments() {
+        // Select All on a widely used style can produce thousands of segments. Keep a set of the
+        // already emitted paragraph keys instead of rescanning `out` for every segment.
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<Pos> = Vec::new();
+        for (a, _) in segs {
+            if seen.insert((a.story, a.path.clone())) {
+                out.push(Pos { story: a.story, path: a.path.clone(), off: 0 });
+            }
+        }
+        return out;
     }
     let (a, b) = s.sel.ordered();
-    s.doc.para_paths_in(&a, &b)
+    s.doc.para_paths_in(&a, &b).into_iter().map(|path| Pos { story: a.story, path, off: 0 }).collect()
 }
 
 /// What one selection deletion actually did, for IME outcome classification.
@@ -241,10 +260,13 @@ pub fn join_next_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Pa
     }
     let next = path.with_last(path.last().saturating_add(1));
     let len = s.doc.para(story, path).map(|p| p.len()).unwrap_or(0);
-    let revs = s.doc.para(story, &next).map(|p| (p.mark.ins, p.mark.del)).unwrap_or_default();
+    // #10131 review 4903771216: keep the next paragraph's *full* mark, not only its insertion
+    // and deletion ids. A structural paste can put a heading's differently-sized mark on the
+    // right half; on Reject All the join restored the text but dropped that mark formatting.
+    let mark = s.doc.para(story, &next).map(|p| p.mark.clone()).unwrap_or_default();
     s.doc.delete_range(&Pos { story, path: path.clone(), off: len }, &Pos { story, path: next, off: 0 })?;
     let p = s.doc.para_mut(story, path)?;
-    (p.mark.ins, p.mark.del) = revs;
+    p.mark = mark;
     p.touch();
     Ok(true)
 }
@@ -889,5 +911,27 @@ mod saved_time_tests {
             let problem = epoch_problem(Some(loud)).unwrap_or_else(|| panic!("{loud:?} should be reported"));
             assert!(problem.contains(&format!("{loud:?}")) && problem.contains("clock"), "{problem}");
         }
+    }
+}
+
+#[cfg(test)]
+mod join_mark_tests {
+    use super::*;
+    use wordcraft_doc::{CharProps, Paragraph, Revision, RevisionKind};
+
+    #[test]
+    fn joining_keeps_the_next_paragraphs_full_mark() {
+        // #10131 review 4903771216: a structural paste can leave a different-sized mark on the
+        // right half. Joining on Reject All must keep that whole mark, not only ins/del ids.
+        let mut doc = wordcraft_doc::Document::from_text("left\nright");
+        doc.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-01-01T00:00:00Z"));
+        let right = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+        right.mark = CharProps { ins: Some(0), size: Some(20.0), italic: Some(true), ..Default::default() };
+        let mut s = Session::new(doc);
+        assert!(super::join_next_para(&mut s, StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap());
+        let merged = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        assert_eq!(merged.mark.size, Some(20.0), "the right mark's font size survives the join");
+        assert_eq!(merged.mark.italic, Some(true), "the right mark's other formatting survives too");
+        assert_eq!(merged.mark.ins, Some(0), "and its insertion revision is kept");
     }
 }

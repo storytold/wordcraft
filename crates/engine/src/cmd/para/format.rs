@@ -30,8 +30,11 @@ fn table_style_para(doc: &wordcraft_doc::Document, story: wordcraft_doc::StoryRe
 /// over it, as Word does (`w:beforeLines="0"`). Paragraphs without spacing in lines are left as
 /// they are.
 pub(super) fn cancel_line_spacing(s: &mut Session, before: bool, after: bool) -> CmdResult {
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
+    // A disjoint style selection can span stories: resolve and write every selected paragraph in
+    // its own story. Using the focus story clears an unselected paragraph and misses the selected
+    // one (#10131 review, finding 4901301197).
+    for pos in crate::cmd::selected_positions(s) {
+        let (story, path) = (pos.story, pos.path);
         let Some(para) = s.doc.para(story, &path) else { continue };
         let table = table_style_para(&s.doc, story, &path);
         let [b, a] = s.doc.styles.resolve_para_in(&para.props, table.as_ref()).space_lines;
@@ -50,9 +53,11 @@ pub(super) fn cancel_line_spacing(s: &mut Session, before: bool, after: bool) ->
 }
 
 pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
-        let para = s.doc.para_mut(story, &path)?;
+    // A disjoint style selection can span stories. Resolve every selected position with its own
+    // story; using the focus story here can format an unselected paragraph and miss a selected
+    // one (#10131 review finding 4901301197).
+    for pos in crate::cmd::selected_positions(s) {
+        let para = s.doc.para_mut(pos.story, &pos.path)?;
         f(&mut para.props);
         para.touch();
     }
@@ -151,16 +156,18 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
     };
     let indent = |k: &str| p::f32(&page, k).map(|x| x.clamp(-1584.0, 1584.0));
     let (left, right) = (indent("left"), indent("right"));
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
-        let Some(para) = s.doc.para(story, &path) else { continue };
+    // #10131 review 4903013905: a column can select the same path in different stories. Resolve
+    // every selected position in its own story, for both the write and the indent cleanup.
+    for pos in crate::cmd::selected_positions(s) {
+        let (story, path) = (pos.story, &pos.path);
+        let Some(para) = s.doc.para(story, path) else { continue };
         let rtl = s.doc.styles.resolve_para(&para.props.clone().overlaid(&props)).bidi;
         let anchor_lock = props
             .frame
             .as_ref()
             .filter(|frame| frame.anchor_lock.is_none())
             .and_then(|_| para.props.frame.as_ref().and_then(|frame| frame.anchor_lock));
-        let para = s.doc.para_mut(story, &path)?;
+        let para = s.doc.para_mut(story, path)?;
         para.props.overlay(&props);
         if let (Some(anchor_lock), Some(frame)) = (anchor_lock, para.props.frame.as_mut()) {
             frame.anchor_lock = Some(anchor_lock);
@@ -185,11 +192,11 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
             points(props.indent_right.is_some() || end.is_some(), props.indent_right_chars),
             points(props.indent_first.is_some(), props.indent_first_chars),
         ];
-        let Some(para) = s.doc.para(story, &path) else { continue };
+        let Some(para) = s.doc.para(story, path) else { continue };
         let chars = s.doc.styles.resolve_para(&para.props).indent_chars;
         let [l, r, f] = [0, 1, 2].map(|i| set[i] && chars[i] != 0.0);
         if l || r || f {
-            s.doc.para_mut(story, &path)?.props.cancel_char_indents(l, r, f);
+            s.doc.para_mut(story, path)?.props.cancel_char_indents(l, r, f);
         }
     }
     // The space given in points (the dialog's Before/After) wins over spacing in lines, unless
@@ -209,15 +216,16 @@ pub(in crate::cmd) fn drop_direct_indents(p: &mut ParaProps) {
 }
 
 pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
-    let a = s.sel.ordered().0;
-    let paths = crate::cmd::selected_paths(s);
+    // #10131 review 4903013905: keep each selected position's story for both the read and the
+    // write, so body [0] and header [0] each move one level.
+    let positions = crate::cmd::selected_positions(s);
     let tab = s.doc.settings.default_tab.max(1.0);
-    for path in paths {
+    for at in positions {
         let (num, left) = {
-            let Some(p) = s.doc.para(a.story, &path) else { continue };
+            let Some(p) = s.doc.para(at.story, &at.path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
         };
-        let para = s.doc.para_mut(a.story, &path)?;
+        let para = s.doc.para_mut(at.story, &at.path)?;
         match num {
             Some(n) => {
                 let level = n.level.saturating_add(1).min(8);
@@ -237,15 +245,14 @@ pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
 }
 
 pub fn outdent(s: &mut Session, _: &Value) -> CmdResult {
-    let a = s.sel.ordered().0;
-    let paths = crate::cmd::selected_paths(s);
+    let positions = crate::cmd::selected_positions(s);
     let tab = s.doc.settings.default_tab.max(1.0);
-    for path in paths {
+    for at in positions {
         let (num, left) = {
-            let Some(p) = s.doc.para(a.story, &path) else { continue };
+            let Some(p) = s.doc.para(at.story, &at.path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
         };
-        let para = s.doc.para_mut(a.story, &path)?;
+        let para = s.doc.para_mut(at.story, &at.path)?;
         match num {
             Some(n) => {
                 let level = n.level.saturating_sub(1);
@@ -277,4 +284,84 @@ pub(super) fn line_spacing(s: &mut Session, v: &Value) -> CmdResult {
         LineSpacing::Multiple(p::req_f32(v, "value")?.clamp(0.06, 132.0))
     };
     ls(s, l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use crate::{ColumnBlock, Selection};
+    use wordcraft_doc::{PartKind, Paragraph, Pos, StoryRef, para_block};
+    use wordcraft_doc::numbering::ListKind;
+
+    /// A non-cell column selecting body `[0]` and a header part's `[0]`, with focus in the body.
+    fn two_story_column() -> (Session, StoryRef) {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "Body"})).unwrap();
+        let id = s.doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header", Default::default()))]);
+        let body = Pos::body(0, 0);
+        let head = Pos::new(StoryRef::Part(id), wordcraft_doc::Path::top(0), 0);
+        let sel = Selection { anchor: body.clone(), focus: head.clone() };
+        s.sel = sel.clone();
+        s.column = Some(ColumnBlock {
+            sel,
+            anchor_x: 0.0,
+            focus_x: 100.0,
+            segments: vec![(body, Pos::body(0, 4)), (head.clone(), head)],
+            cells: None,
+        });
+        assert_eq!(s.column_segments().map(|x| x.len()), Some(2), "the fixture must be a live two-story column");
+        (s, StoryRef::Part(id))
+    }
+
+    #[test]
+    fn bullets_toggle_reads_each_selected_storys_paragraph() {
+        // #10131 review 4903013905: reading both paths in the focus story saw the bulleted body
+        // paragraph twice and removed bullets instead of adding them to the unbulleted header.
+        let (mut s, header) = two_story_column();
+        let num = std::sync::Arc::make_mut(&mut s.doc.numbering).add_list(ListKind::Bullet);
+        s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
+        super::super::lists::list(&mut s, &json!({}), ListKind::Bullet).unwrap();
+        let para = s.doc.para(header, &wordcraft_doc::Path::top(0)).unwrap();
+        assert_eq!(para.props.numbering.map(|n| n.num), Some(num), "the header in the column must receive bullets");
+    }
+
+    #[test]
+    fn para_set_applies_each_selected_storys_paragraph() {
+        let (mut s, header) = two_story_column();
+        set_props(&mut s, &json!({"props": {}, "onPage": {"align": "center"}})).unwrap();
+        assert_eq!(s.doc.para(header, &wordcraft_doc::Path::top(0)).unwrap().props.align, Some(Align::Center));
+        assert_eq!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.align, Some(Align::Center),
+            "the body paragraph must be updated with its own story, not the focus story twice");
+    }
+
+    #[test]
+    fn define_bullet_configures_each_selected_storys_own_level() {
+        let (mut s, header) = two_story_column();
+        let num = Arc::make_mut(&mut s.doc.numbering).add_list(ListKind::Numbered);
+        for (story, level) in [(StoryRef::Body, 0), (header, 1)] {
+            s.doc.para_mut(story, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level });
+        }
+        crate::cmd::lists::define_bullet(&mut s, &json!({"char": "★"})).unwrap();
+        let header_num = s.doc.para(header, &wordcraft_doc::Path::top(0)).unwrap().props.numbering.unwrap().num;
+        let body_num = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering.unwrap().num;
+        assert_eq!(body_num, header_num, "one new list covers both stories");
+        let levels = crate::cmd::lists::levels_of(&s, body_num).unwrap();
+        assert_eq!(levels[0].text, "★", "the body's level 0 was configured");
+        assert_eq!(levels[1].text, "★", "the header's level 1 was configured, not its default");
+    }
+
+    #[test]
+    fn indent_moves_each_selected_storys_paragraph_one_level() {
+        let (mut s, header) = two_story_column();
+        let num = std::sync::Arc::make_mut(&mut s.doc.numbering).add_list(ListKind::Numbered);
+        for story in [StoryRef::Body, header] {
+            s.doc.para_mut(story, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level: 2 });
+        }
+        indent(&mut s, &json!({})).unwrap();
+        for story in [StoryRef::Body, header] {
+            let level = s.doc.para(story, &wordcraft_doc::Path::top(0)).unwrap().props.numbering.unwrap().level;
+            assert_eq!(level, 3, "{story:?} must move exactly one level");
+        }
+    }
 }

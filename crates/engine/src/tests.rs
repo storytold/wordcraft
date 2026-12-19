@@ -5171,6 +5171,49 @@ fn tracked_style_definition_changes_are_recorded_and_resolved() {
     }
 }
 
+/// #10131 review 6318723012: a self-targeted, zero-block Move must not discard the change
+/// Next Change selected, even though the dispatcher normally forgets the target on a move.
+#[test]
+fn no_op_move_keeps_the_navigated_review_target() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "One\nTwo\nThree"}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}}));
+    run(&mut s, "para.heading1", json!({}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "styles.modify", json!({"style": "Heading1", "chr": {"bold": true}}));
+    run(&mut s, "review.trackChanges", json!({"value": false}));
+    run(&mut s, "review.nextChange", json!({}));
+    assert!(s.review_target.is_some(), "Next Change must install a target");
+    let r = run(&mut s, "nav.move", json!({"path": [0], "before": [2]}));
+    assert_eq!(r["moved"], json!(0));
+    assert!(s.review_target.is_some(), "a no-op Move must keep the target");
+    run(&mut s, "review.reject", json!({}));
+    assert_eq!(s.doc.styles.get("Heading1").unwrap().chr.bold, None, "Accept/Reject still resolves it");
+}
+
+/// #10131 review 4907467508: a section edit refused by validation leaves the document and
+/// selection intact, so the change Next Change selected must survive — not just for Move.
+#[test]
+fn refused_section_edit_keeps_the_navigated_review_target() {
+    for command in ["nav.remove", "nav.cut", "nav.promote", "nav.demote", "nav.move"] {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": "One\nTwo\nThree"}));
+        run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}}));
+        run(&mut s, "para.heading1", json!({}));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "styles.modify", json!({"style": "Heading1", "chr": {"bold": true}}));
+        run(&mut s, "review.trackChanges", json!({"value": false}));
+        run(&mut s, "review.nextChange", json!({}));
+        assert!(s.review_target.is_some(), "{command}: Next Change must install a target");
+        // A path to no paragraph is refused by heading() before anything is edited.
+        let r = s.run(command, &json!({"path": [99]}));
+        assert!(r.is_err(), "{command}: an out-of-range section must be refused: {r:?}");
+        assert!(s.review_target.is_some(), "{command}: a refused section edit must keep the target");
+        run(&mut s, "review.reject", json!({}));
+        assert_eq!(s.doc.styles.get("Heading1").unwrap().chr.bold, None, "{command}: Accept/Reject still resolves it");
+    }
+}
+
 /// #2697 review: Update Style to Match Selection also rewrites the selected paragraph. Its body
 /// revision must not make a later property of the same style look like a second author change.
 #[test]

@@ -90,6 +90,27 @@ pub struct Session {
     pub clipboard: Option<Fragment>,
     /// The document styles at Copy or Cut, for Merge Formatting after switching documents.
     pub(crate) clipboard_styles: Option<Arc<wordcraft_doc::styles::StyleSheet>>,
+    /// The list definitions at Copy or Cut, paired with [`Self::clipboard_styles`] so imported
+    /// styles keep their numbering references.
+    pub(crate) clipboard_numbering: Option<Arc<wordcraft_doc::Numbering>>,
+    /// Last numbering import keyed by (destination document id, source `Arc` pointer). Two
+    /// equivalent lists in one snapshot must keep their destination mapping across repeated
+    /// pastes instead of swapping when a previously allocated id starts to look like a same-ID
+    /// match (#10131 review 4904552758). The destination id is part of the key because switching
+    /// documents keeps this cache: X's mapping must not be replayed into an equivalent Y
+    /// (#10131 review 4907331714).
+    pub(crate) numbering_import_cache: Option<(
+        u64,   // destination document id
+        // #10131 review 4918756193: a raw Arc address can be reused after the source is freed,
+        // applying a stale mapping to a new snapshot. A Weak keeps the identity check honest:
+        // a freed source can never compare equal, while a repeated live-source paste still hits.
+        std::sync::Weak<wordcraft_doc::Numbering>,
+        std::collections::BTreeMap<u32, u32>, // source abstract id → destination abstract id
+        std::collections::BTreeMap<u32, u32>, // source num id → destination num id
+    )>,
+    /// The revision table at Copy or Cut, paired with `clipboard_styles` so an imported style's
+    /// tracked change keeps its original author and date after switching documents (#10131).
+    pub(crate) clipboard_revisions: Option<Arc<Vec<wordcraft_doc::Revision>>>,
     /// A tracked cut the next paste can turn into a move (see `cmd::moves`).
     pub pending_move: Option<crate::cmd::moves::PendingMove>,
     /// Plain text mirror of the clipboard (for the system clipboard).
@@ -178,6 +199,9 @@ pub struct Session {
     protect_facts: std::sync::Mutex<Option<((u64, u64, String), crate::cmd::protect::Facts)>>,
     /// Cached result of [`crate::cmd::format::cached_state`] and the state key it was made for.
     pub(crate) format_state: std::sync::Mutex<Option<crate::cmd::format::StateCache>>,
+    /// Style use counts and the `(document_id, rev)` stamp they were made for. The Styles pane
+    /// asks for the style list every frame; walking the whole document that often is wasteful.
+    pub(crate) style_counts: std::sync::Mutex<Option<((u64, u64), std::collections::BTreeMap<String, usize>)>>,
     /// How many times the document's body was replaced under the same [`Self::document_id`]
     /// (`document.setText`, version restore, compare, Undo/Redo). It is the body's IME
     /// replacement epoch: a composition must not survive the swap, even when the new body has

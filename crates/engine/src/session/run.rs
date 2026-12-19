@@ -96,11 +96,37 @@ impl Session {
         let document_before = self.document_id;
         let waiting_before = (self.pending.clone(), self.pending_at.clone());
         let sel_before = self.sel.clone();
-        let result = self.run_command(id, params);
+        // #10131 review 4904552713: the mutating dispatch clears keyboard column mode before a
+        // section command's preflight can refuse it. Restore it on rollback just like sel/column;
+        // a successful edit still ends column mode in the dispatch.
+        let column_mode_before = self.column_mode;
+        let review_target_before = self.review_target.clone();
+        let result = self.run_command(id, params, column_mode_before);
+        // #10131 review 6318723012: a self-targeted Move that reports zero moved blocks leaves
+        // the document and selection where they were, so the navigated change must survive. The
+        // dispatcher clears it before the handler runs, and a column dispatch may also restore
+        // the selection; restore the target here for that one no-op outcome. A real move still
+        // invalidates it below, as any other selection-changing edit does.
+        let no_op_move = id == "nav.move"
+            && result.as_ref().is_ok_and(|v| v.get("moved").and_then(Value::as_u64) == Some(0));
+        // #10131 review 4907467508: every section edit clears the review target before validation.
+        // When validation refuses the edit (a locked control, a split bookmark, an out-of-range
+        // `before`), the document and selection are rolled back intact, so the navigated change
+        // must be restored too — not just for Move. A committed edit still invalidates it below.
+        let section_edit = matches!(id, "nav.move" | "nav.remove" | "nav.cut" | "nav.promote" | "nav.demote");
+        let rolled_back_section_edit = section_edit
+            && result.is_err()
+            && self.document_id == document_before
+            && self.sel == sel_before;
+        let preserve_review_target = no_op_move || rolled_back_section_edit;
+        if preserve_review_target {
+            self.review_target = review_target_before;
+        }
         // A command that moves the selection (a caret or select command, Next Comment, Find…)
         // ends the change Next / Previous Change selected, unless it is that navigation or the
         // Accept or Reject that follows it, which set or end it themselves.
-        if self.sel != sel_before
+        if !preserve_review_target
+            && self.sel != sel_before
             && !matches!(
                 id,
                 "review.nextChange" | "review.previousChange" | "review.accept" | "review.reject" | "review.acceptAndNext" | "review.rejectAndNext"
@@ -118,7 +144,7 @@ impl Session {
 
     /// Dispatches `id` through the command registry with transactional rollback on failure,
     /// tracking history, undo checkpoints, and IME outcomes.
-    fn run_command(&mut self, id: &str, params: &Value) -> Result<Value, CmdError> {
+    fn run_command(&mut self, id: &str, params: &Value, column_mode_before: bool) -> Result<Value, CmdError> {
         // The document the command starts in, and the first id a document it opens can have.
         let home = self.document_id;
         let mark = document_id_mark();
@@ -297,6 +323,18 @@ impl Session {
         if let Err(e) = self.settle_template(id, template_before, result.is_ok()) {
             result = Err(e);
         }
+        // #10131 review: nav.select is pure but selects a section; record it only after it
+        // succeeded so a failed call (an invalid path) does not abort the macro playback, and
+        // valid section selections keep their order.
+        if result.is_ok() && id == "nav.select"
+            && let Some((_, steps)) = self.recording.as_mut()
+        {
+            let mut kept = params.clone();
+            if let Some(m) = kept.as_object_mut() {
+                m.remove("password");
+            }
+            steps.push((id.to_string(), kept));
+        }
         match &result {
             Ok(_) => self.finish_success(SuccessContext {
                 id,
@@ -348,6 +386,7 @@ impl Session {
                     // The steps the command pushed out are back, so they no longer count as gone.
                     self.undo_evicted = ev;
                     self.column = c;
+                    self.column_mode = column_mode_before;
                     // Its step is gone with them: its undo group has none to merge into.
                     if pushed {
                         self.join_anchor = false;
@@ -385,6 +424,10 @@ impl Session {
         // Set As Default and Reset change the Normal template, not the document: Repeat or a macro
         // replaying one would rewrite the person's defaults unasked (#4237 review).
         let template_command = id.ends_with(".setDefault") || id == "defaults.reset";
+        // #10131 review: nav.select is pure but selects a section, so a macro that records it
+        // must replay the same selection. It is recorded only after it succeeds (see the Ok arm
+        // below): recording a failed nav.select (an invalid path) would abort the whole playback.
+        // It stays pure — no undo step.
         let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat")
             && !template_command
             && (mutates || id.starts_with("caret.") || id.starts_with("select."));
@@ -574,6 +617,10 @@ impl Session {
         // Extra selected objects last until something else is edited or selected; formatting
         // them keeps them selected, as in Word.
         let keeps_multi_select = matches!(id, "select.addObject" | "arrange.ungroup")
+            // A no-op `nav.move` (the destination is inside the moved section: `{"moved": 0}`)
+            // leaves the caret where it was. The selected drawing objects stay selected, as they
+            // do for an unchanged selection after the formatting commands below (#10131 review).
+            || (id == "nav.move" && self.sel == *sel_before)
             || (self.sel == *sel_before
                 && matches!(
                     id,
