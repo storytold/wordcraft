@@ -15,8 +15,9 @@ use craft::ui::menu::Menu;
 use craft::ui::pickers::{Calendar, CalendarView, DatePrecision, PickedDate};
 use craft::ui::popover::Popover;
 use craft::ui::primitives::{PaintShape, StrokeWidth, TextRun};
+use craft::ui::runtime::commands::FireSource;
 use craft::ui::runtime::env::{Env, Label};
-use craft::ui::style::{ComponentStyle, StyleColor, StyleCx, TypeRole};
+use craft::ui::style::{ComponentStyle, Flags, StyleColor, StyleCx, TypeRole};
 use egui::{CornerRadius, Rect, Response, Ui, Vec2, pos2, vec2};
 use serde_json::json;
 use wordcraft_doc::Pos;
@@ -80,6 +81,17 @@ struct ControlFrame {
     current: bool,
 }
 
+struct CheckTarget {
+    rect: Rect,
+    radio: Option<RadioAccess>,
+}
+
+struct RadioAccess {
+    label: String,
+    checked: bool,
+    locked: bool,
+}
+
 /// The sizes and colours of the content controls' frames, tabs and list button.
 #[derive(Clone, Debug, PartialEq, ComponentStyle)]
 pub(crate) struct ContentControlsStyle {
@@ -118,14 +130,15 @@ fn clicked(phase: &PressPhase) -> bool {
 }
 
 /// The frames and title tabs of the content controls, their check boxes and the list or date button of the control
-/// the caret is in. The check boxes and the button are parts, so a press on one never reaches the page tool.
+/// the caret is in. The check boxes and the button are parts, so a press on one never reaches the page tool, and it
+/// keeps the page's keyboard focus: a list or calendar opened from the page gives the focus back to it as it closes.
 #[derive(craft::ui::contract::Component, craft::ui::contract::Props)]
 #[component(canvas_control)]
 struct ContentControls<'a> {
     #[common]
     common: Common,
     frames: &'a [ControlFrame],
-    checks: &'a [Rect],
+    checks: &'a [CheckTarget],
     /// The last content rect of the control that has a list or calendar button.
     button: Option<Rect>,
     toggled: Option<usize>,
@@ -134,7 +147,7 @@ struct ContentControls<'a> {
 }
 
 impl<'a> ContentControls<'a> {
-    fn new(label: impl Into<Label>, frames: &'a [ControlFrame], checks: &'a [Rect], button: Option<Rect>) -> Self {
+    fn new(label: impl Into<Label>, frames: &'a [ControlFrame], checks: &'a [CheckTarget], button: Option<Rect>) -> Self {
         ContentControls { common: Common::new(), frames, checks, button, toggled: None, opened: false, button_at: None }.label(label)
     }
 }
@@ -186,16 +199,16 @@ impl Component for ContentControls<'_> {
 
     fn parts(&mut self, _rect: Rect, cx: &mut PartsCx<'_, Self>) {
         let handle = HitPriority::new(HitLevel::Handle, 0);
-        for (i, r) in self.checks.iter().enumerate() {
-            cx.part(CHECK.at(i as u64), HitShape::Rect(grown(*r, cx.style)))
-                .sense(Sense::CLICK)
+        for (i, target) in self.checks.iter().enumerate() {
+            cx.part(CHECK.at(i as u64), HitShape::Rect(grown(target.rect, cx.style)))
+                .sense(Sense::CLICK | Sense::KEEP_FOCUS)
                 .priority(handle)
                 .cursor(CursorIcon::PointingHand)
                 .pointer_only("Developer > Check Box ticks the control the caret is in");
         }
         if let Some(b) = self.button.map(|last| button_rect(last, cx.style)) {
             cx.part(PartRef::from(BUTTON), HitShape::Rect(b))
-                .sense(Sense::CLICK)
+                .sense(Sense::CLICK | Sense::KEEP_FOCUS)
                 .priority(handle)
                 .cursor(CursorIcon::PointingHand)
                 .pointer_only("Developer > Choose Item and Set Date run the same commands");
@@ -204,8 +217,12 @@ impl Component for ContentControls<'_> {
 
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
         self.button_at = self.button.map(|last| button_rect(last, cx.style));
-        for i in 0..self.checks.len() {
-            if cx.part_if_declared(CHECK.at(i as u64)).is_some_and(|r| clicked(&r.press.phase)) {
+        for (i, target) in self.checks.iter().enumerate() {
+            let part = CHECK.at(i as u64);
+            let primary_click = cx.part_if_declared(part).is_some_and(|r| clicked(&r.press.phase));
+            let access_click =
+                target.radio.as_ref().is_some_and(|radio| !radio.locked) && matches!(cx.part_activated(part), Some(FireSource::Access));
+            if primary_click || access_click {
                 self.toggled = Some(i);
             }
         }
@@ -243,8 +260,16 @@ impl Component for ContentControls<'_> {
     }
 
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
-        for i in 0..self.checks.len() {
-            access.node(CHECK.at(i as u64), Role::CHECK_BOX).name = Name::Text(tl!("Check box").to_string());
+        for (i, target) in self.checks.iter().enumerate() {
+            let part = CHECK.at(i as u64);
+            if let Some(radio) = &target.radio {
+                let node = access.node(part, Role::RADIO_BUTTON);
+                node.name = Name::Text(radio.label.clone());
+                node.flags.set(Flags::CHECKED, radio.checked);
+                node.enabled = !radio.locked;
+            } else {
+                access.node(part, Role::CHECK_BOX).name = Name::Text(tl!("Check box").to_string());
+            }
         }
         if self.button.is_some() {
             access.node(PartRef::from(BUTTON), Role::BUTTON).name = Name::Text(tl!("Choose item").to_string());
@@ -271,11 +296,16 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
         if design { app.session.doc.control_ranges(story).into_iter().take(MAX_FRAMED).collect() } else { current.clone().into_iter().collect() };
     // Check boxes are clickable wherever they are, framed or not.
     let all = if design { shown.clone() } else { app.session.doc.control_ranges(story) };
-    let mut check_rects = Vec::new();
+    let mut checks = Vec::new();
     let mut check_at = Vec::new();
     for r in all.iter().filter(|r| matches!(r.control.kind, ControlKind::CheckBox { .. })).take(MAX_FRAMED) {
-        if let Some(f) = frames(app, layout, body, r).first() {
-            check_rects.push(*f);
+        if let Some(rect) = frames(app, layout, body, r).first().copied() {
+            let radio = r.control.radio_state().map(|_| RadioAccess {
+                label: if r.control.title.is_empty() { tl!("Radio choice").to_string() } else { r.control.title.clone() },
+                checked: matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. }),
+                locked: !r.control.lock.can_edit(),
+            });
+            checks.push(CheckTarget { rect, radio });
             check_at.push(r.content_start());
         }
     }
@@ -298,8 +328,13 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
         }
         framed.push(ControlFrame { rects, title, current: is_current });
     }
-    let out = ContentControls::new(tl!("Content controls").to_string(), &framed, &check_rects, button.as_ref().map(|(last, _)| *last))
-        .show_at(ui, body.rect);
+    let out =
+        ContentControls::new(tl!("Content controls").to_string(), &framed, &checks, button.as_ref().map(|(last, _)| *last)).show_at(ui, body.rect);
+    // The pointer parts preserve the caret. Give the page focus before a popup opens so closing it
+    // returns to the page even when another field had the keyboard before the click.
+    if (out.toggled.is_some() || out.opened) && !app.canvas.focused(ui.ctx()) {
+        app.canvas.focus_page(ui.ctx());
+    }
     if let Some(at) = out.toggled.and_then(|i| check_at.get(i)) {
         let at = serde_json::to_value(at).unwrap_or_default();
         let _ = app.run("developer.toggleCheckBox", json!({"at": at}));
@@ -383,7 +418,7 @@ fn today() -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     /// A harness showing a drop-down control followed by text, with the caret in the control and
     /// its list button on screen.
@@ -392,6 +427,14 @@ mod tests {
         app.run("text.insert", json!({"text": "tail text"})).unwrap();
         app.run("caret.docStart", json!({})).unwrap();
         app.run("developer.dropDown", json!({"items": ["A", "B"]})).unwrap();
+        let h = harness(app);
+        let before = h.state().session.sel.focus.clone();
+        assert!(h.state().session.doc.control_at(&before).is_some(), "the caret starts in the control");
+        h
+    }
+
+    /// `app` in a window, with the comments pane closed.
+    fn harness(mut app: WordApp) -> egui_kittest::Harness<'static, WordApp> {
         app.run("view.commentsPane", json!({"value": false})).unwrap();
         let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
             |ui, app: &mut WordApp| {
@@ -404,9 +447,33 @@ mod tests {
         for _ in 0..6 {
             h.step();
         }
-        let before = h.state().session.sel.focus.clone();
-        assert!(h.state().session.doc.control_at(&before).is_some(), "the caret starts in the control");
         h
+    }
+
+    /// Presses and releases the primary button over `at` as a person does: the pointer arrives a
+    /// frame before the press, and the release is a frame of its own.
+    fn click_at(h: &mut egui_kittest::Harness<'static, WordApp>, at: egui::Pos2) {
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.event(egui::Event::PointerMoved(at));
+        crate::test_harness::frames(h, 1);
+        h.event(button(true));
+        crate::test_harness::frames(h, 1);
+        h.event(button(false));
+        crate::test_harness::frames(h, 3);
+    }
+
+    /// Gives the page the keyboard without moving the caret.
+    fn focus_page(h: &mut egui_kittest::Harness<'static, WordApp>) {
+        let ctx = h.ctx.clone();
+        h.state_mut().canvas.focus_page(&ctx);
+        crate::test_harness::frames(h, 2);
+        assert!(page_focused(h), "the page has the keyboard");
+    }
+
+    /// Whether the page has the keyboard, for the framework and in the access tree a screen reader reads.
+    fn page_focused(h: &egui_kittest::Harness<'static, WordApp>) -> bool {
+        let document = egui_kittest::kittest::By::new().role(egui::accesskit::Role::Canvas).label("Document");
+        h.state().canvas.focused(&h.ctx) && h.query_all(document).any(|n| n.is_focused())
     }
 
     /// #5389: pressing a drop-down's list button opens the list and leaves the caret in the
@@ -451,5 +518,201 @@ mod tests {
         }
         assert!(!popup_open(h.state()), "the press did not open the list");
         assert!(h.state().session.undo_depth() > depth, "the stroke ran table.draw");
+    }
+
+    fn focus_font_size(h: &mut egui_kittest::Harness<'static, WordApp>) {
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Font Size").focus();
+        crate::test_harness::frames(h, 2);
+        assert!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Font Size").is_focused(), "the ribbon field has the keyboard");
+    }
+
+    fn assert_list_close_returns_focus_to_page(h: &mut egui_kittest::Harness<'static, WordApp>) {
+        let caret = h.state().session.sel.focus.clone();
+        let button = h.get_by_label("Choose item").rect().center();
+        click_at(h, button);
+        assert!(popup_open(h.state()), "the list is open");
+        assert_eq!(h.state().session.sel.focus, caret, "the list button leaves the caret in place");
+        h.key_press(egui::Key::Escape);
+        crate::test_harness::frames(h, 2);
+        assert!(!popup_open(h.state()), "Escape closes the list");
+        assert!(page_focused(h), "Escape gives the keyboard back to the page");
+
+        click_at(h, button);
+        assert!(popup_open(h.state()), "the list opens again");
+        let row = h.get_by_role_and_label(egui::accesskit::Role::MenuItem, "B").rect().center();
+        click_at(h, row);
+        assert!(!popup_open(h.state()), "the pick closes the list");
+        assert!(page_focused(h), "the pick gives the keyboard back to the page");
+    }
+
+    /// #7862 and #8407: closing the list returns focus to the page even when a ribbon field held it
+    /// before the list opened. Clicking the list button still leaves the caret in place.
+    #[test]
+    fn closing_the_list_returns_focus_to_the_page_from_a_ribbon_field() {
+        let mut h = dropdown_harness();
+        focus_font_size(&mut h);
+        assert_list_close_returns_focus_to_page(&mut h);
+    }
+
+    fn check_box_is_ticked(h: &egui_kittest::Harness<'static, WordApp>) -> bool {
+        h.state()
+            .session
+            .doc
+            .control_ranges(wordcraft_doc::StoryRef::Body)
+            .iter()
+            .any(|r| matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. }))
+    }
+
+    /// #7862: a click on a check box control ticks it and leaves the keyboard with the page.
+    #[test]
+    fn ticking_a_check_box_leaves_the_keyboard_with_the_page() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        app.run("developer.checkBox", json!({})).unwrap();
+        let mut h = harness(app);
+        focus_page(&mut h);
+        let tick = h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Check box").rect().center();
+        click_at(&mut h, tick);
+        assert!(check_box_is_ticked(&h), "the click ticks the box");
+        assert!(page_focused(&h), "the page keeps the keyboard");
+    }
+
+    #[test]
+    fn pointer_and_accesskit_clicks_select_an_imported_radio_through_one_undo_step() {
+        let input = br#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:form="urn:oasis:names:tc:opendocument:xmlns:form:1.0"
+            xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+            office:mimetype="application/vnd.oasis.opendocument.text" office:version="1.3">
+            <office:body><office:text><office:forms><form:form form:name="Form">
+                <form:radio form:id="north" form:name="Direction" form:label="North" form:selected="true" form:current-selected="false"/>
+                <form:radio form:id="south" form:name="Direction" form:label="South" form:selected="false" form:current-selected="true"/>
+            </form:form></office:forms><text:p><draw:control text:anchor-type="as-char" draw:control="north"/></text:p>
+            <text:p><draw:control text:anchor-type="as-char" draw:control="south"/></text:p></office:text></office:body></office:document>"#;
+        let document = wordcraft_engine::io::open_bytes("choices.fodt", input).unwrap();
+        let app = WordApp::new(wordcraft_engine::Session::new(document), Default::default());
+        let mut h = harness(app);
+        focus_page(&mut h);
+        let north = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "North").rect().center();
+        let check = |h: &egui_kittest::Harness<'static, WordApp>, selected: &str| {
+            let node = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, selected);
+            assert_eq!(node.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+            let ranges = h.state().session.doc.control_ranges(wordcraft_doc::StoryRef::Body);
+            let checked: Vec<_> = ranges.iter().filter(|r| matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. })).collect();
+            assert_eq!(checked.len(), 1);
+            assert_eq!(checked[0].control.title, selected);
+        };
+        check(&h, "South");
+        let depth = h.state().session.undo_depth();
+
+        h.event(egui::Event::PointerMoved(north));
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: north, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+            h.step();
+        }
+        check(&h, "South");
+        assert_eq!(h.state().session.undo_depth(), depth);
+        h.key_press(egui::Key::Escape);
+        crate::test_harness::frames(&mut h, 2);
+
+        click_at(&mut h, north);
+        check(&h, "North");
+        assert!(page_focused(&h));
+        assert_eq!(h.state().session.undo_depth(), depth + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        check(&h, "South");
+
+        focus_font_size(&mut h);
+        h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "North").click_accesskit();
+        crate::test_harness::frames(&mut h, 3);
+        check(&h, "North");
+        assert!(page_focused(&h));
+        assert_eq!(h.state().session.undo_depth(), depth + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        check(&h, "South");
+    }
+
+    /// Verifies that a real key reaches the document after the control's popup closes.
+    fn end_key_reaches_page(h: &mut egui_kittest::Harness<'static, WordApp>) {
+        assert!(page_focused(h), "the page has the keyboard");
+        let end = h.state().session.doc.end_of(wordcraft_doc::StoryRef::Body);
+        assert_ne!(h.state().session.sel.focus, end, "the trailing text leaves room for the caret to move");
+        h.key_press(egui::Key::End);
+        crate::test_harness::frames(h, 2);
+        assert_eq!(h.state().session.sel.focus, end, "the next key moves the document caret");
+    }
+
+    /// #9420: the list also returns the keyboard when the page already had it before opening.
+    #[test]
+    fn closing_the_list_returns_focus_to_the_already_focused_page() {
+        for choose_item in [false, true] {
+            let mut h = dropdown_harness();
+            focus_page(&mut h);
+            let story = wordcraft_doc::StoryRef::Body;
+            let original = h.state().session.doc.plain_text(story);
+            let caret_before = h.state().session.sel.focus.clone();
+            let button = h.get_by_label("Choose item").rect().center();
+            click_at(&mut h, button);
+            assert!(popup_open(h.state()), "the list is open");
+            assert_eq!(h.state().session.sel.focus, caret_before, "opening the list leaves the caret in place");
+
+            if choose_item {
+                let row = h.get_by_role_and_label(egui::accesskit::Role::MenuItem, "B").rect().center();
+                click_at(&mut h, row);
+                assert_eq!(h.state().session.doc.plain_text(story), "Btail text", "the pick changes the list value");
+            } else {
+                h.key_press(egui::Key::Escape);
+                crate::test_harness::frames(&mut h, 2);
+                assert_eq!(h.state().session.doc.plain_text(story), original, "Escape keeps the list value");
+            }
+
+            assert!(!popup_open(h.state()), "the list is closed");
+            end_key_reaches_page(&mut h);
+        }
+    }
+
+    /// #9384: the calendar uses a popover and gives the document the keyboard after a pick.
+    #[test]
+    fn closing_the_calendar_returns_focus_to_the_page_from_a_ribbon_field() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        app.run("text.insert", json!({"text": "tail text"})).unwrap();
+        app.run("caret.docStart", json!({})).unwrap();
+        app.run("developer.datePicker", json!({"date": "2000-01-15", "format": "yyyy-MM-dd"})).unwrap();
+        let mut h = harness(app);
+        focus_font_size(&mut h);
+        let story = wordcraft_doc::StoryRef::Body;
+        let opener = h.get_by_label("Choose item").rect().center();
+        click_at(&mut h, opener);
+        assert!(popup_open(h.state()), "the calendar is open");
+        assert_eq!(h.state().session.doc.plain_text(story), "2000-01-15tail text", "the date starts at the fixture value");
+        let today_button = h.get_by_label("Today").rect().center();
+        let text_for_today = || {
+            let (year, month, day) = today();
+            format!("{year:04}-{month:02}-{day:02}tail text")
+        };
+        // The button uses the date of its click frame, which can cross local midnight.
+        let before_click = text_for_today();
+        click_at(&mut h, today_button);
+        let after_click = text_for_today();
+        assert!(!popup_open(h.state()), "picking Today closes the calendar");
+        let text = h.state().session.doc.plain_text(story);
+        assert_ne!(text, "2000-01-15tail text", "the pick changes the date");
+        assert!(text == before_click || text == after_click, "Today picked {text:?}; expected {before_click:?} or {after_click:?}");
+        end_key_reaches_page(&mut h);
+    }
+
+    /// #9384: the check box also takes the keyboard from a ribbon field.
+    #[test]
+    fn ticking_a_check_box_returns_focus_to_the_page_from_a_ribbon_field() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        app.run("developer.checkBox", json!({})).unwrap();
+        let mut h = harness(app);
+        focus_font_size(&mut h);
+        assert!(!check_box_is_ticked(&h), "the box starts unchecked");
+        let tick = h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Check box").rect().center();
+        click_at(&mut h, tick);
+        assert!(check_box_is_ticked(&h), "the click ticks the box");
+        assert!(page_focused(&h), "the click gives the keyboard back to the page");
     }
 }
