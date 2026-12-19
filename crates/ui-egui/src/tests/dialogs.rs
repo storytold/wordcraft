@@ -378,6 +378,42 @@ fn recipient_list_dialog_refuses_an_edit_of_a_replaced_list() {
     assert_eq!(h.state().session.merge.source, [["Cy"], ["Dee"]], "the replacing list is unchanged");
 }
 
+/// #11453 review: OK that the filter refuses (here, more rules than a filter takes) leaves the
+/// list as it was, so OK with a corrected filter still edits the list the dialog opened on.
+#[test]
+fn recipient_list_dialog_retries_an_edit_its_filter_refused() {
+    use crate::dialogs::host::testing;
+    use craft::ui::dialog::StackDialog as _;
+    let mut a = app();
+    a.run("mailings.recipients", json!({"rows": [{"Name": "Ana"}, {"Name": "Bo"}]})).unwrap();
+    dialogs::open(&mut a, "recipientList", &json!({})).expect("the dialog opens");
+    let mut h = testing::harness(a);
+    h.run_steps(4);
+    let id = craft::ui::dialog::dialog_id("recipientList");
+    let rule = |value: &str| dialogs::FilterRow {
+        field: "Name".into(),
+        op: wordcraft_engine::cmd::mailings::FilterOp::NotEqual,
+        value: value.into(),
+        or: false,
+    };
+    let d = h.state_mut().dialog_host.get_mut_by_id::<RecipientListDialog>(id).expect("the recipient dialog is open");
+    d.draft.rows[0][0] = "Anna".into();
+    d.draft.filter.rules = (0..1000).map(|n| rule(&format!("x{n}"))).collect();
+    testing::confirm(&mut h, id);
+    h.run_steps(3);
+    let d = h.state().dialog_host.get::<RecipientListDialog>().expect("a refused OK keeps the dialog open");
+    assert!(d.json_fields().is_some_and(|f| f["message"].as_str().is_some_and(|m| !m.is_empty())), "the refusal says why");
+    assert_eq!(h.state().session.merge.source, [["Ana"], ["Bo"]], "the refused edit changed nothing");
+    // The filter corrected, OK edits the list.
+    let d = h.state_mut().dialog_host.get_mut_by_id::<RecipientListDialog>(id).expect("the recipient dialog is open");
+    d.draft.filter.rules = vec![rule("Bo")];
+    testing::confirm(&mut h, id);
+    h.run_steps(3);
+    assert!(h.state().dialog_host.get::<RecipientListDialog>().is_none(), "the corrected OK closed the dialog");
+    assert_eq!(h.state().session.merge.source, [["Anna"], ["Bo"]]);
+    assert_eq!(h.state().session.merge.rows, [["Anna"]], "the corrected filter applies");
+}
+
 /// #1576: the real Edit Recipient List grid in a harness (the dialog body, without the app
 /// around it): Find, merged-only, an edit while the search hides rows, remove, New Entry.
 #[test]

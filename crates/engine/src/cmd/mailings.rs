@@ -19,7 +19,7 @@ mod recipients;
 #[cfg(test)]
 use filter::compare_cells;
 pub use filter::{FilterOp, FilterRule, SortKey, select_records};
-use filter::{apply_filter, filter_result, parse_rules, parse_sort, rules_json, sort_json};
+use filter::{apply_filter, filter_result, parse_rules, parse_sort, refresh_shown, rules_json, sort_json};
 pub use labels::{ENVELOPE_SIZES, LABEL_PRODUCTS, LabelProduct};
 use labels::{envelopes, labels};
 use merge::{address_map, field_column, finish, go_to, merge_fields, step};
@@ -102,6 +102,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 let rows_from = index_list(v, "rowsFrom", s.merge.source.len())?;
                 let fields_from = index_list(v, "fieldsFrom", s.merge.headers.len())?;
                 let (headers, source, numbers) = (s.merge.headers.clone(), s.merge.source.clone(), s.merge.numbers.clone());
+                // A filter or sort given with the edit replaces the list's, in the same step: one
+                // the edited list refuses leaves the list as it was, so the same read can retry.
+                let replaces = v.get("rules").is_some() || v.get("sort").is_some();
+                let before = replaces.then(|| s.merge.clone());
                 let r = recipients(s, &json!({"rows": v.get("rows"), "fields": v.get("fields")}))?;
                 if let (Some(from), Some(rows)) = (rows_from, v.get("rows").and_then(Value::as_array)) {
                     // One per record, as `recipients` reads them (the first MAX_RECORDS arrays and objects).
@@ -118,8 +122,21 @@ pub fn specs() -> Vec<CommandSpec> {
                     });
                     keep_stored_numbers(&mut s.merge, &from, &fields, &source, &numbers);
                 }
-                s.merge.filter = filter;
-                s.merge.sort = sort;
+                let replaced = match before {
+                    None => Ok((filter, sort)),
+                    Some(before) => {
+                        let parsed = parse_rules(&s.merge.headers, v.get("rules")).and_then(|rules| match v.get("sort") {
+                            Some(x) => Ok((rules, parse_sort(&s.merge.headers, Some(x))?)),
+                            None => Ok((rules, sort)),
+                        });
+                        if parsed.is_err() {
+                            s.merge = before;
+                            refresh_shown(s);
+                        }
+                        parsed
+                    }
+                };
+                (s.merge.filter, s.merge.sort) = replaced?;
                 apply_filter(s);
                 return Ok(json!({"fields": r.get("fields"), "records": s.merge.rows.len(), "of": s.merge.source.len(), "revision": s.merge.revision}));
             }
@@ -132,7 +149,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "revision": s.merge.revision,
             }))
         })
-        .params(r#"{"rows"?: [{field: value}] | [[value]], "fields"?: [string], "rowsFrom"?: [index | null] (per row: the record it was, 0 = the first of the list's rows; null: new; absent: every row is new), "fieldsFrom"?: [index | null] (per field: the field it was, 0 = the first header; null: new; default: the field with its name), "revision"?: number (the list's revision from reading it; a list replaced or edited since then refuses the edit and changes nothing)} (a cell of a row with rowsFrom, still that record's text in that field, keeps the number the list stores; other cells are as given, a JSON number stored, text read in the document's language; no params: the list as {headers, rows (every record), records (how many merge), rules, sort, revision})"#)
+        .params(r#"{"rows"?: [{field: value}] | [[value]], "fields"?: [string], "rowsFrom"?: [index | null] (per row: the record it was, 0 = the first of the list's rows; null: new; absent: every row is new), "fieldsFrom"?: [index | null] (per field: the field it was, 0 = the first header; null: new; default: the field with its name), "revision"?: number (the list's revision from reading it; a list replaced or edited since then refuses the edit and changes nothing), "rules"?: [...], "sort"?: [...] (as for mailings.filterRecipients, on the edited fields: replace the list's filter and sort; ones the edited list refuses refuse the edit, which changes nothing)} (a cell of a row with rowsFrom, still that record's text in that field, keeps the number the list stores; other cells are as given, a JSON number stored, text read in the document's language; no params: the list as {headers, rows (every record), records (how many merge), rules, sort, revision})"#)
         .key(super::non_mac("Alt+Shift+E"))
         .when(has_list)
         .pure(),

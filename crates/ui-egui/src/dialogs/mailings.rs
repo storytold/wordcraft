@@ -324,7 +324,8 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
     Some(open_with(app, parent, RecipientListDialog::new(draft, edits, revision), DialogHooks { prepare: None, settle }))
 }
 
-/// Files the held draft: loads the table, then applies the filter; a refusal is the dialog's.
+/// Files the held draft: edits the session's list with its filter in one step, or loads a new
+/// list, then applies the filter; a refusal is the dialog's.
 /// "Use an Existing List…" hands over to the picker and closes.
 /// Returns `true` only once the dialog is gone and its result is taken: the hook files again after a refusal.
 fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
@@ -357,14 +358,18 @@ fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
             if !edits {
                 return app.load_recipients(params);
             }
+            // The dialog's filter and sort replace the list's in the same step, so one the edited
+            // list refuses leaves the list (and its revision) as it was, and OK can be pressed again.
             params["revision"] = json!(revision);
+            let filter = draft.filter.params(&draft.fields);
+            params["rules"] = filter["rules"].clone();
+            params["sort"] = filter["sort"].clone();
             app.run("mailings.editRecipients", params)
         })
-        // A new list starts unfiltered, an edited one keeps its filter; the dialog's filter and
-        // sort replace it.
-        .and_then(|_| {
-            if draft.filter.is_empty() && !edits { Ok(Value::Null) } else { app.run("mailings.filterRecipients", draft.filter.params(&draft.fields)) }
-        });
+        // A new list starts unfiltered; the dialog's filter and sort apply to it.
+        .and_then(
+            |r| if edits || draft.filter.is_empty() { Ok(r) } else { app.run("mailings.filterRecipients", draft.filter.params(&draft.fields)) },
+        );
     if let Some(d) = app.dialog_host.get_mut_by_id::<RecipientListDialog>(id) {
         d.held.answer(result.map(|_| ()).map_err(Into::into));
     }
