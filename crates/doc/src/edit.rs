@@ -2372,7 +2372,13 @@ impl Document {
     /// is still here, unshown and unchanged (what a one-step move leaves before the end-of-command
     /// prune): it keeps its link, as with [`Document::insert_fragment_linked`].
     pub fn insert_fragment(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
-        self.insert_fragment_inner(pos, frag, false, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+        self.insert_fragment_inner(pos, frag, false, false, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    /// [`Document::insert_fragment`] for a view that shows hidden text (or not), which decides
+    /// which pasted floating objects count when they are stacked above the others.
+    pub fn insert_fragment_shown(&mut self, pos: &Pos, frag: &Fragment, show_hidden: bool) -> Result<Pos> {
+        self.insert_fragment_inner(pos, frag, false, show_hidden, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
     }
 
     /// [`Document::insert_fragment`] for a fragment cut or copied from this document: a text box
@@ -2380,21 +2386,27 @@ impl Document {
     /// dropped yet) keeps its link (Create Link) to a box still here, as Word keeps the chain
     /// (#10051). A copied box still stands alone.
     pub fn insert_fragment_linked(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
-        self.insert_fragment_inner(pos, frag, true, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+        self.insert_fragment_inner(pos, frag, true, false, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    /// [`Document::insert_fragment_linked`] for a view that chooses whether hidden text is shown.
+    pub fn insert_fragment_linked_shown(&mut self, pos: &Pos, frag: &Fragment, show_hidden: bool) -> Result<Pos> {
+        self.insert_fragment_inner(pos, frag, true, show_hidden, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
     }
 
     #[cfg(test)]
-    fn insert_fragment_with<F>(&mut self, pos: &Pos, frag: &Fragment, add_part: &mut F) -> Result<Pos>
+    fn insert_fragment_with<F>(&mut self, pos: &Pos, frag: &Fragment, show_hidden: bool, add_part: &mut F) -> Result<Pos>
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
-        self.insert_fragment_inner(pos, frag, false, add_part)
+        self.insert_fragment_inner(pos, frag, false, show_hidden, add_part)
     }
 
-    fn insert_fragment_inner<F>(&mut self, pos: &Pos, frag: &Fragment, same_doc: bool, add_part: &mut F) -> Result<Pos>
+    fn insert_fragment_inner<F>(&mut self, pos: &Pos, frag: &Fragment, same_doc: bool, show_hidden: bool, add_part: &mut F) -> Result<Pos>
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
+        let mut pasted = Vec::new();
         let media_remap = self.adopt_media(&frag.media);
         // Tables that would nest deeper than the limit here become their paragraphs (#1596).
         let room = MAX_TABLE_DEPTH.saturating_sub(pos.path.depth());
@@ -2446,9 +2458,11 @@ impl Document {
             let sect = tail.section.clone();
             let mut src = src;
             src.section = None;
+            let (from, n) = (target.objects.len(), src.objects.len());
             target.append(src);
             target.append(tail);
             target.props = keep;
+            pasted.push((pos.path.clone(), from, from + n));
             // Paragraph shading is the pasted text's background (HTML container backgrounds
             // become paragraph shading), so an empty unshaded destination takes the source's.
             // A paste without a paragraph mark into an existing paragraph leaves the
@@ -2457,6 +2471,10 @@ impl Document {
                 target.props.shading = src_shading;
             }
             target.section = sect;
+            let table_chr = table_style_chr(self, pos);
+            for (path, from, to) in pasted {
+                self.raise_pasted_floats(pos.story, &path, table_chr.as_ref(), show_hidden, from, to);
+            }
             return Ok(Pos { off: pos.off + added, ..pos.clone() });
         }
         // Multi-block: split, merge first into left part, last into right part.
@@ -2475,8 +2493,10 @@ impl Document {
                 let mut p2 = p;
                 let pprops = p2.props.clone();
                 p2.section = None;
+                let (from, n) = (l.objects.len(), p2.objects.len());
                 l.append(p2);
                 l.props = if keep_empty { pprops } else { keep };
+                pasted.push((left.clone(), from, from + n));
                 if destination_shading.is_some() {
                     // When adopting a source paragraph style into an empty destination,
                     // preserve the destination background as a direct override so the
@@ -2506,15 +2526,31 @@ impl Document {
                 let tail = std::mem::replace(r, p.clone());
                 let off = r.len();
                 let sect = tail.section.clone();
+                let n = r.objects.len();
                 r.append(tail);
+                pasted.push((right.clone(), 0, n));
                 r.section = sect;
+                let table_chr = table_style_chr(self, pos);
+                for (path, from, to) in pasted {
+                    self.raise_pasted_floats(pos.story, &path, table_chr.as_ref(), show_hidden, from, to);
+                }
                 Ok(Pos { story: pos.story, path: right, off })
             }
             Some(t @ Block::Table(_)) => {
                 self.insert_block(pos.story, &right, t)?;
+                let table_chr = table_style_chr(self, pos);
+                for (path, from, to) in pasted {
+                    self.raise_pasted_floats(pos.story, &path, table_chr.as_ref(), show_hidden, from, to);
+                }
                 Ok(Pos { story: pos.story, path: right.with_last(idx + 1), off: 0 })
             }
-            None => Ok(Pos { story: pos.story, path: right, off: 0 }),
+            None => {
+                let table_chr = table_style_chr(self, pos);
+                for (path, from, to) in pasted {
+                    self.raise_pasted_floats(pos.story, &path, table_chr.as_ref(), show_hidden, from, to);
+                }
+                Ok(Pos { story: pos.story, path: right, off: 0 })
+            }
         }
     }
 
@@ -2527,6 +2563,200 @@ impl Document {
         }
         Ok(())
     }
+}
+
+/// The stacking order of a visible floating (not inline, not hidden) object; `None` for any other.
+fn float_z(o: &InlineObject) -> Option<u32> {
+    o.frame().filter(|(_, _, f)| f.wrap != crate::para::Wrap::Inline && !f.hidden).map(|(_, _, f)| f.z)
+}
+
+/// What stacking the floating objects just pasted into a paragraph above its others takes.
+struct FloatPlan {
+    /// The pasted objects laid out, lowest first (the order they are given above the others).
+    pasted: Vec<usize>,
+    /// The other objects laid out with the order layout gives each, in paragraph order.
+    seen: Vec<(u32, usize)>,
+    /// The objects pasted (`from..to`).
+    range: std::ops::Range<usize>,
+}
+
+/// How to stack the floating objects `from..to` of `p`, just pasted into it, above its others, or
+/// `None` when they need nothing: no other object is laid out with them, or they are above the
+/// others already.
+///
+/// Layout stacks the visible floating objects of a paragraph by [`crate::para::Float::z`], one
+/// without an order taking that of the objects before it, and ties keep paragraph order. A saved
+/// file puts the objects without an order above every stored one, in document order. So when the
+/// pasted ones are above the others already (a stored order above every other, one without an
+/// order after them all), nothing changes. Hidden drawings (`Float::hidden`) and, unless hidden
+/// text is shown, floats anchored in hidden text (matching layout's `left_out_objects`) are not
+/// laid out: they neither count nor change.
+fn plan_pasted_floats(
+    p: &Paragraph,
+    styles: &crate::styles::StyleSheet,
+    table_chr: Option<&CharProps>,
+    show_hidden: bool,
+    from: usize,
+    to: usize,
+) -> Option<FloatPlan> {
+    let end = to.min(p.objects.len());
+    if !(from..end).any(|i| p.objects.get(i).and_then(float_z).is_some()) {
+        return None;
+    }
+    let anchor_hidden = hidden_anchors(p, styles, table_chr, show_hidden);
+    let visible = |i: usize| !anchor_hidden.get(i).copied().unwrap_or(false) && p.objects.get(i).and_then(float_z).is_some();
+    let (pasted, existing): (Vec<usize>, Vec<usize>) = (0..p.objects.len()).filter(|&i| visible(i)).partition(|i| (from..end).contains(i));
+    // Nothing to stack them above: they keep the order they have.
+    if pasted.is_empty() || existing.is_empty() {
+        return None;
+    }
+    // What layout uses: its own order, or that of the objects before it, in paragraph order.
+    let order = |idx: &[usize]| -> Vec<(u32, usize)> {
+        let mut top = 0u32;
+        idx.iter()
+            .map(|&i| {
+                let z = p.objects.get(i).and_then(float_z).unwrap_or(0);
+                top = top.max(z);
+                (if z > 0 { z } else { top }, i)
+            })
+            .collect()
+    };
+    // Already on top, as laid out and as saved: the paste lowers nothing and raises nothing.
+    let all: Vec<usize> = (0..p.objects.len()).filter(|&i| visible(i)).collect();
+    let (below, above): (Vec<_>, Vec<_>) = order(&all).into_iter().partition(|&(_, i)| !(from..end).contains(&i));
+    // A stored order is saved as it is, so one equal to another's is no order above it.
+    let top = below.iter().map(|&(z, _)| z).max();
+    let own = |i: usize| p.objects.get(i).and_then(float_z).unwrap_or(0);
+    if below.iter().max().zip(above.iter().min()).is_none_or(|(low, high)| low < high) && above.iter().all(|&(z, i)| own(i) == 0 || Some(z) > top) {
+        return None;
+    }
+    let mut stacked = order(&pasted);
+    stacked.sort();
+    Some(FloatPlan { pasted: stacked.into_iter().map(|(_, i)| i).collect(), seen: order(&existing), range: from..end })
+}
+
+impl Document {
+    /// Stacks the floating objects `from..to` of paragraph `path` of `story`, just pasted into it,
+    /// above everything else in the paragraph, in the order they had, as Word puts a pasted
+    /// object on top (see [`plan_pasted_floats`]).
+    ///
+    /// A saved file stacks across the whole page, with the objects that have no order above every
+    /// stored one, in document order. So the story's laid-out objects that have no order are
+    /// numbered above the stored ones in document order, then the pasted ones above them all—except
+    /// an unordered object followed in its paragraph by a stored order at or above its layout
+    /// order: numbering it above them all would flip its stacking there, so it gets the order
+    /// layout already gives it (never 0). Hidden drawings and, unless hidden text is shown, floats
+    /// anchored in hidden text neither count nor change.
+    fn raise_pasted_floats(&mut self, story: crate::StoryRef, path: &Path, table_chr: Option<&CharProps>, show_hidden: bool, from: usize, to: usize) {
+        let styles = Arc::clone(&self.styles);
+        let Some(plan) = self.para(story, path).and_then(|p| plan_pasted_floats(p, &styles, table_chr, show_hidden, from, to)) else { return };
+        let room = |top: u32| u64::from(top) + plan.pasted.len() as u64 <= u64::from(u32::MAX);
+        // The story's laid-out objects without an order, as the file numbers them, and the top order.
+        let (mut base, mut count, mut todo, mut pins) = (0u32, 0usize, Vec::new(), Vec::new());
+        for q in self.para_paths(story) {
+            let Some(para) = self.para(story, &q) else { continue };
+            if !para.objects.iter().any(|o| float_z(o).is_some()) {
+                continue;
+            }
+            let owned_tc;
+            let tc = if &q == path {
+                table_chr
+            } else {
+                owned_tc = table_style_chr(self, &Pos { story, path: q.clone(), off: 0 });
+                owned_tc.as_ref()
+            };
+            let anchor_hidden = hidden_anchors(para, &styles, tc, show_hidden);
+            let skip = if &q == path { plan.range.clone() } else { 0..0 };
+            let (mut para_top, mut unset, mut pinned) = (0u32, Vec::new(), Vec::new());
+            for (i, o) in para.objects.iter().enumerate() {
+                if anchor_hidden.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                let Some(z) = float_z(o) else { continue };
+                base = base.max(z);
+                if skip.contains(&i) {
+                    continue;
+                }
+                if z == 0 {
+                    unset.push((i, para_top));
+                } else {
+                    para_top = para_top.max(z);
+                    // One a stored order at or above its layout order follows would be drawn above
+                    // it if numbered above them all: it keeps the order layout gives it (never 0,
+                    // which a saved file puts above every stored order), so it stays below.
+                    let (keep, pin): (Vec<_>, Vec<_>) = unset.into_iter().partition(|&(_, lz)| lz > z);
+                    unset = keep;
+                    pinned.extend(pin.into_iter().map(|(i, lz)| (lz.max(1), i)));
+                }
+            }
+            if !pinned.is_empty() {
+                pins.push((q.clone(), pinned));
+            }
+            if !unset.is_empty() {
+                count += unset.len();
+                todo.push((q, unset.into_iter().map(|(i, _)| i).collect::<Vec<_>>()));
+            }
+        }
+        let set = |p: &mut Paragraph, new: &[(u32, usize)]| {
+            for &(z, i) in new {
+                if let Some(f) = p.objects.get_mut(i).and_then(InlineObject::float_mut) {
+                    f.z = z;
+                }
+            }
+            p.touch();
+        };
+        if u32::try_from(count).is_ok_and(|n| base.checked_add(n).is_some_and(room)) {
+            for (q, new) in pins {
+                if let Ok(para) = self.para_mut(story, &q) {
+                    set(para, &new);
+                }
+            }
+            let mut next = base;
+            for (q, idx) in todo {
+                let Ok(para) = self.para_mut(story, &q) else { continue };
+                let new: Vec<(u32, usize)> = idx.into_iter().zip(next.saturating_add(1)..=u32::MAX).map(|(i, z)| (z, i)).collect();
+                next += new.len() as u32;
+                set(para, &new);
+            }
+            let new: Vec<(u32, usize)> = plan.pasted.iter().zip(next.saturating_add(1)..=u32::MAX).map(|(&i, z)| (z, i)).collect();
+            if let Ok(para) = self.para_mut(story, path) {
+                set(para, &new);
+            }
+            return;
+        }
+        let Ok(para) = self.para_mut(story, path) else { return };
+        // The existing ones are given the order layout gives them (never 0), none left without one.
+        let mut have: Vec<(u32, usize)> = plan.seen.iter().map(|&(z, i)| (z.max(1), i)).collect();
+        let mut top = have.iter().map(|&(z, _)| z).max().unwrap_or(0);
+        if !room(top) {
+            // No room above: renumber the existing ones 1.. in their stacking order.
+            have.sort();
+            have = have.iter().zip(1u32..=u32::MAX).map(|(&(_, i), z)| (z, i)).collect();
+            top = have.len().try_into().unwrap_or(u32::MAX);
+        }
+        let new: Vec<(u32, usize)> = have.into_iter().chain(plan.pasted.iter().zip(top.saturating_add(1)..=u32::MAX).map(|(&i, z)| (z, i))).collect();
+        set(para, &new);
+    }
+}
+
+/// Whether each object of `p` is anchored in text layout leaves out as hidden, matching
+/// `left_out_objects`: none when hidden text is shown.
+fn hidden_anchors(p: &Paragraph, styles: &crate::styles::StyleSheet, table_chr: Option<&CharProps>, show_hidden: bool) -> Vec<bool> {
+    if show_hidden {
+        return vec![false; p.objects.len()];
+    }
+    let (style, mut runs, mut last) = (p.props.style.as_deref(), p.run_ranges().peekable(), None::<(usize, bool)>);
+    let mut out = Vec::with_capacity(p.objects.len());
+    for off in p.object_offsets() {
+        while runs.next_if(|(r, _)| r.end <= off).is_some() {}
+        let h = match runs.peek() {
+            Some((r, _)) if last.is_some_and(|(end, _)| end == r.end) => last.is_some_and(|(_, h)| h),
+            Some((r, c)) => last.insert((r.end, styles.resolve_char_in(style, table_chr, c).hidden)).1,
+            None => styles.resolve_char_in(style, table_chr, &p.mark).hidden,
+        };
+        out.push(h);
+    }
+    out
 }
 
 /// Overlay the source document's default run and paragraph properties onto an adopted style's
@@ -2557,6 +2787,19 @@ fn table_style_para(doc: &Document, pos: &Pos) -> Option<ParaProps> {
     let (tp, _, _) = pos.path.cell()?;
     let id = doc.table(pos.story, &tp)?.props.style.as_deref()?;
     Some(doc.styles.table_style(id)?.para.clone())
+}
+
+/// Character formatting of the table style cell enclosing `pos`, if any (including conditional parts).
+fn table_style_chr(doc: &Document, pos: &Pos) -> Option<CharProps> {
+    let (tp, ri, ci) = pos.path.cell()?;
+    let tbl = doc.table(pos.story, &tp)?;
+    let (st, cell) = (doc.styles.table_style(tbl.props.style.as_deref()?)?, tbl.rows.get(ri)?.cells.get(ci)?);
+    let sizes = (st.parts.band_size.unwrap_or(0), st.parts.col_band_size.unwrap_or(0));
+    let region = crate::styles::PartSet::of_cell(&tbl.props.look, sizes, (ri, tbl.rows.len()), (tbl.grid_col(ri, ci), cell.span(), tbl.cols()));
+    Some(region.iter().fold(CharProps::default(), |mut chr, part| {
+        chr.overlay(&st.part(part).chr);
+        chr
+    }))
 }
 
 /// Take the drop cap (and its options) off a paragraph's properties.

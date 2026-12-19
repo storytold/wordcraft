@@ -151,7 +151,7 @@ pub fn specs() -> Vec<CommandSpec> {
             s.remap_pasted_radio_forms(&mut frag)?;
             super::paste::unlink_sections(&mut frag.blocks);
             let at = delete_selection(s)?;
-            let end = s.doc.insert_fragment(&at, &frag)?;
+            let end = s.doc.insert_fragment_shown(&at, &frag, s.view.marks || s.prefs.marks.hidden)?;
             s.sel = Selection::caret(end);
             sel_result(s)
         })
