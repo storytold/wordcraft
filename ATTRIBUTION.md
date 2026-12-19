@@ -290,6 +290,7 @@ The UI icons are SVG files in `crates/ui-egui/icons/`, one row each below. Gener
 | `crates/ui-egui/icons/railBack.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: Back |
 | `crates/ui-egui/icons/railBackRtl.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: BackRtl |
 | `crates/ui-egui/icons/railClose.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: Close |
+| `crates/ui-egui/icons/railDrive.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: Google Drive |
 | `crates/ui-egui/icons/railExport.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: Export |
 | `crates/ui-egui/icons/railHome.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: Home |
 | `crates/ui-egui/icons/railInfo.svg` | WordCraft contributors | original: hand-authored SVG paths for the File menu | MIT OR Apache-2.0 | File menu: Info |
