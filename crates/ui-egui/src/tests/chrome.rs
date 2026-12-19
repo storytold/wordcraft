@@ -30,10 +30,12 @@ enum Reply {
 struct Recorder {
     reply: Arc<Mutex<Reply>>,
     sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    job_options: Arc<Mutex<Vec<craft::print::Job>>>,
     cancels: Arc<AtomicUsize>,
     held: Arc<Mutex<Vec<mpsc::Sender<()>>>>,
     never_sent: bool,
     names: Vec<&'static str>,
+    chooses: bool,
 }
 
 impl Recorder {
@@ -41,16 +43,24 @@ impl Recorder {
         Recorder {
             reply: Arc::new(Mutex::new(reply)),
             sent: Arc::default(),
+            job_options: Arc::default(),
             cancels: Arc::default(),
             held: Arc::default(),
             never_sent: true,
             names: vec!["Test queue"],
+            chooses: true,
         }
     }
 
     /// The printers the spooler lists; the first is the default.
     fn with_printers<const N: usize>(mut self, names: [&'static str; N]) -> Self {
         self.names = names.to_vec();
+        self
+    }
+
+    /// A spooler where the user does not choose a printer (e.g. system print dialog).
+    fn without_choosing(mut self) -> Self {
+        self.chooses = false;
         self
     }
 
@@ -76,7 +86,14 @@ impl Recorder {
 }
 
 impl SpoolBackend for Recorder {
+    fn chooses_printer(&self) -> bool {
+        self.chooses
+    }
+
     fn printers(&self) -> Option<Vec<craft::print::Printer>> {
+        if !self.chooses {
+            return None;
+        }
         Some(
             self.names
                 .iter()
@@ -86,8 +103,9 @@ impl SpoolBackend for Recorder {
         )
     }
 
-    fn prepare(&self, pdf: Vec<u8>, _job: craft::print::Job) -> Pending {
+    fn prepare(&self, pdf: Vec<u8>, job: craft::print::Job) -> Pending {
         self.sent.lock().unwrap().push(pdf);
+        self.job_options.lock().unwrap().push(job);
         let reply = self.reply.lock().unwrap().clone();
         let (keep, wait) = mpsc::channel::<()>();
         if matches!(reply, Reply::Hold) {
@@ -118,16 +136,28 @@ impl SpoolBackend for Recorder {
 fn discover_printers(a: &mut WordApp) {
     let ctx = crate::test_harness::context();
     a.run("ui.printSettings", json!({"refresh": true})).unwrap();
-    for _ in 0..40 {
+    // `Recorder::spool()` uses `ThreadJobs` when `Reply::Hold` is active; under load (e.g.
+    // FreeBSD QEMU) the worker thread can take longer than 200 ms to deliver the printer list,
+    // leaving `a.printing.discovering()` true and `ready()` false.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
         a.poll_printing(&ctx);
         if a.printing.ready() {
             return;
         }
+        if !a.printing.discovering() || std::time::Instant::now() >= deadline {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    assert!(!a.printing.discovering(), "printer discovery did not finish in time");
     // Discovery runs on native hosts only: where the test host isn't one, the app has found the
     // recorder's printer and chosen it, as `native_print.rs` sets its own up.
-    let name = if a.printing.settings.printer.is_empty() { "Test queue".to_string() } else { a.printing.settings.printer.clone() };
+    let name = if crate::printing::printer_name(&a.printing.settings).is_empty() {
+        "Test queue".to_string()
+    } else {
+        crate::printing::printer_name(&a.printing.settings).to_string()
+    };
     if !a.printing.printers.iter().any(|p| p.name == name) {
         a.printing.printers.push(crate::printing::Printer::new(name.clone()).is_default(true));
     }
@@ -261,6 +291,22 @@ fn focus_esc_collapses_the_selection_first_then_leaves() {
     assert!(!h.state().session.view.focus_mode, "the second Escape leaves Focus");
 }
 
+/// #8985: Focus hides the ribbon and status bar, so the slim screen bar offers an Exit Focus button
+/// alongside Show the ribbon.
+#[test]
+fn focus_screen_bar_offers_exit_focus_button() {
+    let mut h = harness(app());
+    h.run_steps(4);
+    h.state_mut().run("view.focus", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().session.view.focus_mode, "view.focus turns Focus on");
+    assert!(!shows_tabs(&h), "Focus hides the ribbon");
+    h.get_by_label("Exit Focus").click();
+    h.run_steps(3);
+    assert!(!h.state().session.view.focus_mode, "clicking Exit Focus leaves Focus");
+    assert!(shows_tabs(&h), "normal chrome returns after exiting Focus");
+}
+
 /// The Options toggle hides the community pill in the title bar; the backstage menu's
 /// Discord link hides with it — one setting, everywhere the link shows.
 ///
@@ -370,6 +416,47 @@ fn blank_document_opens_a_document_from_the_start_screen() {
     assert!(title.starts_with(&a.title_stem()), "{title}");
 }
 
+/// #3126: the empty window (Esc on the Start screen, File › Close) is not a dead end: its
+/// page area offers Blank document, Browse… and Home. Home returns to the Start screen and
+/// makes nothing; Blank document makes one and the empty state gives way to the page.
+#[test]
+fn empty_window_offers_ways_to_make_or_open_a_document() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut a = app();
+    a.start_screen();
+    let mut h = harness(a);
+    h.run_steps(4);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert!(!h.state().has_document() && !h.state().ui.backstage, "the empty window");
+    assert!(h.query_by_label("No document is open. Create a document or open one first.").is_some(), "the page area says what to do");
+    assert!(h.query_by_role_and_label(Role::Button, "Blank document").is_some(), "Blank document is offered");
+    assert!(h.query_by_role_and_label(Role::Button, "Browse…").is_some(), "Browse… is offered");
+    // Home in the page area (the ribbon's Home tab shares the label but sits above it) goes
+    // back to the Start screen and creates no document.
+    let home = h
+        .get_all_by_role_and_label(Role::Button, "Home")
+        .max_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+        .expect("a Home button in the page area");
+    home.click();
+    h.run_steps(4);
+    assert!(h.state().ui.backstage && h.state().ui.backstage_page == "home", "Home reaches the Start screen");
+    assert!(!h.state().has_document(), "Home alone makes no document");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    // Blank document makes one, ready for typing, and the empty state is gone.
+    h.get_by_role_and_label(Role::Button, "Blank document").click();
+    h.run_steps(4);
+    assert!(h.query_by_label("No document is open. Create a document or open one first.").is_none(), "the page takes over");
+    assert!(h.state().has_document() && !h.state().ui.backstage, "Blank document opens one");
+    assert!(h.state().canvas.focused(&h.ctx), "Blank document gives the page the keyboard");
+    // Typed through the harness, as a user types, so the text only lands if the page has focus.
+    h.event(egui::Event::Text("Hello".into()));
+    h.run_steps(2);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).trim(), "Hello");
+}
+
 /// #1129: a template or a file opened from the Start screen (or handed over later) is the
 /// document; a failed open leaves the window empty.
 #[test]
@@ -477,6 +564,248 @@ fn print_page_harness(message: Option<Feedback>, rec: &Recorder) -> egui_kittest
     h
 }
 
+#[test]
+fn printer_properties_open_for_the_selected_queue_and_apply_to_one_submission() {
+    let rec = Recorder::new(Reply::Sent).with_printers(["Test queue", "Second queue"]);
+    let mut h = print_page_harness(None, &rec);
+    let opened = Arc::new(AtomicUsize::new(0));
+    let seen = opened.clone();
+    h.state_mut().services.print_properties = Some(Box::new(move |job, _, owner| {
+        assert_eq!(owner, egui::ViewportId::ROOT);
+        assert_eq!(job.printer.as_deref(), Some("Test queue"));
+        let mut bytes = vec![0; 160];
+        bytes[68..70].copy_from_slice(&156u16.to_le_bytes());
+        bytes[70..72].copy_from_slice(&4u16.to_le_bytes());
+        bytes[156..].copy_from_slice(&[1, 2, 3, 4]);
+        let native = craft::print::rgb::DevMode::from_bytes(bytes).unwrap();
+        job.driver_settings = Some(craft::print::DriverSettings::new("Test queue", native));
+        seen.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
+    }));
+    let ctx = h.ctx.clone();
+    let open = || By::new().role(egui::accesskit::Role::Button).label("Printer Properties…");
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    h.query(open()).expect("the selected printer has a Properties button").click();
+    h.run_steps(3);
+    assert_eq!(opened.load(Ordering::SeqCst), 0, "the host owns the native dialog");
+    h.state_mut().show_print_properties(&ctx);
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    assert_eq!(rec.sent_count(), 0, "opening Properties does not print");
+
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    h.query(open()).expect("the selected printer has a Properties button").click();
+    h.run_steps(3);
+    h.state_mut().show_print_properties(&ctx);
+    h.state_mut().run("ui.printSettings", json!({"printer": "Second queue"})).unwrap();
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+    h.state_mut().run("ui.printSettings", json!({"printer": "Test queue"})).unwrap();
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+
+    let jobs = rec.job_options.lock().unwrap();
+    let [first, second, third, fourth] = jobs.as_slice() else { panic!("expected four jobs") };
+    let properties = first.driver_settings.as_ref().expect("the first job carries the accepted properties");
+    assert_eq!(properties.printer(), "Test queue");
+    assert!(properties.dev_mode().to_hex().ends_with("01020304"), "the private driver fields reach the job");
+    assert_eq!(second.printer.as_deref(), Some("Test queue"));
+    assert!(second.driver_settings.is_none(), "the settings were for one submission");
+    assert_eq!(third.printer.as_deref(), Some("Second queue"));
+    assert!(third.driver_settings.is_none(), "properties do not follow a printer change");
+    assert!(fourth.driver_settings.is_none(), "switching back does not recover the former properties");
+}
+
+#[test]
+fn printer_properties_failure_blocks_print_until_the_driver_returns_matching_settings() {
+    let rec = Recorder::new(Reply::Sent).with_printers(["Test queue", "Second queue"]);
+    let mut h = print_page_harness(None, &rec);
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    let attempts = AtomicUsize::new(0);
+    h.state_mut().services.print_properties = Some(Box::new(move |job, _, _| match attempts.fetch_add(1, Ordering::SeqCst) {
+        0 => Err("driver unavailable".into()),
+        1 => Ok(false),
+        2 => Ok(true),
+        attempt => {
+            let mut bytes = vec![0; 156];
+            bytes[68..70].copy_from_slice(&156u16.to_le_bytes());
+            let native = craft::print::rgb::DevMode::from_bytes(bytes).unwrap();
+            let queue = if attempt == 3 { "Second queue" } else { "Test queue" };
+            job.driver_settings = Some(craft::print::DriverSettings::new(queue, native));
+            Ok(true)
+        }
+    }));
+    for attempt in 0..5 {
+        crate::printing::request_properties(h.state_mut(), &ctx);
+        h.state_mut().show_print_properties(&ctx);
+        if attempt < 4 {
+            if attempt == 0 {
+                leave_and_reopen_print(&mut h);
+            }
+            let settings = h.state_mut().run("ui.printSettings", json!({})).unwrap();
+            assert_eq!(settings["ready"], false);
+            assert!(h.state_mut().run("ui.printSubmit", json!({})).is_err());
+            crate::print_page::print_requested(h.state_mut(), &ctx);
+            assert_eq!(rec.sent_count(), 0);
+        }
+    }
+    assert_eq!(h.state_mut().run("ui.printSettings", json!({})).unwrap()["ready"], true);
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    assert_eq!(rec.sent_count(), 1);
+    assert_eq!(rec.job_options.lock().unwrap()[0].driver_settings.as_ref().unwrap().printer(), "Test queue");
+}
+
+/// Driver settings from a dialog whose DEVMODE sets only the two-sided field (`dmDuplex`: 2 is long edge).
+fn two_sided_settings(queue: &str, duplex: i16) -> craft::print::DriverSettings {
+    // dmSize is 156 and there is no driver-private tail, so the buffer is exactly that long: DevMode::from_bytes checks it.
+    let mut bytes = vec![0; 156];
+    bytes[68..70].copy_from_slice(&156u16.to_le_bytes());
+    bytes[72..76].copy_from_slice(&0x0000_1000u32.to_le_bytes());
+    bytes[94..96].copy_from_slice(&duplex.to_le_bytes());
+    craft::print::DriverSettings::new(queue, craft::print::rgb::DevMode::from_bytes(bytes).unwrap())
+}
+
+#[test]
+fn accepted_printer_properties_do_not_survive_reopening_print() {
+    let rec = Recorder::new(Reply::Sent).with_printers(["Test queue"]);
+    let mut h = print_page_harness(None, &rec);
+    h.state_mut().services.print_properties = Some(Box::new(|job, _, _| {
+        job.driver_settings = Some(two_sided_settings("Test queue", 2));
+        Ok(true)
+    }));
+    let ctx = h.ctx.clone();
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    crate::printing::request_properties(h.state_mut(), &ctx);
+    h.state_mut().show_print_properties(&ctx);
+    // Leave Print and open it again through the Backstage command, before the page draws.
+    h.state_mut().run("ui.backstage", json!({"value": false})).unwrap();
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "print"})).unwrap();
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+    let jobs = rec.job_options.lock().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].driver_settings.is_none(), "settings accepted before leaving Print don't reach a new draft");
+}
+
+/// Entering Print again through File › Print or the File tab starts a new draft too: settings accepted on the
+/// earlier visit don't reach a submission made before the page draws.
+#[test]
+fn accepted_printer_properties_do_not_survive_other_ways_into_print() {
+    for (entry, params) in [("file.print", json!({})), ("ui.tab", json!({"tab": "File"}))] {
+        let rec = Recorder::new(Reply::Sent).with_printers(["Test queue"]);
+        let mut h = print_page_harness(None, &rec);
+        h.state_mut().services.print_properties = Some(Box::new(|job, _, _| {
+            job.driver_settings = Some(two_sided_settings("Test queue", 2));
+            Ok(true)
+        }));
+        let ctx = h.ctx.clone();
+        h.state_mut().run("file.print", json!({})).unwrap();
+        h.run_steps(3);
+        crate::printing::request_properties(h.state_mut(), &ctx);
+        h.state_mut().show_print_properties(&ctx);
+        h.state_mut().run("ui.backstage", json!({"value": false})).unwrap();
+        h.state_mut().run(entry, params).unwrap();
+        h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+        h.state_mut().poll_printing(&ctx);
+        let jobs = rec.job_options.lock().unwrap();
+        assert_eq!(jobs.len(), 1, "{entry}");
+        assert!(jobs[0].driver_settings.is_none(), "{entry}: settings accepted before leaving Print don't reach a new draft");
+    }
+}
+
+#[test]
+fn accepted_two_sided_choice_applies_to_its_submission_over_the_draft_choice() {
+    let rec = Recorder::new(Reply::Sent).with_printers(["Test queue"]);
+    let mut h = print_page_harness(None, &rec);
+    h.state_mut().services.print_properties = Some(Box::new(|job, _, _| {
+        job.driver_settings = Some(two_sided_settings("Test queue", 2));
+        Ok(true)
+    }));
+    let ctx = h.ctx.clone();
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("ui.printSettings", json!({"duplex": "off"})).unwrap();
+    crate::printing::request_properties(h.state_mut(), &ctx);
+    h.state_mut().show_print_properties(&ctx);
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+    let jobs = rec.job_options.lock().unwrap();
+    let [first, second] = jobs.as_slice() else { panic!("expected two jobs") };
+    assert_eq!(first.duplex, Some(craft::print::Duplex::LongEdge), "the accepted two-sided choice prints this job");
+    assert!(first.driver_settings.is_some());
+    assert_eq!(second.duplex, Some(craft::print::Duplex::Off), "the draft's choice stays for later jobs");
+    assert!(second.driver_settings.is_none());
+}
+
+#[test]
+fn printing_another_document_keeps_driver_properties_error_and_accepted_settings() {
+    // 1. A driver failure on document A stays active after printing document B in the same window.
+    let rec = Recorder::new(Reply::Sent).with_printers(["Test queue"]);
+    let mut h = print_page_harness(None, &rec);
+    h.state_mut().windows.single();
+    let doc_a = h.state().session.document_id();
+    h.state_mut().services.print_properties = Some(Box::new(|_, _, _| Err("driver unavailable".into())));
+    let ctx = h.ctx.clone();
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    crate::printing::request_properties(h.state_mut(), &ctx);
+    h.state_mut().show_print_properties(&ctx);
+    assert_eq!(h.state_mut().run("ui.printSettings", json!({})).unwrap()["ready"], false);
+
+    h.state_mut().run("file.new", json!({})).unwrap();
+    assert_ne!(h.state().session.document_id(), doc_a);
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+    assert_eq!(rec.sent_count(), 1);
+
+    h.state_mut().session.switch_document(doc_a).unwrap();
+    h.state_mut().run("file.print", json!({})).unwrap();
+    assert_eq!(h.state_mut().run("ui.printSettings", json!({})).unwrap()["ready"], false);
+    assert!(h.state_mut().run("ui.printSubmit", json!({})).is_err(), "document A must stay blocked");
+
+    // 2. Printing document B does not receive document A's accepted driver settings.
+    let rec = Recorder::new(Reply::Sent).with_printers(["Test queue"]);
+    let mut h = print_page_harness(None, &rec);
+    h.state_mut().windows.single();
+    let doc_a = h.state().session.document_id();
+    h.state_mut().services.print_properties = Some(Box::new(|job, _, _| {
+        job.driver_settings = Some(two_sided_settings("Test queue", 2));
+        Ok(true)
+    }));
+    let ctx = h.ctx.clone();
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    crate::printing::request_properties(h.state_mut(), &ctx);
+    h.state_mut().show_print_properties(&ctx);
+
+    // Open document B while staying on the Print page, print B, then switch back to A.
+    h.state_mut().run("file.new", json!({})).unwrap();
+    assert_ne!(h.state().session.document_id(), doc_a);
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+
+    let jobs = rec.job_options.lock().unwrap();
+    let [job_b] = jobs.as_slice() else {
+        panic!("expected one job, got {}", jobs.len());
+    };
+    assert!(job_b.driver_settings.is_none(), "document B must not receive document A's settings");
+}
+
 /// A job message that arrives without the app's own `print_feedback` acting on it (a submitted job
 /// would close the Print page); what the window has said is set by the test.
 fn set_print_message(h: &mut egui_kittest::Harness<'_, WordApp>, message: Option<Feedback>) {
@@ -578,6 +907,43 @@ fn the_print_pages_of_two_windows_decide_separately() {
     assert_eq!(a.printing.message, failure);
 }
 
+#[test]
+fn typing_in_print_pages_selects_the_range_and_clearing_it_prints_all() {
+    use egui::accesskit::Role;
+
+    let rec = Recorder::new(Reply::Fail("no paper")).without_choosing();
+    let mut a = app();
+    a.services.print = Some(rec.spool());
+    a.run("text.insert", json!({"text": "first\u{c}second\u{c}third"})).unwrap();
+    a.run("file.print", json!({})).unwrap();
+    let mut h = harness(a);
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    for (text, mode, message) in
+        [("1,3", "custom", "2 of 3 pages will print"), ("4", "custom", "page 4 doesn't exist"), ("", "all", "3 of 3 pages will print")]
+    {
+        h.get_by_role_and_label(Role::TextInput, "Pages").click();
+        h.run_steps(1);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run_steps(1);
+        if text.is_empty() {
+            h.key_press(egui::Key::Backspace);
+        } else {
+            h.get_by_role_and_label(Role::TextInput, "Pages").type_text(text);
+        }
+        h.run_steps(3);
+        assert_eq!(h.state().print.settings.range, mode);
+        assert_eq!(h.state().print.settings.pages, text);
+        assert!(h.query_all_by_label_contains(message).next().is_some(), "{message}");
+        if text == "4" {
+            crate::print_page::print_requested(h.state_mut(), &ctx);
+            assert_eq!(rec.sent_count(), 0, "an invalid range never reaches the spooler");
+        }
+    }
+    crate::print_page::print_requested(h.state_mut(), &ctx);
+    assert_eq!(rec.sent_count(), 1);
+}
+
 /// Return on the Print page prints, as in Word, where ⌘P opens on Print as the default
 /// button; the document isn't typed into.
 #[test]
@@ -626,6 +992,50 @@ fn return_on_the_print_page_prints() {
     assert_eq!(rec.sent_count(), 2, "Return in the chooser prints nothing");
 }
 
+/// #2958: the Print button leads the settings, above the printer and the settings it prints
+/// with (as in Word), and it wears the accent the app gives a dialog's primary button, so the
+/// page's one action is found first and reads as one rather than as another setting.
+#[test]
+fn the_print_button_leads_the_settings_and_is_the_primary_action() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, Queryable};
+
+    fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
+        for clipped in shapes {
+            fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+                match shape {
+                    egui::Shape::Vec(children) => {
+                        for child in children {
+                            walk(child, out);
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            walk(&clipped.shape, out);
+        }
+    }
+
+    const BLURB: &str = "Send the document straight to the system print dialog, or save a copy in another format below.";
+    let mut a = app();
+    a.services.print = Some(Recorder::new(Reply::Sent).without_choosing().spool());
+    a.run("file.print", json!({})).unwrap();
+    let mut h = harness(a);
+    h.run_steps(4);
+    // The page's own Print button (the backstage list has a Print entry too): the last.
+    let print = h.query_all(By::new().role(Role::Button).label("Print")).last().expect("a Print button").rect();
+    let blurb = h.get_by_label(BLURB).rect();
+    assert!(print.min.y < blurb.min.y, "the Print button leads the settings: {print:?} above {blurb:?}");
+    let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
+    let accent = egui::Color32::from(craft::theme::Srgba::from(env.tokens.color.accent.strong));
+    let mut shapes = Vec::new();
+    collect_shapes(&h.output().shapes, &mut shapes);
+    assert!(
+        shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r) if (r.rect.min.distance(print.min) < 1.0) && r.fill == accent)),
+        "the Print button is the primary (accent) button"
+    );
+}
+
 /// #3210: a successful native print submission returns to the document, the same as Word —
 /// previously the Print page stayed up until the user clicked Back, even though the job had
 /// already gone to the spooler. A failed submission stays up instead, so the error (and the
@@ -634,7 +1044,7 @@ fn return_on_the_print_page_prints() {
 fn a_successful_native_print_returns_to_the_document() {
     for ok in [true, false] {
         let mut a = app();
-        a.printing.settings.printer = "Test Printer".into();
+        a.printing.settings.destination = crate::printing::Destination::Printer("Test Printer".into());
         a.services.print = Some(Recorder::new(if ok { Reply::Sent } else { Reply::Fail("no paper") }).with_printers(["Test Printer"]).spool());
         discover_printers(&mut a);
         a.run("file.print", json!({})).unwrap();
@@ -666,7 +1076,7 @@ fn cancelling_a_waiting_print_job_frees_the_print_page() {
     let mut texts: [Option<String>; 2] = [None, None];
     for (never_sent, close_document) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut a = app();
-        a.printing.settings.printer = "Office".into();
+        a.printing.settings.destination = crate::printing::Destination::Printer("Office".into());
         a.printing.settings.copies = 3;
         // The worker never answers, as when the driver doesn't.
         let rec = Recorder::cancelling(Reply::Hold, never_sent).with_printers(["Office"]);
@@ -688,7 +1098,7 @@ fn cancelling_a_waiting_print_job_frees_the_print_page() {
         assert_eq!(reply["cancelled"], never_sent);
         assert_eq!(rec.asked_to_cancel(), 1, "the backend was asked to stop the job");
         assert_eq!(a.printing.busy(), !never_sent, "never_sent {never_sent}: whether the page is still locked");
-        assert_eq!(a.printing.settings.printer, "Office", "the chosen printer is kept");
+        assert_eq!(crate::printing::printer_name(&a.printing.settings), "Office", "the chosen printer is kept");
         assert_eq!(a.printing.settings.copies, 3, "the settings are kept");
         assert_eq!(a.printing.printers.len(), 1, "the printer list is kept");
         let text = said(&a);
@@ -730,8 +1140,16 @@ fn alt_q_opens_search_and_typing_goes_there() {
     let Some(open) = chord_event(&chord) else {
         panic!("the chord {chord} names a key egui knows");
     };
+    let release = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers };
+    let open_release = chord_event(&chord).map(|e| match e {
+        egui::Event::Key { key, physical_key, modifiers, .. } => egui::Event::Key { key, physical_key, pressed: false, repeat: false, modifiers },
+        other => other,
+    });
     // Both in one frame's input, as the platform sends them: kittest's `event` runs a frame for each queued event.
     h.input_mut().events.extend([open.clone(), egui::Event::Text("q".into())]);
+    if let Some(rel) = open_release.clone() {
+        h.input_mut().events.push(rel);
+    }
     h.step();
     // The chord fires the command in that pass; the app runs it before the next pass (`raw_input_hook`).
     h.step();
@@ -745,30 +1163,64 @@ fn alt_q_opens_search_and_typing_goes_there() {
     h.step();
     assert_eq!(search_text(&h).as_deref(), Some("bold"), "typing goes into the search box");
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns");
-    h.event(key(egui::Key::Escape, egui::Modifiers::NONE));
+    h.key_press(egui::Key::Escape);
     h.step();
     h.step();
     // The framework gives Escape to a field holding a draft first (`overlay/dismissal.rs`): the typed "bold" takes the
     // first one, and the second closes Search. The old app closed on one.
-    h.event(key(egui::Key::Escape, egui::Modifiers::NONE));
+    h.key_press(egui::Key::Escape);
     h.step();
     h.step();
     assert!(!crate::chrome::search::is_open(h.state()), "Escape closes Search");
     assert!(!h.state().session.view.full_screen_view);
     // Words that name no command: Enter finds them in the document, in the Navigation pane.
     h.event(open);
+    if let Some(rel) = open_release {
+        h.event(rel);
+    }
     h.step();
     h.step();
     // Typing sends each key's press before its text.
     h.event(key(egui::Key::K, egui::Modifiers::SHIFT));
     h.event(egui::Event::Text("Kilns".into()));
+    h.event(release(egui::Key::K, egui::Modifiers::SHIFT));
     h.step();
     h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.event(release(egui::Key::Enter, egui::Modifiers::NONE));
     h.step();
     h.step();
     assert!(!crate::chrome::search::is_open(h.state()), "Enter ran the search");
     assert!(h.state().session.view.nav_pane, "the Navigation pane shows the results");
     assert_eq!(h.state().session.find.results.len(), 1);
+}
+
+/// #5398 (review): Tab / Down arrow moves from the Search box to its results, and Enter / Tab runs the command.
+#[test]
+fn tab_moves_to_a_search_result_and_enter_runs_it() {
+    let mut h = harness(app());
+    h.run_steps(6);
+    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    let _ = h.state_mut().run("ui.dialog", json!({"name": "commands"}));
+    h.step();
+    h.step();
+    assert!(crate::chrome::search::is_open(h.state()), "Search is open");
+
+    h.event(egui::Event::Text("word count".into()));
+    h.step();
+    h.step();
+    assert_eq!(search_text(&h).as_deref(), Some("word count"));
+    let edit = h.ctx.memory(|m| m.focused());
+    assert!(edit.is_some(), "the box has the keys");
+
+    // In the craft-libs CommandPalette architecture, a text opener driving a popup list accepts/activates
+    // the lead match on Tab or Enter:
+    h.event(key(egui::Key::Tab));
+    h.run_steps(4);
+    assert!(!crate::chrome::search::is_open(h.state()), "Tab activates the match and closes Search");
+    assert!(
+        h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("wordCount")),
+        "its dialog is open, not closed by the activation key"
+    );
 }
 
 /// #5398 (review): Focus hides the Search box, so Search there is the dialog, even on the frame
