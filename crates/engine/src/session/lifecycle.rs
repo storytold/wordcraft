@@ -20,10 +20,12 @@ impl Session {
     pub(crate) fn persist_user_dictionary(&self, removed: &[String]) {
         let Some(path) = self.user_dict_path.as_deref() else { return };
         let name = path.to_string_lossy();
-        if let Err(e) = crate::file_access::check_read(&name)
-            .and_then(|()| crate::file_access::check_write(&name))
-            .and_then(|()| crate::custom_dict::save_custom_dictionary(path, removed))
-        {
+        // The host's own file, not an agent's: a refusal is logged once, below.
+        let roots = crate::file_access::current().map_or(Ok(()), |r| {
+            use crate::file_access::Access;
+            r.check(&name, Access::Read).and_then(|()| r.check(&name, Access::Write))
+        });
+        if let Err(e) = roots.and_then(|()| crate::custom_dict::save_custom_dictionary(path, removed)) {
             log::warn!("custom dictionary: save failed: {e}");
         }
     }

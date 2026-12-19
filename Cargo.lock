@@ -8862,6 +8862,7 @@ dependencies = [
  "craft-image-codecs",
  "craft-zip",
  "image",
+ "log",
  "serde_json",
  "sys-locale",
  "thiserror 2.0.21",

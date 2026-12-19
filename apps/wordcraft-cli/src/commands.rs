@@ -776,8 +776,33 @@ fn parity(a: ParityArgs, io: &mut Io) -> Result<()> {
     }
 }
 
+/// The MCP server's log of paths the automation roots refuse (#4396), on standard error, which MCP
+/// clients keep as the server's log (stdout carries the protocol). Only the engine's `automation`
+/// records, which it escapes and bounds: other warnings quote document content and stay unlogged
+/// here, as before. Process-wide, as `mcp` is: [`crate::run`] refuses it.
+struct StderrLog;
+
+impl log::Log for StderrLog {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.target() == "automation" && metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            // Not `eprintln!`, which panics when standard error is gone.
+            let _ = writeln!(std::io::stderr().lock(), "wordcraft-cli: {}", record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 /// `mcp`: MCP on stdin and stdout, through the open WordCraft window or a headless session in the roots (see [`McpPlan`]).
 fn mcp(a: McpArgs, io: &mut Io) -> Result<()> {
+    // Refused automation paths go to standard error; a logger already installed is kept.
+    if log::set_logger(&StderrLog).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
+    }
     if a.connect.is_some() {
         errln!(io, "{MCP_CONNECT_DEPRECATED}");
     }
