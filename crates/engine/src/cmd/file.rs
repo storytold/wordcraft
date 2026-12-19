@@ -1008,6 +1008,7 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
         "properties": s.doc.core,
         "canUndo": s.can_undo(),
         "canRedo": s.can_redo(),
+        "autoFormat": s.autoformat_note().map(|n| json!({"kind": n.kind.name(), "option": n.kind.option(), "anchor": pos_json(&n.anchor)})),
     }))
 }
 

@@ -270,3 +270,52 @@ fn recent_paths_inside_home_contract_and_expand() {
         assert_eq!(a.ui.recent, vec!["/tmp/outside.docx".to_string()]);
     }
 }
+
+/// #11245: the Bullet Library is saved with the preferences. No saved library is the built-in one;
+/// an emptied library stays empty; entries that are no bullet are dropped with their repeats, and
+/// the rest of the settings load.
+#[test]
+fn the_bullet_library_survives_a_restart_and_drops_junk_entries() {
+    use crate::bullet_library::{BUILTIN, shown};
+    let dir = store_dir("bullets");
+    let mut a = app().with_settings(open(&dir));
+    assert_eq!(shown(&a.ui.bullet_library).len(), BUILTIN.len(), "a library nobody changed shows the built-in bullets");
+    a.run("ui.bulletLibrary", json!({"action": "add", "char": "†", "font": "Segoe UI Symbol", "color": "FF0000", "bold": true, "align": "right"}))
+        .unwrap();
+    let kept = shown(&a.ui.bullet_library);
+    assert!(matches!(a.flush_prefs(), Some(Ok(()))));
+    assert_eq!(shown(&app().with_settings(open(&dir)).ui.bullet_library), kept, "the library reads back as it was saved");
+    for def in kept {
+        let mut params = def.params();
+        params["action"] = json!("remove");
+        a.run("ui.bulletLibrary", params).unwrap();
+    }
+    assert!(matches!(a.flush_prefs(), Some(Ok(()))));
+    let b = app().with_settings(open(&dir));
+    assert_eq!(b.ui.bullet_library, Some(Vec::new()), "removing every bullet is not the same as never choosing");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (prefs, _) = legacy_ui_json(
+        json!({"bulletLibrary": [
+            {"ch": "†", "bold": true},
+            {"ch": "†", "bold": true},
+            {"ch": ""}, {"ch": "ab"}, {"ch": "\n"}, 7, "x", null,
+            {"ch": "★", "size": "huge", "color": "nope", "align": "sideways"}
+        ], "recentColors": ["112233"]})
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let library = prefs.bullet_library.expect("a saved list is kept");
+    assert_eq!(library.iter().map(|d| d.ch.as_str()).collect::<Vec<_>>(), ["†", "★"], "junk and repeats are dropped, order kept");
+    let star = &library[1];
+    assert!(star.size.is_empty() && star.color.is_empty() && star.align == "left", "a bad field reads as its default: {star:?}");
+    assert_eq!(prefs.recent_colors, ["112233"], "the other settings load");
+    let (prefs, _) = legacy_ui_json(json!({"bulletLibrary": "oops"}).to_string().as_bytes()).unwrap();
+    assert_eq!(prefs.bullet_library, None, "a value that is no list reads as no saved library");
+    let (prefs, _) = legacy_ui_json(b"{}").unwrap();
+    assert_eq!(prefs.bullet_library, None);
+    let many: Vec<_> = (0..500u32).filter_map(char::from_u32).filter(|c| c.is_alphanumeric()).map(|c| json!({"ch": c.to_string()})).collect();
+    let (prefs, _) = legacy_ui_json(json!({"bulletLibrary": many}).to_string().as_bytes()).unwrap();
+    assert!(prefs.bullet_library.is_some_and(|l| l.len() < 500), "a hand-made list is cut");
+}

@@ -4,6 +4,7 @@ use super::autoformat::{
 };
 use super::unicode::ins_char;
 use super::{CmdError, CmdResult, NumRef, Pos, Selection, Session, Value, delete_selection, sel_result, split_para, type_text};
+use crate::doc_state::AutoFormatKind;
 
 /// Exact sample-text formulas; bounded counts keep typed input from allocating without limit.
 fn sample_text(s: &Session) -> Option<String> {
@@ -136,14 +137,24 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
         } else {
             None
         };
-        match auto {
-            EnterAutoFormat::Border(line) => apply_border_line(s, &at, line)?,
-            EnterAutoFormat::Table(cols) => apply_table_line(s, &at, &cols)?,
-            EnterAutoFormat::Heading(level) => apply_heading_line(s, &at, level)?,
-        }
+        let kind = match auto {
+            EnterAutoFormat::Border(line) => {
+                apply_border_line(s, &at, line)?;
+                AutoFormatKind::BorderLines
+            }
+            EnterAutoFormat::Table(cols) => {
+                apply_table_line(s, &at, &cols)?;
+                AutoFormatKind::Table
+            }
+            EnterAutoFormat::Heading(level) => {
+                apply_heading_line(s, &at, level)?;
+                AutoFormatKind::HeadingStyles
+            }
+        };
         s.goal_x = None;
         if let Some((plain_doc, plain_sel)) = plain {
             s.push_undo("AutoFormat", plain_doc, plain_sel);
+            s.note_autoformat(kind);
         }
         return Ok(());
     }

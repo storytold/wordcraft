@@ -4379,3 +4379,79 @@ fn format_painter_click_or_drag_delivered_in_one_frame_paints_the_target() {
         assert!(s.painter.is_none(), "drag={drag}: the painter is used up");
     }
 }
+
+/// A harness over a blank page where `- ` has just been typed, so the AutoCorrect Options button shows.
+fn after_automatic_bullet() -> H {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    for c in ["-", " "] {
+        a.run("text.insert", json!({"text": c})).unwrap();
+    }
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    h
+}
+
+fn click_label(h: &mut H, label: &str) {
+    use egui_kittest::kittest::Queryable;
+    let at = h.get_by_label(label).rect().center();
+    h.event(egui::Event::PointerMoved(at));
+    steps(h, 2);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(h, 3);
+}
+
+/// The button after an automatic list opens a menu whose Undo row takes back only the list, and
+/// whose stop row turns the option off while the list stays.
+#[test]
+fn autocorrect_options_button_undoes_or_stops_the_automatic_list() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = after_automatic_bullet();
+    assert!(h.query_by_label("AutoCorrect Options").is_some(), "the button shows after the AutoFormat");
+    click_label(&mut h, "AutoCorrect Options");
+    assert!(h.query_by_label("Control AutoFormat Options…").is_some(), "the menu is open");
+    click_label(&mut h, "Stop Automatically Creating Bulleted Lists");
+    let app = h.state();
+    assert!(!app.session.prefs.autocorrect.bullets, "the option is off");
+    assert!(app.session.doc.para_at(&Pos::body(0, 0)).is_some_and(|p| p.props.numbering.is_some()), "the list the option made stays");
+    assert!(h.query_by_label("AutoCorrect Options").is_none(), "a choice puts the button away");
+
+    let mut h = after_automatic_bullet();
+    click_label(&mut h, "AutoCorrect Options");
+    click_label(&mut h, "Undo Automatic Bullets");
+    let app = h.state();
+    assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "- ", "the characters come back as text");
+    assert!(app.session.doc.para_at(&Pos::body(0, 0)).is_some_and(|p| p.props.numbering.is_none()));
+    assert!(app.session.prefs.autocorrect.bullets, "Undo leaves the option on");
+}
+
+/// Esc and typing put the button away; `ui.autoFormatOptions` opens its menu from the keyboard side.
+#[test]
+fn autocorrect_options_button_goes_away_and_opens_by_command() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = after_automatic_bullet();
+    h.state_mut().run("ui.autoFormatOptions", json!({})).unwrap();
+    steps(&mut h, 3);
+    assert!(h.query_by_label("Control AutoFormat Options…").is_some(), "the command opens the menu");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+    assert!(h.query_by_label("Control AutoFormat Options…").is_none(), "Esc closes the menu");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+    assert!(h.query_by_label("AutoCorrect Options").is_none(), "Esc again puts the button away");
+
+    let mut h = after_automatic_bullet();
+    h.state_mut().run("text.insert", json!({"text": "a"})).unwrap();
+    steps(&mut h, 3);
+    assert!(h.query_by_label("AutoCorrect Options").is_none(), "typing ends it");
+    assert!(h.state_mut().run("ui.autoFormatOptions", json!({})).is_err(), "nothing to offer options for");
+}

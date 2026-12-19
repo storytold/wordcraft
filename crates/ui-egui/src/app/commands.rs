@@ -787,6 +787,30 @@ impl WordApp {
         log::warn!("dropped a request for document {document}, which no window shows: {req}");
     }
 
+    /// `ui.bulletLibrary` (#11245): `action` `add` puts the bullet (the params of `para.defineBullet`: `char`,
+    /// `font`, `size`, `bold`, `italic`, `color`, `align`) first in Home › Paragraph › Bullets › Bullet Library,
+    /// `remove` takes it out, `reset` brings the built-in bullets back; no action reads the library. A change is
+    /// saved at once, like the recent list's.
+    fn bullet_library_command(&mut self, p: &Value) -> Result<Value, String> {
+        use crate::bullet_library as lib;
+        let changed = match p.get("action").and_then(Value::as_str) {
+            None => false,
+            Some("add") => lib::add(&mut self.ui.bullet_library, &lib::from_params(p)?).map(|()| true)?,
+            Some("remove") => lib::remove(&mut self.ui.bullet_library, &lib::from_params(p)?).map(|()| true)?,
+            Some("reset") => {
+                self.ui.bullet_library = None;
+                true
+            }
+            Some(other) => return Err(format!("unknown action {other:?}; use add, remove or reset")),
+        };
+        let saved = if changed { self.flush_prefs() } else { None };
+        let mut r = json!({"bullets": lib::as_params(&self.ui.bullet_library), "custom": self.ui.bullet_library.is_some()});
+        if changed {
+            add_saved(&mut r, saved);
+        }
+        Ok(r)
+    }
+
     /// `ui.recoveryReclaim`: no `answer` opens the reclaim confirmation; `answer`
     /// (`reclaim` or `cancel`) answers it.
     fn recovery_reclaim_command(&mut self, answer: Option<&str>) -> Result<Value, String> {
@@ -887,6 +911,14 @@ impl WordApp {
                     self.canvas.focus_page(&ctx);
                 }
                 json!({"pending": "contextMenu"})
+            }
+            // The AutoCorrect Options menu after an automatic list, dash or line, as Alt+Shift+F10 opens it (#11245).
+            "ui.autoFormatOptions" => {
+                let Some(note) = self.session.autoformat_note() else {
+                    return Some(Err("no AutoFormat to offer options for: it ends with the next edit or caret move".into()));
+                };
+                self.canvas.autoformat.ask();
+                json!({"pending": "autoFormatOptions", "kind": note.kind.name(), "option": note.kind.option()})
             }
             "ui.paneDock" => return Some(panes::dock_command(self, p)),
             "ui.collapseRibbon" => {
@@ -1236,6 +1268,10 @@ impl WordApp {
                 }
                 json!({"startScreen": self.ui.start_screen})
             }
+            "ui.bulletLibrary" => match self.bullet_library_command(p) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            },
             "ui.recentRemove" => {
                 // Backstage ▸ Home/Open ▸ Recent: take one document off the list (Word's context
                 // menu Remove). The path must be an entry that is on the list (#2716).
@@ -1613,6 +1649,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.citations.provider"
             | "ui.recentRemove"
             | "ui.recentClear"
+            | "ui.bulletLibrary"
             | "ui.displayServer"
             | "ui.statusCount"
             | "ui.scrollSpeed"
