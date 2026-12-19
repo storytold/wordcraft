@@ -6,12 +6,12 @@ use super::{DEFAULT_TAB, MAX_DICTIONARY, WordApp, recent_fonts_from, theme};
 use crate::prefs::{Prefs, Shortcuts};
 
 /// Sync witness for [`WordApp::save_prefs_step`]: records the user-dictionary generation,
-/// dictionary length, and raw/contracted `recent` paths from the last time `self.prefs()` was
+/// saved dictionary words, and raw/contracted `recent` paths from the last time `self.prefs()` was
 /// reconciled with the settings store, so unchanged frames skip deep-cloning [`Prefs`],
 /// locking/sorting the user dictionary, and resolving the home directory.
 pub(crate) struct PrefsSync {
     dict_gen: u64,
-    dict_len: usize,
+    dict_saved: Vec<String>,
     recent_raw: Vec<String>,
     recent_contracted: Vec<String>,
 }
@@ -316,7 +316,7 @@ impl WordApp {
     fn prefs_matches_saved(&self, saved: &Prefs, dict_gen: u64) -> bool {
         let Some(sync) = &self.prefs_sync else { return false };
         sync.dict_gen == dict_gen
-            && sync.dict_len == saved.dictionary.len()
+            && sync.dict_saved == saved.dictionary
             && sync.recent_raw == self.ui.recent
             && sync.recent_contracted == saved.recent
             && session_fields_match(&self.session, saved)
@@ -327,15 +327,18 @@ impl WordApp {
     /// they changed), saves when its delay has passed, and tells the notices how a save ended.
     /// A frame's second pass finds the store unchanged and does nothing more.
     pub(crate) fn save_prefs_step(&mut self, ctx: &egui::Context) {
+        self.save_prefs_step_with_dict_gen(ctx, wordcraft_engine::proof::dictionary_generation());
+    }
+
+    fn save_prefs_step_with_dict_gen(&mut self, ctx: &egui::Context, dict_gen: u64) {
         let Some(settings) = self.settings.clone() else { return };
-        let dict_gen = wordcraft_engine::proof::dictionary_generation();
         let result = {
             let mut store = settings.lock();
             if !self.prefs_matches_saved(store.get(), dict_gen) {
                 let current = self.prefs();
                 let sync = PrefsSync {
                     dict_gen,
-                    dict_len: current.dictionary.len(),
+                    dict_saved: current.dictionary.clone(),
                     recent_raw: self.ui.recent.clone(),
                     recent_contracted: current.recent.clone(),
                 };
@@ -361,8 +364,12 @@ impl WordApp {
         let settings = self.settings.clone()?;
         let dict_gen = wordcraft_engine::proof::dictionary_generation();
         let current = self.prefs();
-        let sync =
-            PrefsSync { dict_gen, dict_len: current.dictionary.len(), recent_raw: self.ui.recent.clone(), recent_contracted: current.recent.clone() };
+        let sync = PrefsSync {
+            dict_gen,
+            dict_saved: current.dictionary.clone(),
+            recent_raw: self.ui.recent.clone(),
+            recent_contracted: current.recent.clone(),
+        };
         let mut store = settings.lock();
         store.set(current);
         self.prefs_sync = Some(sync);
@@ -426,21 +433,23 @@ mod tests {
     #[test]
     fn save_prefs_step_skips_unchanged_frames_and_detects_ui_session_and_dictionary_changes() {
         let (mut app, store, ctx, _dir) = app_with_store();
+        // Use a synthetic generation counter so this test never races with parallel tests that
+        // mutate the process-global proof dictionary.
+        let dict_gen = 42;
 
         // First step syncs startup differences (e.g. default author) and populates the witness.
-        app.save_prefs_step(&ctx);
+        app.save_prefs_step_with_dict_gen(&ctx, dict_gen);
         let _ = store.lock().flush();
         assert!(!store.lock().is_dirty());
 
-        let dict_gen = wordcraft_engine::proof::dictionary_generation();
         assert!(app.prefs_matches_saved(store.lock().get(), dict_gen), "steady-state frame matches store without cloning");
-        app.save_prefs_step(&ctx);
+        app.save_prefs_step_with_dict_gen(&ctx, dict_gen);
         assert!(!store.lock().is_dirty(), "unchanged frame does not mark store dirty");
 
         // UI-owned field change.
         app.ui.show_discord = !app.ui.show_discord;
         assert!(!app.prefs_matches_saved(store.lock().get(), dict_gen));
-        app.save_prefs_step(&ctx);
+        app.save_prefs_step_with_dict_gen(&ctx, dict_gen);
         assert!(store.lock().is_dirty());
         assert_eq!(store.lock().get().show_discord, app.ui.show_discord);
         let _ = store.lock().flush();
@@ -448,7 +457,7 @@ mod tests {
         // Session-owned field change.
         app.session.view.dark_mode = !app.session.view.dark_mode;
         assert!(!app.prefs_matches_saved(store.lock().get(), dict_gen));
-        app.save_prefs_step(&ctx);
+        app.save_prefs_step_with_dict_gen(&ctx, dict_gen);
         assert!(store.lock().is_dirty());
         assert_eq!(store.lock().get().dark_page, app.session.view.dark_mode);
         let _ = store.lock().flush();
@@ -456,21 +465,27 @@ mod tests {
         // Recent paths change.
         app.ui.recent.push("/tmp/example-prefs-sync.docx".into());
         assert!(!app.prefs_matches_saved(store.lock().get(), dict_gen));
-        app.save_prefs_step(&ctx);
+        app.save_prefs_step_with_dict_gen(&ctx, dict_gen);
         assert!(store.lock().is_dirty());
         assert_eq!(store.lock().get().recent.last().map(String::as_str), Some("/tmp/example-prefs-sync.docx"));
         let _ = store.lock().flush();
 
-        // Custom dictionary change via proof::add_word.
-        let word = "zqvprefssynctestword";
-        wordcraft_engine::proof::remove_word(word);
-        let _ = app.flush_prefs();
-        wordcraft_engine::proof::add_word(word);
-        let next_gen = wordcraft_engine::proof::dictionary_generation();
+        // Dictionary generation bump invalidates the witness and reconciles on the next step.
+        let next_gen = dict_gen + 1;
         assert!(!app.prefs_matches_saved(store.lock().get(), next_gen));
-        app.save_prefs_step(&ctx);
+        app.save_prefs_step_with_dict_gen(&ctx, next_gen);
+        assert!(app.prefs_matches_saved(store.lock().get(), next_gen));
+        let _ = store.lock().flush();
+
+        // Same-length stored dictionary content change (e.g. from a cross-process merge or
+        // `update_loaded`) must also invalidate the witness rather than passing a length check.
+        store.lock().update_loaded(|p| p.dictionary = vec!["zqvmergedwordalpha".into()]);
+        if let Some(sync) = &mut app.prefs_sync {
+            sync.dict_saved = vec!["zqvmergedwordbeta".into()];
+        }
+        assert!(!app.prefs_matches_saved(store.lock().get(), next_gen));
+        app.save_prefs_step_with_dict_gen(&ctx, next_gen);
         assert!(store.lock().is_dirty());
-        assert!(store.lock().get().dictionary.iter().any(|w| w == word));
-        wordcraft_engine::proof::remove_word(word);
+        assert!(app.prefs_matches_saved(store.lock().get(), next_gen));
     }
 }
