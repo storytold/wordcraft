@@ -8412,7 +8412,7 @@ fn split_row_rejects_a_hostile_cut() {
         height,
         items: vec![line(0.0), line(150.0)],
         bottom,
-        cells: vec![CellPart { top: 2.0, items: 0..2, content: 0..1, end: Some(170.0), align: None }],
+        cells: vec![CellPart { top: 2.0, items: 0..2, content: 0..1, end: Some(170.0), align: None, pictures: Vec::new() }],
         merge: Default::default(),
     };
     for cut in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0, 200.0] {
@@ -8427,8 +8427,8 @@ fn split_row_rejects_a_hostile_cut() {
     }
     // Cell ranges past the items are ignored.
     let mut r = row(200.0, 4.0);
-    r.cells.push(CellPart { top: 2.0, items: 5..9, content: 5..5, end: None, align: None });
-    r.cells.push(CellPart { top: 2.0, items: std::ops::Range { start: 2, end: 1 }, content: 0..0, end: None, align: None });
+    r.cells.push(CellPart { top: 2.0, items: 5..9, content: 5..5, end: None, align: None, pictures: Vec::new() });
+    r.cells.push(CellPart { top: 2.0, items: std::ops::Range { start: 2, end: 1 }, content: 0..0, end: None, align: None, pictures: Vec::new() });
     assert!(split_row(&r, 100.0).is_some());
 }
 
@@ -14739,7 +14739,7 @@ fn a_split_row_moves_shading_below_the_cut_with_it() {
         height: 200.0,
         items: vec![line_row(0.0), line_row(150.0), fill(0.0, 200.0), fill(150.0, 50.0)],
         bottom: 0.0,
-        cells: vec![CellPart { top: 2.0, items: 0..4, content: 0..3, end: None, align: None }],
+        cells: vec![CellPart { top: 2.0, items: 0..4, content: 0..3, end: None, align: None, pictures: Vec::new() }],
         merge: Default::default(),
     };
     let (a, b) = split_row(&row, 100.0).expect("splits");
@@ -19851,7 +19851,7 @@ fn split_cell_moves_image_frame() {
             bottom: 4.0,
             edge: 0.0,
             items: vec![kept, image, frame],
-            cells: vec![CellPart { top, items: 0..3, content: 0..1, end: Some(170.0), align: None }],
+            cells: vec![CellPart { top, items: 0..3, content: 0..1, end: Some(170.0), align: None, pictures: Vec::new() }],
             merge: Default::default(),
         };
         let (first, rest) = split_row(&row, 100.0).unwrap();
@@ -23767,8 +23767,8 @@ fn a_split_merge_stretched_continuation_picture_refits_to_the_shortened_clip() {
 
 mod shape_alpha;
 
-/// A row with a background picture split over two pages: each part draws its own piece of the
-/// picture inside its own part of the cell, and the text moving on starts at the continuation's
+/// A row with a background picture split over two pages: each part draws the picture inside its
+/// own part of the cell, and the text moving on starts at the continuation's
 /// top (the picture is the cell's background, not content moving on with the text).
 #[test]
 fn a_split_cells_background_picture_is_drawn_on_both_parts() {
@@ -23792,6 +23792,635 @@ fn a_split_cells_background_picture_is_drawn_on_both_parts() {
         // The text starts near the top of its part of the cell.
         let first = page.items.iter().find_map(|it| if let Placed::Lines { y, .. } = it { Some(*y) } else { None }).unwrap_or(f32::MAX);
         assert!(first - clip.y < 20.0, "page {n}: text at {first}, cell at {clip:?}");
+    }
+}
+
+/// A row split over two pages whose cell has top and bottom margins and borders, with `picture`
+/// (repeat, size and alignment) as its background or else a shading: the text moves up by less
+/// than the cut, so the continuation is taller than what is left of the row below the cut. Each
+/// page's cell part and its background clip with the pictures in it (`None` without one). The
+/// expected drawing was measured in LibreOffice Writer 26.8 (an ODT cell's `style:background-image`
+/// in a row split over two pages): each part of the cell has the whole background on its own.
+fn split_cell_background(picture: Option<(wordcraft_doc::props::PictureRepeat, [f32; 2], [f32; 2])>) -> [(Rect, Option<(Rect, Vec<Rect>)>); 2] {
+    let l = lay(&split_cell_document(picture));
+    assert_eq!(l.pages.len(), 2, "the row splits once");
+    let part = |page: &crate::Page| {
+        let area = page.items.iter().find_map(|it| if let Placed::Cell { rect, .. } = it { Some(*rect) } else { None }).expect("cell part");
+        let clip = page.items.iter().find_map(|it| match it {
+            Placed::Clip { rect, items, .. } => {
+                Some((*rect, items.iter().filter_map(|i| if let Placed::Image { rect, .. } = i { Some(*rect) } else { None }).collect()))
+            }
+            Placed::Fill { rect, color } if *color == SPLIT_SHADE => Some((*rect, Vec::new())),
+            _ => None,
+        });
+        (area, clip)
+    };
+    [part(&l.pages[0]), part(&l.pages[1])]
+}
+
+/// The document of [`split_cell_background`].
+fn split_cell_document(picture: Option<(wordcraft_doc::props::PictureRepeat, [f32; 2], [f32; 2])>) -> Document {
+    use wordcraft_doc::props::{Border, Borders, CellPicture};
+    let mut d = Document::new();
+    let mut t = wordcraft_doc::Table::new(1, 1, 200.0);
+    t.props.style = None;
+    let media = d.add_media(vec![0u8; 8], "png");
+    let cell = &mut t.rows[0].cells[0];
+    cell.props.margins = Some([12.0, 5.0, 12.0, 5.0]);
+    let edge = Some(Border::single(3.0));
+    cell.props.borders = Some(Borders { top: edge, bottom: edge, left: edge, right: edge, ..Default::default() });
+    match picture {
+        Some((repeat, size, align)) => cell.props.picture = Some(Box::new(CellPicture { media, size, repeat, align })),
+        None => cell.props.shading = Some(SPLIT_SHADE),
+    }
+    cell.blocks = (0..35).map(|i| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&format!("Line {i}"), Default::default()))).collect();
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t)), wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())];
+    d
+}
+
+const SPLIT_SHADE: wordcraft_doc::props::Rgb = wordcraft_doc::props::Rgb(200, 220, 240);
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.05
+}
+
+/// The continuation of a split cell is taller than the rest of the row below the cut; its shading
+/// covers all of it.
+#[test]
+fn a_split_cells_shading_covers_the_continuation() {
+    let [(area1, _), (area2, fill)] = split_cell_background(None);
+    let (fill, _) = fill.expect("shading on the continuation");
+    assert!(near(fill.y, area2.y) && near(fill.bottom(), area2.bottom()), "{fill:?} vs {area2:?}");
+    assert!(area1.h > 0.0);
+}
+
+/// A stretched background picture is stretched over each part of the split cell on its own, as
+/// LibreOffice Writer draws it: the whole picture on either page, down to the cell's bottom
+/// (the continuation used to show only the rest of it, which stopped short of its bottom).
+#[test]
+fn a_split_cells_stretched_picture_fills_each_part() {
+    use wordcraft_doc::props::PictureRepeat;
+    let parts = split_cell_background(Some((PictureRepeat::Stretch, [30.0, 6.0], [0.0, 0.0])));
+    for (n, (area, clip)) in parts.into_iter().enumerate() {
+        let (clip, images) = clip.expect("background picture");
+        assert!(near(clip.y, area.y) && near(clip.h, area.h), "page {n}: {clip:?} vs {area:?}");
+        assert_eq!(images.len(), 1, "page {n}");
+        let image = images[0];
+        assert!(near(image.y, clip.y) && near(image.h, clip.h) && near(image.x, clip.x) && near(image.w, clip.w), "page {n}: {image:?} in {clip:?}");
+    }
+}
+
+/// Tiles start again at the top of each part of the split cell and reach its bottom, as
+/// LibreOffice Writer draws them.
+#[test]
+fn a_split_cells_tiles_start_again_in_each_part() {
+    use wordcraft_doc::props::PictureRepeat;
+    let tile = [190.0, 5.0];
+    for (n, (_, clip)) in split_cell_background(Some((PictureRepeat::Tile, tile, [0.0, 0.0]))).into_iter().enumerate() {
+        let (clip, tiles) = clip.expect("background picture");
+        assert!(tiles.len() > 1 && tiles.iter().all(|r| near(r.w, tile[0]) && near(r.h, tile[1])), "page {n}: {tiles:?}");
+        let mut rows: Vec<f32> = tiles.iter().map(|r| r.y).collect();
+        rows.sort_by(f32::total_cmp);
+        rows.dedup_by(|a, b| near(*a, *b));
+        assert!(near(rows[0], clip.y), "page {n}: the first tile is at the top of {clip:?}: {rows:?}");
+        assert!(rows.windows(2).all(|w| near(w[1] - w[0], tile[1])), "page {n}: {rows:?}");
+        assert!(rows[rows.len() - 1] + tile[1] >= clip.bottom() - 0.05, "page {n}: tiles cover {clip:?}: {rows:?}");
+    }
+}
+
+/// A tile as tall as the row covers the whole cell; each part of the split cell, the
+/// continuation too (taller than the rest of the row), starts with it at its top.
+#[test]
+fn a_split_cells_single_tile_starts_again_in_the_continuation() {
+    use wordcraft_doc::props::PictureRepeat;
+    let [(area1, _), (area2, _)] = split_cell_background(None);
+    // The two parts together are taller than the row, which this tile covers.
+    let tall = area1.h + area2.h - 1.0;
+    let [(_, clip1), (_, clip2)] = split_cell_background(Some((PictureRepeat::Tile, [210.0, tall], [0.0, 0.0])));
+    let ((clip1, tiles1), (clip2, tiles2)) = (clip1.expect("first part"), clip2.expect("continuation"));
+    assert_eq!(tiles1.len(), 1, "one tile covers the first part: {tiles1:?} in {clip1:?}");
+    assert!(near(tiles1[0].y, clip1.y));
+    assert!(tiles2.iter().any(|r| near(r.y, clip2.y) && r.bottom() >= clip2.bottom() - 0.05), "tile at the top of {clip2:?}: {tiles2:?}");
+}
+
+/// A picture shown once is placed in each part of the split cell by its alignment, as LibreOffice
+/// Writer draws it: at the top of each part, or at the bottom right of each part.
+#[test]
+fn a_split_cells_picture_shown_once_is_placed_in_each_part() {
+    use wordcraft_doc::props::PictureRepeat;
+    for (size, align) in [([30.0, 2000.0], [0.0, 0.0]), ([30.0, 20.0], [1.0, 1.0])] {
+        for (n, (_, clip)) in split_cell_background(Some((PictureRepeat::None, size, align))).into_iter().enumerate() {
+            let (clip, images) = clip.expect("background picture");
+            assert_eq!(images.len(), 1, "page {n}");
+            let image = images[0];
+            assert!(near(image.h, size[1]) && near(image.w, size[0]), "page {n}: {image:?}");
+            let (want_x, want_y) = (clip.x + (clip.w - size[0]) * align[0], clip.y + (clip.h - size[1]) * align[1]);
+            assert!(near(image.x, want_x) && near(image.y, want_y), "page {n}, align {align:?}: {image:?} in {clip:?}");
+        }
+    }
+}
+
+/// A picture shown once exactly as big as the cell is not a stretched one: each part of the split
+/// cell shows it at its own size from the part's top, cut off at the part's bottom, as LibreOffice
+/// Writer draws it (it used to be stretched over each part).
+#[test]
+fn a_split_cells_picture_shown_once_as_big_as_the_cell_keeps_its_size() {
+    use wordcraft_doc::props::PictureRepeat;
+    // The cell's area on a page tall enough for the whole row.
+    let mut d = split_cell_document(None);
+    d.last_section.page_h = 5000.0;
+    let whole = lay(&d).pages[0].items.iter().find_map(|it| if let Placed::Cell { rect, .. } = it { Some(*rect) } else { None }).expect("cell");
+    for (n, (_, clip)) in split_cell_background(Some((PictureRepeat::None, [whole.w, whole.h], [0.0, 0.0]))).into_iter().enumerate() {
+        let (clip, images) = clip.expect("background picture");
+        assert_eq!(images.len(), 1, "page {n}");
+        let image = images[0];
+        assert!(near(image.y, clip.y) && near(image.w, whole.w) && near(image.h, whole.h), "page {n}: {image:?} in {clip:?}, cell {whole:?}");
+    }
+}
+
+/// A vertically merged cell with `picture` (repeat, size, alignment) as its background, over two
+/// rows the second of which splits over two pages (`split`), or over many one-line rows that
+/// break between pages: the merged cell's background clip and its pictures on the first two pages.
+fn merged_cell_backgrounds(picture: (wordcraft_doc::props::PictureRepeat, [f32; 2], [f32; 2]), split: bool) -> Vec<(Rect, Vec<Rect>)> {
+    use wordcraft_doc::props::{Border, Borders, CellPicture, VMerge};
+    let (repeat, size, align) = picture;
+    let mut d = Document::new();
+    let rows = if split { 2 } else { 40 };
+    let mut t = wordcraft_doc::Table::new(rows, 2, 300.0);
+    t.props.style = None;
+    let media = d.add_media(vec![0u8; 8], "png");
+    let edge = Some(Border::single(3.0));
+    let line = |s: &str| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(s, Default::default()));
+    for (r, row) in t.rows.iter_mut().enumerate() {
+        for cell in &mut row.cells {
+            cell.props.margins = Some([12.0, 5.0, 12.0, 5.0]);
+            cell.props.borders = Some(Borders { top: edge, bottom: edge, left: edge, right: edge, ..Default::default() });
+        }
+        row.cells[0].props.vmerge = if r == 0 { VMerge::Restart } else { VMerge::Continue };
+        row.cells[1].blocks = if split && r == 1 { (0..35).map(|i| line(&format!("Line {i}"))).collect() } else { vec![line(&format!("Row {r}"))] };
+    }
+    t.rows[0].cells[0].props.picture = Some(Box::new(CellPicture { media, size, repeat, align }));
+    t.rows[0].cells[0].blocks = vec![line("Merged")];
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t)), line("After")];
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the merged cell runs over two pages");
+    l.pages
+        .iter()
+        .take(2)
+        .map(|page| {
+            let clips: Vec<(Rect, Vec<Rect>)> = page
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    Placed::Clip { rect, items, .. } => {
+                        Some((*rect, items.iter().filter_map(|i| if let Placed::Image { rect, .. } = i { Some(*rect) } else { None }).collect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(clips.len(), 1, "{clips:?}");
+            clips[0].clone()
+        })
+        .collect()
+}
+
+/// A merged cell's stretched background picture is stretched over the cell's part on each page,
+/// where the page ends in a split row or between rows, as LibreOffice Writer 26.8 draws it (it
+/// used to be laid out over the whole merge and cut off at the page's end).
+#[test]
+fn a_merged_cells_stretched_picture_fills_its_part_on_each_page() {
+    use wordcraft_doc::props::PictureRepeat;
+    for split in [true, false] {
+        for (n, (clip, images)) in merged_cell_backgrounds((PictureRepeat::Stretch, [30.0, 6.0], [0.0, 0.0]), split).into_iter().enumerate() {
+            assert_eq!(images.len(), 1, "split={split} page {n}");
+            let image = images[0];
+            assert!(
+                near(image.x, clip.x) && near(image.y, clip.y) && near(image.w, clip.w) && near(image.h, clip.h),
+                "split={split} page {n}: {image:?} in {clip:?}"
+            );
+        }
+    }
+}
+
+/// A merged cell's tiles start at the top of its part on each page and reach its bottom, and a
+/// picture shown once at the bottom right is at the bottom right of each part, as LibreOffice
+/// Writer draws them.
+#[test]
+fn a_merged_cells_tiles_and_aligned_picture_are_laid_out_in_each_part() {
+    use wordcraft_doc::props::PictureRepeat;
+    let tile = [140.0, 10.0];
+    for split in [true, false] {
+        for (n, (clip, tiles)) in merged_cell_backgrounds((PictureRepeat::Tile, tile, [0.0, 0.0]), split).into_iter().enumerate() {
+            let top = tiles.iter().map(|r| r.y).fold(f32::MAX, f32::min);
+            let bottom = tiles.iter().map(|r| r.bottom()).fold(f32::MIN, f32::max);
+            assert!(tiles.iter().all(|r| near(r.h, tile[1])), "split={split} page {n}: {tiles:?}");
+            assert!(near(top, clip.y) && bottom >= clip.bottom() - 0.05, "split={split} page {n}: tiles {top}..{bottom} in {clip:?}");
+        }
+        for (n, (clip, images)) in merged_cell_backgrounds((PictureRepeat::None, [30.0, 20.0], [1.0, 1.0]), split).into_iter().enumerate() {
+            assert_eq!(images.len(), 1, "split={split} page {n}");
+            let image = images[0];
+            assert!(near(image.right(), clip.right()) && near(image.bottom(), clip.bottom()), "split={split} page {n}: {image:?} in {clip:?}");
+        }
+    }
+}
+
+/// Each background clip on `page` and the media of its pictures.
+fn background_media(page: &crate::Page) -> Vec<(Rect, Vec<(Rect, String)>)> {
+    page.items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Clip { rect, items, .. } => Some((
+                *rect,
+                items
+                    .iter()
+                    .filter_map(|i| if let Placed::Image { rect, media, .. } = i { Some((*rect, media.to_string())) } else { None })
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A table nested in a cell, with a background picture of its own, splits with the outer row: each part of the nested
+/// cell lays its own picture out (stretched over the part), not the outer cell's.
+#[test]
+fn a_split_rows_nested_cell_keeps_its_own_background_picture() {
+    use wordcraft_doc::props::{CellPicture, PictureRepeat};
+    let mut d = Document::new();
+    let outer_media = d.add_media(vec![1u8; 8], "png");
+    let inner_media = d.add_media(vec![2u8; 8], "png");
+    let picture =
+        |media: &str| Some(Box::new(CellPicture { media: media.to_string(), size: [30.0, 6.0], repeat: PictureRepeat::Stretch, align: [0.0, 0.0] }));
+    let line = |s: &str| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(s, Default::default()));
+    let mut inner = wordcraft_doc::Table::new(1, 1, 200.0);
+    inner.props.style = None;
+    inner.rows[0].cells[0].props.picture = picture(&inner_media);
+    inner.rows[0].cells[0].blocks = (0..60).map(|i| line(&format!("Inner {i}"))).collect();
+    let mut outer = wordcraft_doc::Table::new(1, 1, 300.0);
+    outer.props.style = None;
+    outer.rows[0].cells[0].props.picture = picture(&outer_media);
+    outer.rows[0].cells[0].blocks = vec![line("Outer"), std::sync::Arc::new(wordcraft_doc::Block::Table(inner)), line("End")];
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(outer)), line("After")];
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the row splits");
+    for (n, page) in l.pages.iter().take(2).enumerate() {
+        let clips = background_media(page);
+        let inner_clip = clips.iter().find(|(_, images)| images.iter().any(|(_, m)| *m == inner_media));
+        let (clip, images) = inner_clip.unwrap_or_else(|| panic!("page {n}: the nested cell's picture: {clips:?}"));
+        assert!(images.iter().all(|(_, m)| *m == inner_media), "page {n}: {images:?}");
+        let (image, _) = images[0];
+        assert!(near(image.y, clip.y) && near(image.h, clip.h), "page {n}: {image:?} in {clip:?}");
+        assert!(clips.iter().any(|(_, images)| images.iter().any(|(_, m)| *m == outer_media)), "page {n}: the outer cell's picture: {clips:?}");
+    }
+}
+
+/// Two merges one after the other in a column, the second cut where its fragment ends: the cut merge keeps its own
+/// picture, not the one of the merge that ended above it in the same column.
+#[test]
+fn a_merge_cut_at_a_page_end_keeps_its_own_picture_after_another_in_its_column() {
+    use wordcraft_doc::props::{CellPicture, HeightRule, PictureRepeat, VMerge};
+    let mut d = Document::new();
+    d.last_section.page_h = d.last_section.margin_top + d.last_section.margin_bottom + 600.0;
+    let first = d.add_media(vec![1u8; 8], "png");
+    let second = d.add_media(vec![2u8; 8], "png");
+    let picture =
+        |media: &str| Some(Box::new(CellPicture { media: media.to_string(), size: [30.0, 6.0], repeat: PictureRepeat::Stretch, align: [0.0, 0.0] }));
+    let mut t = wordcraft_doc::Table::new(4, 2, 300.0);
+    t.props.style = None;
+    for (r, h) in [40.0, 40.0, 40.0, 550.0].into_iter().enumerate() {
+        t.rows[r].props.height = Some(h);
+        t.rows[r].props.height_rule = HeightRule::Exact;
+        t.rows[r].cells[0].props.vmerge = if r % 2 == 0 { VMerge::Restart } else { VMerge::Continue };
+    }
+    t.rows[0].cells[0].props.picture = picture(&first);
+    t.rows[2].cells[0].props.picture = picture(&second);
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t)), wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())];
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the last row moves on");
+    let clips = background_media(&l.pages[0]);
+    let (clip, images) =
+        clips.iter().find(|(_, images)| images.iter().any(|(_, m)| *m == second)).unwrap_or_else(|| panic!("the second merge's picture: {clips:?}"));
+    assert_eq!(images.len(), 1, "{images:?}");
+    let (image, _) = images[0];
+    assert!(near(image.y, clip.y) && near(image.h, clip.h), "{image:?} in {clip:?}");
+    assert!(clips.iter().any(|(_, images)| images.iter().any(|(_, m)| *m == first)), "the first merge keeps its picture: {clips:?}");
+}
+
+/// A merge of rows almost no height tall, then one cut where its fragment ends, in the same column: their clips start
+/// less than 0.01 pt apart, and the cut merge still keeps its own picture, not the one of the merge above it.
+#[test]
+fn a_merge_cut_at_a_page_end_keeps_its_own_picture_below_a_merge_of_almost_no_height() {
+    use wordcraft_doc::props::{HeightRule, VMerge};
+    let mut d = Document::new();
+    d.last_section.page_h = d.last_section.margin_top + d.last_section.margin_bottom + 600.0;
+    let first = d.add_media(vec![1u8; 8], "png");
+    let second = d.add_media(vec![2u8; 8], "png");
+    let mut t = wordcraft_doc::Table::new(5, 2, 300.0);
+    t.props.style = None;
+    let merges = [None, Some(VMerge::Restart), Some(VMerge::Continue), Some(VMerge::Restart), Some(VMerge::Continue)];
+    for (r, (h, merge)) in [40.0, 0.004, 0.004, 40.0, 550.0].into_iter().zip(merges).enumerate() {
+        t.rows[r].props.height = Some(h);
+        t.rows[r].props.height_rule = HeightRule::Exact;
+        if let Some(merge) = merge {
+            t.rows[r].cells[0].props.vmerge = merge;
+        }
+        // The merge of almost no height has no text to make room for.
+        if h < 1.0 {
+            for cell in &mut t.rows[r].cells {
+                cell.blocks.clear();
+            }
+        }
+    }
+    t.rows[1].cells[0].props.picture = stretched_picture(&first);
+    t.rows[3].cells[0].props.picture = stretched_picture(&second);
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t)), wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())];
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the last row moves on");
+    let clips = background_media(&l.pages[0]);
+    let (first_clip, _) = clip_of(&clips, &first).unwrap_or_else(|| panic!("the first merge's picture: {clips:?}"));
+    let (clip, images) = clip_of(&clips, &second).unwrap_or_else(|| panic!("the second merge's picture: {clips:?}"));
+    assert!((clip.y - first_clip.y).abs() < 0.01, "the clips start together: {first_clip:?}, {clip:?}");
+    assert_eq!(images.len(), 1, "{images:?}");
+    let (image, _) = images[0];
+    assert!(near(image.y, clip.y) && near(image.h, clip.h), "{image:?} in {clip:?}");
+}
+
+/// A tiled background picture cut by less than 0.01 pt where its part ends is laid out again in the part when that
+/// changes whether it is tiled: 401 tiles of 1 pt over the whole area are too many (one stretched picture), the 400 of
+/// the part are not.
+#[test]
+fn a_part_a_little_shorter_than_its_area_lays_its_tiles_out_again() {
+    use wordcraft_doc::props::{CellPicture, PictureRepeat};
+    let picture = CellPicture { media: "tile.png".to_string(), size: [30.0, 1.0], repeat: PictureRepeat::Tile, align: [0.0, 0.0] };
+    let area_picture =
+        table::AreaPicture { table: wordcraft_doc::Path(vec![0]), row: 0, cell: 0, picture: std::sync::Arc::new(picture), turns: Vec::new() };
+    let area = Rect::new(0.0, 0.0, 30.0, 400.005);
+    let part = Rect::new(0.0, 0.0, 30.0, 400.0);
+    let stretched = Placed::Image {
+        rect: area,
+        media: "tile.png".into(),
+        crop: [0.0; 4],
+        story: StoryRef::Body,
+        path: wordcraft_doc::Path(vec![0]),
+        off: usize::MAX,
+        spin: wordcraft_geom::Spin::default(),
+        fx: Default::default(),
+    };
+    let laid = table::fragment_background(Some(&area_picture), &[stretched], area, part);
+    assert_eq!(laid.len(), 400, "the part's 400 tiles: {:?}", laid.first());
+    assert!(laid.iter().all(|p| matches!(p, Placed::Image { rect, .. } if near(rect.h, 1.0))), "{:?}", laid.first());
+}
+
+/// A merged cell over a row that runs over three pages: on the middle page, where the row's part is split again, the
+/// merged cell's stretched picture still fills its part.
+#[test]
+fn a_merged_cells_picture_fills_its_part_on_a_middle_page() {
+    use wordcraft_doc::props::{CellPicture, PictureRepeat, VMerge};
+    let mut d = Document::new();
+    let media = d.add_media(vec![0u8; 8], "png");
+    let line = |s: &str| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(s, Default::default()));
+    let mut t = wordcraft_doc::Table::new(2, 2, 300.0);
+    t.props.style = None;
+    t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[0].cells[0].props.picture = Some(Box::new(CellPicture { media, size: [30.0, 6.0], repeat: PictureRepeat::Stretch, align: [0.0, 0.0] }));
+    t.rows[0].cells[0].blocks = vec![line("Merged")];
+    t.rows[1].cells[0].props.vmerge = VMerge::Continue;
+    t.rows[0].cells[1].blocks = vec![line("Row 1")];
+    t.rows[1].cells[1].blocks = (0..110).map(|i| line(&format!("Line {i}"))).collect();
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t)), line("After")];
+    let l = lay(&d);
+    assert!(l.pages.len() >= 3, "the row runs over three pages");
+    for (n, page) in l.pages.iter().take(3).enumerate() {
+        let clips = background_media(page);
+        assert_eq!(clips.len(), 1, "page {n}: {clips:?}");
+        let (clip, images) = &clips[0];
+        assert_eq!(images.len(), 1, "page {n}: {images:?}");
+        let (image, _) = images[0];
+        assert!(near(image.y, clip.y) && near(image.h, clip.h), "page {n}: {image:?} in {clip:?}");
+    }
+}
+
+/// A stretched background picture of `media`, 30 by 6 points.
+fn stretched_picture(media: &str) -> Option<Box<wordcraft_doc::props::CellPicture>> {
+    use wordcraft_doc::props::{CellPicture, PictureRepeat};
+    Some(Box::new(CellPicture { media: media.to_string(), size: [30.0, 6.0], repeat: PictureRepeat::Stretch, align: [0.0, 0.0] }))
+}
+
+/// The background clip among `clips` whose pictures are all of `media`.
+fn clip_of<'a>(clips: &'a [(Rect, Vec<(Rect, String)>)], media: &str) -> Option<&'a (Rect, Vec<(Rect, String)>)> {
+    clips.iter().find(|(_, images)| !images.is_empty() && images.iter().all(|(_, m)| m == media))
+}
+
+/// A table as wide as the vertically merged cell holding it (no margins or borders) shares the merge's column: it
+/// keeps its own background picture, not the merge's, though nothing splits.
+#[test]
+fn a_table_nested_in_a_merged_cell_keeps_its_own_background_picture() {
+    use wordcraft_doc::props::VMerge;
+    let mut d = Document::new();
+    let outer_media = d.add_media(vec![1u8; 8], "png");
+    let inner_media = d.add_media(vec![2u8; 8], "png");
+    let line = |s: &str| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(s, Default::default()));
+    let mut inner = Table::new(1, 1, 200.0);
+    inner.props.style = None;
+    inner.props.fixed = true;
+    inner.props.cell_margins = Some([0.0; 4]);
+    inner.rows[0].cells[0].props.picture = stretched_picture(&inner_media);
+    inner.rows[0].cells[0].blocks = vec![line("Inner")];
+    let mut outer = Table::new(2, 2, 400.0);
+    outer.props.style = None;
+    outer.props.cell_margins = Some([0.0; 4]);
+    outer.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    outer.rows[0].cells[0].props.picture = stretched_picture(&outer_media);
+    outer.rows[0].cells[0].blocks = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(inner)), line("")];
+    outer.rows[1].cells[0].props.vmerge = VMerge::Continue;
+    outer.rows[0].cells[1].blocks = vec![line("Row 0")];
+    outer.rows[1].cells[1].blocks = vec![line("Row 1")];
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(outer)), line("After")];
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 1);
+    let clips = background_media(&l.pages[0]);
+    let (outer_clip, _) = clip_of(&clips, &outer_media).unwrap_or_else(|| panic!("the merge's picture: {clips:?}"));
+    let (inner_clip, _) = clip_of(&clips, &inner_media).unwrap_or_else(|| panic!("the nested cell's picture: {clips:?}"));
+    assert!(near(inner_clip.x, outer_clip.x) && near(inner_clip.w, outer_clip.w), "in the merge's column: {inner_clip:?} {outer_clip:?}");
+}
+
+/// A table filling the cell holding it (no margins or borders, as wide as it and the cell's only content): the two
+/// cells' areas are the same rectangle, and each part of the split row keeps each cell's own background picture.
+#[test]
+fn a_split_rows_cell_and_the_table_filling_it_keep_their_own_background_pictures() {
+    let mut d = Document::new();
+    let outer_media = d.add_media(vec![1u8; 8], "png");
+    let inner_media = d.add_media(vec![2u8; 8], "png");
+    let line = |s: &str| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(s, Default::default()));
+    let mut inner = Table::new(1, 1, 300.0);
+    inner.props.style = None;
+    inner.props.fixed = true;
+    inner.props.cell_margins = Some([0.0; 4]);
+    inner.rows[0].cells[0].props.picture = stretched_picture(&inner_media);
+    inner.rows[0].cells[0].blocks = (0..60).map(|i| line(&format!("Inner {i}"))).collect();
+    let mut outer = Table::new(1, 1, 300.0);
+    outer.props.style = None;
+    outer.props.fixed = true;
+    outer.props.cell_margins = Some([0.0; 4]);
+    outer.rows[0].cells[0].props.picture = stretched_picture(&outer_media);
+    outer.rows[0].cells[0].blocks = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(inner))];
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(outer)), line("After")];
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the row splits");
+    for (n, page) in l.pages.iter().take(2).enumerate() {
+        let areas: Vec<Rect> = page.items.iter().filter_map(|it| if let Placed::Cell { rect, .. } = it { Some(*rect) } else { None }).collect();
+        assert!(areas.len() == 2 && areas[0] == areas[1], "page {n}: the same rectangle: {areas:?}");
+        let clips = background_media(page);
+        assert!(clip_of(&clips, &outer_media).is_some(), "page {n}: the outer cell's picture: {clips:?}");
+        assert!(clip_of(&clips, &inner_media).is_some(), "page {n}: the nested cell's picture: {clips:?}");
+    }
+}
+
+/// A table nested in a cell whose text runs down the page, with a picture shown once as its cell's background: the
+/// picture turns with the cell's text (30 by 6 points in the table, 6 by 30 on the page), and stays so when a
+/// neighbouring cell's text splits the row below it.
+#[test]
+fn a_turned_cells_nested_background_keeps_its_turn_when_the_row_splits() {
+    use wordcraft_doc::props::{CellPicture, PictureRepeat};
+    let mut d = Document::new();
+    let media = d.add_media(vec![2u8; 8], "png");
+    let line = |s: &str| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(s, Default::default()));
+    let mut inner = Table::new(1, 1, 100.0);
+    inner.props.style = None;
+    inner.props.fixed = true;
+    inner.rows[0].cells[0].props.picture =
+        Some(Box::new(CellPicture { media: media.clone(), size: [30.0, 6.0], repeat: PictureRepeat::None, align: [0.0, 0.0] }));
+    inner.rows[0].cells[0].blocks = vec![line("Inner")];
+    let mut outer = Table::new(1, 2, 400.0);
+    outer.props.style = None;
+    outer.rows[0].cells[0].props.text_direction = TextDirection::Down;
+    outer.rows[0].cells[0].blocks = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(inner)), line("")];
+    outer.rows[0].cells[1].blocks = (0..80).map(|i| line(&format!("Line {i}"))).collect();
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(outer)), line("After")];
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the row splits");
+    let clips = background_media(&l.pages[0]);
+    let (clip, images) = clip_of(&clips, &media).unwrap_or_else(|| panic!("the nested cell's picture: {clips:?}"));
+    assert_eq!(images.len(), 1, "{images:?}");
+    let (image, _) = images[0];
+    assert!(near(image.w, 6.0) && near(image.h, 30.0), "turned: {image:?} in {clip:?}");
+}
+
+/// A fixed two-cell row whose second cell has `lines` lines and whose first cell's text runs `outer`, holding a fixed
+/// table `width` points wide whose cell has a 30 by 6 point picture shown once at `align` as its background. With
+/// `middle`, the picture's table is in the cell (text running `middle`) of another fixed table `width` points wide in
+/// the first cell. The document and the picture's media.
+fn turned_nested_document(outer: TextDirection, middle: Option<TextDirection>, lines: usize, width: f32, align: [f32; 2]) -> (Document, String) {
+    use wordcraft_doc::props::{CellPicture, PictureRepeat};
+    let mut d = Document::new();
+    let media = d.add_media(vec![2u8; 8], "png");
+    let line = |s: &str| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(s, Default::default()));
+    let table = |blocks: Vec<std::sync::Arc<wordcraft_doc::Block>>, turn: TextDirection, picture: Option<Box<CellPicture>>| {
+        let mut t = Table::new(1, 1, width);
+        t.props.style = None;
+        t.props.fixed = true;
+        t.rows[0].cells[0].props.text_direction = turn;
+        t.rows[0].cells[0].props.picture = picture;
+        t.rows[0].cells[0].blocks = blocks;
+        std::sync::Arc::new(wordcraft_doc::Block::Table(t))
+    };
+    let picture = CellPicture { media: media.clone(), size: [30.0, 6.0], repeat: PictureRepeat::None, align };
+    let pictured = table(vec![line("Inner")], TextDirection::Horizontal, Some(Box::new(picture)));
+    let content = match middle {
+        Some(turn) => table(vec![pictured, line("")], turn, None),
+        None => pictured,
+    };
+    let mut row = Table::new(1, 2, 400.0);
+    row.props.style = None;
+    row.props.fixed = true;
+    row.rows[0].cells[0].props.text_direction = outer;
+    row.rows[0].cells[0].blocks = vec![content, line("")];
+    row.rows[0].cells[1].blocks = (0..lines).map(|i| line(&format!("Line {i}"))).collect();
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(row)), line("After")];
+    (d, media)
+}
+
+/// The nested picture's background clip on the first page of [`turned_nested_document`] and its one picture there,
+/// checking that the page's end cuts the clip (it is smaller than on a page tall enough for the whole row).
+fn first_page_cut_picture(outer: TextDirection, middle: Option<TextDirection>, lines: usize, width: f32, align: [f32; 2]) -> (Rect, Rect) {
+    let (mut d, media) = turned_nested_document(outer, middle, lines, width, align);
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the row splits");
+    let clips = background_media(&l.pages[0]);
+    let (clip, images) = clip_of(&clips, &media).unwrap_or_else(|| panic!("the nested cell's picture on the first page: {clips:?}"));
+    d.last_section.page_h = 5000.0;
+    let whole = lay(&d);
+    let whole_clips = background_media(&whole.pages[0]);
+    let (full, _) = clip_of(&whole_clips, &media).unwrap_or_else(|| panic!("the nested cell's picture: {whole_clips:?}"));
+    assert!(near(clip.w, full.w) && clip.h < full.h - 1.0, "the page's end cuts {full:?} to {clip:?}");
+    assert_eq!(images.len(), 1, "{images:?}");
+    (*clip, images[0].0)
+}
+
+/// A table nested in a cell whose text runs down or up the page, its background cut by the page's end: the picture
+/// is laid out in the first page's part of it in its own frame and turned from there, 6 by 30 points on the page, at
+/// the part's bottom (where the frame's right edge is for text running down, its left edge for text running up).
+#[test]
+fn a_turned_cells_nested_background_cut_by_the_page_is_laid_out_in_its_frame() {
+    // Text running down: the frame's top right is the part's bottom right on the page.
+    let (clip, image) = first_page_cut_picture(TextDirection::Down, None, 30, 680.0, [1.0, 0.0]);
+    assert!(
+        near(image.x, clip.right() - 6.0) && near(image.y, clip.bottom() - 30.0) && near(image.w, 6.0) && near(image.h, 30.0),
+        "down: {image:?} in {clip:?}"
+    );
+    // Text running up: the frame's top left is the part's bottom left.
+    let (clip, image) = first_page_cut_picture(TextDirection::Up, None, 30, 500.0, [0.0, 0.0]);
+    assert!(near(image.x, clip.x) && near(image.y, clip.bottom() - 30.0) && near(image.w, 6.0) && near(image.h, 30.0), "up: {image:?} in {clip:?}");
+}
+
+/// A table nested in a turned cell of a table nested in a turned cell, its background cut by the page's end: the
+/// picture is laid out in the part in the innermost frame and turned by both cells, as the whole row lays it out (two
+/// cells running down turn it half way round, one running down in one running up leaves it upright).
+#[test]
+fn a_background_in_a_turned_cell_in_a_turned_cell_is_laid_out_in_its_frame() {
+    // Down in down: the frame's top left is the part's bottom right on the page.
+    let (clip, image) = first_page_cut_picture(TextDirection::Down, Some(TextDirection::Down), 30, 666.0, [0.0, 0.0]);
+    assert!(
+        near(image.x, clip.right() - 30.0) && near(image.y, clip.bottom() - 6.0) && near(image.w, 30.0) && near(image.h, 6.0),
+        "down in down: {image:?} in {clip:?}"
+    );
+    // Down in up: the frame's bottom left is the part's bottom left.
+    let (clip, image) = first_page_cut_picture(TextDirection::Up, Some(TextDirection::Down), 30, 110.0, [0.0, 1.0]);
+    assert!(
+        near(image.x, clip.x) && near(image.y, clip.bottom() - 6.0) && near(image.w, 30.0) && near(image.h, 6.0),
+        "down in up: {image:?} in {clip:?}"
+    );
+}
+/// A turned background (a table's nested in a cell whose text runs down or up the page) cut into a part is laid out
+/// in the part in its own frame and turned from there: a picture shown once at the frame's top left is at the part's
+/// top right for text running down, at its bottom left for text running up, 6 by 30 points on the page.
+#[test]
+fn a_turned_background_is_laid_out_in_its_frame_in_each_part() {
+    use wordcraft_doc::props::{CellPicture, PictureRepeat};
+    let picture = |turn| crate::table::AreaPicture {
+        table: Path(vec![0, 0, 0, 0]),
+        row: 0,
+        cell: 0,
+        picture: std::sync::Arc::new(CellPicture { media: "m".into(), size: [30.0, 6.0], repeat: PictureRepeat::None, align: [0.0, 0.0] }),
+        turns: vec![turn],
+    };
+    let area = Rect::new(50.0, 200.0, 40.0, 100.0);
+    let source = Placed::Image {
+        rect: area,
+        media: "m".into(),
+        crop: [0.0; 4],
+        story: StoryRef::Body,
+        path: Path(vec![0, 0, 0, 0]),
+        off: usize::MAX,
+        spin: Default::default(),
+        fx: Default::default(),
+    };
+    for part in [Rect::new(50.0, 200.0, 40.0, 60.0), Rect::new(50.0, 10.0, 40.0, 40.0)] {
+        for (turn, (x, y)) in [(TextDirection::Down, (part.right() - 6.0, part.y)), (TextDirection::Up, (part.x, part.bottom() - 30.0))] {
+            let laid = crate::table::fragment_background(Some(&picture(turn)), std::slice::from_ref(&source), area, part);
+            let [Placed::Image { rect, .. }] = laid.as_slice() else { panic!("{turn:?} {part:?}: {laid:?}") };
+            assert!(near(rect.x, x) && near(rect.y, y) && near(rect.w, 6.0) && near(rect.h, 30.0), "{turn:?} {part:?}: {rect:?}");
+        }
     }
 }
 

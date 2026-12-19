@@ -75,6 +75,7 @@ struct TableBlockContext<'ctx, 'state, 'doc> {
     exclusions: &'state mut Vec<WrapArea>,
     float_tables: &'state mut Vec<Rect>,
     table_areas: &'state mut Vec<Rect>,
+    pictures: &'state mut crate::table::CellPictures,
     page_table_wraps: &'state mut Vec<WrapArea>,
     previous_after: &'state mut f32,
     previous_style: &'state mut Option<(String, bool)>,
@@ -143,6 +144,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
         exclusions,
         float_tables,
         table_areas,
+        pictures,
         page_table_wraps,
         previous_after,
         previous_style,
@@ -175,6 +177,8 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
     };
     let mut row_y = ty;
     for row in &layout.rows {
+        // Its cells' background pictures, for laying them out again where the cell holding the table splits.
+        pictures.extend(row.cells.iter().flat_map(|c| c.pictures.iter().cloned()));
         for item in &row.items {
             let mut item = item.clone();
             item.translate(tx, row_y);
@@ -252,6 +256,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     // Top and bottom objects of such a header: where each starts and ends.
     let mut legacy_reach: Vec<(f32, f32)> = Vec::new();
     let mut table_areas = Vec::new();
+    let mut pictures = Vec::new();
     let mut page_table_wraps = Vec::new();
     let mut y = 0.0f32;
     let mut prev_after = 0.0f32;
@@ -461,6 +466,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     exclusions: &mut excl,
                     float_tables: &mut float_tables,
                     table_areas: &mut table_areas,
+                    pictures: &mut pictures,
                     page_table_wraps: &mut page_table_wraps,
                     previous_after: &mut prev_after,
                     previous_style: &mut prev_style,
@@ -474,7 +480,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     ctx.joined = outer_joined;
-    BoxLayout { items, height: y.max(0.0), floats_bottom, last_top: last_top.max(0.0), mark_top, table_areas, page_table_wraps }
+    BoxLayout { items, height: y.max(0.0), floats_bottom, last_top: last_top.max(0.0), mark_top, table_areas, page_table_wraps, pictures }
 }
 
 /// Where the paragraph's last line starts (the paragraph placed at `top`) when that line holds
@@ -565,6 +571,8 @@ pub(crate) fn frame_float(fr: &wordcraft_doc::props::TextFrame) -> Float {
 pub(crate) struct BoxLayout {
     pub(crate) items: Vec<Placed>,
     pub(crate) table_areas: Vec<Rect>,
+    /// The background pictures of the cells of the tables in it ([`crate::table::CellPart::pictures`]).
+    pub(crate) pictures: crate::table::CellPictures,
     pub(crate) page_table_wraps: Vec<WrapArea>,
     pub(crate) height: f32,
     pub(crate) floats_bottom: f32,
