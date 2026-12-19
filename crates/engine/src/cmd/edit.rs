@@ -916,15 +916,38 @@ fn replace_stories(s: &Session) -> Vec<StoryRef> {
     s.doc.shown_stories()
 }
 
+const REPLACE_ALL_STR_PARAMS: &[&str] = &["text", "with"];
+const REPLACE_ALL_BOOL_PARAMS: &[&str] =
+    &["matchCase", "wholeWord", "regex", "wildcards", "special", "matchPrefix", "matchSuffix", "ignorePunct", "ignoreSpace"];
+
+/// Validate `edit.replaceAll` parameter shape and types before mutating retained search state or
+/// the document. `null` values are treated as absent, matching `p::props` and `read_opts`.
+fn validate_replace_all_params(v: &Value) -> Result<&serde_json::Map<String, Value>, CmdError> {
+    let params = v.as_object().ok_or_else(|| CmdError::Params("parameters must be an object".into()))?;
+    for (key, value) in params {
+        if value.is_null() {
+            continue;
+        }
+        if REPLACE_ALL_STR_PARAMS.contains(&key.as_str()) {
+            if !value.is_string() {
+                return Err(CmdError::Params(format!("`{key}` must be a string")));
+            }
+        } else if REPLACE_ALL_BOOL_PARAMS.contains(&key.as_str()) && !value.is_boolean() {
+            return Err(CmdError::Params(format!("`{key}` must be a boolean")));
+        }
+    }
+    Ok(params)
+}
+
 /// Every match in every story replaced (wherever the caret is), last first so earlier positions
 /// stay valid (one undo step). A `\r` in the replacement (`^p`) splits the paragraph. Locked
 /// content in any story stops it before anything changes.
 fn replace_all(s: &mut Session, v: &Value) -> CmdResult {
+    let params = validate_replace_all_params(v)?;
     need_query(s, v)?;
-    if let Some(key) = v.as_object().and_then(|params| {
-        let known =
-            ["text", "with", "matchCase", "wholeWord", "regex", "wildcards", "special", "matchPrefix", "matchSuffix", "ignorePunct", "ignoreSpace"];
-        params.keys().find(|key| !known.contains(&key.as_str()))
+    if let Some(key) = params.keys().find(|key| {
+        let k = key.as_str();
+        !REPLACE_ALL_STR_PARAMS.contains(&k) && !REPLACE_ALL_BOOL_PARAMS.contains(&k)
     }) {
         return Err(CmdError::Params(format!("unknown parameter `{key}`")));
     }
