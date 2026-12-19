@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use craft::automation::control::{ControlRequest, Reply};
+use craft::host::target::{Caps, Os, ShellInfo};
 use craft::host::{Files, Picked, ScriptedFiles};
 use craft_ui_test_kit::windows::Windows as Kit;
 use egui::{ViewportCommand, ViewportEvent, ViewportId, ViewportInfo};
@@ -40,8 +41,12 @@ impl Rig {
 
     /// A rig whose root is a windowless logical root: every document window is a child.
     fn windowless() -> Rig {
-        let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(craft::ui::testing::windows::FakeSystem::new()))
-            .windowless_root();
+        Self::windowless_on(Os::current())
+    }
+
+    fn windowless_on(os: Os) -> Rig {
+        let shell = ShellInfo::default().os(os).caps(Caps::native(os));
+        let spec = craft::ui::InstallSpec::new(shell, Arc::new(craft::ui::testing::windows::FakeSystem::new())).windowless_root();
         Rig { kit: Kit::with(spec), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() }
     }
 
@@ -1607,6 +1612,151 @@ fn queued_format_painter_clicks_keep_their_originating_windows() {
         assert!(format.italic == Some(true) && format.bold != Some(true) && *sticky);
         assert_eq!(a.windows.shown(), first, "arming the detached brush does not switch the active window");
     }
+}
+
+#[test]
+fn macos_last_document_close_keeps_new_open_and_quit_available() {
+    let mut rig = Rig::windowless_on(Os::Mac);
+    let files = Arc::new(ScriptedFiles::held());
+    let host = Arc::new(craft::host::Host::builder(crate::APP).files(files.clone()).build());
+    let mut a = app("Unsaved draft").with_host(host);
+    a.ui.start_screen = true;
+    a.ui.backstage_page = "print".into();
+    rig.frames(&mut a, 2);
+    let viewport = a.active_viewport();
+    assert_ne!(viewport, ViewportId::ROOT);
+
+    rig.close(viewport);
+    rig.frames(&mut a, 2);
+    assert_eq!(prompt(&a).as_deref(), Some("saveChanges"));
+    a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+    assert_eq!(text(&a), "Unsaved draft");
+    assert!(!a.ui.backstage);
+
+    rig.close(a.active_viewport());
+    rig.frame(&mut a);
+    a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+    rig.frames(&mut a, 2);
+    assert!(!a.has_document() && !a.quit_requested);
+    assert!(a.ui.backstage && a.ui.backstage_page == "home", "the red close button returns to File › Home");
+    assert_eq!(a.active_viewport(), viewport, "the document window now shows Home");
+
+    a.run("file.new", json!({})).unwrap();
+    rig.frame(&mut a);
+    assert!(a.has_document() && !a.ui.backstage, "New opens the editor from File › Home");
+    a.run("file.close", json!({})).unwrap();
+    rig.frame(&mut a);
+    assert!(!a.has_document() && !a.quit_requested);
+    assert!(a.ui.backstage && a.ui.backstage_page == "home", "File › Close also returns to Home");
+
+    let path = docx_on_disk("macos-reopen", "Reopened");
+    a.run("file.open", json!({})).unwrap();
+    rig.frame(&mut a);
+    assert!(files.answer(Picked::Paths(vec![path.clone()])).is_some(), "Open asks for a file from Start");
+    rig.frames(&mut a, 2);
+    assert_eq!(text(&a), "Reopened");
+    assert!(!a.ui.backstage);
+
+    a.run("text.insert", json!({"text": "Saved edit"})).unwrap();
+    let edited = text(&a);
+    rig.close(a.active_viewport());
+    rig.frame(&mut a);
+    assert_eq!(prompt(&a).as_deref(), Some("saveChanges"));
+    a.run("ui.saveChanges", json!({"answer": "save"})).unwrap();
+    rig.frames(&mut a, 2);
+    assert!(!a.has_document() && !a.quit_requested);
+    assert!(a.ui.backstage && a.ui.backstage_page == "home", "Save also returns to Home after closing");
+    a.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(text(&a), edited, "Save wrote the edits before closing");
+    assert!(!a.ui.backstage, "a named Open from Home reveals the editor");
+    std::fs::remove_dir_all(path.parent().unwrap()).ok();
+
+    assert!(a.quit(), "explicit Quit still ends the app");
+    assert!(a.quit_requested);
+    assert!(matches!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Close));
+}
+
+#[test]
+fn macos_can_close_home_and_use_new_open_and_quit_without_a_window() {
+    let mut rig = Rig::windowless_on(Os::Mac);
+    let files = Arc::new(ScriptedFiles::held());
+    let host = Arc::new(craft::host::Host::builder(crate::APP).files(files.clone()).build());
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default()).with_host(host).with_window_file_panels();
+    a.ui.start_screen = true;
+    assert!(a.start_screen());
+    rig.frames(&mut a, 2);
+
+    let home = a.active_viewport();
+    assert_ne!(home, ViewportId::ROOT);
+    rig.close(home);
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 0);
+    assert!(!rig.drawn.contains(&home));
+    assert!(!a.quit_requested);
+    // The windowless runtime asks the logical root to close after the last window goes.
+    assert!(rig.sent(ViewportId::ROOT, &ViewportCommand::Close));
+    rig.frame(&mut a);
+    assert!(rig.sent(ViewportId::ROOT, &ViewportCommand::CancelClose), "closing Home keeps the app alive");
+    assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Close, "a later system quit is allowed");
+
+    a.run("file.new", json!({})).unwrap();
+    rig.frame(&mut a);
+    assert!(a.has_document() && !a.ui.backstage);
+    assert_ne!(a.active_viewport(), ViewportId::ROOT);
+
+    a.run("file.close", json!({})).unwrap();
+    rig.frame(&mut a);
+    assert!(a.ui.backstage && a.ui.backstage_page == "home");
+    assert!(a.can_close_empty_window(), "File › Close is available when Home is the only window");
+    assert_eq!(a.run("file.close", json!({})).unwrap()["closed"], true);
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 0);
+    assert!(!a.can_close_empty_window(), "File › Close is unavailable with no window");
+    assert!(rig.sent(ViewportId::ROOT, &ViewportCommand::CancelClose), "File › Close keeps the app alive too");
+
+    let path = docx_on_disk("macos-windowless-open", "Opened without Home");
+    a.run("file.open", json!({})).unwrap();
+    let owner = a.file_panel_owner().expect("Open was queued from the windowless app");
+    assert!(a.window_viewport(owner).is_none(), "the Open dialog has no document window to attach to");
+    a.submit_file_panel(owner);
+    assert!(files.answer(Picked::Paths(vec![path.clone()])).is_some());
+    rig.frames(&mut a, 2);
+    assert_eq!(text(&a), "Opened without Home");
+    assert_ne!(a.active_viewport(), ViewportId::ROOT);
+    std::fs::remove_dir_all(path.parent().unwrap()).ok();
+
+    a.run("file.close", json!({})).unwrap();
+    rig.frame(&mut a);
+    rig.close(a.active_viewport());
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 0);
+    assert!(a.quit());
+    assert!(a.quit_requested);
+    assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Close, "explicit Quit can still close the logical root");
+}
+
+#[test]
+fn macos_last_document_close_respects_the_start_screen_preference() {
+    let mut rig = Rig::windowless_on(Os::Mac);
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    a.ui.start_screen = false;
+    rig.frames(&mut a, 2);
+
+    rig.close(a.active_viewport());
+    rig.frames(&mut a, 2);
+
+    assert!(!a.has_document() && !a.quit_requested);
+    assert!(!a.ui.backstage, "closing the last document keeps the empty editor when Start is disabled");
+}
+
+#[test]
+fn windows_last_window_still_requests_quit() {
+    let mut rig = Rig::windowless_on(Os::Windows);
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    rig.frames(&mut a, 2);
+    rig.close(a.active_viewport());
+    rig.frame(&mut a);
+    assert!(rig.sent(ViewportId::ROOT, &ViewportCommand::Close));
 }
 
 /// `ui.closeWindow` says so when nothing was asked: a Save prompt is already up (spec rule 4).

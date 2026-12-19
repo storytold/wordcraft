@@ -291,6 +291,11 @@ impl WordApp {
     /// Whether the window may close now, for the platform's close request: `Hold` while a close
     /// operation runs or only one window of several closes, else as [`Self::close_requested`].
     pub fn close_decision(&mut self) -> CloseDecision {
+        // Only consume the automatic close after dismissing Home. A later OS quit
+        // must still work, even if the app has no visible window.
+        if !self.quit_requested && self.windows.hold_last_window_close() {
+            return CloseDecision::Hold;
+        }
         if self.raise_closing().is_some() {
             return CloseDecision::Hold;
         }
@@ -619,11 +624,11 @@ impl WordApp {
     /// File › Close (Mod+W, Mod+F4) closes the shown document, or only its window while other
     /// windows show the document (View › New Window), asking nothing then. Its window closes too while other
     /// windows are open, and the one focused before it comes forward (in the web app's one window,
-    /// the next document shows). The last window stays, as Word's does (#1712), with no page, as
-    /// after Esc on the Start screen (#1129), and File › New or Open goes on from there. `{"quit": true}`,
-    /// from the window's close button, goes on quitting: the shown document's prompt has been
+    /// the next document shows). The last window stays open with no document (#1712). On macOS
+    /// it shows File › Home if the Start screen preference is on. File › New and Open are available
+    /// either way. A close with `{"quit": true}` continues quitting: the shown document's prompt has been
     /// answered, so it closes and the next document with unsaved changes is asked about
-    /// ([`WordApp::ask_before_quit`]). With no document open there is nothing to close. Unsaved
+    /// ([`WordApp::ask_before_quit`]). On macOS Close also dismisses the sole empty window. Unsaved
     /// changes are never discarded unasked: a dirty document closes only with `{"force": true}`
     /// (Don't Save in the prompt passes it).
     pub(super) fn close_document(&mut self, params: &Value) -> Result<Value, String> {
@@ -669,18 +674,17 @@ impl WordApp {
             return Ok(self.ask_before_quit());
         }
         if !self.has_document() {
-            return Ok(json!({"closed": false}));
+            return Ok(json!({"closed": self.close_empty_window()}));
         }
         self.close_shown_document()?;
         self.recovery_seen = true;
-        if last {
-            self.no_document = Some(self.session.document_id());
-            self.session.release_untitled_name();
-        }
-        // The window that stays leaves the File page; another window that came forward keeps
-        // its own.
+        // The remaining window keeps its File page unless it was the last document.
         if last || !self.windows.native() {
             self.ui.backstage = false;
+        }
+        if last && !(self.keeps_app_open() && self.start_screen()) {
+            self.no_document = Some(self.session.document_id());
+            self.session.release_untitled_name();
         }
         Ok(json!({"closed": true}))
     }
