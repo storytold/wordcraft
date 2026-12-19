@@ -505,7 +505,9 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
             "convert: Word files cannot keep editable radio groups. Convert to ODT, or add --flatten-radio-controls to write locked radio labels"
                 .into()
         } else {
-            "convert: an .xml file cannot keep editable radio groups. Convert to ODT, or to a .docx with --flatten-radio-controls to write locked radio labels".into()
+            format!(
+                "convert: an .{extension} file cannot keep editable radio groups. Convert to ODT, or to a .docx with --flatten-radio-controls to write locked radio labels"
+            )
         }));
     }
     let r = if to_png {
@@ -703,7 +705,8 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
                 } else {
                     "Save to ODT, or to a .docx with --flatten-radio-controls to write locked radio labels"
                 };
-                let what = if is_word_output(out) { "Word files" } else { "an .xml file" };
+                let extension = Path::new(out).extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+                let what = if is_word_output(out) { "Word files".to_string() } else { format!("an .{extension} file") };
                 return Err(CliError::Failed(escape_text(&format!("{out}: {what} cannot keep editable radio groups. {advice}"), false)));
             }
             let options = wordcraft_engine::io::ExportOptions { flatten_radio_controls: flatten, ..Default::default() };
