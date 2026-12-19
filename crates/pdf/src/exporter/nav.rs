@@ -81,6 +81,7 @@ impl Exporter<'_> {
 
     /// Collect picture links from the same drawing and clips the PDF surface uses.
     pub(super) fn picture_links(&mut self, draws: &[Draw], page_bounds: kurbo::Rect) {
+        self.picture_link_at.clear();
         if self.opts.links {
             self.picture_links_in(draws, kurbo::Affine::IDENTITY, page_bounds);
         }
@@ -103,7 +104,19 @@ impl Exporter<'_> {
                         && y0 < y1
                         && self.link_target(target).is_some()
                     {
-                        self.links.push(LinkRect { x0, y0, x1, y1, target: target.clone(), picture: true, tag: None, at: self.at });
+                        self.picture_link_at.insert(std::ptr::from_ref(draw).addr(), self.links.len());
+                        self.links.push(LinkRect {
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            quad: None,
+                            target: target.clone(),
+                            merge_horizontal: false,
+                            merge_turned: false,
+                            tag: None,
+                            at: self.at,
+                        });
                     }
                 }
                 Draw::Clip { rect, items } => {
@@ -131,7 +144,16 @@ impl Exporter<'_> {
                 Some((para, child)) => LinkTag::Group { para, child, at: link.at },
                 None => LinkTag::Standalone(link.at),
             };
-            v.push((Annotation::new_link(LinkAnnotation::new(rect, t), Some(link.target.clone())), tag));
+            let annotation = if let Some(quad) = link.quad {
+                let quad = krilla::geom::Quadrilateral(quad.0.map(|point| {
+                    let (x, y) = fit.point(point.x, point.y);
+                    krilla::geom::Point::from_xy(x, y)
+                }));
+                LinkAnnotation::new_with_quad_points(vec![quad], t)
+            } else {
+                LinkAnnotation::new(rect, t)
+            };
+            v.push((Annotation::new_link(annotation, Some(link.target.clone())), tag));
         }
         v
     }

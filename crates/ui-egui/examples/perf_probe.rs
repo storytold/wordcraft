@@ -2,6 +2,8 @@
 //! window or focus), opens a document (or generates a `--synthetic` workload), and times the frames
 //! that handle idle rendering, typing, edit/undo bursts, scrolling, zooming, ribbon tabs, and
 //! window resizes. Prints numbers only (JSON), never document text.
+//! File runs report `open_ms` for opening the input. Synthetic runs report `generate_ms`
+//! for building the workload in memory, including encoding its pictures.
 //!
 //! `cargo run --release -p wordcraft-ui-egui --example perf_probe -- [--synthetic | doc.docx] [block]`
 //!
@@ -130,10 +132,11 @@ fn synthetic_session() -> Session {
     }
 
     let mut session = Session::new(doc);
-    session.run("review.trackChanges", &json!({"enabled": true})).expect("synthetic: track changes on");
+    session.run("review.trackChanges", &json!({"value": true})).expect("synthetic: track changes on");
     session.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 0}})).expect("synthetic: caret");
     session.run("text.insert", &json!({"text": "Tracked prefix "})).expect("synthetic: tracked insertion");
-    session.run("review.trackChanges", &json!({"enabled": false})).expect("synthetic: track changes off");
+    assert!(!session.doc.revisions.is_empty(), "synthetic: tracked insertion created no revision");
+    session.run("review.trackChanges", &json!({"value": false})).expect("synthetic: track changes off");
     session
 }
 
@@ -180,7 +183,7 @@ fn main() {
         s.run("file.open", &json!({"path": path})).expect("open");
         s
     };
-    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+    let setup_ms = t_open.elapsed().as_secs_f64() * 1000.0;
     let mem_after_open = memory_mb();
     let (tx, rx) = std::sync::mpsc::channel::<ControlRequest>();
     let app = WordApp::new(session, Services::default()).with_control(ControlChannel::new(rx));
@@ -217,7 +220,7 @@ fn main() {
 
     let mut out = json!({
         "source": if path == "--synthetic" { "synthetic" } else { "file" },
-        "open_ms": round1(open_ms),
+        (if path == "--synthetic" { "generate_ms" } else { "open_ms" }): round1(setup_ms),
         "pages": h.state_mut().session.layout().pages.len(),
         "first_frames_ms": first.iter().map(|x| round1(*x)).collect::<Vec<_>>(),
         "idle_60_frames_ms": stats(&idle),
