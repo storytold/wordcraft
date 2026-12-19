@@ -290,6 +290,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-24 | trivial | A top gutter reserves space above the body and keeps its full width. Mirrored pages keep their inside gutter (#6822). Readiness estimates unchanged |
 | 2026-11-27 | trivial | #4 narrowed: contextual spacing reaches across a continuous section break mid-page, both sides of the gap; balanced columns after it start and end with the moved top (#5455) |
 | 2026-12-08 | trivial | Charts from Word, now drawn by craft-docx (storytold/craft-libs#2736): bubble charts instead of a placeholder (#5941); one-series charts vary colours by point (#5955); line, scatter and radar points (not a filled radar) take their `c:dPt` colours (#5960); automatic colours from six on are shaded and tinted as in Word (#5961); a one-series bar, line, scatter or radar chart lists its categories in the legend when its colours vary by point or one point is coloured on its own; area, filled radar and bubble charts keep their series entry (#5978) |
 | 2026-12-14 | minor | Deduplicated status lines and repeated gap #4/#20 rows; updated closed/open citations (#59/#31/#142, #894/#1048, #572, #178/#815, #19/#48/#63/#211, #7671/#8993 → #8994/#10029), dialog/locale/issue counts, and beta summary against main `5be69a2532` (v0.21.0); readiness estimates unchanged |
