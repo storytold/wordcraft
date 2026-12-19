@@ -310,6 +310,7 @@ fn a_bordered_table_shows_no_gridlines() {
     a.run("table.viewGridlines", json!({"value": true})).unwrap();
     let segs = |a: &mut WordApp| gridline_segments(&a.session.layout().pages[0], true, None).len();
     assert_eq!(segs(&mut a), 0);
+    a.run("table.selectTable", json!({})).unwrap();
     a.run("table.borders", json!({"kind": "none"})).unwrap();
     assert_eq!(segs(&mut a), 6 * 4, "every edge of the six cells");
 }
