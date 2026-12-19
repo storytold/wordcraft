@@ -58,6 +58,7 @@ struct Breaker<'e> {
     grid: Option<Grid>,
     bidi: bool,
     est_h: f32,
+    pitch_h: f32,
     table_h: f32,
     first_x0: Option<f32>,
     hcache: Vec<(u32, u32, f32)>,
@@ -231,6 +232,25 @@ impl<'e> Breaker<'e> {
             .map(|st| (st.ascent + st.descent) * if let LineSpacing::Multiple(m) = rp.line_spacing { m } else { 1.0 })
             .unwrap_or(14.0)
             .max(1.0);
+        let mut style_counts = vec![0usize; pl.styles.len()];
+        for c in &pl.clusters {
+            if !matches!(c.kind, ClKind::Object(_) | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak | ClKind::Marker)
+                && let Some(n) = style_counts.get_mut(c.style as usize)
+            {
+                *n += 1;
+            }
+        }
+        let pitch_style =
+            style_counts.iter().enumerate().filter(|(_, n)| **n > 0).max_by_key(|(_, n)| *n).map(|(i, _)| i).unwrap_or(mark_style as usize);
+        let pitch_h = pl
+            .styles
+            .get(pitch_style)
+            .map(|st| {
+                let (a, d) = st.line_extent();
+                (a + d) * if let LineSpacing::Multiple(m) = rp.line_spacing { m } else { 1.0 }
+            })
+            .unwrap_or(est_h)
+            .max(1.0);
         Breaker {
             aksara_gaps: mark_aksara_gaps(pl, text),
             level,
@@ -263,6 +283,7 @@ impl<'e> Breaker<'e> {
             grid: Some(env.grid).filter(|g| g.line.is_some() && rp.snap_to_grid),
             bidi: rp.bidi || !pl.bidi_levels.is_empty(),
             est_h,
+            pitch_h,
             // Exact spacing fixes the table-contact boundary even when the mark has other metrics.
             // Keep the existing estimate for shapes and for non-exact spacing.
             table_h: if let LineSpacing::Exactly(h) = rp.line_spacing { h } else { est_h },
@@ -472,15 +493,15 @@ impl<'e> Breaker<'e> {
     }
 
     /// The pitch of the line slots below an object, derived from the paragraph's spacing and
-    /// typical line height (at-least spacing keeps its minimum, the document grid rounds up to
-    /// its pitch).
+    /// dominant text style's line height (at-least spacing keeps its minimum, the document grid
+    /// rounds up to its pitch).
     fn line_pitch(&self) -> f32 {
         match (self.rp.line_spacing, self.grid.as_ref()) {
             (LineSpacing::Exactly(v), _) => v,
-            (LineSpacing::AtLeast(v), Some(g)) => g.snap_height(self.est_h).max(v),
-            (LineSpacing::AtLeast(v), None) => self.est_h.max(v),
-            (LineSpacing::Multiple(m), Some(g)) => g.snap_height(self.est_h / m.max(f32::EPSILON)) * m,
-            (LineSpacing::Multiple(..), None) => self.est_h,
+            (LineSpacing::AtLeast(v), Some(g)) => g.snap_height(self.pitch_h).max(v),
+            (LineSpacing::AtLeast(v), None) => self.pitch_h.max(v),
+            (LineSpacing::Multiple(m), Some(g)) => g.snap_height(self.pitch_h / m.max(f32::EPSILON)) * m,
+            (LineSpacing::Multiple(..), None) => self.pitch_h,
         }
     }
 

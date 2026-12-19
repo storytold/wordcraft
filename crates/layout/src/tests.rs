@@ -15540,14 +15540,7 @@ fn tight_text_below_a_tall_line_starts_on_normal_pitch_slot() {
         let y = tall_bottom + 2.0;
         let h = 100.0 + pitch * 0.4;
 
-        let float = Float {
-            wrap: Wrap::Tight,
-            y,
-            h_rel: Anchor::Column,
-            v_rel: Anchor::Paragraph,
-            dist: 9.0,
-            ..Default::default()
-        };
+        let float = Float { wrap: Wrap::Tight, y, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: 9.0, ..Default::default() };
         let shape = InlineObject::Shape {
             kind: ShapeKind::Rectangle,
             w: 468.0,
@@ -15570,6 +15563,53 @@ fn tight_text_below_a_tall_line_starts_on_normal_pitch_slot() {
             "{spacing:?}: first line below should be on normal-pitch slot {expected} (pitch {pitch}, tall_bottom {tall_bottom}), got {below}",
         );
     }
+}
+
+/// #11483: when the paragraph mark is smaller or superscripted relative to the paragraph's text
+/// runs, slot pitch below a Tight object still follows the text's line pitch.
+#[test]
+fn tight_text_below_object_follows_text_pitch_not_mark_pitch() {
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    let text = "Words flow around the shape here. ".repeat(400);
+    let len = text.len();
+    let mut d = Document::from_text(&text);
+    Arc::make_mut(&mut d.styles).default_chr.font = Some(WRAP_TEST_FONT.into());
+    Arc::make_mut(&mut d.styles).default_para.line_spacing = Some(LineSpacing::Multiple(1.2));
+    d.settings.compat_mode = Some(15);
+    d.format_range(&Pos::body(0, 0), &Pos::body(0, len), &|c| c.size = Some(14.0)).unwrap();
+    if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(0).map(Arc::make_mut) {
+        p.mark.size = Some(8.0);
+        p.mark.vert_align = Some(wordcraft_doc::props::VertAlign::Superscript);
+    }
+
+    let y = 50.0;
+    let h = 100.0;
+    let float = Float { wrap: Wrap::Tight, y, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: 9.0, ..Default::default() };
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w: 468.0,
+        h,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float,
+        story: None,
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    d.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
+
+    let spans = line_spans(&lay(&d));
+    let above: Vec<f32> = spans.iter().map(|l| l.0).filter(|t| *t < y).collect();
+    assert!(above.len() >= 2, "{above:?}");
+    let pitch = above[1] - above[0];
+    let last = *above.last().unwrap();
+    let below = spans.into_iter().map(|l| l.0).find(|t| *t >= y + h - 0.01).unwrap();
+    let expected = last + ((y + h - last) / pitch - 1e-3).ceil() * pitch;
+    assert!((below - expected).abs() < 0.5, "expected slot {expected} (pitch {pitch}, last {last}), got {below}");
 }
 
 /// #6354: many Tight objects one under the other (more single steps than the loop's guard) all
