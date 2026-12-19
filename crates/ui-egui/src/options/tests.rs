@@ -18,7 +18,7 @@ fn with_model<R: 'static>(app: &mut WordApp, motion_full: bool, f: impl FnOnce(&
         job: Option<Box<dyn FnOnce(&mut WordApp, bool) -> R>>,
         out: Option<R>,
     }
-    let job: Box<dyn FnOnce(&mut WordApp, bool) -> R> = Box::new(move |app, full| f(&mut OptionsModel::new(app, 1.0, full)));
+    let job: Box<dyn FnOnce(&mut WordApp, bool) -> R> = Box::new(move |app, full| f(&mut OptionsModel::new(app, 1.0, full, false)));
     let state = State { app: std::mem::replace(app, self::app()), job: Some(job), out: None };
     let mut h = crate::test_harness::builder().build_ui_state(
         move |_ui, st: &mut State<R>| {
@@ -415,6 +415,45 @@ fn screen_text_smoothing_options_round_trip_and_work_without_a_document() {
     // A value the option doesn't have changes nothing.
     with_model(&mut b, true, |m| m.set("general.textSmoothing", PrefValue::Choice("lcd".into())));
     assert_eq!(b.session.prefs.text_smoothing, TextSmoothing::Subpixel);
+}
+
+#[test]
+fn system_text_pointer_option_is_native_windows_only_and_works_without_a_document() {
+    use craft::host::target::{Os, Runtime, ShellInfo};
+    use craft::ui::InstallSpec;
+    use egui_kittest::kittest::Queryable;
+    use std::sync::Arc;
+
+    let label = "Use system text pointer on document pages";
+    assert!(!serde_json::from_str::<Prefs>("{}").unwrap().system_text_cursor, "older preferences keep the painted pointer");
+    for (os, runtime, shown) in [(Os::Windows, Runtime::Native, true), (Os::Linux, Runtime::Native, false), (Os::Windows, Runtime::Web, false)] {
+        let mut a = app();
+        a.start_screen();
+        a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "advanced"})).unwrap();
+        let mut h = crate::test_harness::builder_with(move || {
+            InstallSpec::new(ShellInfo::default().os(os).runtime(runtime), Arc::new(craft::ui::testing::windows::NoWindows))
+        })
+        .with_size(egui::vec2(1440.0, 1000.0))
+        .build_ui_state(
+            |ui, app: &mut WordApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            a,
+        );
+        options_frames(&mut h, 3);
+        assert_eq!(h.query_by_label(label).is_some(), shown);
+        if shown {
+            h.get_by_label(label).click();
+            options_frames(&mut h, 3);
+            assert_eq!(h.state_mut().run("ui.systemTextCursor", json!({})).unwrap(), json!({"systemTextCursor": true}));
+            assert!(h.state_mut().run("ui.systemTextCursor", json!({"value": "true"})).is_err());
+            assert!(h.state().ui.system_text_cursor);
+            h.get_by_label(label).click();
+            options_frames(&mut h, 3);
+            assert!(!h.state().ui.system_text_cursor);
+        }
+    }
 }
 
 #[test]

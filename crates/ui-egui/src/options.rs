@@ -6,6 +6,7 @@
 //! outside the engine are written directly by [`OptionsModel::set`].
 
 use craft::behavior::{EditEvent, MotionMode, keyed};
+use craft::host::target::{Os, Runtime};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show, ShowCollection, ShowContainer};
@@ -14,7 +15,7 @@ use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::preferences::{GroupSpec, PageSpec, PrefValue, PreferencesModel, PreferencesPage, RowKind, RowSpec};
-use craft::ui::runtime::env::{LengthUnits, UnitKind, Units};
+use craft::ui::runtime::env::{Env, LengthUnits, UnitKind, Units};
 use craft::ui::runtime::memory::Remember;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::ui::runtime::windows::WindowHost;
@@ -218,14 +219,15 @@ pub(crate) struct OptionsModel<'a> {
     strings: Strings,
     /// Whether the runtime runs animations in full after applying the app's motion policy.
     motion_full: bool,
+    native_windows: bool,
 }
 
 impl<'a> OptionsModel<'a> {
     /// The model over `app`; `native` is the display's native pixels per point and `motion_full`
-    /// the runtime's resolved motion.
-    pub(crate) fn new(app: &'a mut WordApp, native: f32, motion_full: bool) -> Self {
+    /// the runtime's resolved motion. `native_windows` selects the Windows-only pointer option.
+    pub(crate) fn new(app: &'a mut WordApp, native: f32, motion_full: bool, native_windows: bool) -> Self {
         let strings = Strings::build(app, native);
-        OptionsModel { app, strings, motion_full }
+        OptionsModel { app, strings, motion_full, native_windows }
     }
 
     /// Runs a command; a refusal shows in the status bar.
@@ -300,6 +302,7 @@ impl<'a> OptionsModel<'a> {
                 ("advanced.units", Choice("auto".to_string())),
                 ("advanced.region", Choice("auto".to_string())),
                 ("advanced.keytips", Bool(ui.keytips_enabled)),
+                ("advanced.systemTextCursor", Bool(ui.system_text_cursor)),
                 ("advanced.caretAnimation", Bool(ui.caret_animation)),
                 ("advanced.displayServer", Choice(ui.display_server.code().to_string())),
                 ("advanced.templatesFolder", Text(String::new())),
@@ -559,7 +562,7 @@ impl PreferencesModel for OptionsModel<'_> {
             ],
         );
 
-        let display_group = vec![
+        let mut display_group = vec![
             RowSpec::new(
                 "advanced.recentCount",
                 tl!("Recent documents to show:"),
@@ -569,6 +572,11 @@ impl PreferencesModel for OptionsModel<'_> {
             RowSpec::new("advanced.region", tl!("Region:"), RowKind::choice(&s.region_id, owned(&s.regions))),
             b("advanced.keytips", tl!("Show KeyTips (Alt or F10)"), app.ui.keytips_enabled),
         ];
+        if self.native_windows {
+            display_group.push(b("advanced.systemTextCursor", tl!("Use system text pointer on document pages"), app.ui.system_text_cursor).help(tl!(
+                "Lets Windows move the text pointer, which can improve responsiveness in long documents. The pointer may be harder to see on dark pages."
+            )));
+        }
 
         let mut groups = vec![
             GroupSpec::new(
@@ -730,6 +738,7 @@ impl PreferencesModel for OptionsModel<'_> {
             ("advanced.units", Choice(c)) => self.options(json!({"units": c})),
             ("advanced.region", Choice(c)) => self.options(json!({"region": c})),
             ("advanced.keytips", Bool(v)) => self.run("ui.keytips", json!({"value": v})),
+            ("advanced.systemTextCursor", Bool(v)) => self.run("ui.systemTextCursor", json!({"value": v})),
             ("advanced.caretAnimation", Bool(v)) => self.run("ui.caretAnimation", json!({"value": v})),
             ("advanced.displayServer", Choice(c)) => self.run("ui.displayServer", json!({"value": c})),
             ("advanced.templatesFolder", Text(t)) => {
@@ -1140,12 +1149,14 @@ pub fn page(app: &mut WordApp, ui: &mut Ui) {
     let current = if PANES.contains(&app.ui.options_pane.as_str()) { app.ui.options_pane.clone() } else { "general".to_string() };
     let native = ui.ctx().native_pixels_per_point().unwrap_or(1.0);
     let motion_full = app.resolved_root().motion == MotionMode::Full;
+    let shell = Env::of(ui).view().shell().clone();
+    let native_windows = shell.os == Os::Windows && shell.runtime == Runtime::Native;
     // The page list is the state's; a command that set `options_pane` since the last pass wins.
     // PLAN: assumed field `options_state: PreferencesState` on WordApp (app-hub)
     let mut state = std::mem::take(&mut app.options_state);
     state.selected = current;
     {
-        let mut model = OptionsModel::new(app, native, motion_full);
+        let mut model = OptionsModel::new(app, native, motion_full, native_windows);
         PreferencesPage::new(Bind::bound(&mut state)).show(ui, &mut model);
     }
     if PANES.contains(&state.selected.as_str()) {
