@@ -2597,6 +2597,48 @@ fn arrow_keys_stop_in_a_visible_empty_paragraph_in_no_markup() {
     }
 }
 
+/// Left and Right from either side of the middle paragraph of three: where the caret lands.
+fn arrows_around_the_middle(s: &mut Session) -> [Pos; 2] {
+    [(Pos::body(0, 2), "Right"), (Pos::body(2, 0), "Left")].map(|(from, key)| {
+        run(s, "caret.set", json!({"pos": from}));
+        arrow(s, key);
+        s.sel.focus.clone()
+    })
+}
+
+#[test]
+fn arrow_keys_skip_a_paragraph_left_out_by_deleted_and_hidden_text() {
+    // A deleted mark over text partly deleted and partly hidden: No Markup shows none of it.
+    let mut s = typed("AB\nCD\nEF");
+    run(&mut s, "select.range", json!({"anchor": Pos::body(1, 1), "focus": Pos::body(1, 2)}));
+    run(&mut s, "format.hidden", json!({"value": true}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    for (anchor, focus) in [(Pos::body(1, 2), Pos::body(2, 0)), (Pos::body(1, 0), Pos::body(1, 1))] {
+        run(&mut s, "select.range", json!({"anchor": anchor, "focus": focus}));
+        run(&mut s, "text.delete", json!({}));
+    }
+    let middle = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    assert!(middle.mark.del.is_some() && middle.runs.iter().all(|r| r.props.del.is_some() || r.props.hidden == Some(true)));
+    assert!(middle.runs.iter().any(|r| r.props.del.is_none()), "some of its text is only hidden");
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    assert_eq!(arrows_around_the_middle(&mut s), [Pos::body(2, 0), Pos::body(0, 2)]);
+    // With hidden text shown, its hidden letter is on the page and takes a caret stop.
+    s.view.marks = true;
+    assert!(arrows_around_the_middle(&mut s).iter().all(|p| p.path == Pos::body(1, 0).path));
+}
+
+#[test]
+fn arrow_keys_skip_a_paragraph_whose_mark_and_text_are_hidden() {
+    let mut s = typed("AB\nCD\nEF");
+    run(&mut s, "select.range", json!({"anchor": Pos::body(1, 0), "focus": Pos::body(2, 0)}));
+    run(&mut s, "format.hidden", json!({"value": true}));
+    let middle = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    assert!(middle.mark.hidden == Some(true) && middle.runs.iter().all(|r| r.props.hidden == Some(true)));
+    assert_eq!(arrows_around_the_middle(&mut s), [Pos::body(2, 0), Pos::body(0, 2)]);
+    s.view.marks = true;
+    assert!(arrows_around_the_middle(&mut s).iter().all(|p| p.path == Pos::body(1, 0).path));
+}
+
 /// The equation being edited and the caret in it.
 fn editing(s: &Session) -> Option<(Pos, wordcraft_doc::math_edit::MathPos)> {
     s.math.as_ref().map(|m| (m.at.clone(), m.pos.clone()))

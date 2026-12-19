@@ -845,7 +845,8 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
     // paragraph in the final text, or moved-away text marked Hidden) is gone: it takes no room.
     // So is one whose mark is hidden and whose text is empty or hidden too: Word shows nothing of
     // it, not even its list number, though the number is counted (#3982).
-    let mark_left_out = env.hide_deleted.hides(doc, mark_rc.del) || (mark_rc.hidden && !env.show_hidden);
+    // [`left_out_whole`] is the same rule, for callers without the runs already resolved.
+    let mark_left_out = left_out(doc, &mark_rc, env.show_hidden, env.hide_deleted);
     let gone = mark_left_out && (p.text.is_empty() || left.first() == Some(&(0..p.text.len())));
     pl.left_out = left;
     keep_graphemes_whole(&mut pl);
@@ -854,6 +855,15 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         collapse(&mut pl);
     }
     pl
+}
+
+/// Whether layout lays `p` out as nothing, taking no room: its mark and all of its text are left
+/// out of the layout (hidden text not shown, or deletions the layout hides). `table_chr` is the
+/// character formatting its table style gives the cell, if it is in one. The caret skips such a
+/// paragraph, so Left and Right never stop where nothing is shown (#8938).
+pub fn left_out_whole(doc: &Document, p: &Paragraph, table_chr: Option<&CharProps>, show_hidden: bool, hide_deleted: crate::HideDeleted) -> bool {
+    let left = |c: &CharProps| left_out(doc, &doc.styles.resolve_char_in(p.props.style.as_deref(), table_chr, c), show_hidden, hide_deleted);
+    left(&p.mark) && p.runs.iter().all(|r| r.len == 0 || left(&r.props))
 }
 
 /// Neither ordinary nor hyphenated wrapping may split a drawing group inside a grapheme.

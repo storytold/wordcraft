@@ -46,11 +46,11 @@ pub(crate) use lines::{block_spans, takes_room};
 pub use model::{CellText, ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, Line, LineEnd, PARA_MARK_WIDTH, ParaEnv, RubyLayout, StyleRun, VisCl};
 #[cfg(test)]
 pub(crate) use paragraph::glue_objects;
-pub use paragraph::layout_para;
 #[cfg(test)]
 pub(crate) use paragraph::layout_para_in;
 #[cfg(test)]
 pub(crate) use paragraph::word_widths;
+pub use paragraph::{layout_para, left_out_whole};
 pub use proof::{ProofRun, is_list_item, paragraph_issues, proof_runs, proof_text};
 
 /// The East Asian family requested by layout for this run, before installed-font substitution.
