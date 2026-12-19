@@ -220,6 +220,8 @@ struct DateNames {
     default: &'static str,
     /// The picture of a `TIME` field without `\@`.
     default_time: &'static str,
+    /// What `am/pm` writes before and after noon; `AM/PM` writes it in capitals.
+    am_pm: [&'static str; 2],
 }
 
 const ENGLISH: DateNames = DateNames {
@@ -229,6 +231,7 @@ const ENGLISH: DateNames = DateNames {
     days_short: ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"],
     default: "M/d/yyyy",
     default_time: "h:mm am/pm",
+    am_pm: ["AM", "PM"],
 };
 
 /// Portuguese (observed in Word for Mac with a pt-BR document): lower-case names, `MMM` = `out`,
@@ -240,6 +243,21 @@ const PORTUGUESE: DateNames = DateNames {
     days_short: ["qui", "sex", "sáb", "dom", "seg", "ter", "qua"],
     default: "dd/MM/yyyy",
     default_time: "h:mm am/pm",
+    am_pm: ["AM", "PM"],
+};
+
+/// Hungarian (observed in Word for Mac with a hu-HU document, #7652): lower-case names, `MMM`
+/// forms of different lengths that carry their own full stop (`febr.`, `szept.`), one- to
+/// three-letter `ddd` forms, `yyyy. MM. dd.` for a `DATE` field and `am/pm h:mm` for a `TIME`
+/// field without a picture, and `de.`/`du.` for `am/pm`.
+const HUNGARIAN: DateNames = DateNames {
+    months: ["január", "február", "március", "április", "május", "június", "július", "augusztus", "szeptember", "október", "november", "december"],
+    months_short: ["jan.", "febr.", "márc.", "ápr.", "máj.", "jún.", "júl.", "aug.", "szept.", "okt.", "nov.", "dec."],
+    days: ["csütörtök", "péntek", "szombat", "vasárnap", "hétfő", "kedd", "szerda"],
+    days_short: ["Cs", "P", "Szo", "V", "H", "K", "Sze"],
+    default: "yyyy. MM. dd.",
+    default_time: "am/pm h:mm",
+    am_pm: ["de.", "du."],
 };
 
 /// German (Word's Windows NLS forms): `MMMM` = `März`, `MMM` = `Mrz`, `ddd` = `Fr` (two
@@ -251,6 +269,7 @@ const GERMAN: DateNames = DateNames {
     days_short: ["Do", "Fr", "Sa", "So", "Mo", "Di", "Mi"],
     default: "dd.MM.yyyy",
     default_time: "HH:mm",
+    am_pm: ["AM", "PM"],
 };
 
 /// Austrian Standard German: January is `Jänner`, abbreviated `Jän` (Österreichisches
@@ -262,6 +281,7 @@ const GERMAN_AUSTRIA: DateNames = DateNames {
     days_short: ["Do", "Fr", "Sa", "So", "Mo", "Di", "Mi"],
     default: "dd.MM.yyyy",
     default_time: "HH:mm",
+    am_pm: ["AM", "PM"],
 };
 
 /// Choose month and weekday names from the language tag: the primary subtag picks the language,
@@ -272,6 +292,8 @@ fn date_names(lang: Option<&str>) -> &'static DateNames {
     let primary = subtags.next().unwrap_or("");
     if primary.eq_ignore_ascii_case("pt") {
         &PORTUGUESE
+    } else if primary.eq_ignore_ascii_case("hu") {
+        &HUNGARIAN
     } else if primary.eq_ignore_ascii_case("de") {
         // Austria keeps `Jänner` / `Jän`; Germany and Switzerland keep `Januar` / `Jan`.
         if subtags.any(|region| region.eq_ignore_ascii_case("AT")) { &GERMAN_AUSTRIA } else { &GERMAN }
@@ -286,7 +308,7 @@ pub fn default_date_picture(lang: Option<&str>) -> &'static str {
 }
 
 /// The picture Word gives a `TIME` field that has no `\@` switch, in the field's language: German
-/// shows the 24-hour clock (#8562).
+/// shows the 24-hour clock (#8562), Hungarian `de.`/`du.` before the time (#7652).
 pub fn default_time_picture(lang: Option<&str>) -> &'static str {
     date_names(lang).default_time
 }
@@ -307,6 +329,7 @@ pub fn format_date_parts_in(fmt: &str, lang: Option<&str>, y: i64, m: usize, d: 
     let month_short = names.months_short.get(mi).copied().unwrap_or(names.months_short[0]);
     let day = names.days.get(di).copied().unwrap_or(names.days[0]);
     let day_short = names.days_short.get(di).copied().unwrap_or(names.days_short[0]);
+    let am_pm = names.am_pm[usize::from(hh >= 12)];
     let mut out = String::new();
     let chars: Vec<char> = fmt.chars().collect();
     let mut i = 0;
@@ -334,17 +357,22 @@ pub fn format_date_parts_in(fmt: &str, lang: Option<&str>, y: i64, m: usize, d: 
             }
             continue;
         }
-        // `am/pm` (any case) is one token: AM or PM.
-        if chars.get(i..i + 5).is_some_and(|w| w.iter().collect::<String>().eq_ignore_ascii_case("am/pm")) {
-            out.push_str(if hh < 12 { "AM" } else { "PM" });
-            i += 5;
-            continue;
-        }
-        // `A/P` or `a/p` (any case) is the same day-period token as `am/pm`: Word displays the
-        // Windows default, usually AM or PM, not a single letter.
-        if chars.get(i..i + 3).is_some_and(|w| w.iter().collect::<String>().eq_ignore_ascii_case("a/p")) {
-            out.push_str(if hh < 12 { "AM" } else { "PM" });
-            i += 3;
+        // `am/pm` and `a/p` (any case) are one token: the language's before/after-noon text, in
+        // capitals when the token is (`AM/PM`), as written otherwise. `a/p` writes the same text
+        // as `am/pm`, as in Word.
+        let token = [5, 3].into_iter().find(|&len| {
+            chars.get(i..i + len).is_some_and(|w| {
+                let w: String = w.iter().collect();
+                w.eq_ignore_ascii_case("am/pm") || w.eq_ignore_ascii_case("a/p")
+            })
+        });
+        if let Some(len) = token {
+            if c.is_ascii_uppercase() {
+                out.push_str(&am_pm.to_uppercase());
+            } else {
+                out.push_str(am_pm);
+            }
+            i += len;
             continue;
         }
         let mut n = 1;
@@ -631,6 +659,37 @@ mod date_time_locale_tests {
         assert_eq!(format("ddd", 20), "sáb");
         assert_eq!(format("MMM", 20), "out");
         assert_eq!(format("MMMM", 20), "outubro");
+    }
+
+    /// Hungarian names, abbreviations, `am/pm` text and the default pictures, as Word for Mac
+    /// writes them in a hu-HU document (#7652). Monday 23 November 2026 is day 20780.
+    #[test]
+    fn hungarian_date_names_render_for_hu() {
+        let at = |pic: &str, m, d, hh, days| format_date_parts_in(pic, Some("hu-HU"), 2026, m, d, (hh, 5, 0), days);
+        assert_eq!(at("yyyy. MMMM d., dddd", 11, 23, 9, 20780), "2026. november 23., hétfő");
+        assert_eq!(at("dddd, yyyy. MMMM d.", 11, 23, 9, 20780), "hétfő, 2026. november 23.");
+        assert_eq!(at("yyyy. MMM d.", 11, 23, 9, 20780), "2026. nov. 23.");
+        assert_eq!(at("ddd, MMM d.", 11, 23, 9, 20780), "H, nov. 23.");
+        assert_eq!(at("MMM", 2, 15, 9, 20499), "febr.");
+        assert_eq!(at("MMM", 9, 15, 9, 20711), "szept.");
+        assert_eq!(at("ddd dddd", 11, 28, 9, 20785), "Szo szombat");
+        assert_eq!(at("yyyy'. év' MMMM d'-án'", 11, 23, 9, 20780), "2026. év november 23-án");
+        assert_eq!(at("h:mm am/pm", 11, 23, 9, 20780), "9:05 de.");
+        assert_eq!(at("h:mm am/pm", 11, 23, 15, 20780), "3:05 du.");
+        assert_eq!(at("h:mm AM/PM", 11, 23, 9, 20780), "9:05 DE.");
+        assert_eq!(at("h:mm a/p", 11, 23, 15, 20780), "3:05 du.");
+        assert_eq!(at("H:mm", 11, 23, 15, 20780), "15:05");
+        assert_eq!(default_date_picture(Some("hu-HU")), "yyyy. MM. dd.");
+        assert_eq!(at(default_date_picture(Some("hu-HU")), 11, 23, 9, 20780), "2026. 11. 23.");
+        assert_eq!(at(default_time_picture(Some("hu-HU")), 11, 23, 15, 20780), "du. 3:05");
+        assert_eq!(default_time_picture(Some("en-US")), "h:mm am/pm");
+    }
+
+    /// `a/p` is one token, as in Word: it writes `AM`/`PM`, not `PM/p` (#7652).
+    #[test]
+    fn a_slash_p_is_one_token() {
+        assert_eq!(format_date_parts_in("h:mm a/p", Some("en-US"), 2026, 11, 23, (15, 5, 0), 20780), "3:05 PM");
+        assert_eq!(format_date_parts_in("h:mm am/pm", None, 2026, 11, 23, (9, 5, 0), 20780), "9:05 AM");
     }
 
     /// German month and weekday names, and the default picture, are chosen by the language tag
