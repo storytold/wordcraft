@@ -1075,6 +1075,9 @@ impl Scan {
         // show that line again.
         if bk.break_at == Some(self.j) && self.j > self.c0 {
             bk.row_rest.clear();
+            // A tab that ran behind a floating object (before Word 2013 mode) leaves no place
+            // for the text to go on from: that is on the row's far side, and the row ends here.
+            self.behind_float = None;
             self.end = LineEnd::Wrap;
             return true;
         }

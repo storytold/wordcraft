@@ -680,18 +680,29 @@ pub(crate) const BOX_INSET_Y: f32 = 3.6;
 /// stops, `textbox::fit_flow`): those that fit, and the box's first row whatever its height.
 pub(crate) struct LineFit {
     limit: f32,
-    /// The top of the first line kept. Lines on its row stay with it even when they don't fit (a
-    /// taller cell's beside it, say): even a tiny box shows the start of its text, the whole of
-    /// its first row, as in Word (measured: a box a line too short for a row's 28 pt cell shows
-    /// that cell's first line and the 10 pt one beside it).
+    /// The top of the topmost line. Lines on its row stay even when they don't fit (a taller
+    /// cell's beside it, say): even a tiny box shows the start of its text, the whole of its first
+    /// row, as in Word (measured: a box a line too short for a row's 28 pt cell shows that cell's
+    /// first line and the 10 pt one beside it).
     first_row: Option<f32>,
     /// Whether the last run of lines looked at was kept whole.
     row_kept: bool,
 }
 
 impl LineFit {
-    pub(crate) fn new(height: f32) -> Self {
-        LineFit { limit: height + 0.5, first_row: None, row_kept: false }
+    /// For `items` in a box `height` tall. The first row is that of the topmost line, wherever it
+    /// comes among them: a table's cells come one after another, so a short cell aligned to its
+    /// bottom can come before the lines of a taller one that start above it.
+    pub(crate) fn new(height: f32, items: &[Placed]) -> Self {
+        let first_row = items
+            .iter()
+            .filter(|it| it.turned_bounds().is_none())
+            .filter_map(|it| match it {
+                Placed::Lines { para, l0, l1, y, .. } if l1 > l0 && para.lines.get(*l0).is_some() => Some(*y),
+                _ => None,
+            })
+            .reduce(f32::min);
+        LineFit { limit: height + 0.5, first_row, row_kept: false }
     }
 
     /// Where lines `l0..l1` of `para`, placed at `y`, stop staying: the first that doesn't (`l1`
@@ -723,7 +734,7 @@ impl LineFit {
 pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
     let limit = height + 0.5;
     let mut out = Vec::with_capacity(items.len());
-    let mut fit = LineFit::new(height);
+    let mut fit = LineFit::new(height, &items);
     for it in items {
         if let Some(r) = it.turned_bounds() {
             // Turned text (in a table cell) stays whole.

@@ -426,9 +426,10 @@ struct Cut {
 }
 
 /// Most work a chain's story is laid out for, summed over its layouts. Each box whose line length
-/// (or text direction) differs from the box before's lays the whole story out again, kept while
-/// the chain is split, so a chain of boxes that each differ in width multiplies its story's
-/// layout work and memory by its boxes. A layout costs the lines and other items it gives, or its story's text at
+/// (or text direction) has no layout yet with a line starting where its text starts lays the
+/// whole story out again, kept while the chain is split (with a layout of the paragraph it goes
+/// on with from there, kept in the paragraph cache), so a chain of boxes that each differ in
+/// width multiplies its story's layout work and memory by its boxes. A layout costs the lines and other items it gives, or its story's text at
 /// [`STORY_BYTES_PER_WORK`] bytes a unit, whichever is more: text that gives few lines (hidden,
 /// deleted, very wide lines, or cut by a box inside) still costs what shaping it does. So the
 /// layouts of a chain shape at most about 64 MB of text, plus the one that crosses the cap and
@@ -507,8 +508,9 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
     let sizes = chain_sizes(ctx, &ids);
     let blocks = ctx.doc.parts.get(&head).map(|p| p.blocks.clone()).unwrap_or_default();
     // A box goes on with the layout the box before took its text from when its line length is
-    // the same: that layout has a line starting right where the box before stopped. A box of
-    // another length lays the whole story out again at its own length (the same list numbers
+    // the same: that layout has a line starting right where the box before stopped; so does a
+    // box with an earlier layout at its length that has a line starting there. Another box
+    // lays the whole story out again at its own length (the same list numbers
     // every time) with a line starting there, whatever fits before it: the rest of a paragraph
     // the box before cut goes on at this box's length from the cut, as in Word, without its list
     // label or first-line indent again. A layout at this length alone could start that line
@@ -552,7 +554,14 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
             Some(c) if !layouts.get(i).is_some_and(|(_, items)| starts_line(items, c)) => prev.unwrap_or(i),
             _ => i,
         };
-        let same = prev.filter(|&i| layouts.get(i).is_some_and(|(k, _)| *k == key));
+        // A layout at this length already laid out with a line starting at the cut is the one a
+        // new layout from the cut would give: the box goes on with it, rather than laying the
+        // story out again (and keeping another copy of the cut paragraph's layout).
+        let same = prev.filter(|&i| layouts.get(i).is_some_and(|(k, _)| *k == key)).or_else(|| {
+            (0..layouts.len()).find(|&i| {
+                Some(i) != spliced && layouts.get(i).is_some_and(|(k, items)| *k == key && cut.as_ref().is_none_or(|c| starts_line(items, c)))
+            })
+        });
         let kept = same.or_else(|| if work >= flow_work_cap() { near().map(at_cut) } else { None });
         let at = match kept {
             Some(i) => i,
@@ -710,7 +719,7 @@ fn from_y(items: Vec<Placed>, top: f32) -> Vec<Placed> {
 /// as [`fit_box`] keeps them ([`LineFit`]): the box's first row stays whole, so the cut is below
 /// it and each box shows some of the text.
 fn fit_flow(items: Vec<Placed>, across: f32) -> (Vec<Placed>, Option<Cut>) {
-    let mut fit = LineFit::new(across);
+    let mut fit = LineFit::new(across, &items);
     let mut cut: Option<(f32, Cut)> = None;
     for it in &items {
         if it.turned_bounds().is_some() {

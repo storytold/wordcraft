@@ -418,6 +418,79 @@ fn a_linked_box_too_short_for_a_rows_taller_cell_shows_the_row_and_the_next_goes
     assert_each_once(&l, &d, a, &cells);
 }
 
+/// #4400: a box's first row is that of its topmost line, not of the first cell laid out: a short
+/// cell aligned to its bottom, laid out before a taller cell whose lines start above it, doesn't
+/// keep the taller cell's lines that don't fit in the box; they go on in the next one.
+#[test]
+fn a_bottom_aligned_short_cell_leaves_the_lines_beside_it_that_dont_fit_to_the_next_linked_box() {
+    crate::test_fonts();
+    let mut t = wordcraft_doc::Table::new(1, 2, 180.0);
+    t.rows[0].cells[0].props.valign = Some(VAlign::Bottom);
+    t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("x", Default::default()))];
+    let long = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen";
+    t.rows[0].cells[1].blocks = vec![para_block(Paragraph::with_text(long, Default::default()))];
+    let mut d = Document::from_text("one\ntwo");
+    let a = linked_blocks(&mut d, vec![Arc::new(Block::Table(t))], (200.0, 30.0), (200.0, 200.0));
+    let l = lay(&d);
+    let (cells, frames) = ([Path(vec![0, 0, 0, 0]), Path(vec![0, 0, 1, 0])], frames_of(&l, a));
+    let shown = shown_text(&l, &d, a);
+    assert!(paths_in(&l, a, frames[1]).contains(&cells[1]), "the taller cell goes on in the second box: {shown:?}");
+    assert_each_once(&l, &d, a, &cells);
+}
+
+/// #4400: before Word 2013 mode, a tab that runs behind a floating object on the line the box
+/// before stopped after doesn't send the next box's text past the object: its first line starts
+/// at the left indent, on a row of its own.
+#[test]
+fn a_tab_behind_a_floating_object_before_the_cut_doesnt_move_the_next_linked_boxs_text() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    crate::test_fonts();
+    let text = "aaa\tbbbbbbbbbbbb cccc dddd eeee ffff gggg hhhh";
+    let mut p = Paragraph::with_text(text, Default::default());
+    p.props.tabs = Some(vec![wordcraft_doc::props::TabStop { pos: 200.0, align: Default::default(), leader: Default::default() }]);
+    let float = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 150.0, y: 0.0, dist: 0.0, ..Default::default() };
+    p.insert_object(text.len(), super::rect_shape(30.0, 40.0, float), &Default::default()).unwrap();
+    let mut d = Document::from_text("one\ntwo");
+    d.settings.compat_mode = Some(14);
+    let a = linked_pair(&mut d, vec![p], 205.0 + 2.0 * BOX_INSET_X, 300.0 + 2.0 * BOX_INSET_X);
+    let l = lay(&d);
+    let frames = frames_of(&l, a);
+    let shown = shown_text(&l, &d, a);
+    let first = l.pages[0].items.iter().find_map(|it| match it {
+        Placed::Lines { story: StoryRef::Part(s), para, l0, x, y, .. } if *s == a && *y >= frames[1].y - 0.5 => {
+            para.lines.get(*l0).and_then(|line| line.xs.first()).map(|lx| x + lx)
+        }
+        _ => None,
+    });
+    let left = frames[1].x + BOX_INSET_X;
+    assert!(first.is_some_and(|x| (x - left).abs() < 1.0), "the second box's text starts at {first:?}, its left edge is {left}: {shown:?}");
+    assert_each_once(&l, &d, a, &[Path::top(0)]);
+}
+
+/// #4400: a box goes on with an earlier layout at its line length when a line of it starts
+/// where the box's text starts: boxes taking turns between two widths, each showing one
+/// paragraph, lay the story out once for each width, not once for each box.
+#[test]
+fn linked_boxes_taking_turns_between_two_widths_lay_the_story_out_once_for_each() {
+    crate::test_fonts();
+    let mut d = Document::from_text("p0\np1\np2\np3\np4\np5");
+    let story: Vec<Arc<Block>> = (0..6).map(|k| para_block(Paragraph::with_text(&format!("item {k:02}"), Default::default()))).collect();
+    let mut ids = vec![story_box(&mut d, 0, story, (120.0, 40.0), TextBody::default(), Default::default())];
+    for k in 1..6 {
+        let w = if k % 2 == 1 { 300.0 } else { 120.0 };
+        ids.push(story_box(&mut d, k, vec![para_block(Paragraph::new())], (w, 40.0), TextBody::default(), Default::default()));
+    }
+    for w in ids.windows(2) {
+        d.parts.get_mut(&w[0]).unwrap().body.next = Some(w[1]);
+    }
+    crate::textbox::FLOW_KEPT.with(|k| k.set(0));
+    let l = lay(&d);
+    let kept = crate::textbox::FLOW_KEPT.with(|k| k.get());
+    assert_eq!(kept, 2, "layouts of the story kept at once");
+    let paths: Vec<Path> = (0..6).map(Path::top).collect();
+    assert_each_once(&l, &d, ids[0], &paths);
+}
+
 /// #4400: a linked box goes on where the box before stopped when, at its own width, a floating
 /// object beside the text splits the row the cut is on: the line from the cut starts a row of
 /// its own, and the start of the row's line before it isn't shown again.
