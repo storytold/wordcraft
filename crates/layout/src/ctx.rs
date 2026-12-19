@@ -83,6 +83,10 @@ pub(crate) struct Ctx<'a> {
     /// Items re-placed as repeated table header rows so far, in the whole layout (see
     /// [`MAX_HEADER_ITEMS`]).
     pub(crate) header_repeats: usize,
+    /// While a table is laid out: the column widths autofit gave the tables in it (and it), so a
+    /// table measured or laid out again from the same widths isn't fitted again
+    /// ([`crate::table::FittedColumns`]).
+    pub(crate) fitted_columns: Option<crate::table::FittedColumns>,
 }
 
 /// A paragraph going on from the line of the one before, whose mark is hidden (#3986): a copy of
@@ -654,6 +658,7 @@ mod tests {
             hf: Arc::new(HfLinks::new(doc.sections())),
             alphas: Default::default(),
             header_repeats: 0,
+            fitted_columns: None,
         };
 
         ctx.fitted_boxes(&p);

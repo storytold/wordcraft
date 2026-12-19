@@ -418,13 +418,16 @@ pub(crate) fn chain_pages(doc: &wordcraft_doc::Document, pages: &[crate::Page]) 
     ChainPages { even, headers }
 }
 
-/// Box `id`'s share of its chain's text (items in its unturned frame), if it is linked.
+/// Box `id`'s share of its chain's text (items in its unturned frame), if it is linked. A chain
+/// the budget doesn't let in here ([`wordcraft_doc::BoxBudget::enter`]) gives the box nothing and
+/// isn't split: whether it is let in depends on where the box is (inside which boxes, after how
+/// much work in its outermost box), so a box of the chain elsewhere (in the body) tries again.
 fn chain_share(ctx: &mut Ctx, id: u32, depth: usize) -> Option<Vec<Placed>> {
     ctx.chains.build(ctx.doc);
     let (ci, k) = *ctx.chains.member.get(&id)?;
     if !ctx.chains.flows.contains_key(&ci) {
         let chain = ctx.chains.chains.get(ci).cloned().unwrap_or_default();
-        let flow = flow(ctx, &chain, depth);
+        let Some(flow) = flow(ctx, &chain, depth) else { return Some(Vec::new()) };
         ctx.chains.flows.insert(ci, flow);
     }
     Some(ctx.chains.flows.get(&ci).and_then(|f| f.get(k)).cloned().unwrap_or_default())
@@ -504,11 +507,12 @@ fn flow_key(len: f32, vert: TextVert) -> (i32, TextVert) {
     ((len * 20.0).round() as i32, vert)
 }
 
-/// Split the text of `chain`'s first box over its boxes.
-fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
-    let Some(&head) = chain.first() else { return Vec::new() };
+/// Split the text of `chain`'s first box over its boxes; `None` if the budget doesn't let the
+/// chain in here.
+fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Option<Vec<Vec<Placed>>> {
+    let Some(&head) = chain.first() else { return Some(Vec::new()) };
     if !enter_box(ctx, head) {
-        return vec![Vec::new(); chain.len()];
+        return None;
     }
     let ids: BTreeSet<u32> = chain.iter().copied().collect();
     let sizes = chain_sizes(ctx, &ids);
@@ -569,7 +573,7 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
         (ctx.counters, ctx.eq_count) = a;
     }
     ctx.boxes.leave();
-    out
+    Some(out)
 }
 
 /// Where `cut` is in a layout: the top of the line holding its byte.
