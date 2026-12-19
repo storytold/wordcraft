@@ -17674,6 +17674,41 @@ fn alt_chunks_open_in_place_as_word_brings_them_in() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn word_xml_alt_chunks_keep_their_place_and_alignment_on_save() {
+    use wordcraft_doc::{Align, Document, Path};
+    let mut source = Document::from_text("Embedded XML control");
+    source.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.align = Some(Align::Center);
+    let body = r#"<w:p><w:r><w:t>Before</w:t></w:r></w:p><w:altChunk r:id="rIdC"/><w:p><w:r><w:t>After</w:t></w:r></w:p>"#;
+    for (kind, xml) in [("Word 2003", wordcraft_docx::write_wordml2003(&source).unwrap()), ("Flat OPC", wordcraft_docx::write_flat(&source).unwrap())]
+    {
+        let host = docx_with_chunk(body, "xml", "application/xml", &xml);
+        let opened = crate::io::open_bytes("host.docx", &host).unwrap();
+        let saved = crate::io::save_bytes("saved.docx", &opened).unwrap();
+        let reopened = crate::io::open_bytes("saved.docx", &saved).unwrap();
+        for doc in [&opened, &reopened] {
+            assert_eq!(doc.plain_text(StoryRef::Body), "Before\nEmbedded XML control\nAfter", "{kind}");
+            let inserted = doc.para(StoryRef::Body, &Path::top(1)).unwrap();
+            assert_eq!(inserted.props.align, Some(Align::Center), "{kind}");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn unrelated_or_unreadable_xml_alt_chunks_leave_the_host_intact() {
+    let body = r#"<w:altChunk r:id="rIdC"/><w:p><w:r><w:t>After</w:t></w:r></w:p>"#;
+    for xml in [
+        r#"<wordDocument xmlns="urn:other">Unrelated XML</wordDocument>"#,
+        r#"<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage"/>"#,
+    ] {
+        let host = docx_with_chunk(body, "xml", "application/xml", xml.as_bytes());
+        let doc = crate::io::open_bytes("host.docx", &host).unwrap();
+        assert_eq!(doc.plain_text(StoryRef::Body), "After");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn text_from_file_brings_the_files_pictures() {
     let dir = scratch_dir("text-from-file-pictures");
     let mut src = Session::new(wordcraft_doc::Document::new());
