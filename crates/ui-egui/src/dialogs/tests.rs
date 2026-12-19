@@ -3768,7 +3768,6 @@ fn modify_style_fractional_spacing_in_lines_survives_paragraph_tab_focus() {
     assert_eq!(st.para.space_after, None);
 }
 
-
 /// #5833: opening Modify Style and clicking OK with no edits preserves the style's own properties
 /// without saving unedited values, so derived styles continue inheriting updates from their base style.
 #[test]
