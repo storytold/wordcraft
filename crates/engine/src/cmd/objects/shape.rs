@@ -44,7 +44,7 @@ pub fn text_box_target(s: &Session) -> Option<(Pos, u32)> {
     if !is_text_box(s, id) {
         return None;
     }
-    let after = s.doc.text_box_anchor(id)?;
+    let after = s.text_box_anchor(id)?;
     let off = after.off.checked_sub(wordcraft_doc::para::OBJ.len_utf8())?;
     Some((Pos { off, ..after }, id))
 }
@@ -98,7 +98,8 @@ pub(super) fn link_text_box(s: &mut Session, v: &Value) -> CmdResult {
     if s.doc.text_box_chains().iter().any(|c| c.iter().skip(1).any(|id| *id == to)) {
         return Err(CmdError::Failed("another text box already links to that one".into()));
     }
-    if !s.doc.plain_text(StoryRef::Part(to)).trim().is_empty() {
+    // Linking hides the destination's own blocks while it shows overflow from the chain.
+    if !s.doc.story_is_empty(StoryRef::Part(to)) {
         return Err(CmdError::Failed("the text box to link to must be empty".into()));
     }
     if let Some(p) = s.doc.parts.get_mut(&from) {

@@ -17,12 +17,11 @@ pub fn has_picture_selected(s: &wordcraft_engine::Session) -> bool {
     matches!(wordcraft_engine::cmd::objects::selected(s), Some((_, wordcraft_doc::para::InlineObject::Image { .. })))
 }
 
-/// Whether Shape Format has a target: a selected shape or canvas, or the text box being edited.
+/// A selected shape or group (including a drawing canvas), or the text box being edited.
+/// A group keeps Shape Format available for Arrange › Ungroup.
 pub fn has_shape_selected(s: &wordcraft_engine::Session) -> bool {
-    match wordcraft_engine::cmd::objects::selected_or_text_box(s) {
-        Some((_, o)) => matches!(o, wordcraft_doc::para::InlineObject::Shape { .. }) || o.is_canvas(),
-        None => false,
-    }
+    use wordcraft_doc::para::InlineObject;
+    matches!(wordcraft_engine::cmd::objects::selected_or_text_box(s), Some((_, InlineObject::Shape { .. } | InlineObject::Group { .. })))
 }
 
 /// One picker of the reading toolbar: a button that opens a value menu of `entries` and returns the command of

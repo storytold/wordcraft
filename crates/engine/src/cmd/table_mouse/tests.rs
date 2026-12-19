@@ -574,6 +574,44 @@ fn a_nested_tables_column_fits_within_a_right_to_left_cell() {
     assert_eq!((host1.x, host1.w), (host.x, host.w), "the table around it keeps its columns");
 }
 
+/// A right-to-left table's resize handle sits past its bottom-left corner, by the insert button
+/// below its last row: the button keeps its height there, and the handle the rest of its square.
+#[test]
+fn a_right_to_left_tables_handle_leaves_the_last_rows_insert_button() {
+    let mut s = rtl_table_session(2, 3);
+    let g = table_resize::tables_on(&s.layout(), &s.doc, 0)[0].clone();
+    let (x, y) = (g.left() - BUTTON_OUT, g.bottom());
+    assert_eq!(spot_at(&mut s, x, y), Some(Spot::InsertRow(2)));
+    s.run("table.insertAt", &json!({"page": 0, "x": x, "y": y})).unwrap();
+    assert_eq!(first_table(&s).rows.len(), 3, "a row is added");
+    let g = table_resize::tables_on(&s.layout(), &s.doc, 0)[0].clone();
+    let h = g.handle();
+    let hit = table_resize::resize_target(&s.layout(), &s.doc, 0, h.x + h.w / 2.0, h.bottom() - 1.0, REACH);
+    assert_eq!(hit.map(|t| t.edge), Some(Edge::Corner), "the handle still resizes");
+}
+
+/// A right-to-left table floating at an offset keeps its right edge, where it starts, when a
+/// column fits to its text, though the offset places its left edge: the columns after it move
+/// along, as with a border drag.
+#[test]
+fn fitting_a_floating_right_to_left_tables_column_keeps_its_right_edge() {
+    let mut s = rtl_table_session(1, 3);
+    let tp = table_path(&s);
+    s.doc.table_mut(StoryRef::Body, &tp).unwrap().props.float = Some(wordcraft_doc::props::TableFloat {
+        h_rel: wordcraft_doc::para::Anchor::Margin,
+        v_rel: wordcraft_doc::para::Anchor::Paragraph,
+        x: 20.0,
+        ..Default::default()
+    });
+    s.touch();
+    let (a, c) = (cell_rect(&mut s, 0, 0), cell_rect(&mut s, 0, 2));
+    s.run("table.fitColumn", &json!({"page": 0, "x": a.x, "y": mid_y(a)})).unwrap();
+    let (a1, c1) = (cell_rect(&mut s, 0, 0), cell_rect(&mut s, 0, 2));
+    assert!(a1.w < a.w - 30.0, "the empty column narrows: {a:?} → {a1:?}");
+    assert!((a1.right() - a.right()).abs() < 0.5, "its right edge stays: {a:?} → {a1:?}");
+    assert!((c1.x - (c.x + a.w - a1.w)).abs() < 0.5 && (c1.w - c.w).abs() < 0.5, "the columns after it move along: {c:?} → {c1:?}");
+}
+
 /// Pasting formatting onto a selected column leaves its text (it used to clear it).
 #[test]
 fn the_format_painter_keeps_a_selected_columns_text() {

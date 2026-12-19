@@ -73,9 +73,9 @@ to finish green, then dispatch the producer and, once it succeeds, the signer, b
 push lands a newer analysis.
 
 **Platform rows.** The producer caller lists
-`platforms: '["windows-x86_64","linux-x86_64","macos-aarch64"]'` on its single job: one producer
-run builds every listed platform for one all-or-nothing release (one failed or skipped platform stops
-that night's release), and the signer admits platforms only from the protected policy, so
+`platforms: '["windows-x86_64","linux-x86_64","macos-aarch64","macos-x86_64"]'` on its single job:
+one producer run builds every listed platform for one all-or-nothing release (one failed or skipped
+platform stops that night's release), the two macOS rows are listed together or not at all, and the signer admits platforms only from the protected policy, so
 there is no separate Linux or macOS caller job and the signer caller has no platform input.
 
 ## Installed policy values and their sources
@@ -90,7 +90,7 @@ Read on 2026-11-24; re-read anything that may have moved (and fill in `producer_
 | `producer_tooling_revision`, `signer_tooling_revision`, `producer_workflow_ref` | `be00e5cc…` (craft-common-actions #371 after #370, #369 and #364) | The callers' pin |
 | `manual_actors` / `automatic_signer_actors` | the five release managers / `[]` | release-managers team (id 19837241) members; equals the producer caller's `manual-actors` |
 | `max_age_seconds`, `max_artifact_bytes` | `86400`, `2147483648` | Go-live checklist |
-| `platforms` | three rows | Storytold stable signing identities (Windows Authenticode subject, Linux OpenPGP fingerprint, macOS Apple Team ID `DJ6XS33FX8`) |
+| `platforms` | four rows | Storytold stable signing identities (Windows Authenticode subject, Linux OpenPGP fingerprint, macOS Apple Team ID `DJ6XS33FX8` for both the Apple silicon and Intel rows) |
 | `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `380135788`), `gate / gate (ubuntu-24.04)` | Workflow list API; always-run main push gate job |
 | `candidate_policy.sonar` | `storytold` / `storytold_wordcraft`, app `12526` | `sonar-project.properties` |
 | Sonar conditions | `new_security_rating` accepted (max 5); the other five required | Standard Storytold SonarCloud quality gate |

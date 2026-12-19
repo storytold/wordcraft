@@ -1,0 +1,1 @@
+- 2026-12-11 · The translation audit filters egui diagnostics while collecting drawn text. It now catches untranslated wording that begins with the same prefix after a translated label (#8365).

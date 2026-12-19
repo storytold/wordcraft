@@ -14,6 +14,7 @@ use super::sel_result;
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 mod arrange;
+mod embedded;
 mod group;
 mod picture;
 mod select;
@@ -22,6 +23,7 @@ mod specs;
 
 pub use arrange::moves_with_text;
 pub(crate) use arrange::{anchor_paragraph, nearest_line, shifted_float_offset};
+pub use embedded::{EmbeddedFile, embedded_file};
 #[cfg(test)]
 use group::ungroup;
 pub use picture::{OriginalSize, PictureLook, cropped_original_size, drawn_frame_size, fit_size, original_size};

@@ -279,11 +279,12 @@ fn what_cannot_be_laid_over_the_cells_nests_as_before() {
         assert!(nested(t0(s)), "nested");
         assert_eq!(t0(s).rows.len(), 3);
     };
-    // Merged cells in the copy.
+    // Merged cells in the copy, with the caret where cells would be overwritten (rows are inserted
+    // from the first column: see `merged_rows_are_inserted_with_their_merges`).
     let mut merged = table("s", 2, 3);
     merged.rows[0].cells[0].props.span = 2;
     merged.rows[0].cells.remove(1);
-    let mut s = dest(1, 0);
+    let mut s = dest(1, 1);
     copy(&mut s, merged);
     nests(&mut s);
     // Ragged rows in the copy.
@@ -696,4 +697,153 @@ fn merge_formatting_keeps_destination_cell_formatting_when_overwriting_or_insert
             assert_eq!(t0(&s), &destination, "one Undo restores the table after {command}");
         }
     }
+}
+
+/// A `rows` x `cols` copy whose first row is one cell spanning every column.
+fn merged_header(rows: usize, cols: usize) -> Table {
+    let mut t = table("s", rows, cols);
+    t.rows[0].cells.truncate(1);
+    t.rows[0].cells[0].props.span = cols as u32;
+    t
+}
+
+fn edit_table(s: &mut Session, f: impl FnOnce(&mut Table)) {
+    if let Some(Block::Table(t)) = s.doc.body.get_mut(0).map(Arc::make_mut) {
+        f(t);
+    }
+}
+
+#[test]
+fn merged_rows_are_inserted_with_their_merges() {
+    use wordcraft_doc::props::VMerge;
+
+    // A header row merged across the table, copied and pasted with the caret in column 1.
+    for command in ["edit.paste", "edit.pasteMerge"] {
+        let mut s = dest(1, 0);
+        copy(&mut s, merged_header(2, 3));
+        s.run(command, &json!({})).unwrap();
+        let t = t0(&s);
+        assert!(!nested(t), "{command}");
+        assert_eq!(t.rows.len(), 5, "{command}");
+        assert_eq!(grid(t)[1], ["s11"], "{command}");
+        assert_eq!(t.rows[1].cells[0].span(), 3, "{command}: the merge is kept");
+        assert_eq!(t.rows[2].cells.len(), 3);
+        assert_eq!(grid(t)[3], ["d21", "d22", "d23"]);
+        assert_eq!(t.rows[1].cells[0].props.width, Some(300.0), "the merged cell is as wide as the columns it spans");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(t0(&s).rows.len(), 3);
+    }
+
+    // A vertical merge in the middle column is kept as a restart and its continuation.
+    let mut source = table("s", 3, 3);
+    source.rows[0].cells[1].props.vmerge = VMerge::Restart;
+    source.rows[1].cells[1].props.vmerge = VMerge::Continue;
+    let mut s = dest(1, 0);
+    copy(&mut s, source);
+    paste(&mut s);
+    let t = t0(&s);
+    assert!(!nested(t));
+    assert_eq!(t.rows.len(), 6);
+    assert_eq!(t.rows[1].cells[1].props.vmerge, VMerge::Restart);
+    assert_eq!(t.rows[2].cells[1].props.vmerge, VMerge::Continue);
+    assert_eq!(t.rows[3].cells[1].props.vmerge, VMerge::None);
+    assert_eq!(t.rows[4].cells[1].props.vmerge, VMerge::None, "the destination's row is untouched");
+
+    // A copy whose first row continues a merge has nothing to continue: it nests.
+    let mut dangling = table("s", 2, 3);
+    dangling.rows[0].cells[1].props.vmerge = VMerge::Continue;
+    let mut s = dest(1, 0);
+    copy(&mut s, dangling);
+    paste(&mut s);
+    assert!(nested(t0(&s)));
+    assert_eq!(t0(&s).rows.len(), 3);
+}
+
+#[test]
+fn rows_are_inserted_into_a_destination_with_merged_cells_unless_that_splits_a_vertical_merge() {
+    use wordcraft_doc::props::VMerge;
+
+    // A horizontal merge in another row of the destination.
+    let mut s = dest(0, 0);
+    edit_table(&mut s, |t| {
+        t.rows[2].cells[0].props.span = 2;
+        t.rows[2].cells.remove(1);
+    });
+    copy(&mut s, table("s", 2, 3));
+    paste(&mut s);
+    let t = t0(&s);
+    assert!(!nested(t));
+    assert_eq!(t.rows.len(), 5);
+    assert_eq!(t.rows[4].cells[0].span(), 2, "the destination's merge is untouched");
+
+    // The merge is in the caret's row: a merged copy goes in with widths from the destination.
+    let mut s = dest(1, 0);
+    edit_table(&mut s, |t| {
+        t.rows[1].cells[0].props.span = 2;
+        t.rows[1].cells.remove(1);
+    });
+    copy(&mut s, table("s", 1, 3));
+    paste(&mut s);
+    assert!(!nested(t0(&s)));
+    assert_eq!(t0(&s).rows[1].cells.len(), 3);
+    assert_eq!(t0(&s).rows[2].cells[0].span(), 2);
+
+    // The caret's row continues a vertical merge: inserting above it would split the merge.
+    let mut s = dest(1, 0);
+    edit_table(&mut s, |t| {
+        t.rows[0].cells[1].props.vmerge = VMerge::Restart;
+        t.rows[1].cells[1].props.vmerge = VMerge::Continue;
+    });
+    copy(&mut s, table("s", 2, 3));
+    paste(&mut s);
+    assert!(nested(t0(&s)));
+    assert_eq!(t0(&s).rows.len(), 3);
+
+    // Above the row that starts the merge it is fine.
+    let mut s = dest(0, 0);
+    edit_table(&mut s, |t| {
+        t.rows[0].cells[1].props.vmerge = VMerge::Restart;
+        t.rows[1].cells[1].props.vmerge = VMerge::Continue;
+    });
+    copy(&mut s, table("s", 2, 3));
+    paste(&mut s);
+    assert!(!nested(t0(&s)));
+    assert_eq!(t0(&s).rows[2].cells[1].props.vmerge, VMerge::Restart);
+}
+
+#[test]
+fn inserted_rows_clear_template_fmt_and_merge_changes() {
+    use wordcraft_doc::props::{CellMergeChange, CellProps, MergeMark, PropChange};
+
+    let template_changes = |t: &mut Table, row: usize| {
+        for cell in &mut t.rows[row].cells {
+            cell.props.fmt_change = PropChange::boxed(0, CellProps { width: Some(42.0), ..Default::default() });
+            cell.props.merge_change = Some(CellMergeChange { rev: 0, v_merge: Some(MergeMark::Restart), v_merge_orig: None });
+        }
+    };
+
+    // Merged-header copy inserted above a destination row with tracked cell changes.
+    let mut s = dest(1, 0);
+    edit_table(&mut s, |t| template_changes(t, 1));
+    copy(&mut s, merged_header(2, 3));
+    paste(&mut s);
+    let t = t0(&s);
+    assert!(t.rows[1].cells[0].props.fmt_change.is_none());
+    assert!(t.rows[1].cells[0].props.merge_change.is_none());
+    assert!(t.rows[2].cells.iter().all(|c| c.props.fmt_change.is_none() && c.props.merge_change.is_none()));
+    assert!(t.rows[3].cells.iter().all(|c| c.props.fmt_change.is_some() && c.props.merge_change.is_some()));
+
+    // Plain copy inserted above a merged destination template row with tracked cell changes.
+    let mut s = dest(1, 0);
+    edit_table(&mut s, |t| {
+        t.rows[1].cells[0].props.span = 2;
+        t.rows[1].cells.remove(1);
+        template_changes(t, 1);
+    });
+    copy(&mut s, table("s", 1, 3));
+    paste(&mut s);
+    let t = t0(&s);
+    assert_eq!(t.rows[1].cells.len(), 3);
+    assert!(t.rows[1].cells.iter().all(|c| c.props.fmt_change.is_none() && c.props.merge_change.is_none()));
+    assert!(t.rows[2].cells.iter().all(|c| c.props.fmt_change.is_some() && c.props.merge_change.is_some()));
 }

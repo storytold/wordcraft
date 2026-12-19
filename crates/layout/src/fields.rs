@@ -177,15 +177,15 @@ enum CaseSwitch {
     FirstCap,
 }
 
-/// The capitalization switches in a field code, in the order they appear. Quoted text in the code
-/// is not a switch.
+/// The capitalization switches in a field code, in the order they appear. Quoted text and
+/// doubled backslashes cannot start a switch.
 fn case_switches(instr: &str) -> Vec<CaseSwitch> {
     let mut chars = instr.chars().peekable();
     let mut quoted = false;
     let mut cases = Vec::new();
     while let Some(c) = chars.next() {
         match c {
-            '\\' if quoted => {
+            '\\' if quoted || chars.peek() == Some(&'\\') => {
                 chars.next();
             }
             '"' => quoted = !quoted,
@@ -447,6 +447,8 @@ mod tests {
         assert_eq!(text(r"PAGE \* roman \* upper"), "XXI");
         assert_eq!(text(r"TITLE \* FirstCap \* MERGEFORMAT"), "Weekly report on sales");
         assert_eq!(text(r"TITLE \*Caps"), "Weekly Report On Sales");
+        assert_eq!(text(r"TITLE \\*Upper"), "weekly report on sales");
+        assert_eq!(text(r"TITLE \\\*Upper"), "WEEKLY REPORT ON SALES");
         assert_eq!(text(r"FILENAME \* Lower"), "weekly sales report.doc");
         assert_eq!(text(r"AUTHOR \* Upper"), "");
         for (title, caps, first_cap) in [

@@ -185,6 +185,43 @@ fn caption_preview_is_a_separate_label() {
     assert!(h.query_by_role_and_label(Role::Label, "Figure 1").is_some(), "the preview is its own label");
 }
 
+/// #8043 review: a long custom label's preview must not squeeze the caption field. At a narrow
+/// dialog width the field keeps the width it has with the default short preview.
+#[test]
+fn a_long_caption_preview_keeps_the_field_usable() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    // NewLabelForm's cap is 40 characters.
+    const LONG_LABEL: &str = "A very long caption label 12345678901234";
+
+    fn field_width(label: Option<&str>, width: f32) -> Option<f32> {
+        let mut a = app("A chart");
+        if let Some(label) = label {
+            a.ui.caption_labels.push(label.to_string());
+            a.ui.last_caption_label = label.to_string();
+        }
+        a.run("select.text", json!({"text": "A chart"})).unwrap();
+        if let Some(label) = label {
+            a.run("references.caption", json!({"label": label, "text": "one"})).unwrap();
+        }
+        a.run("references.caption", json!({})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(vec2(width, 480.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        h.run_steps(4);
+        h.query_by_role_and_label(Role::TextInput, "Caption:").map(|n| n.rect().width())
+    }
+
+    let short = field_width(None, 560.0).expect("the short-preview field is in the tree");
+    let long = field_width(Some(LONG_LABEL), 560.0).expect("the long-preview field is in the tree");
+    assert!(long >= short * 0.9, "a long preview keeps the caption field width: short {short}, long {long}");
+}
+
 /// #916: Cross-reference from the ribbon opens a dialog listing the targets of each type
 /// (equation captions too) and inserts a `REF` field to the one picked.
 #[test]

@@ -478,6 +478,22 @@ fn mod_shift_f_alongside_mod_shift_v_with_copied_format_leaves_later_paste_alone
     assert_eq!(body(h.state()), "source !", "a standalone paste right after Mod+Shift+F is not swallowed");
 }
 
+/// #10994: another `edit.pasteFormat` shortcut (F4) firing before `Mod+Shift+V` in the same
+/// batch must not consume `mod_shift_v_pressed` before the `Mod+Shift+V` command runs.
+#[test]
+fn f4_and_mod_shift_v_in_same_frame_keeps_mod_shift_v_text_fallback() {
+    let mut h = alt_frame_app();
+    h.state_mut()
+        .session
+        .keymap_mut()
+        .insert(craft::keymap::CommandRef::new("edit.pasteFormat").key(), vec!["Mod+Shift+V".to_string(), "F4".to_string()]);
+    offer(&h, vec![ClipItem::Text("zzz".into())]);
+    let chord = Modifiers { shift: true, ..mod_held() };
+    batch_frame(&mut h, vec![key_event(Key::F4, true, Modifiers::NONE), key_event(Key::F4, false, Modifiers::NONE), key_event(Key::V, true, chord)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "zzz", "Mod+Shift+V still falls back to pasting text after F4 in the same batch");
+}
+
 /// A delayed browser paste followed immediately by typing in the same frame after Mod+Shift+V
 /// still suppresses the paired paste before typing runs.
 #[test]
@@ -1106,6 +1122,24 @@ fn a_refused_second_delete_surrounding_rolls_the_request_back() {
     assert_eq!(h.state().session.goal_x, Some(123.0), "the Up/Down goal column is restored");
 }
 
+#[test]
+fn a_refused_second_delete_surrounding_restores_scoped_find_state() {
+    let mut h = alt_frame_app();
+    run(&mut h, "document.setText", json!({"text": "ab"}));
+    h.state_mut().session.sel = wordcraft_engine::Selection { anchor: wordcraft_doc::Pos::body(0, 1), focus: wordcraft_doc::Pos::body(0, 2) };
+    run(&mut h, "developer.richText", json!({"tag": "locked"}));
+    run(&mut h, "developer.properties", json!({"control": "locked", "lockEdit": true}));
+    run(&mut h, "select.range", json!({"anchor": wordcraft_doc::Pos::body(0, 0), "focus": wordcraft_doc::Pos::body(0, 1)}));
+    run(&mut h, "edit.advancedFind", json!({"text": "a", "in": "selection"}));
+    assert_eq!(h.state_mut().session.find_results().len(), 1);
+    caret(&mut h, 1);
+    alt_frame(&mut h, vec![surround(1, 1)]);
+    assert_eq!(body(h.state()), "ab");
+    assert_eq!(h.state().session.find.results_selection, Some((wordcraft_doc::Pos::body(0, 0), wordcraft_doc::Pos::body(0, 1))));
+    assert!(h.state().session.find.results_revision.is_some());
+    assert_eq!(h.state_mut().session.find_results().len(), 1);
+}
+
 /// A successful body `DeleteSurrounding` followed in the same raw batch by a commit refused
 /// by the locked content at the caret must leave no trace but the deletion: the replacement's
 /// pending formatting is rolled back, the composition is interrupted, no undo step or
@@ -1637,4 +1671,57 @@ fn ctrl_v_with_text_beside_an_image_pastes_the_picture() {
     crate::test_harness::frame(&mut h);
     assert_eq!(pictures(h.state_mut()), 1, "the bitmap is pasted");
     assert!(!body(h.state()).contains(url), "the URL is not inserted as text");
+}
+
+/// #10977: `craft`'s input filter caps `Event::Paste` at `INPUT_TEXT_LIMIT` characters, while the
+/// live clipboard holds the full text and markup; Ctrl+V still pastes the full text and formatting.
+#[test]
+fn ctrl_v_above_input_text_limit_pastes_full_text_and_formatting() {
+    let len = craft::ui::runtime::egui::input::INPUT_TEXT_LIMIT + 10;
+    let full = "a".repeat(len);
+    let mut h = alt_frame_app();
+    offer(&h, vec![ClipItem::Html(format!("<p><b>{full}</b></p>").into()), ClipItem::Text(full.clone().into())]);
+    batch_frame(&mut h, vec![egui::Event::Paste(full.clone())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()).chars().count(), len);
+    let state = run(&mut h, "format.state", json!({}));
+    assert_eq!(state.get("bold").and_then(serde_json::Value::as_bool), Some(true), "{state}");
+}
+
+/// #10991: pasting inside an equation uses the paste event's text when present, ignoring a stale
+/// live clipboard (e.g., after an external tool restores the clipboard).
+#[test]
+fn equation_paste_uses_event_text_over_stale_clipboard() {
+    let mut h = app_harness(new_app());
+    run(&mut h, "insert.equation", json!({"linear": "a+"}));
+    offer(&h, vec![ClipItem::Html("<p><b>stale</b></p>".into()), ClipItem::Text("stale".into())]);
+    batch_frame(&mut h, vec![egui::Event::Paste("x".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(linear(&mut h), "a+x");
+}
+
+/// #11180: right after Ctrl+Enter the caret is at the start of the new page, so the first
+/// typed text goes there with no extra Enter. In the middle of a paragraph the text after the
+/// break stays after what is typed, not overwritten.
+#[test]
+fn typing_right_after_ctrl_enter_goes_on_the_new_page() {
+    let brk = wordcraft_doc::para::PAGE_BREAK;
+    for (at, expect) in [(None, format!("Short paragraph.\n{brk}\nPage two")), (Some(5), format!("Short\n{brk}\nPage two paragraph."))] {
+        let mut h = alt_frame_app();
+        run(&mut h, "text.insert", json!({"text": "Short paragraph."}));
+        if let Some(off) = at {
+            caret(&mut h, off);
+        }
+        let m = mod_held();
+        mods_frame(&mut h, m, vec![key_event(Key::Enter, true, m)]);
+        mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::Enter, false, Modifiers::NONE)]);
+        let focus = h.state().session.sel.focus.clone();
+        assert_eq!(focus, wordcraft_doc::Pos::body(2, 0), "{at:?}: the caret starts the paragraph after the break");
+        let caret = h.state_mut().session.layout().caret(&focus).map(|c| c.page);
+        assert_eq!(caret, Some(1), "{at:?}: the caret is drawn on the new page");
+        mods_frame(&mut h, Modifiers::NONE, vec![egui::Event::Text("Page two".into())]);
+        assert_eq!(body(h.state()), expect, "{at:?}");
+        let focus = h.state().session.sel.focus.clone();
+        assert_eq!(h.state_mut().session.layout().page_of(&focus), Some(1), "{at:?}");
+    }
 }

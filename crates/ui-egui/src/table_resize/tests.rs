@@ -354,6 +354,29 @@ fn the_left_edge_drags_the_table_in_and_has_a_ruler_marker() {
     assert!((cell(&mut h, 0, 0).x - a.x).abs() < 1.0, "the marker drags it back out");
 }
 
+/// The corner handle's resize arrow runs out from the corner it is at: the bottom-right one, or a
+/// right-to-left table's bottom-left one.
+#[test]
+fn the_handles_arrow_runs_out_from_its_corner() {
+    let mut h = table_window();
+    let handle = table_resize::HANDLE / 2.0 + 1.0;
+    let a = cell(&mut h, 1, 2);
+    let at = screen(&mut h, a.right() + handle, a.bottom() + handle);
+    h.event(egui::Event::PointerMoved(at));
+    steps(&mut h, 2);
+    let ltr = resize_cursor_now(&h);
+    assert!(ltr.is_some(), "an arrow over the handle");
+    h.state_mut().run("table.rtl", json!({"value": true})).unwrap();
+    steps(&mut h, 2);
+    // Now the last cell is drawn on the left.
+    let a = cell(&mut h, 1, 2);
+    let at = screen(&mut h, a.x - handle, a.bottom() + handle);
+    h.event(egui::Event::PointerMoved(at));
+    steps(&mut h, 2);
+    let rtl = resize_cursor_now(&h);
+    assert!(rtl.is_some() && rtl != ltr, "the other diagonal: {ltr:?}, {rtl:?}");
+}
+
 /// A cell selected with a click along its left edge: dragging its right border with the
 /// mouse moves it in that cell's row only (#962).
 #[test]

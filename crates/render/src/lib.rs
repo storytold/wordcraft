@@ -21,7 +21,7 @@ mod media;
 #[cfg(test)]
 use media::{CACHE_BYTES, MediaCache, OVERSIZED_GLYPHS_NOTED, cacheable, decode_pixmap_within, note_oversized_glyphs, shrink};
 pub use media::{decode_pixmap, decode_pixmap_fx, image_size, metafile_size};
-use media::{draw_page_picture, draw_vector, lock, pixmap_for, premul_pixmap, vector_for};
+use media::{draw_page_picture, draw_vector, lock, pixmap_for, placed_for, premul_pixmap, vector_for, vectors};
 
 mod color_glyph;
 pub mod icon_lib;
@@ -34,7 +34,9 @@ pub fn default_threads() -> u16 {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::available_parallelism().map(|n| (n.get().saturating_sub(1)).clamp(1, 8) as u16).unwrap_or(2)
+        // Read once: asking the OS on every render costs a few cgroup file reads.
+        static N: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+        *N.get_or_init(|| std::thread::available_parallelism().map(|n| (n.get().saturating_sub(1)).clamp(1, 8) as u16).unwrap_or(2))
     }
 }
 
@@ -385,8 +387,10 @@ fn raster_page(doc: &Document, page: &Page, size: (u16, u16), view: Affine, opts
     if let Some(wm) = &doc.settings.watermark {
         draw_watermark(&mut ctx, view, page, wm, opts);
     }
+    let layers = page_layers(doc, page, &opts.display);
+    let _decoded = media::prefetch(doc, &layers, view, &visible);
     // A dimmed layer is drawn whole, then faded once, so its overlaps don't darken.
-    for (alpha, items) in page_layers(doc, page, &opts.display) {
+    for (alpha, items) in layers {
         let faded = alpha < 1.0 && !items.is_empty();
         if faded {
             ctx.push_opacity_layer(alpha);
@@ -1077,11 +1081,13 @@ fn draw_image(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     if !r.overlaps(*fr.visible) {
         return;
     }
-    if let Some(v) = vector_for(doc, media) {
-        draw_vector(ctx, &v, &r, crop, *alpha, view);
+    let vector_cache = vectors();
+    if let Some(v) = vector_for(vector_cache, doc, media) {
+        let items = placed_for(vector_cache, doc, media, &v, &r, crop);
+        draw_vector(ctx, &v, &r, &items, *alpha, view);
         return;
     }
-    let pm = match pixmap_for(doc, media, *fx) {
+    let pm = match pixmap_for(doc, media, *fx, media::picture_need(&r, *crop, view)) {
         Ok(pm) => pm,
         Err(refusal) => {
             ctx.set_transform(view);
@@ -1094,7 +1100,8 @@ fn draw_image(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
             return;
         }
     };
-    let (pw, ph) = (pm.width().max(1) as f64, pm.height().max(1) as f64);
+    // Samples of the picture's own extent: a partial last sample covers less than a full one.
+    let (pw, ph) = pm.extent();
     let [cl, ct, vis_w, vis_h] = wordcraft_layout::crop_window(*crop);
     let sx = r.width() / (pw * vis_w);
     let sy = r.height() / (ph * vis_h);
@@ -1106,7 +1113,7 @@ fn draw_image(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
         ctx.push_opacity_layer(alpha);
     }
     ctx.set_paint(vello_cpu::Image {
-        image: vello_cpu::ImageSource::Pixmap(pm),
+        image: vello_cpu::ImageSource::Pixmap(Arc::clone(&pm.pixmap)),
         sampler: peniko::ImageSampler::default().with_quality(peniko::ImageQuality::Medium),
     });
     ctx.set_paint_transform(Affine::translate((r.x0 - cl * pw * sx, r.y0 - ct * ph * sy)) * Affine::scale_non_uniform(sx, sy));
