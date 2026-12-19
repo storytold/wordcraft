@@ -221,6 +221,7 @@ pub struct StashedResults {
 pub(super) struct Undo {
     pub(super) label: String,
     pub(super) doc: Document,
+    pub(super) new_header_parts: Vec<u32>,
     pub(super) sel: Selection,
     /// Formatting waiting at the caret (Bold with nothing selected), so Undo takes it back too.
     pub(super) pending: Option<CharProps>,

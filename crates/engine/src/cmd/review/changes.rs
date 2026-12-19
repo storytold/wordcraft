@@ -49,6 +49,27 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
     Ok(())
 }
 
+enum ParaScope {
+    Selection,
+    Bulk { next_break: Option<usize>, originally_at_body_end: bool },
+}
+
+/// The next surviving break is known in the bulk reverse walk. Absorb into it before joining
+/// paragraphs so the next paragraph can carry the inherited slots into the join.
+fn drop_bulk_section_break(s: &mut Session, path: &wordcraft_doc::Path, next_break: Option<usize>) -> Result<(), CmdError> {
+    let para = s.doc.para_mut(StoryRef::Body, path)?;
+    let Some(before) = para.section.take() else { return Ok(()) };
+    para.touch();
+    if let Some(idx) = next_break
+        && let Some(following) = s.doc.para_mut(StoryRef::Body, &path.with_last(idx))?.section.as_deref_mut()
+    {
+        following.absorb(&before);
+    } else {
+        s.doc.last_section.absorb(&before);
+    }
+    Ok(())
+}
+
 /// Accept or reject a revision range in one paragraph; `mark` includes its paragraph mark (and
 /// the section break on it), `props` the paragraph's own formatting change. If the next
 /// paragraph moves into this path, return how many bytes of this paragraph precede it.
@@ -59,6 +80,7 @@ fn resolve_para(
     (from, to): (usize, usize),
     (mark, props): (bool, bool),
     resolution: Resolution<'_>,
+    scope: ParaScope,
 ) -> Result<Option<usize>, CmdError> {
     let accept = resolution.accepts();
     let para = s.doc.para_mut(story, path)?;
@@ -86,12 +108,17 @@ fn resolve_para(
     // carries a section break goes whole too: its section joins the following one, as when the
     // break is deleted (#5667). Joining instead gave the next paragraph its properties.
     if resolution.removes(ins.is_some(), del) {
-        let sectioned = story == StoryRef::Body
-            && path.0.len() == 1
-            && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some())
-            && crate::cmd::has_next_para(s, story, path);
-        if sectioned {
-            s.doc.remove_section_break(path.last());
+        if story == StoryRef::Body && path.0.len() == 1 && para.section.is_some() {
+            let empty = para.is_empty();
+            match scope {
+                // Keep a break that ended the input body, as Compare does. A break whose
+                // follower was removed during this walk can still join its following section.
+                ParaScope::Bulk { next_break, originally_at_body_end: false } => drop_bulk_section_break(s, path, next_break)?,
+                ParaScope::Selection if empty && crate::cmd::has_next_para(s, story, path) => {
+                    s.doc.remove_section_break(path.last());
+                }
+                ParaScope::Bulk { .. } | ParaScope::Selection => {}
+            }
         }
         if crate::cmd::remove_empty_para(s, story, path)? {
             return Ok(Some(0));
@@ -107,21 +134,30 @@ fn resolve_para(
     Ok(None)
 }
 
-/// Remove the whole paragraph at `path` when a whole-paragraph revision on its mark resolved to
-/// removal and it is the last paragraph in its container and carries no section break: it goes
-/// away, as long as the container keeps another paragraph (a story or cell must never end up
-/// with none). `false`, changing nothing, otherwise.
-fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<bool, CmdError> {
-    let Some(p) = s.doc.para(story, path) else { return Ok(false) };
-    if !p.is_empty() || p.section.is_some() {
+/// Handle an empty trailing paragraph whose mark resolved to removal in the bulk walk. Keep a
+/// paragraph after a table (resetting its formatting) or after a surviving section break.
+/// Return whether the paragraph was removed, so the selection can be remapped.
+fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, resolution: Resolution<'_>) -> Result<bool, CmdError> {
+    if !s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none()) {
         return Ok(false);
     }
-    let Some(container) = s.doc.container(story, path) else { return Ok(false) };
-    if container.iter().filter(|b| b.as_para().is_some()).count() <= 1 {
-        return Ok(false);
+    let previous = path.last().checked_sub(1).and_then(|idx| s.doc.block(story, &path.with_last(idx)));
+    match previous {
+        Some(wordcraft_doc::Block::Table(_)) => {
+            *s.doc.para_mut(story, path)? = Paragraph::new();
+        }
+        Some(wordcraft_doc::Block::Para(p)) => {
+            // The preceding mark is still pending. The reverse walk reaches it next; the final
+            // section can lose this paragraph only if that break will also go away.
+            if story == StoryRef::Body && path.0.len() == 1 && p.section.is_some() && !resolution.removes(p.mark.ins.is_some(), p.mark.del) {
+                return Ok(false);
+            }
+            s.doc.remove_block(story, path)?;
+            return Ok(true);
+        }
+        None => {}
     }
-    s.doc.remove_block(story, path)?;
-    Ok(true)
+    Ok(false)
 }
 
 /// Accept or reject the changes of the table cell `path` is in: the table's, its row's and the
@@ -403,8 +439,11 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, resolution));
     s.sel.anchor.off = offsets[0];
     s.sel.focus.off = offsets[1];
+    let hf_before = s.doc.header_footer_refs();
+    let original_body_end = s.doc.body.len().checked_sub(1);
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
     for st in stories {
+        let mut next_break = None;
         for path in s.doc.para_paths(st).into_iter().rev() {
             // A whole-paragraph mark that resolves to removal at the end of its container takes
             // the paragraph with it (there is no follower for `resolve_para` to join). A paragraph
@@ -412,8 +451,11 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             let is_last = s.doc.block(st, &path.with_last(path.last().saturating_add(1))).is_none();
             let trailing = is_last && s.doc.para(st, &path).is_some_and(|p| resolution.removes(p.mark.ins.is_some(), p.mark.del));
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
-            let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), resolution)?;
-            if trailing && remove_trailing_para(s, st, &path)? {
+            let top_level = st == StoryRef::Body && path.0.len() == 1;
+            let originally_at_body_end = top_level && original_body_end == Some(path.last());
+            let scope = ParaScope::Bulk { next_break, originally_at_body_end };
+            let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), resolution, scope)?;
+            if trailing && remove_trailing_para(s, st, &path, resolution)? {
                 // Selection ends in the removed paragraph go to the end of the one before it;
                 // keep that offset through any later remapping when earlier edits resolve.
                 for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(&mut offsets) {
@@ -424,7 +466,14 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
                 }
             }
             if let Some(prefix_len) = prefix_len {
+                // One block disappeared from this container; later section ends shift left.
+                if top_level {
+                    next_break = next_break.map(|idx| idx - 1);
+                }
                 remap_after_middle_paragraph(s, st, &path, prefix_len, &mut offsets);
+            }
+            if top_level && s.doc.para(st, &path).is_some_and(|p| p.section.is_some()) {
+                next_break = Some(path.last());
             }
         }
     }
@@ -445,6 +494,13 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
         for blocks in [&mut sep.separator, &mut sep.continuation_separator, &mut sep.continuation_notice].into_iter().flatten() {
             resolve_loose_blocks(blocks, resolution)?;
         }
+    }
+    // Reclaim newly unreferenced headers and footers before collecting revision IDs, so discarded
+    // parts cannot keep revisions alive.
+    let session_blocks = s.building_blocks.values().flat_map(|fragment| &fragment.blocks);
+    if s.doc.reclaim_header_footer_parts(&hf_before, session_blocks) > 0 {
+        // A freed ID can be reused for a permanent part. Undo restores the original draft list.
+        s.new_header_parts.retain(|id| s.doc.parts.contains_key(id));
     }
     // Keep revision entries still referenced by surviving stories or metadata (e.g., Ruby or
     // content-control run properties) and compact/remap the table; clear it directly when none
@@ -1134,7 +1190,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         // A paragraph's mark is in the selection when the selection goes on past it.
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
         let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
-        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), resolution)?;
+        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), resolution, ParaScope::Selection)?;
         if ranged {
             resolve_cell(s, a.story, &path, accept)?;
         }

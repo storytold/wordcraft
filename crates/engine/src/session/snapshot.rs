@@ -58,7 +58,7 @@ impl Session {
     /// Covered: `doc`, `sel`, `pending` with `pending_at`, the undo stack (its length, and its oldest steps when it is near
     /// the limit), `redo`, the open typing group, the pending `join_next_undo`,
     /// `join_next_equation_edit` and body replacement promises, whether the typing group has a
-    /// step of its own, and `dirty`. `rev`,
+    /// step of its own, `new_header_parts`, and `dirty`. `rev`,
     /// `cache` and `layout` are derived (`restore` bumps `rev`). The other fields are not
     /// covered: a caller that lets the command change them (the view, the find state, the
     /// clipboard, macros, the file path…) saves and puts them back itself.
@@ -108,8 +108,7 @@ impl Session {
             painter: _,
             copied_format: _,
             status: _,
-            // Headers just created to edit: closing checks they still exist and are empty.
-            new_header_parts: _,
+            new_header_parts,
             hf_return: _,
             hf_section: _,
             // Which navigated style change Accept/Reject acts on: it checks the selection itself.
@@ -202,6 +201,7 @@ impl Session {
         let tail = history.last().cloned();
         EditSnapshot {
             doc: doc.clone(),
+            new_header_parts: new_header_parts.clone(),
             sel: sel.clone(),
             pending: pending.clone(),
             pending_at: pending_at.clone(),
@@ -227,6 +227,7 @@ impl Session {
     pub fn restore(&mut self, snap: EditSnapshot) {
         let EditSnapshot {
             doc,
+            new_header_parts,
             sel,
             pending,
             pending_at,
@@ -252,6 +253,7 @@ impl Session {
         self.undo_evicted = evicted;
         self.autocap = None;
         self.doc = doc;
+        self.new_header_parts = new_header_parts;
         self.sel = sel;
         self.pending = pending;
         self.pending_at = pending_at;

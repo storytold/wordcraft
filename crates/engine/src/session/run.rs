@@ -172,6 +172,7 @@ impl Session {
                 self.typing_open,
                 self.undo_evicted,
                 self.column.clone(),
+                self.new_header_parts.clone(),
             ))
         } else {
             None
@@ -339,8 +340,9 @@ impl Session {
                     self.bib_style = bib_style;
                     self.merge.preview = merge_preview;
                 }
-                if let Some((d, s, h, r, t, ev, c)) = before_doc {
+                if let Some((d, s, h, r, t, ev, c, drafts)) = before_doc {
                     self.doc = d;
+                    self.new_header_parts = drafts;
                     self.sel = s;
                     self.hf_return = hf_return_before;
                     self.history = h;
@@ -470,10 +472,11 @@ impl Session {
             // it, and `document_id` catches any other that does (through
             // `set_document`, which starts a new history the old one must not overwrite).
             let unchanged = |s: &Session| match (before_doc, pending_before) {
-                (Some((doc, sel, _, _, _, _, column)), Some(pending)) => {
+                (Some((doc, sel, _, _, _, _, column, drafts)), Some(pending)) => {
                     !replaces_document
                         && s.document_id == document_id_before
                         && s.unchanged(doc, sel, column, pending)
+                        && s.new_header_parts == *drafts
                         && s.math.as_ref().is_none_or(|m| m.bold == math_bold_before)
                 }
                 _ => false,
@@ -498,7 +501,7 @@ impl Session {
                 // they were, so the redo stack survives and no step is evicted. The
                 // group it belonged to is left without a step of its own, so the next
                 // command in it starts one.
-                if let Some((_, _, history, redo, typing_open, evicted, _)) = before_doc {
+                if let Some((_, _, history, redo, typing_open, evicted, ..)) = before_doc {
                     self.history = history.clone();
                     self.redo = redo.clone();
                     self.typing_open = *typing_open;
@@ -645,8 +648,9 @@ impl Session {
                     for d in opened {
                         let _ = self.close_document(d);
                     }
-                    if let Some((d, s, h, r, t, ev, c)) = before_doc {
+                    if let Some((d, s, h, r, t, ev, c, drafts)) = before_doc {
                         self.doc = d;
+                        self.new_header_parts = drafts;
                         self.sel = s;
                         self.history = h;
                         self.redo = r;

@@ -2515,3 +2515,497 @@ fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
     inline.run("review.newComment", &json!({})).unwrap();
     assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
 }
+
+#[test]
+fn rejecting_trailing_empty_para_after_table_resets_formatting() {
+    use std::sync::Arc;
+    use wordcraft_doc::table::Table;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Revision, RevisionKind};
+
+    let mut d = Document::new();
+    d.revisions.push(Revision::new(RevisionKind::Insert, "Ada", ""));
+    let mut trailing = Paragraph::new();
+    trailing.props.space_before = Some(48.0);
+    trailing.mark = CharProps { bold: Some(true), ins: Some(0), ..Default::default() };
+    d.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Body", CharProps::default()))),
+        Arc::new(Block::Table(Table::new(1, 1, 144.0))),
+        Arc::new(Block::Para(trailing)),
+    ];
+
+    let mut s = Session::new(d);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.body.len(), 3, "the table still has its required trailing paragraph");
+    let trailing = s.doc.body[2].as_para().unwrap();
+    assert!(trailing.is_empty());
+    assert_eq!(trailing.props.space_before, None);
+    assert_eq!(trailing.mark.bold, None);
+    assert!(trailing.mark.ins.is_none());
+}
+
+#[test]
+fn reject_all_keeps_the_final_sections_only_paragraph_if_its_break_survives() {
+    use std::sync::Arc;
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Revision, RevisionKind};
+
+    let mut d = Document::new();
+    d.revisions.push(Revision::new(RevisionKind::Insert, "Ada", ""));
+    let mut brk = Paragraph::with_text("Sec 1", CharProps::default());
+    brk.section = Some(Box::new(SectionProps::default()));
+    let mut trailing = Paragraph::new();
+    trailing.mark.ins = Some(0);
+    d.body = vec![Arc::new(Block::Para(brk)), Arc::new(Block::Para(trailing))];
+
+    let mut s = Session::new(d);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let sections = s.doc.sections();
+    assert!(sections[0].0 < sections[1].0, "the surviving final section keeps its sole paragraph");
+    assert!(s.doc.body[sections[1].0].as_para().unwrap().mark.ins.is_none());
+}
+
+#[test]
+fn resolve_all_section_breaks_before_tables_has_linear_section_lookup() {
+    use std::sync::Arc;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    use wordcraft_doc::table::Table;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind, work};
+
+    let mut d = Document::new();
+    d.body.clear();
+    d.revisions.push(Revision::new(RevisionKind::Delete, "Ada", ""));
+    let mut part = |kind| d.add_part(kind, vec![Arc::new(Block::Para(Paragraph::new()))]);
+    let (explicit, near, far) = (part(PartKind::Header), part(PartKind::Header), part(PartKind::Header));
+    let footer = part(PartKind::Footer);
+    let table = Arc::new(Block::Table(Table::new(1, 1, 144.0)));
+    let paragraph = |text, section: Option<SectionProps>, deleted| {
+        let mut p = Paragraph::with_text(text, CharProps::default());
+        p.section = section.map(Box::new);
+        p.mark.del = deleted;
+        Arc::new(Block::Para(p))
+    };
+    let survivor = SectionProps { headers: HeaderSet { default: Some(explicit), ..Default::default() }, ..Default::default() };
+    let farther = SectionProps {
+        headers: HeaderSet { default: Some(far), first: Some(far), even: Some(far) },
+        footers: HeaderSet { even: Some(footer), ..Default::default() },
+        ..Default::default()
+    };
+    let nearer = SectionProps { headers: HeaderSet { default: Some(near), first: Some(near), even: None }, ..Default::default() };
+    let groups = 512;
+    for i in 0..groups {
+        d.body.extend([
+            paragraph("Far", Some(farther.clone()), Some(0)),
+            table.clone(),
+            paragraph("Near", Some(nearer.clone()), Some(0)),
+            table.clone(),
+            // This join shifts the next section end without carrying a section break itself.
+            paragraph("Join ", None, Some(0)),
+            paragraph("here", None, None),
+            // This join carries the surviving break into the preceding block. In the final
+            // group the receiving section's properties are instead on the document itself.
+            paragraph("Join break ", Some(nearer.clone()), Some(0)),
+            paragraph("here", (i + 1 < groups).then(|| survivor.clone()), None),
+        ]);
+    }
+    d.last_section = survivor;
+
+    let mut s = Session::new(d);
+    let blocks = s.doc.body.len() as u64;
+    let steps = work::count(|| {
+        s.run("review.acceptAll", &json!({})).unwrap();
+    });
+    assert!(steps < 64 * blocks, "bulk resolution visited {steps} steps for {blocks} blocks");
+    let sections = s.doc.sections();
+    assert_eq!(sections.len(), groups);
+    for (end, section) in sections {
+        assert_eq!(section.headers, HeaderSet { default: Some(explicit), first: Some(near), even: Some(far) });
+        assert_eq!(section.footers.even, Some(footer));
+        assert_eq!(s.doc.body[end].as_para().unwrap().plain_text(), "Join break here");
+    }
+}
+
+/// An ordinary tracked header edit NOT produced by Compare (native tracked change in a header,
+/// both when its author/date matches a tracked section break and when it carries its own
+/// independent author/date) must keep its header part and section slot intact on both Reject All
+/// (rejecting only its text) and Accept All (accepting its text), with no automatic slot removal
+/// or part stripping.
+#[test]
+fn ordinary_tracked_header_edit_preserves_slot_on_reject_and_accept_all() {
+    use std::sync::Arc;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind};
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("wc-review-6276-ordinary-tracked-hdr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+
+    // Case A: native tracked header insertion sharing author/date with a tracked section break
+    // deletion in the body (the exact false-positive case where author/date matching must NOT
+    // strip the header slot on Reject All).
+    let mut same_rev_doc = Document::new();
+    same_rev_doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-12-01T10:00:00Z"));
+    same_rev_doc.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-12-01T10:00:00Z"));
+    let h_base = same_rev_doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("Base Header", CharProps::default())))]);
+    let ins_props = CharProps { ins: Some(1), ..Default::default() };
+    let mut tracked_hdr_p = Paragraph::with_text("Draft Header Note", ins_props.clone());
+    tracked_hdr_p.mark = ins_props;
+    let h_edited = same_rev_doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(tracked_hdr_p))]);
+
+    let mut brk = Paragraph::new();
+    brk.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_base), ..Default::default() }, ..SectionProps::default() }));
+    brk.mark.del = Some(0);
+    same_rev_doc.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Section 1", CharProps::default()))),
+        Arc::new(Block::Para(brk)),
+        Arc::new(Block::Para(Paragraph::with_text("Section 2", CharProps::default()))),
+    ];
+    same_rev_doc.last_section.headers.default = Some(h_edited);
+
+    let same_path = dir.join("same-author-date.docx");
+    crate::io::save_path(&same_path, &same_rev_doc).unwrap();
+    let same_reopened = crate::io::open_path(&same_path).unwrap();
+
+    for (label, input) in [("same-author-mem", same_rev_doc.clone()), ("same-author-rt", same_reopened.clone())] {
+        let mut rej = Session::new(input.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(rej.doc.sections().len(), 2, "{label}/reject: both sections survive");
+        let s0_id = rej.doc.sections()[0].1.headers.default.expect("section 0 keeps base header");
+        let s1_id = rej.doc.last_section.headers.default.expect("Reject All must preserve section 1 header slot");
+        assert_ne!(s0_id, s1_id, "{label}/reject: section 1 must not fall back to inheriting section 0");
+        let s1_part = rej.doc.parts.get(&s1_id).expect("section 1 header part survives in doc.parts");
+        let s1_para = s1_part.blocks[0].as_para().unwrap();
+        assert_eq!(s1_para.plain_text(), "", "{label}/reject: tracked insertion text is rejected");
+        assert!(s1_para.mark.ins.is_none() && s1_para.mark.del.is_none(), "{label}/reject: mark revisions cleared");
+
+        let mut acc = Session::new(input);
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(acc.doc.sections().len(), 1, "{label}/accept: deleted break resolves");
+        let acc_id = acc.doc.last_section.headers.default.expect("Accept All preserves header slot");
+        let acc_part = acc.doc.parts.get(&acc_id).expect("header part survives in doc.parts");
+        let acc_para = acc_part.blocks[0].as_para().unwrap();
+        assert_eq!(acc_para.plain_text(), "Draft Header Note", "{label}/accept: tracked insertion text is accepted");
+        assert!(acc_para.mark.ins.is_none() && acc_para.mark.del.is_none(), "{label}/accept: mark revisions cleared");
+    }
+
+    // Case B: independent native tracked header edit (its own author/date, no section break
+    // changes at all) — partial insertion plus wholly-inserted footer.
+    let mut indep_doc = Document::new();
+    indep_doc.revisions.push(Revision::new(RevisionKind::Insert, "Bob", "2026-12-02T14:30:00Z"));
+    let bob_ins = CharProps { ins: Some(0), ..Default::default() };
+    let mut hdr_p = Paragraph::with_text("Company Header ", CharProps::default());
+    let _ = hdr_p.insert_text(hdr_p.len(), "Confidential", &bob_ins);
+    let h_indep = indep_doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(hdr_p))]);
+    let mut ftr_p = Paragraph::with_text("Draft Footer", bob_ins.clone());
+    ftr_p.mark = bob_ins;
+    let f_indep = indep_doc.add_part(PartKind::Footer, vec![Arc::new(Block::Para(ftr_p))]);
+    indep_doc.body = vec![Arc::new(Block::Para(Paragraph::with_text("Document body", CharProps::default())))];
+    indep_doc.last_section.headers.default = Some(h_indep);
+    indep_doc.last_section.footers.default = Some(f_indep);
+
+    let indep_path = dir.join("independent-tracked-hf.docx");
+    crate::io::save_path(&indep_path, &indep_doc).unwrap();
+    let indep_reopened = crate::io::open_path(&indep_path).unwrap();
+
+    for (label, input) in [("indep-mem", indep_doc), ("indep-rt", indep_reopened)] {
+        let mut rej = Session::new(input.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        let h_id = rej.doc.last_section.headers.default.expect("Reject All preserves header slot");
+        let f_id = rej.doc.last_section.footers.default.expect("Reject All preserves footer slot");
+        let h_para = rej.doc.parts.get(&h_id).expect("header part exists").blocks[0].as_para().unwrap();
+        let f_para = rej.doc.parts.get(&f_id).expect("footer part exists").blocks[0].as_para().unwrap();
+        assert_eq!(h_para.plain_text(), "Company Header ", "{label}/reject: inserted span rejected");
+        assert_eq!(f_para.plain_text(), "", "{label}/reject: wholly-inserted footer text rejected while slot survives");
+        assert!(f_para.mark.ins.is_none());
+
+        let mut acc = Session::new(input);
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        let h_id = acc.doc.last_section.headers.default.expect("Accept All preserves header slot");
+        let f_id = acc.doc.last_section.footers.default.expect("Accept All preserves footer slot");
+        let h_para = acc.doc.parts.get(&h_id).expect("header part exists").blocks[0].as_para().unwrap();
+        let f_para = acc.doc.parts.get(&f_id).expect("footer part exists").blocks[0].as_para().unwrap();
+        assert_eq!(h_para.plain_text(), "Company Header Confidential", "{label}/accept: inserted span accepted");
+        assert_eq!(f_para.plain_text(), "Draft Footer", "{label}/accept: wholly-inserted footer accepted");
+        assert!(f_para.mark.ins.is_none());
+    }
+}
+
+#[test]
+fn bulk_review_keeps_a_section_break_at_the_original_body_end() {
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::{CharProps, Paragraph, Path, Revision, RevisionKind, StoryRef};
+
+    for (command, kind, props) in [
+        ("review.acceptAll", RevisionKind::Delete, CharProps { del: Some(0), ..Default::default() }),
+        ("review.rejectAll", RevisionKind::Insert, CharProps { ins: Some(0), ..Default::default() }),
+    ] {
+        let mut doc = Document::from_text("Keep\nGone");
+        doc.revisions.push(Revision::new(kind, "Ada", ""));
+        let path = Path::top(1);
+        let para = doc.para_mut(StoryRef::Body, &path).unwrap();
+        *para = Paragraph::with_text("Gone", props);
+        para.section = Some(Box::new(SectionProps::default()));
+
+        let mut s = Session::new(doc);
+        s.run(command, &json!({})).unwrap();
+        let para = s.doc.para(StoryRef::Body, &path).expect("the section carrier remains");
+        assert!(para.section.is_some() && para.is_empty());
+        assert!(para.mark.ins.is_none() && para.mark.del.is_none());
+    }
+}
+
+/// The final break and the final section's text are deleted; the final section has its own header.
+fn deleted_final_break_doc() -> (Document, [u32; 4], u32) {
+    use std::sync::Arc;
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind};
+
+    let mut d = Document::new();
+    d.revisions.push(Revision::new(RevisionKind::Delete, "Ann", "2026-12-01T10:00:00Z"));
+    let mut part = |kind, text| d.add_part(kind, vec![Arc::new(Block::Para(Paragraph::with_text(text, CharProps::default())))]);
+    let h0 = part(PartKind::Header, "H0");
+    let f0 = part(PartKind::Footer, "F0");
+    let h1 = part(PartKind::Header, "H1");
+    let h2 = part(PartKind::Header, "H2");
+    let stray = part(PartKind::Header, "Stray");
+    let del = CharProps { del: Some(0), ..Default::default() };
+    let mut first = Paragraph::with_text("one", CharProps::default());
+    let mut first_section = SectionProps::default();
+    first_section.headers.default = Some(h0);
+    first_section.footers.default = Some(f0);
+    first.section = Some(Box::new(first_section));
+    let mut brk = Paragraph::with_text("two", del.clone());
+    let mut middle_section = SectionProps::default();
+    middle_section.headers.default = Some(h1);
+    brk.section = Some(Box::new(middle_section));
+    d.body = vec![Arc::new(Block::Para(first)), Arc::new(Block::Para(brk)), Arc::new(Block::Para(Paragraph::with_text("three", del)))];
+    d.last_section.headers.default = Some(h2);
+    (d, [h0, f0, h1, h2], stray)
+}
+
+#[test]
+fn single_change_on_deleted_final_break_joins_only_with_a_follower() {
+    use wordcraft_doc::Pos;
+
+    let (doc, [_, _, middle, last], _) = deleted_final_break_doc();
+    for (command, accept) in [("review.accept", true), ("review.reject", false)] {
+        let mut s = Session::new(doc.clone());
+        let break_pos = Pos::body(1, "two".len());
+        s.sel = crate::Selection { anchor: break_pos.clone(), focus: Pos::body(2, 0) };
+        s.run(command, &json!({})).unwrap();
+        let para = s.doc.para_at(&break_pos).unwrap();
+        assert_eq!(para.plain_text(), if accept { "twothree" } else { "two" });
+        assert_eq!(para.section.as_ref().and_then(|section| section.headers.default), (!accept).then_some(middle));
+        assert_eq!(s.doc.last_section.headers.default, Some(last));
+        assert!(s.doc.parts.contains_key(&middle), "a single change does not reclaim parts");
+
+        // Also select just the mark after the follower is gone, as in the bulk walk. With no
+        // tracked run at the caret, the caret targets the mark itself.
+        let mut s = Session::new(doc.clone());
+        s.doc.body.pop();
+        s.doc.para_mut(wordcraft_doc::StoryRef::Body, &break_pos.path).unwrap().format(0, break_pos.off, &|c| c.del = None).unwrap();
+        s.sel = crate::Selection::caret(break_pos.clone());
+        s.run(command, &json!({})).unwrap();
+        let para = s.doc.para_at(&break_pos).unwrap();
+        assert!(para.mark.del.is_none());
+        assert_eq!(para.section.as_ref().and_then(|section| section.headers.default), Some(middle));
+        assert_eq!(s.sel.focus, break_pos);
+    }
+}
+
+/// Accept/Reject All drops a header or footer part only when the section break holding its last
+/// reference goes with the resolution: afterwards the document's headers and footers are exactly
+/// the ones the resolved sections refer to (plus a part nothing referred to before, which stays),
+/// in memory. Shared parts, parts a following section inherits, and every live slot stay, and
+/// Undo brings the dropped parts back.
+#[test]
+fn resolve_all_reclaims_only_header_footer_parts_whose_last_section_went() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind};
+
+    let header = |d: &mut Document, kind: PartKind, text: &str| {
+        d.add_part(kind, vec![Arc::new(Block::Para(Paragraph::with_text(text, CharProps::default())))])
+    };
+    let sect = |headers: HeaderSet, footers: HeaderSet| Some(Box::new(SectionProps { headers, footers, ..SectionProps::default() }));
+    let hf_parts = |d: &Document| -> BTreeSet<u32> {
+        d.parts.iter().filter(|(_, p)| matches!(p.kind, PartKind::Header | PartKind::Footer)).map(|(id, _)| *id).collect()
+    };
+    let refs = |d: &Document| -> BTreeSet<u32> { d.header_footer_refs().into_iter().collect() };
+
+    // (label, document, part nothing refers to, parts referred to after Accept All, after Reject All)
+    let mut cases: Vec<(&str, Document, u32, BTreeSet<u32>, BTreeSet<u32>)> = Vec::new();
+
+    // Position: a deleted break between two sections with their own headers and footers and a
+    // shared first-page header.
+    {
+        let mut d = Document::new();
+        d.revisions.push(Revision::new(RevisionKind::Delete, "Ann", "2026-12-01T10:00:00Z"));
+        let (h0, f0, h1, f1) = (
+            header(&mut d, PartKind::Header, "H0"),
+            header(&mut d, PartKind::Footer, "F0"),
+            header(&mut d, PartKind::Header, "H1"),
+            header(&mut d, PartKind::Footer, "F1"),
+        );
+        let shared = header(&mut d, PartKind::Header, "Shared");
+        let stray = header(&mut d, PartKind::Header, "Stray");
+        let mut brk = Paragraph::with_text("one", CharProps::default());
+        brk.section = sect(HeaderSet { default: Some(h0), first: Some(shared), even: None }, HeaderSet { default: Some(f0), ..Default::default() });
+        brk.mark.del = Some(0);
+        d.body = vec![Arc::new(Block::Para(brk)), Arc::new(Block::Para(Paragraph::with_text("two", CharProps::default())))];
+        d.last_section.headers = HeaderSet { default: Some(h1), first: Some(shared), even: None };
+        d.last_section.footers.default = Some(f1);
+        cases.push(("position", d, stray, [h1, f1, shared].into(), [h0, f0, h1, f1, shared].into()));
+    }
+    // Position, inserted: an inserted break whose section owns its header; the following section
+    // links its footer to it, so that footer is inherited and stays.
+    {
+        let mut d = Document::new();
+        d.revisions.push(Revision::new(RevisionKind::Insert, "Ann", "2026-12-01T10:00:00Z"));
+        let (h0, f0, h1) = (header(&mut d, PartKind::Header, "H0"), header(&mut d, PartKind::Footer, "F0"), header(&mut d, PartKind::Header, "H1"));
+        let stray = header(&mut d, PartKind::Footer, "Stray");
+        let mut brk = Paragraph::with_text("one", CharProps::default());
+        brk.section = sect(HeaderSet { default: Some(h0), ..Default::default() }, HeaderSet { default: Some(f0), ..Default::default() });
+        brk.mark.ins = Some(0);
+        d.body = vec![Arc::new(Block::Para(brk)), Arc::new(Block::Para(Paragraph::with_text("two", CharProps::default())))];
+        d.last_section.headers.default = Some(h1);
+        cases.push(("position-inserted", d, stray, [h0, f0, h1].into(), [h1, f0].into()));
+    }
+    // Delete final: the last section break and the final section's text are deleted; the final
+    // section keeps its own header, the deleted section's goes.
+    {
+        let (d, [h0, f0, h1, h2], stray) = deleted_final_break_doc();
+        cases.push(("deletefinal", d, stray, [h0, f0, h2].into(), [h0, f0, h1, h2].into()));
+    }
+
+    for (label, doc, stray, accepted, rejected) in cases {
+        let before = hf_parts(&doc);
+        for (accept, want) in [(true, accepted.clone()), (false, rejected)] {
+            let what = if accept { "accept" } else { "reject" };
+            let mut s = Session::new(doc.clone());
+            s.run(if accept { "review.acceptAll" } else { "review.rejectAll" }, &json!({})).unwrap();
+            assert_eq!(refs(&s.doc), want, "{label}/{what}: the sections refer to the endpoint's parts");
+            let mut kept = want.clone();
+            kept.insert(stray);
+            assert_eq!(hf_parts(&s.doc), kept, "{label}/{what}: only parts whose last reference went are dropped");
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(hf_parts(&s.doc), before, "{label}/{what}: undo brings the parts back");
+        }
+    }
+}
+
+#[test]
+fn resolve_all_keeps_a_header_referenced_by_a_document_quick_part() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, Paragraph, PartKind, Pos};
+
+    let (mut doc, [_, surviving_footer, saved_header, _], _) = deleted_final_break_doc();
+    doc.last_section.footers.default = Some(surviving_footer);
+    let mut s = Session::new(doc);
+    s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(2, "three".len()) };
+    s.run("insert.quickParts", &json!({"save": "Saved section", "in": "document"})).unwrap();
+
+    // Add a footer to the same section after saving, so only the body refers to it.
+    let body_only_footer = s.doc.add_part(PartKind::Footer, vec![Arc::new(Block::Para(Paragraph::with_text("Body only", Default::default())))]);
+    let break_pos = Pos::body(1, 0);
+    let section = s.doc.para_mut(break_pos.story, &break_pos.path).unwrap().section.as_mut().unwrap();
+    section.footers.default = Some(body_only_footer);
+
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(!s.doc.sections().iter().any(|(_, section)| section.headers.default == Some(saved_header)));
+    assert!(!s.doc.parts.contains_key(&body_only_footer), "the footer referenced only by the removed section is reclaimed");
+    assert!(s.doc.parts.contains_key(&saved_header), "the document Quick Part still references the header");
+
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    s.run("insert.quickParts", &json!({"insert": "Saved section"})).unwrap();
+    let (_, section) =
+        s.doc.sections().into_iter().find(|(_, section)| section.headers.default == Some(saved_header)).expect("the reinserted section");
+    let header = &s.doc.parts[&section.headers.default.unwrap()];
+    assert_eq!(header.blocks[0].as_para().unwrap().plain_text(), "H1");
+}
+
+#[test]
+fn accept_all_keeps_a_header_referenced_by_a_session_quick_part() {
+    use wordcraft_doc::{Pos, StoryRef};
+
+    let (doc, [_, _, saved_header, _], _) = deleted_final_break_doc();
+    let mut s = Session::new(doc);
+    s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(2, "three".len()) };
+    s.run("insert.quickParts", &json!({"save": "Saved section"})).unwrap();
+
+    assert!(s.doc.glossary.is_empty());
+    assert!(
+        s.building_blocks["Saved section"]
+            .blocks
+            .iter()
+            .any(|block| { block.as_para().and_then(|p| p.section.as_deref()).and_then(|section| section.headers.default) == Some(saved_header) })
+    );
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(!s.doc.header_footer_refs().contains(&saved_header), "the body reference was removed");
+    assert!(s.doc.parts.contains_key(&saved_header), "the session Quick Part still references the header");
+
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    s.run("insert.quickParts", &json!({"insert": "Saved section"})).unwrap();
+    assert!(s.doc.header_footer_refs().contains(&saved_header));
+    assert_eq!(s.doc.plain_text(StoryRef::Part(saved_header)), "H1");
+}
+
+#[test]
+fn accept_all_reclaiming_a_draft_does_not_make_its_replacement_disposable() {
+    use wordcraft_doc::{Pos, StoryRef};
+
+    let (mut doc, _, _) = deleted_final_break_doc();
+    doc.para_mut(StoryRef::Body, &Pos::body(1, 0).path).unwrap().section.as_mut().unwrap().headers.default = None;
+    let mut s = Session::new(doc);
+    s.sel = crate::Selection::caret(Pos::body(1, 0));
+    let draft = s.run("insert.createHeader", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+    assert!(s.new_header_parts.contains(&draft));
+    assert_eq!(s.doc.sections()[1].1.headers.default, Some(draft));
+    let snapshot = s.edit_snapshot();
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(!s.doc.parts.contains_key(&draft), "bulk review reclaimed the original draft");
+    s.restore(snapshot);
+    assert!(s.doc.parts.contains_key(&draft), "rolling back restores the draft");
+    assert!(!crate::cmd::insert::saved_copy(&s).unwrap().parts.contains_key(&draft), "the restored draft is still disposable");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.doc.parts.contains_key(&draft), "undo restores the draft");
+    assert!(!crate::cmd::insert::saved_copy(&s).unwrap().parts.contains_key(&draft), "the undone draft is still disposable");
+    s.run("edit.redo", &json!({})).unwrap();
+
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    let replacement = s.run("insert.footer", &json!({"text": ""})).unwrap()["story"].as_u64().unwrap() as u32;
+    assert_eq!(replacement, draft, "the permanent empty footer reuses the freed ID");
+    let saved = crate::cmd::insert::saved_copy(&s);
+    let kept_in_save = saved.as_ref().unwrap_or(&s.doc).parts.contains_key(&replacement);
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!((kept_in_save, s.doc.parts.contains_key(&replacement)), (true, true), "save and close must keep the replacement");
+}
+
+#[test]
+fn accept_all_reclaims_a_header_referenced_only_by_discarded_glossary_history() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::PropChange;
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::{Block, BuildingBlock, Paragraph};
+
+    let (mut doc, [_, _, header, _], _) = deleted_final_break_doc();
+    let mut old = SectionProps::default();
+    old.headers.default = Some(header);
+    let mut saved = Paragraph::with_text("Saved section", Default::default());
+    saved.section = Some(Box::new(SectionProps { fmt_change: PropChange::boxed(99, old), ..Default::default() }));
+    doc.glossary.push(BuildingBlock { blocks: vec![Arc::new(Block::Para(saved))], ..Default::default() });
+
+    let mut s = Session::new(doc);
+    s.run("review.acceptAll", &json!({})).unwrap();
+
+    let section = s.doc.glossary[0].blocks[0].as_para().unwrap().section.as_deref().unwrap();
+    assert!(section.fmt_change.is_none(), "cleanup discards the invalid section history");
+    assert!(!s.doc.parts.contains_key(&header), "the removed section and discarded history were the only references to the header");
+}
