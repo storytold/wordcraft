@@ -90,9 +90,12 @@ pub static LANGUAGES: [LangInfo; 30] = [
     // No fixed editing language: new documents are written in the region's Spanish
     // (`Session::region_spanish`), like English.
     LangInfo { code: "es", prefer_hans: false, editing_lang: None },
-    // Brazilian Portuguese; `pt-BR` and `pt-BR-*` resolve here. Plain `pt` and `pt-PT` have no
-    // catalog yet (the European vocabulary differs), so they stay in English ([`lang_from_tag`]).
+    // Brazilian Portuguese; `pt-BR` and `pt-BR-*` resolve here. Plain `pt` and the other regions
+    // stay in English rather than falling here ([`lang_from_tag`]).
     LangInfo { code: "pt-br", prefer_hans: false, editing_lang: Some("pt-BR") },
+    // European Portuguese; `pt-PT`, `pt_PT.UTF-8` and `pt-Latn-PT` resolve here. WordCraft proofs
+    // Portuguese (craft-proof's `pt-pt` pack), so new documents are written in `pt-PT`.
+    LangInfo { code: "pt-pt", prefer_hans: false, editing_lang: Some("pt-PT") },
     // Serbian, Cyrillic script (the default per BCP 47 when no script is given); `sr`, `sr-RS`,
     // `sr-Cyrl-*` resolve here.
     LangInfo { code: "sr", prefer_hans: false, editing_lang: None },
@@ -275,22 +278,71 @@ pub fn normalize_pref(pref: &str) -> Option<&'static str> {
     Lang::from_code(pref).map(Lang::code)
 }
 
-/// Portuguese other than Brazil's (`pt`, `pt-PT`, `pt_AO.UTF-8`): WordCraft has no catalog for
-/// it (the European vocabulary differs), so it stays English rather than falling to `pt-br` as the
-/// crate's matching would.
+/// Is this locale tag Portuguese?
+fn portuguese_tag(tag: &str) -> bool {
+    tag.trim().split(['.', '@']).next().unwrap_or("").split(['-', '_']).next().is_some_and(|p| p.eq_ignore_ascii_case("pt"))
+}
+
+/// The region of a Portuguese locale (`pt-BR-fonipa` → `br`), before variants, extensions and
+/// private use. A two-letter or three-digit subtag after the language and any script is the region;
+/// a singleton starts an extension or private-use section, so `pt-AO-t-pt` is Angola, not Portugal.
+fn portuguese_region(tag: &str) -> Option<&str> {
+    tag.trim()
+        .split(['.', '@'])
+        .next()
+        .unwrap_or("")
+        .split(['-', '_'])
+        .skip(1)
+        .take_while(|p| p.len() > 1)
+        .find(|p| (p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic())) || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// Portuguese that is neither Brazil's nor Portugal's (`pt`, `pt_AO.UTF-8`, `pt-x-PT`): there is no
+/// catalog for it (those regions write like Portugal but are not offered yet), so it stays English
+/// rather than falling to `pt-br` as the crate's matching would. `pt-PT` itself passes, so the
+/// matcher can pick the European catalog; `pt-BR` is left to the matcher too.
 fn non_brazilian_portuguese(tag: &str) -> bool {
-    let tag = tag.trim().to_ascii_lowercase();
-    let mut parts = tag.split(['.', '@']).next().unwrap_or("").split(['-', '_']);
-    parts.next() == Some("pt") && !parts.any(|p| p == "br")
+    if !portuguese_tag(tag) {
+        return false;
+    }
+    portuguese_region(tag).is_none_or(|r| !r.eq_ignore_ascii_case("br") && !r.eq_ignore_ascii_case("pt"))
 }
 
 /// The registered language for a locale tag such as `ja_JP.UTF-8` or `zh-Hant-TW`; `None` when
 /// there is no catalog for it. `C`/`POSIX` mean English.
 pub fn lang_from_tag(tag: &str) -> Option<Lang> {
-    if non_brazilian_portuguese(tag) {
+    if non_brazilian_portuguese(tag) || foreign_portuguese_script(tag) {
         return None;
     }
+    if european_portuguese(tag) {
+        return Lang::from_code("pt-pt");
+    }
     I18N.match_tag(tag).and_then(|lang| Lang::from_code(I18N.code(lang)))
+}
+
+/// A Portuguese tag written in another script. A script is never crossed to a Latin catalog, and
+/// the crate's matcher falls back to `pt-br` even for a Cyrillic `pt-*` tag, so this has to be
+/// rejected before the matcher runs.
+fn foreign_portuguese_script(tag: &str) -> bool {
+    if !portuguese_tag(tag) {
+        return false;
+    }
+    let tag = tag.trim().to_ascii_lowercase();
+    if tag.split_once('@').is_some_and(|(_, m)| m == "cyrillic") {
+        return true;
+    }
+    let mut parts = tag.split(['.', '@']).next().unwrap_or("").split(['-', '_']).take_while(|p| p.len() > 1);
+    if parts.next() != Some("pt") {
+        return false;
+    }
+    parts.any(|p| p.len() == 4 && p != "latn")
+}
+
+/// A Portuguese locale whose region is Portugal (`pt-PT`, `pt_PT.UTF-8`, `pt-Latn-PT`,
+/// `pt-PT-fonipa`). The crate's candidates keep a script subtag and never try `pt-pt`, so
+/// [`lang_from_tag`] names the catalog itself for these.
+fn european_portuguese(tag: &str) -> bool {
+    portuguese_tag(tag) && portuguese_region(tag).is_some_and(|r| r.eq_ignore_ascii_case("pt")) && !foreign_portuguese_script(tag)
 }
 
 /// The first of the system's preferred languages WordCraft has, in the user's order: someone
