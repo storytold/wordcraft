@@ -286,21 +286,23 @@ fn step_from_edge(s: &Session, from: &Pos, edge: usize, is_left: bool) -> Pos {
             return Pos { off: para.next_boundary(edge), ..from.clone() };
         }
     }
-    step_to_neighbor(s, from, is_left, !s.view.show_markup)
+    step_to_neighbor(s, from, is_left, true)
 }
 
-fn step_to_neighbor(s: &Session, from: &Pos, is_left: bool, skip_deleted: bool) -> Pos {
+fn step_to_neighbor(s: &Session, from: &Pos, is_left: bool, skip_left_out: bool) -> Pos {
     let story = from.story;
     let neighbor = if is_left { s.doc.prev_para(story, &from.path) } else { s.doc.next_para(story, &from.path) };
     let Some(mut path) = neighbor else { return from.clone() };
-    // Layout collapses a wholly deleted paragraph in No Markup. A surviving mark still gives
-    // even a paragraph without visible text a caret stop.
-    let deleted = |path: &Path| s.doc.para(story, path).is_some_and(|p| p.mark.del.is_some() && p.runs.iter().all(|r| r.props.del.is_some()));
-    if skip_deleted && deleted(&path) {
-        // Get the story's paths once for the rest of the walk, even across many deleted paragraphs.
+    // Layout collapses a paragraph whose mark and text are all left out of it: deleted in No
+    // Markup, or hidden while hidden text isn't shown (#8938). A mark that shows still gives even
+    // a paragraph without visible text a caret stop.
+    let (show_hidden, hides) = (s.view.marks || s.prefs.marks.hidden, s.layout_hides_deleted(story));
+    let gone = |path: &Path| s.doc.para(story, path).is_some_and(|p| wordcraft_layout::left_out_whole(&s.doc, p, None, show_hidden, hides));
+    if skip_left_out && gone(&path) {
+        // Get the story's paths once for the rest of the walk, even across many such paragraphs.
         let paths = s.doc.para_paths(story);
         let Ok(i) = paths.binary_search(&path) else { return from.clone() };
-        let stop = if is_left { paths[..i].iter().rev().find(|p| !deleted(p)) } else { paths[i + 1..].iter().find(|p| !deleted(p)) };
+        let stop = if is_left { paths[..i].iter().rev().find(|p| !gone(p)) } else { paths[i + 1..].iter().find(|p| !gone(p)) };
         let Some(stop) = stop else { return from.clone() };
         path = stop.clone();
     }
