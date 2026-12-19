@@ -23,6 +23,8 @@ pub(crate) struct ChromeOpen {
     pub(crate) undo_closing: Option<(Vec<String>, craft::ui::list::UndoMark)>,
     /// The command search.
     pub(crate) search: bool,
+    /// Whether the current viewport draws its own captions, sampled before the shell versions its slots.
+    pub(crate) integrated_frame: bool,
     /// How the title bar's controls at the end fit the room the leading controls leave them.
     pub(crate) title_fit: Fit,
     /// How the status bar's controls fit the room the page leaves them.
@@ -328,6 +330,9 @@ impl WordApp {
         self.ui.quick_access_toolbar.hash(&mut h);
         self.ui.show_discord.hash(&mut h);
         self.ui.backstage.hash(&mut h);
+        self.session.view.read_mode.hash(&mut h);
+        std::mem::discriminant(&self.screen_mode()).hash(&mut h);
+        self.chrome.integrated_frame.hash(&mut h);
         self.chrome.title_fit.step().hash(&mut h);
         self.chrome.focus_tick.hash(&mut h);
         self.command_states.revision().hash(&mut h);
@@ -421,6 +426,7 @@ impl WordApp {
         self.session.doc.settings.track_changes.hash(&mut h);
         let v = &self.session.view;
         std::mem::discriminant(&v.mode).hash(&mut h);
+        self.chrome.integrated_frame.hash(&mut h);
         v.read_mode.hash(&mut h);
         v.focus_mode.hash(&mut h);
         v.full_screen_view.hash(&mut h);
