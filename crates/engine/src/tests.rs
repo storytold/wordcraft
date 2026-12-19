@@ -1625,8 +1625,8 @@ fn replace_all_refuses_wrong_typed_text_with_or_non_object_with_retained_search(
         assert!(s.find.match_case);
     }
 
-    // Retained query and replacement still work once valid object params are passed.
-    let retained = run(&mut s, "edit.replaceAll", json!({}));
+    // A `null` `params` counts as absent, like `{}`: the retained search is used.
+    let retained = run(&mut s, "edit.replaceAll", json!(null));
     assert_eq!(retained["replaced"], 1);
     assert_eq!(text(&s), "oak Cedar maple");
 }

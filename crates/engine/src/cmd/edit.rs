@@ -943,6 +943,9 @@ fn validate_replace_all_params(v: &Value) -> Result<&serde_json::Map<String, Val
 /// stay valid (one undo step). A `\r` in the replacement (`^p`) splits the paragraph. Locked
 /// content in any story stops it before anything changes.
 fn replace_all(s: &mut Session, v: &Value) -> CmdResult {
+    // A `null` `params` counts as absent, as it does on the control channel and in the MCP entry.
+    let empty = json!({});
+    let v = if v.is_null() { &empty } else { v };
     let params = validate_replace_all_params(v)?;
     need_query(s, v)?;
     if let Some(key) = params.keys().find(|key| {
