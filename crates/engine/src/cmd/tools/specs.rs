@@ -258,18 +258,12 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("hf.next", "Next Section", "Header & Footer › Navigation", |s, _| hf_nav(s, 1)).pure(),
         CommandSpec::new("hf.previous", "Previous Section", "Header & Footer › Navigation", |s, _| hf_nav(s, -1)).pure(),
         CommandSpec::new("hf.position", "Header/Footer Position", "Header & Footer › Position", |s, v| {
-            let (h, f) = (p::f32(v, "header"), p::f32(v, "footer"));
             let block = crate::cmd::page::section_end_of_focus(s);
             let sect = s.doc.section_mut(block);
-            if let Some(h) = h {
-                sect.header = h.clamp(0.0, 300.0);
-            }
-            if let Some(f) = f {
-                sect.footer = f.clamp(0.0, 300.0);
-            }
-            Ok(json!({"header": sect.header, "footer": sect.footer}))
+            crate::cmd::page::set_hf_distances(sect, v);
+            Ok(json!({"header": sect.header, "footer": sect.footer, "headerGap": sect.header_gap, "footerGap": sect.footer_gap}))
         })
-        .params(r#"{"header"?: pt, "footer"?: pt}"#),
+        .params(r#"{"header"?: pt, "footer"?: pt, "headerGap"?: pt, "footerGap"?: pt} (the caret's section; 0 to the page height, as layout.margins takes them)"#),
         CommandSpec::new("table.cellMargins", "Cell Margins", "Table Layout › Alignment", |s, v| {
             let Some((tp, _, _)) = s.sel.focus.path.cell() else { return Err(CmdError::Disabled("not in a table".into())) };
             let story = s.sel.focus.story;
