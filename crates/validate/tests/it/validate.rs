@@ -3035,6 +3035,48 @@ fn fld_end_after_a_nested_block_with_an_uncertain_begin_is_undecided() {
     assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
 }
 
+/// A block's open count that an earlier nested block left uncertain stays uncertain inside a later nested block: with
+/// the begin maybe absent, an end in each of its branches may close nothing, so the pairing is undecided (#11454).
+#[test]
+fn fld_end_in_a_nested_block_after_an_uncertain_begin_is_undecided() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"w\">",
+        "<mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:t/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"begin\"/></mc:Fallback>",
+        "</mc:AlternateContent>",
+        "<mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"end\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"end\"/></mc:Fallback>",
+        "</mc:AlternateContent>",
+        "</mc:Choice><mc:Fallback><w:t/></mc:Fallback></mc:AlternateContent></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(!has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+}
+
+/// The same holds between top-level blocks: after a block that leaves a begin open in one outcome only, an end in
+/// every branch of the next block may close nothing (#11454).
+#[test]
+fn fld_end_in_a_block_after_an_uncertain_begin_is_undecided() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:t/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"begin\"/></mc:Fallback>",
+        "</mc:AlternateContent></w:r>",
+        "<w:r><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"end\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"end\"/></mc:Fallback>",
+        "</mc:AlternateContent></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(!has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+}
+
 /// A begin in each branch with no end anywhere is left open whichever branch is chosen, so the part cannot pass;
 /// with skipped content present that pairing is reported as not checked (#11454).
 #[test]

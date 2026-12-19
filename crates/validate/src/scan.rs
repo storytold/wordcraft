@@ -866,6 +866,9 @@ struct State {
     /// closed, counted across all branches together and not yet matched by a withheld end: each lets one later
     /// depth-0 end be withheld. A begin whose end is in the same branch is not counted.
     fld_alt_begins: u32,
+    /// `fld_alt_begins` is only an upper bound: a skipped block left different counts open in different outcomes, so
+    /// a later block starts from a count that may be lower (#11454).
+    fld_alt_inexact: bool,
     /// An unresolved `contentPart` was seen (see `PartScan::content_part_unresolved`).
     content_part_unresolved: bool,
     /// A `w:fldChar` end at depth 0 was not counted because an unresolved `fldChar` or a skipped `mc:AlternateContent` precedes it,
@@ -1929,7 +1932,11 @@ fn enter_alt(
     if is_alt {
         state.alt_depth += 1;
         state.alt_seq += 1;
-        let fld_in = state.alt_stack.last().filter(|outer| outer.branch != 0).map_or(state.fld_alt_begins, |outer| outer.fld_open);
+        let (fld_in, fld_in_inexact) = state
+            .alt_stack
+            .last()
+            .filter(|outer| outer.branch != 0)
+            .map_or((state.fld_alt_begins, state.fld_alt_inexact), |outer| (outer.fld_open, outer.fld_inexact));
         state.alt_stack.push(AltCtx {
             seq: state.alt_seq,
             branch: 0,
@@ -1944,6 +1951,7 @@ fn enter_alt(
             pending_dml_findings: Vec::new(),
             fld_open: 0,
             fld_in,
+            fld_in_inexact,
             fld_max_open: None,
             fld_min_open: None,
             fld_inexact: false,
@@ -1999,10 +2007,12 @@ fn exit_alt(state: &mut State, part: &str, out: &mut PartScan, acc: &mut Acc) {
     };
     // Each branch's ends that found nothing open come before the begins it leaves open, so they are counted first.
     hand_out_fld_extra_ends(state, extra);
+    // A count the block inherited as only an upper bound may really be 0.
+    let fld_in_least = if closed.fld_in_inexact { 0 } else { closed.fld_in };
     let (fewest, most) = match (closed.fld_min_open, closed.fld_max_open) {
         (Some(min), Some(max)) if closed.fld_fallback_seen => (min, max),
-        (Some(min), Some(max)) => (min.min(closed.fld_in), max.max(closed.fld_in)),
-        _ => (closed.fld_in, closed.fld_in),
+        (Some(min), Some(max)) => (min.min(fld_in_least), max.max(closed.fld_in)),
+        _ => (fld_in_least, closed.fld_in),
     };
     // When every outcome holds such an end, every begin the block started from is closed in every outcome, so
     // what the block leaves open was opened in its branches after that end.
@@ -3416,6 +3426,9 @@ struct AltCtx {
     /// `State::fld_alt_begins` (a top-level block stores its result back there). Every branch starts from it, and
     /// a block with no branch leaves it unchanged.
     fld_in: u32,
+    /// `fld_in` is only an upper bound (the enclosing branch's `fld_inexact`, or `State::fld_alt_inexact`): each
+    /// branch starts inexact from it.
+    fld_in_inexact: bool,
     /// The largest `fld_open` any closed branch of this block left (`None` before the first closes): only one
     /// branch is ever used, so this is the open count the block leaves, handed outward when the block closes. It
     /// can be lower than `fld_in` when every branch holds an end.
@@ -3542,7 +3555,7 @@ fn assign_alt_branch(
     let ctx = state.alt_stack.last_mut()?;
     let prev = (ctx.branch, ctx.in_selected_branch, ctx.in_pending_fallback);
     ctx.fld_open = ctx.fld_in;
-    ctx.fld_inexact = false;
+    ctx.fld_inexact = ctx.fld_in_inexact;
     ctx.fld_extra = (0, 0);
     state.alt_branch_seq += 1;
     ctx.branch = state.alt_branch_seq | if unresolved { BRANCH_UNKNOWN } else { 0 };
@@ -4118,9 +4131,13 @@ fn hand_out_fld_begins(state: &mut State, (fewest, most): (u32, u32), settled: b
         None if settled => {
             state.fld_depth += i64::from(fewest);
             state.fld_alt_begins = most - fewest;
+            state.fld_alt_inexact = fewest < most;
             state.fld_end_withheld |= fewest < most;
         }
-        None => state.fld_alt_begins = most,
+        None => {
+            state.fld_alt_begins = most;
+            state.fld_alt_inexact = fewest < most;
+        }
     }
 }
 
