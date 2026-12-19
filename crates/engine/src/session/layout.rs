@@ -69,8 +69,11 @@ impl Session {
         // any other) proofs it again, open or parked.
         let rev = (self.rev, wordcraft_proof::dictionary_generation());
         let (proofing, numeral) = (self.view.proofing, self.view.numeral);
+        // A module's proofing (LawCraft's terms) is the session's: one turned on or off in another
+        // document's window lays this one out again when it is next shown, parked or not.
+        let module = self.module_en;
         let fits = |e: &Option<LayoutEntry>| {
-            e.as_ref().is_some_and(|(r, w, h, m, sp, _, pf, o, hd, n, t, sh)| {
+            e.as_ref().is_some_and(|(r, w, h, m, sp, _, pf, o, hd, n, t, sh, me)| {
                 *r == rev
                     && (*w == width || mode == ViewMode::Print)
                     && *h == height
@@ -82,6 +85,7 @@ impl Session {
                     && *o == outline
                     && *t == typing
                     && *sh == shown
+                    && *me == module
             })
         };
         if !fits(&self.layout[0]) && fits(&self.layout[1]) {
@@ -105,7 +109,7 @@ impl Session {
             comment_balloons: false,
             field_codes: shown.1,
             outline: outline.clone(),
-            proof: wordcraft_layout::ProofOptions { grammar: self.prefs.mark_grammar, spelling: self.prefs.spelling() },
+            proof: wordcraft_layout::ProofOptions { grammar: self.prefs.mark_grammar, spelling: self.prefs.spelling(), module: self.module_en },
             typing_word: typing,
             filename: filename.clone(),
             filepath: filepath.clone(),
@@ -120,8 +124,10 @@ impl Session {
         // Web/Draft toggling); a superseded revision can never hit `fits()` again and would keep an
         // obsolete DocLayout live in memory.
         let prev = newest.filter(|e| e.0 == rev);
-        self.layout =
-            [Some((rev, width, height, mode, spacing, l.clone(), self.view.proofing, outline, deleted, self.view.numeral, typing, shown)), prev];
+        self.layout = [
+            Some((rev, width, height, mode, spacing, l.clone(), self.view.proofing, outline, deleted, self.view.numeral, typing, shown, module)),
+            prev,
+        ];
         l
     }
 

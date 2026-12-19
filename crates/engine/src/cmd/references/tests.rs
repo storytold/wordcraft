@@ -380,6 +380,23 @@ fn docx_styleref_header_shows_each_page_s_chapter() {
     assert!(instr.is_some_and(|i| i.contains(r#"STYLEREF  "heading 1""#)));
 }
 
+#[test]
+fn update_fields_runs_registered_hooks() {
+    static CALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    fn mark(_: &mut Session) -> Result<(), CmdError> {
+        CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    let _lock = crate::hooks::HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::hooks::reset_for_test();
+    crate::hooks::register_on_update_fields(mark);
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let r = s.run("references.updateFields", &json!({}));
+    crate::hooks::reset_for_test();
+    r.unwrap();
+    assert!(CALLED.load(std::sync::atomic::Ordering::SeqCst));
+}
+
 /// #402: Custom Table of Contents settings become TOC switches, and updating honours them:
 /// levels (`\o`), a style with a level (`\t`), no hyperlinks, page numbers after a space
 /// (`\p`), or none at all (`\n`).
@@ -1736,4 +1753,19 @@ fn a_field_refused_in_a_header_leaves_no_layout_with_it() {
     assert!(e.to_string().contains("only the editable regions"), "{e}");
     let page = format!("{:?}", s.layout().pages[0]);
     assert!(page.contains("Head") && !page.contains("Refused"), "{page}");
+}
+
+/// A page reference to a bookmark in a section whose page numbers carry a prefix (an appendix's
+/// "A") keeps the prefix when the fields are updated, as the contents table first showed it.
+#[test]
+fn a_page_reference_keeps_its_sections_page_number_prefix_on_update() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Bookmark target text here.\nSecond paragraph."));
+    s.doc.last_section.page_num_prefix = Some("A".into());
+    s.run("select.text", &json!({"text": "Bookmark target text"})).unwrap();
+    s.run("insert.bookmark", &json!({"name": "TargetMark"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.field", &json!({"instr": "PAGEREF TargetMark \\h", "result": "A1"})).unwrap();
+    update_fields(&mut s).unwrap();
+    let res: Vec<(String, String)> = fields(&s);
+    assert_eq!(res[0], ("PAGEREF TargetMark \\h".into(), "A1".into()));
 }

@@ -401,6 +401,7 @@ pub(crate) fn bookmark_pages(doc: &Document, pages: &[Page], sections: &[(usize,
             break;
         }
         let format = sections.get(page.section).map(|(_, s)| s.page_num_format).unwrap_or_default();
+        let prefix = sections.get(page.section).and_then(|(_, s)| s.page_num_prefix.clone()).unwrap_or_default();
         for it in &page.items {
             let Placed::Lines { story, path, para, l0, l1, .. } = it else { continue };
             let Some(paras) = wanted.get_mut(story) else { continue };
@@ -418,7 +419,7 @@ pub(crate) fn bookmark_pages(doc: &Document, pages: &[Page], sections: &[(usize,
                 if !(*l0..*l1).contains(&li) {
                     return true;
                 }
-                out.insert(std::mem::take(name), (page.number, format));
+                out.insert(std::mem::take(name), (page.number, format, prefix.clone()));
                 false
             });
             if marks.is_empty() {

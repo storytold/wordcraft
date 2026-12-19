@@ -27,6 +27,36 @@ pub const PICTURES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif
 const DOCUMENTS: &[&str] =
     &["docx", "docm", "dotx", "dotm", "doc", "dot", "odt", "ott", "fodt", "rtf", "txt", "md", "html", "htm", "mht", "mhtml", "tex", "json", "xml"];
 
+/// What an add-in asks the file service for ([`crate::WordApp::addin_ask_file`]), turned into a
+/// [`PickRequest`] with the same filters WordCraft's own pickers use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileDialogRequest {
+    /// Pick a file to open; `purpose` names its filters, as for [`open_filters`].
+    Open { purpose: String },
+    /// Pick one or more files; the answer lists every one picked.
+    OpenMany { purpose: String },
+    /// Pick a path to save to, given a suggested file name and, if it matters, the folder to
+    /// start in.
+    Save { name: String, dir: Option<String> },
+}
+
+impl FileDialogRequest {
+    /// The file service's request for this ask.
+    pub(crate) fn pick_request(&self) -> PickRequest {
+        match self {
+            FileDialogRequest::Open { purpose } => with_open_filters(PickRequest::open(purpose.as_str()), purpose),
+            FileDialogRequest::OpenMany { purpose } => with_open_filters(PickRequest::open_many(purpose.as_str()), purpose),
+            FileDialogRequest::Save { name, dir } => {
+                let req = PickRequest::save("addin").file_name(name.clone()).save_as(true);
+                match dir {
+                    Some(dir) => req.default_directory(dir.as_str()),
+                    None => req,
+                }
+            }
+        }
+    }
+}
+
 /// The file types Open offers, as (label, extensions; `*` is any file): pictures for Insert/Change
 /// Picture, recipient lists for Select Recipients › Use an Existing List…, documents otherwise.
 pub fn open_filters(purpose: &str) -> &'static [(&'static str, &'static [&'static str])] {
@@ -35,6 +65,7 @@ pub fn open_filters(purpose: &str) -> &'static [(&'static str, &'static [&'stati
         "font" => &[("Fonts", wordcraft_fonts::FONT_FILE_EXTS)],
         "sources" => &[("Word sources", &["xml"]), ("All files", &["*"])],
         "recipients" => &[("Recipient lists", wordcraft_engine::cmd::mailings::RECIPIENT_EXTENSIONS), ("All files", &["*"])],
+        "json" => &[("JSON", &["json"]), ("All files", &["*"])],
         _ => &[("Documents", DOCUMENTS), ("Word document", &["docx"]), ("All files", &["*"])],
     }
 }
@@ -140,6 +171,8 @@ pub(crate) enum AfterPick {
     /// document through Manage Sources (#2640).
     #[cfg(not(target_arch = "wasm32"))]
     Sources,
+    /// Hand the picked path to the add-in `id` ([`crate::addins::AddIn::file_picked`]).
+    AddIn { id: String, tag: String },
 }
 
 /// What to do once Save As has written the document.
@@ -357,11 +390,12 @@ impl WordApp {
         }))
     }
 
-    /// Do what the dialog was for with the picked paths (none: the user cancelled). Only Add Font
-    /// takes more than one; the others use the first.
+    /// Do what the dialog was for with the picked paths (none: the user cancelled). Add Font and an
+    /// add-in take every one (an add-in's `OpenMany`); the others use the first.
     fn finish_picks(&mut self, after: AfterPick, picked: Vec<String>) -> Result<Value, String> {
         match after {
             AfterPick::Font if !picked.is_empty() => self.add_fonts(picked.into_iter().map(|p| (p.clone(), json!({"path": p}))).collect()),
+            AfterPick::AddIn { id, tag } => self.addin_file_picked(&id, tag, (!picked.is_empty()).then_some(picked)),
             after => self.finish_pick(after, picked.into_iter().next()),
         }
     }
@@ -389,6 +423,11 @@ impl WordApp {
                     }
                     AfterPick::Picture => self.insert_or_change_picture(json!({"data": data})),
                     AfterPick::Recipients => self.load_recipients(json!({"path": name, "data": data})),
+                    // An add-in takes a path: tell it the pick came to nothing so it stops waiting.
+                    AfterPick::AddIn { id, tag } => {
+                        self.addin_file_picked(&id, tag, None)?;
+                        Err("this kind of pick answers with a path".into())
+                    }
                     _ => Err("this kind of pick answers with a path".into()),
                 }
             }
@@ -485,6 +524,7 @@ impl WordApp {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 self.load_recipients(json!({"path": path}))
             }
+            AfterPick::AddIn { id, tag } => self.addin_file_picked(&id, tag, picked.map(|p| vec![p])),
             AfterPick::Embedded { document, bytes } => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 if document != self.session.document_id() {

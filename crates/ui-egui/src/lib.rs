@@ -28,6 +28,7 @@ macro_rules! tl {
 
 pub mod a11y;
 pub mod a11y_pane;
+pub mod addins;
 pub mod backstage;
 pub mod canvas;
 pub mod caret_glide;
@@ -112,7 +113,6 @@ mod app;
 mod services;
 mod state;
 
-#[cfg(test)]
 pub(crate) use app::works_without_document;
 // PLAN: assumed shell-w13 leaves `HostSaveFn` and `Inbox` out of `services` (sh.A14 removes `host_save` and `inbox`).
 pub use app::fonts::ui_fonts;
@@ -583,6 +583,13 @@ pub struct WordApp {
     pub(crate) closing: Option<app::Closing>,
     /// The file dialog the host is showing, and what its answer is for ([`file_dialogs`]).
     file_dialog: Option<file_dialogs::PendingDialog>,
+    /// The add-ins the host gave the app ([`addins`]), in File › Options › Add-ins order.
+    addins: Vec<Box<dyn addins::AddIn>>,
+    /// Add-ins taken out of `addins` while one of their calls runs ([`WordApp::with_addin`]).
+    addins_out: Vec<&'static str>,
+    /// Files picked for an add-in while it was out (a host that answers at once): (add-in, tag,
+    /// path), handed to it once it is back.
+    addin_picks: Vec<(&'static str, String, Option<Vec<String>>)>,
     /// Desktop hosts that parent native panels by window submit one pick at a time.
     file_panel_queue: Option<file_dialogs::FilePanelQueue>,
     /// Whether the in-app file chooser is forced in place of the system one.

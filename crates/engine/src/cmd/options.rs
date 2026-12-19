@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use crate::{CmdError, CmdResult, CommandSpec, Prefs, Session, p};
 
 /// Options panes, in the order the page lists them (the `pane` param of `file.options`).
-pub const PANES: [&str; 8] = ["general", "display", "proofing", "save", "language", "accessibility", "advanced", "agents"];
+/// An add-in's own page follows them, as `addin:<id>`, while the add-in is on.
+pub const PANES: [&str; 9] = ["general", "display", "proofing", "save", "language", "accessibility", "advanced", "agents", "addins"];
 
 /// Longest initials kept, in characters.
 pub const MAX_INITIALS_CHARS: usize = 9;
@@ -23,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("file.options", "Options", "File", options)
             .params(
-                r#"{"pane"?: "general|display|proofing|save|language|accessibility|advanced|agents", "author"?: string, "initials"?: string, "units"?: "inches|centimeters|millimeters|points|picas|auto" (auto: the region's), "region"?: string (a locale tag like pl-PL, saved: the paper File › New starts on, the default units and the decimal separator; auto: the system's), "typingReplacesSelection"?: bool, "pasteAdjustsSpacing"?: bool (paste adds the missing space after . ! ? before pasted words; default on), "insertKeyOvertype"?: bool, "overtype"?: bool, "marks"?: {"tabs"?: bool, "spaces"?: bool, "paragraphs"?: bool, "hidden"?: bool}, "checkSpelling"?: bool, "markGrammar"?: bool, "ignoreUppercase"?: bool, "ignoreNumbers"?: bool, "ignoreInternet"?: bool, "dictionariesFolder"?: string (a folder of Hunspell .aff/.dic files searched first, saved; auto: clear the configured folder), "customDictionary"?: string (a custom-word dictionary file like custom.dic, saved; auto: the default custom-dictionary.txt in the settings folder), "userTemplatesFolder"?: string (the folder File › New lists personal templates from, saved; auto: the app's own Templates folder; not a network folder), "defaultFileLocation"?: string (fallback folder for Open and Save As, saved; a remembered folder takes priority; auto: clear the fallback; local folder only), "addWords"?: [string], "removeWords"?: [string]} — with any setting it changes them and opens nothing; without, it opens File › Options (at `pane`). Returns the settings."#,
+                r#"{"pane"?: "general|display|proofing|save|language|accessibility|advanced|agents|addins" (or "addin:<id>": an add-in's own page), "author"?: string, "initials"?: string, "units"?: "inches|centimeters|millimeters|points|picas|auto" (auto: the region's), "region"?: string (a locale tag like pl-PL, saved: the paper File › New starts on, the default units and the decimal separator; auto: the system's), "typingReplacesSelection"?: bool, "pasteAdjustsSpacing"?: bool (paste adds the missing space after . ! ? before pasted words; default on), "insertKeyOvertype"?: bool, "overtype"?: bool, "marks"?: {"tabs"?: bool, "spaces"?: bool, "paragraphs"?: bool, "hidden"?: bool}, "checkSpelling"?: bool, "markGrammar"?: bool, "ignoreUppercase"?: bool, "ignoreNumbers"?: bool, "ignoreInternet"?: bool, "dictionariesFolder"?: string (a folder of Hunspell .aff/.dic files searched first, saved; auto: clear the configured folder), "customDictionary"?: string (a custom-word dictionary file like custom.dic, saved; auto: the default custom-dictionary.txt in the settings folder), "userTemplatesFolder"?: string (the folder File › New lists personal templates from, saved; auto: the app's own Templates folder; not a network folder), "defaultFileLocation"?: string (fallback folder for Open and Save As, saved; a remembered folder takes priority; auto: clear the fallback; local folder only), "addWords"?: [string], "removeWords"?: [string]} — with any setting it changes them and opens nothing; without, it opens File › Options (at `pane`). Returns the settings."#,
             )
             .pure(),
         CommandSpec::new("text.overtype", "Overtype", "File › Options › Advanced", |s, v| {
@@ -81,12 +82,36 @@ fn words_param(v: &Value, k: &str) -> Result<Vec<String>, CmdError> {
 }
 
 /// Open File › Options (or change settings programmatically via `file.options`).
+/// The `pane` param: one of [`PANES`], or `addin:<id>` for an add-in's own page (`general` when absent).
+fn pane_param(v: &Value) -> Result<&str, CmdError> {
+    match p::str(v, "pane") {
+        Some(name) if PANES.contains(&name) || name.strip_prefix("addin:").is_some_and(|id| !id.is_empty()) => Ok(name),
+        Some(name) => Err(CmdError::Params(format!("unknown pane `{name}`; one of {}", PANES.join(", ")))),
+        None => Ok("general"),
+    }
+}
+
+/// The `modules` param: each add-in id and whether it is to be on (none when absent).
+fn modules_param(v: &Value) -> Result<Vec<(String, bool)>, CmdError> {
+    let mut module_values = Vec::new();
+    match v.get("modules") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(m)) => {
+            for (k, val) in m {
+                let b = match val {
+                    Value::Bool(b) => *b,
+                    _ => return Err(CmdError::Params(format!("`modules.{k}` must be true or false"))),
+                };
+                module_values.push((k.clone(), b));
+            }
+        }
+        Some(_) => return Err(CmdError::Params("`modules` must be an object of true/false".into())),
+    }
+    Ok(module_values)
+}
+
 fn options(s: &mut Session, v: &Value) -> CmdResult {
-    let pane = match p::str(v, "pane") {
-        Some(name) if PANES.contains(&name) => name,
-        Some(name) => return Err(CmdError::Params(format!("unknown pane `{name}`; one of {}", PANES.join(", ")))),
-        None => "general",
-    };
+    let pane = pane_param(v)?;
     // Read every setting first, so a bad one changes nothing.
     let author = match v.get("author") {
         None | Some(Value::Null) => None,
@@ -169,6 +194,7 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
     let check_spelling = bool_param(v, "checkSpelling")?;
     let add = words_param(v, "addWords")?;
     let remove = words_param(v, "removeWords")?;
+    let module_values = modules_param(v)?;
 
     let setting = author.is_some()
         || initials.is_some()
@@ -182,7 +208,8 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
         || !mark_values.is_empty()
         || check_spelling.is_some()
         || !add.is_empty()
-        || !remove.is_empty();
+        || !remove.is_empty()
+        || !module_values.is_empty();
     if let Some(name) = author {
         super::file::set_author(s, &json!({"name": name}))?;
     }
@@ -234,6 +261,7 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
     if !add.is_empty() || !remove.is_empty() {
         s.persist_user_dictionary(&remove);
     }
+    set_modules(s, module_values);
     if setting {
         // Marks, hidden text and proofing change what is laid out.
         s.relayout();
@@ -245,6 +273,22 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
         o.insert("opened".into(), json!(!setting));
     }
     Ok(r)
+}
+
+/// Turn modules on or off. When that changes the setting, the host installs or removes the
+/// modules' commands and proofing now, before the next command.
+fn set_modules(s: &mut Session, values: impl IntoIterator<Item = (String, bool)>) {
+    let before = s.prefs.modules.clone();
+    for (id, on) in values {
+        if on {
+            s.prefs.modules.insert(id, true);
+        } else {
+            s.prefs.modules.remove(&id);
+        }
+    }
+    if s.prefs.modules != before {
+        crate::hooks::run_on_modules_changed(s);
+    }
 }
 
 /// The settings `file.options` reads and sets.
@@ -277,6 +321,7 @@ pub fn current(s: &Session) -> Value {
             .into_iter()
             .map(|(lang, dic)| json!({"language": lang.tag(), "file": dic.map(|d| d.to_string_lossy().into_owned())}))
             .collect::<Vec<_>>(),
+        "modules": pr.modules,
     })
 }
 

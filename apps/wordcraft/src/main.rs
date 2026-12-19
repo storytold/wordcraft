@@ -973,7 +973,14 @@ fn main() -> eframe::Result {
             let ctx = ctx.clone();
             app_services.refresh_user_fonts = Some(prefs::user_font_refresh(catalog, move || ctx.request_repaint()));
         }
-        let mut app = WordApp::new(session, app_services).with_host(host).with_settings(settings.clone());
+        let mut app = WordApp::new(session, app_services);
+        // LawCraft, an add-in off until the user turns it on (File › Options › Add-ins): its
+        // profiles live in the settings folder (memory only in runs without preferences) and its
+        // commands come with it. It goes in before the settings are applied, so the shortcuts and
+        // toolbar entries saved for its commands are kept.
+        wordcraft_law::set_profiles_dir(if prefs::enabled() { wordcraft_law::settings_dir() } else { None });
+        app.add_addin(Box::new(wordcraft_law_ui::LawAddIn::default()));
+        let mut app = app.with_host(host).with_settings(settings.clone());
         // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
         if let Some(state) = &cc.wgpu_render_state {
             let info = state.adapter.get_info();

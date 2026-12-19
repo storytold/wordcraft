@@ -335,6 +335,102 @@ pub(crate) struct TrackDeleteEffect {
     pub changed: bool,
 }
 
+/// Replace `a..b` (within one paragraph) with `text`, as Track Changes records typing over a
+/// selection when it is on: the old text is marked deleted (or removed, when this author inserted
+/// it) and the new text marked inserted, so Reject restores the old. With tracking off it is a
+/// plain replacement. Modules use this for an automatic correction. Returns the end of the new text.
+pub fn replace_text(s: &mut Session, a: &Pos, b: &Pos, text: &str) -> Result<Pos, CmdError> {
+    if a.story != b.story || a.path != b.path || b.off < a.off {
+        return Err(CmdError::Params("replace_text works within one paragraph".into()));
+    }
+    let props = s.doc.para(a.story, &a.path).map(|p| p.props_of_char(a.off).clone()).ok_or_else(|| CmdError::Failed("no paragraph there".into()))?;
+    if !s.doc.settings.track_changes {
+        let p = s.doc.para_mut(a.story, &a.path)?;
+        p.delete(a.off, b.off)?;
+        p.insert_text(a.off, text, &props)?;
+        p.touch();
+        return Ok(Pos { off: a.off + text.len(), ..a.clone() });
+    }
+    // The new text goes in after the old first, so deleting the old can't move it.
+    let rid = new_revision(s, RevisionKind::Insert);
+    let ins = CharProps { ins: Some(rid), del: None, ..props };
+    let p = s.doc.para_mut(a.story, &a.path)?;
+    p.insert_text(b.off, text, &ins)?;
+    p.touch();
+    let before = s.doc.para(a.story, &a.path).map_or(0, |p| p.len());
+    track_delete(s, a, b)?;
+    let removed = before.saturating_sub(s.doc.para(a.story, &a.path).map_or(0, |p| p.len()));
+    Ok(Pos { off: b.off - removed + text.len(), ..a.clone() })
+}
+
+/// Replace top-level blocks `from..to` of `story` with `blocks`, as one tracked change when Track
+/// Changes is on: the new paragraphs go in marked inserted and the old ones are marked deleted,
+/// so Reject All brings the old ones back. With tracking off the old blocks are simply replaced.
+pub fn replace_blocks(s: &mut Session, story: StoryRef, from: usize, to: usize, blocks: Vec<wordcraft_doc::Block>) -> Result<(), CmdError> {
+    use wordcraft_doc::{Block, Path};
+    if !s.doc.settings.track_changes {
+        for i in (from..to).rev() {
+            s.doc.remove_block(story, &Path::top(i))?;
+        }
+        for (k, b) in blocks.into_iter().enumerate() {
+            s.doc.insert_block(story, &Path::top(from + k), b)?;
+        }
+        return Ok(());
+    }
+    // A tracked deletion marks text, not a table's rows and cells: Accept All would leave the
+    // table behind, empty. Refused before anything changes.
+    if (from..to).any(|i| matches!(s.doc.block(story, &Path::top(i)), Some(Block::Table(_)))) {
+        return Err(CmdError::Failed(
+            "with Track Changes on, a table can't be replaced as a tracked change: turn Track Changes off, or remove the table first".into(),
+        ));
+    }
+    let rid = new_revision(s, RevisionKind::Insert);
+    let n = blocks.len();
+    let new_ends_in_para = matches!(blocks.last(), Some(Block::Para(_)));
+    for (k, mut b) in blocks.into_iter().enumerate() {
+        if let Block::Para(p) = &mut b {
+            let len = p.len();
+            p.format(0, len, &|c| c.ins = Some(rid))?;
+            p.mark.ins = Some(rid);
+        }
+        s.doc.insert_block(story, &Path::top(from + k), b)?;
+    }
+    if to > from {
+        // The old blocks now sit after the new ones. Their paragraph marks go too: the deletion
+        // runs to the start of the block after them when there is one.
+        let (old_from, old_to) = (from + n, to + n);
+        let a = Pos { story, path: Path::top(old_from), off: 0 };
+        let ends_story = !matches!(s.doc.block(story, &Path::top(old_to)), Some(Block::Para(_)));
+        let b = if ends_story {
+            let last = Path::top(old_to - 1);
+            let len = s.doc.para(story, &last).map_or(0, |p| p.len());
+            Pos { story, path: last, off: len }
+        } else {
+            Pos { story, path: Path::top(old_to), off: 0 }
+        };
+        let text_changes = track_delete_would_change(s, &a, &b);
+        // At the end of the story the last old paragraph's mark has no next block to merge into,
+        // so it is deleted itself, as long as the new paragraphs end the story in its place:
+        // Accept All then leaves no empty paragraph, and Reject All brings the mark back.
+        let last = Path::top(old_to - 1);
+        let mark_goes = ends_story && new_ends_in_para && s.doc.para(story, &last).is_some_and(|p| p.mark.del.is_none());
+        if text_changes || mark_goes {
+            let del = new_revision(s, RevisionKind::Delete);
+            if text_changes {
+                track_delete_as(s, &a, &b, del)?;
+            }
+            // Still the old paragraph (a deletion of one's own insertion removes it outright).
+            if mark_goes
+                && let Ok(p) = s.doc.para_mut(story, &last)
+                && p.mark.ins != Some(rid)
+            {
+                p.mark.del = Some(del);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Tracked deletion: own insertions are removed, other text is marked deleted.
 ///
 /// Preflights first: an all-already-deleted range does nothing and creates no revision record.
@@ -884,6 +980,89 @@ mod iso_tests {
         assert_eq!(civil_from_days(-99_000_000), (-269_083, 3, 17));
         // The extremes must not overflow or panic (i128 intermediates).
         let _ = (civil_from_days(i64::MAX), civil_from_days(i64::MIN));
+    }
+}
+
+#[cfg(test)]
+mod tracked_edit_tests {
+    use serde_json::json;
+    use wordcraft_doc::{Block, Document, Paragraph, Path, Pos, StoryRef};
+
+    use super::{replace_blocks, replace_text};
+    use crate::Session;
+
+    fn body(s: &Session) -> String {
+        s.doc.plain_text(StoryRef::Body)
+    }
+
+    fn at(off: usize) -> Pos {
+        Pos { story: StoryRef::Body, path: Path::top(0), off }
+    }
+
+    /// A module's automatic correction is a tracked change while Track Changes is on: Reject All
+    /// brings the old text back, Accept All keeps the new.
+    #[test]
+    fn replace_text_is_tracked_when_tracking_is_on() {
+        for (answer, want) in [("review.rejectAll", "Section 1"), ("review.acceptAll", "Section\u{a0}1")] {
+            let mut s = Session::new(Document::from_text("Section 1"));
+            s.run("review.trackChanges", &json!({"value": true})).unwrap();
+            replace_text(&mut s, &at(7), &at(8), "\u{a0}").unwrap();
+            assert!(!s.doc.revisions.is_empty(), "recorded as revisions");
+            s.run(answer, &json!({})).unwrap();
+            assert_eq!(body(&s), want, "{answer}");
+        }
+        let mut s = Session::new(Document::from_text("Section 1"));
+        replace_text(&mut s, &at(7), &at(8), "\u{a0}").unwrap();
+        assert_eq!(body(&s), "Section\u{a0}1");
+        assert!(s.doc.revisions.is_empty(), "untracked without Track Changes");
+    }
+
+    /// Replacing whole paragraphs is one tracked change: Reject All restores the old ones.
+    #[test]
+    fn replace_blocks_is_tracked_when_tracking_is_on() {
+        let new = || {
+            vec![Block::Para(Paragraph::with_text("New one", Default::default())), Block::Para(Paragraph::with_text("New two", Default::default()))]
+        };
+        for (answer, want) in [("review.rejectAll", "Heading\nOld one\nOld two\nAfter"), ("review.acceptAll", "Heading\nNew one\nNew two\nAfter")] {
+            let mut s = Session::new(Document::from_text("Heading\nOld one\nOld two\nAfter"));
+            s.run("review.trackChanges", &json!({"value": true})).unwrap();
+            replace_blocks(&mut s, StoryRef::Body, 1, 3, new()).unwrap();
+            s.run(answer, &json!({})).unwrap();
+            assert_eq!(body(&s), want, "{answer}");
+        }
+
+        let mut s = Session::new(Document::from_text("Heading\nOld one\nOld two\nAfter"));
+        replace_blocks(&mut s, StoryRef::Body, 1, 3, new()).unwrap();
+        assert_eq!(body(&s), "Heading\nNew one\nNew two\nAfter");
+        assert!(s.doc.revisions.is_empty());
+    }
+
+    /// Replacing through the end of the story leaves no empty paragraph after Accept All, and
+    /// Reject All still brings the old paragraphs back whole.
+    #[test]
+    fn a_tracked_replacement_at_the_end_of_the_story_leaves_no_empty_paragraph() {
+        let new = || vec![Block::Para(Paragraph::with_text("New", Default::default()))];
+        for (answer, want) in [("review.rejectAll", "Heading\nOld one\nOld two"), ("review.acceptAll", "Heading\nNew")] {
+            let mut s = Session::new(Document::from_text("Heading\nOld one\nOld two"));
+            s.run("review.trackChanges", &json!({"value": true})).unwrap();
+            replace_blocks(&mut s, StoryRef::Body, 1, 3, new()).unwrap();
+            s.run(answer, &json!({})).unwrap();
+            assert_eq!(body(&s), want, "{answer}");
+            assert_eq!(s.doc.body.len(), want.lines().count(), "{answer}: no paragraph left over");
+        }
+    }
+
+    /// A table in the range can't be marked deleted: the tracked replacement is refused before it
+    /// changes anything, rather than leave an empty table behind after Accept All.
+    #[test]
+    fn a_tracked_replacement_over_a_table_is_refused() {
+        let mut s = Session::new(Document::from_text("Heading\nOld one"));
+        s.doc.body.push(std::sync::Arc::new(Block::Table(wordcraft_doc::Table::new(1, 1, 100.0))));
+        s.doc.body.push(std::sync::Arc::new(Block::Para(Paragraph::with_text("After", Default::default()))));
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        let before = s.doc.clone();
+        assert!(replace_blocks(&mut s, StoryRef::Body, 1, 3, vec![Block::Para(Paragraph::with_text("New", Default::default()))]).is_err());
+        assert_eq!(s.doc.body, before.body, "nothing changed");
     }
 }
 

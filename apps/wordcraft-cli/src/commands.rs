@@ -86,6 +86,71 @@ fn set_author(s: &mut Session, name: &str) -> std::result::Result<(), String> {
     s.run("file.setAuthor", &json!({"name": name})).map(|_| ()).map_err(|e| escape_text(&format!("--author: {e}"), false))
 }
 
+/// Whether the LawCraft module (`law.*` commands) is on: the user's setting (`editing.modules.law`
+/// in the saved preferences, the same one the app writes), or `WORDCRAFT_LAW=1` for one headless
+/// run. Off by default; a run that saves no preferences (`WORDCRAFT_NO_PREFS`) only takes the flag.
+fn law_enabled() -> bool {
+    if std::env::var_os("WORDCRAFT_LAW").is_some_and(|v| !v.is_empty() && v != "0") {
+        return true;
+    }
+    if std::env::var_os("WORDCRAFT_NO_PREFS").is_some() {
+        return false;
+    }
+    wordcraft_control_key::settings_dir().is_some_and(|dir| law_setting_in(&dir))
+}
+
+/// The LawCraft switch saved in settings folder `dir`: the app's settings store (`config.toml`),
+/// or, before the app has moved the old file's settings there, `ui.json`.
+fn law_setting_in(dir: &Path) -> bool {
+    if let Ok(text) = std::fs::read_to_string(dir.join("config.toml")) {
+        let saved = toml::from_str::<toml::Table>(&text).ok();
+        return saved.as_ref().and_then(|t| t.get("editing")?.get("modules")?.get("law")?.as_bool()) == Some(true);
+    }
+    let Ok(bytes) = std::fs::read(dir.join("ui.json")) else { return false };
+    let Ok(saved) = serde_json::from_slice::<Value>(&bytes) else { return false };
+    saved.pointer("/editing/modules/law").and_then(Value::as_bool) == Some(true)
+}
+
+/// Turn the LawCraft module on for a headless session, when it is on.
+fn with_law(mut s: Session) -> Session {
+    enable_law(&mut s);
+    s
+}
+
+/// [`with_law`] for a session that already exists (the MCP bridge's headless backend). Either
+/// way, `file.options` can turn LawCraft on or off later in the run ([`sync_law`]).
+fn enable_law(s: &mut Session) {
+    static SYNC: std::sync::Once = std::sync::Once::new();
+    SYNC.call_once(|| wordcraft_engine::hooks::register_on_modules_changed(sync_law));
+    if law_enabled() {
+        // A headless session keeps no saved preferences, so the flag or the setting decides here.
+        s.prefs.modules.insert(wordcraft_law::MODULE.into(), true);
+        sync_law(s);
+    }
+}
+
+/// Install LawCraft's commands and proofing in a headless session, or take them away, as its
+/// module setting now says: at start, and whenever `file.options` changes the setting.
+fn sync_law(s: &mut Session) {
+    if s.module_enabled(wordcraft_law::MODULE) {
+        // Runs without preferences (`WORDCRAFT_NO_PREFS`) keep profiles in memory only.
+        let dir = if std::env::var_os("WORDCRAFT_NO_PREFS").is_some() { None } else { wordcraft_law::settings_dir() };
+        wordcraft_law::set_profiles_dir(dir);
+    }
+    wordcraft_law::install(s);
+}
+
+/// Print an export's check findings (an applied court profile's, say) to standard error, one per
+/// line; the export itself still went through. A finding's text can come from an imported profile,
+/// so it is escaped as any text from outside is.
+fn report_findings(io: &mut Io, r: &Value) {
+    for f in r.get("findings").and_then(Value::as_array).into_iter().flatten() {
+        let severity = escape_peer(f.get("severity").and_then(Value::as_str).unwrap_or("note"));
+        let message = escape_peer(f.get("message").and_then(Value::as_str).unwrap_or(""));
+        errln!(io, "{severity}: {message}");
+    }
+}
+
 /// `mcp`'s headless backend: a session confined to `roots`, its author `author` when given. The caller confines the
 /// process to the same roots first (`confine_process`), which a test must not do.
 fn headless_mcp(
@@ -96,6 +161,8 @@ fn headless_mcp(
     // The CLI's region, as every other headless session has it, so the first document and `file.new` share its paper (#4728).
     headless.session.system_region = system_region();
     headless.session.doc = headless.session.normal_document();
+    // LawCraft's commands, when the module is on.
+    enable_law(&mut headless.session);
     if let Some(name) = author {
         set_author(&mut headless.session, name)?;
     }
@@ -495,7 +562,7 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
         return Err(CliError::Usage("convert: --format needs an .xml output; it is only for an .xml file".into()));
     }
     let password = password_from(&a.open)?;
-    let mut s = open(&a.input, password.as_deref())?;
+    let mut s = with_law(open(&a.input, password.as_deref())?);
     if a.update_fields {
         update_fields(&mut s, io)?;
     }
@@ -535,6 +602,8 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
         Ok(saved) => saved,
         Err(e) => return Err(if a.strict { refusal(&mut s, e, a.markup, to_png.then_some(1)) } else { engine_error(e) }),
     };
+    // With LawCraft on, the applied court profile's checks run on the export, as in the app.
+    report_findings(io, &saved);
     if to_png {
         for (word, used) in wordcraft_engine::cmd::font::first_page_metric_font_notices(&s, a.markup) {
             report_missing_metric_font(io, word, &used);
@@ -574,7 +643,7 @@ fn inspect(a: FileArgs, io: &mut Io) -> Result<()> {
 fn render(a: RenderArgs, io: &mut Io) -> Result<()> {
     let o = unicode(&a.output)?.to_owned();
     let password = password_from(&a.open)?;
-    let mut s = open(&a.input, password.as_deref())?;
+    let mut s = with_law(open(&a.input, password.as_deref())?);
     let mut params = json!({"path": o, "page": a.page, "scale": a.scale, "strict": a.strict});
     if a.strict {
         // The check and its report must see the page as it is written.
@@ -585,6 +654,7 @@ fn render(a: RenderArgs, io: &mut Io) -> Result<()> {
         Err(e) if a.strict => return Err(refusal(&mut s, e, false, Some(a.page))),
         Err(e) => return Err(engine_error(e)),
     };
+    report_findings(io, &r);
     write_stdout(io, |o| writeln!(o, "{r}"))
 }
 
@@ -667,12 +737,12 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     }
     let mut s = match (from_file, from_template) {
         // The password is read only for a document that is opened: a template run never uses it.
-        (Some(f), _) => open(&f, password_from(&a.open)?.as_deref())?,
+        (Some(f), _) => with_law(open(&f, password_from(&a.open)?.as_deref())?),
         // Both go through `file.new`, which puts a blank document on the region's paper (#3152).
         // `file.new` opens beside the session's first document, which is then closed: the
         // run starts with one open document.
         (None, t) => {
-            let mut s = session(wordcraft_doc::Document::new());
+            let mut s = with_law(session(wordcraft_doc::Document::new()));
             let first = s.document_id();
             let params = t.map_or_else(|| json!({}), |t| json!({"template": t}));
             s.run("file.new", &params).map_err(engine_error)?;
@@ -741,7 +811,9 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
             }
             s.run("file.save", &v)
         };
-        r.map_err(|e| engine_error(format!("{out}: {e}")))?;
+        let saved = r.map_err(|e| engine_error(format!("{out}: {e}")))?;
+        // A court profile's findings, as `convert` and `render` print them: the file is written.
+        report_findings(io, &saved);
         // The confirmation is a result, so it goes to stdout. A reader that hung up only loses it; the remaining saves run.
         stdout.write(io, |w| writeln!(w, "wrote {}", escape_output_path(&out)));
     }
@@ -752,7 +824,7 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
 }
 
 fn commands(a: JsonArgs, io: &mut Io) -> Result<()> {
-    let s = session(wordcraft_doc::Document::new());
+    let s = with_law(session(wordcraft_doc::Document::new()));
     if a.json {
         let list = serde_json::to_string_pretty(&s.registry.describe()).unwrap_or_default();
         write_stdout(io, |o| writeln!(o, "{list}"))
@@ -826,6 +898,8 @@ fn mcp(a: McpArgs, io: &mut Io) -> Result<()> {
             config.when_closed = a.when_closed.as_deref().and_then(wordcraft_mcp::live::WhenAppClosed::parse);
             config.author = a.author;
             config.system_region = Some(system_region());
+            // A headless fallback offers what `mcp --headless` does: LawCraft, when it is on.
+            config.prepare = Some(enable_law);
             config.launch = std::env::current_exe().ok().and_then(|exe| wordcraft_mcp::live::launcher(&exe));
             let while_on = if flag { "AI agents are on in ArtCraft Launcher" } else { "File › Options › Agents lets AI agents use it" };
             errln!(

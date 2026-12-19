@@ -996,3 +996,31 @@ fn invisible_characters_are_escaped_and_json_lines_still_parse_back() {
     assert!(line.contains("\\ud800") || line.contains("\\udb40"), "{line}");
     assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), value);
 }
+
+/// The switch the app saves in its settings store turns LawCraft on for headless runs, as the
+/// old `ui.json` did before the app moved it.
+#[test]
+fn the_law_switch_is_read_from_the_settings_store() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-cli-law-setting-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(!law_setting_in(&dir), "off with nothing saved");
+    std::fs::write(dir.join("ui.json"), r#"{"editing": {"modules": {"law": true}}}"#).unwrap();
+    assert!(law_setting_in(&dir), "the old file, before the move");
+    std::fs::write(dir.join("config.toml"), "[editing.modules]\nlaw = true\n").unwrap();
+    assert!(law_setting_in(&dir));
+    std::fs::write(dir.join("config.toml"), "[editing.modules]\nlaw = false\n").unwrap();
+    assert!(!law_setting_in(&dir), "the settings store wins over the old file");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Turned on or off with `file.options` in a headless run, LawCraft's commands come and go
+/// before the next command, as the setting says.
+#[test]
+fn file_options_turns_lawcraft_on_and_off_in_a_headless_run() {
+    let mut s = with_law(session(wordcraft_doc::Document::new()));
+    s.run("file.options", &json!({"modules": {"law": true}})).unwrap();
+    assert!(s.run("law.profiles.list", &json!({})).is_ok(), "on: the next command finds it");
+    s.run("file.options", &json!({"modules": {"law": false}})).unwrap();
+    assert!(s.run("law.profiles.list", &json!({})).is_err(), "off: it is gone");
+}

@@ -156,6 +156,10 @@ pub struct LiveConfig {
     /// flag. With it the roots are for headless work only and the window confines calls to its own
     /// agent folders, as before the person's own consent.
     pub bind_roots: bool,
+    /// Prepares each headless session as the host's own headless sessions are prepared (an
+    /// optional module the person turned on, such as LawCraft), so falling back from the window
+    /// keeps what the host offers. `None`: a core session.
+    pub prepare: Option<fn(&mut wordcraft_engine::Session)>,
 }
 
 impl LiveConfig {
@@ -173,6 +177,7 @@ impl LiveConfig {
             allowed: agents_allowed_now,
             default_folder: craft::control::agents::default_folder(APP_NAME),
             bind_roots: true,
+            prepare: None,
         }
     }
 
@@ -199,7 +204,12 @@ pub struct Live {
 }
 
 /// A headless session confined to `folders`: never one without folders (rule 18).
-fn headless(folders: &HeadlessFolders, author: Option<&str>, region: Option<&wordcraft_engine::Region>) -> Result<Arc<Mutex<Headless>>, String> {
+fn headless(
+    folders: &HeadlessFolders,
+    author: Option<&str>,
+    region: Option<&wordcraft_engine::Region>,
+    prepare: Option<fn(&mut wordcraft_engine::Session)>,
+) -> Result<Arc<Mutex<Headless>>, String> {
     let read = folders.read.first().map(PathBuf::as_path);
     let roots = AutomationRoots::new(read, folders.write.as_deref())?.ok_or_else(|| {
         format!(
@@ -211,6 +221,9 @@ fn headless(folders: &HeadlessFolders, author: Option<&str>, region: Option<&wor
     if let Some(region) = region {
         session.session.system_region = region.clone();
         session.session.doc = session.session.normal_document();
+    }
+    if let Some(prepare) = prepare {
+        prepare(&mut session.session);
     }
     if let Some(name) = author {
         session.session.run("file.setAuthor", &serde_json::json!({"name": name})).map_err(|e| format!("--author: {e}"))?;
@@ -232,13 +245,14 @@ impl Live {
             allowed,
             default_folder,
             bind_roots,
+            prepare,
         } = cfg;
         let consent = move |dir: &Path| {
             let saved = read_integrations(dir);
             Consent::new(allowed(saved.connect_agents), saved.agents)
         };
         let connect = |w: &Window| Ok(Arc::new(Mutex::new(Remote::window(&w.addr(), w.token.clone()))));
-        let make_headless = move |folders: &HeadlessFolders| headless(folders, author.as_deref(), system_region.as_ref());
+        let make_headless = move |folders: &HeadlessFolders| headless(folders, author.as_deref(), system_region.as_ref(), prepare);
         let mut shared = agents::LiveConfig::new(APP_NAME, config_dir.clone(), consent, connect, make_headless);
         shared.when_closed = when_closed;
         shared.read_roots = read_root.clone().into_iter().collect();

@@ -1,3 +1,4 @@
+use super::generated::{has_switch, switch_value};
 use super::*;
 use crate::Session;
 
@@ -514,6 +515,53 @@ fn table_of_authorities_updates() {
     s.run("references.updateAuthorities", &json!({})).unwrap();
     let after = s.doc.plain_text(StoryRef::Body);
     assert!(after.matches("Doe v. Roe").count() > t.matches("Doe v. Roe").count(), "{after}");
+}
+
+/// A table of authorities per category (TOA `\c`) lists only that category's marks, and `\p`
+/// prints "passim" for an authority cited on five or more pages, as Word does.
+#[test]
+fn table_of_authorities_categories_and_passim() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Smith v. Jones\nSection 1.010\nTail"));
+    s.run("select.text", &json!({"text": "Smith v. Jones"})).unwrap();
+    s.run("references.markCitation", &json!({"category": 1})).unwrap();
+    s.run("select.text", &json!({"text": "Section 1.010"})).unwrap();
+    s.run("references.markCitation", &json!({"category": 2})).unwrap();
+    assert!(s.run("references.markCitation", &json!({"entry": "x", "category": 17})).is_err());
+    assert!(fields(&s).iter().any(|f| f.0 == "TA \\l \"Smith v. Jones\" \\c 1"), "{:?}", fields(&s));
+    for k in 0..5 {
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("text.pageBreak", &json!({})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": format!("Again {k}")})).unwrap();
+    }
+    for k in 0..5 {
+        s.run("select.text", &json!({"text": format!("Again {k}")})).unwrap();
+        s.run("references.markCitation", &json!({"entry": "Smith v. Jones", "category": 1})).unwrap();
+    }
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("references.tableOfAuthorities", &json!({"category": 1, "passim": true, "title": "Cases"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("references.tableOfAuthorities", &json!({"category": 2, "title": "Statutes"})).unwrap();
+    assert!(fields(&s).iter().any(|f| f.0 == "TOA \\c \"1\" \\p"), "{:?}", fields(&s));
+    let t = s.doc.plain_text(StoryRef::Body);
+    assert!(t.contains("Smith v. Jones\tpassim"), "{t}");
+    assert!(t.contains("Section 1.010\t1"), "{t}");
+    let cases = t.find("Cases").unwrap();
+    let statutes = t.find("Statutes").unwrap();
+    let sec = t.rfind("Section 1.010\t").unwrap();
+    assert!(sec > statutes && statutes > cases, "statutes listed under Statutes only: {t}");
+    assert!(!t[cases..statutes].contains("Section 1.010"), "{t}");
+    assert!(s.run("references.tableOfAuthorities", &json!({"category": 0})).is_err());
+}
+
+#[test]
+fn field_switch_values() {
+    assert_eq!(switch_value(r#"TOA \h \c "4" \p"#, 'c').as_deref(), Some("4"));
+    assert_eq!(switch_value(r#"TA \l "Doe, 1 U.S. 1 \c" \c 2"#, 'c').as_deref(), Some("2"));
+    assert_eq!(switch_value("TOA", 'c'), None);
+    assert!(has_switch(r#"TOA \c "1" \p"#, 'p') && !has_switch(r#"TOA \c "1""#, 'p'));
 }
 
 /// #3856: the table of figures and the table of authorities write each page as its footer shows
@@ -1041,4 +1089,57 @@ fn update_fields_keeps_a_table_of_figures_pages_beside_a_table_of_contents() {
     }
     s.run("references.updateFields", &json!({"all": true})).unwrap();
     assert_eq!(list_entries(&s), inserted);
+}
+
+/// A category given but not 1-16, a negative one too, is an error: it is never taken as left out
+/// (a default-category mark, a table of every category).
+#[test]
+fn a_negative_category_is_refused_not_ignored() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("text.insert", &json!({"text": "Roe v. Wade"})).unwrap();
+    let before = s.doc.clone();
+    for id in ["references.markCitation", "references.tableOfAuthorities"] {
+        let e = s.run(id, &json!({"entry": "Roe v. Wade", "category": -1})).unwrap_err();
+        assert!(e.to_string().contains("1-16"), "{id}: {e}");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), before.plain_text(StoryRef::Body), "{id} changed nothing");
+    }
+    s.run("references.markCitation", &json!({"entry": "Roe v. Wade"})).unwrap();
+}
+
+/// A table of authorities names the page a citation is on with the table in place: its entries
+/// can push a citation that ended page 1 onto page 2.
+#[test]
+fn a_table_of_authorities_names_the_page_its_own_entries_push_a_citation_onto() {
+    use crate::cmd::references::{page_at, page_formats, page_text};
+    for fillers in 20..50 {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("text.newParagraph", &json!({})).unwrap();
+        for _ in 0..fillers {
+            s.run("text.insert", &json!({"text": "Filler line."})).unwrap();
+            s.run("text.newParagraph", &json!({})).unwrap();
+        }
+        s.run("text.insert", &json!({"text": "Roe v. Wade"})).unwrap();
+        s.run("references.markCitation", &json!({"entry": "Roe v. Wade", "category": 1})).unwrap();
+        s.run("caret.docStart", &json!({})).unwrap();
+        s.run("references.tableOfAuthorities", &json!({"category": 1})).unwrap();
+        let text = s.doc.plain_text(StoryRef::Body);
+        let listed = text.lines().find_map(|l| l.strip_prefix("Roe v. Wade\t")).unwrap_or_else(|| panic!("{fillers}: no entry: {text}")).to_string();
+        let mark = s
+            .doc
+            .para_paths(StoryRef::Body)
+            .into_iter()
+            .find_map(|path| {
+                let p = s.doc.para(StoryRef::Body, &path)?;
+                let off = p
+                    .object_offsets()
+                    .into_iter()
+                    .find(|off| matches!(p.object_at(*off), Some(InlineObject::Field { instr, .. }) if instr.starts_with("TA ")))?;
+                Some(Pos { story: StoryRef::Body, path, off })
+            })
+            .expect("the mark");
+        let formats = page_formats(&s);
+        let layout = s.page_layout();
+        let (_, n, fmt) = page_at(&layout, &formats, &mark).expect("the mark's page");
+        assert_eq!(listed, page_text(n, fmt), "{fillers} filler paragraphs");
+    }
 }

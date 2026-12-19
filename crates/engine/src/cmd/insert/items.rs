@@ -35,24 +35,60 @@ fn story_has_page_field(doc: &wordcraft_doc::Document, story: StoryRef, except: 
     false
 }
 
-fn page_number_paragraph(style: &str, align: Align, x_of_y: bool) -> Result<Paragraph, CmdError> {
+fn page_number_paragraph(style: &str, align: Align, x_of_y: bool, prefix: &str) -> Result<Paragraph, CmdError> {
     let field = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
     let mut para = Paragraph::new().styled(style);
     para.props.align = Some(align);
     para.props.tabs = Some(vec![TabStop { pos: 0.0, align: TabAlign::Clear, leader: Default::default() }]);
     if x_of_y {
-        para.insert_text(0, "Page  of ", &CharProps::default())?;
-        para.insert_object(5, field, &CharProps { bold: Some(true), ..Default::default() })?;
+        // Offsets are byte offsets, so a prefix's `len()` is where the PAGE field goes.
+        let page_pos = if prefix.is_empty() {
+            para.insert_text(0, "Page  of ", &CharProps::default())?;
+            5
+        } else {
+            para.insert_text(0, prefix, &CharProps::default())?;
+            prefix.len()
+        };
+        para.insert_object(page_pos, field, &CharProps { bold: Some(true), ..Default::default() })?;
+        if !prefix.is_empty() {
+            para.insert_text(para.len(), " of ", &CharProps::default())?;
+        }
         let end = para.len();
         para.insert_object(
             end,
             InlineObject::Field { instr: "NUMPAGES".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() },
             &CharProps { bold: Some(true), ..Default::default() },
         )?;
-    } else {
+    } else if prefix.is_empty() {
         para.insert_object(0, field, &CharProps::default())?;
+    } else {
+        para.insert_text(0, prefix, &CharProps::default())?;
+        para.insert_object(prefix.len(), field, &CharProps::default())?;
     }
     Ok(para)
+}
+
+/// Record an asked-for prefix on every section that shows header or footer part `id`, its own
+/// or inherited from an earlier section: the number they all show changed, so the prefix their
+/// contents entries name changes with it. An empty prefix clears it.
+fn set_page_num_prefix(s: &mut Session, id: u32, header: bool, prefix: Option<&str>) {
+    let Some(pfx) = prefix else { return };
+    let mut shown = [None, None, None];
+    let mut ends = Vec::new();
+    for (end, sect) in s.doc.sections() {
+        let set = if header { &sect.headers } else { &sect.footers };
+        for (slot, own) in shown.iter_mut().zip([set.first, set.even, set.default]) {
+            if own.is_some() {
+                *slot = own;
+            }
+        }
+        if shown.contains(&Some(id)) {
+            ends.push(end);
+        }
+    }
+    for end in ends {
+        s.doc.section_mut(end).page_num_prefix = if pfx.is_empty() { None } else { Some(pfx.to_string()) };
+    }
 }
 
 // Only cached display text is transferable; instructions, flags and formatting remain part of ownership.
@@ -76,8 +112,19 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
         _ => Align::Center,
     };
     let x_of_y = p::str(v, "format").is_some_and(|f| f.contains("of"));
+    let prefix_param = p::str(v, "prefix");
+    if prefix_param.is_some_and(|p| p.chars().count() > 16) {
+        return Err(CmdError::Params("`prefix` is at most 16 characters".into()));
+    }
     let field = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
     if position == "current" {
+        // A prefix belongs to a section's header or footer number, which its contents entries
+        // name too: a number at the caret has none to keep.
+        if prefix_param.is_some_and(|p| !p.is_empty()) {
+            return Err(CmdError::Params(
+                "`prefix` goes with a header or footer page number (`position` \"top\" or \"bottom\"), not the current position".into(),
+            ));
+        }
         let props = s.typing_props();
         let at = delete_selection(s)?;
         let end = s.doc.insert_object(&at, field, &props)?;
@@ -88,7 +135,12 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
     let id = shown_or_create_hf_part(s, header);
     let story = StoryRef::Part(id);
     let style = if header { "Header" } else { "Footer" };
-    let mut para = page_number_paragraph(style, align, x_of_y)?;
+    // A generated number may already carry the section's prefix (or the one asked for now). Left
+    // out, the prefix stays the section's; an empty one clears it.
+    let current_prefix = crate::cmd::page::sect(s).page_num_prefix.unwrap_or_default();
+    let prefix = prefix_param.unwrap_or(current_prefix.as_str());
+    let mut para = page_number_paragraph(style, align, x_of_y, prefix)?;
+    let prefixes: BTreeSet<&str> = ["", current_prefix.as_str(), prefix].into_iter().collect();
     // Replace only a top-level paragraph matching our generated structure. User text,
     // field switches/metadata and paragraph/run formatting must not be mistaken for a gallery number.
     // Cached field results and paragraph-mark formatting survive gallery changes and identical requests.
@@ -99,8 +151,9 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
                 let Some(align @ (Align::Left | Align::Center | Align::Right)) = existing.props.align else { return None };
                 [false, true]
                     .into_iter()
-                    .any(|x_of_y| {
-                        page_number_paragraph(style, align, x_of_y).is_ok_and(|mut p| {
+                    .flat_map(|x_of_y| prefixes.iter().map(move |pfx| (x_of_y, *pfx)))
+                    .any(|(x_of_y, pfx)| {
+                        page_number_paragraph(style, align, x_of_y, pfx).is_ok_and(|mut p| {
                             if p.objects.len() != existing.objects.len() {
                                 return false;
                             }
@@ -114,17 +167,19 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
         });
         // More than one PAGE makes ownership ambiguous, including in tables or anchored text
         // boxes. The traversal visits each story once so cycles cannot hang insertion.
-        if let Some((i, existing)) = generated
-            && !story_has_page_field(&s.doc, story, Some(i))
-        {
-            para.mark = existing.mark.clone();
-            copy_page_number_results(&mut para, existing);
-            let replacement = para_block(para);
-            if s.doc.story(story).and_then(|blocks| blocks.get(i)) != Some(&replacement) {
-                let block = s.doc.story_mut(story)?.get_mut(i).ok_or_else(|| CmdError::Failed("page-number paragraph is missing".into()))?;
-                *block = replacement;
-            }
+        // The prefix changes only with the number that shows it: a header or footer whose number
+        // isn't one this command made keeps both.
+        let Some((i, existing)) = generated.filter(|(i, _)| !story_has_page_field(&s.doc, story, Some(*i))) else {
+            return Ok(json!({"story": id, "replaced": false}));
+        };
+        para.mark = existing.mark.clone();
+        copy_page_number_results(&mut para, existing);
+        let replacement = para_block(para);
+        if s.doc.story(story).and_then(|blocks| blocks.get(i)) != Some(&replacement) {
+            let block = s.doc.story_mut(story)?.get_mut(i).ok_or_else(|| CmdError::Failed("page-number paragraph is missing".into()))?;
+            *block = replacement;
         }
+        set_page_num_prefix(s, id, header, prefix_param);
         return Ok(json!({"story": id}));
     }
     let blocks = s.doc.story_mut(story)?;
@@ -141,6 +196,7 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     blocks.push(para_block(para));
+    set_page_num_prefix(s, id, header, prefix_param);
     Ok(json!({"story": id}))
 }
 

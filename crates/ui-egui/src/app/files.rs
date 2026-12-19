@@ -592,6 +592,11 @@ impl WordApp {
             self.status(tl!("Wait for the print job to finish submitting before closing."));
             return false;
         }
+        // An add-in's options page saves what it has pending first; when it can't, the window
+        // stays open and the page shows why.
+        if !self.leave_addin_page() {
+            return false;
+        }
         if self.quit_requested {
             // A quit that found nothing unsaved: the close that ends it has committed the focused field's typed text,
             // which is asked about like any other change (#8790). Once only, so an answered prompt is not asked again.
@@ -629,6 +634,11 @@ impl WordApp {
     pub(super) fn close_document(&mut self, params: &Value) -> Result<Value, String> {
         if let Some(result) = self.raise_closing() {
             return Ok(result);
+        }
+        // An add-in's options page shown in this window saves what it has pending first; when it
+        // can't, the window and its document stay, and the page shows why.
+        if !self.leave_addin_page() {
+            return Ok(json!({"closed": false, "reason": "the options page has changes that could not be saved"}));
         }
         if self.closes_only_its_window("file.close", params) {
             // `save: true` still writes the document, which stays open in the other windows.

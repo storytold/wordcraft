@@ -40,6 +40,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("fonts", Class::Layer(1)),
     ("layout", Class::Layer(2)),
     ("docx", Class::Layer(2)),
+    ("law-docx", Class::Layer(2)),
     ("docbin", Class::Layer(2)),
     ("formats", Class::Layer(2)),
     ("render", Class::Layer(3)),
@@ -47,7 +48,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("engine", Class::Layer(4)),
     ("mcp", Class::Layer(5)),
     ("zotero", Class::Layer(5)),
+    ("law", Class::Layer(5)),
     ("ui-egui", Class::Layer(6)),
+    ("law-ui", Class::Layer(6)),
     ("testkit", Class::Testkit),
     // apps and tooling
     ("wordcraft", Class::Exempt),
@@ -57,8 +60,9 @@ pub const TABLE: &[(&str, Class)] = &[
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later):
-/// in L1 `fonts` may use `doc`, and in L2 `formats` uses `docx`.
-pub const INTRA_LAYER_ORDER: &[&[&str]] = &[&["doc", "fonts"], &["docx", "formats"]];
+/// in L1 `fonts` may use `doc`; in L2 `formats` uses `docx`, and `law-docx` comes before both
+/// (it only rewrites the package's settings part); in L6 `law-ui` plugs into `ui-egui`.
+pub const INTRA_LAYER_ORDER: &[&[&str]] = &[&["doc", "fonts"], &["law-docx", "docx", "formats"], &["ui-egui", "law-ui"]];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
     let (from, to) = (short_name(from), short_name(to));

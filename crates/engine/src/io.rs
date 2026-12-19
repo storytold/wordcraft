@@ -81,6 +81,10 @@ pub struct ExportOptions {
     /// face can draw, a picture that is missing or can't be decoded); else the save fails with
     /// `strict: …` (#6005). Ignored for other formats.
     pub strict: bool,
+    /// The pages a PDF holds, by index in the layout (a print job's page selection); `None`: every
+    /// page. A check that exports the document to look at it (court profile searchability) then
+    /// looks at the pages the job writes.
+    pub pdf_pages: Option<Vec<usize>>,
 }
 
 /// A document password: wiped from memory when dropped, never printed (`Debug` shows `***`).
@@ -373,7 +377,26 @@ pub(crate) fn read_json_file_bounded<T: serde::de::DeserializeOwned>(
 /// Read a Word package (decrypted with `password` if it is encrypted), bringing in its
 /// alternative format chunks (`w:altChunk`) as Word does when it opens one: see [`import_chunk`].
 pub(crate) fn read_docx(bytes: &[u8], password: Option<&str>) -> Result<Document, wordcraft_docx::DocxError> {
-    wordcraft_docx::read_with(bytes, &wordcraft_docx::ReadOptions { password, chunks: Some(&import_chunk) })
+    // Decrypt once, so the page-number prefix hook reads the same package bytes as the reader.
+    let decrypted;
+    let package: &[u8] = if wordcraft_docx::is_encrypted(bytes) {
+        decrypted = wordcraft_docx::decrypt(bytes, password)?;
+        decrypted.as_slice()
+    } else {
+        bytes
+    };
+    let mut doc = wordcraft_docx::read_with(package, &wordcraft_docx::ReadOptions { password: None, chunks: Some(&import_chunk) })?;
+    // A section's page-number prefix rides in `w:docVars` (`w:sectPr` has no extension slot).
+    wordcraft_law_docx::apply_page_num_prefixes(&mut doc, package).map_err(|e| wordcraft_docx::DocxError::Zip(e.to_string()))?;
+    Ok(doc)
+}
+
+/// After a Word package save, write each section's page-number prefix into `w:docVars`.
+fn write_page_num_prefixes(ext: &str, mut bytes: Vec<u8>, doc: &Document) -> Result<Vec<u8>, String> {
+    if wordcraft_docx::Flavor::from_ext(ext).is_some() {
+        wordcraft_law_docx::write_page_num_prefixes(&mut bytes, doc).map_err(|e| e.to_string())?;
+    }
+    Ok(bytes)
 }
 
 /// An alternative format chunk in a format the docx reader leaves to the format importers, as a
@@ -570,7 +593,7 @@ pub fn save_bytes_opts(name: &str, doc: &Document, opts: &ExportOptions) -> Resu
         }
         "json" => serde_json::to_vec_pretty(doc).map_err(|e| e.to_string()),
         other => match crate::io_ext::save(other, doc, opts) {
-            Some(r) => r,
+            Some(r) => write_page_num_prefixes(other, r?, doc),
             None => Err(format!("{name}: can't save as `.{other}`")),
         },
     }

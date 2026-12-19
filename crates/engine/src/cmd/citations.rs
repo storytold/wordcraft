@@ -21,12 +21,12 @@ mod styles;
 use cross_refs::cross_ref;
 pub(crate) use cross_refs::leading_breaks;
 pub use cross_refs::{caption_labels, ref_targets};
-#[cfg(test)]
-use generated::ENTRY_STYLE;
+pub use generated::ENTRY_STYLE;
 pub(crate) use generated::generated_list;
 use generated::table_of_figures;
 pub use generated::{figures_instr, update_generated};
 pub(super) use generated::{is_list_entry, wrapped_list};
+pub use generated::{switch_value, ta_field};
 pub use render::{cite, entry};
 pub use sources::update_citations;
 use sources::{citation, sources};
@@ -75,16 +75,26 @@ pub fn specs() -> Vec<CommandSpec> {
             if entry.is_empty() {
                 return Err(CmdError::Params("select a citation or give `entry`".into()));
             }
+            let category = category_param(v)?;
             let (_, b) = s.sel.ordered();
-            s.doc.insert_object(&b, InlineObject::Field { instr: format!("TA \\l \"{}\"", entry.replace('"', "")), result: String::new(), locked: false, dirty: false, code: false, form: String::new() }, &CharProps { hidden: Some(true), ..Default::default() })?;
+            s.doc.insert_object(&b, ta_field(&entry, category), &CharProps { hidden: Some(true), ..Default::default() })?;
             Ok(json!({"entry": entry}))
         })
-        .params(r#"{"entry"?: string}"#)
+        .params(r#"{"entry"?: string, "category"?: 1-16 (Word's categories: 1 Cases, 2 Statutes, 3 Other Authorities, 4 Rules, 5 Treatises, 6 Regulations, 7 Constitutional Provisions)}"#)
         .key(super::non_mac("Alt+Shift+I")),
-        CommandSpec::new("references.tableOfAuthorities", "Insert Table of Authorities", "References › Table of Authorities", |s, _| {
-            generated_list(s, "TOA", "Table of Authorities")?;
+        CommandSpec::new("references.tableOfAuthorities", "Insert Table of Authorities", "References › Table of Authorities", |s, v| {
+            let mut instr = String::from("TOA");
+            if let Some(c) = category_param(v)? {
+                instr.push_str(&format!(" \\c \"{c}\""));
+            }
+            if p::bool(v, "passim").unwrap_or(false) {
+                instr.push_str(" \\p");
+            }
+            let title: String = p::str(v, "title").unwrap_or("Table of Authorities").chars().filter(|c| !c.is_control()).take(255).collect();
+            generated_list(s, &instr, &title)?;
             sel_result(s)
-        }),
+        })
+        .params(r#"{"category"?: 1-16 (TOA \c: only citations marked with that category), "passim"?: bool (TOA \p: "passim" for an authority cited on five or more pages), "title"?: string}"#),
         CommandSpec::new("references.updateAuthorities", "Update Table", "References › Table of Authorities", |s, _| {
             update_generated(s)?;
             sel_result(s)
@@ -104,3 +114,17 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests;
+
+/// A table-of-authorities category given as `category`: `None` when it is left out (or null),
+/// else 1-16. Any other value given, a negative one too, is an error, never taken as left out.
+fn category_param(v: &Value) -> Result<Option<u8>, CmdError> {
+    match v.get("category") {
+        None | Some(Value::Null) => Ok(None),
+        Some(c) => c
+            .as_u64()
+            .filter(|c| (1..=16).contains(c))
+            .and_then(|c| u8::try_from(c).ok())
+            .map(Some)
+            .ok_or_else(|| CmdError::Params("`category` is 1-16".into())),
+    }
+}

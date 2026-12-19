@@ -11,6 +11,7 @@ use wordcraft_engine::{CmdResult, Session};
 
 use super::screenshots::render_png;
 use crate::{WordApp, documents::Parked};
+use wordcraft_engine::file_access;
 
 fn ok(v: Value) -> Reply {
     Reply::from_result(Ok(v))
@@ -268,9 +269,11 @@ fn run_parked_command(session: &mut Session, parked: Option<&mut Parked>, comman
 /// Dispatches one control request: commands and inspection, parity, the library's input and
 /// dialog methods, screenshots and renders, resize, focus, clipboard and quit, and unknown ids as
 /// commands. It refuses closing unsaved work and document operations without a document.
+/// Every request is automation, whichever document it addresses and however it reaches a
+/// command: work only a person may do (approving a court profile) refuses all of them.
 pub fn handle(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) -> Reply {
     let before = app.session.document_id();
-    let outcome = handle_request(app, ctx, req);
+    let outcome = file_access::invoke_automation(|| handle_request(app, ctx, req));
     // A document a script opened doesn't bring up the missing-fonts box.
     let after = app.session.document_id();
     if after != before {
@@ -395,10 +398,10 @@ fn handle_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) 
             if let Some(e) = close_refused(app, id, &params) {
                 return err(e);
             }
-            match app.execute(id, params) {
+            file_access::invoke_automation(|| match app.execute(id, params) {
                 Ok(v) => ok(v),
                 Err(e) => err(e),
-            }
+            })
         }
         "engine.commands" => {
             let reg = app.session.registry.clone();
@@ -496,10 +499,10 @@ fn handle_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) 
             if let Some(e) = close_refused(app, other, p) {
                 return err(e);
             }
-            match app.execute(other, p.clone()) {
+            file_access::invoke_automation(|| match app.execute(other, p.clone()) {
                 Ok(v) => ok(v),
                 Err(e) => err(e),
-            }
+            })
         }
     }
 }

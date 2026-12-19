@@ -475,13 +475,18 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     // The pages below are laid out with what changed so far (the new numbers, the field just
     // inserted), and as a revision of their own: a refused command must not leave them cached.
     s.touch();
-    let mut pages: std::collections::HashMap<String, (u32, NumFormat)> = Default::default();
+    // Each bookmark's page number, format and section prefix, as the layout shows a PAGEREF.
+    let mut pages: std::collections::HashMap<String, (u32, NumFormat, String)> = Default::default();
     let formats = page_formats(s);
     let marks = s.doc.bookmarks();
+    let sections: Vec<Option<String>> = s.doc.sections().into_iter().map(|(_, sec)| sec.page_num_prefix.clone()).collect();
     for (name, pos) in marks {
         let pos = bookmark_page_pos(&s.doc, &name, pos);
         let l = s.page_layout();
-        let page_info = page_at(&l, &formats, &pos).map_or((1, NumFormat::Decimal), |(_, n, fmt)| (n, fmt));
+        let page_info = page_at(&l, &formats, &pos).map_or((1, NumFormat::Decimal, String::new()), |(i, n, fmt)| {
+            let prefix = l.pages.get(i).and_then(|pg| sections.get(pg.section).cloned().flatten()).unwrap_or_default();
+            (n, fmt, prefix)
+        });
         pages.entry(name).or_insert(page_info);
     }
     let stories: Vec<StoryRef> =
@@ -563,9 +568,9 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
                             })
                         }
                     } else if !has_switch(instr, 'p') {
-                        pages.get(target).map(|(num, page_fmt)| {
+                        pages.get(target).map(|(num, page_fmt, prefix)| {
                             let fmt = wordcraft_layout::fields::format_switch(instr).unwrap_or(*page_fmt);
-                            wordcraft_layout::fields::field_number(instr, fmt, *num)
+                            format!("{prefix}{}", wordcraft_layout::fields::field_number(instr, fmt, *num))
                         })
                     } else {
                         None
@@ -642,7 +647,8 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
         return Ok(());
     }
     crate::cmd::citations::update_citations(s)?;
-    update_toc(s)
+    update_toc(s)?;
+    crate::hooks::run_on_update_fields(s)
 }
 
 /// Refresh every unlocked `DATE` and `TIME` field to now, as Word does whenever it shows,

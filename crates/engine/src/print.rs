@@ -225,6 +225,18 @@ impl Session {
         self.print_pdf_with(v, false)
     }
 
+    /// The pages a print job with settings `v` writes, by index in the layout, each once (copies
+    /// and imposition repeat or arrange them; they add no page the job doesn't have).
+    fn print_page_selection(&self, v: &Value) -> Result<Vec<usize>, CmdError> {
+        let markup = crate::cmd::file::export_options(self, v);
+        let out = crate::cmd::references::output_fields(&self.doc);
+        let doc = out.as_ref().unwrap_or(&self.doc);
+        let lay = self.output_layout_of(doc, markup.markup, !markup.markup);
+        let mut single = v.clone();
+        single["copies"] = json!(1);
+        Ok(plan(&single, lay.pages.len(), self.current_pages(&lay))?.pages)
+    }
+
     /// Render a shared sheet plan for a saved PDF or an annotation-free printer job.
     fn print_pdf_with(&self, v: &Value, links: bool) -> Result<(Vec<u8>, PrintPlan), CmdError> {
         if !v.is_object() {
@@ -265,11 +277,16 @@ impl Session {
 pub(crate) fn print_pdf_to_file(s: &mut Session, v: &Value) -> Result<Value, CmdError> {
     let path = p::req_str(v, "path")?;
     let path = if path.to_ascii_lowercase().ends_with(".pdf") { path.to_string() } else { format!("{path}.pdf") };
+    // Printing to PDF is an export too: the applied profile's checks run before anything is
+    // written (PDF verification included, since the output is a PDF), on the pages the job writes.
+    let mut opts = crate::cmd::file::export_options(s, v);
+    opts.pdf_pages = Some(s.print_page_selection(v)?);
+    let findings = s.run_export_checks(&opts, "pdf");
     let (bytes, plan) = s.print_pdf(v)?;
     // Through `io`, so an agent confined to an automation write root (#769) can't print elsewhere.
     #[cfg(not(target_arch = "wasm32"))]
     crate::io::write_file(&path, &bytes).map_err(CmdError::Failed)?;
-    Ok(json!({"path": path, "pages": plan.pages.len(), "chosen": plan.chosen, "copies": plan.copies, "bytes": bytes.len()}))
+    Ok(json!({"path": path, "pages": plan.pages.len(), "chosen": plan.chosen, "copies": plan.copies, "bytes": bytes.len(), "findings": findings}))
 }
 
 #[cfg(test)]
