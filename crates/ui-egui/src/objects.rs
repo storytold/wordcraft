@@ -1089,9 +1089,9 @@ fn drop(app: &mut WordApp, d: &ObjectGesture) {
         let pos = object.pos();
         let on_itself = to.story == pos.story && to.path == pos.path && (to.off == pos.off || to.off == pos.off + OBJ.len_utf8());
         if d.copy {
-            let _ = app.run("arrange.copyTo", json!({"to": to}));
+            let _ = app.run_keep_view("arrange.copyTo", json!({"to": to}));
         } else if !on_itself {
-            let _ = app.run("arrange.bounds", json!({"to": to}));
+            let _ = app.run_keep_view("arrange.bounds", json!({"to": to}));
         }
         return;
     }
@@ -1100,9 +1100,9 @@ fn drop(app: &mut WordApp, d: &ObjectGesture) {
         return;
     }
     if d.copy {
-        let _ = app.run("arrange.copyTo", json!({"page": d.to_page, "x": r.x, "y": r.y}));
+        let _ = app.run_keep_view("arrange.copyTo", json!({"page": d.to_page, "x": r.x, "y": r.y}));
     } else {
-        let _ = app.run("arrange.bounds", json!({"page": d.to_page, "x": r.x, "y": r.y}));
+        let _ = app.run_keep_view("arrange.bounds", json!({"page": d.to_page, "x": r.x, "y": r.y}));
     }
 }
 
