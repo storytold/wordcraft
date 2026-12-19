@@ -2849,6 +2849,58 @@ fn fld_end_in_choice_only_alternate_content_does_not_close_earlier_begin() {
     assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
 }
 
+/// An end in each branch of an mc:AlternateContent with no begin open anywhere is extra whichever branch is chosen
+/// (#11454).
+#[test]
+fn fld_end_in_every_alternative_with_nothing_open_is_unbalanced() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"end\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"end\"/></mc:Fallback>",
+        "</mc:AlternateContent></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+}
+
+/// An end in each branch closes the visible begin before the block, so the visible end after it is extra whichever
+/// branch is chosen (#11454).
+#[test]
+fn fld_end_after_alternatives_that_each_close_the_visible_begin_is_unbalanced() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>",
+        "<w:r><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"end\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"end\"/></mc:Fallback>",
+        "</mc:AlternateContent></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+}
+
+/// When only one branch holds the end that closes the visible begin, the visible end after the block is extra in
+/// one outcome and balanced in the other: the pairing is undecided (Incomplete), neither Pass nor Fail.
+#[test]
+fn fld_end_after_one_alternative_that_closes_the_visible_begin_is_undecided() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>",
+        "<w:r><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"end\"/></mc:Choice>",
+        "<mc:Fallback><w:t/></mc:Fallback>",
+        "</mc:AlternateContent></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(!has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+}
+
 /// An mc:AlternateContent that holds no field cannot hide a begin: a stray field end after it is still unbalanced.
 #[test]
 fn fld_end_after_alternate_content_without_field_is_still_unbalanced() {

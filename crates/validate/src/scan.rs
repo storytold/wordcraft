@@ -1943,6 +1943,8 @@ fn enter_alt(
             fld_open: 0,
             fld_in,
             fld_max_open: None,
+            fld_extra: (0, 0),
+            fld_extra_range: None,
         });
         if !state.alt_noted {
             acc.note(format!(
@@ -1992,6 +1994,13 @@ fn exit_alt(state: &mut State, part: &str, out: &mut PartScan, acc: &mut Acc) {
         None => closed.fld_in,
     };
     hand_out_fld_begins(state, open);
+    // Likewise a block with no `mc:Fallback` may leave out every end its branches hold.
+    let extra = match closed.fld_extra_range {
+        Some(range) if closed.fallback_seen => range,
+        Some((_, most)) => (0, most),
+        None => (0, 0),
+    };
+    hand_out_fld_extra_ends(state, extra);
     if closed.pending_dml_findings.is_empty() {
         return;
     }
@@ -3401,6 +3410,11 @@ struct AltCtx {
     /// branch is ever used, so this is the open count the block leaves, handed outward when the block closes. It
     /// can be lower than `fld_in` when every branch holds an end.
     fld_max_open: Option<u32>,
+    /// The fewest and most `w:fldChar` ends in the current branch that found nothing open in it (`fld_open` was 0),
+    /// counting those nested blocks hand in: each must close a begin outside the block or is extra.
+    fld_extra: (u32, u32),
+    /// The fewest and most such ends any closed branch of this block held (`None` before the first closes).
+    fld_extra_range: Option<(u32, u32)>,
 }
 
 /// The `w14:paraId` / `w14:textId` family (MS-DOCX §2.6.2.3 and
@@ -3512,6 +3526,7 @@ fn assign_alt_branch(
     let ctx = state.alt_stack.last_mut()?;
     let prev = (ctx.branch, ctx.in_selected_branch, ctx.in_pending_fallback);
     ctx.fld_open = ctx.fld_in;
+    ctx.fld_extra = (0, 0);
     state.alt_branch_seq += 1;
     ctx.branch = state.alt_branch_seq | if unresolved { BRANCH_UNKNOWN } else { 0 };
     if id.local == "Choice" {
@@ -4005,7 +4020,9 @@ fn note_skipped_fld_char(state: &mut State, id: &ElemId, attrs: &[Attribute], re
     let in_branch = ctx.branch != 0;
     match (kind.as_deref(), in_branch) {
         (Some("separate"), _) | (Some("end"), false) => {}
-        (Some("end"), true) => ctx.fld_open = ctx.fld_open.saturating_sub(1),
+        (Some("end"), true) if ctx.fld_open > 0 => ctx.fld_open -= 1,
+        // Nothing the branch can see is open: the end closes a begin outside the block, or none.
+        (Some("end"), true) => ctx.fld_extra = (ctx.fld_extra.0.saturating_add(1), ctx.fld_extra.1.saturating_add(1)),
         (_, true) => ctx.fld_open = ctx.fld_open.saturating_add(1),
         // A begin in a block but outside its branches is open in every outcome: count it in the block's result,
         // which replaces `fld_alt_begins` when the block closes.
@@ -4037,6 +4054,8 @@ fn close_fld_branch(state: &mut State, prev: Option<(u32, bool, bool)>) {
     };
     let open = std::mem::take(&mut ctx.fld_open);
     ctx.fld_max_open = Some(ctx.fld_max_open.map_or(open, |max| max.max(open)));
+    let (least, most) = std::mem::take(&mut ctx.fld_extra);
+    ctx.fld_extra_range = Some(ctx.fld_extra_range.map_or((least, most), |(lo, hi)| (lo.min(least), hi.max(most))));
 }
 
 /// Hand the open count a closed `mc:AlternateContent` block leaves outward: to the enclosing block's branch when
@@ -4059,6 +4078,50 @@ fn hand_out_fld_begins(state: &mut State, open: u32) {
     }
 }
 
+/// Hand outward the fewest and most `w:fldChar` ends a closed `mc:AlternateContent` block holds that close no
+/// begin inside it (#11454): to the enclosing block's branch when nested inside one, otherwise to the visible
+/// field count. Every outcome holds the fewest, so each closes a visible begin or is extra as if seen; the rest
+/// are in some outcomes only, so their pairing is left undecided.
+fn hand_out_fld_extra_ends(state: &mut State, (least, most): (u32, u32)) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.alt_stack*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if let Some(outer) = state.alt_stack.last_mut().filter(|outer| outer.branch != 0) {
+        outer.fld_extra = (outer.fld_extra.0.saturating_add(least), outer.fld_extra.1.saturating_add(most));
+        return;
+    }
+    for _ in 0..least {
+        note_fld_end(state);
+    }
+    if most > least {
+        state.fld_end_withheld = true;
+    }
+}
+
+/// Count a `w:fldChar` end against the visible field depth: it closes an open begin, is withheld when an
+/// unseen begin may be open, or is extra.
+fn note_fld_end(state: &mut State) {
+    if state.fld_depth == 0 {
+        if state.fld_state_unknown {
+        } else if state.fld_unresolved_seen {
+            state.fld_end_withheld = true;
+        } else if state.fld_alt_begins > 0 {
+            state.fld_alt_begins -= 1;
+            state.fld_end_withheld = true;
+        } else {
+            state.fld_extra_end += 1;
+        }
+    } else {
+        state.fld_depth -= 1;
+    }
+}
+
 /// Examine structural constraints such as fields, moves, deleted text, and custom XML elements.
 fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, part: &str, acc: &mut Acc, empty: bool) {
     observation_contract! {
@@ -4078,21 +4141,7 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
             if let Some(attr) = select_fld_char_type(attrs, res) {
                 match crate::xml::attr_value_legacy(attr).as_deref() {
                     Some("begin") => state.fld_depth += 1,
-                    Some("end") => {
-                        if state.fld_depth == 0 {
-                            if state.fld_state_unknown {
-                            } else if state.fld_unresolved_seen {
-                                state.fld_end_withheld = true;
-                            } else if state.fld_alt_begins > 0 {
-                                state.fld_alt_begins -= 1;
-                                state.fld_end_withheld = true;
-                            } else {
-                                state.fld_extra_end += 1;
-                            }
-                        } else {
-                            state.fld_depth -= 1;
-                        }
-                    }
+                    Some("end") => note_fld_end(state),
                     Some("separate") => {}
                     // Word accepts noncanonical spellings without requiring a balanced field;
                     // a present w:fldCharType whose value is obscured (general entity) or rejected
