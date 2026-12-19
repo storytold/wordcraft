@@ -218,6 +218,15 @@ impl ControlKind {
     }
 }
 
+/// The ODT form and group of a radio choice. Its current state is the checkbox's `checked`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RadioState {
+    pub form: u32,
+    pub group: String,
+    pub default_selected: bool,
+}
+
 /// A content control's properties (`w:sdtPr`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -237,6 +246,8 @@ pub struct ContentControl {
     /// The control goes away once its content is edited (`w:temporary`).
     pub temporary: bool,
     pub kind: ControlKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radio: Option<RadioState>,
     /// The text shown while the control is empty.
     pub placeholder_text: String,
     /// Around whole paragraphs rather than inside one.
@@ -254,9 +265,26 @@ pub struct ContentControl {
     /// `w:sdtEndPr`, kept verbatim (XML).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub end_pr_xml: String,
+    /// The size of the form control it came from (an ODF `draw:control`'s `svg:width` and
+    /// `svg:height`), points: kept for saving back as one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub form_size: Option<[f32; 2]>,
+    /// How far that form control stands raised from the baseline (points, negative lowered:
+    /// an ODF control hanging from the baseline is lowered by its height), kept for saving back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub form_raise: Option<f32>,
+    /// A form control WordCraft has no kind for (an ODF button, image button, label…): its form
+    /// XML, kept verbatim and saved back as it was. It shows its label, locked.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub form_xml: String,
 }
 
 impl ContentControl {
+    /// Radio semantics only apply to a checkbox state with an ODT radio group.
+    pub fn radio_state(&self) -> Option<&RadioState> {
+        if matches!(self.kind, ControlKind::CheckBox { .. }) { self.radio.as_ref() } else { None }
+    }
+
     pub fn new(kind: ControlKind) -> ContentControl {
         let placeholder_text = kind.default_placeholder().to_string();
         ContentControl { kind, placeholder_text, ..Default::default() }
@@ -498,6 +526,17 @@ fn balance_list(bl: &mut Blocks) -> usize {
 impl Document {
     fn control_stories(&self) -> Vec<StoryRef> {
         std::iter::once(StoryRef::Body).chain(self.parts.keys().map(|k| StoryRef::Part(*k))).collect()
+    }
+
+    /// Whether saving as a Word package would lose editable radio controls, in the body, the
+    /// parts or a building block kept in the document.
+    pub fn has_radio_controls(&self) -> bool {
+        let stories = self.control_stories().into_iter().filter_map(|story| self.story(story));
+        stories.chain(self.glossary.iter().map(|entry| &entry.blocks)).any(|blocks| {
+            let mut found = false;
+            walk_controls(blocks, &mut |control| found |= control.radio_state().is_some());
+            found
+        })
     }
 
     /// The whole content controls of a story (around paragraph content), in the order they close.

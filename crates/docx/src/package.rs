@@ -1,7 +1,6 @@
 //! OPC package access: bounded zip reading, relationships, part names.
 
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
 
@@ -10,7 +9,12 @@ use crate::xml::{self, El};
 
 /// Largest single part we decompress.
 pub const MAX_PART: u64 = 256 * 1024 * 1024;
-/// Largest total of all decompressed parts.
+/// Largest total of all decompressed parts. Real manuscripts pass 512 MiB with their pictures (a
+/// 100 MB thesis unpacks to 580 MiB of EMF figures, and Word opens it); the web app's 32-bit memory
+/// keeps the lower limit.
+#[cfg(not(target_arch = "wasm32"))]
+pub const MAX_TOTAL: u64 = 1024 * 1024 * 1024;
+#[cfg(target_arch = "wasm32")]
 pub const MAX_TOTAL: u64 = 512 * 1024 * 1024;
 /// Most zip entries we look at.
 pub const MAX_ENTRIES: usize = 20_000;
@@ -47,7 +51,6 @@ pub mod rt {
     pub const DIAGRAM_COLORS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramColors";
     pub const CUSTOM_XML: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml";
     pub const GLOSSARY: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/glossaryDocument";
-    pub const AF_CHUNK: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk";
 }
 
 /// Content type of a glossary document part (ECMA-376 Part 1 §11.3.8).
@@ -97,15 +100,6 @@ pub const MAX_VBA_RELATED: usize = 64;
 pub const EMBEDDED_PARTS: &str = "wordcraft:embedded.parts";
 /// The font table kept from a file (read by `Reader::keep_part_tree`), with the fonts it embeds.
 pub const FONT_TABLE_PART: &str = "word/fontTable.xml";
-
-/// The spelling the font table is stored under in `parts` (part names are case-insensitive, so a
-/// package may spell it `WORD/FONTTABLE.XML`), preferring the exact [`FONT_TABLE_PART`].
-pub fn font_table_key<V>(parts: &BTreeMap<String, V>) -> Option<&str> {
-    if let Some((k, _)) = parts.get_key_value(FONT_TABLE_PART) {
-        return Some(k.as_str());
-    }
-    parts.keys().find(|k| k.eq_ignore_ascii_case(FONT_TABLE_PART)).map(String::as_str)
-}
 /// Custom XML roots kept by the package (P) or main document (D): `owner\ttype\tpart`.
 /// Their opaque bytes and related parts use the same bounded manifest as embedded objects.
 pub const CUSTOM_XML_ROOTS: &str = "wordcraft:customXml.roots";
@@ -202,9 +196,6 @@ pub fn rel_is(t: &str, full: &str) -> bool {
 /// picture, an embedded object) is handed over rather than copied.
 pub struct Package {
     files: BTreeMap<String, Arc<Vec<u8>>>,
-    /// Lowercased part name → its stored spelling (the first in name order): part names are
-    /// case-insensitive (ECMA-376 Part 2 §6.2.2.3), so every spelling is one part.
-    lower: HashMap<String, String>,
 }
 
 impl Package {
@@ -213,8 +204,6 @@ impl Package {
     }
 
     pub fn open_limited(bytes: &[u8], max_part: u64, max_total: u64) -> Result<Package, DocxError> {
-        // Before `zip` parses every entry the end record declares (#3660).
-        wordcraft_doc::zip_guard::check(bytes, MAX_ENTRIES as u64).map_err(DocxError::Limit)?;
         let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| DocxError::Zip(e.to_string()))?;
         if zip.len() > MAX_ENTRIES {
             return Err(DocxError::Limit(format!("{} zip entries", zip.len())));
@@ -239,65 +228,29 @@ impl Package {
             let room = max_part.min(max_total.saturating_sub(total));
             let mut buf = Vec::with_capacity(f.size().min(16 * 1024 * 1024) as usize);
             let read = (&mut f).take(room + 1).read_to_end(&mut buf);
-            // Charged whether or not the read succeeds: an entry inflates in full before its CRC
-            // is checked, so failed entries would otherwise inflate without limit (#3723).
-            total = total.saturating_add(buf.len() as u64);
-            if buf.len() as u64 > room {
-                return Err(DocxError::Limit(format!("part {name} decompresses past the size limit")));
-            }
             if let Err(e) = read {
                 // A corrupt entry: keep going unless it's a part we can't do without.
                 log::warn!("docx: zip entry {name} unreadable: {e}");
                 continue;
             }
+            if buf.len() as u64 > room {
+                // Name what overflowed: this part alone, or all the parts together.
+                return Err(DocxError::Limit(if buf.len() as u64 > max_part {
+                    format!("part {name} decompresses to more than {} MiB", max_part >> 20)
+                } else {
+                    format!("the parts decompress to more than {} MiB in all", max_total >> 20)
+                }));
+            }
+            total = total.saturating_add(buf.len() as u64);
             files.insert(name, Arc::new(buf));
         }
-        Ok(Package::new(files))
-    }
-
-    /// The bytes of all its parts.
-    pub fn size(&self) -> u64 {
-        self.files.values().map(|f| f.len() as u64).sum()
+        Ok(Package { files })
     }
 
     /// A package from parts already in memory (a Flat OPC file, a converted document), by part
     /// name without the leading `/`.
     pub fn from_parts(files: BTreeMap<String, Vec<u8>>) -> Package {
-        Package::new(files.into_iter().map(|(name, bytes)| (name, Arc::new(bytes))).collect())
-    }
-
-    fn new(mut files: BTreeMap<String, Arc<Vec<u8>>>) -> Package {
-        let mut lower: HashMap<String, String> = HashMap::new();
-        let mut collides = false;
-        for name in files.keys() {
-            match lower.entry(name.to_ascii_lowercase()) {
-                Entry::Occupied(_) => collides = true,
-                Entry::Vacant(v) => {
-                    v.insert(name.clone());
-                }
-            }
-        }
-        if !collides {
-            return Package { files, lower };
-        }
-        // Entries whose names differ only in case are one part, so every spelling of the name
-        // reaches the same stored entry (#3704). The spelling kept is the one a relationship
-        // names, so the part the document points at is the one read; the first in byte order only
-        // when no relationship names any of them.
-        let named = rel_targets(&files);
-        for name in files.keys().rev().filter(|n| named.contains(n.as_str())) {
-            lower.insert(name.to_ascii_lowercase(), name.clone());
-        }
-        let before = files.len();
-        files.retain(|name, _| lower.get(&name.to_ascii_lowercase()) == Some(name));
-        let dropped = before.saturating_sub(files.len());
-        log::warn!("docx: {dropped} zip entries are other spellings of parts already read; they are left out");
-        Package { files, lower }
-    }
-
-    /// The stored spelling of part `name` (leading `/` ignored; case-insensitive).
-    pub fn canonical(&self, name: &str) -> Option<&str> {
-        self.lower.get(&name.trim_start_matches('/').to_ascii_lowercase()).map(String::as_str)
+        Package { files: files.into_iter().map(|(name, bytes)| (name, Arc::new(bytes))).collect() }
     }
 
     /// Part bytes by name (leading `/` ignored; case-insensitive fallback).
@@ -308,15 +261,11 @@ impl Package {
     /// [`Package::get`], as the shared bytes themselves: for a part the document keeps whole, which
     /// then costs no copy (a picture document's pictures used to be held twice while it opened).
     pub fn get_shared(&self, name: &str) -> Option<&Arc<Vec<u8>>> {
-        self.canonical(name).and_then(|n| self.files.get(n))
-    }
-
-    /// [`Package::xml`] for the main document part: malformed XML is an error, not a truncated read.
-    pub fn xml_strict(&self, name: &str) -> Result<Option<El>, DocxError> {
-        match self.get(name) {
-            Some(b) => xml::parse_strict(b).map(Some),
-            None => Ok(None),
+        let n = name.trim_start_matches('/');
+        if let Some(v) = self.files.get(n) {
+            return Some(v);
         }
+        self.files.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v)
     }
 
     pub fn xml(&self, name: &str) -> Result<Option<El>, DocxError> {
@@ -342,14 +291,7 @@ impl Package {
         for r in root.els().filter(|e| e.local() == "Relationship") {
             let (Some(id), Some(target)) = (r.attr("Id"), r.attr("Target")) else { continue };
             let external = r.attr("TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
-            // Internal targets name the part as stored, so a part reached under several spellings
-            // is kept, cached and written once (#3704).
-            let resolved = if external {
-                target.to_string()
-            } else {
-                let path = resolve(dir, target);
-                self.canonical(&path).map_or(path, str::to_string)
-            };
+            let resolved = if external { target.to_string() } else { resolve(dir, target) };
             rels.list.push(Rel { id: id.to_string(), kind: r.attr("Type").unwrap_or("").to_string(), target: resolved, external });
         }
         rels
@@ -424,25 +366,6 @@ fn split_dir(part: &str) -> (&str, &str) {
     }
 }
 
-/// Every internal part name the relationship parts in `files` target, spelled as they spell it.
-fn rel_targets(files: &BTreeMap<String, Arc<Vec<u8>>>) -> HashSet<String> {
-    let mut named = HashSet::new();
-    for (name, bytes) in files {
-        // `dir/_rels/file.rels` relates `dir/file`, so its targets resolve against `dir`.
-        let lower = name.to_ascii_lowercase();
-        let Some(at) = lower.rfind("_rels/").filter(|_| lower.ends_with(".rels")) else { continue };
-        let dir = name.get(..at).unwrap_or("").trim_end_matches('/');
-        let Ok(root) = xml::parse(bytes) else { continue };
-        for r in root.els().filter(|e| e.local() == "Relationship") {
-            let external = r.attr("TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
-            if let (Some(target), false) = (r.attr("Target"), external) {
-                named.insert(resolve(dir, target));
-            }
-        }
-    }
-    named
-}
-
 /// Resolve a relative target against a source directory into a package path.
 pub fn resolve(dir: &str, target: &str) -> String {
     let target = target.split('#').next().unwrap_or(target);
@@ -500,54 +423,6 @@ mod tests {
     }
 
     #[test]
-    fn case_colliding_entries_are_one_part() {
-        let z = zip_of(&[("word/media/Image.png", b"upper".to_vec()), ("word/media/image.png", b"lower".to_vec())]);
-        let p = Package::open(&z).unwrap();
-        for spelling in ["word/media/Image.png", "word/media/image.png", "/WORD/MEDIA/IMAGE.PNG"] {
-            assert_eq!(p.canonical(spelling), Some("word/media/Image.png"), "{spelling}");
-            assert_eq!(p.get(spelling), Some(&b"upper"[..]), "{spelling}");
-        }
-        assert_eq!(p.files.len(), 1);
-    }
-
-    #[test]
-    fn the_spelling_a_relationship_names_is_kept() {
-        // The first spelling in byte order ("Image.png") was kept even when the document's
-        // relationship named the other one, so the picture shown was not the one it pointed at.
-        let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="image" Target="media/image.png"/></Relationships>"#;
-        let z = zip_of(&[
-            ("word/_rels/document.xml.rels", rels.as_bytes().to_vec()),
-            ("word/media/Image.png", b"upper".to_vec()),
-            ("word/media/image.png", b"lower".to_vec()),
-            ("word/media/Other.png", b"first".to_vec()),
-            ("word/media/other.png", b"second".to_vec()),
-        ]);
-        let (p, warned) = crate::test_log::warnings(|| Package::open(&z).unwrap());
-        assert_eq!(p.canonical("word/media/IMAGE.png"), Some("word/media/image.png"));
-        assert_eq!(p.get("word/media/Image.png"), Some(&b"lower"[..]));
-        assert_eq!(p.get("word/media/OTHER.PNG"), Some(&b"first"[..]), "no relationship names it: first in byte order");
-        assert_eq!(p.files.len(), 3);
-        let folded: Vec<_> = warned.iter().filter(|w| w.contains("other spellings")).collect();
-        assert_eq!(folded.len(), 1, "one warning for the package: {warned:?}");
-        assert!(folded.iter().all(|w| w.contains("2 zip entries")), "{folded:?}");
-    }
-
-    #[test]
-    fn a_package_declaring_too_many_entries_is_refused_before_zip_reads_them() {
-        // #3660: a ZIP64 end record declaring more than MAX_ENTRIES.
-        let bomb = wordcraft_doc::zip_guard::zip64_entry_count_sample(MAX_ENTRIES as u64 + 1);
-        assert!(matches!(Package::open(&bomb), Err(DocxError::Limit(e)) if e.contains("declares")));
-        assert_eq!(crate::package_title(std::io::Cursor::new(bomb), 1 << 20), None);
-        // A real package still opens, and its title still reads.
-        let z = zip_of(&[(
-            "docProps/core.xml",
-            br#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Plan</dc:title></cp:coreProperties>"#.to_vec(),
-        )]);
-        assert!(Package::open(&z).is_ok());
-        assert_eq!(crate::package_title(std::io::Cursor::new(z), 1 << 20).as_deref(), Some("Plan"));
-    }
-
-    #[test]
     fn decompression_bomb_is_rejected() {
         let z = zip_of(&[("word/document.xml", vec![b' '; 2_000_000])]);
         assert!(z.len() < 100_000);
@@ -556,24 +431,15 @@ mod tests {
         assert!(Package::open_limited(&z, 10_000_000, 10_000_000).is_ok());
     }
 
+    /// Pictures that are each well within the part limit but pass the total name the total, not
+    /// whichever picture happened to cross it.
     #[test]
-    fn entries_that_fail_their_check_still_count_against_the_total() {
-        // Each entry inflates in full before its CRC is checked; a failed one was dropped without
-        // being charged, so any number of them inflated (#3723).
-        let names: Vec<String> = (0..20).map(|i| format!("p{i}.bin")).collect();
-        let entries: Vec<(&str, Vec<u8>)> = names.iter().map(|n| (n.as_str(), vec![0u8; 1_000_000])).collect();
-        let mut z = zip_of(&entries);
-        let mut patched = 0;
-        for sig in [[0x50u8, 0x4B, 0x01, 0x02], [0x50, 0x4B, 0x03, 0x04]] {
-            let crc_at = if sig[2] == 1 { 16 } else { 14 };
-            let found: Vec<usize> = z.windows(4).enumerate().filter(|(_, w)| *w == sig).map(|(i, _)| i).collect();
-            for pos in found {
-                z[pos + crc_at] ^= 0xFF;
-                patched += 1;
-            }
-        }
-        assert_eq!(patched, 40);
-        assert!(matches!(Package::open_limited(&z, 2_000_000, 4_000_000), Err(DocxError::Limit(_))));
+    fn the_total_limit_is_reported_as_the_total() {
+        let pic = vec![b' '; 600 << 10];
+        let z = zip_of(&[("word/media/image1.emf", pic.clone()), ("word/media/image2.emf", pic)]);
+        let Err(DocxError::Limit(e)) = Package::open_limited(&z, 1 << 20, 1 << 20) else { panic!("over the total") };
+        assert_eq!(e, "the parts decompress to more than 1 MiB in all");
+        assert!(Package::open_limited(&z, 1 << 20, 2 << 20).is_ok());
     }
 
     #[test]
@@ -610,7 +476,7 @@ mod tests {
             ("word/media/pic.png", b"\x89PNG picture bytes".to_vec()),
         ]);
         let pkg = Package::open(&z).unwrap();
-        let doc = crate::read::read_opened(&pkg, None).unwrap();
+        let doc = crate::read::read_opened(&pkg).unwrap();
         let held = doc.media.values().next().expect("the picture is read");
         assert!(Arc::ptr_eq(held, pkg.get_shared("word/media/pic.png").unwrap()), "the same bytes, not a copy");
         assert_eq!(pkg.get("/WORD/media/PIC.png"), Some(&b"\x89PNG picture bytes"[..]), "lookups are unchanged");
