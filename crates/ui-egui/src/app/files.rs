@@ -721,7 +721,7 @@ impl WordApp {
     /// goes to a new .docx instead of overwriting the opened file with a lossy copy (#8349).
     pub(super) fn web_save_name(&self, id: &str) -> String {
         match id {
-            "file.exportPdf" => return format!("{}.pdf", self.title_stem()),
+            "file.exportPdf" => return crate::file_dialogs::available_browser_copy_name(&self.session, &self.title_stem(), "pdf", None),
             "file.exportPng" => return format!("{}.png", self.title_stem()),
             _ => {}
         }
