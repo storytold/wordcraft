@@ -134,6 +134,20 @@ fn valign_offset(valign: VAlign, span: f32, align_h: f32) -> f32 {
     }
 }
 
+/// The across-cell reach of a turned cell's laid-out box, cutting at the hidden end-of-cell mark
+/// when `w:hideMark` is set (matching the horizontal cell path).
+fn turned_across(cell: &wordcraft_doc::table::Cell, layout: &BoxLayout) -> f32 {
+    let mut height = layout.height;
+    if cell.props.hide_mark {
+        if cell.blocks.last().and_then(|b| b.as_para()).is_some_and(|p| p.text.is_empty()) {
+            height = layout.last_top;
+        } else if let Some(top) = layout.mark_top {
+            height = top;
+        }
+    }
+    height.max(layout.floats_bottom)
+}
+
 /// Rotate and position `items` inside a turned cell whose lines span `len` vertically and
 /// `across` horizontally.
 fn place_turned(items: &mut [Placed], frame: TurnedFrame, len: f32, across: f32) {
@@ -942,7 +956,7 @@ impl TableLayout {
                         let boxes = ctx.boxes.counts();
                         let mut b = layout_box(ctx, BoxInput::cell(StoryRef::Body, &cell.blocks, &cpath, new_len, text, 1));
                         ctx.boxes.restore_counts(boxes);
-                        let across = b.height.max(b.floats_bottom);
+                        let across = turned_across(cell, &b);
                         (ctx.counters, ctx.eq_count) = now;
                         // The column was sized for the merge's whole length: shorter lines that
                         // stack past it are cut off at the cell's edge, as Word does, rather than
@@ -1195,7 +1209,7 @@ fn layout_table_rows_in(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32],
                 let at_least = merged.is_some() || row.props.height_rule == HeightRule::AtLeast;
                 let wrapped = preferred.filter(|_| !ctx.boxes.inside() && at_least).filter(|h| {
                     let probe = measure_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, *h, text, depth));
-                    probe.height.max(probe.floats_bottom) <= cw + 0.01
+                    turned_across(cell, &probe) <= cw + 0.01
                 });
                 let len = match (row.props.height, row.props.height_rule, wrapped) {
                     (Some(h), HeightRule::Exact, _) if h > 0.0 => (h + row_bottom - insets).clamp(4.0, TURNED_LIMIT),
@@ -1207,7 +1221,7 @@ fn layout_table_rows_in(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32],
                 };
                 let prev_nums = ctx.num_log.replace(Vec::new());
                 let boxes = ctx.boxes.counts();
-                let BoxLayout { items, height, floats_bottom, .. } = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
+                let layout = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
                 let boxes = (ctx.boxes.counts().0.saturating_sub(boxes.0), ctx.boxes.counts().1.saturating_sub(boxes.1));
                 let nums = ctx.num_log.take().unwrap_or_default();
                 ctx.num_log = prev_nums.map(|mut prev| {
@@ -1218,7 +1232,8 @@ fn layout_table_rows_in(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32],
                     }
                     prev
                 });
-                let across = height.max(floats_bottom);
+                let across = turned_across(cell, &layout);
+                let items = layout.items;
                 let snap = (snap.0.subset(&ctx.numbering, &nums), snap.1);
                 turned = Some(Turned { turn, len, across, snap, boxes, region, ci, top: margins[0] + band_t });
                 (items, len)
@@ -1542,7 +1557,8 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     ctx.boxes.restore_counts((counts.0.saturating_sub(tn.boxes.0), counts.1.saturating_sub(tn.boxes.1)));
                     let b = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
                     ctx.boxes.restore_counts(counts);
-                    (cell_items, across) = (b.items, b.height.max(b.floats_bottom));
+                    across = turned_across(cell, &b);
+                    cell_items = b.items;
                     (ctx.counters, ctx.eq_count) = now;
                     save
                 } else {
@@ -2429,7 +2445,7 @@ impl ColumnNeeds {
                             ((0.0, 0.0), count.then(|| measure_box_counting(ctx, input(TURNED_MAX)).1))
                         }
                         Some(len) => {
-                            let (need, after) = turned_content(ctx, len.map(|l| l.with(&BTreeMap::new())), input);
+                            let (need, after) = turned_content(ctx, cell, len.map(|l| l.with(&BTreeMap::new())), input);
                             (need, Some(after))
                         }
                         None => {
@@ -2470,7 +2486,7 @@ impl ColumnNeeds {
                     let Some(cell) = s.t.rows.get(ri).and_then(|r| r.cells.get(ci)) else { continue };
                     let text = s.text(ri, g, span);
                     let input = |len| BoxInput::cell(s.story, &cell.blocks, &[], len, text.as_ref(), s.depth);
-                    let need = with_counts(ctx, self.starts.get(&(ri, ci)), |ctx| turned_content(ctx, Some(len), input).0);
+                    let need = with_counts(ctx, self.starts.get(&(ri, ci)), |ctx| turned_content(ctx, cell, Some(len), input).0);
                     m.last = Some((len, need));
                     need
                 }
@@ -2579,7 +2595,12 @@ fn blocks_content(ctx: &mut Ctx, story: StoryRef, blocks: &Blocks, text: Option<
 /// minimum height only when it fits across the column, and the second pass only makes the lines
 /// longer), so its cells are measured at that length too: a nested table as wide as the cell
 /// wraps its own text to it.
-fn turned_content<'a>(ctx: &mut Ctx, len: Option<f32>, input: impl Fn(f32) -> BoxInput<'a>) -> ((f32, f32), Counts) {
+fn turned_content<'a>(
+    ctx: &mut Ctx,
+    cell: &wordcraft_doc::table::Cell,
+    len: Option<f32>,
+    input: impl Fn(f32) -> BoxInput<'a>,
+) -> ((f32, f32), Counts) {
     let (b, counts) = match len {
         Some(len) => measure_box_counting(ctx, input(len)),
         None => {
@@ -2602,6 +2623,8 @@ fn turned_content<'a>(ctx: &mut Ctx, len: Option<f32>, input: impl Fn(f32) -> Bo
             _ => None,
         })
         .fold(b.floats_bottom, f32::max);
+    // A hidden end-of-cell mark takes no room across the cell ([`turned_across`]).
+    let across = if cell.props.hide_mark { across.min(turned_across(cell, &b)) } else { across };
     let across = if across.is_finite() { across.clamp(0.0, TURNED_LIMIT) } else { 0.0 };
     ((across, across), counts)
 }
