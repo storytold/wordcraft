@@ -868,7 +868,8 @@ struct State {
     fld_alt_begins: u32,
     /// An unresolved `contentPart` was seen (see `PartScan::content_part_unresolved`).
     content_part_unresolved: bool,
-    /// A `w:fldChar` end at depth 0 was not counted because an unresolved `fldChar` or a skipped `mc:AlternateContent` precedes it.
+    /// A `w:fldChar` end at depth 0 was not counted because an unresolved `fldChar` or a skipped `mc:AlternateContent` precedes it,
+    /// or a skipped block's outcomes leave different numbers of begins open (#11454).
     fld_end_withheld: bool,
     frames: Vec<Frame>,
     del_depth: i64,
@@ -1943,6 +1944,8 @@ fn enter_alt(
             fld_open: 0,
             fld_in,
             fld_max_open: None,
+            fld_min_open: None,
+            fld_inexact: false,
             fld_extra: (0, 0),
             fld_extra_range: None,
         });
@@ -1986,21 +1989,23 @@ fn exit_alt(state: &mut State, part: &str, out: &mut PartScan, acc: &mut Acc) {
     let Some(closed) = state.alt_stack.pop() else {
         return;
     };
-    // A block with no `mc:Fallback` may render nothing (no `Choice` supported), so the count it started from is
-    // still possible and its branches' ends cannot lower it.
-    let open = match closed.fld_max_open {
-        Some(max) if closed.fallback_seen => max,
-        Some(max) => max.max(closed.fld_in),
-        None => closed.fld_in,
-    };
-    hand_out_fld_begins(state, open);
-    // Likewise a block with no `mc:Fallback` may leave out every end its branches hold.
+    // A block with no `mc:Fallback` may render nothing (no `Choice` supported), so it may leave out every end its
+    // branches hold, and the count it started from is still possible: its branches' ends cannot lower it.
     let extra = match closed.fld_extra_range {
         Some(range) if closed.fallback_seen => range,
         Some((_, most)) => (0, most),
         None => (0, 0),
     };
+    // Each branch's ends that found nothing open come before the begins it leaves open, so they are counted first.
     hand_out_fld_extra_ends(state, extra);
+    let (fewest, most) = match (closed.fld_min_open, closed.fld_max_open) {
+        (Some(min), Some(max)) if closed.fallback_seen => (min, max),
+        (Some(min), Some(max)) => (min.min(closed.fld_in), max.max(closed.fld_in)),
+        _ => (closed.fld_in, closed.fld_in),
+    };
+    // When every outcome holds such an end, every begin the block started from is closed in every outcome, so
+    // what the block leaves open was opened in its branches after that end.
+    hand_out_fld_begins(state, (fewest, most), extra.0 > 0);
     if closed.pending_dml_findings.is_empty() {
         return;
     }
@@ -3410,6 +3415,12 @@ struct AltCtx {
     /// branch is ever used, so this is the open count the block leaves, handed outward when the block closes. It
     /// can be lower than `fld_in` when every branch holds an end.
     fld_max_open: Option<u32>,
+    /// The fewest `fld_open` any closed branch of this block left (`None` before the first closes); a branch whose
+    /// count is only an upper bound (`fld_inexact`) counts as 0.
+    fld_min_open: Option<u32>,
+    /// The current branch's `fld_open` is only an upper bound: a nested block left different counts open in
+    /// different outcomes. Cleared once nothing is open in it.
+    fld_inexact: bool,
     /// The fewest and most `w:fldChar` ends in the current branch that found nothing open in it (`fld_open` was 0),
     /// counting those nested blocks hand in: each must close a begin outside the block or is extra.
     fld_extra: (u32, u32),
@@ -3526,6 +3537,7 @@ fn assign_alt_branch(
     let ctx = state.alt_stack.last_mut()?;
     let prev = (ctx.branch, ctx.in_selected_branch, ctx.in_pending_fallback);
     ctx.fld_open = ctx.fld_in;
+    ctx.fld_inexact = false;
     ctx.fld_extra = (0, 0);
     state.alt_branch_seq += 1;
     ctx.branch = state.alt_branch_seq | if unresolved { BRANCH_UNKNOWN } else { 0 };
@@ -3533,6 +3545,10 @@ fn assign_alt_branch(
         ctx.choice_seen = true;
     }
     if ctx.selection_unresolved {
+        // Which branch is used is unknown, but a `Fallback` still means some branch is.
+        if ctx.is_mc && id.local == "Fallback" {
+            ctx.fallback_seen = true;
+        }
         ctx.in_selected_branch = false;
         ctx.in_pending_fallback = false;
     } else if ctx.is_mc && id.ns == Some(NS_MC.as_bytes()) {
@@ -4010,6 +4026,10 @@ fn note_skipped_fld_char(state: &mut State, id: &ElemId, attrs: &[Attribute], re
         return;
     };
     let kind = crate::xml::attr_value_legacy(attr);
+    // A noncanonical spelling makes field balance unreliable here as in visible content (#8850).
+    if !matches!(kind.as_deref(), Some("begin" | "separate" | "end")) {
+        state.fld_noncanonical = true;
+    }
     let Some(ctx) = state.alt_stack.last_mut() else {
         // No block at all: count the begin toward `State::fld_alt_begins` at once.
         if !matches!(kind.as_deref(), Some("separate" | "end")) {
@@ -4020,7 +4040,10 @@ fn note_skipped_fld_char(state: &mut State, id: &ElemId, attrs: &[Attribute], re
     let in_branch = ctx.branch != 0;
     match (kind.as_deref(), in_branch) {
         (Some("separate"), _) | (Some("end"), false) => {}
-        (Some("end"), true) if ctx.fld_open > 0 => ctx.fld_open -= 1,
+        (Some("end"), true) if ctx.fld_open > 0 => {
+            ctx.fld_open -= 1;
+            ctx.fld_inexact &= ctx.fld_open > 0;
+        }
         // Nothing the branch can see is open: the end closes a begin outside the block, or none.
         (Some("end"), true) => ctx.fld_extra = (ctx.fld_extra.0.saturating_add(1), ctx.fld_extra.1.saturating_add(1)),
         (_, true) => ctx.fld_open = ctx.fld_open.saturating_add(1),
@@ -4029,6 +4052,7 @@ fn note_skipped_fld_char(state: &mut State, id: &ElemId, attrs: &[Attribute], re
         (_, false) => {
             ctx.fld_in = ctx.fld_in.saturating_add(1);
             ctx.fld_max_open = ctx.fld_max_open.map(|max| max.saturating_add(1));
+            ctx.fld_min_open = ctx.fld_min_open.map(|min| min.saturating_add(1));
         }
     }
 }
@@ -4054,15 +4078,19 @@ fn close_fld_branch(state: &mut State, prev: Option<(u32, bool, bool)>) {
     };
     let open = std::mem::take(&mut ctx.fld_open);
     ctx.fld_max_open = Some(ctx.fld_max_open.map_or(open, |max| max.max(open)));
+    let least_open = if std::mem::take(&mut ctx.fld_inexact) { 0 } else { open };
+    ctx.fld_min_open = Some(ctx.fld_min_open.map_or(least_open, |min| min.min(least_open)));
     let (least, most) = std::mem::take(&mut ctx.fld_extra);
     ctx.fld_extra_range = Some(ctx.fld_extra_range.map_or((least, most), |(lo, hi)| (lo.min(least), hi.max(most))));
 }
 
-/// Hand the open count a closed `mc:AlternateContent` block leaves outward: to the enclosing block's branch when
-/// the block is nested inside another skipped branch, otherwise to `State::fld_alt_begins`, where each may excuse
-/// one later depth-0 end. Either way the count replaces the one the block started from (and may have lowered), so
-/// an end in a later top-level block closes a begin an earlier block left.
-fn hand_out_fld_begins(state: &mut State, open: u32) {
+/// Hand the fewest and most begins a closed `mc:AlternateContent` block leaves open outward: to the enclosing
+/// block's branch when the block is nested inside another skipped branch, otherwise to `State::fld_alt_begins`,
+/// where each may excuse one later depth-0 end. Either way the count replaces the one the block started from (and
+/// may have lowered), so an end in a later top-level block closes a begin an earlier block left. When `settled`
+/// (every outcome closed every begin the block started from, #11454), a top-level block's fewest are open in
+/// every outcome, so they join the visible depth; if outcomes leave different counts open, they differ in balance.
+fn hand_out_fld_begins(state: &mut State, (fewest, most): (u32, u32), settled: bool) {
     observation_contract! {
         rules: "-";
         collections: "field.alt_stack*1";
@@ -4073,15 +4101,24 @@ fn hand_out_fld_begins(state: &mut State, open: u32) {
     }
 
     match state.alt_stack.last_mut().filter(|outer| outer.branch != 0) {
-        Some(outer) => outer.fld_open = open,
-        None => state.fld_alt_begins = open,
+        Some(outer) => {
+            outer.fld_open = most;
+            outer.fld_inexact |= fewest < most;
+        }
+        None if settled => {
+            state.fld_depth += i64::from(fewest);
+            state.fld_alt_begins = most - fewest;
+            state.fld_end_withheld |= fewest < most;
+        }
+        None => state.fld_alt_begins = most,
     }
 }
 
 /// Hand outward the fewest and most `w:fldChar` ends a closed `mc:AlternateContent` block holds that close no
 /// begin inside it (#11454): to the enclosing block's branch when nested inside one, otherwise to the visible
 /// field count. Every outcome holds the fewest, so each closes a visible begin or is extra as if seen; the rest
-/// are in some outcomes only, so their pairing is left undecided.
+/// are in some outcomes only, so their pairing is left undecided. Each was found with every begin before it in its
+/// branch closed, including those carried into the block, so none closes a begin counted in `fld_alt_begins`.
 fn hand_out_fld_extra_ends(state: &mut State, (least, most): (u32, u32)) {
     observation_contract! {
         rules: "-";
@@ -4094,10 +4131,12 @@ fn hand_out_fld_extra_ends(state: &mut State, (least, most): (u32, u32)) {
 
     if let Some(outer) = state.alt_stack.last_mut().filter(|outer| outer.branch != 0) {
         outer.fld_extra = (outer.fld_extra.0.saturating_add(least), outer.fld_extra.1.saturating_add(most));
+        // Every outcome reached a point with nothing open in the enclosing branch.
+        outer.fld_inexact &= least == 0;
         return;
     }
     for _ in 0..least {
-        note_fld_end(state);
+        note_fld_end(state, false);
     }
     if most > least {
         state.fld_end_withheld = true;
@@ -4105,13 +4144,13 @@ fn hand_out_fld_extra_ends(state: &mut State, (least, most): (u32, u32)) {
 }
 
 /// Count a `w:fldChar` end against the visible field depth: it closes an open begin, is withheld when an
-/// unseen begin may be open, or is extra.
-fn note_fld_end(state: &mut State) {
+/// unseen begin may be open (one in skipped content only when `after_hidden`), or is extra.
+fn note_fld_end(state: &mut State, after_hidden: bool) {
     if state.fld_depth == 0 {
         if state.fld_state_unknown {
         } else if state.fld_unresolved_seen {
             state.fld_end_withheld = true;
-        } else if state.fld_alt_begins > 0 {
+        } else if after_hidden && state.fld_alt_begins > 0 {
             state.fld_alt_begins -= 1;
             state.fld_end_withheld = true;
         } else {
@@ -4141,7 +4180,7 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
             if let Some(attr) = select_fld_char_type(attrs, res) {
                 match crate::xml::attr_value_legacy(attr).as_deref() {
                     Some("begin") => state.fld_depth += 1,
-                    Some("end") => note_fld_end(state),
+                    Some("end") => note_fld_end(state, true),
                     Some("separate") => {}
                     // Word accepts noncanonical spellings without requiring a balanced field;
                     // a present w:fldCharType whose value is obscured (general entity) or rejected
