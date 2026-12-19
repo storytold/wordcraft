@@ -76,6 +76,7 @@ impl WordApp {
             outline_prev_tab,
             read_aloud_at,
             file_dialog,
+            open_with,
             info_editing,
             shown_document,
             backstage_state,
@@ -92,6 +93,7 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            shared_selection,
             tab,
             backstage,
             backstage_page,
@@ -104,6 +106,7 @@ impl WordApp {
             host: std::sync::Arc::new(craft::host::Host::builder(super::APP).i18n(i18n::catalogs()).lang(craft::i18n::Lang::EN).build()),
             settings: None,
             settings_notices: Default::default(),
+            recent_details: Default::default(),
             command_catalog: None,
             command_catalog_mac: cfg!(target_os = "macos"),
             command_catalog_lang: "",
@@ -114,7 +117,9 @@ impl WordApp {
             search_cache: None,
             fonts_frames: 0,
             clipboard_published: false,
+            primary_published: 0,
             printing: Default::default(),
+            pending_print_properties: None,
             print_feedback_seen: None,
             print_gen: 0,
             updates_rt: updates_ui::Runtime::default(),
@@ -155,6 +160,7 @@ impl WordApp {
             windows: windows::Windows::new(shown_document),
             closing: None,
             print_document: None,
+            chooser_parents: Vec::new(),
             canvas,
             restrict,
             spelling_review,
@@ -177,6 +183,7 @@ impl WordApp {
             outline_prev_tab,
             read_aloud_at,
             file_dialog,
+            open_with,
             info_editing,
             shown_document,
             backstage_state,
@@ -193,6 +200,7 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            shared_selection,
         }
     }
 
@@ -441,6 +449,7 @@ impl WordApp {
         read_aloud::poll(self, ctx);
         self.clear_stale_change_picture();
         let _ = self.poll_file_dialog();
+        self.poll_open_with();
         self.autosave_tick(monotonic_ms());
         if self.autosaves() && self.session.dirty {
             ctx.request_repaint_after(std::time::Duration::from_millis(1000));
@@ -500,6 +509,8 @@ impl WordApp {
             crate::keys::window_cancel(self, &ctx);
         }
         if !moved(self) {
+            // Publish settled non-empty selections to the primary selection (#6473).
+            crate::system_clipboard::share_selection(self, &ctx);
             self.frame_ms = monotonic_ms() - t0;
             // Typing and formatting land here, after `logic` has reported.
             self.report_dirty();

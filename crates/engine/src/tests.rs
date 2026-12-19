@@ -14,6 +14,7 @@ use crate::{Session, cmd};
 mod bidi;
 mod documents;
 mod find_apostrophes;
+mod find_paragraphs;
 mod find_refresh;
 mod fit_one_page;
 mod font_sizes;
@@ -1526,6 +1527,51 @@ fn find_replace() {
 }
 
 #[test]
+fn replace_all_refuses_unknown_parameters_before_editing() {
+    let original = "cedar Cedar maple";
+    let mut fresh = Session::new(wordcraft_doc::Document::from_text(original));
+    let selection = fresh.sel.clone();
+    let undo = fresh.undo_mark();
+    let err = fresh.run("edit.replaceAll", &json!({"text": "cedar", "with": "birch", "matchcase": true})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(msg) if msg == "unknown parameter `matchcase`"));
+    assert_eq!(text(&fresh), original);
+    assert_eq!(fresh.sel, selection);
+    assert_eq!(fresh.undo_mark(), undo);
+    assert!(!fresh.dirty);
+    assert!(fresh.find.query.is_empty() && fresh.find.replace.is_empty());
+
+    let default = run(&mut fresh, "edit.replaceAll", json!({"text": "cedar", "with": "birch"}));
+    assert_eq!(default["replaced"], 2);
+    assert_eq!(text(&fresh), "birch birch maple");
+
+    let mut exact = Session::new(wordcraft_doc::Document::from_text(original));
+    let case_sensitive = run(&mut exact, "edit.replaceAll", json!({"text": "cedar", "with": "birch", "matchCase": true}));
+    assert_eq!(case_sensitive["replaced"], 1);
+    assert_eq!(text(&exact), "birch Cedar maple");
+}
+
+#[test]
+fn replace_all_keeps_the_retained_search_after_refusing_a_typo() {
+    let original = "cedar Cedar maple";
+    let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "cedar", "matchCase": true}))["count"], 1);
+    let selection = s.sel.clone();
+    let undo = s.undo_mark();
+    let err = s.run("edit.replaceAll", &json!({"text": "maple", "with": "oak", "matchCase": false, "matchcase": true})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(msg) if msg == "unknown parameter `matchcase`"));
+    assert_eq!(text(&s), original);
+    assert_eq!(s.sel, selection);
+    assert_eq!(s.undo_mark(), undo);
+    assert!(!s.dirty);
+    assert_eq!(s.find.query, "cedar");
+    assert!(s.find.match_case && s.find.replace.is_empty());
+
+    let retained = run(&mut s, "edit.replaceAll", json!({"with": "birch"}));
+    assert_eq!(retained["replaced"], 1);
+    assert_eq!(text(&s), "birch Cedar maple");
+}
+
+#[test]
 fn find_replace_special_codes() {
     // ^p finds paragraph marks across paragraphs; Replace All with ^p splits paragraphs and is one undo step.
     let mut s = s();
@@ -2056,6 +2102,51 @@ fn copying_puts_rtf_on_the_clipboard() {
     assert!(s.run("edit.copy", &json!({})).is_err(), "Copy with nothing selected");
 }
 
+/// The list of each body paragraph with text in a document: (is a bullet, level), or None.
+fn list_marks(d: &wordcraft_doc::Document) -> Vec<Option<(bool, u8)>> {
+    d.body
+        .iter()
+        .filter_map(|b| b.as_para())
+        .filter(|p| !p.text.is_empty())
+        .map(|p| {
+            let n = p.props.numbering?;
+            let lvl = d.numbering.level(n.num, n.level)?;
+            Some((lvl.format == wordcraft_doc::section::NumFormat::Bullet, n.level))
+        })
+        .collect()
+}
+
+#[test]
+fn copying_a_list_puts_real_lists_on_the_clipboard() {
+    // #10296: other programs read lists from the copy's HTML and RTF, so a copied numbered list
+    // with a nested item, and a bulleted list, arrive as lists of the same kind and depth.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "one\ntwo\nthree\ndot"}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 2, "off": 5}}));
+    run(&mut s, "para.numbering", json!({}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 3}}));
+    run(&mut s, "para.listLevel", json!({"level": 1}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 3, "off": 0}, "focus": {"block": 3, "off": 3}}));
+    run(&mut s, "para.bullets", json!({}));
+    let source = list_marks(&s.doc);
+    assert_eq!(source, [Some((false, 0)), Some((false, 1)), Some((false, 0)), Some((true, 0))]);
+    run(&mut s, "select.all", json!({}));
+    let r = run(&mut s, "edit.copy", json!({}));
+
+    // HTML: the nested item sits in a list inside the outer numbered list.
+    let html = r["html"].as_str().unwrap_or_default().to_string();
+    let (ol, two, three) = (html.find("<ol"), html.find("two"), html.find("three"));
+    assert!(ol.is_some_and(|ol| Some(ol) < two), "a numbered list around the items: {html}");
+    let inner = html.get(ol.unwrap_or(0) + 3..two.unwrap_or(0)).unwrap_or_default();
+    assert!(inner.contains("<ol") || inner.contains("<ul"), "the second item is nested: {html}");
+    assert!(html.get(three.unwrap_or(0)..).is_some_and(|t| t.contains("<ul")), "a bulleted list for the last item: {html}");
+    assert_eq!(list_marks(&wordcraft_formats::html::import(&html).unwrap()), source, "{html}");
+
+    // RTF: the same lists, read back.
+    let rtf = r["rtf"].as_str().unwrap_or_default();
+    assert_eq!(list_marks(&wordcraft_formats::rtf::import(rtf.as_bytes()).unwrap()), source, "{rtf}");
+}
+
 #[test]
 fn pasting_hostile_rtf_never_panics() {
     let deep = format!("{{\\rtf1 {}x{}", "{\\b ".repeat(5000), "}".repeat(5000));
@@ -2455,6 +2546,120 @@ fn paste_merge_keeps_emphasis_on_stored_field_results() {
         assert_eq!(s.undo_depth(), depth + 1, "{label}");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc.body, before, "{label}");
+    }
+}
+
+#[test]
+fn paste_merge_keeps_emphasis_on_note_marks_and_generated_fields() {
+    // #10000: a note reference's mark and the numbers or equations layout generates draw in the
+    // run's font, so a run made only of one keeps its bold and italic. ASK and SET draw nothing.
+    use wordcraft_doc::Path;
+
+    for (label, command, params, expected) in [
+        ("footnote", "references.footnote", json!({"text": "Note"}), true),
+        ("endnote", "references.endnote", json!({"text": "Note"}), true),
+        ("PAGE", "insert.field", json!({"instr": "PAGE"}), true),
+        ("NUMPAGES", "insert.field", json!({"instr": "NUMPAGES"}), true),
+        ("EQ", "insert.field", json!({"instr": r"EQ \f(1,2)"}), true),
+        ("ASK", "insert.field", json!({"instr": r#"ASK Name "Who?""#, "result": "Ada"}), false),
+        ("SET", "insert.field", json!({"instr": r#"SET Code "X""#, "result": "X"}), false),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Source \nTarget Z"));
+        let start = "Source ".len();
+        s.set_selection(crate::Selection::caret(Pos::body(0, start)));
+        run(&mut s, command, params);
+        let end = start + wordcraft_doc::para::OBJ.len_utf8();
+        let selection = json!({"anchor": Pos::body(0, start), "focus": Pos::body(0, end)});
+        run(&mut s, "select.range", selection.clone());
+        run(&mut s, "format.set", json!({"props": {"bold": true, "italic": true}}));
+        run(&mut s, "select.range", selection);
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.pasteMerge", json!({}));
+
+        let target = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap();
+        assert_eq!(target.text, format!("Target Z{}", wordcraft_doc::para::OBJ), "{label}");
+        let pasted = target.props_of_char("Target Z".len());
+        assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), (expected, expected), "{label}");
+    }
+
+    // STYLEREF uses its stored result when non-empty (so complex-script results keep their own
+    // emphasis channel) and falls back to "1" when empty.
+    for (label, result, props, expected) in [
+        ("empty STYLEREF", "", json!({"bold": true, "italic": true}), (true, true)),
+        ("Latin STYLEREF", "Heading", json!({"bold": true, "italic": false}), (true, false)),
+        ("Arabic STYLEREF", "عنوان", json!({"bold": true, "boldCs": false, "italic": false, "italicCs": true}), (false, true)),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Source \nTarget Z"));
+        let start = "Source ".len();
+        s.doc
+            .insert_object(
+                &Pos::body(0, start),
+                wordcraft_doc::InlineObject::Field {
+                    instr: r#"STYLEREF "Heading 1""#.into(),
+                    result: result.into(),
+                    locked: false,
+                    dirty: false,
+                    code: false,
+                    form: String::new(),
+                },
+                &wordcraft_doc::CharProps::default(),
+            )
+            .unwrap();
+        let end = start + wordcraft_doc::para::OBJ.len_utf8();
+        let selection = json!({"anchor": Pos::body(0, start), "focus": Pos::body(0, end)});
+        run(&mut s, "select.range", selection.clone());
+        run(&mut s, "format.set", json!({"props": props}));
+        run(&mut s, "select.range", selection);
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.pasteMerge", json!({}));
+
+        let target = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap();
+        let pasted = target.props_of_char("Target Z".len());
+        assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), expected, "{label}");
+    }
+}
+
+#[test]
+fn paste_merge_keeps_emphasis_on_document_property_fields() {
+    // #11451: with no stored result, TITLE, AUTHOR and FILENAME show the document's title,
+    // author and file name, so a run made only of one keeps the emphasis that text shows.
+    let both = json!({"bold": true, "italic": true});
+    let complex_italic = json!({"bold": true, "boldCs": false, "italic": false, "italicCs": true});
+    for (label, instr, title, props, expected) in [
+        ("FILENAME", "FILENAME", "", both.clone(), (true, true)),
+        ("TITLE", "TITLE", "Report", both.clone(), (true, true)),
+        ("AUTHOR", "AUTHOR", "", both.clone(), (true, true)),
+        ("TITLE with no title", "TITLE", "", both.clone(), (false, false)),
+        ("Arabic TITLE", "TITLE", "عنوان", complex_italic, (false, true)),
+    ] {
+        let mut doc = wordcraft_doc::Document::from_text("Source \nTarget Z");
+        doc.core.title = title.into();
+        doc.core.creator = if label == "AUTHOR" { "Ada".into() } else { String::new() };
+        let mut s = Session::new(doc);
+        let start = "Source ".len();
+        let field = wordcraft_doc::InlineObject::Field {
+            instr: instr.into(),
+            result: String::new(),
+            locked: true,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        s.doc.insert_object(&Pos::body(0, start), field, &wordcraft_doc::CharProps::default()).unwrap();
+        let end = start + wordcraft_doc::para::OBJ.len_utf8();
+        let selection = json!({"anchor": Pos::body(0, start), "focus": Pos::body(0, end)});
+        run(&mut s, "select.range", selection.clone());
+        run(&mut s, "format.set", json!({"props": props}));
+        run(&mut s, "select.range", selection);
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.pasteMerge", json!({}));
+
+        let target = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+        let pasted = target.props_of_char("Target Z".len());
+        assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), expected, "{label}");
     }
 }
 
@@ -5391,6 +5596,136 @@ fn tracked_delete_keeps_another_authors_deletion() {
     assert!(by.iter().any(|(t, a)| t == "beta" && a.as_deref() == Some("Ana")), "{by:?}");
     assert!(by.iter().any(|(t, a)| t.contains("alpha") && a.as_deref() == Some("Ben")), "{by:?}");
     assert!(by.iter().any(|(t, a)| t.contains("gamma") && a.as_deref() == Some("Ben")), "{by:?}");
+}
+
+#[test]
+fn tracked_forward_delete_steps_over_retained_characters() {
+    let original = "Ha\u{301}rbór";
+    for markup in ["allMarkup", "noMarkup"] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "review.markup", json!({"value": markup}));
+        run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 1}}));
+
+        // The first Delete consumes the whole combining sequence, and each further Delete
+        // proceeds to the next character even though the marked text stays in the document.
+        for (before_caret, visible) in [("Ha\u{301}", "Hrbór"), ("Ha\u{301}r", "Hbór"), ("Ha\u{301}rb", "Hór")] {
+            run(&mut s, "text.delete", json!({}));
+            assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, before_caret.len())), "{markup}");
+            assert_eq!(text(&s), original, "{markup}");
+            assert_eq!(run(&mut s, "document.text", json!({}))["text"], visible, "{markup}");
+        }
+
+        let deleted = s.doc.clone();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "Ha\u{301}r".len())));
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], "Hbór");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "Ha\u{301}rb".len())));
+        assert_eq!(s.doc, deleted);
+    }
+}
+
+#[test]
+fn tracked_forward_delete_advances_only_over_the_part_of_a_cluster_that_stays() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Hab"));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 2}}));
+    run(&mut s, "text.insert", json!({"text": "\u{301}x"}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 1}}));
+
+    // The inserted accent is part of the original a's cluster. Deleting that cluster marks a,
+    // removes the current author's accent, and leaves the caret before the author's x.
+    for (offset, stored, visible) in [(2, "Haxb", "Hxb"), (2, "Hab", "Hb"), (3, "Hab", "H")] {
+        run(&mut s, "text.delete", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, offset)));
+        assert_eq!(text(&s), stored);
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], visible);
+    }
+}
+
+#[test]
+fn tracked_forward_word_delete_advances_past_retained_words() {
+    let original = "café beta gamma";
+    for markup in ["allMarkup", "noMarkup"] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "review.markup", json!({"value": markup}));
+
+        // Ana already deleted the first word and its trailing space. Ben's first Ctrl+Delete
+        // must step over that all-deleted range; his next one must reach and delete "beta".
+        s.author = "Ana".into();
+        let first_word_end = "café ".len();
+        s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, first_word_end) };
+        run(&mut s, "text.delete", json!({}));
+        s.author = "Ben".into();
+        s.sel = crate::Selection::caret(Pos::body(0, 0));
+
+        run(&mut s, "text.deleteWordForward", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, first_word_end)), "{markup}");
+        assert_eq!(text(&s), original, "{markup}");
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], "beta gamma", "{markup}");
+
+        let second_word_end = "café beta ".len();
+        run(&mut s, "text.deleteWordForward", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, second_word_end)), "{markup}");
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], "gamma", "{markup}");
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, first_word_end)), "{markup}");
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], "beta gamma", "{markup}");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, second_word_end)), "{markup}");
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], "gamma", "{markup}");
+    }
+}
+
+#[test]
+fn tracked_forward_word_delete_counts_retained_unicode_but_not_own_insertions() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("café next"));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    s.author = "Ana".into();
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 3}}));
+    run(&mut s, "text.insert", json!({"text": "x"}));
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+
+    // The inserted x is removed, while the original Unicode word and its space remain marked.
+    run(&mut s, "text.deleteWordForward", json!({}));
+    assert_eq!(text(&s), "café next");
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "café ".len())));
+    assert_eq!(run(&mut s, "document.text", json!({}))["text"], "next");
+    let para = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(para.text, "café next");
+    assert!(para.run_ranges().any(|(range, props)| props.del.is_some() && para.text[range].contains("café")));
+
+    run(&mut s, "text.deleteWordForward", json!({}));
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "café next".len())));
+    assert_eq!(run(&mut s, "document.text", json!({}))["text"], "");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "café ".len())));
+    assert_eq!(run(&mut s, "document.text", json!({}))["text"], "next");
+}
+
+#[test]
+fn forward_word_delete_keeps_untracked_and_explicit_selection_behavior() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("alpha beta gamma"));
+    run(&mut s, "text.deleteWordForward", json!({}));
+    assert_eq!(text(&s), "beta gamma");
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 0)));
+    run(&mut s, "text.deleteWordForward", json!({}));
+    assert_eq!(text(&s), "gamma");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text(&s), "beta gamma");
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 0)));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(text(&s), "gamma");
+
+    let mut selected = Session::new(wordcraft_doc::Document::from_text("alpha beta"));
+    run(&mut selected, "review.trackChanges", json!({"value": true}));
+    selected.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, "alpha".len()) };
+    run(&mut selected, "text.deleteWordForward", json!({}));
+    assert_eq!(selected.sel, crate::Selection::caret(Pos::body(0, 0)));
+    assert_eq!(text(&selected), "alpha beta");
 }
 
 #[test]
@@ -10282,9 +10617,8 @@ fn page_and_table_gridlines_toggle_independently() {
     let mut s = s();
     run(&mut s, "text.insert", json!({"text": "Hello"}));
     let undo = s.undo_labels();
-    // Table cell outlines are on by default, as in Word; the page grid is off.
-    assert!(!s.view.gridlines && s.view.table_gridlines);
-    assert_eq!(run(&mut s, "table.viewGridlines", json!({"value": false}))["value"], false);
+    // Neither overlay appears until it is turned on (#7990).
+    assert!(!s.view.gridlines && !s.view.table_gridlines);
 
     assert_eq!(run(&mut s, "view.gridlines", json!({}))["value"], true);
     assert!(s.view.gridlines && !s.view.table_gridlines);
@@ -10359,6 +10693,26 @@ fn zoom_after_one_page_keeps_single_column() {
     run(&mut s, "view.pageWidth", json!({}));
     run(&mut s, "view.sideToSide", json!({}));
     assert!(!s.view.single_column);
+    run(&mut s, "view.vertical", json!({}));
+    assert!(s.view.single_column);
+    run(&mut s, "view.zoom", json!({"value": 50}));
+    assert!(s.view.fit.is_empty() && s.view.single_column);
+}
+
+#[test]
+fn opening_text_resets_percentage_zoom_regardless_of_page_layout() {
+    for layout in [None, Some("view.onePage"), Some("view.pageWidth")] {
+        let mut s = s();
+        if let Some(command) = layout {
+            run(&mut s, command, json!({}));
+        }
+        run(&mut s, "view.zoom", json!({"value": 40}));
+        assert_eq!(s.view.single_column, layout.is_some());
+
+        run(&mut s, "file.open", json!({"path": "note.txt", "data": "aGk="}));
+        assert!((s.view.zoom - 1.0).abs() < 1e-6, "previous layout: {layout:?}");
+        assert!(s.view.fit.is_empty() && !s.view.single_column);
+    }
 }
 
 /// Issue #995: One Page is saved with the document (`w:zoom`, like Word) and restored when it is
@@ -10391,6 +10745,21 @@ fn one_page_is_restored_when_the_document_is_reopened() {
     run(&mut s, "file.open", json!({"path": path}));
     assert!(s.view.fit.is_empty() && !s.view.single_column);
     assert!((s.view.zoom - 0.8).abs() < 1e-6);
+
+    // At 100% the file has no zoom entry. Vertical still belongs only to the current view.
+    run(&mut s, "view.vertical", json!({}));
+    run(&mut s, "view.zoom100", json!({}));
+    assert!(s.view.single_column);
+    run(&mut s, "file.save", json!({}));
+    run(&mut s, "file.closeDocument", json!({}));
+    // The view we open from must not supply the missing zoom.
+    run(&mut s, "view.vertical", json!({}));
+    run(&mut s, "view.zoom", json!({"value": 40}));
+    assert!(s.view.single_column && (s.view.zoom - 0.4).abs() < 1e-6);
+    run(&mut s, "file.open", json!({"path": path}));
+    assert!(s.doc.settings.zoom.is_none());
+    assert!((s.view.zoom - 1.0).abs() < 1e-6);
+    assert!(!s.view.single_column);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -14764,6 +15133,108 @@ fn spacing_commands_handle_automatic_spacing() {
     assert!(s.run("para.spacing", &json!({"beforeAuto": "yes"})).is_ok(), "junk is ignored, never a panic");
 }
 
+/// Spacing in lines (`w:beforeLines`, from WPS Office and East Asian Word files) wins over the
+/// points, so setting the space in points cancels it (`Some(0.0)`, which also beats lines
+/// inherited from the style), as Word does; spacing in lines left alone is kept.
+#[test]
+fn spacing_commands_cancel_spacing_in_lines() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "From WPS"}));
+    let rp = |s: &Session| s.doc.styles.resolve_para(&s.doc.para_at(&s.sel.focus).unwrap().props);
+    let path = s.sel.focus.path.clone();
+    let props = &mut s.doc.para_mut(StoryRef::Body, &path).unwrap().props;
+    (props.space_before_lines, props.space_after_lines) = (Some(1.0), Some(0.5));
+    assert_eq!((rp(&s).space_before, rp(&s).space_after), (12.0, 6.0));
+    run(&mut s, "para.spacing", json!({"before": 3}));
+    let props = &s.doc.para_at(&s.sel.focus).unwrap().props;
+    assert_eq!((props.space_before_lines, props.space_after_lines), (Some(0.0), Some(0.5)), "only the space set is cancelled");
+    assert_eq!((rp(&s).space_before, rp(&s).space_after), (3.0, 6.0));
+    run(&mut s, "para.removeSpaceAfter", json!({}));
+    assert_eq!(rp(&s).space_after, 0.0);
+    // Lines from the paragraph's style are cancelled too.
+    Arc::make_mut(&mut s.doc.styles).default_para.space_before_lines = Some(2.0);
+    let path = s.sel.focus.path.clone();
+    s.doc.para_mut(StoryRef::Body, &path).unwrap().props.space_before_lines = None;
+    assert_eq!(rp(&s).space_before, 24.0);
+    run(&mut s, "para.addSpaceBefore", json!({}));
+    assert_eq!(rp(&s).space_before, 0.0, "Ctrl+0 takes away the inherited space");
+
+    // Each selected paragraph is checked, not just the one at the caret.
+    let mut t = Session::new(wordcraft_doc::Document::new());
+    run(&mut t, "text.insert", json!({"text": "Plain"}));
+    run(&mut t, "text.newParagraph", json!({}));
+    run(&mut t, "text.insert", json!({"text": "From WPS"}));
+    let path = t.sel.focus.path.clone();
+    t.doc.para_mut(StoryRef::Body, &path).unwrap().props.space_before_lines = Some(1.0);
+    run(&mut t, "select.all", json!({}));
+    run(&mut t, "para.spacing", json!({"before": 3}));
+    let props: Vec<_> = t.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.props.clone()).collect();
+    assert_eq!(props.iter().map(|p| p.space_before_lines).collect::<Vec<_>>(), [None, Some(0.0)], "only the paragraph with lines gets 0");
+    assert!(props.iter().all(|p| t.doc.styles.resolve_para(p).space_before == 3.0));
+}
+
+/// The Paragraph dialog's OK (`para.set`) cancels spacing in lines on the side whose space it
+/// sets in points, inherited from the style too; a side it doesn't set, or sets in lines along
+/// with the points, keeps its lines.
+#[test]
+fn paragraph_dialog_spacing_cancels_spacing_in_lines() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "From WPS"}));
+    let rp = |s: &Session| s.doc.styles.resolve_para(&s.doc.para_at(&s.sel.focus).unwrap().props);
+    Arc::make_mut(&mut s.doc.styles).default_para.space_before_lines = Some(2.0);
+    let path = s.sel.focus.path.clone();
+    s.doc.para_mut(StoryRef::Body, &path).unwrap().props.space_after_lines = Some(0.5);
+    assert_eq!((rp(&s).space_before, rp(&s).space_after), (24.0, 6.0));
+    run(&mut s, "para.set", json!({"props": {"keepNext": true}}));
+    assert_eq!((rp(&s).space_before, rp(&s).space_after), (24.0, 6.0), "other fields leave the lines alone");
+    run(&mut s, "para.set", json!({"props": {"spaceBefore": 9}}));
+    assert_eq!((rp(&s).space_before, rp(&s).space_after), (9.0, 6.0), "Before in points wins over the style's lines; After keeps its own");
+    run(&mut s, "para.set", json!({"props": {"spaceAfter": 4, "spaceAfterLines": 1.5}}));
+    assert_eq!(rp(&s).space_after, 18.0, "lines given with the points stay");
+}
+
+/// Modify Style with Before/After in points: the style's spacing in lines, its own or from the
+/// style it is based on, no longer wins over them (a WPS Normal with `w:beforeLines="100"`
+/// set to 6 pt before is 6 pt on the page); lines given along with the points stay.
+#[test]
+fn modify_style_spacing_in_points_cancels_the_styles_lines() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "From WPS"}));
+    let rp = |s: &Session| s.doc.styles.resolve_para(&s.doc.para_at(&s.sel.focus).unwrap().props);
+    Arc::make_mut(&mut s.doc.styles).default_para.space_before_lines = Some(1.0);
+    let normal = Arc::make_mut(&mut s.doc.styles).get_mut("Normal").expect("Normal");
+    normal.para.space_after_lines = Some(0.5);
+    assert_eq!((rp(&s).space_before, rp(&s).space_after), (12.0, 6.0));
+    run(&mut s, "styles.modify", json!({"style": "Normal", "para": {"spaceBefore": 6}}));
+    assert_eq!((rp(&s).space_before, rp(&s).space_after), (6.0, 6.0), "Before in points wins; After keeps its lines");
+    run(&mut s, "styles.modify", json!({"style": "Normal", "para": {"spaceAfter": 4, "spaceAfterLines": 1.5}}));
+    assert_eq!(rp(&s).space_after, 18.0, "lines given with the points stay");
+    run(&mut s, "styles.modify", json!({"style": "Normal", "para": {"spaceAfter": 3}}));
+    assert_eq!(rp(&s).space_after, 3.0);
+}
+
+/// Setting the space before in points in a table cell cancels spacing in lines from the table's
+/// style too, which layout applies to the cell's paragraphs.
+#[test]
+fn spacing_in_points_in_a_cell_cancels_the_table_styles_lines() {
+    use wordcraft_doc::{Style, StyleKind};
+    let mut s = s();
+    let mut tb = Style { id: "Spaced".into(), name: "Spaced".into(), kind: StyleKind::Table, ..Default::default() };
+    tb.para.space_before_lines = Some(1.0);
+    Arc::make_mut(&mut s.doc.styles).upsert(tb);
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    let at = s.doc.body.iter().position(|b| b.as_table().is_some()).expect("a table") as u32;
+    let table = wordcraft_doc::Path(vec![at]);
+    s.doc.table_mut(StoryRef::Body, &table).unwrap().props.style = Some("Spaced".into());
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [at, 0, 0, 0], "off": 0}}));
+    let tp = s.doc.styles.table_style("Spaced").unwrap().para;
+    let rp = |s: &Session| s.doc.styles.resolve_para_in(&s.doc.para_at(&s.sel.focus).unwrap().props, Some(&tp));
+    assert_eq!(rp(&s).space_before, 12.0, "the table style's line");
+    run(&mut s, "para.spacing", json!({"before": 3}));
+    assert_eq!(rp(&s).space_before, 3.0, "the points win over the table style's lines");
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().props.space_before_lines, Some(0.0));
+}
+
 /// #712, as in Word: Ctrl+F (`edit.find` with no text) opens the Navigation pane and asks the UI
 /// to put the keyboard in its search box, not the dialog; Ctrl+H (`edit.replace` with nothing to
 /// replace) opens Find and Replace on its Replace tab instead of failing; Go To moves by pages from
@@ -18165,12 +18636,75 @@ fn a_checked_save_writes_only_over_the_file_it_expects() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_table_style_cant_take_normal_tables_names() {
+    // Word reads a table style named Normal Table or Table Normal, in any case, as Normal Table,
+    // which gives a table nothing; Word refuses those names for other styles.
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    let normal = s.doc.styles.styles.iter().find(|x| x.is_normal_table()).map(|x| x.name.clone()).expect("Normal Table");
+    for name in ["Normal Table", "Table Normal", "normal table", "TABLE NORMAL"] {
+        assert!(s.run("table.newStyle", &json!({"name": name})).is_err(), "table.newStyle `{name}`");
+    }
+    run(&mut s, "table.newStyle", json!({"name": "Mine", "basedOn": "Table Grid"}));
+    for name in ["Normal Table", "table normal"] {
+        assert!(s.run("table.modifyStyle", &json!({"style": "Mine", "name": name})).is_err(), "table.modifyStyle `{name}`");
+        assert!(s.run("styles.modify", &json!({"style": "Mine", "name": name})).is_err(), "styles.modify `{name}`");
+    }
+    assert!(s.run("styles.modify", &json!({"style": "Mine", "name": "Table Grid"})).is_err(), "another style's name");
+    // The Organizer's rename refuses them too, padded or not.
+    for name in ["Normal Table", "Table Normal", "table normal", " table normal "] {
+        assert!(s.run("styles.rename", &json!({"style": "Mine", "name": name})).is_err(), "styles.rename `{name}`");
+    }
+    assert!(s.doc.styles.find("Mine").is_some_and(|x| !x.is_normal_table()), "Mine keeps its name");
+    // Normal Table itself may still take either of its names, and other names stay free.
+    run(&mut s, "table.modifyStyle", json!({"style": normal, "name": "table normal"}));
+    assert!(s.doc.styles.styles.iter().any(|x| x.is_normal_table()));
+    run(&mut s, "styles.modify", json!({"style": "Mine", "name": "Mine Two"}));
+    assert!(s.doc.styles.find("Mine Two").is_some_and(|x| x.kind == wordcraft_doc::styles::StyleKind::Table));
+    // Blanks around a name don't count: the name stored is the one checked, so a padded one is
+    // refused alike, leaves Normal Table what it is, and can't be given twice.
+    assert!(s.run("styles.modify", &json!({"style": "Mine Two", "name": " Table Normal "})).is_err(), "a padded reserved name");
+    run(&mut s, "styles.modify", json!({"style": "table normal", "name": " normal table "}));
+    assert_eq!(s.doc.styles.styles.iter().find(|x| x.is_normal_table()).map(|x| x.name.as_str()), Some("normal table"));
+    run(&mut s, "styles.modify", json!({"style": "normal table", "name": "Normal Table"}));
+    run(&mut s, "styles.modify", json!({"style": "Mine Two", "name": " Padded "}));
+    assert_eq!(s.doc.styles.find("Padded").map(|x| x.name.as_str()), Some("Padded"));
+    assert!(s.run("styles.modify", &json!({"style": "Table Grid", "name": " Padded "})).is_err(), "a padded name already taken");
+    // A blank name still changes nothing.
+    run(&mut s, "styles.modify", json!({"style": "Padded", "name": "  "}));
+    assert!(s.doc.styles.find("Padded").is_some());
+}
+
+/// A style keeps its id when it is renamed, so a later one can have that id as its name, in
+/// another case. Renaming the first back must still see the other's name.
+#[test]
+fn a_renamed_style_cant_take_back_a_name_now_anothers() {
+    for command in ["styles.modify", "table.modifyStyle"] {
+        let mut s = s();
+        run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+        run(&mut s, "table.newStyle", json!({"name": "Mine", "apply": false}));
+        run(&mut s, command, json!({"style": "Mine", "name": "Other"}));
+        assert_eq!(s.doc.styles.get("Mine").map(|x| x.name.as_str()), Some("Other"), "{command}: the id stays");
+        // Its old name is free until another style has it.
+        run(&mut s, command, json!({"style": "Other", "name": "Mine"}));
+        run(&mut s, command, json!({"style": "Mine", "name": "Other"}));
+        run(&mut s, "table.newStyle", json!({"name": "mine", "apply": false}));
+        assert!(s.run(command, &json!({"style": "Other", "name": "Mine"})).is_err(), "{command}: another style's name");
+        let named = s.doc.styles.styles.iter().filter(|x| x.name.eq_ignore_ascii_case("mine")).count();
+        assert_eq!(named, 1, "{command}");
+        // A style may be given its own name, in another case too.
+        run(&mut s, command, json!({"style": "Other", "name": "OTHER"}));
+        assert_eq!(s.doc.styles.get("Mine").map(|x| x.name.as_str()), Some("OTHER"), "{command}");
+    }
+}
 /// #5345: a picture copied in one session and pasted into another (so its internal clipboard is
 /// out of reach) comes through the HTML Copy returns, with its bytes, not as a dropped image.
 #[test]
 fn a_copied_picture_pastes_into_another_session_from_the_copy_html() {
+    let original = tiny_png();
     let mut a = Session::new(wordcraft_doc::Document::new());
-    run(&mut a, "insert.picture", json!({"data": cmd::insert::base64_encode(&tiny_png())}));
+    run(&mut a, "insert.picture", json!({"data": cmd::insert::base64_encode(&original)}));
     run(&mut a, "select.all", json!({}));
     let copied = run(&mut a, "edit.copy", json!({}));
     let html = copied["html"].as_str().unwrap_or_default().to_string();
@@ -18179,9 +18713,576 @@ fn a_copied_picture_pastes_into_another_session_from_the_copy_html() {
     run(&mut b, "edit.paste", json!({"html": html, "text": ""}));
     assert_eq!(b.doc.media.len(), 1, "the picture came over with its bytes");
     let key = b.doc.media.keys().next().unwrap().clone();
+    assert_eq!(b.doc.media[&key].as_slice(), original.as_slice(), "pasted picture keeps the original bytes");
     let found = b.doc.body.iter().any(|blk| match &**blk {
         wordcraft_doc::Block::Para(p) => p.objects.iter().any(|o| matches!(o, wordcraft_doc::InlineObject::Image { media, .. } if *media == key)),
         _ => false,
     });
     assert!(found, "a paragraph shows the pasted picture");
+}
+
+/// Original packaged ODT: two forms use the same radio group name beside a normal checkbox.
+fn odt_radio_fixture() -> Vec<u8> {
+    odt_radio_fixture_with_prefix("")
+}
+
+fn odt_radio_fixture_with_prefix(prefix: &str) -> Vec<u8> {
+    let mut forms = String::new();
+    let mut anchors = String::new();
+    for (form, choices) in [("A", [("North", true, false), ("South", false, true)]), ("B", [("East", true, true), ("West", false, false)])] {
+        forms.push_str(&format!(r#"<form:form form:name="{form}">"#));
+        for (label, default, current) in choices {
+            let label = format!("{prefix}{label}");
+            forms.push_str(&format!(
+                r#"<form:radio form:id="{label}" form:name="Direction" form:label="{label}" form:selected="{default}" form:current-selected="{current}"/>"#
+            ));
+            anchors.push_str(&format!(r#"<text:p><draw:control text:anchor-type="as-char" draw:control="{label}"/></text:p>"#));
+        }
+        if form == "A" {
+            forms.push_str(r#"<form:checkbox form:id="ordinary" form:name="ordinary" form:label="Ordinary" form:current-state="checked"/>"#);
+            anchors.push_str(r#"<text:p><draw:control text:anchor-type="as-char" draw:control="ordinary"/></text:p>"#);
+        }
+        forms.push_str("</form:form>");
+    }
+    let content = format!(
+        r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:form="urn:oasis:names:tc:opendocument:xmlns:form:1.0"
+            xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+            office:version="1.3"><office:body><office:text><office:forms>{forms}</office:forms>{anchors}</office:text></office:body></office:document-content>"#,
+    );
+    let mut zip = craft_zip::Writer::new();
+    zip.add("mimetype", b"application/vnd.oasis.opendocument.text", craft_zip::Compression::Stored).unwrap();
+    zip.add("content.xml", content.as_bytes(), craft_zip::Compression::Stored).unwrap();
+    zip.finish().unwrap()
+}
+
+#[test]
+fn odt_radio_choices_keep_current_default_and_form_scope_through_edits_and_reopen() {
+    fn check(doc: &wordcraft_doc::Document, north: bool) {
+        use wordcraft_doc::ControlKind;
+
+        let ranges = doc.control_ranges(StoryRef::Body);
+        let by_name = |name| ranges.iter().find(|r| r.control.title == name).unwrap();
+        let group_a = by_name("North").control.radio_state().unwrap().form;
+        let group_b = by_name("East").control.radio_state().unwrap().form;
+        assert_ne!(group_a, group_b);
+        for (label, form, default, current) in
+            [("North", group_a, true, north), ("South", group_a, false, !north), ("East", group_b, true, true), ("West", group_b, false, false)]
+        {
+            let range = by_name(label);
+            let radio = range.control.radio_state().unwrap();
+            assert_eq!((radio.form, radio.group.as_str(), radio.default_selected), (form, "Direction", default));
+            assert!(matches!(range.control.kind, ControlKind::CheckBox { checked, .. } if checked == current));
+            assert_eq!(doc.control_text(range), if current { "◉" } else { "○" });
+        }
+        assert!(by_name("Ordinary").control.radio_state().is_none());
+        assert!(matches!(by_name("Ordinary").control.kind, ControlKind::CheckBox { checked: true, .. }));
+    }
+
+    let original = crate::io::open_bytes("directions.odt", &odt_radio_fixture()).unwrap();
+    let saved = crate::io::save_bytes("directions.odt", &original).unwrap();
+    let mut s = Session::new(crate::io::open_bytes("directions.odt", &saved).unwrap());
+    check(&s.doc, false);
+    let select = |session: &mut Session, label: &str| {
+        let p = session.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.title == label).unwrap().content_start();
+        run(session, "developer.toggleCheckBox", json!({"at": p}));
+    };
+    select(&mut s, "North");
+    check(&s.doc, true);
+    run(&mut s, "edit.undo", json!({}));
+    check(&s.doc, false);
+    run(&mut s, "edit.redo", json!({}));
+    check(&s.doc, true);
+    select(&mut s, "North");
+    check(&s.doc, true);
+
+    run(&mut s, "developer.properties", json!({"control": "North", "lockEdit": true}));
+    let locked = s.doc.clone();
+    assert!(s.run("developer.toggleCheckBox", &json!({"control": "South"})).is_err());
+    assert_eq!(s.doc, locked, "an already selected locked peer vetoes the whole group edit");
+    run(&mut s, "developer.properties", json!({"control": "North", "lockEdit": false}));
+    select(&mut s, "South");
+    check(&s.doc, false);
+
+    let edited = crate::io::save_bytes("directions.odt", &s.doc).unwrap();
+    check(&crate::io::open_bytes("directions.odt", &edited).unwrap(), false);
+}
+
+fn clipboard_radio(doc: &wordcraft_doc::Document, label: &str) -> (u32, bool, bool) {
+    let range = doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.title == label).unwrap();
+    let radio = range.control.radio_state().unwrap();
+    assert_eq!(radio.group, "Direction");
+    let checked = matches!(range.control.kind, wordcraft_doc::ControlKind::CheckBox { checked: true, .. });
+    (radio.form, radio.default_selected, checked)
+}
+
+#[test]
+fn pasting_radios_keeps_copied_forms_separate_from_destination_forms() {
+    let open = |prefix| crate::io::open_bytes("directions.odt", &odt_radio_fixture_with_prefix(prefix)).unwrap();
+    for (command, args) in [
+        ("edit.paste", json!({})),
+        ("edit.pasteMerge", json!({})),
+        ("edit.pasteNestedTable", json!({})),
+        ("edit.pasteSpecial", json!({"as": "formatted"})),
+        ("edit.pasteClipboardItem", json!({"index": 1})),
+    ] {
+        let mut s = Session::new(open("Copied"));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "edit.copy", json!({}));
+        s.add_document(open(""));
+        if command == "edit.pasteClipboardItem" {
+            // A newer copy from the destination must not replace the history item's origin.
+            let end = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().len();
+            select(&mut s, (0, 0), (0, end));
+            run(&mut s, "edit.copy", json!({}));
+        }
+        run(&mut s, "caret.docEnd", json!({}));
+        let original = s.doc.clone();
+        run(&mut s, command, args);
+
+        let ordinary: Vec<_> = s.doc.control_ranges(StoryRef::Body).into_iter().filter(|r| r.control.title == "Ordinary").collect();
+        assert_eq!(ordinary.len(), 2, "{command}");
+        assert!(
+            ordinary
+                .iter()
+                .all(|r| r.control.radio_state().is_none() && matches!(r.control.kind, wordcraft_doc::ControlKind::CheckBox { checked: true, .. })),
+            "{command}"
+        );
+
+        let south = clipboard_radio(&s.doc, "South");
+        let east = clipboard_radio(&s.doc, "East");
+        let north = clipboard_radio(&s.doc, "CopiedNorth");
+        let west = clipboard_radio(&s.doc, "CopiedWest");
+        assert_eq!((north.1, north.2, west.1, west.2), (true, false, false, false), "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "CopiedSouth"), (north.0, false, true), "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "CopiedEast"), (west.0, true, true), "{command}");
+        let forms = std::collections::BTreeSet::from([south.0, east.0, north.0, west.0]);
+        assert_eq!(forms.len(), 4, "{command}");
+
+        let at = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.title == "CopiedNorth").unwrap().content_start();
+        let pasted = s.doc.clone();
+        run(&mut s, "developer.toggleCheckBox", json!({"at": at}));
+        assert!(!clipboard_radio(&s.doc, "CopiedSouth").2, "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "South"), south, "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "East"), east, "{command}");
+        assert!(clipboard_radio(&s.doc, "CopiedEast").2, "{command}");
+
+        let saved = crate::io::save_bytes("directions.odt", &s.doc).unwrap();
+        let reopened = crate::io::open_bytes("directions.odt", &saved).unwrap();
+        let north = clipboard_radio(&reopened, "CopiedNorth");
+        assert_eq!((north.1, north.2), (true, true), "{command}");
+        assert_eq!(clipboard_radio(&reopened, "CopiedSouth"), (north.0, false, false), "{command}");
+        let dest_south = clipboard_radio(&reopened, "South");
+        assert_ne!(dest_south.0, north.0, "{command}");
+        assert!(dest_south.2, "{command}");
+        assert!(clipboard_radio(&reopened, "CopiedEast").2, "{command}");
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, pasted, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, original, "{command}");
+    }
+}
+
+#[test]
+fn paste_all_gives_each_copied_radio_form_its_own_destination_identity() {
+    let open = |prefix| crate::io::open_bytes("directions.odt", &odt_radio_fixture_with_prefix(prefix)).unwrap();
+    let mut s = Session::new(open("First"));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    s.add_document(open("Second"));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    s.add_document(open(""));
+    run(&mut s, "caret.docEnd", json!({}));
+    let original = s.doc.clone();
+    run(&mut s, "edit.pasteAllClipboard", json!({}));
+    let forms = ["", "First", "Second"].map(|prefix| {
+        let north = clipboard_radio(&s.doc, &format!("{prefix}North"));
+        let south = clipboard_radio(&s.doc, &format!("{prefix}South"));
+        assert_eq!(north.0, south.0);
+        north.0
+    });
+    assert_eq!(std::collections::BTreeSet::from(forms).len(), 3);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, original);
+}
+
+#[test]
+fn session_building_block_radios_keep_local_groups_and_separate_foreign_groups() {
+    let open = |prefix| crate::io::open_bytes("directions.odt", &odt_radio_fixture_with_prefix(prefix)).unwrap();
+    for command in ["insert.quickParts", "insert.autoText"] {
+        let mut s = Session::new(open("First"));
+        let original = s.doc.clone();
+        let local_north = clipboard_radio(&s.doc, "FirstNorth").0;
+        let local_east = clipboard_radio(&s.doc, "FirstEast").0;
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, command, json!({"save": "Directions"}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, command, json!({"insert": "Directions"}));
+        let ranges = s.doc.control_ranges(StoryRef::Body);
+        for (title, form) in [("FirstNorth", local_north), ("FirstSouth", local_north), ("FirstEast", local_east), ("FirstWest", local_east)] {
+            let copied: Vec<_> = ranges.iter().filter(|r| r.control.title == title).collect();
+            assert_eq!(copied.len(), 2, "{command}");
+            assert!(copied.iter().all(|r| r.control.radio_state().unwrap().form == form), "{command}");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, original, "{command}");
+
+        s.add_document(open(""));
+        let destination = s.doc.clone();
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, command, json!({"insert": "Directions"}));
+        let south = clipboard_radio(&s.doc, "South");
+        let east = clipboard_radio(&s.doc, "East");
+        let foreign_north = clipboard_radio(&s.doc, "FirstNorth").0;
+        let foreign_east = clipboard_radio(&s.doc, "FirstEast").0;
+        let forms = std::collections::BTreeSet::from([south.0, east.0, foreign_north, foreign_east]);
+        assert_eq!(forms.len(), 4, "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "FirstSouth"), (foreign_north, false, true), "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "FirstWest"), (foreign_east, false, false), "{command}");
+        run(&mut s, "developer.toggleCheckBox", json!({"control": "FirstWest"}));
+        assert_eq!(clipboard_radio(&s.doc, "FirstWest"), (foreign_east, false, true), "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "FirstEast"), (foreign_east, true, false), "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "East"), east, "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "South"), south, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, destination, "{command}");
+        assert!(s.building_blocks.contains_key("Directions"), "{command}");
+    }
+}
+
+#[test]
+fn foreign_building_block_reserves_local_form_retained_only_in_a_session_entry() {
+    let open = |prefix| crate::io::open_bytes("directions.odt", &odt_radio_fixture_with_prefix(prefix)).unwrap();
+    let mut s = Session::new(open(""));
+    let destination = s.document_id();
+    let local = clipboard_radio(&s.doc, "East").0;
+    let end = s.doc.end_of(StoryRef::Body);
+    run(&mut s, "select.range", json!({"anchor": Pos::body(3, 0), "focus": end}));
+    run(&mut s, "insert.quickParts", json!({"save": "Local directions"}));
+    run(&mut s, "text.delete", json!({}));
+    assert!(s.doc.control_ranges(StoryRef::Body).iter().all(|r| !matches!(r.control.title.as_str(), "East" | "West")));
+    s.reset_history();
+    assert!(s.clipboard.is_none() && s.clip_history.is_empty());
+    let without_local = s.doc.clone();
+
+    s.add_document(open("Foreign"));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "insert.autoText", json!({"save": "Foreign directions"}));
+    s.activate(destination).unwrap();
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.autoText", json!({"insert": "Foreign directions"}));
+    assert_ne!(clipboard_radio(&s.doc, "ForeignNorth").0, local);
+    assert_ne!(clipboard_radio(&s.doc, "ForeignEast").0, local);
+
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.quickParts", json!({"insert": "Local directions"}));
+    assert_eq!(clipboard_radio(&s.doc, "East"), (local, true, true));
+    assert_eq!(clipboard_radio(&s.doc, "West"), (local, false, false));
+    run(&mut s, "developer.toggleCheckBox", json!({"control": "ForeignNorth"}));
+    assert!(clipboard_radio(&s.doc, "East").2);
+    assert!(clipboard_radio(&s.doc, "ForeignNorth").2);
+    assert!(!clipboard_radio(&s.doc, "ForeignSouth").2);
+    for _ in 0..3 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(s.doc, without_local);
+}
+
+#[test]
+fn text_from_file_keeps_inserted_radio_forms_separate_from_destination_forms() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-text-from-file-radios-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("other.odt");
+    std::fs::write(&path, odt_radio_fixture_with_prefix("Other")).unwrap();
+    let mut s = Session::new(crate::io::open_bytes("directions.odt", &odt_radio_fixture_with_prefix("")).unwrap());
+    let south = clipboard_radio(&s.doc, "South");
+    let east = clipboard_radio(&s.doc, "East");
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.textFromFile", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let inserted = [clipboard_radio(&s.doc, "OtherNorth").0, clipboard_radio(&s.doc, "OtherEast").0];
+    assert_eq!(clipboard_radio(&s.doc, "OtherSouth").0, inserted[0], "a group stays one group");
+    let forms = std::collections::BTreeSet::from([south.0, east.0, inserted[0], inserted[1]]);
+    assert_eq!(forms.len(), 4, "each inserted form gets an identity of its own");
+
+    run(&mut s, "developer.toggleCheckBox", json!({"control": "OtherNorth"}));
+    assert!(clipboard_radio(&s.doc, "OtherNorth").2);
+    assert!(!clipboard_radio(&s.doc, "OtherSouth").2);
+    assert_eq!(clipboard_radio(&s.doc, "South"), south, "the destination's choice is untouched");
+    assert_eq!(clipboard_radio(&s.doc, "East"), east);
+
+    let reopened = crate::io::open_bytes("directions.odt", &crate::io::save_bytes("directions.odt", &s.doc).unwrap()).unwrap();
+    assert!(clipboard_radio(&reopened, "South").2, "the groups stay apart in the saved file");
+    assert!(clipboard_radio(&reopened, "OtherNorth").2);
+    assert_ne!(clipboard_radio(&reopened, "South").0, clipboard_radio(&reopened, "OtherNorth").0);
+}
+
+fn spike_radio(s: &mut Session, label: &str) {
+    let range = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.title == label).unwrap();
+    let end = Pos { off: range.end.off + wordcraft_doc::para::OBJ.len_utf8(), ..range.end };
+    run(s, "select.range", json!({"anchor": range.start, "focus": end}));
+    run(s, "edit.spike", json!({}));
+}
+
+#[test]
+fn spike_autotext_preserves_a_local_radio_form_without_emptying_it() {
+    let mut s = Session::new(crate::io::open_bytes("directions.odt", &odt_radio_fixture()).unwrap());
+    let form = clipboard_radio(&s.doc, "South").0;
+    spike_radio(&mut s, "North");
+    let after_cut = s.doc.clone();
+
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.autoText", json!({"insert": "Spike"}));
+    assert_eq!(clipboard_radio(&s.doc, "North"), (form, true, false));
+    assert!(s.building_blocks.contains_key("Spike"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, after_cut);
+
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.insertSpike", json!({}));
+    assert_eq!(clipboard_radio(&s.doc, "North"), (form, true, false));
+    assert!(!s.building_blocks.contains_key("Spike"));
+}
+
+#[test]
+fn spike_preserves_radio_group_and_piece_order_across_documents() {
+    let open = |prefix| crate::io::open_bytes("directions.odt", &odt_radio_fixture_with_prefix(prefix)).unwrap();
+    let mut s = Session::new(open(""));
+    let destination = s.document_id();
+    let local = clipboard_radio(&s.doc, "East").0;
+
+    let first = s.add_document(open("First"));
+    assert_eq!(clipboard_radio(&s.doc, "FirstEast").0, local);
+    spike_radio(&mut s, "FirstEast");
+    s.activate(destination).unwrap();
+    spike_radio(&mut s, "East");
+    s.activate(first).unwrap();
+    spike_radio(&mut s, "FirstWest");
+    s.add_document(open("Second"));
+    assert_eq!(clipboard_radio(&s.doc, "SecondEast").0, local);
+    spike_radio(&mut s, "SecondEast");
+    s.activate(destination).unwrap();
+    spike_radio(&mut s, "West");
+
+    s.add_document(open("Clipboard"));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    s.activate(destination).unwrap();
+    s.reset_history(); // The pending Spike is the only remaining copy of the local form.
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    assert_ne!(clipboard_radio(&s.doc, "ClipboardNorth").0, local);
+    let before_spike = s.doc.clone();
+
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.autoText", json!({"insert": "Spike"}));
+    let first_form = clipboard_radio(&s.doc, "FirstEast").0;
+    assert_eq!(clipboard_radio(&s.doc, "FirstWest"), (first_form, false, false));
+    assert_eq!(clipboard_radio(&s.doc, "East"), (local, true, true));
+    assert_ne!(first_form, local);
+    assert!(s.building_blocks.contains_key("Spike"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before_spike);
+
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.insertSpike", json!({}));
+    assert!(!s.building_blocks.contains_key("Spike"));
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    let labels: Vec<_> = ranges.iter().rev().take(5).map(|r| r.control.title.as_str()).collect();
+    assert_eq!(labels, ["West", "SecondEast", "FirstWest", "East", "FirstEast"]);
+
+    let first_form = clipboard_radio(&s.doc, "FirstEast").0;
+    let second = clipboard_radio(&s.doc, "SecondEast").0;
+    let clip_first = clipboard_radio(&s.doc, "ClipboardNorth").0;
+    let clip_second = clipboard_radio(&s.doc, "ClipboardEast").0;
+    let forms = std::collections::BTreeSet::from([local, first_form, second, clip_first, clip_second]);
+    assert_eq!(forms.len(), 5);
+    assert_eq!(clipboard_radio(&s.doc, "West"), (local, false, false));
+    run(&mut s, "developer.toggleCheckBox", json!({"control": "FirstWest"}));
+    assert_eq!(clipboard_radio(&s.doc, "FirstWest"), (first_form, false, true));
+    assert_eq!(clipboard_radio(&s.doc, "FirstEast"), (first_form, true, false));
+    assert_eq!(clipboard_radio(&s.doc, "East"), (local, true, true));
+    assert_eq!(clipboard_radio(&s.doc, "SecondEast"), (second, true, true));
+}
+
+#[test]
+fn foreign_radio_paste_reserves_form_ids_from_a_cut_in_the_destination() {
+    for (keep_active_copy, evict_undo) in [(false, false), (false, true), (true, true)] {
+        let open = |prefix| crate::io::open_bytes("directions.odt", &odt_radio_fixture_with_prefix(prefix)).unwrap();
+        let mut s = Session::new(open(""));
+        let destination = s.document_id();
+        let original = s.doc.clone();
+        let local_form = clipboard_radio(&s.doc, "East").0;
+        assert_ne!(local_form, clipboard_radio(&s.doc, "South").0);
+
+        let foreign = s.add_document(open("Foreign"));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "edit.copy", json!({}));
+        s.activate(destination).unwrap();
+
+        let end = s.doc.end_of(StoryRef::Body);
+        run(&mut s, "select.range", json!({"anchor": Pos::body(3, 0), "focus": end}));
+        run(&mut s, "edit.cut", json!({}));
+        assert!(s.doc.control_ranges(StoryRef::Body).iter().all(|r| !matches!(r.control.title.as_str(), "East" | "West")));
+        let after_cut = s.doc.clone();
+        if evict_undo {
+            // Exercise clipboard reservation independently of the cut's Undo record.
+            s.reset_history();
+        }
+
+        if keep_active_copy {
+            // Only the active clipboard holds the local form, not the pane or Undo.
+            run(&mut s, "edit.deleteClipboardItem", json!({"index": 0}));
+            run(&mut s, "caret.docEnd", json!({}));
+            run(&mut s, "edit.pasteClipboardItem", json!({"index": 0}));
+        } else {
+            // Overwrite the active clipboard, leaving the cut local form in its earlier pane item.
+            s.activate(foreign).unwrap();
+            run(&mut s, "select.all", json!({}));
+            run(&mut s, "edit.copy", json!({}));
+            s.activate(destination).unwrap();
+            run(&mut s, "caret.docEnd", json!({}));
+            run(&mut s, "edit.paste", json!({}));
+        }
+        let after_foreign = s.doc.clone();
+        let foreign_form = clipboard_radio(&s.doc, "ForeignNorth").0;
+        assert_ne!(foreign_form, local_form);
+        assert_eq!(clipboard_radio(&s.doc, "ForeignSouth"), (foreign_form, false, true));
+
+        run(&mut s, "caret.docEnd", json!({}));
+        if keep_active_copy {
+            run(&mut s, "edit.paste", json!({}));
+        } else {
+            run(&mut s, "edit.pasteClipboardItem", json!({"index": 1}));
+        }
+        assert_eq!(clipboard_radio(&s.doc, "East"), (local_form, true, true));
+        assert_eq!(clipboard_radio(&s.doc, "West"), (local_form, false, false));
+
+        let before_select = s.doc.clone();
+        run(&mut s, "developer.toggleCheckBox", json!({"control": "ForeignNorth"}));
+        assert_eq!(clipboard_radio(&s.doc, "ForeignNorth"), (foreign_form, true, true));
+        assert_eq!(clipboard_radio(&s.doc, "ForeignSouth"), (foreign_form, false, false));
+        assert_eq!(clipboard_radio(&s.doc, "East"), (local_form, true, true));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before_select);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, after_foreign);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc, before_select);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, after_cut);
+        if !evict_undo {
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc, original);
+        }
+    }
+}
+
+#[test]
+fn copying_or_moving_a_radio_within_its_document_preserves_its_form() {
+    for (command, count) in [("edit.copy", 2), ("edit.cut", 1)] {
+        let mut s = Session::new(crate::io::open_bytes("directions.odt", &odt_radio_fixture()).unwrap());
+        let form = clipboard_radio(&s.doc, "North").0;
+        let end = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().len();
+        select(&mut s, (0, 0), (0, end));
+        run(&mut s, command, json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.paste", json!({}));
+        let choices = s.doc.control_ranges(StoryRef::Body);
+        let north: Vec<_> = choices.iter().filter(|r| r.control.title == "North").collect();
+        assert_eq!(north.len(), count, "{command}");
+        assert!(north.iter().all(|r| r.control.radio_state().unwrap().form == form), "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "South"), (form, false, true), "{command}");
+    }
+}
+
+/// RTF has no radio groups, and a save to it adopts the RTF file as the document's own (#11444):
+/// refused, nothing written, the document still unsaved and still the ODT's. A file named only
+/// `.rtf` or `.xml` is written in that format, so it is refused too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rtf_save_of_radio_groups_is_refused_and_keeps_the_odt() {
+    let dir = scratch_dir("radio-rtf");
+    let source = dir.join("directions.odt");
+    std::fs::write(&source, odt_radio_fixture()).unwrap();
+    let mut s = Session::new(crate::io::open_path(&source).unwrap());
+    s.path = Some(source.clone());
+    s.dirty = true;
+    for name in ["directions.rtf", ".rtf", ".xml"] {
+        let out = dir.join(name);
+        for (command, args) in [("file.saveAs", json!({"path": out})), ("file.save", json!({"path": out, "copy": true}))] {
+            let refused = s.run(command, &args).map_or_else(|e| e.to_string(), |r| format!("not refused: {r}"));
+            assert!(refused.contains("radio groups"), "{command} {name}: {refused}");
+            assert!(!out.exists(), "{command} {name}");
+            assert_eq!(s.path.as_ref(), Some(&source));
+            assert!(s.dirty);
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn docx_radio_export_refuses_before_writing_and_warns_only_on_flattened_copy() {
+    use wordcraft_doc::ControlKind;
+
+    let dir = scratch_dir("radio-export");
+    let source = dir.join("directions.odt");
+    let output = dir.join("directions.docx");
+    let input = odt_radio_fixture();
+    std::fs::write(&source, &input).unwrap();
+    let mut s = Session::new(crate::io::open_path(&source).unwrap());
+    s.path = Some(source.clone());
+    s.dirty = true;
+    let before = s.doc.clone();
+
+    for args in [
+        json!({"path": output, "password": "a save password"}),
+        json!({"path": output, "copy": true}),
+        json!({"path": output, "flattenRadioControls": true}),
+    ] {
+        assert!(s.run("file.save", &args).unwrap_err().to_string().contains("radio groups"));
+        assert!(!output.exists());
+        assert!(s.password.is_none(), "a refusal changes no password");
+        assert_eq!(s.doc, before);
+        assert!(s.dirty);
+    }
+
+    let result = run(&mut s, "file.saveAs", json!({"path": output, "copy": true, "flattenRadioControls": true}));
+    assert!(result["warning"].as_str().unwrap().contains("locked labels"));
+    assert_eq!(s.path.as_ref(), Some(&source));
+    assert_eq!(s.doc, before);
+    assert!(s.dirty);
+    assert_eq!(std::fs::read(&source).unwrap(), input);
+    let reopened = crate::io::open_path(&output).unwrap();
+    for range in reopened.control_ranges(StoryRef::Body) {
+        if range.control.title == "Ordinary" {
+            assert!(matches!(range.control.kind, ControlKind::CheckBox { checked: true, .. }));
+            assert!(range.control.lock.can_edit());
+        } else {
+            assert!(matches!(range.control.kind, ControlKind::RichText));
+            assert!(!range.control.lock.can_edit());
+            assert!(reopened.control_text(&range).contains(&range.control.title));
+        }
+    }
+    let controls = reopened.control_ranges(StoryRef::Body);
+    assert_eq!(controls.len(), 5);
+    assert_eq!(controls.iter().filter(|r| !r.control.lock.can_edit()).count(), 4);
+
+    let odt_copy = dir.join("copy.odt");
+    let result = run(&mut s, "file.saveAs", json!({"path": odt_copy, "copy": true}));
+    assert!(result.get("warning").is_none());
+    assert!(crate::io::open_path(&odt_copy).unwrap().has_radio_controls());
+    let checkbox_only = dir.join("checkbox.docx");
+    let mut check = Session::new(wordcraft_doc::Document::new());
+    run(&mut check, "developer.checkBox", json!({}));
+    let result = run(&mut check, "file.save", json!({"path": checkbox_only}));
+    assert!(result.get("warning").is_none());
+    assert!(checkbox_only.is_file());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
