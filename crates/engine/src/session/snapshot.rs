@@ -18,6 +18,7 @@ impl Session {
         self.doc = doc;
         self.doc.ensure_nonempty();
         self.password = None;
+        self.source_protected = false;
         self.file_name = None;
         // The file the old document was read from or saved to is not this one's (file.open stamps its own).
         self.disk_stamp = None;
@@ -181,6 +182,7 @@ impl Session {
             math_normal_text: _,
             // The save password, like the file path: not an edit to the document.
             password: _,
+            source_protected: _,
             password_rev: _,
             #[cfg(not(target_arch = "wasm32"))]
                 recovery: _,

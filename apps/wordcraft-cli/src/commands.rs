@@ -17,18 +17,26 @@ fn engine_error(e: impl std::fmt::Display) -> CliError {
     CliError::Failed(escape_text(&e.to_string(), false))
 }
 
-/// Open a document for a subcommand. A password-protected Word file needs its password
-/// ([`password_from`]). As in the app, a document opened with one is saved with it again, so
-/// `convert` does not quietly write a copy the password no longer protects.
-fn open(path: &Path, password: Option<&str>) -> Result<Session> {
+/// Open a document for a subcommand. A password-protected Word file or PDF needs its password
+/// ([`password_from`]). As in the app, a Word document opened with one is saved with it again,
+/// so `convert` does not quietly write a copy the password no longer protects. A PDF is
+/// converted into a new document (#1532): the conversion's warnings go to stderr, and it has no
+/// file of its own, so nothing is ever written back over the PDF.
+fn open(io: &mut Io, path: &Path, password: Option<&str>) -> Result<Session> {
     // A file that gives no page size (HTML, Markdown, plain text) opens on the system region's
     // paper, as in the app: A4 in Italy, Letter in the US (#1381).
-    let region = system_region();
-    let (doc, encrypted) = wordcraft_engine::io::open_path_in(path, password, &region).map_err(engine_error)?;
-    let mut s = session(doc);
-    s.path = Some(path.into());
-    if encrypted {
-        s.password = password.map(wordcraft_engine::io::Password::new);
+    let opened = wordcraft_engine::io::open_path_report_in(path, password, &system_region()).map_err(engine_error)?;
+    let mut s = session(opened.doc);
+    if let Some(summary) = opened.pdf {
+        for warning in summary.warnings {
+            errln!(io, "PDF import: {}", escape_text(&warning.to_string(), false));
+        }
+        s.dirty = true;
+    } else {
+        s.path = Some(path.into());
+        if opened.encrypted {
+            s.password = password.map(wordcraft_engine::io::Password::new);
+        }
     }
     Ok(s)
 }
@@ -495,7 +503,7 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
         return Err(CliError::Usage("convert: --format needs an .xml output; it is only for an .xml file".into()));
     }
     let password = password_from(&a.open)?;
-    let mut s = open(&a.input, password.as_deref())?;
+    let mut s = open(io, &a.input, password.as_deref())?;
     if a.update_fields {
         update_fields(&mut s, io)?;
     }
@@ -548,25 +556,25 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     write_stdout(io, |w| writeln!(w, "wrote {}", escape_output_path(&o)))
 }
 
-fn open_file(a: &FileArgs) -> Result<Session> {
+fn open_file(a: &FileArgs, io: &mut Io) -> Result<Session> {
     let password = password_from(&a.open)?;
-    open(&a.file, password.as_deref())
+    open(io, &a.file, password.as_deref())
 }
 
 fn info(a: FileArgs, io: &mut Io) -> Result<()> {
-    let mut s = open_file(&a)?;
+    let mut s = open_file(&a, io)?;
     let info = serde_json::to_string_pretty(&s.run("file.info", &json!({})).map_err(engine_error)?).unwrap_or_default();
     write_stdout(io, |o| writeln!(o, "{info}"))
 }
 
 fn text(a: FileArgs, io: &mut Io) -> Result<()> {
-    let s = open_file(&a)?;
+    let s = open_file(&a, io)?;
     let text = listed_text(&s.doc)?;
     write_stdout(io, |o| writeln!(o, "{text}"))
 }
 
 fn inspect(a: FileArgs, io: &mut Io) -> Result<()> {
-    let mut s = open_file(&a)?;
+    let mut s = open_file(&a, io)?;
     let tree = serde_json::to_string_pretty(&s.run("document.inspect", &json!({})).map_err(engine_error)?).unwrap_or_default();
     write_stdout(io, |o| writeln!(o, "{tree}"))
 }
@@ -574,7 +582,7 @@ fn inspect(a: FileArgs, io: &mut Io) -> Result<()> {
 fn render(a: RenderArgs, io: &mut Io) -> Result<()> {
     let o = unicode(&a.output)?.to_owned();
     let password = password_from(&a.open)?;
-    let mut s = open(&a.input, password.as_deref())?;
+    let mut s = open(io, &a.input, password.as_deref())?;
     let mut params = json!({"path": o, "page": a.page, "scale": a.scale, "strict": a.strict});
     if a.strict {
         // The check and its report must see the page as it is written.
@@ -613,6 +621,31 @@ impl RunOutput {
                 self.stopped = true;
                 self.failure.get_or_insert(e);
             }
+        }
+    }
+}
+
+/// A `file.save` or `file.saveAs` in a `run` that wrote nothing because the document has no
+/// file to save to, until a later save writes it. The run then fails rather than end as if the
+/// edits were saved.
+#[derive(Default)]
+struct UnsavedSave {
+    pending: bool,
+    command: String,
+}
+
+impl UnsavedSave {
+    fn note(&mut self, id: &str, result: &Value) {
+        if !matches!(id, "file.save" | "file.saveAs") {
+            return;
+        }
+        match result.get("saved").and_then(Value::as_bool) {
+            Some(false) => {
+                self.pending = true;
+                self.command = id.to_string();
+            }
+            Some(true) if result.get("copy").and_then(Value::as_bool) != Some(true) => self.pending = false,
+            _ => {}
         }
     }
 }
@@ -667,7 +700,7 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     }
     let mut s = match (from_file, from_template) {
         // The password is read only for a document that is opened: a template run never uses it.
-        (Some(f), _) => open(&f, password_from(&a.open)?.as_deref())?,
+        (Some(f), _) => open(io, &f, password_from(&a.open)?.as_deref())?,
         // Both go through `file.new`, which puts a blank document on the region's paper (#3152).
         // `file.new` opens beside the session's first document, which is then closed: the
         // run starts with one open document.
@@ -685,17 +718,28 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     }
     // Results are printed while stdout is open; once it stops taking them, the commands and saves still run.
     let mut stdout = RunOutput::default();
+    let mut unsaved = UnsavedSave::default();
     for (n, (id, params)) in script.iter().flat_map(|c| c.commands.iter()).enumerate() {
         let r = s.run(id, params).map_err(|e| engine_error(format!("command {} ({id}): {e}", n + 1)))?;
+        unsaved.note(id, &r);
         report_run_result(io, &mut stdout, id, &r, a.print);
     }
     for args::Cmd { id, params } in &a.cmds {
         let r = s.run(id, params).map_err(|e| engine_error(format!("{id}: {e}")))?;
+        unsaved.note(id, &r);
         report_run_result(io, &mut stdout, id, &r, a.print);
     }
     // The script's saves come first, then the command line's, in the order given.
     let mut outputs: Vec<String> = script.iter().flat_map(|c| c.save.iter().cloned()).collect();
     outputs.extend(cli_saves);
+    // A Save that wrote nothing because the document has no file (a converted PDF) is
+    // unfinished unless an output written below saves the document.
+    if unsaved.pending && !outputs.iter().any(|out| !out.to_ascii_lowercase().ends_with(".png")) {
+        return Err(engine_error(format!(
+            "{}: the document has no file to save to (a PDF opens as a new document); save it with --save PATH or a path",
+            unsaved.command
+        )));
+    }
     // Before any save runs, each output's folder and type are checked, and a non-PNG output is serialized once. That
     // does not test that the folder is writable, so a save can still fail after an earlier output has been written. The
     // error then names the output that failed; the saves that completed stay, and their confirmations are on stdout.
@@ -848,7 +892,7 @@ fn zotero(a: ZoteroArgs, io: &mut Io) -> Result<()> {
         wordcraft_zotero::Command::from_name(&a.command).ok_or_else(|| CliError::Usage(format!("unknown Zotero command `{}`", a.command)))?;
     // A non-Unicode --save is refused before Zotero is called, as convert refuses its output.
     let save = a.save.as_deref().map(unicode).transpose()?;
-    let mut s = open(&a.file, None)?;
+    let mut s = open(io, &a.file, None)?;
     for args::Cmd { id, params } in &a.cmds {
         s.run(id, params).map_err(|e| engine_error(format!("{id}: {e}")))?;
     }

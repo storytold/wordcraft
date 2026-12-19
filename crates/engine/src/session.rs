@@ -275,6 +275,10 @@ pub struct Session {
     /// Password, `file.encrypt`); `None` saves them unencrypted. Kept from a password-protected
     /// file that was opened, cleared when the document is replaced.
     pub password: Option<crate::io::Password>,
+    /// The document holds what a password protected: a PDF unlocked to convert it (#1532). It
+    /// gets no plaintext recovery copy until the user saves it, as a document with a save
+    /// password gets none; unlike that password it is never applied to a save.
+    pub source_protected: bool,
     /// The recovery worker every open document's copy is kept through (desktop hosts only).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) recovery: Option<crate::recovery::Recovery>,

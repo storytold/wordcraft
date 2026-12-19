@@ -24,6 +24,12 @@ fn exec<S: AsRef<OsStr>>(args: &[S]) -> (i32, String, String) {
     (code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
 }
 
+/// [`open`] with what it says on stderr dropped.
+fn open_quiet(path: &std::path::Path, password: Option<&str>) -> Result<Session> {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    open(&mut Io { out: &mut out, err: &mut err }, path, password)
+}
+
 /// `Ok` for exit 0, else the exit code and message.
 fn run<S: AsRef<OsStr>>(args: &[S]) -> std::result::Result<(), Fail> {
     let (code, _, err) = exec(args);
@@ -557,7 +563,7 @@ fn run_saves_each_cli_output_and_still_accepts_a_single_save() {
     let pdf = dir.join("out.pdf");
     run(&args(&["run", "--template", "sample", "--save", &input.to_string_lossy()])).unwrap();
     run(&args(&["run", "--file", &input.to_string_lossy(), "--save", &docx.to_string_lossy(), "--save", &pdf.to_string_lossy()])).unwrap();
-    assert_eq!(listed_text(&open(&docx, None).unwrap().doc).unwrap(), listed_text(&open(&input, None).unwrap().doc).unwrap());
+    assert_eq!(listed_text(&open_quiet(&docx, None).unwrap().doc).unwrap(), listed_text(&open_quiet(&input, None).unwrap().doc).unwrap());
     assert!(std::fs::read(pdf).unwrap().starts_with(b"%PDF"));
 }
 
@@ -760,7 +766,7 @@ fn script_builds_a_document_and_saves_docx_and_pdf_relative_to_the_script() {
     );
     run(&args(&["run", "--script", &script])).unwrap();
     assert!(std::fs::read(dir.join("out.pdf")).unwrap().starts_with(b"%PDF"));
-    let doc = open(&dir.join("out.docx"), None).unwrap().doc;
+    let doc = open_quiet(&dir.join("out.docx"), None).unwrap().doc;
     let json = serde_json::to_string(&doc).unwrap();
     assert!(json.contains("Hello script") && json.contains("\"bold\":true"));
 }
@@ -995,4 +1001,38 @@ fn invisible_characters_are_escaped_and_json_lines_still_parse_back() {
     assert!(!line.chars().any(is_unsafe_char), "{line}");
     assert!(line.contains("\\ud800") || line.contains("\\udb40"), "{line}");
     assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), value);
+}
+
+#[test]
+fn cli_open_does_not_set_the_pdf_as_an_implicit_save_target() {
+    let path = std::env::temp_dir().join(format!("wordcraft-cli-pdf-import-{}.pdf", std::process::id()));
+    let bytes = wordcraft_engine::io::save_bytes("sample.pdf", &wordcraft_doc::Document::from_text("CLI import")).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut io = Io { out: &mut out, err: &mut err };
+    let mut session = open(&mut io, &path, None).unwrap();
+    assert!(session.path.is_none() && session.dirty);
+    let result = session.run("file.save", &serde_json::json!({})).unwrap();
+    assert_eq!(result["saved"], false);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_run_whose_save_wrote_nothing_fails_unless_an_output_saves_the_document() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-cli-pdf-run-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("source.pdf");
+    let bytes = wordcraft_engine::io::save_bytes("sample.pdf", &wordcraft_doc::Document::from_text("CLI run")).unwrap();
+    std::fs::write(&pdf, &bytes).unwrap();
+    let pdf_arg = pdf.to_string_lossy().to_string();
+    let args =
+        |more: &[&str]| -> Vec<String> { ["run", "--file", &pdf_arg, "--cmd", "file.save"].iter().chain(more).map(|a| a.to_string()).collect() };
+    assert!(run(&args(&[])).is_err(), "a Save that wrote nothing is not a finished run");
+    assert_eq!(std::fs::read(&pdf).unwrap(), bytes);
+    let out = dir.join("out.docx").to_string_lossy().to_string();
+    assert!(run(&args(&["--save", &out])).is_ok(), "an output saves the document");
+    assert!(std::path::Path::new(&out).is_file());
+    let _ = std::fs::remove_dir_all(dir);
 }
