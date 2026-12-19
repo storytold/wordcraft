@@ -162,15 +162,33 @@ fn own_format(st: &Style) -> Value {
     if let Some(x) = c.size {
         f.insert("size".into(), json!(x));
     }
-    for (k, v) in [("bold", c.bold), ("italic", c.italic), ("caps", c.caps), ("smallCaps", c.small_caps)] {
+    let pp = &st.para;
+    for (k, v) in [
+        ("bold", c.bold),
+        ("italic", c.italic),
+        ("caps", c.caps),
+        ("smallCaps", c.small_caps),
+        ("strike", c.strike),
+        ("doubleStrike", c.double_strike),
+        ("keepNext", pp.keep_next),
+        ("keepLines", pp.keep_lines),
+        ("pageBreakBefore", pp.page_break_before),
+        ("widowControl", pp.widow_control),
+        ("contextualSpacing", pp.contextual_spacing),
+    ] {
         if let Some(b) = v {
             f.insert(k.into(), json!(b));
         }
     }
+    if let Some(x) = c.underline {
+        f.insert("underline".into(), json!(x));
+    }
+    if let Some(x) = c.highlight {
+        f.insert("highlight".into(), json!(x));
+    }
     if let Some(wordcraft_doc::TextColor::Rgb(rgb)) = c.color {
         f.insert("color".into(), json!(rgb.hex()));
     }
-    let pp = &st.para;
     if let Some(a) = pp.align {
         f.insert("align".into(), json!(a));
     }
@@ -189,8 +207,27 @@ fn own_format(st: &Style) -> Value {
     if let Some(x) = pp.indent_first {
         f.insert("indentFirst".into(), json!(x));
     }
-    if let Some(LineSpacing::Multiple(m)) = pp.line_spacing {
-        f.insert("lineSpacing".into(), json!(m));
+    // A multiple of single spacing, or At least / Exactly so many points.
+    match pp.line_spacing {
+        Some(LineSpacing::Multiple(m)) => f.insert("lineSpacing".into(), json!(m)),
+        Some(LineSpacing::AtLeast(x)) => f.insert("lineAtLeast".into(), json!(x)),
+        Some(LineSpacing::Exactly(x)) => f.insert("lineExactly".into(), json!(x)),
+        None => None,
+    };
+    if let Some(x) = pp.outline_level {
+        f.insert("outlineLevel".into(), json!(x));
+    }
+    if let Some(x) = pp.numbering {
+        f.insert("numbering".into(), json!(x));
+    }
+    if let Some(x) = &pp.tabs {
+        f.insert("tabs".into(), json!(x));
+    }
+    if let Some(x) = pp.shading {
+        f.insert("shading".into(), json!(x.hex()));
+    }
+    if let Some(x) = &pp.borders {
+        f.insert("borders".into(), json!(x));
     }
     Value::Object(f)
 }

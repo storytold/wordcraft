@@ -11709,6 +11709,27 @@ fn asian_typography_sets_flags_on_selected_paragraphs_and_undoes() {
     assert_eq!(r["asianTypography"]["kinsoku"], true);
 }
 
+/// #10817: `format` reports pagination, borders, shading and fixed line spacing, not only the font.
+#[test]
+fn manage_styles_format_reports_paragraph_settings() {
+    let mut s = s();
+    let para = json!({"keepNext": true, "keepLines": true, "pageBreakBefore": true, "widowControl": false,
+        "lineSpacing": {"rule": "exactly", "value": 20}, "borders": {"bottom": {"style": "single", "width": 0.75, "color": "1F3A5F"}},
+        "shading": "EEEEEE", "outlineLevel": 1});
+    run(&mut s, "styles.modify", json!({"style": "Heading1", "chr": {"underline": "single", "strike": true}, "para": para}));
+    let list = run(&mut s, "styles.manage", json!({}));
+    let format = &list.as_array().unwrap().iter().find(|x| x["id"] == "Heading1").expect("Heading 1 listed")["format"];
+    for key in ["keepNext", "keepLines", "pageBreakBefore", "strike"] {
+        assert_eq!(format[key], true, "{key}");
+    }
+    assert_eq!(format["widowControl"], false);
+    assert_eq!(format["underline"], "single");
+    assert_eq!(format["shading"], "EEEEEE");
+    assert_eq!(format["outlineLevel"], 1);
+    assert!(format["lineExactly"].is_number() && format.get("lineSpacing").is_none(), "{format}");
+    assert!(format["borders"]["bottom"].is_object(), "{format}");
+}
+
 #[test]
 fn manage_styles_lists_paragraph_character_linked_and_table_styles() {
     let mut s = s();
