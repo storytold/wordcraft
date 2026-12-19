@@ -1827,6 +1827,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-live"
+version = "0.1.0"
+source = "git+https://github.com/copoka/craft-libs?rev=bd573ed6ab04b057d404bc99ec2ea3a67c9ec2da#bd573ed6ab04b057d404bc99ec2ea3a67c9ec2da"
+
+[[package]]
 name = "craft-markdown"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=823197fcff9ec689f6e09abca9d6976f64f06f84#823197fcff9ec689f6e09abca9d6976f64f06f84"
@@ -8873,6 +8878,17 @@ dependencies = [
  "wordcraft-render",
  "wordcraft-validate",
  "wordcraft-zotero",
+]
+
+[[package]]
+name = "wordcraft-collab-adapter"
+version = "0.18.1"
+dependencies = [
+ "craft-live",
+ "craft-zip",
+ "wordcraft-doc",
+ "wordcraft-docx",
+ "wordcraft-engine",
 ]
 
 [[package]]

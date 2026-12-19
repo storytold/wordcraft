@@ -1,0 +1,24 @@
+[package]
+name = "wordcraft-collab-adapter"
+description = "WordCraft adapter seam between the document model and the RFC-0020 live-session contract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+# RFC-0020 live-session contracts. Not merged into storytold/craft-libs yet (#8139), so this is
+# the ADR-0016 §3 fork pin and the documented house-rule-10 exception: copoka/craft-libs
+# feat/live-session-contracts. Re-pin to the merge commit in its own change; see
+# docs/collab/adapter-increment.md.
+craft-live = { git = "https://github.com/copoka/craft-libs", rev = "bd573ed6ab04b057d404bc99ec2ea3a67c9ec2da", version = "0.1.0" }
+wordcraft-doc = { workspace = true }
+wordcraft-docx = { workspace = true }
+
+[dev-dependencies]
+craft-zip = { workspace = true }
+wordcraft-engine = { workspace = true }
+
+[lints]
+workspace = true
