@@ -32,6 +32,12 @@ pub use sources::update_citations;
 use sources::{citation, sources};
 pub use styles::{Cite, CiteStyle, Name, Names, Order, STYLES, find_style, style};
 
+/// Whether `p` is the title/field paragraph of a generated list (bibliography, index, table of
+/// authorities or table of figures). The caret after a TOC must not enter one of these.
+pub(crate) fn starts_generated_list(p: &Paragraph) -> bool {
+    generated::list_kind(p).is_some()
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("references.sources", "Manage Sources", "References › Citations & Bibliography", sources)
@@ -60,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("references.tableOfFigures", "Insert Table of Figures", "References › Captions", table_of_figures).params(
             r#"{"label"?: "Figure|Table|Equation" or a caption label of your own, "includeLabel"?: bool, "pageNumbers"?: bool, "rightAlign"?: bool, "tabLeader"?: "dot|hyphen|underscore|none"}"#,
         ),
-        CommandSpec::new("references.updateFigures", "Update Table", "References › Captions", |s, _| {
+        CommandSpec::new("references.updateFigures", "Update Generated Lists", "References › Captions", |s, _| {
             update_generated(s)?;
             sel_result(s)
         }),
