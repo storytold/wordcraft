@@ -9400,6 +9400,117 @@ fn para_style(s: &Session, i: usize) -> Option<String> {
 }
 
 #[test]
+fn targeted_paragraph_style_preserves_selection_and_uses_ordinary_style_rules() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First paragraph\nTitle text\nThe reader is here"));
+    select(&mut s, (1, 0), (1, 10));
+    run(&mut s, "format.bold", json!({}));
+    select(&mut s, (2, 14), (2, 4));
+    let selection = s.sel.clone();
+    let before = s.doc.clone();
+    let depth = s.undo_depth();
+    let result = run(&mut s, "para.style", json!({"style": "Heading 1", "block": 1}));
+    assert_eq!(result, json!({"anchor": selection.anchor, "focus": selection.focus}));
+    assert_eq!(s.sel, selection);
+    assert_eq!(s.undo_depth(), depth + 1);
+    assert_eq!(para_style(&s, 1).as_deref(), Some("Heading1"));
+    let target = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    assert!(target.runs.iter().all(|run| run.props.bold.is_none()), "as at a caret in the target, reset its direct bold formatting");
+    for i in [0, 2] {
+        assert_eq!(s.doc.para_at(&Pos::body(i, 0)), before.para_at(&Pos::body(i, 0)));
+    }
+    let after = s.doc.clone();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+    assert_eq!(s.sel, selection);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc, after);
+    assert_eq!(s.sel, selection);
+
+    // At a collapsed caret the person's pending character format is theirs, not the target's.
+    select(&mut s, (2, 4), (2, 4));
+    run(&mut s, "format.italic", json!({}));
+    let selection = s.sel.clone();
+    let pending = s.pending.clone();
+    assert!(pending.is_some());
+    run(&mut s, "para.style", json!({"style": "Heading2", "block": 0}));
+    assert_eq!(s.sel, selection);
+    assert_eq!(s.pending, pending);
+    assert_eq!(para_style(&s, 0).as_deref(), Some("Heading2"));
+    let unchanged_depth = s.undo_depth();
+    run(&mut s, "para.style", json!({"style": "Heading2", "block": 0}));
+    assert_eq!(s.undo_depth(), unchanged_depth, "reapplying the same style is a no-op");
+    let before = s.doc.clone();
+    let depth = s.undo_depth();
+    for params in [
+        json!({"style": "Heading1", "block": -1}),
+        json!({"style": "Heading1", "block": 1.5}),
+        json!({"style": "Heading1", "block": 4294967296u64}),
+        json!({"style": "Heading1", "block": 20}),
+        json!({"style": "Heading1", "block": null}),
+        json!({"style": "Emphasis", "block": 1}),
+    ] {
+        assert!(s.run("para.style", &params).is_err(), "{params}");
+        assert_eq!(s.doc, before);
+        assert_eq!(s.sel, selection);
+        assert_eq!(s.pending, pending);
+        assert_eq!(s.undo_depth(), depth);
+    }
+}
+
+#[test]
+fn targeted_paragraph_style_uses_body_blocks_even_from_a_note_and_refuses_a_table() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Title\nBody with a note"));
+    select(&mut s, (1, 16), (1, 16));
+    run(&mut s, "references.footnote", json!({"text": "The reader is in this note."}));
+    assert_ne!(s.sel.focus.story, wordcraft_doc::StoryRef::Body);
+    let selection = s.sel.clone();
+    run(&mut s, "para.style", json!({"style": "Heading1", "block": 0}));
+    assert_eq!(para_style(&s, 0).as_deref(), Some("Heading1"));
+    assert_eq!(s.sel, selection);
+
+    run(&mut s, "caret.docStart", json!({}));
+    // Set an explicit body selection since Doc Start in a note stays in its own story.
+    select(&mut s, (0, 0), (0, 0));
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    let table_block = s.doc.body.iter().position(|b| matches!(**b, wordcraft_doc::Block::Table(_))).unwrap();
+    let before = s.doc.clone();
+    let selection = s.sel.clone();
+    assert!(s.run("para.style", &json!({"style": "Heading1", "block": table_block})).is_err());
+    assert_eq!(s.doc, before);
+    assert_eq!(s.sel, selection);
+}
+
+#[test]
+fn targeted_paragraph_style_records_revisions_and_respects_protection() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Protected\nChapter title\nReader text"));
+    select(&mut s, (2, 0), (2, 6));
+    let selection = s.sel.clone();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "para.style", json!({"style": "Heading1", "block": 1}));
+    assert_eq!(s.sel, selection);
+    let target = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    assert_eq!(target.props.style.as_deref(), Some("Heading1"));
+    assert!(target.props.fmt_change.is_some(), "a real tracked paragraph-formatting revision");
+    run(&mut s, "review.rejectAll", json!({"stopTracking": true}));
+    assert_eq!(para_style(&s, 1), None);
+
+    select(&mut s, (1, 0), (2, 0));
+    run(&mut s, "review.restrict", json!({"exception": "add"}));
+    run(&mut s, "review.restrict", json!({"mode": "readOnly"}));
+    select(&mut s, (0, 0), (0, 0));
+    let selection = s.sel.clone();
+    run(&mut s, "para.style", json!({"style": "Heading1", "block": 1}));
+    assert_eq!(para_style(&s, 1).as_deref(), Some("Heading1"));
+    assert_eq!(s.sel, selection, "the reader stays outside the editable region");
+    let before = s.doc.clone();
+    let depth = s.undo_depth();
+    assert!(s.run("para.style", &json!({"style": "Heading1", "block": 0})).is_err());
+    assert_eq!(s.doc, before);
+    assert_eq!(s.sel, selection);
+    assert_eq!(s.undo_depth(), depth);
+}
+
+#[test]
 fn styles_apply_by_name() {
     let mut s = s();
     run(&mut s, "text.insert", json!({"text": "Title text"}));

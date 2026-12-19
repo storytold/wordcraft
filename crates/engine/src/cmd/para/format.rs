@@ -49,13 +49,25 @@ pub(super) fn cancel_line_spacing(s: &mut Session, before: bool, after: bool) ->
     sel_result(s)
 }
 
-pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
-        let para = s.doc.para_mut(story, &path)?;
+/// Paragraph formatting can also be directed at an explicit paragraph without moving the caret.
+pub(super) fn fmt_paths(
+    doc: &mut wordcraft_doc::Document,
+    story: wordcraft_doc::StoryRef,
+    paths: &[wordcraft_doc::Path],
+    f: &dyn Fn(&mut ParaProps),
+) -> Result<(), CmdError> {
+    for path in paths {
+        let para = doc.para_mut(story, path)?;
         f(&mut para.props);
         para.touch();
     }
+    Ok(())
+}
+
+pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
+    let story = s.sel.focus.story;
+    let paths = crate::cmd::selected_paths(s);
+    fmt_paths(&mut s.doc, story, &paths, f)?;
     sel_result(s)
 }
 
