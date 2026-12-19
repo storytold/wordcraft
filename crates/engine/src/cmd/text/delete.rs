@@ -4,6 +4,26 @@ use super::{
     sel_result,
 };
 
+/// Ordinary text deletion can remove a box anchor while its predecessor still links to it.
+/// Splice out removed followers before the session prunes stories. Cuts and tracked edits
+/// retain their existing behavior, since their anchors may return or remain in revisions.
+pub(in crate::cmd) fn delete_text_selection_effect(s: &mut Session) -> Result<super::super::SelectionDelete, super::super::CmdError> {
+    if s.doc.settings.track_changes || !s.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
+        return delete_selection_effect(s);
+    }
+    let (a, b) = s.sel.ordered();
+    if a.story == b.story && a.path == b.path && s.doc.para_at(&a).and_then(|p| p.text.get(a.off..b.off)).is_some_and(|text| !text.contains(OBJ)) {
+        return delete_selection_effect(s);
+    }
+    if !s.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox && p.body.next.is_some()) {
+        return delete_selection_effect(s);
+    }
+    let before = s.doc.shown_text_boxes();
+    let effect = delete_selection_effect(s)?;
+    super::super::repair_deleted_text_boxes(s, &before);
+    Ok(effect)
+}
+
 pub(super) fn backspace(s: &mut Session, v: &Value) -> CmdResult {
     let r = backspace_inner(s, v)?;
     crate::cmd::controls::restore_placeholder(s)?;
@@ -64,7 +84,7 @@ fn backspace_inner(s: &mut Session, _: &Value) -> CmdResult {
     // Kept for a Backspace that changes nothing, which leaves Word's carried formatting alone.
     let kept = (s.pending.take(), s.pending_at.take());
     if !s.sel.is_collapsed() {
-        let effect = delete_selection_effect(s)?;
+        let effect = delete_text_selection_effect(s)?;
         s.set_ime_edit_outcome(crate::ImeEditOutcome {
             classified: true,
             content_changed: effect.content_changed,
@@ -109,7 +129,7 @@ fn backspace_inner(s: &mut Session, _: &Value) -> CmdResult {
                 c.note_backspace(&a, &f);
             }
             s.sel = Selection { anchor: a.clone(), focus: f };
-            let effect = delete_selection_effect(s)?;
+            let effect = delete_text_selection_effect(s)?;
             (effect.content_changed, effect.state_changed, false)
         };
         s.set_ime_edit_outcome(crate::ImeEditOutcome { classified: true, content_changed, state_changed, transformed, selection_changed: false });
@@ -199,7 +219,7 @@ fn delete_inner(s: &mut Session, _: &Value) -> CmdResult {
     s.goal_x = None;
     s.pending = None;
     if !s.sel.is_collapsed() {
-        let effect = delete_selection_effect(s)?;
+        let effect = delete_text_selection_effect(s)?;
         s.set_ime_edit_outcome(crate::ImeEditOutcome {
             classified: true,
             content_changed: effect.content_changed,
@@ -211,10 +231,21 @@ fn delete_inner(s: &mut Session, _: &Value) -> CmdResult {
     }
     let f = s.sel.focus.clone();
     let Some(para) = s.doc.para_at(&f) else { return sel_result(s) };
-    if f.off < para.len() {
+    let len = para.len();
+    if f.off < len {
         let b = Pos { off: para.next_boundary(f.off), ..f.clone() };
+        let selected_bytes = b.off.saturating_sub(f.off);
         s.sel = Selection { anchor: f, focus: b };
-        let effect = delete_selection_effect(s)?;
+        let effect = delete_text_selection_effect(s)?;
+        if s.doc.settings.track_changes
+            && let Some(para) = s.doc.para_at(&effect.at)
+        {
+            // Step over the bytes kept as tracked deletions. Bytes removed from the
+            // current author's insertions no longer count toward the caret position.
+            let removed_bytes = len.saturating_sub(para.len());
+            let retained_bytes = selected_bytes.saturating_sub(removed_bytes);
+            s.sel = Selection::caret(Pos { off: effect.at.off + retained_bytes, ..effect.at.clone() });
+        }
         s.set_ime_edit_outcome(crate::ImeEditOutcome {
             classified: true,
             content_changed: effect.content_changed,
@@ -274,7 +305,7 @@ pub(super) fn delete_word_back(s: &mut Session, v: &Value) -> CmdResult {
     s.pending = None;
     s.pending_at = None;
     s.sel = Selection { anchor: a, focus: f };
-    delete_selection(s)?;
+    delete_text_selection_effect(s)?;
     crate::cmd::controls::restore_placeholder(s)?;
     sel_result(s)
 }
@@ -288,9 +319,20 @@ pub(super) fn delete_word_fwd(s: &mut Session, v: &Value) -> CmdResult {
     if f.off >= para.len() {
         return delete(s, v);
     }
+    let len = para.len();
     let b = Pos { off: para.word_end(f.off), ..f.clone() };
+    let selected_bytes = b.off.saturating_sub(f.off);
     s.sel = Selection { anchor: f, focus: b };
-    delete_selection(s)?;
+    let effect = delete_text_selection_effect(s)?;
+    if s.doc.settings.track_changes
+        && let Some(para) = s.doc.para_at(&effect.at)
+    {
+        // Step over bytes retained as tracked deletions. Current-author insertions are removed
+        // outright, so they do not contribute to the resulting caret offset.
+        let removed_bytes = len.saturating_sub(para.len());
+        let retained_bytes = selected_bytes.saturating_sub(removed_bytes);
+        s.sel = Selection::caret(Pos { off: effect.at.off + retained_bytes, ..effect.at.clone() });
+    }
     crate::cmd::controls::restore_placeholder(s)?;
     sel_result(s)
 }
@@ -307,7 +349,7 @@ pub(super) fn delete_sentence_back(s: &mut Session, v: &Value) -> CmdResult {
     let Some((previous, _)) = para.text.get(..f.off).and_then(|text| text.char_indices().next_back()) else { return sel_result(s) };
     let start = para.sentence_at(previous).0;
     s.sel = Selection { anchor: Pos { off: start, ..f.clone() }, focus: f };
-    delete_selection(s)?;
+    delete_text_selection_effect(s)?;
     crate::cmd::controls::restore_placeholder(s)?;
     sel_result(s)
 }
