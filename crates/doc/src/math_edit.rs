@@ -1434,8 +1434,18 @@ fn apply_equation_array_action(rows: &mut Vec<Arg>, caret: usize, action: &str, 
     match action {
         "eqarr.rowAbove" | "eqarr.rowBelow" if rows.len() < 1000 => {
             let at = (if action == "eqarr.rowAbove" { caret } else { caret + 1 }).min(rows.len());
-            rows.insert(at, Vec::new());
-            here(at)
+            // Repeat the two editable sides of an aligned row, without copying its contents.
+            // Plain stacks and free-form rows still get a single empty argument.
+            let mut pos = here(at);
+            let row = match rows.get(caret).map(Vec::as_slice) {
+                Some([MNode::Boxed { .. }, MNode::Run(mark), MNode::Boxed { .. }]) if mark.text == "&" && !mark.lit => {
+                    pos.path.push((0, 0));
+                    vec![MNode::Boxed { e: Vec::new() }, MNode::Run(MRun::new("&")), MNode::Boxed { e: Vec::new() }]
+                }
+                _ => Vec::new(),
+            };
+            rows.insert(at, row);
+            pos
         }
         "eqarr.deleteRow" if rows.len() > 1 => {
             let index = caret.min(rows.len() - 1);
