@@ -3150,6 +3150,46 @@ fn deleting_middle_text_box_splices_chain() {
     assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]]);
 }
 
+/// #11479: deleting the head box of a linked chain promotes the next box to head and moves the
+/// chain's text onto it so the surviving boxes keep rendering the text.
+#[test]
+fn deleting_head_text_box_promotes_successor_and_keeps_text() {
+    for command in ["text.delete", "text.backspace"] {
+        let (mut s, a, b) = create_link_fixture();
+        s.run("caret.set", &json!({"pos": Pos::body(0, 2 * wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+        let c = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("shape.link", &json!({"target": 1})).unwrap();
+        s.run("select.objects", &json!({"index": 1})).unwrap();
+        s.run("shape.link", &json!({"target": 2})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]]);
+
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        let expected_text = s.doc.plain_text(StoryRef::Part(a));
+        s.run(command, &json!({})).unwrap();
+        assert!(!s.doc.parts.contains_key(&a), "{command}: head should be removed");
+        assert_eq!(s.doc.text_box_chains(), vec![vec![b, c]], "{command}: B->C should remain linked");
+        assert_eq!(s.doc.plain_text(StoryRef::Part(b)), expected_text, "{command}: B should inherit the chain's text");
+
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]], "{command}: undo restores A->B->C");
+        assert_eq!(s.doc.plain_text(StoryRef::Part(a)), expected_text, "{command}: undo restores A's text");
+    }
+
+    // Two-box chain: deleting A leaves B standalone with the text.
+    let (mut s, a, b) = create_link_fixture();
+    let expected_text = s.doc.plain_text(StoryRef::Part(a));
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("text.delete", &json!({})).unwrap();
+    assert!(!s.doc.parts.contains_key(&a));
+    assert!(s.doc.parts.contains_key(&b));
+    assert!(s.doc.text_box_chains().is_empty());
+    assert_eq!(s.doc.plain_text(StoryRef::Part(b)), expected_text);
+}
+
 /// An ordinary unlinked box can still be removed.
 #[test]
 fn deleting_unlinked_text_box() {
@@ -3348,47 +3388,112 @@ fn column_autoformat_typing_repairs_intermediate_undo_link() {
 }
 
 /// Pasting plain text or a copied table over whole selected cells (both disjoint cell columns
-/// and stream-contiguous whole tables) splices a removed follower out of its chain (#11354).
+/// and stream-contiguous whole tables, including Clipboard-pane and text-only paste variants)
+/// splices a removed follower out of its chain (#11354).
 #[test]
 fn column_cell_paste_reconnects_linked_text_box() {
-    for select_cmd in ["table.selectColumn", "table.selectTable"] {
-        for paste_table in [false, true] {
-            let mut s = Session::new(wordcraft_doc::Document::new());
-            let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
-            s.run("caret.set", &json!({"pos": Pos::body(0, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
-            s.run("text.newParagraph", &json!({})).unwrap();
+    for (select_cmd, paste_cmd, paste_table) in [
+        ("table.selectColumn", "edit.paste", false),
+        ("table.selectColumn", "edit.paste", true),
+        ("table.selectTable", "edit.paste", false),
+        ("table.selectTable", "edit.paste", true),
+        ("table.selectTable", "edit.pasteClipboardItem", true),
+        ("table.selectTable", "edit.pasteText", false),
+        ("table.selectTable", "edit.pasteMerge", false),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("caret.set", &json!({"pos": Pos::body(0, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+        let path = s.doc.para_paths(StoryRef::Body).into_iter().find(|p| p.depth() > 0).unwrap();
+        let pos = Pos { story: StoryRef::Body, path, off: 0 };
+        s.run("caret.set", &json!({"pos": pos})).unwrap();
+        let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("shape.link", &json!({"target": 1})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+
+        let args = if paste_table {
+            let last_para = s.doc.para_paths(StoryRef::Body).into_iter().rfind(|p| p.depth() == 0).unwrap();
+            s.run("caret.set", &json!({"pos": Pos { story: StoryRef::Body, path: last_para, off: 0 }})).unwrap();
             s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
-            let path = s.doc.para_paths(StoryRef::Body).into_iter().find(|p| p.depth() > 0).unwrap();
-            let pos = Pos { story: StoryRef::Body, path, off: 0 };
-            s.run("caret.set", &json!({"pos": pos})).unwrap();
-            let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
-            s.run("select.objects", &json!({"index": 0})).unwrap();
-            s.run("shape.link", &json!({"target": 1})).unwrap();
-            assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+            let second_cell = s.doc.para_paths(StoryRef::Body).into_iter().rfind(|p| p.depth() > 0).unwrap();
+            s.run("caret.set", &json!({"pos": Pos { story: StoryRef::Body, path: second_cell, off: 0 }})).unwrap();
+            s.run("text.insert", &json!({"text": "clean"})).unwrap();
+            s.run("table.selectTable", &json!({})).unwrap();
+            let text = s.run("edit.copy", &json!({})).unwrap()["text"].as_str().unwrap().to_owned();
+            if paste_cmd == "edit.pasteClipboardItem" { json!({"index": 0}) } else { json!({"text": text}) }
+        } else {
+            json!({"text": "x"})
+        };
 
-            let paste_text = if paste_table {
-                let last_para = s.doc.para_paths(StoryRef::Body).into_iter().rfind(|p| p.depth() == 0).unwrap();
-                s.run("caret.set", &json!({"pos": Pos { story: StoryRef::Body, path: last_para, off: 0 }})).unwrap();
-                s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
-                let second_cell = s.doc.para_paths(StoryRef::Body).into_iter().rfind(|p| p.depth() > 0).unwrap();
-                s.run("caret.set", &json!({"pos": Pos { story: StoryRef::Body, path: second_cell, off: 0 }})).unwrap();
-                s.run("text.insert", &json!({"text": "clean"})).unwrap();
-                s.run("table.selectTable", &json!({})).unwrap();
-                s.run("edit.copy", &json!({})).unwrap()["text"].as_str().unwrap().to_owned()
-            } else {
-                "x".to_owned()
-            };
+        s.run("select.objects", &json!({"index": 1})).unwrap();
+        s.run(select_cmd, &json!({})).unwrap();
+        assert!(s.cell_range().is_some(), "{select_cmd} {paste_cmd}");
+        assert_eq!(s.column_segments().is_some(), select_cmd == "table.selectColumn", "{select_cmd} {paste_cmd}");
+        s.run(paste_cmd, &args).unwrap();
+        assert!(!s.doc.parts.contains_key(&b), "{select_cmd} {paste_cmd} paste_table={paste_table}");
+        assert!(s.doc.parts[&a].body.next.is_none(), "{select_cmd} {paste_cmd} paste_table={paste_table}");
+        assert!(s.doc.text_box_chains().is_empty(), "{select_cmd} {paste_cmd} paste_table={paste_table}");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]], "{select_cmd} {paste_cmd} paste_table={paste_table}");
+    }
+}
 
-            s.run("select.objects", &json!({"index": 1})).unwrap();
-            s.run(select_cmd, &json!({})).unwrap();
-            assert!(s.cell_range().is_some(), "{select_cmd}");
-            assert_eq!(s.column_segments().is_some(), select_cmd == "table.selectColumn", "{select_cmd}");
-            s.run("edit.paste", &json!({"text": paste_text})).unwrap();
-            assert!(!s.doc.parts.contains_key(&b), "{select_cmd} paste_table={paste_table}");
-            assert!(s.doc.parts[&a].body.next.is_none(), "{select_cmd} paste_table={paste_table}");
-            assert!(s.doc.text_box_chains().is_empty(), "{select_cmd} paste_table={paste_table}");
+/// Three linked boxes A → B → C, each in a paragraph of its own, then an unlinked box D; the
+/// boxes' stories in that order.
+fn chain_and_spare_box() -> (Session, [u32; 4]) {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("\n\n\n"));
+    let ids = [0, 1, 2, 3].map(|i| {
+        s.run("caret.set", &json!({"pos": Pos::body(i, 0)})).unwrap();
+        let text = ["Flow", "", "", "Spare"][i];
+        s.run("insert.textBox", &json!({"text": text})).unwrap()["story"].as_u64().unwrap() as u32
+    });
+    for i in 0..2 {
+        s.run("select.objects", &json!({"index": i})).unwrap();
+        s.run("shape.link", &json!({"target": i + 1})).unwrap();
+    }
+    assert_eq!(s.doc.text_box_chains(), vec![vec![ids[0], ids[1], ids[2]]]);
+    (s, ids)
+}
+
+/// #11477: whatever replaces a selected follower takes it out of its chain, as Delete does: the
+/// box before it links on to the one after it, or to none. Undo brings the chain back.
+#[test]
+fn replacing_a_linked_follower_reconnects_its_chain() {
+    let data = super::super::insert::base64_encode(&png(19, 13));
+    let replace: [(&str, Value); 6] = [
+        ("edit.paste", json!({})),
+        ("edit.pasteMerge", json!({})),
+        ("edit.pasteText", json!({})),
+        ("insert.textBox", json!({})),
+        ("insert.picture", json!({"data": data})),
+        ("insert.table", json!({"rows": 1, "cols": 1})),
+    ];
+    for (command, params) in &replace {
+        for (follower, left) in [(1, vec![0, 2]), (2, vec![0, 1])] {
+            let (mut s, ids) = chain_and_spare_box();
+            s.run("select.objects", &json!({"index": 3})).unwrap();
+            s.run("edit.copy", &json!({})).unwrap();
+            s.run("select.objects", &json!({"index": follower})).unwrap();
+            s.run(command, params).unwrap();
+            assert!(!s.doc.parts.contains_key(&ids[follower]), "{command}");
+            assert_eq!(s.doc.text_box_chains(), vec![left.iter().map(|i| ids[*i]).collect::<Vec<_>>()], "{command} over box {follower}");
             s.run("edit.undo", &json!({})).unwrap();
-            assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]], "{select_cmd} paste_table={paste_table}");
+            assert_eq!(s.doc.text_box_chains(), vec![vec![ids[0], ids[1], ids[2]]], "{command} undone");
         }
     }
+}
+
+/// #11477: a copy of the follower pasted over that follower takes its place in the chain.
+#[test]
+fn a_follower_pasted_over_itself_stays_in_its_chain() {
+    let (mut s, ids) = chain_and_spare_box();
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("edit.copy", &json!({})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    let chains = s.doc.text_box_chains();
+    let [chain] = &chains[..] else { panic!("one chain after the paste: {chains:?}") };
+    assert_eq!((chain.len(), chain[0], chain[2]), (3, ids[0], ids[2]));
 }

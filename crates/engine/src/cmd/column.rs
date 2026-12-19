@@ -175,10 +175,11 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         return r;
     }
     // Paste can lay a copied table over whole selected cells (whether the cell rectangle is a
-    // single stream run like a whole table/row or a disjoint column of cells). Let it inspect the
-    // selection before deleting, then repair any removed linked text-box anchors after the paste
-    // succeeds (#11354).
-    if id == "edit.paste" && s.cell_range().is_some() {
+    // single stream run like a whole table/row or a disjoint column of cells). Let `edit.paste`
+    // (and any other mutating paste over a stream cell selection) inspect the selection before
+    // deleting, then repair any removed linked text-box anchors after the paste succeeds (#11354).
+    if s.cell_range().is_some() && (id == "edit.paste" || (s.column_segments().is_none() && id.starts_with("edit.paste") && id != "edit.pasteFormat"))
+    {
         let before = super::anchored_text_boxes_before_delete(s);
         let r = run(s, v);
         if r.is_ok()
