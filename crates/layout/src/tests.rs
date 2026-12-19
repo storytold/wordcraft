@@ -6044,6 +6044,120 @@ fn an_autofit_column_measures_turned_text_with_the_list_numbers_before_it() {
     assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds both lines: {left}..{right} in {cell:?}");
 }
 
+/// A body table of `rows` rows (an autofit grid of a 12pt column and a `wide` one, no style, 2pt
+/// side margins) for the list-number tests below, first in a document with
+/// [`long_labelled_items`]; `fill` sets its rows up with the items ("a", "x y").
+fn lay_list_table(rows: usize, wide: f32, fill: impl FnOnce(&mut Table, Paragraph, Paragraph)) -> Vec<Placed> {
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    let (a, x) = long_labelled_items(&mut d);
+    let mut t = Table::new(rows, 2, 320.0);
+    t.props.style = None;
+    t.props.cell_margins = Some([0.0, 2.0, 0.0, 2.0]);
+    t.grid = vec![12.0, wide];
+    for row in &mut t.rows {
+        for (c, w) in row.cells.iter_mut().zip([12.0, wide]) {
+            c.props.width = Some(w);
+        }
+    }
+    fill(&mut t, a, x);
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    lay(&d).pages.swap_remove(0).items
+}
+
+/// Row `ri` of `t`: exactly `h` points tall, or without a height.
+fn set_row_height(t: &mut Table, ri: usize, h: Option<f32>) {
+    t.rows[ri].props.height = h;
+    t.rows[ri].props.height_rule = if h.is_some() { wordcraft_doc::props::HeightRule::Exact } else { Default::default() };
+}
+
+/// Make cell 0 of rows `rows` (from the first) a vertical merge of turned text holding `blocks`.
+fn turned_merge(t: &mut Table, rows: std::ops::Range<usize>, blocks: Vec<Arc<Block>>) {
+    use wordcraft_doc::props::VMerge;
+    let first = rows.start;
+    for ri in rows {
+        t.rows[ri].cells[0].props.vmerge = if ri == first { VMerge::Restart } else { VMerge::Continue };
+    }
+    t.rows[first].cells[0].props.text_direction = TextDirection::Up;
+    t.rows[first].cells[0].blocks = blocks;
+}
+
+/// The rectangle of cell 0 of row `ri` of the body's first table, and how far the turned lines
+/// in it reach across the page.
+fn turned_cell_and_reach(items: &[Placed], ri: u32) -> (Rect, (f32, f32)) {
+    let cell = items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row, cell: 0, .. } if table.0 == [0] && *row == ri as usize => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    (cell, turned_reach(items, &[0, ri, 0]).unwrap())
+}
+
+/// #11411 review: turned text starting a vertical merge over a row without a height (measured
+/// again once the columns are fitted) is measured with the list numbers it is laid out with: an
+/// item counted in the first row makes the merge's item "101010101010. x y", two lines over the
+/// merge, not "999999. x y" on one.
+#[test]
+fn a_turned_merge_is_measured_with_the_list_numbers_of_the_rows_before_it() {
+    let items = lay_list_table(3, 308.0, |t, a, x| {
+        t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(a)];
+        set_row_height(t, 1, Some(60.0));
+        turned_merge(t, 1..3, vec![wordcraft_doc::para_block(x)]);
+        t.rows[1].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+        t.rows[2].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+    });
+    let (cell, (left, right)) = turned_cell_and_reach(&items, 1);
+    assert!(right - left > 30.0, "the item takes two lines: {left}..{right}");
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds both lines: {left}..{right} in {cell:?}");
+}
+
+/// #11411 review: a list item in a row a turned merge goes on through is measured for the row's
+/// height with its own list number: "101010101010. x y" (after "a" in the first row) takes two
+/// lines in its 90pt column, so the merge is long enough for its turned text on one line, and
+/// the column is as wide as that line.
+#[test]
+fn a_list_item_in_a_row_a_turned_merge_goes_on_through_is_measured_with_its_number() {
+    let items = lay_list_table(2, 90.0, |t, a, x| {
+        set_row_height(t, 0, Some(60.0));
+        turned_merge(t, 0..2, vec![wordcraft_doc::para_block(Paragraph::with_text("ab ab ab ab ab ab", Default::default()))]);
+        t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(a)];
+        t.rows[1].cells[1].blocks = vec![wordcraft_doc::para_block(x)];
+    });
+    let other = items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row: 1, cell: 1, .. } if table.0 == [0] => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    assert!(other.h > 30.0, "the item takes two lines in its column: {other:?}");
+    let (cell, (left, right)) = turned_cell_and_reach(&items, 0);
+    assert!(right - left < 20.0, "one line over the merge: {left}..{right}");
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds the line: {left}..{right} in {cell:?}");
+    assert!(cell.w <= right - left + 4.0 + 1.0, "the column is as wide as that line and its margins: {left}..{right} in {cell:?}");
+}
+
+/// #11411 review: a list item in a row a turned merge goes on through counts for the turned text
+/// after it: the item there ("999999. a") makes the turned item in the next row "101010101010.
+/// x y", two lines at that row's exact height, and its column holds both.
+#[test]
+fn a_list_item_in_a_row_a_turned_merge_goes_on_through_counts_for_the_cells_after_it() {
+    let items = lay_list_table(3, 308.0, |t, a, x| {
+        set_row_height(t, 0, Some(60.0));
+        turned_merge(t, 0..2, vec![wordcraft_doc::para_block(Paragraph::with_text("ab", Default::default()))]);
+        t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+        t.rows[1].cells[1].blocks = vec![wordcraft_doc::para_block(a)];
+        set_row_height(t, 2, Some(75.0));
+        t.rows[2].cells[0].props.text_direction = TextDirection::Up;
+        t.rows[2].cells[0].blocks = vec![wordcraft_doc::para_block(x)];
+    });
+    let (cell, (left, right)) = turned_cell_and_reach(&items, 2);
+    assert!(right - left > 30.0, "the item takes two lines: {left}..{right}");
+    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds both lines: {left}..{right} in {cell:?}");
+}
+
 /// #11411 review: the widths fitted for a table nested in turned text are kept only for the list
 /// numbers they were fitted with. Here the nested table's turned cell holds a list item whose label
 /// is long ("999999." before the outer table's first row counts an item, "101010101010." after):
