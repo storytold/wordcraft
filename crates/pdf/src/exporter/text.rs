@@ -230,6 +230,9 @@ impl Exporter<'_> {
 
     pub(super) fn link_rect(&mut self, face: &FaceRef, size: f32, glyphs: &[(u32, f32, f32)], link: &str, turn: Option<TextFrame<'_>>, scale: f32) {
         let Some(first) = glyphs.first() else { return };
+        if !glyphs.iter().all(|g| ok(g.2)) {
+            return;
+        }
         let metrics = face.unscaled_metrics();
         let advance = |gid| metrics.advance(gid) as f32 * size / face.upem.max(1.0) as f32;
         let (mut x0, mut x1) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -259,28 +262,32 @@ impl Exporter<'_> {
         if self.link_target(link).is_none() {
             return;
         }
-        let continues = self.links.last().is_some_and(|prev| prev.at == self.at && self.link_run_continues(prev.tag));
-        if let Some(prev) = self.links.last_mut()
-            && prev.target == link
-            && continues
-            && if turn.is_none() {
-                prev.merge_horizontal && (prev.y0 - y0).abs() < 0.5 && x0 - prev.x1 < size
-            } else {
-                // Upright characters of one turned run are drawn one by one, each with its own
-                // rectangle: a neighbour with the same cross-axis extent and no gap along the
-                // line continues the link.
-                prev.merge_turned
-                    && quad.is_none()
-                    && prev.quad.is_none()
-                    && turned_neighbours((prev.x0, prev.y0, prev.x1, prev.y1), (x0, y0, x1, y1), size)
-            }
-        {
-            prev.x0 = prev.x0.min(x0);
-            prev.x1 = prev.x1.max(x1);
-            if turn.is_some() {
-                prev.y0 = prev.y0.min(y0);
-                prev.y1 = prev.y1.max(y1);
-            }
+        let merged = self.links.last().map(|prev| (prev.x0.min(x0), prev.y0.min(y0), prev.x1.max(x1), prev.y1.max(y1)));
+        let can_merge = self.links.last().zip(merged).is_some_and(|(prev, (mx0, my0, mx1, my1))| {
+            // Right-to-left runs arrive right of the rectangle they continue.
+            let gap = if prev.x0 <= x0 { x0 - prev.x1 } else { prev.x0 - x1 };
+            !prev.object
+                && prev.at == self.at
+                && prev.target == link
+                && self.link_run_continues(prev.tag)
+                && !self.links.iter().rev().take_while(|o| o.at == self.at).any(|o| o.object && o.x1 > mx0 && o.x0 < mx1 && o.y0 < my1 && o.y1 > my0)
+                && if turn.is_none() {
+                    prev.merge_horizontal && (prev.y0 - y0).abs() < 0.5 && gap < size
+                } else {
+                    // Upright characters of one turned run are drawn one by one, each with its own
+                    // rectangle: a neighbour with the same cross-axis extent and no gap along the
+                    // line continues the link.
+                    prev.merge_turned
+                        && quad.is_none()
+                        && prev.quad.is_none()
+                        && turned_neighbours((prev.x0, prev.y0, prev.x1, prev.y1), (x0, y0, x1, y1), size)
+                }
+        });
+        if can_merge && let (Some(prev), Some((mx0, my0, mx1, my1))) = (self.links.last_mut(), merged) {
+            prev.x0 = mx0;
+            prev.x1 = mx1;
+            prev.y0 = my0;
+            prev.y1 = my1;
             self.last_link = Some(self.links.len() - 1);
             return;
         }
@@ -292,10 +299,12 @@ impl Exporter<'_> {
                 y1,
                 quad,
                 target: link.to_string(),
+                object: false,
                 merge_horizontal: turn.is_none(),
                 merge_turned: turn.is_some(),
                 tag: None,
                 at: self.at,
+                source: None,
             });
             self.last_link = Some(self.links.len() - 1);
         }
