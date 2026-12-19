@@ -63,7 +63,8 @@ pub(super) fn caps_expands(c: char) -> bool {
 /// Combining marks and joiners (bidi classes NSM, BN: harakat, ZWNJ, ZWJ) belong to the
 /// character before them: same font, same shaping run, so Arabic joining isn't broken. A mark
 /// that font can't draw takes its character to a face that draws both (`segment_keys`, #7865).
-pub(super) fn is_mark(c: char) -> bool {
+/// It is also drawn in the character's size and weight (the accessibility checker's large text).
+pub fn is_mark(c: char) -> bool {
     use unicode_bidi::BidiClass::{BN, NSM};
     // No ASCII character is a mark (its BN characters are controls).
     !c.is_ascii() && matches!(unicode_bidi::bidi_class(c), NSM | BN) && !c.is_control()
@@ -85,7 +86,7 @@ fn is_number_inside(c: char) -> bool {
 /// the nearest neighbour on either side that isn't part of the number (digits, spaces,
 /// separators) decides. One pass each way, so long runs of digits and spaces stay linear.
 /// Offsets past `levels` count as left to right.
-pub(super) fn context_digit_dirs(text: &str, levels: &[u8], base: usize) -> Vec<bool> {
+pub fn context_digit_dirs(text: &str, levels: &[u8], base: usize) -> Vec<bool> {
     let odd = |o: usize| levels.get(base.saturating_add(o)).is_some_and(|l| l % 2 == 1);
     let mut out = vec![false; text.len()];
     let mut left_rtl = false;

@@ -95,6 +95,19 @@ impl FieldCtx {
     }
 }
 
+/// Whether a field in `doc` can show text that depends on the page it is drawn on, which only
+/// the document laid out in pages tells: a page number, count or reference anywhere (as
+/// `cache::has_page_fields` finds them), or a STYLEREF outside the body, evaluated for each page
+/// a header or footer is drawn on (`styleref`).
+pub fn shows_page_text(doc: &wordcraft_doc::Document) -> bool {
+    use wordcraft_doc::StoryRef;
+    std::iter::once(StoryRef::Body).chain(doc.parts.keys().map(|id| StoryRef::Part(*id))).any(|story| {
+        doc.para_paths(story).iter().any(|path| {
+            doc.para(story, path).is_some_and(|p| crate::cache::has_page_fields(p) || (story != StoryRef::Body && crate::styleref::has_styleref(p)))
+        })
+    })
+}
+
 /// The field's name (first word of the instruction, upper-cased).
 pub fn field_name(instr: &str) -> String {
     instr.split_whitespace().next().unwrap_or("").trim_start_matches('=').to_ascii_uppercase()

@@ -1049,42 +1049,12 @@ fn times_new_roman_covers(c: char) -> bool {
     )
 }
 
-/// Lay out an `EQ \o` field (ECMA-376 Part 1 §17.16.5.20): its arguments drawn on top of one
-/// another, as one cluster. An enclosure symbol among them (○ □ △ ◇, see
-/// [`wordcraft_doc::eq::EncloseShape`]) is drawn as a shape around the text rather than as a
-/// glyph, so it never depends on the font: "shrink text" scales the text to fit inside a shape
-/// one em high, "enlarge symbol" grows the shape around text at its own size.
-pub(super) fn overstrike(
-    b: &mut Builder,
-    o: &wordcraft_doc::eq::Overstrike,
-    instr: &str,
-    start: usize,
-    end: usize,
-    rc: &Arc<ResolvedChar>,
-    enclosures: &mut Vec<(usize, Enclosed)>,
-) {
-    use wordcraft_doc::eq::{EncloseShape, EncloseStyle, Enclosure};
-    use wordcraft_doc::para::ShapeKind;
-    let shapes: Vec<EncloseShape> = o.args.iter().filter_map(|a| EncloseShape::from_symbol(a)).collect();
-    let texts: Vec<&str> = o.args.iter().filter(|a| !a.is_empty() && EncloseShape::from_symbol(a).is_none()).map(String::as_str).collect();
-    let Some(shape) = shapes.first().copied() else {
-        b.shape_overstruck(&texts, (start, end), rc, o.align, (0.0, 0.0));
-        return;
-    };
-    let style = Enclosure::parse(instr).map(|e| e.style).unwrap_or_default();
-    let s = rc.size.clamp(1.0, 1638.0);
-    // The widest text at the run's own size.
-    let (c0, g0, s0) = (b.clusters.len(), b.glyphs.len(), b.shown.len());
-    for t in &texts {
-        b.shape_atomic(t, start, end, rc);
-    }
-    let w0 = b.clusters.get(c0..).map(|cs| cs.iter().map(|c| c.adv).fold(0.0f32, f32::max)).unwrap_or(0.0).max(0.0);
-    b.clusters.truncate(c0);
-    b.glyphs.truncate(g0);
-    b.shown.truncate(s0);
-    // The shape's box (`bw` × `bh`, centred `cy` above the baseline) and the text's size.
-    let cy = s * 0.34;
-    let (bw, bh, size) = match style {
+/// The box of an `EQ \o` enclosure `shape` drawn `style` around text of size `s` whose widest
+/// text is `w0` wide at that size, and the size the text is drawn at in it: (width, height,
+/// size). "Shrink text" fits the text inside a shape one em high; "enlarge symbol" keeps its size.
+pub(super) fn enclosed_text_size(shape: wordcraft_doc::eq::EncloseShape, style: wordcraft_doc::eq::EncloseStyle, s: f32, w0: f32) -> (f32, f32, f32) {
+    use wordcraft_doc::eq::{EncloseShape, EncloseStyle};
+    match style {
         EncloseStyle::Shrink => {
             // Room for the text inside each shape: (height, width) as fractions of the box.
             let (fh, fw) = match shape {
@@ -1110,16 +1080,51 @@ pub(super) fn overstrike(
             let bh = s * kh;
             (bh.max(w0 * kw), bh, s)
         }
+    }
+}
+
+/// The formatting of the text of an `EQ \o` enclosure, in a run formatted `rc`: at `size`
+/// ([`enclosed_text_size`]).
+pub(super) fn enclosed_text_format(rc: &ResolvedChar, size: f32) -> ResolvedChar {
+    let mut r = rc.clone();
+    if (size - rc.size).abs() > 0.01 {
+        r.size = size;
+    }
+    r
+}
+
+/// Lay out an `EQ \o` field (ECMA-376 Part 1 §17.16.5.20): its arguments drawn on top of one
+/// another, as one cluster. An enclosure symbol among them (○ □ △ ◇, see
+/// [`wordcraft_doc::eq::EncloseShape`]) is drawn as a shape around the text rather than as a
+/// glyph, so it never depends on the font: "shrink text" scales the text to fit inside a shape
+/// one em high, "enlarge symbol" grows the shape around text at its own size.
+pub(super) fn overstrike(
+    b: &mut Builder,
+    o: &wordcraft_doc::eq::Overstrike,
+    instr: &str,
+    start: usize,
+    end: usize,
+    rc: &Arc<ResolvedChar>,
+    enclosures: &mut Vec<(usize, Enclosed)>,
+) {
+    use wordcraft_doc::eq::{EncloseShape, Enclosure};
+    use wordcraft_doc::para::ShapeKind;
+    let shapes: Vec<EncloseShape> = o.args.iter().filter_map(|a| EncloseShape::from_symbol(a)).collect();
+    let texts: Vec<&str> = o.args.iter().filter(|a| !a.is_empty() && EncloseShape::from_symbol(a).is_none()).map(String::as_str).collect();
+    let Some(shape) = shapes.first().copied() else {
+        b.shape_overstruck(&texts, (start, end), rc, o.align, (0.0, 0.0));
+        return;
     };
+    let style = Enclosure::parse(instr).map(|e| e.style).unwrap_or_default();
+    let s = rc.size.clamp(1.0, 1638.0);
+    // The widest text at the run's own size.
+    let w0 = b.widest_atomic(&texts, (start, end), rc);
+    // The shape's box (`bw` × `bh`, centred `cy` above the baseline) and the text's size.
+    let cy = s * 0.34;
+    let (bw, bh, size) = enclosed_text_size(shape, style, s, w0);
     // A triangle's middle is low; the text sits there.
     let ty = if shape == EncloseShape::Triangle { cy - bh * 0.13 } else { cy };
-    let trc = if (size - rc.size).abs() > 0.01 {
-        let mut r = (**rc).clone();
-        r.size = size;
-        Arc::new(r)
-    } else {
-        rc.clone()
-    };
+    let trc = if (size - rc.size).abs() > 0.01 { Arc::new(enclosed_text_format(rc, size)) } else { rc.clone() };
     let pad = s * 0.05;
     let Some(k) = b.shape_overstruck(&texts, (start, end), &trc, o.align, (bw + 2.0 * pad, ty - size * 0.34)) else { return };
     let adv = b.clusters.get(k).map(|c| c.adv).unwrap_or(bw);
@@ -1131,6 +1136,64 @@ pub(super) fn overstrike(
     };
     let stroke = (s * 0.06).clamp(0.4, 4.0);
     enclosures.push((k, Enclosed { kind, x: (adv - bw) / 2.0, top: cy + bh / 2.0, w: bw, h: bh, stroke }));
+}
+
+impl Builder<'_> {
+    /// How wide the widest of `texts` is laid out as an object's text at `start..end`
+    /// ([`Builder::shape_atomic`]) in `rc`: character spacing, scale and shaping included. Nothing
+    /// is added to the paragraph.
+    fn widest_atomic(&mut self, texts: &[&str], (start, end): (usize, usize), rc: &Arc<ResolvedChar>) -> f32 {
+        let (c0, g0, s0) = (self.clusters.len(), self.glyphs.len(), self.shown.len());
+        for t in texts {
+            self.shape_atomic(t, start, end, rc);
+        }
+        let w0 = self.clusters.get(c0..).map(|cs| cs.iter().map(|c| c.adv).fold(0.0f32, f32::max)).unwrap_or(0.0).max(0.0);
+        self.clusters.truncate(c0);
+        self.glyphs.truncate(g0);
+        self.shown.truncate(s0);
+        w0
+    }
+}
+
+/// [`Builder::widest_atomic`] of `texts` in a run formatted `rc` of a paragraph laid out in `env`
+/// ([`super::ObjectEnv`]), with the text around them right to left when `around_rtl`: how wide
+/// layout makes them, for the accessibility checker, which has no paragraph layout to read.
+pub(super) fn widest_atomic_alone(env: super::ObjectEnv, texts: &[&str], rc: &ResolvedChar, around_rtl: bool) -> f32 {
+    let para_env = ParaEnv {
+        doc: env.doc,
+        fields: env.fields,
+        width: 0.0,
+        label: None,
+        show_hidden: false,
+        hide_deleted: Default::default(),
+        table: None,
+        proofing: None,
+        typing_word: None,
+        field_codes: env.field_codes,
+        grid: Default::default(),
+        exclusions: &[],
+        space_before: 0.0,
+        eq_number: 0,
+        numeral: env.numeral,
+        read_line_spacing: None,
+        fit_objects: false,
+        fitted: &[],
+        joined: false,
+    };
+    let mut b = Builder {
+        env: &para_env,
+        db: wordcraft_fonts::FontDb::global(),
+        styles: Vec::new(),
+        style_index: Default::default(),
+        glyphs: Vec::new(),
+        clusters: Vec::new(),
+        // The object stands at byte 0, between text of this direction.
+        levels: if around_rtl { vec![1] } else { Vec::new() },
+        shown: Vec::new(),
+        substituted: Vec::new(),
+        font_notices: Default::default(),
+    };
+    b.widest_atomic(texts, (0, OBJ.len_utf8()), &Arc::new(rc.clone()))
 }
 
 impl Builder<'_> {
@@ -1196,6 +1259,6 @@ impl Builder<'_> {
 
 /// Whether text with this formatting is left out of the layout: hidden text unless it is shown, and
 /// tracked deletions in the final text. It takes no room, draws nothing and is no place to break.
-pub(crate) fn left_out(doc: &Document, rc: &ResolvedChar, show_hidden: bool, hide_deleted: crate::HideDeleted) -> bool {
+pub fn left_out(doc: &Document, rc: &ResolvedChar, show_hidden: bool, hide_deleted: crate::HideDeleted) -> bool {
     (rc.hidden && !show_hidden) || hide_deleted.hides(doc, rc.del)
 }
