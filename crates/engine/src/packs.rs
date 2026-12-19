@@ -963,28 +963,49 @@ pub fn dictionaries_found() -> Arc<[DictionaryFound]> {
 /// bar offers to get them: the list is fetched first, and the language then installed if it has
 /// a pack. Nothing once a list is known or was fetched this session ([`missing`] then answers).
 pub fn unlisted(s: &Session) -> Vec<String> {
+    unlisted_after_dismissals(s, &[])
+}
+
+/// The first eligible source tag for each proofing language, preferring one the app has not
+/// dismissed. If every source tag for a language was dismissed, retain its first tag so a live
+/// fetch or error can still override the dismissal in the UI.
+pub fn unlisted_after_dismissals(s: &Session, dismissed_tags: &[String]) -> Vec<String> {
     if backend().is_none() || fetched() || available_len() > 0 {
         return Vec::new();
     }
     let installed = installed();
-    let mut seen: Vec<wordcraft_proof::ProofLang> = Vec::new();
-    let mut out = Vec::new();
+    let dismissed: Vec<String> = dismissed_tags.iter().map(|tag| tag.trim().replace('_', "-").to_ascii_lowercase()).collect();
+    let mut groups: Vec<(wordcraft_proof::ProofLang, Vec<String>)> = Vec::new();
     for tag in wanted_languages(s) {
         let base = tag.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
-        let lang = wordcraft_proof::ProofLang::from_tag(Some(&tag));
         if base.is_empty()
             || base == "en"
             || !proofable(&tag)
             || wordcraft_proof::missing_dictionary(Some(&tag)).is_none()
-            || seen.contains(&lang)
             || installed.iter().any(|i| i.locale == base || tag.eq_ignore_ascii_case(&i.locale))
         {
             continue;
         }
-        seen.push(lang);
-        out.push(tag);
+        let language = wordcraft_proof::ProofLang::from_tag(Some(&tag));
+        if let Some((_, aliases)) = groups.iter_mut().find(|(seen, _)| *seen == language) {
+            aliases.push(tag);
+        } else {
+            groups.push((language, vec![tag]));
+        }
     }
-    out
+    groups
+        .into_iter()
+        .filter_map(|(_, aliases)| {
+            aliases
+                .iter()
+                .find(|tag| {
+                    let normalized = tag.trim().replace('_', "-").to_ascii_lowercase();
+                    !dismissed.contains(&normalized)
+                })
+                .or_else(|| aliases.first())
+                .cloned()
+        })
+        .collect()
 }
 
 /// The person asked for `tag`'s pack before the list was known (the bar's Install, after their

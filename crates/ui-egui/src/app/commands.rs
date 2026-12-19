@@ -219,7 +219,14 @@ impl WordApp {
     /// Run a command for a script or an agent (control channel, MCP bridge): never asks first.
     /// UI-level commands (`ui.*`) are handled here, the rest by the engine.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        self.execute_command(id, params, false)
+        let retry_locale = crate::language_packs::explicit_retry_locale(id, &params);
+        let result = self.execute_command(id, params, false);
+        if result.is_ok()
+            && let Some(locale) = retry_locale
+        {
+            crate::language_packs::complete_explicit_retry(self, &locale);
+        }
+        result
     }
 
     /// Resolving a comment saves the text typed in an open edit of its thread first and flushes

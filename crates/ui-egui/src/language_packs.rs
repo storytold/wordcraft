@@ -93,6 +93,8 @@ pub(crate) struct Runtime {
     /// Failures the window had itself (turning downloading on, starting, removing), by locale
     /// ("" for the list), shown until the next try. The engine keeps the installs' own.
     errors: HashMap<String, String>,
+    /// (locale, message) failures the user acknowledged by permanently dismissing that offer.
+    acknowledged_errors: HashSet<(String, String)>,
     /// (document, pack locale) pairs whose bar was closed.
     dismissed: HashSet<(u64, String)>,
     /// (document, language tag) pairs whose bar was closed before the list was known: the pack
@@ -116,6 +118,8 @@ struct Offers {
     packs: Vec<Pack>,
     /// Languages it asks for while there is no list yet ([`packs::unlisted`]).
     unlisted: Vec<String>,
+    /// When any tag was dismissed, the packs still requested by an eligible original tag.
+    packs_from_undismissed_tags: Option<HashSet<String>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -214,9 +218,19 @@ fn progress(locale: &str) -> Option<(u64, u64)> {
     packs::installing().into_iter().find(|p| p.locale == locale).map(|p| (p.done, p.total.max(1)))
 }
 
-/// The failure to show for `locale` ("" for the list): the window's own, else the engine's.
+/// The underlying failure for `locale` ("" for the list): the window's own, else the engine's.
+/// Language Options uses this raw view even when an automatic offer was acknowledged.
 fn error_of(app: &WordApp, locale: &str) -> Option<String> {
     error_in(&app.packs_rt.errors, locale)
+}
+
+/// A failure eligible for an automatic offer notice. Acknowledging it never hides it from Options.
+fn offer_error_of(app: &WordApp, locale: &str) -> Option<String> {
+    error_of(app, locale).filter(|message| !app.packs_rt.acknowledged_errors.contains(&(locale.to_string(), message.clone())))
+}
+
+fn unlisted_offer_error(app: &WordApp) -> Option<String> {
+    (app.packs_rt.errors.contains_key("") || app.packs_rt.asked).then(|| offer_error_of(app, "")).flatten()
 }
 
 /// [`error_of`] over a copy of the window's own failures (the Add a language dialog holds one).
@@ -271,6 +285,7 @@ fn start_install(app: &mut WordApp, ctx: &egui::Context, pack: &Pack) {
 
 /// [`start_install`] for a click whose pass was `injected` (or not).
 fn start_install_with(app: &mut WordApp, injected: bool, pack: &Pack) {
+    forget_error_acknowledgement(app, &pack.locale);
     app.packs_rt.errors.remove(&pack.locale);
     if !consent_with(app, injected, &pack.locale) {
         return;
@@ -284,6 +299,7 @@ fn start_install_with(app: &mut WordApp, injected: bool, pack: &Pack) {
 /// Fetch the list again (on the engine's thread): the person clicked Add a language…
 /// or Refresh.
 fn start_fetch(app: &mut WordApp, injected: bool) {
+    forget_error_acknowledgement(app, "");
     app.packs_rt.errors.remove("");
     if !consent_with(app, injected, "") {
         return;
@@ -323,16 +339,37 @@ fn missing(app: &mut WordApp, now: f64) -> Offers {
         return m.clone();
     }
     let packs = packs::missing(&app.session);
-    let unlisted = if packs.is_empty() { packs::unlisted(&app.session) } else { Vec::new() };
-    let m = Offers { packs, unlisted };
+    let unlisted = if packs.is_empty() {
+        // Let saved dismissals steer alias selection. A temporary close hides the chosen notice.
+        let dismissed_tags = saved_unlisted_dismissals(app);
+        packs::unlisted_after_dismissals(&app.session, &dismissed_tags)
+    } else {
+        Vec::new()
+    };
+    let packs_from_undismissed_tags = (!packs.is_empty()
+        && app.ui.proofing_pack_dismissals.iter().any(|saved| matches!(saved, crate::prefs::ProofingPackDismissal::Tag(_))))
+    .then(|| packs_from_undismissed_tags(app, &packs::available()));
+    let m = Offers { packs, unlisted, packs_from_undismissed_tags };
     app.packs_rt.missing = Some((key, now, m.clone()));
     m
+}
+
+fn saved_unlisted_dismissals(app: &WordApp) -> Vec<String> {
+    app.ui
+        .proofing_pack_dismissals
+        .iter()
+        .filter_map(|saved| match saved {
+            crate::prefs::ProofingPackDismissal::Tag(tag) => Some(tag.clone()),
+            crate::prefs::ProofingPackDismissal::Pack(_) => None,
+        })
+        .collect()
 }
 
 /// Get `tag`'s pack before the list is known: the person clicked the bar's Install. Their click
 /// turns on downloading ([`consent`]); the list is fetched, then the pack installed if it lists
 /// one (on the engine's thread).
 fn start_get(app: &mut WordApp, ctx: &egui::Context, tag: &str) {
+    forget_error_acknowledgement(app, "");
     app.packs_rt.errors.remove("");
     if !consent(app, ctx, "") {
         return;
@@ -365,10 +402,19 @@ fn shown_bar(app: &mut WordApp) -> Option<Bar> {
     let offers = missing(app, now);
     // The whole list, for a tag closed before it was known (only then: it is a copy).
     let index = if app.packs_rt.dismissed_tags.is_empty() { Vec::new() } else { packs::available() };
-    if let Some(pack) = offers.packs.into_iter().find(|p| !dismissed(app, document, p, &index)) {
+    let Offers { packs: pack_offers, unlisted, packs_from_undismissed_tags } = offers;
+    if let Some(pack) = pack_offers.into_iter().find(|p| {
+        !dismissed(app, document, p, &index)
+            && ((!exact_pack_dismissed(app, &p.locale) && packs_from_undismissed_tags.as_ref().is_none_or(|locales| locales.contains(&p.locale)))
+                || progress(&p.locale).is_some()
+                || offer_error_of(app, &p.locale).is_some())
+    }) {
         return Some(Bar::Pack(pack));
     }
-    let tag = offers.unlisted.into_iter().find(|t| !app.packs_rt.dismissed_tags.contains(&(document, t.clone())))?;
+    let tag = unlisted.into_iter().find(|t| {
+        !unlisted_tag_temporarily_dismissed(app, document, t)
+            && (!unlisted_tag_dismissed(app, t) || packs::fetching() || unlisted_offer_error(app).is_some())
+    })?;
     if packs::fetching() && !app.packs_rt.asked {
         return None;
     }
@@ -396,7 +442,7 @@ pub(crate) fn pack_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
             let language = shown(&language_of(&pack.locale, &pack.name), MAX_BAR_NAME);
             let message = crate::i18n::fmt(tl!("{language} proofing isn't installed."), &[("language", &language)]);
             let running = progress(&pack.locale);
-            let error = error_of(app, &pack.locale);
+            let error = offer_error_of(app, &pack.locale);
             let install =
                 (running.is_none()).then(|| crate::i18n::fmt(tl!("Install ({size})"), &[("size", &size_text(pack.size, format))]).to_string());
             // The body can run twice in a pass (measuring, then drawing): the notice is built in it each time.
@@ -409,19 +455,24 @@ pub(crate) fn pack_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
                     notice = notice.lines([e.clone()]);
                 }
                 let out = notice.show(ui);
+                let already = (running.is_some() || error.is_some()) && exact_pack_dismissed(app, &pack.locale);
+                let permanent = !already && clicked(&Button::new(tl!("Don't ask again")).id_salt(("dont_ask", "pack", &pack.locale)).show(ui));
                 if let Some((done, total)) = running {
                     Progress::new(done.min(total) as f32 / total as f32).show(ui);
                     let pct = (done.min(total) * 100 / total).to_string();
                     Text::new(crate::i18n::fmt(tl!("Installing… {percent}%"), &[("percent", &pct)]).to_string()).show(ui);
                 }
-                (out.action, out.dismissed)
+                (out.action, out.dismissed, permanent)
             });
-            let (action, closed) = shown_bar.inner.unwrap_or((None, false));
+            let (action, closed, permanent) = shown_bar.inner.unwrap_or((None, false, false));
             if action == Some(0) {
                 start_install(app, &ctx, &pack);
             }
             if closed {
                 app.packs_rt.dismissed.insert((document, pack.locale.clone()));
+            }
+            if permanent {
+                remember_dismissal(app, crate::prefs::ProofingPackDismissal::Pack(pack.locale.clone()), error.as_deref());
             }
         }
         Bar::Unlisted(tag) => {
@@ -429,7 +480,7 @@ pub(crate) fn pack_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
             let language = shown(&language_of(&tag.to_ascii_lowercase(), ""), MAX_BAR_NAME);
             let message = crate::i18n::fmt(tl!("{language} proofing isn't installed."), &[("language", &language)]);
             // The window's own failure (consent), else the list's when the person asked.
-            let error = app.packs_rt.errors.get("").cloned().or_else(|| if app.packs_rt.asked { error_of(app, "") } else { None });
+            let error = unlisted_offer_error(app);
             let shown_bar = Row::new().show(ui, |ui, _| {
                 let mut notice = Notice::new(if error.is_some() { Tone::Bad } else { Tone::Info }, message.to_string()).dismiss().id_salt("unlisted");
                 if !fetching {
@@ -439,21 +490,111 @@ pub(crate) fn pack_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
                     notice = notice.lines([e.clone()]);
                 }
                 let out = notice.show(ui);
+                let already = unlisted_tag_dismissed(app, &tag);
+                let permanent = !already && clicked(&Button::new(tl!("Don't ask again")).id_salt(("dont_ask", "tag", &tag)).show(ui));
                 if fetching {
                     Spinner::new().show(ui);
                     Text::new(tl!("Getting the list of languages…").to_string()).show(ui);
                 }
-                (out.action, out.dismissed)
+                (out.action, out.dismissed, permanent)
             });
-            let (action, closed) = shown_bar.inner.unwrap_or((None, false));
+            let (action, closed, permanent) = shown_bar.inner.unwrap_or((None, false, false));
             if action == Some(0) {
                 start_get(app, &ctx, &tag);
             }
             if closed {
-                app.packs_rt.dismissed_tags.insert((document, tag));
+                app.packs_rt.dismissed_tags.insert((document, tag.clone()));
+                app.packs_rt.missing = None;
+            }
+            if permanent {
+                remember_dismissal(app, crate::prefs::ProofingPackDismissal::Tag(tag.clone()), error.as_deref());
             }
         }
     }
+}
+
+fn unlisted_tag_dismissed(app: &WordApp, tag: &str) -> bool {
+    let normalized = normalize_language_id(tag);
+    app.ui
+        .proofing_pack_dismissals
+        .iter()
+        .any(|saved| matches!(saved, crate::prefs::ProofingPackDismissal::Tag(id) if normalize_language_id(id) == normalized))
+}
+
+fn unlisted_tag_temporarily_dismissed(app: &WordApp, document: u64, tag: &str) -> bool {
+    let normalized = normalize_language_id(tag);
+    app.packs_rt
+        .dismissed_tags
+        .iter()
+        .any(|(saved_document, saved_tag)| *saved_document == document && normalize_language_id(saved_tag) == normalized)
+}
+
+fn normalize_language_id(id: &str) -> String {
+    id.trim().replace('_', "-").to_ascii_lowercase()
+}
+
+fn forget_error_acknowledgement(app: &mut WordApp, locale: &str) {
+    app.packs_rt.acknowledged_errors.retain(|(saved, _)| saved != locale);
+}
+
+fn remember_dismissal(app: &mut WordApp, dismissal: crate::prefs::ProofingPackDismissal, displayed_error: Option<&str>) {
+    let dismissal = match dismissal {
+        crate::prefs::ProofingPackDismissal::Pack(id) => crate::prefs::ProofingPackDismissal::Pack(normalize_language_id(&id)),
+        crate::prefs::ProofingPackDismissal::Tag(id) => crate::prefs::ProofingPackDismissal::Tag(normalize_language_id(&id)),
+    };
+    let error_locale = match &dismissal {
+        crate::prefs::ProofingPackDismissal::Pack(id) => id.as_str(),
+        crate::prefs::ProofingPackDismissal::Tag(_) => "",
+    };
+    if let Some(message) = displayed_error {
+        app.packs_rt.acknowledged_errors.insert((error_locale.to_string(), message.to_string()));
+    }
+    if !app.ui.proofing_pack_dismissals.contains(&dismissal) {
+        app.ui.proofing_pack_dismissals.push(dismissal);
+        let _ = app.flush_prefs();
+    }
+    app.packs_rt.missing = None;
+}
+
+/// Identify the exact offer scope for an explicit app command that may retry a pack or list
+/// operation. The acknowledgement is cleared only after the engine accepts the command.
+pub(crate) fn explicit_retry_locale(id: &str, params: &serde_json::Value) -> Option<String> {
+    match id {
+        "proof.installPack" => params.get("locale").and_then(serde_json::Value::as_str).and_then(|raw| packs::parse_locale(raw).ok()),
+        "proof.packs" if params.get("refresh").and_then(serde_json::Value::as_bool) == Some(true) => Some(String::new()),
+        _ => None,
+    }
+}
+
+/// Clear the matching offer acknowledgement after an explicit retry was accepted or completed.
+pub(crate) fn complete_explicit_retry(app: &mut WordApp, locale: &str) {
+    forget_error_acknowledgement(app, locale);
+    app.packs_rt.errors.remove(locale);
+}
+
+fn exact_pack_dismissed(app: &WordApp, locale: &str) -> bool {
+    app.ui
+        .proofing_pack_dismissals
+        .iter()
+        .any(|saved| matches!(saved, crate::prefs::ProofingPackDismissal::Pack(id) if id.eq_ignore_ascii_case(locale)))
+}
+
+fn packs_from_undismissed_tags(app: &WordApp, index: &[Pack]) -> HashSet<String> {
+    packs::wanted_languages(&app.session)
+        .into_iter()
+        .filter(|tag| packs::proofable(tag) && !unlisted_tag_dismissed(app, tag))
+        .filter_map(|tag| packs::pack_for_tag(&tag, index).map(|pack| pack.locale.clone()))
+        .collect()
+}
+
+fn reset_dismissals(app: &mut WordApp) {
+    let document = app.session.document_id();
+    app.ui.proofing_pack_dismissals.clear();
+    app.packs_rt.acknowledged_errors.clear();
+    app.packs_rt.dismissed.retain(|(saved_document, _)| *saved_document != document);
+    app.packs_rt.dismissed_tags.retain(|(saved_document, _)| *saved_document != document);
+    app.packs_rt.missing = None;
+    let _ = app.flush_prefs();
 }
 
 /// Whether the bar for `pack` was closed in `document`: for the pack itself, or for a language
@@ -622,6 +763,9 @@ fn status_text(row: &LanguageRow, running: Option<(u64, u64)>) -> String {
 /// File › Options › Language › Your languages: the languages in use and installed, each with
 /// where its proofing comes from and what can be done, and Add a language….
 pub(crate) fn your_languages(app: &mut WordApp, ui: &mut Ui) {
+    if clicked(&Button::new(tl!("Reset dismissed pack offers")).id_salt("reset_pack_dismissals").show(ui)) {
+        reset_dismissals(app);
+    }
     let env = Env::of(ui);
     let format = env.format();
     let ctx = ui.ctx().clone();
@@ -777,6 +921,7 @@ pub(crate) fn your_languages(app: &mut WordApp, ui: &mut Ui) {
 /// click's act only, never a side effect of a pass.
 fn open_picker(app: &mut WordApp, ctx: &egui::Context) {
     let Some(backend) = packs::backend() else { return };
+    forget_error_acknowledgement(app, "");
     app.packs_rt.errors.remove("");
     let was_on = backend.network_on();
     let injected = injected(ctx);
@@ -1908,6 +2053,328 @@ mod tests {
         a.packs_rt.dismissed_tags.insert((doc, "de-CH".into()));
         assert!(super::dismissed(&a, doc, &de_ch, &index));
         assert!(!super::dismissed(&a, doc, &de, &index), "a de-CH tag doesn't close German");
+    }
+
+    #[test]
+    fn permanent_language_tag_dismissal_matches_its_listed_pack_and_can_be_reset() {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let kl = packs::Pack { locale: "kl".into(), ..FixedBackend::sample().packs[0].clone() };
+        let other = packs::Pack { locale: "pt-pt".into(), ..kl.clone() };
+        let index = vec![kl.clone(), other.clone()];
+        super::remember_dismissal(&mut a, crate::prefs::ProofingPackDismissal::Tag("KL_gl".into()), None);
+        assert!(super::unlisted_tag_dismissed(&a, "kl-GL"));
+        assert!(!super::unlisted_tag_dismissed(&a, "kl-CA"));
+        let saved = serde_json::to_string(&a.prefs()).unwrap();
+        let prefs = serde_json::from_str::<crate::prefs::Prefs>(&saved).unwrap();
+        assert_eq!(prefs.proofing_pack_dismissals, vec![crate::prefs::ProofingPackDismissal::Tag("kl-gl".into())]);
+        let mut reloaded = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        reloaded.apply_prefs(prefs);
+        assert!(super::unlisted_tag_dismissed(&reloaded, "kl-GL"));
+        assert!(
+            index.iter().any(|p| packs::pack_for_tag("kl-GL", &index).is_some_and(|matched| matched.locale == p.locale)),
+            "catalog resolution may still identify the same pack"
+        );
+        super::reset_dismissals(&mut reloaded);
+        assert!(!super::unlisted_tag_dismissed(&reloaded, "kl-GL"), "Language Options reset restores the offer");
+
+        let generic = packs::Pack { locale: "de".into(), ..other.clone() };
+        let regional = packs::Pack { locale: "de-ch".into(), ..generic.clone() };
+        let only_generic = std::slice::from_ref(&generic);
+        assert!(packs::pack_for_tag(&regional.locale, only_generic).is_some(), "a tag choice could resolve to the generic pack");
+        super::remember_dismissal(&mut reloaded, crate::prefs::ProofingPackDismissal::Pack(regional.locale.clone()), None);
+        assert!(!super::exact_pack_dismissed(&reloaded, &generic.locale), "a known pack choice stays exact");
+        assert!(super::exact_pack_dismissed(&reloaded, &regional.locale));
+        super::reset_dismissals(&mut reloaded);
+        assert!(reloaded.ui.proofing_pack_dismissals.is_empty());
+        let old = serde_json::from_str::<crate::prefs::Prefs>(r#"{"checkSpelling":true}"#).unwrap();
+        assert!(old.proofing_pack_dismissals.is_empty(), "older preferences retain defaults");
+    }
+
+    #[test]
+    fn dismissing_one_source_tag_keeps_an_undismissed_sibling_offer_for_the_same_pack() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.run("document.setText", json!({"text":"one\ntwo"})).unwrap();
+        app.run("select.text", json!({"text":"one"})).unwrap();
+        app.run("review.language", json!({"lang":"de-CH"})).unwrap();
+        app.run("select.text", json!({"text":"two"})).unwrap();
+        app.run("review.language", json!({"lang":"de-AT"})).unwrap();
+        let generic = packs::Pack { locale: "de".into(), ..FixedBackend::sample().packs[0].clone() };
+        let index = vec![generic.clone()];
+        assert!(packs::pack_for_tag("de-CH", &index).is_some());
+        assert!(packs::pack_for_tag("de-AT", &index).is_some());
+        assert!(super::packs_from_undismissed_tags(&app, &index).contains(&generic.locale), "no saved choice leaves ordinary offers available");
+        super::remember_dismissal(&mut app, crate::prefs::ProofingPackDismissal::Tag("de_ch".into()), None);
+        assert!(super::packs_from_undismissed_tags(&app, &index).contains(&generic.locale), "the undismissed regional alias keeps the offer");
+        super::remember_dismissal(&mut app, crate::prefs::ProofingPackDismissal::Tag("de_at".into()), None);
+        assert!(!super::packs_from_undismissed_tags(&app, &index).contains(&generic.locale));
+    }
+
+    #[test]
+    fn unlisted_alias_selection_uses_saved_dismissals_only() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let document = app.session.document_id();
+        super::remember_dismissal(&mut app, crate::prefs::ProofingPackDismissal::Tag("IT_it".into()), None);
+        app.packs_rt.dismissed_tags.insert((document, "it_CH".into()));
+        app.packs_rt.dismissed_tags.insert((document.wrapping_add(1), "it-AT".into()));
+        assert_eq!(super::saved_unlisted_dismissals(&app), ["it-it"]);
+        assert!(super::unlisted_tag_temporarily_dismissed(&app, document, "it-ch"), "case and separator changes retain a temporary close");
+        assert!(!super::unlisted_tag_temporarily_dismissed(&app, document, "it-at"), "a close in another document does not apply here");
+        assert!(super::unlisted_tag_temporarily_dismissed(&app, document.wrapping_add(1), "it_AT"), "the owning document retains its close");
+    }
+
+    #[test]
+    fn closing_the_no_catalog_offer_hides_both_aliases_in_the_document() {
+        let _guard = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                packs::set_background(None);
+                packs::set_backend(None);
+            }
+        }
+        let _reset = Reset;
+        packs::set_background(None);
+        packs::set_backend(Some(std::sync::Arc::new(Uncached(FixedBackend::sample()))));
+
+        let ctx = egui::Context::default();
+        craft::ui::shell::embed::install(&ctx, crate::test_harness::install_spec(), &crate::ui_fonts(crate::i18n::Lang::EN)).unwrap();
+        ctx.run_ui(egui::RawInput::default(), |_| {}).drop_without_applying_deltas();
+        ctx.enable_accesskit();
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.run("document.setText", json!({"text":"Aluu\nAjoraluartumik"})).unwrap();
+        for (block, lang) in [(0, "kl-GL"), (1, "kl-GL-x-local")] {
+            app.run("caret.set", json!({"pos":{"block":block,"off":0}})).unwrap();
+            app.run("select.paragraph", json!({})).unwrap();
+            app.run("review.language", json!({"lang":lang})).unwrap();
+        }
+        assert_eq!(packs::document_languages(&app.session), ["kl-GL", "kl-GL-x-local"]);
+        assert!(matches!(super::shown_bar(&mut app), Some(super::Bar::Unlisted(tag)) if tag == "kl-GL"));
+
+        let close = settled_spot(&mut app, &ctx, "Dismiss").expect("no-catalog notice has a close button");
+        user_click(&mut app, &ctx, close);
+        let document = app.session.document_id();
+        assert!(super::unlisted_tag_temporarily_dismissed(&app, document, "kl-GL"));
+        assert!(!super::bar_offer(&mut app), "closing the notice must not surface its sibling alias");
+        assert!(app.ui.proofing_pack_dismissals.is_empty());
+        assert!(!packs::fetched() && !packs::fetching());
+    }
+
+    #[test]
+    fn reset_dismissed_pack_offers_restores_current_document_without_clearing_other_documents() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let current = app.session.document_id();
+        let other = current.wrapping_add(1);
+        app.packs_rt.dismissed.insert((current, "nl".into()));
+        app.packs_rt.dismissed.insert((other, "fr".into()));
+        app.packs_rt.dismissed_tags.insert((current, "nl-NL".into()));
+        app.packs_rt.dismissed_tags.insert((other, "fr-FR".into()));
+        super::remember_dismissal(&mut app, crate::prefs::ProofingPackDismissal::Pack("nl".into()), None);
+        app.packs_rt.acknowledged_errors.insert(("nl".into(), "old error".into()));
+        super::reset_dismissals(&mut app);
+        assert!(app.ui.proofing_pack_dismissals.is_empty());
+        assert!(app.packs_rt.acknowledged_errors.is_empty());
+        assert!(!app.packs_rt.dismissed.iter().any(|(document, _)| *document == current));
+        assert!(!app.packs_rt.dismissed_tags.iter().any(|(document, _)| *document == current));
+        assert!(app.packs_rt.dismissed.contains(&(other, "fr".into())));
+        assert!(app.packs_rt.dismissed_tags.contains(&(other, "fr-FR".into())));
+    }
+
+    #[test]
+    fn permanent_dismissal_acknowledges_old_error_but_keeps_a_later_failure() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.packs_rt.errors.insert("nl".into(), "old failure".into());
+        super::remember_dismissal(&mut app, crate::prefs::ProofingPackDismissal::Pack("nl".into()), Some("old failure"));
+        assert_eq!(super::offer_error_of(&app, "nl"), None, "the user acknowledges the displayed old failure with the dismissal");
+        assert_eq!(super::error_of(&app, "nl").as_deref(), Some("old failure"), "Language Options retains the underlying failure");
+        super::forget_error_acknowledgement(&mut app, "nl");
+        app.packs_rt.errors.insert("nl".into(), "old failure".into());
+        assert_eq!(
+            super::offer_error_of(&app, "nl").as_deref(),
+            Some("old failure"),
+            "a later explicit failure remains visible even with identical text"
+        );
+    }
+
+    #[test]
+    fn unlisted_dismissal_acknowledges_only_a_displayed_failure_and_hides_its_stale_notice() {
+        let mut hidden = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        hidden.packs_rt.asked = false;
+        hidden.packs_rt.acknowledged_errors.clear();
+        // An engine catalog failure can exist in Options even though the bar is not showing it.
+        hidden.packs_rt.errors.insert("".into(), "catalog failure".into());
+        let displayed = super::unlisted_offer_error(&hidden);
+        assert_eq!(displayed, Some("catalog failure".into()), "a window-owned failure is eligible for the notice");
+        super::remember_dismissal(&mut hidden, crate::prefs::ProofingPackDismissal::Tag("kl-gl".into()), displayed.as_deref());
+        assert_eq!(super::unlisted_offer_error(&hidden), None, "the stale failure is no longer eligible for the dismissed notice");
+        assert_eq!(super::error_of(&hidden, "").as_deref(), Some("catalog failure"), "Options retains the underlying failure");
+        hidden.packs_rt.errors.insert("".into(), "later catalog failure".into());
+        assert_eq!(super::unlisted_offer_error(&hidden).as_deref(), Some("later catalog failure"), "a later failure still overrides dismissal");
+
+        let mut unsolicited = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        unsolicited.packs_rt.asked = false;
+        // With no window-owned error and no user request, an engine catalog failure is not shown by the bar.
+        let inner = FixedBackend::sample();
+        inner.network.store(true, Ordering::Relaxed);
+        let backend = std::sync::Arc::new(Hostile { inner, message: "catalog failure".into() });
+        let _guard = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                packs::set_background(None);
+                packs::set_backend(None);
+            }
+        }
+        let _reset = Reset;
+        packs::set_background(None);
+        packs::set_backend(Some(backend as std::sync::Arc<dyn Backend>));
+        assert!(packs::start_refresh().is_err());
+        assert!(packs::error("").is_some());
+        assert_eq!(super::unlisted_offer_error(&unsolicited), None);
+        super::remember_dismissal(&mut unsolicited, crate::prefs::ProofingPackDismissal::Tag("kl-gl".into()), None);
+        assert!(unsolicited.packs_rt.acknowledged_errors.is_empty(), "a failure absent from the notice was not acknowledged");
+        assert!(super::error_of(&unsolicited, "").is_some(), "the underlying catalog failure remains available to Options");
+
+        let recovered = FixedBackend::sample();
+        recovered.network.store(true, Ordering::Relaxed);
+        packs::set_backend(Some(std::sync::Arc::new(recovered) as std::sync::Arc<dyn Backend>));
+        packs::start_refresh().unwrap();
+        assert!(packs::error("").is_none(), "cleanup the process-wide engine error for other tests");
+    }
+
+    #[test]
+    fn explicit_app_retry_clears_only_its_acknowledgement_after_acceptance() {
+        let _guard = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                packs::set_background(None);
+                packs::set_backend(None);
+            }
+        }
+        let _reset = Reset;
+        packs::set_background(None);
+        let backend = std::sync::Arc::new(FixedBackend::sample());
+        backend.network.store(true, Ordering::Relaxed);
+        packs::set_backend(Some(backend as std::sync::Arc<dyn Backend>));
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let old_pack_failure = "repeat failure".to_string();
+        app.packs_rt.errors.insert("nl".into(), old_pack_failure.clone());
+        app.packs_rt.acknowledged_errors.insert(("nl".into(), old_pack_failure.clone()));
+        app.packs_rt.acknowledged_errors.insert(("fr".into(), "unrelated failure".into()));
+        assert_eq!(super::offer_error_of(&app, "nl"), None);
+        assert!(app.execute("proof.installPack", json!({"locale":"NL"})).is_ok());
+        assert!(!app.packs_rt.acknowledged_errors.contains(&("nl".into(), old_pack_failure.clone())));
+        assert!(app.packs_rt.acknowledged_errors.contains(&("fr".into(), "unrelated failure".into())));
+        assert!(!app.packs_rt.errors.contains_key("nl"), "an accepted retry clears the stale window error");
+        app.packs_rt.errors.insert("nl".into(), old_pack_failure.clone());
+        assert_eq!(super::offer_error_of(&app, "nl").as_deref(), Some(old_pack_failure.as_str()), "a later identical failure remains visible");
+
+        app.packs_rt.asked = true;
+        let old_catalog_failure = "catalog failure".to_string();
+        app.packs_rt.errors.insert("".into(), old_catalog_failure.clone());
+        app.packs_rt.acknowledged_errors.insert(("".into(), old_catalog_failure.clone()));
+        assert_eq!(super::unlisted_offer_error(&app), None);
+        assert!(app.execute("proof.packs", json!({"refresh":true})).is_ok());
+        assert!(!app.packs_rt.acknowledged_errors.contains(&("".into(), old_catalog_failure.clone())));
+        assert!(app.packs_rt.acknowledged_errors.contains(&("fr".into(), "unrelated failure".into())));
+        assert!(!app.packs_rt.errors.contains_key(""), "an accepted refresh clears the stale window error");
+        app.packs_rt.errors.insert("".into(), old_catalog_failure.clone());
+        assert_eq!(super::unlisted_offer_error(&app).as_deref(), Some(old_catalog_failure.as_str()), "a later identical failure is visible again");
+        super::reset_dismissals(&mut app);
+        assert!(app.packs_rt.acknowledged_errors.is_empty(), "Language Options reset clears scoped acknowledgements too");
+
+        let refused = FixedBackend::sample();
+        refused.network.store(false, Ordering::Relaxed);
+        packs::set_backend(Some(std::sync::Arc::new(refused) as std::sync::Arc<dyn Backend>));
+        app.packs_rt.errors.insert("".into(), "old catalog failure".into());
+        app.packs_rt.acknowledged_errors.insert(("".into(), "old catalog failure".into()));
+        assert!(app.execute("proof.packs", json!({"refresh":true})).is_err());
+        assert!(
+            app.packs_rt.acknowledged_errors.contains(&("".into(), "old catalog failure".into())),
+            "a refused refresh retains its acknowledgement"
+        );
+        assert_eq!(
+            app.packs_rt.errors.get("").map(String::as_str),
+            Some("old catalog failure"),
+            "a refused refresh retains the window-owned diagnostic"
+        );
+        assert_eq!(super::error_of(&app, "").as_deref(), Some("old catalog failure"), "Language Options still shows the original diagnostic");
+
+        assert!(packs::error("nl").is_none() && packs::error("").is_none(), "cleanup process-wide failures for other tests");
+
+        let mut refused = FixedBackend::sample();
+        refused.agent = true;
+        packs::set_backend(Some(std::sync::Arc::new(refused) as std::sync::Arc<dyn Backend>));
+        app.packs_rt.errors.insert("".into(), "old catalog failure".into());
+        app.packs_rt.acknowledged_errors.insert(("".into(), "old catalog failure".into()));
+        let ctx = egui::Context::default();
+        super::open_picker(&mut app, &ctx);
+        assert!(!app.packs_rt.acknowledged_errors.contains(&("".into(), "old catalog failure".into())));
+        assert!(app.packs_rt.errors.get("").is_some_and(|error| error.contains("turn on downloading")));
+        assert!(!packs::backend().unwrap().network_on(), "the picker retry still refuses to turn downloading on for an agent");
+    }
+
+    #[test]
+    fn raw_refresh_keeps_an_unrequested_error_off_the_bar_and_bar_retry_clears_acknowledgement() {
+        let _guard = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct DrainRefresh(u64);
+        impl DrainRefresh {
+            fn wait(&self) -> bool {
+                for _ in 0..500 {
+                    if packs::finished() != self.0 {
+                        return true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                packs::finished() != self.0
+            }
+        }
+        impl Drop for DrainRefresh {
+            fn drop(&mut self) {
+                self.wait();
+            }
+        }
+        let _reset = ResetBackend;
+        let inner = FixedBackend::sample();
+        inner.network.store(true, Ordering::Relaxed);
+        let backend = std::sync::Arc::new(Hostile { inner, message: "catalog failure".into() });
+        packs::set_background(None);
+        packs::set_backend(Some(backend as std::sync::Arc<dyn Backend>));
+        assert!(packs::start_refresh().is_err(), "the synchronous attempt records its failure");
+
+        let mut raw = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let old_notice = super::error_of(&raw, "").unwrap();
+        assert!(!raw.packs_rt.asked, "a raw command has no prior user opt-in");
+        assert_eq!(super::error_of(&raw, "").as_deref(), Some(old_notice.as_str()), "Language Options can read the underlying error");
+        assert_eq!(super::unlisted_offer_error(&raw), None, "an unsolicited engine error stays off the bar");
+
+        packs::set_background(Some(std::sync::Arc::new(|| {})));
+        let drain = DrainRefresh(packs::finished());
+        assert!(raw.execute("proof.packs", json!({"refresh": true})).is_ok(), "an accepted raw refresh returns status");
+        assert!(!raw.packs_rt.asked, "a raw refresh does not opt the bar in");
+        assert!(drain.wait(), "the raw background refresh finished");
+        let status = raw.execute("proof.packs", json!({})).unwrap();
+        assert_eq!(status["errors"][""], "catalog failure", "the later failure remains in command status");
+        assert_eq!(super::error_of(&raw, "").as_deref(), Some(old_notice.as_str()));
+        assert_eq!(super::unlisted_offer_error(&raw), None, "the error remains off the bar without prior opt-in");
+
+        let mut eligible = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let ctx = egui::Context::default();
+        let drain = DrainRefresh(packs::finished());
+        super::start_get(&mut eligible, &ctx, "kl-GL");
+        assert!(eligible.packs_rt.asked, "the real bar start_get path makes the notice eligible");
+        assert!(drain.wait(), "the bar request's background refresh finished");
+        let displayed = super::unlisted_offer_error(&eligible).expect("an eligible requested failure appears");
+        eligible.packs_rt.acknowledged_errors.insert((String::new(), displayed.clone()));
+        assert_eq!(super::unlisted_offer_error(&eligible), None, "the existing scoped acknowledgement hides that failure");
+
+        let drain = DrainRefresh(packs::finished());
+        assert!(eligible.execute("proof.packs", json!({"refresh": true})).is_ok(), "the accepted app retry returns status");
+        assert!(!eligible.packs_rt.acknowledged_errors.contains(&(String::new(), displayed.clone())));
+        assert!(drain.wait(), "the retry's background refresh finished");
+        let status = eligible.execute("proof.packs", json!({})).unwrap();
+        assert_eq!(status["errors"][""], "catalog failure");
+        assert_eq!(super::unlisted_offer_error(&eligible).as_deref(), Some(displayed.as_str()), "the same requested failure is visible again");
     }
 
     /// Martin's test: a spelling issue's context menu heading is in the interface language, not
