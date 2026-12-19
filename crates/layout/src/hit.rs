@@ -893,6 +893,22 @@ impl DocLayout {
         Some((Pos { story: l.story, path: l.path.clone(), off }, gx))
     }
 
+    /// The offset at page x `x` on the first line (`last` false) or the last line of the paragraph
+    /// at `path`, as [`DocLayout::vertical`] picks it for a caret arriving there. `None` when the
+    /// paragraph is not laid out.
+    pub fn offset_at_goal(&self, story: StoryRef, path: &Path, x: f32, last: bool) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        for page in &self.pages {
+            for l in page_lines(page, story).into_iter().filter(|l| l.path == path) {
+                let off = l.para.off_at_x(l.li, x - l.x);
+                if best.is_none_or(|(li, _)| if last { l.li > li } else { l.li < li }) {
+                    best = Some((l.li, off));
+                }
+            }
+        }
+        best.map(|(_, off)| off)
+    }
+
     /// Page Up (`dir < 0`) or Page Down within the caret's page: of the lines above (or below)
     /// the caret at `pos`, the one nearest page height `y`, on a tie the one horizontally nearest
     /// page x `x`; the position at `x` on it. Unlike [`DocLayout::hit`], how far the lines are
