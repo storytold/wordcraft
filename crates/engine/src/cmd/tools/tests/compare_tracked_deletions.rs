@@ -3062,23 +3062,26 @@ fn compare_matched_nested_table_preserves_matching_base_format_revisions() {
     assert_eq!(rej_f_leaf.props_of_char(0).bold, None);
     assert_eq!(rej_f_leaf.props_of_char(0).italic, None, "Reject All restores base plain, not foreign italic");
 
-    // 3. Visible formatting differs (revised leaf is italic instead of bold): Compare does not
-    //    currently track formatting-only differences inside media-identical matched tables
-    //    (pre-existing gap, so `changes == 0`), and base's stale `fmt_change` must NOT be copied
-    //    onto mismatched visible properties.
+    // 3. Visible formatting differs (revised leaf is italic instead of bold): the cell diff
+    //    tracks the formatting-only difference inside the matched table (#5921), recording a
+    //    new compare Format change rather than copying base's stale `fmt_change`.
     let mut rev_changed = Document::new();
     let italic_leaf = Paragraph::with_text("leaf", CharProps { italic: Some(true), ..Default::default() });
     rev_changed.body = vec![Arc::new(Block::Table(build_nested(italic_leaf, None))), para_block(Paragraph::new())];
 
     let (cmp_changed, res_changed) = compare_docs(&base_reopened, &rev_changed, "nested-visible-mismatch");
-    assert_eq!(res_changed["changes"], 0);
+    assert!(res_changed["changes"].as_u64().unwrap() >= 1, "formatting-only cell difference is tracked: {res_changed}");
     assert_all_revision_indices_valid(&cmp_changed.doc);
     let mismatched_leaf = cmp_changed.doc.para(StoryRef::Body, &leaf_path).unwrap();
     assert_eq!(mismatched_leaf.props_of_char(0).italic, Some(true));
-    assert!(mismatched_leaf.props_of_char(0).fmt_change.is_none(), "stale base fmt_change must not attach to changed visible formatting");
+    let ch = mismatched_leaf.props_of_char(0).fmt_change.as_ref().expect("new compare fmt_change recorded");
+    assert_eq!(cmp_changed.doc.revisions[ch.rev as usize].author, "Compare Study", "not base's stale Prior record");
+    assert_eq!(ch.old.bold, Some(true), "old formatting is the base bold");
     let mut rej_changed = Session::new(cmp_changed.doc.clone());
     rej_changed.run("review.rejectAll", &json!({})).unwrap();
-    assert_eq!(rej_changed.doc.para(StoryRef::Body, &leaf_path).unwrap().props_of_char(0).italic, Some(true));
+    let rej_leaf = rej_changed.doc.para(StoryRef::Body, &leaf_path).unwrap();
+    assert_eq!(rej_leaf.props_of_char(0).bold, Some(true), "Reject All restores base bold");
+    assert_ne!(rej_leaf.props_of_char(0).italic, Some(true), "Reject All removes revised italic");
 }
 
 #[test]
@@ -3616,7 +3619,8 @@ fn compare_matched_table_many_run_overlap_preserves_matching_base_format_revisio
     let base = make_doc(base_p, "Prior");
     let rev = make_doc(rev_p, "Foreign");
     let (cmp, res) = compare_docs(&base, &rev, "many-run-overlap");
-    assert_eq!(res["changes"], 0);
+    // The differing bold+italic halves are tracked formatting changes (#5921 cell diff).
+    assert!(res["changes"].as_u64().unwrap() >= 1, "differing segments are tracked: {res}");
     assert_all_revision_indices_valid(&cmp.doc);
 
     let leaf_path = wordcraft_doc::Path(vec![0, 0, 0, 0]);
@@ -3648,7 +3652,8 @@ fn compare_matched_table_many_run_overlap_preserves_matching_base_format_revisio
                 let cp2 = out_p.props_of_char(start + 2);
                 assert_eq!(cp2.bold, Some(true));
                 assert_eq!(cp2.italic, Some(true));
-                assert!(cp2.fmt_change.is_none(), "differing bold+italic half {i} must not inherit Prior fmt_change");
+                let ch2 = cp2.fmt_change.as_ref().expect("differing half records a new compare fmt_change");
+                assert_eq!(cmp.doc.revisions[ch2.rev as usize].author, "Compare Study", "differing half {i} must not inherit Prior fmt_change");
             }
         }
     }
@@ -3681,8 +3686,8 @@ fn compare_matched_table_many_run_overlap_preserves_matching_base_format_revisio
                 assert_eq!(acc_p.props_of_char(start).italic, Some(true));
                 assert_eq!(acc_p.props_of_char(start + 2).bold, Some(true));
                 assert_ne!(rej_p.props_of_char(start).italic, Some(true), "Reject All reverts italic half on seg {i}");
-                assert_eq!(rej_p.props_of_char(start + 2).bold, Some(true), "Reject All keeps differing bold+italic half on seg {i}");
-                assert_eq!(rej_p.props_of_char(start + 2).italic, Some(true));
+                assert_ne!(rej_p.props_of_char(start + 2).bold, Some(true), "Reject All reverts tracked bold on differing half seg {i}");
+                assert_eq!(rej_p.props_of_char(start + 2).italic, Some(true), "Reject All keeps base italic on seg {i}");
             }
         }
     }
