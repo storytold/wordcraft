@@ -182,6 +182,9 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         _ if cells && (id.starts_with("table.") || matches!(id, "text.tab" | "text.backTab")) => run(s, v),
         // Copy and Cut of whole cells take a table of them (#1744).
         "edit.copy" | "edit.cut" if cells => run(s, v),
+        // Paste can lay a copied table over the selected cells. Let it inspect the selection
+        // before the ordinary column replacement deletes it.
+        "edit.paste" if cells => run(s, v),
         "edit.copy" => copy(s, &segs),
         "edit.cut" => {
             let r = copy(s, &segs)?;
@@ -189,15 +192,26 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             Ok(r)
         }
         "text.delete" | "text.backspace" | "text.deleteWordBack" | "text.deleteWordForward" => {
+            let before = super::anchored_text_boxes_before_delete(s);
             delete(s, &segs)?;
+            if let Some(before) = before {
+                super::repair_deleted_text_boxes(s, &before);
+            }
             super::sel_result(s)
         }
         "format.changeCase" | "format.clear" | "format.resetChar" => per_row(s, run, v, &segs),
         _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column" => run(s, v),
         // Pasting formatting (the format painter) leaves the text alone.
         _ if mutates && (id.starts_with("text.") || (id.starts_with("edit.paste") && id != "edit.pasteFormat")) => {
+            // A paste that replaces a block of words keeps what is around them, as it does for
+            // an ordinary selection (#6931): the text is gone once deleted, so decide first.
+            let replaces_word = id.starts_with("edit.paste") && super::paste::block_starts_with_word(s, &segs);
             delete(s, &segs)?;
-            run(s, v)
+            let adjusts = s.prefs.paste_adjusts_spacing;
+            s.prefs.paste_adjusts_spacing = adjusts && !replaces_word;
+            let r = run(s, v);
+            s.prefs.paste_adjusts_spacing = adjusts;
+            r
         }
         _ if mutates => {
             let at = segs.first().map(|(a, _)| s.doc.clamp(a)).unwrap_or_else(|| s.sel.focus.clone());
@@ -209,11 +223,21 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
     }
 }
 
-/// Copy: one paragraph per block row (formatting kept); the plain text joins rows with newlines.
+/// Delete the pieces of a selected cell rectangle for an ordinary Paste replacement.
+pub(super) fn delete_cell_segments(s: &mut Session) -> Result<(), CmdError> {
+    if s.cell_range().is_some()
+        && let Some(segments) = s.column_segments().map(<[(Pos, Pos)]>::to_vec)
+    {
+        delete(s, &segments)?;
+    }
+    Ok(())
+}
+
+/// Copy: one paragraph per block row (formatting kept); the plain text is the fragment's clipboard
+/// text ([`Fragment::clipboard_text`]), a line per row.
 fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     let mut blocks = Vec::new();
     let mut parts = std::collections::BTreeMap::new();
-    let mut rows = Vec::new();
     for (a, b) in segs {
         let (a, b) = (s.doc.clamp(a), s.doc.clamp(b));
         let frag = if a.path == b.path && a.story == b.story && a != b { s.doc.copy_range(&a, &b) } else { Fragment::default() };
@@ -228,12 +252,15 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
             })
             .unwrap_or_else(|| Paragraph::with_text("", CharProps::default()));
         para.section = None;
-        rows.push(row_text(s, &a, &b));
         blocks.push(Block::Para(para));
     }
-    s.clipboard_text = rows.join("\n");
-    s.clipboard = Some(Fragment { blocks, parts });
-    Ok(super::edit::copy_result(s))
+    let media = s.doc.media_of_blocks(&blocks);
+    // The boxes the rows' boxes link to are marked, so a cut box pasted back keeps its link (#10051).
+    let f = s.doc.with_link_marks(Fragment::new(blocks, parts, media));
+    // The plain text is the fragment's own, so a paste that hands it back matches the saved
+    // fragment and keeps its formatting and links.
+    let text = f.clipboard_text();
+    super::edit::copy_result(s, f, text)
 }
 
 /// Delete each row's piece (bottom up, so earlier positions stay valid) and leave the caret at

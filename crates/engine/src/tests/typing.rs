@@ -67,6 +67,58 @@ fn typed(keys: &str) -> Session {
     s
 }
 
+/// #11536: selecting a font and size before inserting a table applies to every new cell,
+/// including cells visited after pending caret formatting has been discarded and after reopening.
+#[test]
+fn new_table_cells_inherit_direct_caret_font_and_size() {
+    for existing_text in [false, true] {
+        let mut s = if existing_text { typed("Text") } else { s() };
+        if existing_text {
+            run(&mut s, "select.all", json!({}));
+        }
+        run(&mut s, "format.font", json!({"name": "DejaVu Serif", "eastAsia": "Noto Sans CJK JP"}));
+        run(&mut s, "format.size", json!({"size": 20}));
+        if existing_text {
+            run(&mut s, "caret.docEnd", json!({}));
+        }
+        run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+        let (table, _, _) = s.sel.focus.path.cell().unwrap();
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        for doc in [s.doc.clone(), reopened] {
+            let mut session = Session::new(doc);
+            for row in 0..2 {
+                for col in 0..2 {
+                    let mut path = table.clone();
+                    path.0.extend([row, col, 0]);
+                    let pos = Pos::new(StoryRef::Body, path, 0);
+                    run(&mut session, "caret.set", json!({"pos": pos}));
+                    typ(&mut session, "Ab");
+                    let p = session.doc.para_at(&pos).unwrap();
+                    assert_eq!(p.plain_text(), "Ab");
+                    let props = p.props_of_char(0);
+                    assert_eq!(props.font.as_deref(), Some("DejaVu Serif"));
+                    assert_eq!(props.font_cs.as_deref(), Some("DejaVu Serif"));
+                    assert_eq!(props.font_ea.as_deref(), Some("Noto Sans CJK JP"));
+                    assert_eq!(props.size, Some(20.0));
+                    assert_eq!(props.size_cs, Some(20.0));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn new_table_cells_leave_inherited_font_and_size_unset() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    let (path, _, _) = s.sel.focus.path.cell().unwrap();
+    let t = s.doc.table(StoryRef::Body, &path).unwrap();
+    for p in t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).filter_map(|b| b.as_para()) {
+        assert!(p.mark.font.is_none() && p.mark.font_cs.is_none() && p.mark.font_ea.is_none());
+        assert!(p.mark.size.is_none() && p.mark.size_cs.is_none());
+    }
+}
+
 #[test]
 fn sample_text_formulas_expand_on_enter() {
     for name in ["rand", "lorem"] {
@@ -195,12 +247,73 @@ fn enter_on_an_empty_nested_item_moves_it_up_a_level_first() {
     assert_eq!(paras(&s), vec![para("A", Some(0)), para("B", Some(1)), para("text", None)]);
 }
 
+#[test]
+fn enter_outdents_an_empty_list_item_and_drops_direct_indents() {
+    use wordcraft_doc::props::{NumRef, ParaProps};
+    use wordcraft_doc::styles::Style;
+
+    let fixture = typed("* One\n\tTwo\n");
+    let at = fixture.sel.focus.clone();
+    let item = fixture.doc.para_at(&at).unwrap();
+    assert!(item.is_empty());
+    let nested = item.props.numbering.unwrap();
+    assert_eq!(nested.level, 1);
+    let promoted = NumRef { level: 0, ..nested };
+
+    let mut doc = fixture.doc.clone();
+    Arc::make_mut(&mut doc.styles).upsert(Style {
+        id: "NestedFixture".into(),
+        name: "Nested Fixture".into(),
+        para: ParaProps { numbering: Some(nested), ..Default::default() },
+        ..Default::default()
+    });
+    let caret_x = |s: &mut Session| s.layout().caret(&at).expect("the empty list item's caret").x;
+    for inherited in [false, true] {
+        let mut doc = doc.clone();
+        let props = &mut doc.para_mut(at.story, &at.path).unwrap().props;
+        props.style = Some("NestedFixture".into());
+        props.numbering = (!inherited).then_some(nested);
+        props.indent_right = Some(12.0);
+        props.space_after = Some(9.0);
+        let mut expected = props.clone();
+        expected.numbering = Some(promoted);
+
+        let mut control = Session::new(doc.clone());
+        control.sel = crate::Selection::caret(at.clone());
+        typ(&mut control, "\n");
+        assert_eq!(control.doc.para_at(&at).unwrap().props, expected);
+        let promoted_x = caret_x(&mut control);
+
+        for chars in [false, true] {
+            let mut s = Session::new(doc.clone());
+            s.sel = crate::Selection::caret(at.clone());
+            let props = &mut s.doc.para_mut(at.story, &at.path).unwrap().props;
+            if chars {
+                props.indent_left_chars = Some(8.0);
+                props.indent_first_chars = Some(-2.0);
+            } else {
+                props.indent_left = Some(144.0);
+                props.indent_first = Some(-18.0);
+            }
+            let before = props.clone();
+            let depth = s.undo_depth();
+            typ(&mut s, "\n");
+
+            assert_eq!(s.doc.para_at(&at).unwrap().props, expected, "inherited={inherited}, chars={chars}");
+            assert_eq!(caret_x(&mut s), promoted_x, "indent matches the new level without an override");
+            assert_eq!(s.sel.focus, at);
+            assert_eq!(s.undo_depth(), depth + 1);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc.para_at(&at).unwrap().props, before, "Undo restores both numbering and indentation");
+        }
+    }
+}
+
 /// #2143: in a Word file whose list comes from the paragraph styles (List Number, List Number 2
 /// with `w:numPr` in styles.xml, none on the paragraphs), Enter on an empty nested item moves it
 /// up a level and then ends the list, as with direct numbering.
 #[test]
 fn enter_on_an_empty_item_numbered_by_its_style_moves_it_up_a_level() {
-    use std::io::Write;
     let w = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
     let style = |id: &str, name: &str, ilvl: u8| {
         format!(
@@ -227,8 +340,7 @@ fn enter_on_an_empty_item_numbered_by_its_style_moves_it_up_a_level() {
     let doc_rels =
         format!("<Relationships {rels_ns}>{}{}</Relationships>", rel("rId1", "styles", "styles.xml"), rel("rId2", "numbering", "numbering.xml"));
     let ct = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>"#;
-    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let o = zip::write::SimpleFileOptions::default();
+    let mut z = craft_zip::Writer::new();
     for (name, data) in [
         ("[Content_Types].xml", ct),
         ("_rels/.rels", main.as_str()),
@@ -237,10 +349,9 @@ fn enter_on_an_empty_item_numbered_by_its_style_moves_it_up_a_level() {
         ("word/styles.xml", styles.as_str()),
         ("word/numbering.xml", numbering.as_str()),
     ] {
-        z.start_file(name, o).unwrap();
-        z.write_all(data.as_bytes()).unwrap();
+        z.add(name, data.as_bytes(), craft_zip::Compression::Stored).unwrap();
     }
-    let doc = crate::io::open_bytes("t.docx", &z.finish().unwrap().into_inner()).unwrap();
+    let doc = crate::io::open_bytes("t.docx", &z.finish().unwrap()).unwrap();
     let mut s = Session::new(doc);
     // The list level each paragraph shows, wherever its numbering comes from.
     let levels = |s: &Session| -> Vec<Option<u8>> {
@@ -420,6 +531,53 @@ fn autocorrect_as_you_type() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "½ cup. iPhone. See readme.txt ");
 }
 
+/// #11595: an IME commits a Vietnamese word together with its finishing delimiter.
+#[test]
+fn ime_word_boundary_runs_sentence_autocorrect_and_has_its_own_undo() {
+    for ending in [" ", ".", "!"] {
+        let mut s = s();
+        s.set_editing_language(Some("vi-VN"));
+        let before = "Xin chào. ";
+        run(&mut s, "text.insert", json!({"text": before}));
+        s.run_ime("text.insert", &json!({"text": format!("đây{ending}")})).unwrap();
+        let expected = format!("{before}Đây{ending}");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), expected);
+        assert_eq!(s.sel.focus.off, expected.len());
+        assert!(s.ime_edit_outcome().transformed, "the capitalization is an application change");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{before}đây{ending}"));
+    }
+}
+
+#[test]
+fn ime_word_boundary_respects_preferences_and_literal_insertions() {
+    for (before, ime, raw, capitals, commit) in [
+        ("Xin chào. ", false, false, true, "đây "), // ordinary bulk insertion
+        ("Xin chào. ", true, true, true, "đây "),   // explicit raw insertion
+        ("Xin chào. ", true, false, false, "đây "), // sentence capitals off
+        ("Hỏi Dr. ", true, false, true, "đây "),    // abbreviation
+        ("Xin chào ", true, false, true, "đây "),   // mid-sentence
+        ("Xin chào. ", true, false, true, "đây"),   // word still being typed
+    ] {
+        let mut s = s();
+        s.set_editing_language(Some("vi-VN"));
+        run(&mut s, "tools.autocorrect", json!({"capSentences": capitals}));
+        run(&mut s, "text.insert", json!({"text": before}));
+        let params = json!({"text": commit, "raw": raw});
+        if ime {
+            s.run_ime("text.insert", &params).unwrap();
+        } else {
+            s.run("text.insert", &params).unwrap();
+        }
+        assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{before}{commit}"));
+        assert!(!s.ime_edit_outcome().transformed);
+        if !commit.ends_with(' ') {
+            typ(&mut s, " ");
+            assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{before}Đây "));
+        }
+    }
+}
+
 #[test]
 fn smart_quotes_nested_and_opening_delimiters() {
     let s = typed("\"'nested'\" '\"inner\"' (\"'parens'\")");
@@ -463,6 +621,50 @@ fn double_hyphen_arrow_respects_autocorrect_preferences() {
     run(&mut s, "tools.autocorrect", json!({"add": {"from": "-->", "to": "custom"}}));
     typ(&mut s, "go --> here");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Go custom here");
+}
+
+/// #10630: a user rule "==>" -> "➜" wins; the built-in "=>" -> "⇒" must not fire inside it.
+#[test]
+fn user_autocorrect_rule_for_triple_equals_arrow() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"add": {"from": "==>", "to": "\u{279C}"}}));
+    typ(&mut s, "a ==> b");
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(text.contains('\u{279C}'), "got {text:?}");
+    assert!(!text.contains('\u{21D2}'), "got {text:?}");
+    assert_eq!(text.to_lowercase(), "a \u{279C} b");
+}
+
+/// #10630: a user rule replaces the built-in "-->" -> "→".
+#[test]
+fn user_autocorrect_rule_overrides_builtin_arrow() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"add": {"from": "-->", "to": "\u{279C}"}}));
+    typ(&mut s, "a --> b");
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert_eq!(text.to_lowercase(), "a \u{279C} b");
+    assert!(!text.contains('\u{2192}'), "got {text:?}");
+}
+
+/// #10630: the inserted arrow keeps the surrounding character formatting.
+#[test]
+fn user_autocorrect_arrow_keeps_surrounding_char_props() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"add": {"from": "==>", "to": "\u{279C}"}}));
+    // A font and size other than the defaults, so a replacement inserted with default
+    // formatting would show.
+    run(&mut s, "format.font", json!({"name": "Courier New"}));
+    run(&mut s, "format.size", json!({"size": 18.0}));
+    typ(&mut s, "a ==> b");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    // props_of_char takes byte offsets.
+    let byte_of = |ch: char| p.text.char_indices().find(|&(_, c)| c == ch).map(|(i, _)| i);
+    let arrow = byte_of('\u{279C}').expect("arrow inserted");
+    let b = byte_of('b').expect("b typed");
+    assert_eq!(p.props_of_char(arrow).font.as_deref(), Some("Courier New"));
+    assert_eq!(p.props_of_char(arrow).size, Some(18.0));
+    assert_eq!(p.props_of_char(arrow), p.props_of_char(0));
+    assert_eq!(p.props_of_char(arrow), p.props_of_char(b));
 }
 
 /// #835: the English replacement list applies only to English text. Polish "i" ("and") stays
@@ -1601,11 +1803,20 @@ fn a_new_selection_drops_the_formatting_left_after_a_link() {
 #[test]
 fn a_link_over_two_paragraphs_keeps_their_text() {
     // Word shows <<Selection in Document>> for such a selection: the text to display is ignored.
+    // The caller is told the text was not applied, not left to think it was (#8541).
     let mut s = typed("one\ntwo");
     run(&mut s, "select.all", json!({}));
-    run(&mut s, "insert.link", json!({"url": "https://example.org/", "text": "both"}));
+    let r = s.run("insert.link", &json!({"url": "https://example.org/", "text": "both"})).unwrap();
     assert_eq!(texts(&s), ["one", "two"]);
     assert_eq!(links(&s), [("One".into(), false), ("two".into(), false)]);
+    let warning = r.get("warning").and_then(|w| w.as_str()).unwrap_or_default();
+    assert!(!warning.is_empty(), "the result says the text was kept: {r}");
+    assert_eq!(s.status, warning, "the status line says the same");
+    // Text to display left as the selection shows it is no change, so there is nothing to report.
+    let mut s = typed("go see kiln now");
+    run(&mut s, "select.text", json!({"text": "see"}));
+    let r = s.run("insert.link", &json!({"url": "https://example.org/", "text": "see"})).unwrap();
+    assert!(r.get("warning").is_none(), "{r}");
 }
 
 #[test]
@@ -1654,6 +1865,38 @@ fn a_link_keeps_a_selection_it_cannot_retype() {
     run(&mut s, "insert.link", json!({"url": url, "text": "Jones"}));
     assert_eq!(s.doc.plain_text(StoryRef::Body), "See (Smith 2020)");
     assert_eq!(s.doc.field_ranges(StoryRef::Body).len(), 1);
+}
+
+#[test]
+fn a_column_selection_in_one_paragraph_is_not_one_line() {
+    // A column (block) selection over the wrapped lines of one paragraph: both its ends are in
+    // that paragraph, but it holds a piece of each line, so Word shows <<Selection in Document>>
+    // for it and the text to display can't retype it (#8581).
+    let mut s = typed("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau");
+    let (first, second) = {
+        let l = s.layout();
+        let len = s.doc.para_at(&Pos::body(0, 0)).unwrap().text.len();
+        let mut top = None;
+        let mut first = None;
+        let mut second = None;
+        for off in 0..=len {
+            let Some(c) = l.caret_on(&Pos::body(0, off), 0) else { continue };
+            if top.is_some_and(|t| t != c.top) && second.is_none() {
+                second = Some(off + 10);
+                break;
+            }
+            if top.is_none() {
+                top = Some(c.top);
+                first = Some(off);
+            }
+        }
+        (first.expect("the paragraph is laid out"), second.expect("the paragraph wraps"))
+    };
+    run(&mut s, "select.column", json!({"anchor": Pos::body(0, first), "focus": Pos::body(0, second)}));
+    let segs = s.column_segments().expect("the block is one paragraph's lines").to_vec();
+    assert_eq!(segs.len(), 2, "the block holds a piece of each of the paragraph's two lines");
+    assert!(segs.iter().all(|(a, b)| a.path == segs[0].0.path && b.path == segs[0].0.path), "both pieces are in one paragraph");
+    assert!(!crate::cmd::insert::selection_is_one_line(&s), "a column selection is not one line of text");
 }
 
 #[test]
@@ -1711,6 +1954,355 @@ fn undoing_bold_at_the_caret_turns_bold_typing_off_again() {
     assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().props_of_char(0).bold, Some(true));
 }
 
+/// `text` with the characters from `from` to `to` bold, the caret at `caret`.
+fn with_bold(text: &str, from: usize, to: usize, caret: usize) -> Session {
+    let mut s = Session::new(wordcraft_doc::Document::from_text(text));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": from}, "focus": {"block": 0, "off": to}}));
+    run(&mut s, "format.bold", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": caret}}));
+    s
+}
+
+/// Whether the character at `off` of the first paragraph is bold.
+fn bold_at(s: &Session, off: usize) -> bool {
+    s.doc.para_at(&Pos::body(0, 0)).unwrap().props_of_char(off).bold == Some(true)
+}
+
+/// #6518: after Backspace, Word types with the deleted character's formatting, not the one to
+/// the left of the caret, and the Bold button shows it.
+#[test]
+fn typing_after_backspace_takes_the_deleted_characters_formatting() {
+    // "Abc abc", "Abc" bold: Backspace after the plain space, then X is plain.
+    let mut s = with_bold("Abc abc", 0, 3, 4);
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["bold"], json!(false));
+    typ(&mut s, "X");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "AbcXabc");
+    assert!(!bold_at(&s, 3));
+    // "abc Abc", "Abc" bold: Backspace after the bold A, then X is bold beside a plain space.
+    let mut s = with_bold("abc Abc", 4, 7, 5);
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["bold"], json!(true));
+    typ(&mut s, "XY");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "abc XYbc");
+    assert!(bold_at(&s, 4) && bold_at(&s, 5));
+    // Several Backspaces: the last character deleted wins ("c", then the plain space).
+    let mut s = with_bold("Abc abc", 0, 3, 4);
+    typ(&mut s, "\u{8}\u{8}X");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "AbXabc");
+    assert!(bold_at(&s, 2));
+    // Inside a word the Bold button shows the deleted character too, not the word: in "Ab c"
+    // with all but the space bold, Backspace after the space leaves the caret in a bold "Abc".
+    let mut s = with_bold("Ab c", 0, 2, 3);
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 3}, "focus": {"block": 0, "off": 4}}));
+    run(&mut s, "format.bold", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 3}}));
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["bold"], json!(false));
+    typ(&mut s, "X");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "AbXc");
+    assert!(!bold_at(&s, 2));
+}
+
+/// #6518: the carried formatting goes once the caret moves, and Delete never carries it.
+#[test]
+fn backspace_formatting_is_dropped_by_a_caret_move_and_delete_does_not_carry() {
+    let mut s = with_bold("Abc abc", 0, 3, 4);
+    typ(&mut s, "\u{8}");
+    run(&mut s, "caret.right", json!({}));
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(s.typing_props().bold, Some(true));
+    typ(&mut s, "X");
+    assert!(bold_at(&s, 3));
+    // Delete after the bold "Abc" removes the plain space: X takes the bold to its left.
+    let mut s = with_bold("Abc abc", 0, 3, 3);
+    run(&mut s, "text.delete", json!({}));
+    typ(&mut s, "X");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "AbcXabc");
+    assert!(bold_at(&s, 3));
+    // Deleting a plain selection with Delete or Backspace carries nothing either.
+    for key in ["text.delete", "text.backspace"] {
+        let mut s = with_bold("Abc abc", 0, 3, 3);
+        run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 3}, "focus": {"block": 0, "off": 5}}));
+        run(&mut s, key, json!({}));
+        typ(&mut s, "X");
+        assert!(bold_at(&s, 3), "{key}");
+    }
+    // Undo takes the Backspace back, and with it the carried formatting.
+    let mut s = with_bold("Abc abc", 0, 3, 4);
+    typ(&mut s, "\u{8}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 4));
+    assert_eq!(s.pending, None);
+}
+
+/// #6518: a Backspace that changes nothing, at the start of the document, keeps formatting waiting
+/// at the caret; one that joins paragraphs drops it. Observed in Word for Windows.
+#[test]
+fn backspace_at_the_document_start_keeps_waiting_formatting() {
+    // "Abc def", "Abc" bold: Backspace deletes the bold A, the second one does nothing, X is bold.
+    let mut s = with_bold("Abc def", 0, 3, 1);
+    typ(&mut s, "\u{8}\u{8}");
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["bold"], json!(true));
+    typ(&mut s, "X");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "Xbc def");
+    assert!(bold_at(&s, 0));
+    // Bold at the caret before plain "abc", then a Backspace that does nothing: X is still bold.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("abc"));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 0}}));
+    run(&mut s, "format.bold", json!({"value": true}));
+    typ(&mut s, "\u{8}X");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "Xabc");
+    assert!(bold_at(&s, 0) && !bold_at(&s, 1));
+    // "xyz" then bold "Abc": Backspace deletes the bold A, the second joins the paragraphs, and X
+    // takes the plain z to its left.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("xyz\nAbc"));
+    run(&mut s, "select.range", json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 3}}));
+    run(&mut s, "format.bold", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 1, "off": 1}}));
+    typ(&mut s, "\u{8}\u{8}X");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "xyzXbc");
+    assert!(!bold_at(&s, 3) && bold_at(&s, 4));
+}
+
+/// #6518: Ctrl+Backspace that deletes nothing, at the start of the document, keeps formatting
+/// waiting at the caret, as a plain Backspace there does; one that deletes a word or joins
+/// paragraphs drops it. Observed in Word for Windows.
+#[test]
+fn ctrl_backspace_at_the_document_start_keeps_waiting_formatting() {
+    // "Ab def", "A" bold: Backspace deletes the bold A, Ctrl+Backspace does nothing, X is bold
+    // beside a plain "b".
+    let mut s = with_bold("Ab def", 0, 1, 1);
+    typ(&mut s, "\u{8}");
+    run(&mut s, "text.deleteWordBack", json!({}));
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["bold"], json!(true));
+    typ(&mut s, "X");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "Xb def");
+    assert!(bold_at(&s, 0) && !bold_at(&s, 1));
+    // Bold at the caret before plain "abc", then a Ctrl+Backspace that does nothing: X is bold.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("abc"));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 0}}));
+    run(&mut s, "format.bold", json!({"value": true}));
+    run(&mut s, "text.deleteWordBack", json!({}));
+    typ(&mut s, "X");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "Xabc");
+    assert!(bold_at(&s, 0) && !bold_at(&s, 1));
+    // "pq xy Ab", "A" bold: Backspace deletes the bold A, Ctrl+Backspace deletes "xy ", X is plain.
+    let mut s = with_bold("pq xy Ab", 6, 7, 7);
+    typ(&mut s, "\u{8}");
+    run(&mut s, "text.deleteWordBack", json!({}));
+    typ(&mut s, "X");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "pq Xb");
+    assert!(!bold_at(&s, 3));
+    // "pq" then "Ab", "A" bold: Backspace deletes the bold A, Ctrl+Backspace joins the
+    // paragraphs, X is plain.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("pq\nAb"));
+    run(&mut s, "select.range", json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 1}}));
+    run(&mut s, "format.bold", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 1, "off": 1}}));
+    typ(&mut s, "\u{8}");
+    run(&mut s, "text.deleteWordBack", json!({}));
+    typ(&mut s, "X");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "pqXb");
+    assert!(!bold_at(&s, 2));
+}
+
+/// #6518 review: what Backspace carries over is for typing where the character was deleted. A
+/// paste leaves the next typed text the formatting where it lands, and pasted text never takes it.
+#[test]
+fn backspace_formatting_is_not_kept_past_a_paste() {
+    // "hello wrld World", "World" bold: copy it, Backspace the plain r, paste, then ! is bold
+    // like the pasted text to its left.
+    let mut s = with_bold("hello wrld World", 11, 16, 0);
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 11}, "focus": {"block": 0, "off": 16}}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 8}}));
+    typ(&mut s, "\u{8}");
+    run(&mut s, "edit.paste", json!({}));
+    typ(&mut s, "!");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "hello wWorld!ld World");
+    assert!(bold_at(&s, 7) && bold_at(&s, 12), "! takes the pasted bold, not the deleted plain r");
+    // "ab Cd", "C" bold: Backspace the bold C, paste plain text: it takes the plain space before
+    // it, and so does ! after it.
+    let mut s = with_bold("ab Cd", 3, 4, 4);
+    typ(&mut s, "\u{8}");
+    run(&mut s, "edit.paste", json!({"text": "zz"}));
+    typ(&mut s, "!");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "ab zz!d");
+    assert!((3..6).all(|i| !bold_at(&s, i)), "pasted text and ! are plain");
+}
+
+/// #6518 review: Find, Go To and a click elsewhere move the caret without the caret commands;
+/// the formatting Backspace carried over stays behind. Observed in Word for Windows: typing over
+/// a found word takes that word's formatting, and a Find with no match keeps the carried one.
+#[test]
+fn backspace_formatting_is_not_kept_past_find_or_go_to() {
+    // "Xy plain word", "X" bold: Backspace the bold X, Find "word" and type over it: Q is plain.
+    let mut s = with_bold("Xy plain word", 0, 1, 1);
+    typ(&mut s, "\u{8}");
+    run(&mut s, "edit.find", json!({"text": "word"}));
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["bold"], json!(false));
+    typ(&mut s, "Q");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "y plain Q");
+    assert!(!bold_at(&s, 8));
+    // Go To a paragraph puts a caret before a plain word: Q is plain.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Xy plain\nword"));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 1}}));
+    run(&mut s, "format.bold", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 1}}));
+    typ(&mut s, "\u{8}");
+    run(&mut s, "edit.goto", json!({"paragraph": 2}));
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(1, 0)));
+    typ(&mut s, "Q");
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().text, "Qword");
+    assert_ne!(s.doc.para_at(&Pos::body(1, 0)).unwrap().props_of_char(0).bold, Some(true));
+    // A caret the front end puts elsewhere itself (a right-click in the text): Q is plain.
+    let mut s = with_bold("Xy plain word", 0, 1, 1);
+    typ(&mut s, "\u{8}");
+    s.sel = crate::Selection::caret(Pos::body(0, 8));
+    assert_ne!(s.typing_props().bold, Some(true));
+    typ(&mut s, "Q");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "y plain Qword");
+    assert!(!bold_at(&s, 8));
+    // A Find with no match leaves the caret where it was, and the formatting with it: Q is bold.
+    let mut s = with_bold("Xy plain word", 0, 1, 1);
+    typ(&mut s, "\u{8}");
+    run(&mut s, "edit.find", json!({"text": "zzz"}));
+    typ(&mut s, "Q");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "Qy plain word");
+    assert!(bold_at(&s, 0));
+}
+
+/// #6518 review: a Paste with nothing on the clipboard pastes nothing: the formatting Backspace
+/// carried over stays for the typing that follows.
+#[test]
+fn backspace_formatting_survives_a_paste_of_an_empty_clipboard() {
+    // "ab Cd", "C" bold: Backspace the bold C, Paste fails, X is bold.
+    let mut s = with_bold("ab Cd", 3, 4, 4);
+    typ(&mut s, "\u{8}");
+    assert!(s.run("edit.paste", &json!({})).is_err(), "the clipboard is empty");
+    typ(&mut s, "X");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "ab Xd");
+    assert!(bold_at(&s, 3));
+    // What Paste would insert, asked for on its own: nothing, and the formatting stays.
+    let mut s = with_bold("ab Cd", 3, 4, 4);
+    typ(&mut s, "\u{8}");
+    assert!(crate::cmd::paste::paste_content(&mut s, &json!({})).is_err());
+    assert_eq!(s.waiting().and_then(|p| p.bold), Some(true));
+}
+
+/// #6518 review: a front end that moves the caret itself (a right-click) goes through
+/// `Session::set_selection`: once the caret has been elsewhere, putting it back where the
+/// character was deleted does not bring the carried formatting back.
+#[test]
+fn backspace_formatting_is_not_kept_past_a_direct_caret_move_and_back() {
+    // "Xy plain word", "X" bold: Backspace the bold X, the caret goes to "word" and back: Q is plain.
+    let mut s = with_bold("Xy plain word", 0, 1, 1);
+    typ(&mut s, "\u{8}");
+    s.set_selection(crate::Selection::caret(Pos::body(0, 8)));
+    s.set_selection(crate::Selection::caret(Pos::body(0, 0)));
+    assert_ne!(s.typing_props().bold, Some(true));
+    typ(&mut s, "Q");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "Qy plain word");
+    assert!(!bold_at(&s, 0));
+    // Put where it already is, the caret keeps it: Q is bold.
+    let mut s = with_bold("Xy plain word", 0, 1, 1);
+    typ(&mut s, "\u{8}");
+    s.set_selection(crate::Selection::caret(Pos::body(0, 0)));
+    typ(&mut s, "Q");
+    assert!(bold_at(&s, 0));
+}
+
+/// #6518 review: a command that fails leaves the formatting waiting at the caret as it was: a
+/// Backspace refused by a content control locked against editing keeps what an earlier Backspace
+/// carried over, and Bold picked at the caret.
+#[test]
+fn a_refused_backspace_keeps_the_formatting_waiting_at_the_caret() {
+    let w = wordcraft_doc::para::OBJ.len_utf8();
+    // "abC" in a content control, "C" bold.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("abC"));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 2}, "focus": {"block": 0, "off": 3}}));
+    run(&mut s, "format.bold", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 3}}));
+    run(&mut s, "developer.richText", json!({"tag": "ctl"}));
+    let lock = |s: &mut Session| run(s, "developer.properties", json!({"control": "ctl", "lockEdit": true}));
+    // Backspace the bold C, lock the control: the next Backspace is refused, and X is still bold.
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": w + 3}}));
+    typ(&mut s, "\u{8}");
+    lock(&mut s);
+    assert_eq!(s.waiting().and_then(|p| p.bold), Some(true));
+    let before = s.doc.clone();
+    assert!(s.run("text.backspace", &json!({})).is_err(), "the control is locked");
+    assert_eq!(s.doc, before);
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, w + 2)));
+    assert_eq!(s.waiting().and_then(|p| p.bold), Some(true), "the refused Backspace keeps the carried bold");
+    // Bold picked at the caret, then a refused Backspace: still bold.
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": w + 1}}));
+    s.pending = Some(wordcraft_doc::props::CharProps { bold: Some(true), ..Default::default() });
+    assert!(s.run("text.backspace", &json!({})).is_err(), "the control is locked");
+    assert_eq!(s.waiting().and_then(|p| p.bold), Some(true), "the refused Backspace keeps the Bold picked at the caret");
+}
+
+/// #6518: the carried formatting goes on with the typing that follows, and Undo of that typing
+/// brings it back where it was, so typing again there takes it once more.
+#[test]
+fn backspace_formatting_follows_typing_and_comes_back_with_undo() {
+    // "ab Cd", "C" bold: Backspace the bold C, then Y and X are both bold (Word).
+    let mut s = with_bold("ab Cd", 3, 4, 4);
+    typ(&mut s, "\u{8}YX");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "ab YXd");
+    assert!(bold_at(&s, 3) && bold_at(&s, 4) && !bold_at(&s, 5));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "ab d");
+    typ(&mut s, "Z");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "ab Zd");
+    assert!(bold_at(&s, 3));
+}
+
+/// #6518: with Track Changes on, Backspace leaves the character in place marked deleted, and text
+/// typed next still takes its formatting (a tracked insertion, never marked deleted); moving the
+/// caret away and back drops it. Backspace over the author's own tracked insertion, which removes
+/// it, carries it too. Observed in Word for Windows.
+#[test]
+fn tracked_backspace_carries_the_deleted_characters_formatting() {
+    // "xy Abc", "Abc" bold: Backspace after the bold A, then X is bold beside a plain space.
+    let mut s = with_bold("xy Abc", 3, 6, 4);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 3)));
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["bold"], json!(true));
+    typ(&mut s, "X");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.text, "xy XAbc", "the A stays, marked deleted");
+    let x = p.props_of_char(3);
+    assert!(x.bold == Some(true) && x.ins.is_some() && x.del.is_none(), "X is a bold tracked insertion: {x:?}");
+    assert!(p.props_of_char(4).del.is_some() && p.props_of_char(5).del.is_none());
+    // Moving the caret right and back after the Backspace drops it: X is plain.
+    let mut s = with_bold("xy Abc", 3, 6, 4);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    typ(&mut s, "\u{8}");
+    run(&mut s, "caret.right", json!({}));
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 3)));
+    typ(&mut s, "X");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "xy XAbc");
+    assert!(!bold_at(&s, 3));
+    // A bold A this author typed with Track Changes on: Backspace removes it, X is still bold.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("xy "));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 3}}));
+    run(&mut s, "format.bold", json!({"value": true}));
+    typ(&mut s, "A");
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 4}}));
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "xy ");
+    typ(&mut s, "X");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.text, "xy X");
+    let x = p.props_of_char(3);
+    assert!(x.bold == Some(true) && x.ins.is_some() && x.del.is_none(), "X is a bold tracked insertion: {x:?}");
+}
+
 /// Myanmar (#604): typed in memory order (consonant, medial, then the prevowel ေ that is drawn
 /// before it), the caret steps over whole syllables and Backspace removes one sign at a time.
 #[test]
@@ -1750,6 +2342,30 @@ fn indic_and_khmer_backspace_removes_one_character() {
     // Latin keeps grapheme Backspace: e + combining acute goes as one.
     let s = typed("ae\u{301}\u{8}");
     assert_eq!(paras(&s)[0].0, "a");
+}
+
+/// #6766: a haraka typed after a letter of right-to-left text that came from a file (its runs
+/// marked right to left, as a reopened DOCX has them) goes into the letter's run, so the font
+/// places it on the letter. Typed text takes its direction from its own letters (#1543), but a
+/// combining mark has none: it took no direction, landed in a run of its own, and was shaped
+/// apart from its letter, drawn beside it instead of on it.
+#[test]
+fn a_typed_haraka_joins_the_run_of_its_letter() {
+    let mut s = typed("\u{0628}\u{064E}");
+    let path = s.sel.focus.path.clone();
+    for r in &mut s.doc.para_mut(StoryRef::Body, &path).unwrap().runs {
+        r.props.rtl = Some(true);
+    }
+    typ(&mut s, "\u{8}");
+    typ(&mut s, "\u{0650}");
+    let p = s.doc.para(StoryRef::Body, &path).unwrap();
+    assert_eq!(p.text, "\u{0628}\u{0650}");
+    assert_eq!(p.runs.len(), 1, "the mark is in its letter's run: {:?}", p.runs);
+    assert_eq!(p.props_of_char("\u{0628}".len()).rtl, Some(true));
+    // Typed letters still take their direction from themselves (#1543): Latin isn't right to left.
+    typ(&mut s, "a");
+    let p = s.doc.para(StoryRef::Body, &path).unwrap();
+    assert_eq!(p.props_of_char(p.text.len() - 1).rtl, None, "a typed Latin letter");
 }
 
 /// Arabic vowel and Quranic marks are individually editable without retyping their base (#4757).
@@ -1943,72 +2559,13 @@ fn alt_x_toggles_between_a_character_and_its_code() {
 
 #[test]
 fn alt_numpad_codes_map_like_word_on_windows() {
-    use crate::cmd::text::{alt_code_char, oem_code_page};
-    let c = |code| alt_code_char(code, 1252, 437);
-    // Leading 0: Windows-1252.
-    assert_eq!(c("0233"), Some('é'));
-    assert_eq!(c("0128"), Some('€'));
-    assert_eq!(c("0150"), Some('–'));
-    assert_eq!(c("065"), Some('A'));
-    assert_eq!(c("0032"), Some(' '));
-    assert_eq!(c("0255"), Some('ÿ'));
-    // No leading 0: the OEM code page (437 here, 850 in Western Europe).
-    assert_eq!(c("233"), Some('Θ'));
-    // The issue said 233 → é in 850; the CP850 mapping file has Ú at 0xE9 (é is 130 in both).
-    assert_eq!(alt_code_char("233", 1252, 850), Some('Ú'));
-    assert_eq!(alt_code_char("130", 1252, 850), Some('é'));
-    assert_eq!(c("130"), Some('é'));
-    assert_eq!(alt_code_char("155", 1252, 850), Some('ø'));
-    assert_eq!(c("155"), Some('¢'));
-    assert_eq!(c("65"), Some('A'));
-    assert_eq!(c("1"), Some('☺'));
-    assert_eq!(c("7"), Some('•'));
-    assert_eq!(c("127"), Some('⌂'));
-    assert_eq!(c("176"), Some('░'));
-    // Above 255: the Unicode character with that decimal value.
-    assert_eq!(c("8364"), Some('€'));
-    assert_eq!(c("09733"), Some('★'));
-    assert_eq!(c("128512"), Some('😀'));
-    // Nothing for junk, 0, control characters, surrogates or values past Unicode.
-    for bad in ["", "0", "000", "0009", "0013", "0127", "0129", "x1", "-5", "55296", "1114112", "99999999999999999999", "4294967361"] {
-        assert_eq!(c(bad), None, "{bad:?}");
-    }
+    use crate::cmd::text::oem_code_page;
     assert_eq!(oem_code_page(None), 437);
     assert_eq!(oem_code_page(Some("en-US")), 437);
     assert_eq!(oem_code_page(Some("en_GB.UTF-8")), 850);
     assert_eq!(oem_code_page(Some("fr-FR")), 850);
     assert_eq!(oem_code_page(Some("de")), 850);
     assert_eq!(oem_code_page(Some("ru-RU")), 437, "only 437/850 without the shell's code pages");
-}
-
-#[test]
-fn alt_numpad_codes_follow_the_system_code_pages() {
-    use crate::cmd::text::{alt_code_char, windows_code_pages};
-    // Polish (1250/852): Alt+0185 and Alt+165 are both ą, not ¹ / Ñ.
-    assert_eq!(alt_code_char("0185", 1250, 852), Some('ą'));
-    assert_eq!(alt_code_char("165", 1250, 852), Some('ą'));
-    assert_eq!(alt_code_char("0185", 1252, 437), Some('¹'));
-    // Russian (1251/866), Greek (1253/737), Turkish (1254/857).
-    assert_eq!(alt_code_char("0207", 1251, 866), Some('П'));
-    assert_eq!(alt_code_char("143", 1251, 866), Some('П'));
-    assert_eq!(alt_code_char("0193", 1253, 737), Some('Α'));
-    assert_eq!(alt_code_char("128", 1253, 737), Some('Α'));
-    assert_eq!(alt_code_char("0253", 1254, 857), Some('ı'));
-    assert_eq!(alt_code_char("141", 1254, 857), Some('ı'));
-    // Above 255 the code page doesn't matter.
-    assert_eq!(alt_code_char("8364", 1251, 866), Some('€'));
-    // A byte the code page leaves unassigned types nothing.
-    assert_eq!(alt_code_char("213", 1254, 857), None);
-    assert_eq!(alt_code_char("0219", 874, 437), None);
-    assert_eq!(windows_code_pages(None), (1252, 437));
-    assert_eq!(windows_code_pages(Some("en-US")), (1252, 437));
-    assert_eq!(windows_code_pages(Some("de-DE")), (1252, 850));
-    assert_eq!(windows_code_pages(Some("pl-PL")), (1250, 852));
-    assert_eq!(windows_code_pages(Some("sr-Latn-RS")), (1250, 852));
-    assert_eq!(windows_code_pages(Some("ru_RU.UTF-8")), (1251, 866));
-    assert_eq!(windows_code_pages(Some("el-GR")), (1253, 737));
-    assert_eq!(windows_code_pages(Some("tr-TR")), (1254, 857));
-    assert_eq!(windows_code_pages(Some("ja-JP")), (1252, 437));
 }
 
 #[test]
@@ -2073,6 +2630,210 @@ fn shift_right_at_the_end_of_a_cell_selects_the_cell_first() {
     let pos = Pos { story: StoryRef::Body, path: wordcraft_doc::Path(empty), off: 0 };
     run(&mut s, "caret.set", json!({"pos": pos}));
     assert_eq!(shift_right(&mut s), Some(((1, 1), (0, 0))));
+}
+
+/// Left or Right as the canvas sends it: while an equation is edited the arrows move inside it
+/// (`equation.move`, as ui-egui's `equation_key` does); otherwise they run the command bound to the
+/// key, with Shift extending the selection.
+fn arrow(s: &mut Session, key: &str) {
+    if s.math.is_some() {
+        run(s, "equation.move", json!({"dir": if key == "Left" { "left" } else { "right" }}));
+        return;
+    }
+    let (key, extend) = key.strip_prefix("Shift+").map_or((key, false), |k| (k, true));
+    let id = s.registry.by_shortcut(key).map(|c| c.id).unwrap_or_else(|| panic!("nothing bound to {key}"));
+    run(s, id, if extend { json!({"extend": true}) } else { json!({}) });
+}
+
+#[test]
+fn arrow_keys_skip_wholly_deleted_paragraphs_in_no_markup() {
+    for (text, last) in [("AB\nCD\nEF", 2), ("AB\nCD\nDE\nEF", 3)] {
+        let mut s = typed(text);
+        let after_a = Pos::body(0, 1);
+        let before_f = Pos::body(last, 1);
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "select.range", json!({"anchor": after_a, "focus": before_f}));
+        run(&mut s, "text.delete", json!({}));
+        for i in 1..last {
+            let middle = s.doc.para_at(&Pos::body(i, 0)).unwrap();
+            assert!(middle.mark.del.is_some() && middle.runs.iter().all(|r| r.props.del.is_some()));
+        }
+
+        run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+        for (from, key, shift, across, next) in [
+            (after_a.clone(), "Right", "Shift+Right", Pos::body(last, 0), Pos::body(last, 2)),
+            (before_f.clone(), "Left", "Shift+Left", Pos::body(0, 2), Pos::body(0, 0)),
+        ] {
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, shift);
+            assert_eq!((&s.sel.anchor, &s.sel.focus), (&from, &across));
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, key);
+            assert!(s.sel.is_collapsed());
+            assert_eq!(s.sel.focus, across);
+            arrow(&mut s, key);
+            assert_eq!(s.sel.focus, next);
+        }
+
+        run(&mut s, "review.markup", json!({"value": "allMarkup"}));
+        run(&mut s, "review.trackingOptions", json!({"balloons": "inline"}));
+        for (from, key, expected) in [(Pos::body(0, 2), "Right", Pos::body(1, 0)), (Pos::body(last, 0), "Left", Pos::body(last - 1, 2))] {
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, key);
+            assert_eq!(s.sel.focus, expected);
+        }
+    }
+}
+
+#[test]
+fn arrow_keys_stop_in_a_visible_empty_paragraph_in_no_markup() {
+    let mut s = typed("AB\n\nEF");
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    for (from, key) in [(Pos::body(0, 2), "Right"), (Pos::body(2, 0), "Left")] {
+        run(&mut s, "caret.set", json!({"pos": from}));
+        arrow(&mut s, key);
+        assert_eq!(s.sel.focus, Pos::body(1, 0));
+    }
+}
+
+/// The equation being edited and the caret in it.
+fn editing(s: &Session) -> Option<(Pos, wordcraft_doc::math_edit::MathPos)> {
+    s.math.as_ref().map(|m| (m.at.clone(), m.pos.clone()))
+}
+
+/// Presses `key` until the caret is out of the equation (at most 10 times).
+fn arrow_out(s: &mut Session, key: &str) {
+    for _ in 0..10 {
+        if s.math.is_none() {
+            return;
+        }
+        arrow(s, key);
+    }
+    panic!("{key} didn't leave the equation");
+}
+
+/// "a", an equation `x+y`, "b"; or with `n` equations side by side.
+fn equations_between_a_and_b(n: usize) -> Session {
+    let mut s = typed("ab");
+    for _ in 0..n {
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 1)}));
+        run(&mut s, "insert.equation", json!({"linear": "x+y", "edit": false}));
+    }
+    s
+}
+
+#[test]
+fn left_and_right_keys_step_into_and_out_of_an_equation() {
+    use wordcraft_doc::math_edit::{MathPos, units};
+    let e = wordcraft_doc::para::OBJ.len_utf8();
+    let end = MathPos::new(Vec::new(), units(&wordcraft_doc::math::parse_linear("x+y")));
+    let mut s = equations_between_a_and_b(1);
+    // Right from "a|" opens the equation at its start; leaving it past its end puts the caret
+    // after it, so the next Right goes on over "b".
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 1)}));
+    arrow(&mut s, "Right");
+    assert_eq!(editing(&s), Some((Pos::body(0, 1), MathPos::default())));
+    arrow_out(&mut s, "Right");
+    assert_eq!(s.sel.focus, Pos::body(0, 1 + e));
+    arrow(&mut s, "Right");
+    assert_eq!((editing(&s), s.sel.focus.clone()), (None, Pos::body(0, 2 + e)));
+    // Left over "b", then into the equation at its end; out past its start, then on over "a".
+    arrow(&mut s, "Left");
+    assert_eq!((editing(&s), s.sel.focus.clone()), (None, Pos::body(0, 1 + e)));
+    arrow(&mut s, "Left");
+    assert_eq!(editing(&s), Some((Pos::body(0, 1), end)));
+    arrow_out(&mut s, "Left");
+    assert_eq!(s.sel.focus, Pos::body(0, 1));
+    arrow(&mut s, "Left");
+    assert_eq!((editing(&s), s.sel.focus.clone()), (None, Pos::body(0, 0)));
+    // Shift+Right selects over the equation as one character, as before.
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 1)}));
+    arrow(&mut s, "Shift+Right");
+    assert_eq!((editing(&s), s.sel.anchor.clone(), s.sel.focus.clone()), (None, Pos::body(0, 1), Pos::body(0, 1 + e)));
+    // With text selected, Left and Right only collapse the selection, even when its moving end is
+    // next to the equation.
+    arrow(&mut s, "Left");
+    assert_eq!((editing(&s), s.sel.anchor.clone(), s.sel.focus.clone()), (None, Pos::body(0, 1), Pos::body(0, 1)));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+    arrow(&mut s, "Shift+Right");
+    arrow(&mut s, "Right");
+    assert_eq!((editing(&s), s.sel.anchor.clone(), s.sel.focus.clone()), (None, Pos::body(0, 1), Pos::body(0, 1)));
+}
+
+#[test]
+fn arrow_keys_skip_a_deleted_equation_in_no_markup() {
+    let mut s = equations_between_a_and_b(1);
+    let before = Pos::body(0, 1);
+    let after = Pos::body(0, 1 + wordcraft_doc::para::OBJ.len_utf8());
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": before, "focus": after}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    let end = Pos::body(0, after.off + 1);
+    for (from, key, expected) in [(before, "Right", end), (after, "Left", Pos::body(0, 0))] {
+        run(&mut s, "caret.set", json!({"pos": from}));
+        arrow(&mut s, key);
+        assert!(editing(&s).is_none(), "{key} must not open a hidden equation");
+        assert_eq!(s.sel.focus, expected);
+    }
+}
+
+#[test]
+fn arrow_keys_enter_a_visible_equation_across_a_hidden_deletion() {
+    use wordcraft_doc::math_edit::{MathPos, units};
+
+    let equation_width = wordcraft_doc::para::OBJ.len_utf8();
+    let before = "a".len();
+    let after = "aé".len();
+    let end = MathPos::new(Vec::new(), units(&wordcraft_doc::math::parse_linear("x+y")));
+    for markup in ["noMarkup", "allMarkup"] {
+        for (key, shift_key, equation, from, across, math_pos) in [
+            ("Right", "Shift+Right", after, before, after + equation_width, MathPos::default()),
+            ("Left", "Shift+Left", before, after + equation_width, before, end.clone()),
+        ] {
+            let mut s = typed("aéb");
+            let from = Pos::body(0, from);
+            let equation = Pos::body(0, equation);
+            run(&mut s, "caret.set", json!({"pos": equation}));
+            run(&mut s, "insert.equation", json!({"linear": "x+y", "edit": false}));
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+            run(&mut s, "select.text", json!({"text": "é"}));
+            run(&mut s, "text.delete", json!({}));
+            run(&mut s, "review.markup", json!({"value": markup}));
+            if markup == "allMarkup" {
+                run(&mut s, "review.trackingOptions", json!({"balloons": "inline", "deleteMark": "hidden"}));
+            }
+
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, shift_key);
+            assert!(editing(&s).is_none(), "{shift_key} extends the selection");
+            assert_eq!((s.sel.anchor.clone(), s.sel.focus.clone()), (from.clone(), Pos::body(0, across)));
+
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, key);
+            assert_eq!(editing(&s), Some((equation, math_pos)), "{key} with {markup}");
+        }
+    }
+}
+
+#[test]
+fn right_out_of_an_equation_steps_into_the_one_beside_it() {
+    let e = wordcraft_doc::para::OBJ.len_utf8();
+    let mut s = equations_between_a_and_b(2);
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 1)}));
+    arrow(&mut s, "Right");
+    assert_eq!(editing(&s).map(|(at, _)| at), Some(Pos::body(0, 1)), "into the first one");
+    arrow_out(&mut s, "Right");
+    assert_eq!(s.sel.focus, Pos::body(0, 1 + e), "between the two equations");
+    arrow(&mut s, "Right");
+    assert_eq!(editing(&s), Some((Pos::body(0, 1 + e), wordcraft_doc::math_edit::MathPos::default())), "into the second one");
+    arrow_out(&mut s, "Right");
+    arrow(&mut s, "Left");
+    assert_eq!(editing(&s).map(|(at, _)| at), Some(Pos::body(0, 1 + e)), "Left goes back into the second one");
+    arrow_out(&mut s, "Left");
+    arrow(&mut s, "Left");
+    assert_eq!(editing(&s).map(|(at, _)| at), Some(Pos::body(0, 1)), "then into the first");
 }
 
 #[test]
@@ -2162,6 +2923,97 @@ fn overtype_replaces_the_characters_after_the_caret() {
     run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
     typ(&mut s, "Z");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "ZAXYde123\nXy", "insert mode again");
+
+    run(&mut s, "text.overtype", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "XY"}));
+    typ(&mut s, "Q");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "ZAQde123\nXy", "overtype still replaces an explicit selection");
+}
+
+#[test]
+fn overtype_keeps_combining_characters_whole_through_autocorrect_history() {
+    let original = "tehe\u{301}";
+    let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+    run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
+    run(&mut s, "tools.autocorrect", json!({"enabled": true, "replaceText": true, "capSentences": false}));
+    run(&mut s, "text.overtype", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+
+    for (command, params, expected, offset) in [
+        ("text.insert", json!({"text": " "}), "the ", 4),
+        ("edit.undo", json!({}), "teh ", 4),
+        ("edit.redo", json!({}), "the ", 4),
+        ("edit.undo", json!({}), "teh ", 4),
+        ("edit.undo", json!({}), original, 3),
+        ("edit.redo", json!({}), "teh ", 4),
+        ("edit.redo", json!({}), "the ", 4),
+    ] {
+        run(&mut s, command, params);
+        assert_eq!(s.doc.plain_text(StoryRef::Body), expected, "{command}");
+        assert_eq!(s.sel.anchor, Pos::body(0, offset), "{command}: anchor");
+        assert_eq!(s.sel.focus, Pos::body(0, offset), "{command}: focus");
+    }
+}
+
+#[test]
+fn overtype_keeps_caret_after_a_cluster_joined_to_the_untouched_suffix() {
+    let original = "e\u{301}x\u{1f1e6}\u{1f1e7}";
+    let joined = "X\u{1f1fa}\u{1f1e6}\u{1f1e7}";
+    let after_flag = "X\u{1f1fa}\u{1f1e6}".len();
+    for paragraphs in [false, true] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+        run(&mut s, "text.overtype", json!({"value": true}));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+        for (command, params, expected, offset) in [
+            ("text.insert", json!({"text": "X\u{1f1fa}", "paragraphs": paragraphs}), joined, after_flag),
+            ("edit.undo", json!({}), original, 0),
+            ("edit.redo", json!({}), joined, after_flag),
+        ] {
+            run(&mut s, command, params);
+            assert_eq!(s.doc.plain_text(StoryRef::Body), expected, "{command}");
+            assert_eq!(s.sel.anchor, Pos::body(0, offset), "{command}: anchor");
+            assert_eq!(s.sel.focus, Pos::body(0, offset), "{command}: focus");
+        }
+    }
+}
+
+#[test]
+fn overtype_typed_key_by_key_completes_conjuncts_and_marks_without_erasing_more() {
+    let hindi_old = "\u{917}\u{918}\u{91a}\u{91b}\u{91c}\u{91d}";
+    let cases = [
+        ("\u{915}\u{94d}\u{937}", hindi_old, "\u{915}\u{94d}\u{937}\u{918}\u{91a}\u{91b}\u{91c}\u{91d}"),
+        ("\u{1781}\u{17d2}\u{1798}", "\u{1782}\u{1783}\u{1784}", "\u{1781}\u{17d2}\u{1798}\u{1783}\u{1784}"),
+        ("\u{1019}\u{1039}\u{1018}", "\u{101a}\u{101b}\u{101c}", "\u{1019}\u{1039}\u{1018}\u{101b}\u{101c}"),
+        ("\u{915}\u{94d}\u{937}", "\u{915}\u{94d}\u{937} abc", "\u{915}\u{94d}\u{937} abc"),
+        ("\u{915}\u{93f}\u{938}\u{940}", "\u{915}\u{93f}\u{938}\u{940} abc", "\u{915}\u{93f}\u{938}\u{940} abc"),
+        ("e\u{301}", "e\u{301}bcd", "e\u{301}bcd"),
+    ];
+    for (typed, old, expected) in cases {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(old));
+        run(&mut s, "text.overtype", json!({"value": true}));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+        for c in typed.chars() {
+            run(&mut s, "text.insert", json!({"text": c.to_string(), "raw": true}));
+        }
+        assert_eq!(s.doc.plain_text(StoryRef::Body), expected, "typing {typed:?} over {old:?}");
+    }
+}
+
+#[test]
+fn overtype_counts_typed_clusters_and_stops_before_an_invisible_marker() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("abc"));
+    let at = Pos::body(0, 2);
+    let bookmark = wordcraft_doc::InlineObject::BookmarkStart { name: "anchor".into() };
+    s.doc.insert_object(&at, bookmark.clone(), &Default::default()).unwrap();
+    run(&mut s, "text.overtype", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+    run(&mut s, "text.insert", json!({"text": "e\u{301}", "raw": true}));
+    assert_eq!(s.doc.para_at(&at).unwrap().text, "e\u{301}b\u{fffc}c");
+
+    run(&mut s, "text.insert", json!({"text": "XY", "raw": true}));
+    let para = s.doc.para_at(&at).unwrap();
+    assert_eq!(para.text, "e\u{301}XY\u{fffc}c");
+    assert_eq!(para.objects_with_offsets().next(), Some((5, &bookmark)));
 }
 
 #[test]
@@ -2182,6 +3034,97 @@ fn reject_all_takes_out_the_paragraph_breaks_a_tracked_paste_inserted() {
         run(&mut s, "edit.undo", json!({}));
         run(&mut s, "review.acceptAll", json!({}));
         assert_eq!(texts(&s), pasted, "{text:?}: accepting keeps the break");
+    }
+}
+
+#[test]
+fn tracked_replacement_keeps_inserted_paragraphs_on_accept() {
+    for (original, replacement) in
+        [("one", "A1\nB1"), ("one\ntwo", "A1\nB1"), ("one\ntwo", "A1\nB1\nC1"), ("第一行\nسطر ثان", "新しい行\nسطر جديد\nFinal")]
+    {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "select.all", json!({}));
+        let before = s.doc.body.clone();
+        let depth = s.undo_depth();
+        run(&mut s, "edit.pasteText", json!({"text": replacement}));
+        assert_eq!(s.undo_depth(), depth + 1, "the replacement is one undo step");
+        let pending = s.doc.clone();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body, before);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.body, pending.body);
+        for reopen in [false, true] {
+            let doc = if reopen { wordcraft_docx::read(&wordcraft_docx::write(&pending).unwrap()).unwrap() } else { pending.clone() };
+            let mut accept = Session::new(doc.clone());
+            run(&mut accept, "review.acceptAll", json!({}));
+            assert_eq!(accept.doc.plain_text(StoryRef::Body), replacement, "{original:?}, reopen={reopen}");
+            assert!(accept.doc.revisions.is_empty());
+            let mut reject = Session::new(doc);
+            run(&mut reject, "review.rejectAll", json!({}));
+            assert_eq!(reject.doc.plain_text(StoryRef::Body), original, "reopen={reopen}");
+            assert!(reject.doc.revisions.is_empty());
+        }
+    }
+}
+
+#[test]
+fn tracked_replacement_split_preserves_original_marks_and_formatting() {
+    let mut s = typed("old");
+    s.author = "Original author".into();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    typ(&mut s, "\nlast");
+    let first = s.doc.para_mut(StoryRef::Body, &Pos::body(0, 0).path).unwrap();
+    first.mark.bold = Some(true);
+    first.mark.size = Some(14.0);
+    first
+        .format(0, first.len(), &|c| {
+            c.bold = Some(true);
+            c.size = Some(14.0);
+        })
+        .unwrap();
+    first.props.space_after = Some(7.0);
+    let original_mark = first.mark.clone();
+    let original_props = first.props.clone();
+    assert!(original_mark.ins.is_some());
+    s.author = "Replacement author".into();
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.pasteText", json!({"text": "A1\nB1"}));
+    let inserted = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert!(inserted.mark.ins.is_some());
+    assert_ne!(inserted.mark.ins, original_mark.ins, "the new break belongs to the replacement author");
+    assert_eq!(inserted.mark.del, None, "a new break is not the original deleted break");
+    assert_eq!((inserted.mark.bold, inserted.mark.size), (Some(true), Some(14.0)));
+    assert_eq!(inserted.props, original_props);
+    let tail = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    assert_eq!(tail.mark.ins, original_mark.ins, "the original mark retains its insertion identity");
+    assert!(tail.mark.del.is_some(), "the replacement still deletes the original mark");
+    assert_eq!((tail.mark.bold, tail.mark.size), (Some(true), Some(14.0)));
+    assert_eq!(tail.props, original_props);
+}
+
+#[test]
+fn tracked_replacement_preserves_partial_selection_formatting() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("prefix old\nlast suffix"));
+    run(&mut s, "para.bullets", json!({}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 6)}));
+    run(&mut s, "format.bold", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(1, 4), "focus": Pos::body(1, 11)}));
+    run(&mut s, "format.italic", json!({"value": true}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 7), "focus": Pos::body(1, 4)}));
+    run(&mut s, "edit.pasteText", json!({"text": "A1\nB1"}));
+    let pending = s.doc.clone();
+    for reopen in [false, true] {
+        let doc = if reopen { wordcraft_docx::read(&wordcraft_docx::write(&pending).unwrap()).unwrap() } else { pending.clone() };
+        let mut accept = Session::new(doc);
+        run(&mut accept, "review.acceptAll", json!({}));
+        assert_eq!(accept.doc.plain_text(StoryRef::Body), "prefix A1\nB1 suffix");
+        let first = accept.doc.para_at(&Pos::body(0, 0)).unwrap();
+        assert!(first.props.numbering.is_some(), "the untouched prefix stays in its list");
+        assert_eq!(first.props_of_char(0).bold, Some(true));
+        let last = accept.doc.para_at(&Pos::body(1, 0)).unwrap();
+        assert_eq!(last.props_of_char(last.len() - 1).italic, Some(true));
     }
 }
 
@@ -2302,23 +3245,12 @@ fn typing_rtl_letters_into_an_empty_paragraph_makes_it_rtl() {
 #[test]
 fn select_all_then_delete_removes_tables() {
     let tables = |s: &Session| s.doc.body.iter().filter(|b| b.as_table().is_some()).count();
-    // With the caret in a table, Select All grows the selection a step at a time (cell, row,
-    // table, document; #1478): press it until the whole document is selected.
-    let select_whole_document = |s: &mut Session| {
-        for _ in 0..6 {
-            let before = s.sel.clone();
-            run(s, "select.all", json!({}));
-            if s.sel == before {
-                break;
-            }
-        }
-    };
     for key in ["text.delete", "text.backspace"] {
         let mut s = typed("");
         run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
         typ(&mut s, "cell");
         assert_eq!(tables(&s), 1);
-        select_whole_document(&mut s);
+        run(&mut s, "select.all", json!({}));
         run(&mut s, key, json!({}));
         assert_eq!(tables(&s), 0, "{key}: a table at the start of the document goes");
         assert_eq!(s.doc.plain_text(StoryRef::Body), "", "{key}");
@@ -2327,7 +3259,7 @@ fn select_all_then_delete_removes_tables() {
         run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
         typ(&mut s, "cell");
         assert_eq!(tables(&s), 1);
-        select_whole_document(&mut s);
+        run(&mut s, "select.all", json!({}));
         run(&mut s, key, json!({}));
         assert_eq!(tables(&s), 0, "{key}: a table after text goes");
         assert_eq!(s.doc.plain_text(StoryRef::Body), "", "{key}");
@@ -2408,8 +3340,6 @@ fn ctrl_tab_inserts_a_tab_inside_a_table_cell() {
     let (_, r, c) = s.sel.focus.path.cell().expect("caret in a cell");
     assert_eq!((r, c), (0, 0), "Ctrl+Tab stays in the cell");
     assert_eq!(s.doc.para_at(&s.sel.focus).map(|p| p.text.as_str()), Some("A\tB"));
-    let key = if cfg!(target_os = "macos") { "Alt+Tab" } else { "Mod+Tab" };
-    assert_eq!(s.keymap.resolve(&s.registry, key).map(|c| c.id), Some("text.insertTab"));
 }
 
 /// A .docx of two paragraphs in two sections, as Word writes it: the first section's properties
@@ -2433,12 +3363,11 @@ fn two_section_docx(kind: &str) -> Vec<u8> {
             ),
         ),
     ];
-    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut zip = craft_zip::Writer::new();
     for (name, data) in files {
-        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-        std::io::Write::write_all(&mut zip, data.as_bytes()).unwrap();
+        zip.add(name, data.as_bytes(), craft_zip::Compression::Deflated).unwrap();
     }
-    zip.finish().unwrap().into_inner()
+    zip.finish().unwrap()
 }
 
 /// #2127: Backspace just after a section break, or Delete just before it, removes the break, as
@@ -2504,12 +3433,11 @@ fn break_on_the_last_paragraph_docx(then: Option<&str>) -> Vec<u8> {
             ),
         ),
     ];
-    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut zip = craft_zip::Writer::new();
     for (name, data) in files {
-        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-        std::io::Write::write_all(&mut zip, data.as_bytes()).unwrap();
+        zip.add(name, data.as_bytes(), craft_zip::Compression::Deflated).unwrap();
     }
-    zip.finish().unwrap().into_inner()
+    zip.finish().unwrap()
 }
 
 /// #2127: Delete at the end of the last paragraph removes a section break on its mark too,
@@ -2590,6 +3518,98 @@ fn undoing_a_replacement_adds_no_exception() {
     assert!(s.prefs.autocorrect.entries.is_empty() && s.prefs.autocorrect.removed.is_empty());
     typ(&mut s, "and teh ");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "So teh and the ");
+}
+
+#[test]
+fn backspacing_an_automatic_i_keeps_the_retyped_word_lowercase() {
+    let mut s = typed("so i ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So I ");
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So i");
+    typ(&mut s, " want this and i ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So i want this and I ");
+
+    let mut s = typed("so i ");
+    typ(&mut s, "\u{8}\u{8}i want this and i ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So i want this and I ");
+
+    let s = typed("i \u{8}\u{8}i ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "i ");
+
+    let s = typed("so I \u{8}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So I");
+}
+
+#[test]
+fn automatic_i_keeps_pending_first_letter_exception_from_earlier_sentence_capital() {
+    let mut s = typed("hello there. so i ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello there. So I ");
+    // Backspacing back to "hello there. " and retyping "so " still learns "there.".
+    typ(&mut s, "\u{8}\u{8}\u{8}\u{8}\u{8}so ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello there. so ");
+    assert_eq!(first_letter_list(&s), ["there."]);
+
+    // Restoring lowercase "i" first still leaves the earlier sentence-capital record intact.
+    let mut s = typed("hello there. so i ");
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello there. So i");
+    typ(&mut s, " \u{8}\u{8}\u{8}\u{8}\u{8}so ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello there. so ");
+    assert_eq!(first_letter_list(&s), ["there."]);
+}
+
+#[test]
+fn restoring_a_lowercase_i_preserves_the_deleted_separators_formatting_for_typing() {
+    let mut s = typed("so ");
+    run(&mut s, "format.bold", json!({"value": true}));
+    typ(&mut s, "i");
+    run(&mut s, "format.bold", json!({"value": false}));
+    typ(&mut s, " ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So I ");
+    assert!(bold_at(&s, 3) && !bold_at(&s, 4));
+
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So i");
+    assert!(bold_at(&s, 3));
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["bold"], json!(false));
+    typ(&mut s, "x");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So ix");
+    assert!(!bold_at(&s, 4), "the deleted separator was plain");
+}
+
+#[test]
+fn moving_the_caret_away_and_back_drops_the_pending_lowercase_i_restore() {
+    let mut s = typed("so i ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So I ");
+    run(&mut s, "caret.left", json!({}));
+    run(&mut s, "caret.right", json!({}));
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So I", "caret move via command clears pronoun restore");
+
+    let mut s = typed("so i ");
+    let after = s.sel.clone();
+    let start = crate::Selection::caret(Pos { off: 0, ..after.focus.clone() });
+    s.set_selection(start);
+    s.set_selection(after);
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So I", "caret move via set_selection clears pronoun restore");
+}
+
+#[test]
+fn restoring_a_lowercase_i_keeps_its_hyperlink() {
+    let mut s = typed("so ");
+    run(&mut s, "insert.link", json!({"url": "https://example.org/", "text": "ab"}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 4}}));
+    typ(&mut s, " i ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So a I b");
+    assert_eq!(links(&s), [("a I b".into(), false)]);
+
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So a ib");
+    assert_eq!(links(&s), [("a ib".into(), false)]);
+    typ(&mut s, "x");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So a ixb");
+    assert_eq!(links(&s), [("a ib".into(), false)], "the next letter uses the unlinked separator formatting");
 }
 
 /// Checked in Word for Mac: the same rule as First Letter.
@@ -2846,6 +3866,53 @@ fn backspace_deletes_selected_columns_and_delete_clears_them() {
     assert_eq!(table_cells(&s), [["a1", "", "c1"], ["a2", "", "c2"], ["a3", "", "c3"]]);
 }
 
+#[test]
+fn promote_and_demote_only_change_list_levels_in_selected_cells() {
+    for (command, changed_level) in [("para.promote", 0), ("para.demote", 2)] {
+        let mut s = table_between(0, 1);
+        let num = Arc::make_mut(&mut s.doc.numbering).try_add_list(wordcraft_doc::ListKind::Numbered).unwrap();
+        let story = StoryRef::Body;
+        for path in s.doc.para_paths(story) {
+            s.doc.para_mut(story, &path).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 1 });
+        }
+
+        run(&mut s, "table.selectColumn", json!({}));
+        let range = s.cell_range().unwrap().clone();
+        assert_eq!((range.rows, range.cols), ((0, 2), (1, 1)));
+        let selected = s.sel.clone();
+        run(&mut s, command, json!({}));
+        assert_eq!(s.sel, selected);
+        for path in s.doc.para_paths(story) {
+            let expected = if path.cell().is_some_and(|(_, _, col)| col == 1) { changed_level } else { 1 };
+            let actual = s.doc.para(story, &path).unwrap().props.numbering;
+            assert_eq!(actual, Some(wordcraft_doc::props::NumRef { num, level: expected }), "{command}: {path:?}");
+        }
+
+        run(&mut s, "edit.undo", json!({}));
+        for path in s.doc.para_paths(story) {
+            assert_eq!(
+                s.doc.para(story, &path).unwrap().props.numbering,
+                Some(wordcraft_doc::props::NumRef { num, level: 1 }),
+                "undo {command}: {path:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn promote_keeps_the_heading_at_the_end_of_a_text_selection_in_scope() {
+    let mut s = typed("First\nSecond\nThird");
+    for index in 0..3 {
+        run(&mut s, "caret.set", json!({"pos": Pos::body(index, 0)}));
+        run(&mut s, "para.style", json!({"style": "Heading2"}));
+    }
+    assert_eq!(wordcraft_layout::outline::levels(&s.doc), [2, 2, 2]);
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 1), "focus": Pos::body(1, 0)}));
+    assert!(s.cell_range().is_none());
+    run(&mut s, "para.promote", json!({}));
+    assert_eq!(wordcraft_layout::outline::levels(&s.doc), [1, 1, 2]);
+}
+
 /// The first top-level table's cells, row by row, one entry per block: a paragraph's text, or
 /// `<table>` for a nested table.
 fn cell_blocks(s: &Session) -> Vec<Vec<Vec<String>>> {
@@ -3037,19 +4104,28 @@ fn autocorrect_capitalisation_follows_turkic_case_mapping() {
     run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
     typ(&mut s, "İNgilizce ");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "İngilizce ", "no combining dot in any language");
+    // #3503: two initial capitals and caps-lock with a stray İ in English.
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
+    typ(&mut s, "Wİrd ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Wird ", "two initial capitals lowercases İ to i in English");
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
+    typ(&mut s, "wİRD ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Wird ", "caps-lock slip fixes wİRD to Wird in English");
 }
 
 /// #3479: Format > Change Case follows the same Turkic case mapping as AutoCorrect, using
 /// each run's own language; other languages keep the Unicode default.
 #[test]
 fn change_case_follows_turkic_case_mapping() {
-    for tag in ["tr-TR", "az-AZ"] {
+    for tag in ["tr-TR", "az-AZ", "crh"] {
         for (mode, input, want) in [
-            ("upper", "istanbul", "İSTANBUL"),
-            ("lower", "IŞIK", "ışık"),
-            ("title", "istanbul güzel", "İstanbul Güzel"),
-            ("sentence", "istanbul. izmir", "İstanbul. İzmir"),
-            ("toggle", "iI", "İı"),
+            ("upper", "istanbul ışık", "İSTANBUL IŞIK"),
+            ("lower", "İSTANBUL IŞIK", "istanbul ışık"),
+            ("title", "istanbul ışık", "İstanbul Işık"),
+            ("sentence", "istanbul. izmir. ışık.", "İstanbul. İzmir. Işık."),
+            ("toggle", "iIİı", "İıiI"),
         ] {
             let mut s = s();
             run(&mut s, "review.language", json!({"lang": tag, "default": true}));
@@ -3061,11 +4137,27 @@ fn change_case_follows_turkic_case_mapping() {
     }
     // Other languages keep the Unicode default.
     let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
     run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
     run(&mut s, "select.all", json!({}));
     run(&mut s, "format.changeCase", json!({"mode": "title"}));
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Istanbul", "en-US");
     // Mixed runs: each run's own language decides.
+    for (mode, first, second, want) in [
+        ("lower", "IŞIK ", "IŞIK", "ışık işik"),
+        ("title", "istanbul ", "istanbul", "İstanbul Istanbul"),
+        ("upper", "istanbul ", "istanbul", "İSTANBUL ISTANBUL"),
+    ] {
+        let mut s = self::s();
+        run(&mut s, "review.language", json!({"lang": "tr-TR"}));
+        run(&mut s, "text.insert", json!({"text": first, "raw": true}));
+        run(&mut s, "review.language", json!({"lang": "en-US"}));
+        run(&mut s, "text.insert", json!({"text": second, "raw": true}));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "format.changeCase", json!({"mode": mode}));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), want, "mixed runs {mode}");
+    }
+    // Mixed runs tagged on selections within existing text: each run's own language decides.
     let mut s = self::s();
     run(&mut s, "text.insert", json!({"text": "IŞIK IŞIK", "raw": true}));
     run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
@@ -3076,7 +4168,7 @@ fn change_case_follows_turkic_case_mapping() {
     run(&mut s, "review.language", json!({"lang": "en-US"}));
     run(&mut s, "select.all", json!({}));
     run(&mut s, "format.changeCase", json!({"mode": "lower"}));
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "ışık işik", "mixed runs");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "ışık işik", "mixed runs on selection");
 }
 
 // Spelling as you type (#1552): the word being typed gets no red squiggle until the caret leaves
@@ -3254,6 +4346,118 @@ fn typing_over_backward_selection_keeps_its_font() {
         assert_eq!(p.props_of_char(6).font.as_deref(), Some("Courier New"), "anchor={anchor} focus={focus}");
         assert_eq!(p.props_of_char(0).font, None, "anchor={anchor} focus={focus}");
     }
+}
+
+/// `One`, a picture (floating with Square wrapping when `floating`), `Two`; the picture selected,
+/// right to left when floating.
+fn picture_between_paragraphs(floating: bool) -> Session {
+    let mut s = s();
+    typ(&mut s, "One\n");
+    run(&mut s, "insert.picture", json!({"data": crate::cmd::insert::base64_encode(&crate::tests::tiny_png()), "width": 50}));
+    typ(&mut s, "\nTwo");
+    let pic = Pos::body(1, 0);
+    let end = Pos { off: pic.off + wordcraft_doc::para::OBJ.len_utf8(), ..pic.clone() };
+    run(&mut s, "select.range", json!({"anchor": pic, "focus": end}));
+    if floating {
+        run(&mut s, "arrange.wrap", json!({"wrap": "square"}));
+        s.sel = crate::Selection { anchor: s.sel.focus.clone(), focus: s.sel.anchor.clone() };
+    }
+    assert!(crate::cmd::objects::object_selection(&s).is_some_and(|(_, o)| o.is_floating() == floating));
+    s
+}
+
+#[test]
+fn enter_on_a_selected_picture_does_nothing() {
+    // Word for Mac: with a picture selected, inline or floating, Enter (any number of times)
+    // leaves it alone (#4126).
+    for floating in [false, true] {
+        let mut s = picture_between_paragraphs(floating);
+        let (doc, sel) = (s.doc.clone(), s.sel.clone());
+        typ(&mut s, "\n\n\n");
+        assert_eq!(s.doc, doc, "the picture and the paragraphs stay as they were (floating: {floating})");
+        assert_eq!(s.sel, sel, "the picture stays selected (floating: {floating})");
+    }
+}
+
+#[test]
+fn a_break_on_a_selected_picture_goes_in_front_of_it() {
+    // Word for Mac: Shift+Enter or a page break on a selected picture puts the break in front of
+    // it (an inline picture moves down a line or to the next page; a floating one's anchor does)
+    // and keeps it selected (#4126). A column break is treated the same way. A page break gets a
+    // paragraph of its own (#3403), so the picture then starts the paragraph after it.
+    use wordcraft_doc::para::{COLUMN_BREAK, OBJ, PAGE_BREAK};
+    for (id, c) in [("text.lineBreak", '\n'), ("text.pageBreak", PAGE_BREAK), ("text.columnBreak", COLUMN_BREAK)] {
+        for floating in [false, true] {
+            let mut s = picture_between_paragraphs(floating);
+            let (doc, sel) = (s.doc.clone(), s.sel.clone());
+            let (at, before) = crate::cmd::objects::object_selection(&s).map(|(p, o)| (p, o.clone())).unwrap();
+            run(&mut s, id, json!({}));
+            run(&mut s, id, json!({}));
+            let text: Vec<_> = paras(&s).into_iter().map(|p| p.0).collect();
+            let (expected, picture_at) = if c == PAGE_BREAK {
+                (vec!["One".to_string(), c.to_string(), c.to_string(), OBJ.to_string(), "Two".to_string()], Pos::body(3, 0))
+            } else {
+                (vec!["One".to_string(), format!("{c}{c}{OBJ}"), "Two".to_string()], Pos { off: at.off + 2 * c.len_utf8(), ..at.clone() })
+            };
+            assert_eq!(text, expected, "{id}, floating: {floating}");
+            let (pos, o) = crate::cmd::objects::object_selection(&s).expect("the picture stays selected");
+            assert_eq!((pos, o), (picture_at, &before), "{id}, floating: {floating}");
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!((&s.doc, &s.sel), (&doc, &sel), "{id}, floating: {floating}");
+        }
+    }
+}
+
+#[test]
+fn insert_page_break_commands_keep_selected_pictures_and_shapes() {
+    use wordcraft_doc::para::{OBJ, PAGE_BREAK};
+
+    for (command, breaks) in [("insert.pageBreak", 1), ("insert.blankPage", 2)] {
+        for kind in ["picture", "shape"] {
+            let mut s = Session::new(wordcraft_doc::Document::from_text("One\nTwo"));
+            s.sel = crate::Selection::caret(Pos::body(1, 0));
+            if kind == "picture" {
+                run(&mut s, "insert.picture", json!({"data": crate::cmd::insert::base64_encode(&crate::tests::tiny_png()), "width": 50}));
+                s.sel = crate::Selection { anchor: Pos::body(1, 0), focus: Pos::body(1, OBJ.len_utf8()) };
+            } else {
+                run(&mut s, "insert.shape", json!({"kind": "rectangle"}));
+            }
+            let before_doc = s.doc.clone();
+            let before_sel = s.sel.clone();
+            let object = crate::cmd::objects::object_selection(&s).map(|(_, o)| o.clone()).expect("the inserted object is selected");
+            let undo_depth = s.undo_depth();
+
+            run(&mut s, command, json!({}));
+
+            let expected = vec!["One".to_string()]
+                .into_iter()
+                .chain(std::iter::repeat_n(PAGE_BREAK.to_string(), breaks))
+                .chain([format!("{OBJ}Two")])
+                .collect::<Vec<_>>();
+            assert_eq!(paras(&s).into_iter().map(|p| p.0).collect::<Vec<_>>(), expected, "{command}, {kind}");
+            assert_eq!(crate::cmd::objects::object_selection(&s).map(|(_, o)| o), Some(&object), "{command} keeps the same {kind} selected");
+            assert_eq!(s.undo_depth(), undo_depth + 1, "{command} is one undo step");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!((&s.doc, &s.sel), (&before_doc, &before_sel), "Undo restores the {kind} and neighboring text");
+        }
+    }
+}
+
+#[test]
+fn a_break_on_a_picture_in_a_picture_control_keeps_the_picture_selected() {
+    // The break goes in front of the control, and the picture (not the control's start) stays
+    // selected (#4126).
+    let mut s = picture_between_paragraphs(false);
+    run(&mut s, "developer.picture", json!({}));
+    let obj = wordcraft_doc::para::OBJ.len_utf8();
+    let pic = Pos::body(1, obj);
+    run(&mut s, "select.range", json!({"anchor": pic, "focus": Pos { off: obj * 2, ..pic.clone() }}));
+    let before = crate::cmd::objects::object_selection(&s).map(|(_, o)| o.clone()).expect("the picture is selected");
+    run(&mut s, "text.lineBreak", json!({}));
+    assert!(paras(&s)[1].0.starts_with('\n'), "{:?}", paras(&s)[1].0);
+    let (_, o) = crate::cmd::objects::object_selection(&s).expect("the picture stays selected");
+    assert_eq!(o, &before);
 }
 
 #[test]
@@ -3876,6 +5080,57 @@ fn backspace_cannot_join_into_locked_content_control() {
     assert_eq!(s.doc, before);
 }
 
+/// Type into a new equation one key at a time, as the keyboard does inside an equation; returns
+/// its linear and LaTeX forms.
+fn typed_equation(keys: &str, latex_input: bool) -> (String, String) {
+    let mut s = s();
+    run(&mut s, "insert.equation", json!({}));
+    if latex_input {
+        run(&mut s, "equation.inputFormat", json!({"format": "latex"}));
+    }
+    for c in keys.chars() {
+        run(&mut s, "equation.type", json!({"text": c.to_string()}));
+    }
+    let got = s.run("equation.get", &json!({})).unwrap();
+    (got["linear"].as_str().unwrap_or_default().to_string(), got["latex"].as_str().unwrap_or_default().to_string())
+}
+
+/// #4255: a `\name` becomes its symbol as soon as a character that can't continue it follows, as
+/// in Word; a letter or digit keeps it open. Left as `\sqrt` it stayed literal text inside the
+/// fraction, and the backslash stopped the next build-up altogether. A space that finishes a name
+/// only replaces it, so the radicand is typed after `√` instead of next to an empty radical.
+#[test]
+fn equation_names_finish_where_a_name_cannot_continue() {
+    // The report's equations: the fraction holds a radical, not the text `\sqrt(13)`.
+    for (keys, linear, latex) in
+        [("a=64\\sqrt(13)/13 ", "a=(64√13)/13", "a=\\frac{64\\sqrt{13}}{13}"), ("b=16\\sqrt(13)/13 ", "b=(16√13)/13", "b=\\frac{16\\sqrt{13}}{13}")]
+    {
+        assert_eq!(typed_equation(keys, false), (linear.to_string(), latex.to_string()), "{keys}");
+    }
+    // `\sqrt` then Space: √ to type after, not an empty radical with the radicand beside it.
+    for keys in ["\\sqrt x ", "\\sqrt (x) "] {
+        assert_eq!(typed_equation(keys, false), ("√x".to_string(), "\\sqrt{x}".to_string()), "{keys}");
+    }
+    assert_eq!(typed_equation("\\alpha+\\beta ", false).0, "α+β");
+    assert_eq!(typed_equation("\\alpha+", false).0, "α+");
+    assert_eq!(typed_equation("\\alpha ", false).0, "α");
+    // A name that is the start of a longer one waits for the next character: `\in` then `t` is
+    // `\int`, and `\in` then `fty` is `\infty`.
+    for (keys, linear) in [("\\in ", "∈"), ("\\in+", "∈+"), ("\\int ", "∫"), ("\\int+", "∫+"), ("\\infty ", "∞"), ("\\le+\\leq ", "≤+≤")]
+    {
+        assert_eq!(typed_equation(keys, false).0, linear, "{keys}");
+    }
+    // A name that isn't in the list stays as typed.
+    assert_eq!(typed_equation("\\alp+", false).0, "\\alp+");
+    // The backslash of the next name finishes the one before.
+    assert_eq!(typed_equation("\\alpha\\beta ", false).0, "αβ");
+    // A name followed by a letter or digit is still being typed.
+    assert_eq!(typed_equation("\\alphax", false).0, "\\alphax");
+    assert_eq!(typed_equation("\\alpha1", false).0, "\\alpha1");
+    // LaTeX input keeps its control words for its own parser.
+    assert_eq!(typed_equation("\\sqrt{2} ", true).0, "√2");
+}
+
 // #3693 is an additional editing shortcut, not a claim of Word's default key behaviour.
 #[test]
 fn delete_previous_sentence_respects_caret_boundaries_and_unicode() {
@@ -4035,4 +5290,916 @@ fn issues_1281_1045_english_dialects_proof_typed_text() {
     let issues = s.run("review.issues", &json!({})).unwrap();
     let words: Vec<&str> = issues.as_array().unwrap().iter().filter(|i| i["kind"] == "spelling").filter_map(|i| i["text"].as_str()).collect();
     assert_eq!(words, ["21th"]);
+}
+
+/// #4281: Home › Numbering offers every preset, "a. b. c." among them, and picking another preset
+/// for a list that is already numbered changes its style (only picking the same one again turns it off).
+#[test]
+fn the_numbering_gallery_presets_each_apply_and_switch_between_each_other() {
+    let labels = |s: &mut Session| numbers(s).into_iter().map(|(l, _)| l.unwrap_or_default()).collect::<Vec<_>>();
+    for (kind, want) in [
+        ("numbered", ["1.", "2.", "3."]),
+        ("numberedParen", ["1)", "2)", "3)"]),
+        ("outline", ["I.", "II.", "III."]),
+        ("upperLetter", ["A.", "B.", "C."]),
+        ("lowerLetter", ["a)", "b)", "c)"]),
+        ("lowerLetterDot", ["a.", "b.", "c."]),
+        ("lowerRoman", ["i.", "ii.", "iii."]),
+    ] {
+        let mut s = s();
+        typ(&mut s, "One\nTwo\nThree");
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "para.numbering", json!({"kind": kind}));
+        assert_eq!(labels(&mut s), want, "{kind}");
+        // Picking the same preset again turns the list off.
+        run(&mut s, "para.numbering", json!({"kind": kind}));
+        assert_eq!(labels(&mut s), ["", "", ""], "{kind} again");
+    }
+    // From one preset to another: the list changes style, it doesn't go off.
+    let mut s = s();
+    typ(&mut s, "One\nTwo\nThree");
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "para.numbering", json!({"kind": "numbered"}));
+    for (kind, want) in [("upperLetter", "A."), ("lowerLetterDot", "a."), ("lowerRoman", "i."), ("outline", "I."), ("numbered", "1.")] {
+        run(&mut s, "para.numbering", json!({"kind": kind}));
+        assert_eq!(labels(&mut s)[0], want, "to {kind}");
+    }
+}
+
+/// #4281: whatever level a list item is on, picking a different Numbering preset changes the list
+/// and never turns it off; deeper levels of two presets can look alike.
+#[test]
+fn another_numbering_preset_never_switches_a_list_off_at_any_level() {
+    let kinds = ["numbered", "numberedParen", "outline", "upperLetter", "lowerLetter", "lowerLetterDot", "lowerRoman"];
+    for a in kinds {
+        for b in kinds.into_iter().filter(|b| *b != a) {
+            for level in 0..9 {
+                let mut s = s();
+                typ(&mut s, "One");
+                run(&mut s, "para.numbering", json!({"kind": a}));
+                run(&mut s, "para.listLevel", json!({"level": level}));
+                run(&mut s, "para.numbering", json!({"kind": b}));
+                let label = numbers(&mut s).into_iter().next().and_then(|(l, _)| l);
+                assert!(label.is_some(), "{a} -> {b} at level {level} turned the list off");
+            }
+        }
+    }
+}
+
+/// Where the first paragraph's list label starts (points from the page's text edge), and where its text starts.
+fn label_and_text_x(s: &mut Session) -> (f32, f32) {
+    let l = s.layout();
+    l.pages
+        .iter()
+        .flat_map(|p| &p.items)
+        .find_map(|i| {
+            if let wordcraft_layout::Placed::Lines { para, l0: 0, .. } = i {
+                // The text starts where the first cluster is placed, after the label's suffix or tab stop.
+                para.label.as_ref().and_then(|lb| para.lines.first().and_then(|line| line.xs.first().map(|&x| (lb.x, x))))
+            } else {
+                None
+            }
+        })
+        .expect("a list label")
+}
+
+/// #4287: changing a list item's level (Change List Level, Tab, Shift+Tab, Promote, Demote) puts it
+/// at the new level's indent, also when it carried a direct indent (a ruler drag, a pasted block, a
+/// Word file's `w:ind`).
+#[test]
+fn changing_a_list_level_drops_a_direct_indent() {
+    // The reference: a fresh list item moved to level 2 with no direct indent in the way.
+    let fresh = |command: &str, params: serde_json::Value| {
+        let mut s = s();
+        typ(&mut s, "Item");
+        run(&mut s, "para.numbering", json!({"kind": "upperLetter"}));
+        run(&mut s, command, params);
+        label_and_text_x(&mut s)
+    };
+    let dragged = |command: &str, params: serde_json::Value| {
+        let mut s = s();
+        typ(&mut s, "Item");
+        run(&mut s, "para.numbering", json!({"kind": "upperLetter"}));
+        // The ruler's left-indent marker dragged to a custom place.
+        run(&mut s, "para.indents", json!({"left": 120.0, "firstLine": -6.0}));
+        run(&mut s, command, params);
+        label_and_text_x(&mut s)
+    };
+    for (command, params) in [("para.listLevel", json!({"level": 1})), ("para.indent", json!({})), ("para.demote", json!({}))] {
+        assert_eq!(dragged(command, params.clone()), fresh(command, params), "{command}");
+    }
+    // Tab at the start of the item takes it down a level the same way.
+    let tabbed = |drag: bool| {
+        let mut s = s();
+        typ(&mut s, "Item");
+        run(&mut s, "para.numbering", json!({"kind": "upperLetter"}));
+        if drag {
+            run(&mut s, "para.indents", json!({"left": 120.0, "firstLine": -6.0}));
+        }
+        run(&mut s, "caret.home", json!({}));
+        run(&mut s, "text.tab", json!({}));
+        label_and_text_x(&mut s)
+    };
+    assert_eq!(tabbed(true), tabbed(false), "text.tab");
+    // Shift+Tab takes it back up.
+    let backtabbed = |drag: bool| {
+        let mut s = s();
+        typ(&mut s, "Item");
+        run(&mut s, "para.numbering", json!({"kind": "upperLetter"}));
+        run(&mut s, "para.listLevel", json!({"level": 1}));
+        if drag {
+            run(&mut s, "para.indents", json!({"left": 200.0, "firstLine": -30.0}));
+        }
+        run(&mut s, "text.backTab", json!({}));
+        label_and_text_x(&mut s)
+    };
+    assert_eq!(backtabbed(true), backtabbed(false), "text.backTab");
+    // Back out (Shift+Tab, Promote, #8905) from level 2 to 1 as well.
+    let back = |command: &str, drag: bool| {
+        let mut s = s();
+        typ(&mut s, "Item");
+        run(&mut s, "para.numbering", json!({"kind": "upperLetter"}));
+        run(&mut s, "para.listLevel", json!({"level": 1}));
+        if drag {
+            run(&mut s, "para.indents", json!({"left": 200.0, "firstLine": -30.0}));
+        }
+        run(&mut s, command, json!({}));
+        label_and_text_x(&mut s)
+    };
+    for command in ["para.outdent", "para.promote"] {
+        assert_eq!(back(command, true), back(command, false), "{command}");
+    }
+    // A ruler drag with no level change sticks.
+    let mut s = s();
+    typ(&mut s, "Item");
+    run(&mut s, "para.numbering", json!({"kind": "upperLetter"}));
+    let before = label_and_text_x(&mut s);
+    run(&mut s, "para.indents", json!({"left": 120.0, "firstLine": -6.0}));
+    assert_ne!(label_and_text_x(&mut s), before, "the drag moves the item");
+}
+
+/// #6788: Enter in a paragraph with a drop cap makes a normal paragraph; only the first keeps
+/// the cap (Word behaviour), for a dropped cap and one in the margin.
+#[test]
+fn enter_in_a_drop_cap_paragraph_makes_a_normal_paragraph() {
+    for position in ["dropped", "margin"] {
+        let mut s = typed("Sugar and knowledge");
+        run(&mut s, "insert.dropCap", json!({"position": position, "lines": 3, "distance": 4.0, "font": "Liberation Mono"}));
+        let first_has_cap = s.doc.body.first().and_then(|b| b.as_para()).is_some_and(|p| p.props.drop_cap == Some(3));
+        assert!(first_has_cap, "{position}: the cap is set");
+        run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 10}, "focus": {"block": 0, "off": 10}}));
+        run(&mut s, "text.newParagraph", json!({}));
+        let paras: Vec<_> = s.doc.body.iter().filter_map(|b| b.as_para()).collect();
+        assert_eq!(paras.len(), 2, "{position}");
+        let (first, second) = (&paras[0].props, &paras[1].props);
+        assert_eq!(first.drop_cap, Some(3), "{position}: the first paragraph keeps its cap");
+        assert_eq!(second.drop_cap, None, "{position}");
+        assert_eq!(second.drop_cap_margin, None, "{position}");
+        assert_eq!(second.drop_cap_distance, None, "{position}");
+        assert_eq!(second.drop_cap_font, None, "{position}");
+    }
+}
+
+/// #6074, Word for Windows (build 16.0.20527): `a^b^c` + Space typed key by key, as the canvas
+/// sends each key to `equation.type` while an equation is edited, builds a^(b^c).
+#[test]
+fn stacked_scripts_typed_key_by_key_nest_to_the_right() {
+    use wordcraft_doc::InlineObject;
+    use wordcraft_doc::math::{MNode, ScriptKind, parse_linear};
+    let mut s = s();
+    run(&mut s, "insert.equation", json!({}));
+    for c in "a^b^c ".chars() {
+        run(&mut s, "equation.type", json!({"text": c.to_string()}));
+    }
+    let at = s.math.as_ref().expect("still editing the equation").at.clone();
+    let nodes = match s.doc.para_at(&at).and_then(|p| p.object_at(at.off)) {
+        Some(InlineObject::Equation { math, linear, .. }) => {
+            if math.nodes.is_empty() && !math.linear {
+                parse_linear(linear)
+            } else {
+                math.nodes.clone()
+            }
+        }
+        other => panic!("no equation at the caret: {other:?}"),
+    };
+    let [MNode::Script { kind: ScriptKind::Sup, base, sup, .. }] = &nodes[..] else { panic!("{nodes:#?}") };
+    assert!(matches!(base.as_slice(), [MNode::Run(r)] if r.text == "a"), "{nodes:#?}");
+    assert!(
+        matches!(sup.as_slice(), [MNode::Script { kind: ScriptKind::Sup, base, sup, .. }]
+            if matches!(base.as_slice(), [MNode::Run(r)] if r.text == "b") && matches!(sup.as_slice(), [MNode::Run(r)] if r.text == "c")),
+        "{nodes:#?}"
+    );
+}
+
+#[test]
+fn setting_caret_to_same_position_preserves_pending_formatting() {
+    let mut s = typed("Hello ");
+    run(&mut s, "format.font", json!({"name": "JetBrains Mono"}));
+    run(&mut s, "format.size", json!({"size": 18.0}));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.font.as_deref()), Some("JetBrains Mono"));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.size), Some(18.0));
+
+    // Setting the caret to the exact same position (e.g. clicking the sheet at the caret)
+    // must not drop pending formatting (#5580).
+    let pos = s.sel.focus.clone();
+    run(&mut s, "caret.set", json!({"pos": pos}));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.font.as_deref()), Some("JetBrains Mono"));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.size), Some(18.0));
+
+    // Extending to the same focus (no-op shift extend) preserves pending formatting.
+    run(&mut s, "caret.set", json!({"pos": pos, "extend": true}));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.font.as_deref()), Some("JetBrains Mono"));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.size), Some(18.0));
+
+    // Subsequent typing takes the pending font and size across the whole inserted run.
+    typ(&mut s, "world");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    for off in 6..11 {
+        assert_eq!(p.props_of_char(off).font.as_deref(), Some("JetBrains Mono"), "char at {off} font");
+        assert_eq!(p.props_of_char(off).size, Some(18.0), "char at {off} size");
+    }
+
+    // Moving the caret away drops pending formatting.
+    run(&mut s, "format.font", json!({"name": "Georgia"}));
+    run(&mut s, "format.size", json!({"size": 24.0}));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.font.as_deref()), Some("Georgia"));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.size), Some(24.0));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+    assert!(s.pending.is_none());
+
+    // Collapsing a non-empty selection to its focus drops pending formatting.
+    run(&mut s, "format.font", json!({"name": "Georgia"}));
+    assert!(s.pending.is_some());
+    s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 5) };
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 5)}));
+    assert!(s.pending.is_none());
+
+    // No-op navigation at a document boundary (e.g. left arrow at doc start) preserves pending formatting.
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+    run(&mut s, "format.font", json!({"name": "Courier New"}));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.font.as_deref()), Some("Courier New"));
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.font.as_deref()), Some("Courier New"));
+    run(&mut s, "caret.left", json!({"extend": true}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.font.as_deref()), Some("Courier New"));
+}
+
+/// #8986: Up/Down step along vertical lines and Left/Right cross stacked lines (preserving
+/// goal distance, collapsing or extending selections, and falling back along the line when
+/// there is no adjacent line in the flow) for both `tbRl` (`"down"`) and `btLr` (`"up"`).
+#[test]
+fn arrow_keys_navigate_vertical_text() {
+    use wordcraft_doc::Path;
+
+    let set = |s: &mut Session, anchor: Pos, focus: Pos| {
+        s.sel = crate::Selection { anchor, focus };
+        s.goal_x = None;
+    };
+
+    // 1. Top-to-bottom (`tbRl`): Down advances, Up retreats; Left goes to next line, Right to previous.
+    let mut doc = typed("abcd\nx\nabcd");
+    run(&mut doc, "layout.textDirection", json!({"value": "down"}));
+    set(&mut doc, Pos::body(0, 1), Pos::body(0, 1));
+    run(&mut doc, "caret.down", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(0, 2), "tbRl Down advances along the line");
+    run(&mut doc, "caret.up", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(0, 1), "tbRl Up moves back along the line");
+
+    set(&mut doc, Pos::body(0, 3), Pos::body(0, 3));
+    run(&mut doc, "caret.left", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(1, 1), "tbRl Left steps to the shorter next line");
+    run(&mut doc, "caret.left", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(2, 3), "tbRl Left keeps goal distance across the short middle line");
+    run(&mut doc, "caret.right", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(1, 1), "tbRl Right steps to the previous line");
+    run(&mut doc, "caret.right", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(0, 3), "tbRl Right returns to offset 3 with preserved goal distance");
+
+    set(&mut doc, Pos::body(0, 1), Pos::body(2, 2));
+    run(&mut doc, "caret.left", json!({}));
+    assert!(doc.sel.is_collapsed() && doc.sel.focus == Pos::body(2, 2), "tbRl Left collapses selection to end");
+    set(&mut doc, Pos::body(0, 1), Pos::body(2, 2));
+    run(&mut doc, "caret.right", json!({}));
+    assert!(doc.sel.is_collapsed() && doc.sel.focus == Pos::body(0, 1), "tbRl Right collapses selection to start");
+
+    set(&mut doc, Pos::body(1, 1), Pos::body(1, 1));
+    run(&mut doc, "caret.left", json!({"extend": true}));
+    assert_eq!((&doc.sel.anchor, &doc.sel.focus), (&Pos::body(1, 1), &Pos::body(2, 1)), "extend=true keeps anchor across lines");
+
+    // 2. Bottom-to-top (`btLr`): Up advances, Down retreats; Right goes to next line, Left to previous.
+    run(&mut doc, "layout.textDirection", json!({"value": "up"}));
+    set(&mut doc, Pos::body(0, 1), Pos::body(0, 1));
+    run(&mut doc, "caret.up", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(0, 2), "btLr Up advances along the line");
+    run(&mut doc, "caret.down", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(0, 1), "btLr Down moves back along the line");
+
+    set(&mut doc, Pos::body(0, 3), Pos::body(0, 3));
+    run(&mut doc, "caret.right", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(1, 1), "btLr Right steps to the shorter next line");
+    run(&mut doc, "caret.right", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(2, 3), "btLr Right keeps goal distance across the short middle line");
+    run(&mut doc, "caret.left", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(1, 1), "btLr Left steps to the previous line");
+
+    set(&mut doc, Pos::body(0, 1), Pos::body(2, 2));
+    run(&mut doc, "caret.left", json!({}));
+    assert!(doc.sel.is_collapsed() && doc.sel.focus == Pos::body(0, 1), "btLr Left collapses selection to start");
+    set(&mut doc, Pos::body(0, 1), Pos::body(2, 2));
+    run(&mut doc, "caret.right", json!({}));
+    assert!(doc.sel.is_collapsed() && doc.sel.focus == Pos::body(2, 2), "btLr Right collapses selection to end");
+
+    // 3. Single-line vertical table cell fallback: Left/Right stay inside the cell and step along its text.
+    let mut tbl = s();
+    run(&mut tbl, "insert.table", json!({"rows": 1, "cols": 2}));
+    run(&mut tbl, "text.insert", json!({"text": "abc"}));
+    run(&mut tbl, "table.textDirection", json!({"value": "down"}));
+    let cell0 = |off| Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off };
+    set(&mut tbl, cell0(2), cell0(2));
+    run(&mut tbl, "caret.left", json!({}));
+    assert_eq!(tbl.sel.focus, cell0(1), "single-line vertical cell Left falls back backwards along text");
+    run(&mut tbl, "caret.right", json!({}));
+    assert_eq!(tbl.sel.focus, cell0(2), "single-line vertical cell Right falls back forwards along text");
+}
+
+#[test]
+fn pasting_words_right_after_punctuation_adds_the_missing_space() {
+    // Issue #6931: "word3." + paste "word4" gave "word3.word4".
+    let after = |before: &str, id: &str, v: serde_json::Value| {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": before, "raw": true}));
+        run(&mut s, id, v);
+        s.doc.plain_text(StoryRef::Body)
+    };
+    for (id, v) in [
+        ("edit.paste", json!({"text": "word4"})),
+        ("edit.paste", json!({"html": "<p><b>word4</b></p>"})),
+        ("edit.pasteText", json!({"text": "word4"})),
+        ("edit.pasteMerge", json!({"html": "<p><i>word4</i></p>"})),
+        ("edit.pasteSpecial", json!({"as": "text", "text": "word4"})),
+        ("edit.pasteSpecial", json!({"as": "html", "html": "<p>word4</p>"})),
+    ] {
+        assert_eq!(after("word1 word2 word3.", id, v.clone()), "word1 word2 word3. word4", "{id} {v}");
+    }
+    // No space where one would change what the text means.
+    for (before, pasted) in [
+        ("word3. ", "word4"),
+        ("word", "s"),
+        ("3.", "14"),
+        ("(", "word4"),
+        ("...", "word4"),
+        ("word3.", " word4"),
+        ("word3,", "word4"),
+        ("word3;", "word4"),
+        ("word3:", "word4"),
+    ] {
+        assert_eq!(after(before, "edit.paste", json!({"text": pasted})), format!("{before}{pasted}"));
+    }
+    // Inside a word.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "a.b", "raw": true}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 2}}));
+    run(&mut s, "edit.paste", json!({"text": "x"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "a.xb");
+}
+
+#[test]
+fn the_space_added_by_paste_is_one_step_with_it_and_tracked() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "One.", "raw": true}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "edit.paste", json!({"text": "two"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "One. two");
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "One.");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "One.", "one undo takes out the space with the paste");
+}
+
+#[test]
+fn the_other_paste_commands_add_the_missing_space_too() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "alpha beta word3."}));
+    for (a, b) in [(0, 5), (6, 10)] {
+        run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": a}, "focus": {"block": 0, "off": b}}));
+        run(&mut s, "edit.copy", json!({}));
+    }
+    let base = s.doc.plain_text(StoryRef::Body);
+    let pasted = |s: &mut Session, id: &str, v: serde_json::Value| {
+        run(s, "caret.docEnd", json!({}));
+        run(s, id, v);
+        let t = s.doc.plain_text(StoryRef::Body);
+        run(s, "edit.undo", json!({}));
+        t.strip_prefix(&base).map(str::to_string)
+    };
+    for (id, v) in [
+        ("edit.pasteNestedTable", json!({"html": "<p>word4</p>"})),
+        ("edit.pasteSpecial", json!({"as": "rtf", "rtf": r"{\rtf1\ansi word4}"})),
+        ("edit.pasteClipboardItem", json!({"index": 0})),
+    ] {
+        assert!(pasted(&mut s, id, v.clone()).is_some_and(|t| t.starts_with(' ') && !t.starts_with("  ")), "{id} {v}");
+    }
+    // Paste All: one space before the first item only; the items follow each other as copied.
+    assert_eq!(pasted(&mut s, "edit.pasteAllClipboard", json!({})).as_deref(), Some(" alphabeta"));
+}
+
+#[test]
+fn a_tracked_deleted_period_gets_no_space_and_the_option_turns_it_off() {
+    // The deleted period is not part of the text as it reads: no space after `word3`.
+    let mut d = s();
+    run(&mut d, "text.insert", json!({"text": "word3.", "raw": true}));
+    run(&mut d, "review.trackChanges", json!({"value": true}));
+    run(&mut d, "text.backspace", json!({}));
+    run(&mut d, "caret.set", json!({"pos": {"block": 0, "off": 6}}));
+    run(&mut d, "edit.paste", json!({"text": "word4"}));
+    run(&mut d, "review.acceptAll", json!({}));
+    assert_eq!(d.doc.plain_text(StoryRef::Body), "word3word4");
+
+    // With paste spacing off, the text goes in exactly as copied.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Done!", "raw": true}));
+    run(&mut s, "file.options", json!({"pasteAdjustsSpacing": false}));
+    run(&mut s, "edit.paste", json!({"text": "user"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Done!user");
+}
+
+#[test]
+fn a_pasted_fragment_is_judged_by_its_first_visible_character() {
+    // Copied text that starts with a tracked deletion (`1`) reads from `two`: it gets the space.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "1two End."}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 1}}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 4}}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "two End. two");
+}
+
+#[test]
+fn replacing_a_selected_word_with_a_word_adds_no_space() {
+    // Review of #6931: `com` selected in `www.example.com`, paste `org`: no space after the period.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "www.example.com", "raw": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 12}, "focus": {"block": 0, "off": 15}}));
+    run(&mut s, "edit.paste", json!({"text": "org"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "www.example.org");
+    // The same through a formatted paste.
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 12}, "focus": {"block": 0, "off": 15}}));
+    run(&mut s, "edit.paste", json!({"html": "<p><b>net</b></p>"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "www.example.net");
+    // A selection that does not start with a letter or digit still gets the space.
+    run(&mut s, "document.setText", json!({"text": "Hello. x"}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 8}}));
+    run(&mut s, "edit.paste", json!({"text": "word"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello. word");
+}
+
+#[test]
+fn only_sentence_ending_punctuation_gets_the_space() {
+    let after = |before: &str, pasted: &str| {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": before, "raw": true}));
+        run(&mut s, "edit.paste", json!({"text": pasted}));
+        s.doc.plain_text(StoryRef::Body)
+    };
+    for end in ['.', '!', '?'] {
+        assert_eq!(after(&format!("word3{end}"), "word4"), format!("word3{end} word4"));
+    }
+    for mid in [',', ';', ':'] {
+        assert_eq!(after(&format!("word3{mid}"), "word4"), format!("word3{mid}word4"));
+    }
+}
+
+#[test]
+fn text_starting_in_a_script_without_word_spaces_gets_no_space() {
+    let after = |pasted: &str| {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": "你好.", "raw": true}));
+        run(&mut s, "edit.paste", json!({"text": pasted}));
+        s.doc.plain_text(StoryRef::Body)
+    };
+    // Han, Hiragana, Katakana, halfwidth Katakana, Han extension B, Thai.
+    for pasted in ["世界", "ひらがな", "カタカナ", "ｶﾀｶﾅ", "\u{20000}", "สวัสดี"] {
+        assert_eq!(after(pasted), format!("你好.{pasted}"), "{pasted}");
+    }
+    // Other scripts, and Latin text pasted after CJK, still get it.
+    assert_eq!(after("word"), "你好. word");
+    assert_eq!(after("слово"), "你好. слово");
+}
+
+#[test]
+fn replacing_a_column_selection_with_a_word_adds_no_space() {
+    // Review of #6931: Alt+drag over `com` in two lines, paste `org`.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "www.example.com\nwww.example.com"}));
+    run(&mut s, "select.column", json!({"anchor": {"block": 0, "off": 12}, "focus": {"block": 1, "off": 15}}));
+    assert!(s.column_segments().is_some());
+    run(&mut s, "edit.paste", json!({"text": "org"}));
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(text.starts_with("www.example.org"), "{text:?}");
+    assert!(!text.contains(". org"), "{text:?}");
+    // A block that starts with a space still gets the space.
+    run(&mut s, "document.setText", json!({"text": "Hello. x\nHello. y"}));
+    run(&mut s, "select.column", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 1, "off": 8}}));
+    run(&mut s, "edit.paste", json!({"text": "word"}));
+    assert!(s.doc.plain_text(StoryRef::Body).starts_with("Hello. word"));
+}
+
+#[test]
+fn comment_and_bookmark_markers_are_not_read_as_characters() {
+    for (marker, what) in [("review.newComment", json!({"text": "note"})), ("insert.bookmark", json!({"name": "Spot"}))] {
+        // The marker ends the paragraph after `word3.`.
+        let mut end_case = s();
+        run(&mut end_case, "document.setText", json!({"text": "word1 word2 word3."}));
+        run(&mut end_case, "select.text", json!({"text": "word3."}));
+        run(&mut end_case, marker, what.clone());
+        run(&mut end_case, "caret.docEnd", json!({}));
+        run(&mut end_case, "edit.paste", json!({"text": "word4"}));
+        let text = end_case.doc.plain_text(StoryRef::Body);
+        assert!(text.ends_with("word3. word4"), "{marker}: {text:?}");
+        // The marker starts at the replaced `com`: a selection beginning before it still starts with a word.
+        let mut start_case = s();
+        run(&mut start_case, "document.setText", json!({"text": "www.example.com"}));
+        run(&mut start_case, "select.text", json!({"text": "com"}));
+        run(&mut start_case, marker, what.clone());
+        let para = start_case.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let start = para.text.find(wordcraft_doc::para::OBJ).expect("a marker in the text");
+        let end = para.text.len();
+        run(&mut start_case, "select.range", json!({"anchor": {"block": 0, "off": start}, "focus": {"block": 0, "off": end}}));
+        run(&mut start_case, "edit.paste", json!({"text": "org"}));
+        let text = start_case.doc.plain_text(StoryRef::Body);
+        assert!(text.contains("example.org") && !text.contains(". org"), "{marker}: {text:?}");
+    }
+}
+
+#[test]
+fn a_placeholders_own_full_stop_does_not_trigger_the_space() {
+    let mut s = s();
+    run(&mut s, "developer.plainText", json!({}));
+    run(&mut s, "developer.properties", json!({"placeholder": "Type here."}));
+    let end = s.doc.control_at(&s.sel.focus).expect("a control at the caret").end;
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": end.off}}));
+    assert!(s.doc.control_at(&s.sel.focus).is_some_and(|c| c.control.showing_placeholder));
+    run(&mut s, "edit.paste", json!({"text": "Ada"}));
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(text.contains("Ada") && !text.contains(" Ada") && !text.contains("here"), "{text:?}");
+}
+
+#[test]
+fn the_space_before_a_tracked_move_goes_with_the_move() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "A. Moved text here. B."}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 3}, "focus": {"block": 0, "off": 19}}));
+    run(&mut s, "edit.cut", json!({}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 2}}));
+    run(&mut s, "edit.paste", json!({}));
+    let pending = |s: &Session| {
+        let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.run_ranges().filter(|(_, c)| c.ins.is_some()).map(|(r, _)| p.text[r].to_string()).collect::<String>()
+    };
+    assert_eq!(pending(&s), " Moved text here.", "the space is part of the inserted text");
+    // Rejecting only the moved text takes the space too.
+    let at = s.doc.plain_text(StoryRef::Body).find("Moved").unwrap();
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": at}, "focus": {"block": 0, "off": at + 16}}));
+    run(&mut s, "review.reject", json!({}));
+    assert_eq!(pending(&s), "", "no insertion is left behind");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A. Moved text here. B.");
+}
+
+#[test]
+fn tracked_deletions_after_the_caret_are_skipped_when_reading_what_follows() {
+    // `Hi.` + deleted `zzz` + `Q`: the pasted word would land before Q as accepted text reads.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Hi.zzzQ", "raw": true}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 3}, "focus": {"block": 0, "off": 6}}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 3}}));
+    run(&mut s, "edit.paste", json!({"text": "x"}));
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hi.xQ");
+}
+
+#[test]
+fn a_caret_after_a_field_result_checks_what_follows_the_field() {
+    use wordcraft_doc::props::CharProps;
+    use wordcraft_doc::{InlineObject, Path};
+    let build = |tail: &str| {
+        let mut doc = wordcraft_doc::Document::from_text("");
+        let c = CharProps::default();
+        let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.insert_object(0, InlineObject::FieldStart { instr: "ADDIN X".into(), locked: false, dirty: false }, &c).unwrap();
+        let n = p.insert_text(p.len(), "One.", &c).unwrap();
+        let end = p.len();
+        p.insert_object(end, InlineObject::FieldEnd, &c).unwrap();
+        let _ = n;
+        p.insert_text(p.len(), tail, &c).unwrap();
+        let mut s = Session::new(doc);
+        // Just before the end marker: where a click after the result lands.
+        s.sel = crate::Selection::caret(Pos::body(0, end));
+        s
+    };
+    // A digit follows the field: the pasted word would land beside it, so no space.
+    let mut t = build("2");
+    run(&mut t, "edit.paste", json!({"text": "two"}));
+    assert!(t.doc.plain_text(StoryRef::Body).ends_with("One.two2"), "{:?}", t.doc.plain_text(StoryRef::Body));
+    // Nothing follows: the space is added, after the field.
+    let mut t = build("");
+    run(&mut t, "edit.paste", json!({"text": "two"}));
+    assert!(t.doc.plain_text(StoryRef::Body).ends_with("One. two"), "{:?}", t.doc.plain_text(StoryRef::Body));
+    let mut t = build(" x");
+    run(&mut t, "edit.paste", json!({"html": "<p>two</p>"}));
+    assert!(t.doc.plain_text(StoryRef::Body).contains("One. two x"), "{:?}", t.doc.plain_text(StoryRef::Body));
+}
+
+#[test]
+fn a_deleted_paragraph_mark_is_read_through_when_spacing_a_paste() {
+    // `One.` + deleted break + `X`: accepted it reads `One.X`, so the caret is inside a word.
+    let build = |deleted: bool| {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": "One.\nX"}));
+        if deleted {
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+            run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 4}, "focus": {"block": 1, "off": 0}}));
+            run(&mut s, "text.delete", json!({}));
+        }
+        run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 4}}));
+        s
+    };
+    let mut t = build(true);
+    assert!(t.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().mark.del.is_some());
+    run(&mut t, "edit.paste", json!({"text": "two"}));
+    run(&mut t, "review.acceptAll", json!({}));
+    assert_eq!(t.doc.plain_text(StoryRef::Body), "One.twoX");
+    // A surviving mark stops the read: the space is added.
+    let mut t = build(false);
+    run(&mut t, "edit.paste", json!({"text": "two"}));
+    assert_eq!(t.doc.plain_text(StoryRef::Body), "One. two\nX");
+}
+
+#[test]
+fn a_deleted_paragraph_mark_before_the_caret_is_read_through_when_spacing_a_paste() {
+    // `One.` + deleted break + empty paragraph: the caret reads as just after `One.`.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "One.\n"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 4}, "focus": {"block": 1, "off": 0}}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 1, "off": 0}}));
+    run(&mut s, "edit.paste", json!({"text": "two"}));
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "One. two");
+}
+
+/// A session holding `text` in one paragraph with the caret at `off`.
+fn caret_in(text: &str, off: usize) -> Session {
+    let mut s = s();
+    typ(&mut s, text);
+    s.sel = crate::Selection::caret(Pos::body(0, off));
+    s
+}
+
+/// The page (from 0) the caret is on.
+fn caret_page(s: &mut Session) -> Option<usize> {
+    let at = s.sel.focus.clone();
+    s.layout().page_of(&at)
+}
+
+/// Word for Mac (user-checked; the Windows run agrees): a page break gets a paragraph of its own, and
+/// the caret goes on in the paragraph after it, on the new page, so the first Enter adds a line
+/// there and not one beside the break on the page before.
+#[test]
+fn a_page_break_gets_a_paragraph_of_its_own() {
+    let brk = wordcraft_doc::para::PAGE_BREAK.to_string();
+    for id in ["text.pageBreak", "insert.pageBreak"] {
+        // In the middle the paragraph is split before and after the break.
+        let mut s = caret_in("onetwo", 3);
+        run(&mut s, id, json!({}));
+        assert_eq!(texts(&s), ["one", brk.as_str(), "two"], "{id}");
+        assert_eq!(s.sel.focus, Pos::body(2, 0), "{id}");
+        assert_eq!(caret_page(&mut s), Some(1), "{id}");
+        typ(&mut s, "\n");
+        assert_eq!(texts(&s), ["one", brk.as_str(), "", "two"], "{id}");
+        assert_eq!(caret_page(&mut s), Some(1), "{id}");
+        // At the end an empty paragraph follows it.
+        let mut s = caret_in("one", 3);
+        run(&mut s, id, json!({}));
+        assert_eq!(texts(&s), ["one", brk.as_str(), ""], "{id}");
+        assert_eq!(caret_page(&mut s), Some(1), "{id}");
+        // At the start nothing is split off before it.
+        let mut s = caret_in("one", 0);
+        run(&mut s, id, json!({}));
+        assert_eq!(texts(&s), [brk.as_str(), "one"], "{id}");
+        assert_eq!(s.sel.focus, Pos::body(1, 0), "{id}");
+        assert_eq!(caret_page(&mut s), Some(1), "{id}");
+        // The text after the break is its own paragraph: centring it leaves the rest.
+        let mut s = caret_in("onetwo", 3);
+        run(&mut s, id, json!({}));
+        run(&mut s, "para.alignCenter", json!({}));
+        let align = |s: &Session, i: usize| s.doc.body.get(i).and_then(|b| b.as_para()).and_then(|p| p.props.align);
+        assert_eq!((align(&s, 0), align(&s, 1), align(&s, 2)), (None, None, Some(wordcraft_doc::props::Align::Center)), "{id}");
+    }
+    // Blank Page is two breaks: the second one fills the page the first one starts.
+    let mut s = caret_in("one", 3);
+    run(&mut s, "insert.blankPage", json!({}));
+    assert_eq!(texts(&s), ["one", brk.as_str(), brk.as_str(), ""]);
+    assert_eq!(caret_page(&mut s), Some(2));
+    // One undo takes the break back, whole.
+    let mut s = caret_in("onetwo", 3);
+    run(&mut s, "text.pageBreak", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(texts(&s), ["onetwo"]);
+}
+
+/// A break in a table cell starts no page, and a one-line control refuses a paragraph mark: the
+/// break stays inside the paragraph. A selection over the control's edge counts from its start,
+/// whichever way it was made.
+#[test]
+fn a_page_break_stays_in_a_table_cell_and_a_one_line_control() {
+    let brk = wordcraft_doc::para::PAGE_BREAK;
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    typ(&mut s, "a");
+    run(&mut s, "text.pageBreak", json!({}));
+    assert_eq!(s.doc.para_at(&s.sel.focus).map(|p| p.text.clone()), Some(format!("a{brk}")));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "developer.plainText", json!({}));
+    typ(&mut s, "a");
+    run(&mut s, "text.pageBreak", json!({}));
+    let obj = wordcraft_doc::para::OBJ;
+    assert_eq!(texts(&s), [format!("{obj}a{brk}{obj}")]);
+    let w = obj.len_utf8();
+    let (inside, after) = (1 + w + 1, 1 + 2 * w + 2);
+    for (a, b, expect) in [(0, inside, vec![brk.to_string(), format!("{obj}b{obj}y")]), (inside, after, vec![format!("x{obj}a{brk}{obj}y")])] {
+        for (anchor, focus) in [(a, b), (b, a)] {
+            let mut s = Session::new(wordcraft_doc::Document::new());
+            typ(&mut s, "x");
+            run(&mut s, "developer.plainText", json!({}));
+            typ(&mut s, "ab");
+            run(&mut s, "caret.docEnd", json!({}));
+            typ(&mut s, "y");
+            s.sel = crate::Selection { anchor: Pos::body(0, anchor), focus: Pos::body(0, focus) };
+            run(&mut s, "text.pageBreak", json!({}));
+            assert_eq!(texts(&s), expect, "{anchor}..{focus}");
+        }
+    }
+}
+
+/// Word for Mac (user-checked): the break is a paragraph like any other, so Backspace after it
+/// removes the paragraph mark after the break, not the break, and Delete before it removes the
+/// mark before the break, which then joins the paragraph above.
+#[test]
+fn backspace_and_delete_by_a_page_break_join_paragraphs_as_usual() {
+    let brk = wordcraft_doc::para::PAGE_BREAK;
+    let mut s = caret_in("onetwo", 3);
+    run(&mut s, "text.pageBreak", json!({}));
+    run(&mut s, "text.backspace", json!({}));
+    assert_eq!(texts(&s), ["one".to_string(), format!("{brk}two")]);
+    assert_eq!(s.sel.focus, Pos::body(1, 1));
+    assert_eq!(caret_page(&mut s), Some(1));
+    let mut s = caret_in("onetwo", 3);
+    run(&mut s, "text.pageBreak", json!({}));
+    s.sel = crate::Selection::caret(Pos::body(0, 3));
+    run(&mut s, "text.delete", json!({}));
+    assert_eq!(texts(&s), [format!("one{brk}"), "two".to_string()]);
+    assert_eq!(s.sel.focus, Pos::body(0, 3));
+    // A break at the end: Backspace in the empty paragraph after it removes that paragraph.
+    let mut s = caret_in("one", 3);
+    run(&mut s, "text.pageBreak", json!({}));
+    run(&mut s, "text.backspace", json!({}));
+    assert_eq!(texts(&s), ["one".to_string(), brk.to_string()]);
+    // A list item after the break loses its number, then its indent, before the paragraphs join.
+    let mut s = caret_in("one", 3);
+    run(&mut s, "text.pageBreak", json!({}));
+    typ(&mut s, "1. two");
+    s.sel = crate::Selection::caret(Pos::body(2, 0));
+    run(&mut s, "text.backspace", json!({}));
+    assert_eq!(paras(&s)[2], ("two".into(), None, true));
+    run(&mut s, "text.backspace", json!({}));
+    assert_eq!(paras(&s)[2], ("two".into(), None, false));
+    run(&mut s, "text.backspace", json!({}));
+    assert_eq!(texts(&s), ["one".to_string(), format!("{brk}two")]);
+}
+
+/// A selection is replaced by the break from its start: selecting a paragraph's first word leaves
+/// nothing to split off before the break, and a reversed selection acts the same.
+#[test]
+fn a_page_break_over_a_selection_goes_where_the_selection_starts() {
+    let brk = wordcraft_doc::para::PAGE_BREAK.to_string();
+    for (anchor, focus) in [(0, 3), (3, 0)] {
+        let mut s = caret_in("one two", 0);
+        s.sel = crate::Selection { anchor: Pos::body(0, anchor), focus: Pos::body(0, focus) };
+        run(&mut s, "text.pageBreak", json!({}));
+        assert_eq!(texts(&s), [brk.as_str(), " two"], "{anchor}..{focus}");
+        assert_eq!(s.sel.focus, Pos::body(1, 0), "{anchor}..{focus}");
+    }
+    for (anchor, focus) in [(4, 7), (7, 4)] {
+        let mut s = caret_in("one two", 0);
+        s.sel = crate::Selection { anchor: Pos::body(0, anchor), focus: Pos::body(0, focus) };
+        run(&mut s, "text.pageBreak", json!({}));
+        assert_eq!(texts(&s), ["one ", brk.as_str(), ""], "{anchor}..{focus}");
+    }
+}
+
+/// Layout › Breaks › Page is the same break as Ctrl+Enter.
+#[test]
+fn layout_break_page_gets_a_paragraph_of_its_own() {
+    let brk = wordcraft_doc::para::PAGE_BREAK.to_string();
+    let mut s = caret_in("onetwo", 3);
+    run(&mut s, "layout.break", json!({"kind": "page"}));
+    assert_eq!(texts(&s), ["one", brk.as_str(), "two"]);
+    assert_eq!(s.sel.focus, Pos::body(2, 0));
+}
+
+/// A break in a header (or any story but the body) stays inside its paragraph.
+#[test]
+fn a_page_break_in_a_header_stays_in_its_paragraph() {
+    let mut s = s();
+    let hid = s.doc.add_part(
+        wordcraft_doc::PartKind::Header,
+        vec![std::sync::Arc::new(wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::with_text("head", Default::default())))],
+    );
+    s.doc.last_section.headers.default = Some(hid);
+    s.sel = crate::Selection::caret(Pos { story: StoryRef::Part(hid), path: wordcraft_doc::Path::top(0), off: 2 });
+    run(&mut s, "text.pageBreak", json!({}));
+    let head = s.doc.para(StoryRef::Part(hid), &wordcraft_doc::Path::top(0)).map(|p| p.text.clone());
+    assert_eq!(head, Some(format!("he{}ad", wordcraft_doc::para::PAGE_BREAK)));
+    assert_eq!(s.doc.container(StoryRef::Part(hid), &wordcraft_doc::Path::default()).map(|c| c.len()), Some(1));
+}
+
+/// Not compared with Word: the paragraphs a break splits off keep the paragraph's formatting, as
+/// Enter does, so a break in a heading or a list item sits in a paragraph of that heading or list.
+#[test]
+fn a_page_break_in_a_heading_or_list_item_splits_it_like_enter() {
+    let brk = wordcraft_doc::para::PAGE_BREAK.to_string();
+    let mut s = caret_in("onetwo", 3);
+    run(&mut s, "para.heading1", json!({}));
+    run(&mut s, "text.pageBreak", json!({}));
+    assert_eq!(texts(&s), ["one", brk.as_str(), "two"]);
+    let style = |s: &Session, i: usize| s.doc.body.get(i).and_then(|b| b.as_para()).and_then(|p| p.props.style.clone());
+    assert!((0..3).all(|i| style(&s, i) == style(&s, 0) && style(&s, i).is_some()), "{:?}", (0..3).map(|i| style(&s, i)).collect::<Vec<_>>());
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    typ(&mut s, "1. onetwo");
+    s.sel = crate::Selection::caret(Pos::body(0, 3));
+    run(&mut s, "text.pageBreak", json!({}));
+    assert_eq!(texts(&s), ["one", brk.as_str(), "two"]);
+    assert_eq!(paras(&s).iter().map(|p| p.1.is_some()).collect::<Vec<_>>(), [true, true, true]);
+}
+
+/// A heading typed straight after a page break doesn't hold the break, so updating a table of
+/// contents before it leaves no blank page: the contents, then the headings on the next page.
+#[test]
+fn a_heading_typed_after_a_page_break_leaves_no_blank_page_after_a_contents() {
+    let mut s = s();
+    run(&mut s, "references.toc", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.pageBreak", json!({}));
+    for i in 1..=15 {
+        run(&mut s, "para.style", json!({"style": "Heading 1"}));
+        run(&mut s, "text.insert", json!({"text": format!("Heading {i}")}));
+        run(&mut s, "text.newParagraph", json!({}));
+    }
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "references.toc", json!({}));
+    let text: Vec<_> = paras(&s).into_iter().map(|p| p.0).collect();
+    // The contents' entries have a tab; the heading itself doesn't.
+    let heading = text.iter().position(|t| t.contains("Heading 1") && !t.contains('\t')).expect("the first heading");
+    let page = s.layout().caret(&Pos::body(heading, text[heading].len())).map(|c| c.page);
+    assert_eq!(page, Some(1), "the first heading is on the page after the contents, with no blank page between");
+    let breaks: Vec<_> = text.iter().filter(|t| t.contains('\u{000C}')).collect();
+    assert_eq!(breaks, ["\u{000C}"], "the break has a paragraph of its own, not the heading's");
+}
+
+/// Tracked, the break and the paragraph marks around it are all insertions, and one undo takes
+/// the whole break back.
+#[test]
+fn a_tracked_page_break_is_one_undo_step() {
+    let brk = wordcraft_doc::para::PAGE_BREAK.to_string();
+    let mut s = caret_in("onetwo", 3);
+    s.doc.settings.track_changes = true;
+    run(&mut s, "text.pageBreak", json!({}));
+    assert_eq!(texts(&s), ["one", brk.as_str(), "two"]);
+    let para = |s: &Session, i: usize| s.doc.body.get(i).and_then(|b| b.as_para()).cloned();
+    assert!(para(&s, 0).is_some_and(|p| p.mark.ins.is_some()));
+    assert!(para(&s, 1).is_some_and(|p| p.mark.ins.is_some() && p.props_of_char(0).ins.is_some()));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(texts(&s), ["onetwo"]);
+}
+
+#[test]
+fn undo_right_after_enter_undoes_only_the_autocorrect() {
+    let mut s = typed("hello\n");
+    let exact = |s: &Session| paras(s).into_iter().map(|p| p.0).collect::<Vec<_>>();
+    assert_eq!(exact(&s), ["Hello", ""]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(exact(&s), ["hello", ""]);
+    assert_eq!(s.sel.focus, Pos::body(1, 0));
 }

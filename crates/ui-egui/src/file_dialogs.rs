@@ -1,50 +1,34 @@
 //! File dialogs (Open, Save As, Export, Insert/Change Picture) that don't freeze the window (#94).
 //!
-//! A host with [`Services::file_dialog`](crate::Services::file_dialog) shows the native dialog
-//! without blocking the UI thread and sends the answer back later; [`WordApp::logic`] picks it up
-//! on a later frame and finishes what the dialog was for (open the file, save and carry on with a
-//! pending New/Open/Close, export, insert the picture). A host with only the blocking
-//! `pick_open` / `pick_save` gets the same follow-up straight away. One dialog at a time: asking
+//! Every dialog is a ticket on the host's file service (`host.files().pick`). [`WordApp::logic`]
+//! takes the answer on a later frame and finishes what the dialog was for (open the file, save
+//! and carry on with a pending New/Open/Close, export, insert the picture). A service that
+//! already holds the answer finishes the job inside the request. One dialog at a time: asking
 //! for another while one is open does nothing.
 //!
-//! When the host can't show a system dialog at all (a Linux desktop with neither a file chooser
-//! portal nor zenity, #576) it answers with an error, and the app finishes the job in its own
-//! [`file_browser`](crate::file_browser) instead.
+//! When no system dialog can open (a Linux desktop with neither a file chooser portal nor
+//! zenity, #576) the service opens the framework's fallback chooser itself; the app only asks
+//! for it by name with [`PickRequest::fallback`].
 
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::collections::VecDeque;
 
+#[cfg(not(target_arch = "wasm32"))]
+use craft::host::PickKind;
+use craft::host::{PickId, PickRequest, Picked};
 use serde_json::{Value, json};
 
 use crate::WordApp;
 
-/// A file dialog the app asks the host to show ([`Services::file_dialog`](crate::Services::file_dialog)).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FileDialogRequest {
-    /// Pick a file to open; `purpose` says what for (`document`, `picture`, `recipients`, `font`,
-    /// `sources`), as for `pick_open`.
-    Open { purpose: String },
-    /// Pick one or more files (Add Font…); the answer lists every one picked.
-    OpenMany { purpose: String },
-    /// Pick a path to save to, given a suggested file name and, if it matters, the folder to
-    /// start in (Save as Word Template starts in the user templates folder, #2852).
-    Save { name: String, dir: Option<String> },
-}
-
-/// The host's answer to a [`FileDialogRequest`]: the picked paths (one for everything but
-/// [`FileDialogRequest::OpenMany`]), empty when the user cancelled, or an error when no system
-/// dialog could be shown (the app then shows its own).
-pub type FileDialogAnswer = Result<Vec<String>, String>;
-
 /// Most font files one Add Font pick tries; the rest of a bigger selection is skipped.
 const MAX_FONTS_PER_PICK: usize = 2000;
 
-const PICTURES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "wmf", "emf"];
+/// Picture suffixes shared by native/web choosers, drop dispatch and copied-file paste.
+pub const PICTURES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "wmf", "emf"];
 const DOCUMENTS: &[&str] =
     &["docx", "docm", "dotx", "dotm", "doc", "dot", "odt", "ott", "fodt", "rtf", "txt", "md", "html", "htm", "mht", "mhtml", "tex", "json", "xml"];
 
 /// The file types Open offers, as (label, extensions; `*` is any file): pictures for Insert/Change
 /// Picture, recipient lists for Select Recipients › Use an Existing List…, documents otherwise.
-/// The host's system dialog and the built-in browser offer the same.
 pub fn open_filters(purpose: &str) -> &'static [(&'static str, &'static [&'static str])] {
     match purpose {
         "picture" => &[("Pictures", PICTURES)],
@@ -55,18 +39,99 @@ pub fn open_filters(purpose: &str) -> &'static [(&'static str, &'static [&'stati
     }
 }
 
+/// Whether a file name has a picture suffix offered by the Insert/Change Picture chooser.
+pub(crate) fn is_picture_name(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, ext)| PICTURES.iter().any(|known| known.eq_ignore_ascii_case(ext)))
+}
+
+/// `request` with the file types `open_filters` offers for `purpose`.
+fn with_open_filters(mut request: PickRequest, purpose: &str) -> PickRequest {
+    for (label, exts) in open_filters(purpose) {
+        request = request.filter(tl!(label), exts);
+    }
+    request
+}
+
+/// Apply the selected local folder to document Open and the save/export of an unsaved document.
+/// The file service keeps explicit and previously used folders ahead of this fallback.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_default_folder(req: PickRequest, saved: Option<&str>, has_path: bool) -> PickRequest {
+    let applies = match (req.kind, req.purpose.as_str()) {
+        (PickKind::Open, "document") => true,
+        (PickKind::Save, "document" | "export") => !has_path,
+        _ => false,
+    };
+    if applies
+        && req.directory.is_none()
+        && req.default_directory.is_none()
+        && let Some(folder) = usable_default_location(saved)
+    {
+        return req.default_directory(folder);
+    }
+    req
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// How often this test thread asked whether the saved default folder is usable.
+    pub(crate) static DEFAULT_FOLDER_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A setting read from disk may no longer name an existing local folder. Check the path's
+/// shape before touching the filesystem, since a network path could make Windows authenticate.
+#[cfg(not(target_arch = "wasm32"))]
+fn usable_default_location(saved: Option<&str>) -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    DEFAULT_FOLDER_CHECKS.with(|checks| checks.set(checks.get() + 1));
+    let folder = saved?.trim();
+    wordcraft_engine::cmd::user_templates::check_dir(folder).ok()?;
+    let path = std::path::Path::new(folder);
+    path.is_dir().then(|| path.to_path_buf())
+}
+
+/// A path as the status line shows it: isolated in a right-to-left interface, unchanged otherwise.
+fn interface_path(path: &str) -> String {
+    let dir = if crate::i18n::current().rtl() { craft::i18n::Direction::Rtl } else { craft::i18n::Direction::Ltr };
+    craft::i18n::path(path, dir)
+}
+
+/// The name an embedded file is downloaded under in the browser (#8823 review). A host page takes
+/// a copy (`saveAs` false) under the document's own name as a Save of the document, so a file
+/// named like the document (`Report.docx` inside `Report.docx`) goes out as
+/// `Report (embedded).docx` rather than over it.
+fn embedded_download_name(name: &str, document: Option<&std::path::Path>) -> String {
+    let own = document.and_then(|p| p.file_name()).and_then(|n| n.to_str());
+    if !own.is_some_and(|own| own.to_lowercase() == name.to_lowercase()) {
+        return name.to_string();
+    }
+    let path = std::path::Path::new(name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    // A file name, not display text: no bidi isolate marks around a right-to-left stem.
+    let renamed = crate::i18n::fmt_plain(tl!("{name} (embedded)"), &[("name", stem)]);
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) => format!("{renamed}.{ext}"),
+        None => renamed,
+    }
+}
+
 /// What to do with the path picked in a dialog.
 pub(crate) enum AfterPick {
     /// Open the picked document from the window showing `document` ([`WordApp::open_file`]).
     OpenDocument { document: u64 },
     /// Insert the picked picture, or replace the pending Change Picture target.
     Picture,
+    /// Insert the contents of the picked file at the caret.
+    #[cfg(not(target_arch = "wasm32"))]
+    Object { document: u64 },
     /// Save the document there, then carry on.
     SaveAs { after: AfterSave, document: u64 },
     /// Save a copy there in this format (`pdf`, `docx`, `png`…).
     Export { ext: String },
     /// Write the PDF of these print settings there (File › Print › Save these pages as PDF).
     PrintPdf { settings: Value },
+    /// Save this embedded object's file there (#8823), if the window still shows `document`. The
+    /// bytes are taken when the dialog opens, so a selection change meanwhile can't swap the file.
+    Embedded { document: u64, bytes: std::sync::Arc<Vec<u8>> },
     /// Load the picked CSV/TSV/text file or spreadsheet as the mail-merge recipients (#240, #334).
     Recipients,
     /// Add every picked font file (#582, #1789).
@@ -75,11 +140,6 @@ pub(crate) enum AfterPick {
     /// document through Manage Sources (#2640).
     #[cfg(not(target_arch = "wasm32"))]
     Sources,
-    /// Hand the picked path to the open dialog (`WordApp::dialog_pick`): Templates and Add-ins,
-    /// Organizer (#377).
-    ForDialog,
-    /// Put the picked document into the Compare dialog (original or revised, #412).
-    ComparePath { revised: bool },
 }
 
 /// What to do once Save As has written the document.
@@ -87,132 +147,266 @@ pub(crate) enum AfterSave {
     Nothing,
     /// The AutoSave switch asked for the save: turn AutoSave on.
     AutoSave,
-    /// "Save changes?" answered Save: run the command it held back (New, Open, Close…), as long as
-    /// the document is safely written and is still the one the prompt asked about.
-    Continue {
-        then: String,
-        params: Value,
-        document: u64,
-    },
+    /// "Save changes?" answered Save: the command it held back (New, Open, Close…) lives in
+    /// `closing` and runs once the document is safely written and is still the one asked about.
+    Closing,
 }
 
-/// A dialog the host is showing; the answer arrives on `rx` (`None`: cancelled).
+/// Holds requests in their opening order until the desktop can show each on its owner's window.
+#[derive(Default)]
+pub(crate) struct FilePanelQueue {
+    waiting: VecDeque<u64>,
+    active: Option<u64>,
+}
+
+enum FilePick {
+    Queued(PickRequest),
+    Submitted(PickId),
+}
+
+/// A dialog queued for, or submitted to, the file service.
 pub(crate) struct PendingDialog {
-    rx: Receiver<FileDialogAnswer>,
-    req: FileDialogRequest,
+    pick: FilePick,
     after: AfterPick,
+    /// The folders in force when it opened: an agent's, when its input or request asked
+    /// ([`crate::agents`]). Its answer arrives on a later frame and is handled inside them, so a
+    /// path an agent typed into the fallback chooser can't reach outside them.
+    roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
 }
 
 /// How asking for a file went.
 pub(crate) enum Asked {
     /// Another file dialog is still open; nothing happened.
     Busy,
-    /// The host shows the dialog; the answer is handled on a later frame.
+    /// The service shows the dialog; the answer is handled on a later frame.
     Pending,
-    /// The host answered straight away and the follow-up ran.
+    /// The service answered on its first poll and the follow-up ran.
     Done(Result<Value, String>),
 }
 
 impl WordApp {
-    /// Whether a file dialog is open (its answer hasn't arrived yet), the host's or the built-in one.
+    /// Queue picks locally for a desktop host that parents panels by window.
+    pub fn with_window_file_panels(mut self) -> Self {
+        self.file_panel_queue = Some(FilePanelQueue::default());
+        self
+    }
+
+    /// The owner of the current panel, or of the oldest request waiting to show.
+    pub fn file_panel_owner(&mut self) -> Option<u64> {
+        let queue = self.file_panel_queue.as_mut()?;
+        if self.host.files().pending_pick().is_some() {
+            return queue.active;
+        }
+        queue.active = None;
+        while let Some(&owner) = self.file_panel_queue.as_ref()?.waiting.front() {
+            if self.window_file_dialog_mut(owner).is_some_and(|dialog| matches!(dialog.pick, FilePick::Queued(_))) {
+                return Some(owner);
+            }
+            self.file_panel_queue.as_mut()?.waiting.pop_front();
+        }
+        None
+    }
+
+    /// Submit the oldest queued pick for its owner. The desktop host chooses the panel's parent.
+    pub fn submit_file_panel(&mut self, owner: u64) {
+        let Some(queue) = self.file_panel_queue.as_mut() else { return };
+        if queue.active.is_some() || queue.waiting.front() != Some(&owner) {
+            return;
+        }
+        let Some(FilePick::Queued(request)) = self.window_file_dialog_mut(owner).map(|dialog| &dialog.pick) else { return };
+        let request = request.clone();
+        let id = self.host.files().pick(request);
+        if let Some(dialog) = self.window_file_dialog_mut(owner) {
+            dialog.pick = FilePick::Submitted(id);
+        }
+        if let Some(queue) = self.file_panel_queue.as_mut() {
+            queue.waiting.pop_front();
+            queue.active = Some(owner);
+        }
+    }
+
+    /// Whether a file dialog is open (its answer hasn't arrived yet).
     pub fn file_dialog_open(&self) -> bool {
-        self.file_dialog.is_some() || self.file_browser_open()
+        self.file_dialog.is_some()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn file_browser_open(&self) -> bool {
-        self.file_browser.open.is_some()
+    /// Forces the fallback chooser for every file dialog (`WORDCRAFT_FILE_DIALOG=builtin`).
+    pub fn with_fallback_chooser(mut self, on: bool) -> Self {
+        self.fallback_chooser = on;
+        self
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn file_browser_open(&self) -> bool {
-        false
-    }
-
-    /// Ask the host for a file and do `after` with the answer: now for a blocking dialog, on a
-    /// later frame for an asynchronous one. Ignored while another dialog is open.
-    pub(crate) fn ask_file(&mut self, req: FileDialogRequest, after: AfterPick) -> Asked {
+    /// Ask the file service for a file and do `after` with the answer. Called in the pass of the
+    /// user's gesture, since the browser's picker needs its activation. Ignored while another
+    /// dialog is open.
+    pub(crate) fn ask_file(&mut self, req: PickRequest, after: AfterPick) -> Asked {
         if self.file_dialog_open() {
             log::debug!("file dialog already open; ignoring {req:?}");
             self.status(tl!("A file dialog is already open."));
             return Asked::Busy;
         }
-        if let Some(show) = &self.services.file_dialog {
-            let rx = show(req.clone());
-            self.file_dialog = Some(PendingDialog { rx, req, after });
-            // A host that answered at once (or failed to show anything) is handled right away.
-            return self.poll_file_dialog().map_or(Asked::Pending, Asked::Done);
-        }
-        let picked = match &req {
-            FileDialogRequest::Open { purpose } | FileDialogRequest::OpenMany { purpose } => {
-                self.services.pick_open.as_ref().and_then(|f| f(purpose))
-            }
-            FileDialogRequest::Save { name, .. } => self.services.pick_save.as_ref().and_then(|f| f(name)),
+        #[cfg(not(target_arch = "wasm32"))]
+        let req = with_default_folder(req, self.session.prefs.default_file_location.as_deref(), self.session.path.is_some());
+        let fallback = req.fallback || self.fallback_chooser;
+        let request = req.fallback(fallback);
+        let pick = if let Some(queue) = &mut self.file_panel_queue {
+            queue.waiting.push_back(self.windows.shown());
+            FilePick::Queued(request)
+        } else {
+            FilePick::Submitted(self.host.files().pick(request))
         };
-        Asked::Done(self.finish_pick(after, picked))
+        self.file_dialog = Some(PendingDialog { pick, after, roots: wordcraft_engine::file_access::current() });
+        // A service that answered at once is handled right away.
+        self.poll_file_dialog().map_or(Asked::Pending, Asked::Done)
     }
 
     /// Pick up the answer of an open file dialog, if it has arrived (every frame, from `logic`),
     /// and finish what it was for. `None` while there is nothing to finish.
     pub(crate) fn poll_file_dialog(&mut self) -> Option<Result<Value, String>> {
-        let answer = match self.file_dialog.as_ref().map(|d| d.rx.try_recv()) {
-            None | Some(Err(TryRecvError::Empty)) => return None,
-            Some(Ok(answer)) => answer,
-            // The host dropped the dialog without an answer: as good as cancelled.
-            Some(Err(TryRecvError::Disconnected)) => Ok(Vec::new()),
-        };
+        let FilePick::Submitted(id) = self.file_dialog.as_ref()?.pick else { return None };
+        let picked = self.host.files().take_answer(id)?;
         let d = self.file_dialog.take()?;
-        match answer {
-            Ok(picked) => Some(self.finish_picks(d.after, picked)),
-            Err(reason) => {
-                log::warn!("no system file dialog ({reason}); showing the built-in file browser");
-                self.dialog_unavailable(d.req, d.after)
+        if matches!(d.after, AfterPick::Recipients) {
+            self.recipient_list_pending = false;
+        }
+        let roots = d.roots.clone();
+        wordcraft_engine::file_access::confine(roots.as_ref(), || self.finish_dialog(d, picked))
+    }
+
+    /// Finishes what the dialog `d` was for with its answer `picked`.
+    fn finish_dialog(&mut self, d: PendingDialog, picked: Picked) -> Option<Result<Value, String>> {
+        match picked {
+            Picked::Cancelled => Some(self.finish_pick(d.after, None)),
+            Picked::Unavailable(cause) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.status(craft::dialogs::ui::UnavailableWords::default().sentence(&cause));
+                #[cfg(target_arch = "wasm32")]
+                self.status(format!("No file dialog can open: {cause}"));
+                Some(self.finish_pick(d.after, None))
+            }
+            Picked::Failed(reason) => {
+                // A plain Save As has no prompt to carry the reason to and Backstage hides the
+                // status bar, so the Save As page says it too.
+                if matches!(d.after, AfterPick::SaveAs { after: AfterSave::Nothing, .. }) {
+                    self.fail_save_as(&reason);
+                } else {
+                    self.status(reason);
+                }
+                Some(self.finish_pick(d.after, None))
+            }
+            Picked::Paths(paths) => {
+                let paths = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                Some(self.finish_picks(d.after, paths))
+            }
+            Picked::Saved { path, .. } => Some(self.finish_picks(d.after, vec![path.to_string_lossy().into_owned()])),
+            Picked::Contents(files) => Some(self.finish_contents(d.after, files)),
+            // The page handed the save over as a download: the save finishes under that name, which
+            // the engine answers with `downloaded`, and the document keeps the file it had.
+            Picked::Downloaded(name) => Some(self.finish_pick(d.after, Some(name))),
+        }
+    }
+
+    /// Treat the dialog the service is showing as cancelled, e.g. one that never showed up;
+    /// returns the format of the export it was for, if any. `ui.fileBrowser` reuses it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn give_up_file_dialog(&mut self) -> Option<String> {
+        let d = self.file_dialog.take()?;
+        self.forget_file_pick(d.pick);
+        let export = if let AfterPick::Export { ext } = &d.after { Some(ext.clone()) } else { None };
+        let _ = self.finish_pick(d.after, None);
+        export
+    }
+
+    /// Whether the system picker is waiting for a file to insert with Insert Object.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn object_pick_pending(&self) -> bool {
+        self.file_dialog.as_ref().is_some_and(|pending| matches!(pending.after, AfterPick::Object { .. }))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn forget_file_pick(&mut self, pick: FilePick) {
+        match pick {
+            FilePick::Submitted(id) => self.host.files().forget(id),
+            FilePick::Queued(_) => {
+                if let Some(queue) = &mut self.file_panel_queue {
+                    queue.waiting.retain(|&owner| owner != self.windows.shown());
+                }
             }
         }
     }
 
-    /// Treat the system dialog the host is showing as cancelled, e.g. one that never showed up.
+    /// Use the built-in chooser for the same insertion if the system picker is unavailable.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn give_up_file_dialog(&mut self) {
-        if let Some(d) = self.file_dialog.take() {
-            let _ = self.finish_pick(d.after, None);
+    pub(crate) fn recover_object_picker(&mut self, folder: Option<&str>) -> Option<Result<Value, String>> {
+        if !self.object_pick_pending() {
+            return None;
         }
-    }
-
-    /// The host couldn't show a system dialog (#576): ask in the built-in browser instead, which
-    /// finishes the job later. `None` while it is open.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn dialog_unavailable(&mut self, req: FileDialogRequest, after: AfterPick) -> Option<Result<Value, String>> {
-        self.show_file_browser(req, after, true);
-        None
-    }
-
-    /// The browser has no built-in file browser (it can't list the user's folders): cancelled.
-    #[cfg(target_arch = "wasm32")]
-    fn dialog_unavailable(&mut self, _req: FileDialogRequest, after: AfterPick) -> Option<Result<Value, String>> {
-        Some(self.finish_pick(after, None))
+        let pending = self.file_dialog.take()?;
+        self.forget_file_pick(pending.pick);
+        self.ui.backstage = false;
+        let folder = folder.filter(|path| wordcraft_engine::file_access::check_read(path).is_ok());
+        Some(wordcraft_engine::file_access::confine(pending.roots.as_ref(), || {
+            let mut request = with_open_filters(PickRequest::open("object"), "document").fallback(true);
+            if let Some(folder) = folder.filter(|path| wordcraft_engine::file_access::check_read(path).is_ok()) {
+                request = request.directory(folder);
+            }
+            if let Asked::Done(Err(err)) = self.ask_file(request, pending.after) {
+                return Err(err);
+            }
+            Ok(json!({"open": self.file_dialog_open()}))
+        }))
     }
 
     /// Do what the dialog was for with the picked paths (none: the user cancelled). Only Add Font
     /// takes more than one; the others use the first.
     fn finish_picks(&mut self, after: AfterPick, picked: Vec<String>) -> Result<Value, String> {
         match after {
-            AfterPick::Font if !picked.is_empty() => self.add_fonts(picked),
+            AfterPick::Font if !picked.is_empty() => self.add_fonts(picked.into_iter().map(|p| (p.clone(), json!({"path": p}))).collect()),
             after => self.finish_pick(after, picked.into_iter().next()),
         }
     }
 
-    /// Add each picked font file, going on past the ones that fail, and say how it went in one
-    /// status line (#1789). One file keeps `font.add`'s own result and message.
-    fn add_fonts(&mut self, mut paths: Vec<String>) -> Result<Value, String> {
-        if paths.len() == 1 {
-            return self.run("font.add", json!({"path": paths.remove(0)}));
+    /// Do what the dialog was for with files the host handed over as bytes (the browser's picker
+    /// reads them: a name and the data, no path). Only Add Font takes more than one.
+    fn finish_contents(&mut self, after: AfterPick, mut files: Vec<(String, Vec<u8>)>) -> Result<Value, String> {
+        use wordcraft_engine::cmd::insert::base64_encode;
+        if files.is_empty() {
+            return self.finish_pick(after, None);
         }
-        let skipped = paths.len().saturating_sub(MAX_FONTS_PER_PICK);
-        paths.truncate(MAX_FONTS_PER_PICK);
+        match after {
+            AfterPick::Font => {
+                let fonts = files.into_iter().map(|(name, bytes)| (name.clone(), json!({"name": name, "data": base64_encode(&bytes)}))).collect();
+                self.add_fonts(fonts)
+            }
+            after => {
+                let (name, bytes) = files.swap_remove(0);
+                let data = base64_encode(&bytes);
+                match after {
+                    AfterPick::OpenDocument { .. } => {
+                        let r = self.run("file.open", json!({"path": name, "data": data}));
+                        self.ui.backstage = false;
+                        r
+                    }
+                    AfterPick::Picture => self.insert_or_change_picture(json!({"data": data})),
+                    AfterPick::Recipients => self.load_recipients(json!({"path": name, "data": data})),
+                    _ => Err("this kind of pick answers with a path".into()),
+                }
+            }
+        }
+    }
+
+    /// Add each picked font file, going on past the ones that fail, and say how it went in one
+    /// status line (#1789). Each font is its display name and the `font.add` params that read it;
+    /// one font keeps `font.add`'s own result and message.
+    fn add_fonts(&mut self, mut fonts: Vec<(String, Value)>) -> Result<Value, String> {
+        if fonts.len() == 1 {
+            return self.run("font.add", fonts.remove(0).1);
+        }
+        let skipped = fonts.len().saturating_sub(MAX_FONTS_PER_PICK);
+        fonts.truncate(MAX_FONTS_PER_PICK);
         let (mut added, mut failed) = (0usize, Vec::new());
-        for path in paths {
-            match self.run("font.add", json!({"path": path})) {
+        for (path, params) in fonts {
+            match self.run("font.add", params) {
                 Ok(_) => added += 1,
                 Err(e) => {
                     log::warn!("couldn't add font {path}: {e}");
@@ -256,9 +450,20 @@ impl WordApp {
                 };
                 self.insert_or_change_picture(json!({"path": path}))
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            AfterPick::Object { document } => {
+                self.canvas.focus_page_after_pass();
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                if document != self.session.document_id() {
+                    let error = tl!("The document changed while the file dialog was open.").to_string();
+                    self.status(error.clone());
+                    return Err(error);
+                }
+                self.run("insert.object", json!({"path": path}))
+            }
             AfterPick::Font => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
-                self.add_fonts(vec![path])
+                self.add_fonts(vec![(path.clone(), json!({"path": path}))])
             }
             #[cfg(not(target_arch = "wasm32"))]
             AfterPick::Sources => {
@@ -276,32 +481,72 @@ impl WordApp {
                 }
                 r
             }
-            AfterPick::ForDialog => {
-                let picked = picked.filter(|p| !p.is_empty());
-                let r = json!({"picked": picked});
-                self.dialog_pick = picked;
-                Ok(r)
-            }
             AfterPick::Recipients => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 self.load_recipients(json!({"path": path}))
             }
-            AfterPick::ComparePath { revised } => {
+            AfterPick::Embedded { document, bytes } => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
-                crate::dialogs_review::set_compare_path(self, revised, path);
-                Ok(json!({"picked": true}))
+                if document != self.session.document_id() {
+                    let error = tl!("The document changed while the file dialog was open.").to_string();
+                    self.status(error.clone());
+                    return Err(error);
+                }
+                // The embedded file never replaces an open document, in this window or another:
+                // that window would go on showing the document while its file held something else.
+                if let Err(error) = wordcraft_engine::io::write_file_beside_open(&path, &bytes, &self.session.open_paths()) {
+                    let error = if error == wordcraft_engine::io::OPEN_DOCUMENT_FILE {
+                        tl!("That is an open document. Choose another name for the embedded file.").to_string()
+                    } else {
+                        error
+                    };
+                    self.status(error.clone());
+                    return Err(error);
+                }
+                self.status(crate::i18n::fmt(tl!("Saved {path}"), &[("path", &interface_path(&path))]));
+                Ok(json!({"saved": true, "path": path, "bytes": bytes.len()}))
             }
             AfterPick::Export { ext } => {
-                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
-                let r = if ext == "png" {
-                    self.run("file.exportPng", json!({"path": path}))
-                } else if ext == crate::print_page::EXPORT_WORD_2003 {
-                    self.run("file.saveAs", json!({"path": path, "format": ext}))
-                } else {
-                    self.run("file.saveAs", json!({"path": path}))
+                let Some(mut path) = picked else {
+                    // Cancelled: an earlier refusal is not news any more.
+                    self.clear_export_error();
+                    return Ok(json!({"cancelled": true}));
                 };
-                if r.is_ok() {
-                    self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &crate::i18n::isolate_path(&path))]));
+                let r = if ext == "png" {
+                    self.run("file.exportPng", json!({"path": path, "copy": true}))
+                } else if ext == "xml" || ext == crate::print_page::EXPORT_WORD_2003 {
+                    // The engine takes an explicit format only for an .xml path, and a system Save
+                    // dialog lets the user type any name: give it the extension
+                    // (`notes.docx` becomes `notes.xml`, `notes.v2` `notes.v2.xml`).
+                    let named = crate::print_page::export_name(&path, "xml");
+                    if named != path {
+                        path = named;
+                        // The dialog only confirmed the name it was given, not this one.
+                        if std::path::Path::new(&path).exists() {
+                            // Callers drop the result, so say it where the person sees it.
+                            return Err(self.fail_export(format!("{path} already exists; choose another name")));
+                        }
+                    }
+                    // Word XML even over a Word 2003 XML file, which a save by path would keep.
+                    let format = if ext == "xml" { wordcraft_engine::cmd::file::FORMAT_FLAT_OPC } else { crate::print_page::EXPORT_WORD_2003 };
+                    // An export is a copy: the document keeps its own file and changes (#6131).
+                    self.run("file.saveAs", json!({"path": path, "format": format, "copy": true}))
+                } else {
+                    let suffix = std::path::Path::new(&path).extension().and_then(|ext| ext.to_str()).unwrap_or("");
+                    if wordcraft_engine::io::is_word_package(&suffix.to_ascii_lowercase()) && self.session.doc.has_radio_controls() {
+                        self.clear_export_error();
+                        crate::dialogs::prompts::open_radio_export(self, path);
+                        return Ok(json!({"pending": "exportRadioChoices"}));
+                    }
+                    // An export is a copy: the document keeps its own file and changes (#6131).
+                    self.run("file.saveAs", json!({"path": path, "copy": true}))
+                };
+                match &r {
+                    Ok(result) if result.get("pendingSave").is_some() => self.clear_export_error(),
+                    Ok(_) => self.export_finished(&path),
+                    Err(e) => {
+                        self.fail_export(e.clone());
+                    }
                 }
                 r
             }
@@ -311,7 +556,7 @@ impl WordApp {
                 params["path"] = json!(path);
                 let r = self.run("file.printPdf", params);
                 if r.is_ok() {
-                    self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &crate::i18n::isolate_path(&path))]));
+                    self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &interface_path(&path))]));
                 }
                 r
             }
@@ -324,15 +569,17 @@ impl WordApp {
                     self.show_document(document)?;
                 }
                 // The save's error, kept for the Save Changes prompt to explain (#1445). A plain
-                // Save As (Backstage's Browse…, AutoSave) has no prompt to carry it to, so it was
-                // otherwise dropped: a failed write (no permission, disk full, a bad path) left the
-                // Save As page sitting there with nothing to say why, since its own render loop
-                // skips the status bar while Backstage is open. `fail_save_as` reaches both.
+                // Save As (Backstage's Browse…, AutoSave) has no prompt to carry it to, so a
+                // failed write would otherwise leave the Save As page with nothing to say why,
+                // since its own render loop skips the status bar while Backstage is open.
+                // `fail_save_as` reaches both.
                 let result = picked.map(|path| self.run("file.save", json!({"path": path})));
                 let saved = matches!(&result, Some(Ok(v)) if v.get("saved").and_then(Value::as_bool) == Some(true) || v.get("downloaded").is_some());
                 if saved {
                     self.ui.backstage = false;
-                    self.canvas.want_focus = true;
+                    if let Some(ctx) = self.ctx.clone() {
+                        self.canvas.focus_page(&ctx);
+                    }
                     self.clear_save_as_error();
                 }
                 match after {
@@ -344,53 +591,116 @@ impl WordApp {
                     }
                     AfterSave::AutoSave => {
                         if saved {
+                            self.autosave_choice = None;
                             self.autosave = true;
+                            self.session.autosave = true;
                         } else if let Some(Err(error)) = &result {
                             self.fail_save_as(error);
                         }
                         Ok(json!({"saved": saved}))
                     }
-                    AfterSave::Continue { then, params, document } => {
-                        if let Some(Err(error)) = result {
-                            return Err(self.save_failed(&error, then, params, document));
-                        }
-                        if !self.safely_saved(saved) || document != self.session.document_id() {
-                            return Ok(json!({"done": false}));
-                        }
-                        self.execute_held_back(&then, params).map(|r| json!({"done": true, "result": r}))
-                    }
+                    // PLAN(shell-w8): sh.A7 continue_after_save
+                    AfterSave::Closing => self.continue_after_save(result, saved),
                 }
             }
         }
     }
 
-    /// Ask where to save, then save there (File › Save As).
+    /// File › Save As › Browse uses the host's save path.
     pub fn save_as_dialog(&mut self) {
-        let _ = self.save_as(AfterSave::Nothing);
+        if !self.browser_saves() {
+            let _ = self.save_as(AfterSave::Nothing);
+            return;
+        }
+
+        // The browser's picker needs the document bytes with the request.
+        match self.run("file.saveAs", json!({})) {
+            Ok(_) => {
+                self.clear_save_as_error();
+                self.ui.backstage = false;
+                self.canvas.focus_page_after_pass();
+            }
+            Err(error) => self.fail_save_as(&error),
+        }
     }
 
     /// A plain Save As (Backstage's Browse…, AutoSave) failed to write: say so on the status bar,
-    /// and, if the Save As page is what's showing, there too — its own render loop skips the
-    /// status bar while Backstage is open, so that page was otherwise left with nothing to explain
-    /// a failed write (no permission, disk full, a bad path).
+    /// and on the Save As page, whose render loop skips the status bar while Backstage is open.
     fn fail_save_as(&mut self, error: &str) {
         self.status(error.to_string());
-        if let Some(ctx) = self.ctx.clone() {
-            ctx.data_mut(|d| d.insert_temp(crate::backstage::save_as_error_id(), error.to_string()));
+        self.backstage_state.save_as_error = Some(error.to_string());
+    }
+
+    /// Finish a radio export only for the document and revision shown in the confirmation.
+    pub(crate) fn finish_radio_export(&mut self, document: u64, revision: u64, path: String) {
+        if (self.session.document_id(), self.session.rev()) != (document, revision) {
+            self.fail_export(tl!("The document changed. Choose Export again to confirm the current document.").to_string());
+            return;
+        }
+        match self.run("file.saveAs", json!({"path": path, "copy": true, "flattenRadioControls": true})) {
+            Ok(result) => {
+                self.clear_export_error();
+                if let Some(warning) = result.get("warning").and_then(Value::as_str) {
+                    self.status_long(tl!(warning));
+                }
+            }
+            Err(error) => {
+                self.fail_export(error);
+            }
+        }
+    }
+
+    /// An export failed or was refused: say so on the status bar and, for the Export page,
+    /// there too, since Backstage's render loop skips the status bar (callers drop the result).
+    /// Screen readers hear it through the polite live region: focus stays on the format button.
+    fn fail_export(&mut self, error: String) -> String {
+        self.status(error.clone());
+        self.export_error = error.clone();
+        crate::announce::say(self, error.clone());
+        error
+    }
+
+    fn clear_export_error(&mut self) {
+        self.export_error.clear();
+    }
+
+    fn export_finished(&mut self, path: &str) {
+        self.clear_export_error();
+        self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &interface_path(path))]));
+    }
+
+    pub(crate) fn settle_browser_export(&mut self, name: &str, picked: Picked) {
+        match picked {
+            Picked::Saved { .. } | Picked::Downloaded(_) => self.export_finished(name),
+            Picked::Failed(error) | Picked::Unavailable(error) => {
+                self.fail_export(crate::i18n::fmt(tl!("Couldn't download {name}: {error}"), &[("name", name), ("error", &error)]));
+            }
+            _ => self.clear_export_error(),
         }
     }
 
     /// Drop a Save As page error once a later attempt has actually saved.
     fn clear_save_as_error(&mut self) {
-        if let Some(ctx) = self.ctx.clone() {
-            crate::backstage::forget_save_as_error(&ctx);
-        }
+        self.backstage_state.clear_errors();
     }
 
     /// Ask where to save, save there, then do `after`.
     pub(crate) fn save_as(&mut self, after: AfterSave) -> Asked {
         let name = self.default_save_name();
-        self.ask_file(FileDialogRequest::Save { name, dir: None }, AfterPick::SaveAs { after, document: self.session.document_id() })
+        let mut req = PickRequest::save("document").file_name(name.clone()).save_as(true);
+        req.filters = crate::save_types::save_filters(&name);
+        let req = self.in_document_folder(req);
+        self.ask_file(req, AfterPick::SaveAs { after, document: self.session.document_id() })
+    }
+
+    /// Save a document or an export next to the open file. Absolute paths also give a
+    /// document opened as `one.docx` a usable parent (#4143, #7855).
+    fn in_document_folder(&self, req: PickRequest) -> PickRequest {
+        let opened = self.session.path.as_deref().and_then(|path| std::path::absolute(path).ok());
+        match opened.as_deref().and_then(std::path::Path::parent) {
+            Some(dir) if wordcraft_engine::file_access::check_read(&dir.to_string_lossy()).is_ok() => req.directory(dir),
+            _ => req,
+        }
     }
 
     /// The user templates folder (#2852): the one File › Options names, else the app's own.
@@ -424,58 +734,152 @@ impl WordApp {
         {
             log::warn!("couldn't make the templates folder {}: {e}", d.display());
         }
-        let dir = dir.filter(|d| d.is_dir()).map(|d| d.to_string_lossy().into_owned());
+        let dir = dir.filter(|d| d.is_dir());
         let name = format!("{}.dotx", self.title_stem());
+        let mut req = PickRequest::save("template").file_name(name).save_as(true).filter(tl!("Word template"), &["dotx"]);
+        if let Some(d) = &dir {
+            req = req.directory(d.clone());
+        }
         let after = AfterPick::SaveAs { after: AfterSave::Nothing, document: self.session.document_id() };
-        let _ = self.ask_file(FileDialogRequest::Save { name, dir: dir.clone() }, after);
-        dir
+        let _ = self.ask_file(req, after);
+        dir.map(|d| d.to_string_lossy().into_owned())
     }
 
-    /// File › Export: ask where to save a copy in this format, then write it.
+    /// File › Export: save a copy in this format through the host's file service.
     pub(crate) fn export_dialog(&mut self, ext: &str) {
-        let file_ext = if ext == crate::print_page::EXPORT_WORD_2003 { "xml" } else { ext };
-        let name = format!("{}.{file_ext}", self.title_stem());
-        let _ = self.ask_file(FileDialogRequest::Save { name, dir: None }, AfterPick::Export { ext: ext.to_string() });
+        let after = AfterPick::Export { ext: ext.to_string() };
+        if self.browser_saves() {
+            if self.saves_in_flight.iter().any(|save| save.export_copy) {
+                self.fail_export(tl!("An export is still in progress. Try again when it finishes.").to_owned());
+                return;
+            }
+            let file_ext = crate::print_page::export_file_ext(ext);
+            let stem = self.title_stem();
+            let mut name = format!("{stem}.{file_ext}");
+            // A hosted save sends only a name and a Save As flag. Use a distinct name so an
+            // export in the open document's format cannot overwrite that document on its host.
+            let opened_name = self.session.path.as_deref().and_then(std::path::Path::file_name).and_then(std::ffi::OsStr::to_str);
+            if opened_name.is_some_and(|opened| opened.eq_ignore_ascii_case(&name)) {
+                name = format!("{stem} (1).{file_ext}");
+            }
+            let _ = self.finish_pick(after, Some(name));
+        } else {
+            let _ = self.ask_file(self.export_request(ext), after);
+        }
+    }
+
+    /// The request that asks where to save a copy in export format `ext`: the format's name and type,
+    /// so the chooser's type menu shows it. Also what Browse in WordCraft… asks again for a pending export.
+    pub(crate) fn export_request(&self, ext: &str) -> PickRequest {
+        let file_ext = crate::print_page::export_file_ext(ext).to_string();
+        let name = format!("{}.{}", self.title_stem(), file_ext);
+        let mut req = PickRequest::save("export").file_name(name).suggested_extension(file_ext.clone());
+        if let Some(&(label, _)) = crate::print_page::EXPORT_FORMATS.iter().find(|&&(_, e)| e == ext) {
+            req = req.filter(tl!(label), &[file_ext.as_str()]);
+        }
+        self.in_document_folder(req)
+    }
+
+    /// Save Embedded File As (#8823): ask where to save the file the selected embedded object
+    /// holds, offering its own name (`oleObject1.xlsx`). `part` is the file the request was made
+    /// for: when the selection has moved to another object since (a request a window handles
+    /// when it next draws), nothing is offered rather than a different file.
+    pub(crate) fn save_embedded_dialog(&mut self, part: Option<&str>) {
+        match wordcraft_engine::cmd::objects::embedded_file(&self.session) {
+            Ok(file) if part.is_some_and(|p| p != file.part) => {
+                self.status(tl!("The selection changed before the embedded file could be saved. Select the object and try again."));
+            }
+            Ok(file) => self.save_embedded_file_dialog(file),
+            // Engine messages are English; the catalog translates the ones it knows.
+            Err(why) => self.status(tl!(why).to_string()),
+        }
+    }
+
+    /// Ask where to save `file`, an embedded object's file taken earlier (the Open With / Save As
+    /// question took it when it opened).
+    pub(crate) fn save_embedded_file_dialog(&mut self, file: wordcraft_engine::cmd::objects::EmbeddedFile) {
+        if self.browser_saves() {
+            // The browser saves by downloading: the file goes out as a download under its own
+            // name, and the document keeps its file and its saved state (`save_as` false).
+            // `settle_saves` reports a download the page refuses.
+            let name = embedded_download_name(&file.name, self.session.path.as_deref());
+            let request = PickRequest::save("export").file_name(name.clone()).save_as(false);
+            let ticket = self.host.files().save(request, file.bytes.to_vec());
+            // A copy: it marks nothing saved and stamps nothing, so a refused download changes
+            // nothing about the document.
+            self.saves_in_flight.push(crate::SaveInFlight {
+                ticket,
+                name: name.clone(),
+                document: self.session.document_id(),
+                marked_saved: false,
+                export_copy: false,
+                rev: crate::save_state(&self.session),
+                dirty_before: self.session.dirty,
+                after_failed: false,
+                written_rev: None,
+                undo_stamp: None,
+                embedded_file: true,
+            });
+            self.status(crate::i18n::fmt(tl!("Downloading {name}"), &[("name", &name)]));
+            return;
+        }
+        let name = file.name.as_str();
+        let mut req = PickRequest::save("export").file_name(name.to_string());
+        if let Some(ext) = std::path::Path::new(name).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()) {
+            req = req.suggested_extension(ext.to_string()).filter(tl!("Embedded file"), &[ext]);
+        }
+        let _ = self.ask_file(req, AfterPick::Embedded { document: self.session.document_id(), bytes: file.bytes });
     }
 
     /// File › Print › Save these pages as PDF: ask where, then write the pages the print
     /// settings choose.
     pub(crate) fn print_pdf_dialog(&mut self) {
         let name = format!("{}.pdf", self.title_stem());
-        let settings = self.ui.print.params();
-        let _ = self.ask_file(FileDialogRequest::Save { name, dir: None }, AfterPick::PrintPdf { settings });
+        let settings = match self.print.pdf_params(crate::printing::printer_name(&self.printing.settings)) {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.status(error);
+                return;
+            }
+        };
+        let req = PickRequest::save("export").file_name(name).suggested_extension("pdf").filter(tl!("PDF"), &["pdf"]);
+        let _ = self.ask_file(req, AfterPick::PrintPdf { settings });
     }
 
     pub(crate) fn open_dialog(&mut self) {
-        if let Some(f) = &self.services.open_async {
-            f("document");
-            return;
-        }
-        let _ =
-            self.ask_file(FileDialogRequest::Open { purpose: "document".into() }, AfterPick::OpenDocument { document: self.session.document_id() });
+        let req = with_open_filters(PickRequest::open("document"), "document");
+        let _ = self.ask_file(req, AfterPick::OpenDocument { document: self.session.document_id() });
     }
 
     pub(crate) fn pick_picture(&mut self) {
-        if let Some(f) = &self.services.open_async {
-            f("picture");
-            return;
-        }
-        let _ = self.ask_file(FileDialogRequest::Open { purpose: "picture".into() }, AfterPick::Picture);
+        let req = with_open_filters(PickRequest::open("picture"), "picture");
+        let _ = self.ask_file(req, AfterPick::Picture);
     }
 
-    /// Pick a font file to add (Add Font…; web: it arrives through the inbox).
-    pub(crate) fn pick_font(&mut self) {
-        if let Some(f) = &self.services.open_async {
-            f("font");
-            return;
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pick_object(&mut self) -> Result<Value, String> {
+        let req = with_open_filters(PickRequest::open("object"), "document");
+        match self.ask_file(req, AfterPick::Object { document: self.session.document_id() }) {
+            Asked::Pending => Ok(json!({"pending": "insertObject"})),
+            Asked::Done(result) => result,
+            Asked::Busy => Err(tl!("A file dialog is already open.").to_string()),
         }
-        let _ = self.ask_file(FileDialogRequest::OpenMany { purpose: "font".into() }, AfterPick::Font);
+    }
+
+    /// Pick one or more font files to add (Add Font…).
+    pub(crate) fn pick_font(&mut self) {
+        let req = with_open_filters(PickRequest::open_many("font"), "font");
+        let _ = self.ask_file(req, AfterPick::Font);
     }
 
     /// Request loading local system installed fonts (web: queryLocalFonts).
     pub(crate) fn load_system_fonts(&mut self) {
-        if let Some(f) = &self.services.load_system_fonts {
-            f();
+        if let Some(load) = &self.services.load_system_fonts {
+            use wordcraft_engine::cmd::font::{font_key, missing_fonts};
+
+            let layout = self.session.layout();
+            let preferred = missing_fonts(&self.session.doc, &layout).into_iter().map(|missing| font_key(&missing.font)).collect();
+            load(preferred);
         } else {
             self.status(tl!("All system fonts are already available."));
         }
@@ -484,3 +888,50 @@ impl WordApp {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod picture_dispatch_tests {
+    use std::sync::Arc;
+
+    use craft::host::{AppInfo, Host, Picked, ScriptedFiles};
+    use craft::platform::open::{DroppedFile, FileIntake};
+
+    use super::*;
+
+    /// Pickers, drops and copied paths must agree on TIFF suffixes after the framework cutover.
+    #[test]
+    fn tiff_suffixes_dispatch_picked_and_dropped_images_and_copied_paths_as_pictures() {
+        for ext in ["tif", "tiff", "TIF", "TIFF"] {
+            let name = format!("scan.{ext}");
+            // Routing depends on the supplied name; the insertion decoder probes these PNG bytes.
+            let bytes = crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap();
+            let files = Arc::new(ScriptedFiles::held());
+            let host = Host::builder(AppInfo { id: "wordcraft-test", name: "WordCraft", version: "0" }).files(files.clone()).build();
+            let session = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
+            let mut app = WordApp::new(session, crate::Services::default()).with_host(Arc::new(host));
+            let document = app.session.document_id();
+            app.pick_picture();
+            let request = files.requests().pop().unwrap();
+            let extensions: Vec<_> = request.filters.iter().flat_map(|f| f.extensions.iter().map(String::as_str)).collect();
+            assert!(extensions.contains(&"tif") && extensions.contains(&"tiff") && extensions.contains(&"png"));
+            assert!(!extensions.contains(&"txt"));
+            files.answer(Picked::Contents(vec![(name.clone(), bytes.clone())]));
+            app.poll_file_dialog().unwrap().unwrap();
+            assert_eq!(app.session.document_id(), document, "picker inserts into the current document: {ext}");
+            let pictures = app.session.run("arrange.selectionPane", &json!({})).unwrap();
+            assert_eq!(pictures.as_array().unwrap().len(), 1, "picker inserts a picture: {ext}");
+
+            let (intake, sender) = FileIntake::new(craft::host::Wake::none());
+            let services = crate::Services { intake: Some(intake), ..Default::default() };
+            let mut dropped = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), services);
+            let document = dropped.session.document_id();
+            sender.dropped(vec![DroppedFile { path: None, name, bytes: Some(bytes.into()), handle: None }]);
+            dropped.drain_inbox();
+            assert_eq!(dropped.session.document_id(), document, "drop inserts into the current document: {ext}");
+            let pictures = dropped.session.run("arrange.selectionPane", &json!({})).unwrap();
+            assert_eq!(pictures.as_array().unwrap().len(), 1, "drop inserts a picture: {ext}");
+            assert!(crate::paste_picture::names_picture_files(&format!("file:///tmp/scan.{ext}")));
+        }
+        assert!(!is_picture_name("notes.txt"));
+    }
+}
