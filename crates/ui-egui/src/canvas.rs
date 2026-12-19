@@ -46,6 +46,7 @@ mod hf_boundary;
 mod input;
 mod links;
 mod navigation;
+pub(crate) mod page_thumbs;
 mod pages;
 mod reading;
 mod reading_metrics;
@@ -162,6 +163,12 @@ pub struct CanvasState {
     pub(crate) turning: Option<crate::objects::Turning>,
     /// Page content fingerprints of the current layout, for the page revision.
     pub(crate) page_keys: PageKeys,
+    /// Page content fingerprints of the layout the Navigation pane's page thumbnails are drawn from.
+    pub(crate) thumb_keys: PageKeys,
+    /// Whether the Pages tab drew its thumbnails this frame, and whether it has any to drop. The panes draw before
+    /// the document centre: when a frame passes without the tab, [`settle_page_thumbs`] drops them.
+    pub(crate) page_thumbs_shown: bool,
+    page_thumbs_held: bool,
     /// Cached `(body.y, body.bottom)` pairs for `PageView::bodies`, keyed by the `DocLayout` instance.
     pub(crate) page_bodies: Option<(std::sync::Weak<DocLayout>, std::rc::Rc<Vec<(f64, f64)>>)>,
     /// The caret colour last worked out and the key of the place it was worked out for, so a blink doesn't rebuild the
@@ -341,6 +348,8 @@ impl CanvasState {
             comments: old.comments,
             comment_draft_id: old.comment_draft_id,
             ime_reset,
+            // The old document's thumbnails are in the context's store: still to drop if the new one shows no Pages tab.
+            page_thumbs_held: old.page_thumbs_held || old.page_thumbs_shown,
             ..CanvasState::default()
         };
     }
@@ -476,6 +485,9 @@ impl Default for CanvasState {
             frame_held: false,
             turning: None,
             page_keys: PageKeys::default(),
+            thumb_keys: PageKeys::default(),
+            page_thumbs_shown: false,
+            page_thumbs_held: false,
             page_bodies: None,
             caret_bg: None,
             markup_facts: Cell::new(None),
@@ -854,6 +866,20 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
     context_menu::show(app, ui, &out.response, ask);
     if nav.action {
         let _ = app.run("view.printLayout", json!({}));
+    }
+}
+
+/// Drops the Navigation pane's page thumbnails and their layout fingerprints once a frame draws without the Pages tab.
+///
+/// The panes draw before the document centre (either the canvas or Markdown Source), so running this after the panes
+/// guarantees closing the pane or switching tabs releases the cache even while Markdown Source replaces `canvas::show`.
+pub(crate) fn settle_page_thumbs(app: &mut WordApp, ctx: &egui::Context) {
+    if std::mem::take(&mut app.canvas.page_thumbs_shown) {
+        app.canvas.page_thumbs_held = true;
+    } else if std::mem::take(&mut app.canvas.page_thumbs_held) {
+        page_thumbs::clear(ctx);
+        // The fingerprints hold their layout.
+        app.canvas.thumb_keys = PageKeys::default();
     }
 }
 
