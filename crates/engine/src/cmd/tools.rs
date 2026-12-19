@@ -21,7 +21,10 @@ mod typing;
 
 pub use autocorrect::{AUTOCORRECT, AutoCap, AutoCorrectPrefs, lenient_autocorrect};
 #[cfg(test)]
-use compare::{Op, collapse_noise_matches, lcs_len, lcs_ops, token_borrowing_stats};
+use compare::{
+    CompareOptions, MAX_SIM_WORDS, Op, RunPair, align_block_run, collapse_noise_matches, lcs_len, lcs_len_bounded, lcs_ops, mark_inserted_block,
+    sample_chars, sample_words, token_borrowing_stats,
+};
 pub use specs::specs;
 pub use typing::{INITIAL_CAPS_EXCEPTIONS, autocorrect, autocorrect_word, emphasis_autoformat, has_emphasis};
 pub(crate) use typing::{is_turkic, lower_char, upper_char};
