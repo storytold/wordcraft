@@ -163,6 +163,109 @@ fn latin_text_keeps_its_digits_spaces_and_punctuation_in_order() {
     }
 }
 
+const MIXED_HEBREW_AND_LATIN: &str = "אני חושב שה-timing לא טוב";
+const MIXED_HEBREW_AND_LATIN_DIGIT: &str = "אני חושב שה-timing2 לא טוב";
+
+#[test]
+fn rtl_boundary_neutrals_keep_their_unicode_order_next_to_plain_latin() {
+    crate::test_fonts();
+    let s = MIXED_HEBREW_AND_LATIN;
+    for text in [s, "שה(timing) לא", "שה high-speed לא", "שה\u{202a}-timing\u{202c} לא"] {
+        assert_eq!(bidi_levels(text, true), unicode_levels(text, true), "{text:?}");
+    }
+    assert_eq!(bidi_levels(s, false), unicode_levels(s, false));
+
+    let dash = s.find('-').unwrap();
+    let latin_end = dash + "-timing".len();
+    let preceding_hebrew = s[..dash].char_indices().next_back().unwrap().0;
+    let rtl = lay(&doc_of(&[(s, true)]));
+    let x = |off| cluster_x(&rtl, 0, off);
+    assert!(x(latin_end - 1) < x(dash) && x(dash) < x(preceding_hebrew));
+
+    let mut ltr_doc = doc_of(&[(s, false)]);
+    let start = Pos::body(0, 0);
+    ltr_doc.format_paragraphs(&start, &start, &|p| p.bidi = Some(false)).unwrap();
+    let ltr = lay(&ltr_doc);
+    assert!(cluster_x(&ltr, 0, dash) < cluster_x(&ltr, 0, dash + 1));
+}
+
+#[test]
+fn rtl_prefix_hyphen_stays_at_boundary_before_latin_with_digits() {
+    crate::test_fonts();
+    for text in [MIXED_HEBREW_AND_LATIN_DIGIT, "שה-v2.0 לא", "שה\u{05BC}-timing2 לא", "שה\u{2013}timing2 לא", "שה/timing2 לא"] {
+        assert_eq!(bidi_levels(text, true), unicode_levels(text, true), "{text:?}");
+    }
+    assert_eq!(bidi_levels(MIXED_HEBREW_AND_LATIN_DIGIT, false), unicode_levels(MIXED_HEBREW_AND_LATIN_DIGIT, false));
+
+    // Reported pattern: hyphen stays between the Hebrew prefix and the English+digit word.
+    let s = MIXED_HEBREW_AND_LATIN_DIGIT;
+    let dash = s.find('-').unwrap();
+    let latin_start = dash + 1;
+    let latin_end = dash + "-timing2".len();
+    let preceding_hebrew = s[..dash].char_indices().next_back().unwrap().0;
+    let rtl = lay(&doc_of(&[(s, true)]));
+    let x = |off| cluster_x(&rtl, 0, off);
+    assert!(
+        x(latin_start) < x(latin_end - 1) && x(latin_end - 1) < x(dash) && x(dash) < x(preceding_hebrew),
+        "timing2 reads LTR to the left of the hyphen, which sits left of שה"
+    );
+
+    // Hebrew prefix hyphen before a digit-first compound or multi-word Latin+digit span:
+    // the prefix hyphen stays at the RTL boundary while the Latin+digit span stays LTR.
+    for phrase in ["שה-2-naphthol לא", "שה-Windows 11 לא"] {
+        let lv = bidi_levels(phrase, true);
+        let prefix_dash = phrase.find('-').unwrap();
+        let word_start = prefix_dash + 1;
+        let word_end = phrase.rfind(' ').unwrap();
+        assert_eq!(lv[prefix_dash], 1, "{phrase:?}: prefix hyphen keeps RTL paragraph level");
+        assert!(lv[word_start..word_end].iter().all(|&l| l == 2), "{phrase:?}: Latin+digit span stays one LTR run: {lv:?}");
+        let laid = lay(&doc_of(&[(phrase, true)]));
+        let px = |off| cluster_x(&laid, 0, off);
+        let heb = phrase[..prefix_dash].char_indices().next_back().unwrap().0;
+        let last_ch = phrase[..word_end].char_indices().next_back().unwrap().0;
+        assert!(px(word_start) < px(last_ch) && px(last_ch) < px(prefix_dash) && px(prefix_dash) < px(heb), "{phrase:?}");
+    }
+
+    // Space before "-5C" is not a Hebrew prefix, so "-5C" stays together LTR.
+    let spaced = "הטמפרטורה היא -5C לא";
+    let minus = spaced.find('-').unwrap();
+    let lv = bidi_levels(spaced, true);
+    assert_eq!(&lv[minus..minus + 3], &[2, 2, 2], "{lv:?}");
+
+    // Inside an explicit RTL embedding in an LTR paragraph, the prefix hyphen keeps the embedding level.
+    let embedded = "Hello \u{202B}שה-2-naphthol\u{202C} end";
+    let edash = embedded.find('-').unwrap();
+    let elv = bidi_levels(embedded, false);
+    assert_eq!(elv[edash], 1, "{elv:?}");
+    assert!(elv[edash + 1..edash + 1 + "2-naphthol".len()].iter().all(|&l| l == 2), "{elv:?}");
+
+    // Both combining-mark orders around the prefix hyphen in an LTR paragraph keep the hyphen
+    // between Hebrew and the Latin+digit compound, while an initial mark stays with Hebrew.
+    let after_sep = "שה-\u{05BC}2-naphthol לא";
+    let dash_a = after_sep.find('-').unwrap();
+    let mark_a = after_sep.find('\u{05BC}').unwrap();
+    let compound_a = after_sep.find('2').unwrap();
+    let lv_a = bidi_levels(after_sep, false);
+    assert_eq!(lv_a[dash_a], 0, "{lv_a:?}");
+    assert_eq!(lv_a[mark_a], 0, "{lv_a:?}");
+    assert!(lv_a[compound_a..compound_a + "2-naphthol".len()].iter().all(|&l| l == 0), "{lv_a:?}");
+    let laid_a = lay(&doc_of(&[(after_sep, false)]));
+    let heb_a = after_sep[..dash_a].char_indices().next_back().unwrap().0;
+    assert!(cluster_x(&laid_a, 0, heb_a) < cluster_x(&laid_a, 0, dash_a) && cluster_x(&laid_a, 0, dash_a) < cluster_x(&laid_a, 0, compound_a));
+
+    let before_sep = "שה\u{05BC}-2-naphthol לא";
+    let mark_b = before_sep.find('\u{05BC}').unwrap();
+    let dash_b = before_sep.find('-').unwrap();
+    let compound_b = before_sep.find('2').unwrap();
+    let lv_b = bidi_levels(before_sep, false);
+    assert_eq!(lv_b[mark_b], 1, "{lv_b:?}");
+    assert_eq!(lv_b[dash_b], 0, "{lv_b:?}");
+    assert!(lv_b[compound_b..compound_b + "2-naphthol".len()].iter().all(|&l| l == 0), "{lv_b:?}");
+    let laid_b = lay(&doc_of(&[(before_sep, false)]));
+    let heb_b = before_sep[..mark_b].char_indices().next_back().unwrap().0;
+    assert!(cluster_x(&laid_b, 0, heb_b) < cluster_x(&laid_b, 0, dash_b) && cluster_x(&laid_b, 0, dash_b) < cluster_x(&laid_b, 0, compound_b));
+}
+
 /// UAX #9 levels with no adjustment.
 fn unicode_levels(text: &str, rtl: bool) -> Vec<u8> {
     let level = if rtl { unicode_bidi::Level::rtl() } else { unicode_bidi::Level::ltr() };
@@ -222,7 +325,15 @@ fn numbers_and_latin_inside_persian_keep_their_order() {
 #[test]
 fn caret_and_hit_agree_in_bidi_text() {
     crate::test_fonts();
-    for (s, rtl) in [("سلام world ۱۲۳", true), ("Hello سلام دنیا end", false), ("کتاب «WordCraft» (نسخه ۲)", true)] {
+    for (s, rtl) in [
+        ("سلام world ۱۲۳", true),
+        ("Hello سلام دنیا end", false),
+        ("کتاب «WordCraft» (نسخه ۲)", true),
+        (MIXED_HEBREW_AND_LATIN, true),
+        (MIXED_HEBREW_AND_LATIN, false),
+        (MIXED_HEBREW_AND_LATIN_DIGIT, true),
+        (MIXED_HEBREW_AND_LATIN_DIGIT, false),
+    ] {
         let d = doc_of(&[(s, rtl)]);
         let l = lay(&d);
         let (pl, _) = first_line(&l, 0);

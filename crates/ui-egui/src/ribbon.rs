@@ -21,7 +21,7 @@ mod design;
 mod draw;
 mod galleries;
 mod home;
-mod insert;
+pub(crate) mod insert;
 mod language;
 mod layout;
 mod mailings;
@@ -93,6 +93,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
         reading_toolbar(app, ui);
         return no_ribbon();
     }
+    let _anchor_reads = app.session.reuse_text_box_anchors();
     // Editing an equation brings up the Equation tab; leaving it goes back.
     if app.session.math.is_some() {
         if app.equation_prev_tab.is_none() {
