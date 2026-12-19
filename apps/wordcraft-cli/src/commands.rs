@@ -654,6 +654,11 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     }
     let cli_saves = a.save.iter().map(|p| unicode(p).map(str::to_owned)).collect::<Result<Vec<String>>>()?;
     let script = load_run_script(a.script.as_deref())?;
+    if let Some(t) = script.as_ref().and_then(|loaded| loaded.template.as_deref())
+        && !args::TEMPLATES.contains(&t)
+    {
+        return Err(CliError::Usage(format!("--script: unknown template `{t}` (blank, sample, letter, resume or report)")));
+    }
     // A source named on the command line wins over both of the script's.
     let (mut from_file, mut from_template) = (a.file.clone(), a.template.clone());
     if from_file.is_none() && from_template.is_none() {

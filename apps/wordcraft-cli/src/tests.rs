@@ -817,6 +817,24 @@ fn command_line_template_wins_over_the_scripts_file() {
 }
 
 #[test]
+fn run_template_rejects_unknown_names_without_writing() {
+    let dir = script_dir("bad-template");
+    let out = dir.join("out.docx");
+    let out_str = out.to_string_lossy().into_owned();
+    for bad in ["sampl", "Sample", ""] {
+        let err = usage(&["run", "--template", bad, "--save", &out_str]);
+        assert!(err.contains("unknown template"), "{bad:?}: {err}");
+        assert!(!out.exists(), "{bad:?} should not write {out_str}");
+    }
+
+    let script = write_script(&dir, r#"{"template":"sampl","commands":["caret.docEnd"]}"#);
+    let (code, _, err) = exec(&["run", "--script", &script, "--save", &out_str]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("unknown template `sampl`"), "{err}");
+    assert!(!out.exists());
+}
+
+#[test]
 fn script_reads_from_a_stream_and_caps_its_size() {
     let s = script::load_from(&br#"{"commands":["caret.docEnd"],"save":["o.docx"]}"#[..], "-", None).unwrap();
     assert_eq!((s.commands.len(), s.save), (1, vec!["o.docx".to_string()]));

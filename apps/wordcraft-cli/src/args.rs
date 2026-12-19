@@ -210,13 +210,19 @@ fn scale(text: &str) -> Result<f64, UsageError> {
     if n.is_finite() && n > 0.0 { Ok(n) } else { Err(UsageError::Scale(format!("invalid --scale `{text}`: scale must be a finite positive number"))) }
 }
 
+pub(crate) const TEMPLATES: &[&str] = &["blank", "sample", "letter", "resume", "report"];
+
+fn template(text: &str) -> Result<String, UsageError> {
+    if TEMPLATES.contains(&text) { Ok(text.to_owned()) } else { Err(UsageError::Template(text.to_owned())) }
+}
+
 #[derive(Args, Debug)]
 pub(crate) struct RunArgs {
     /// Open this document first
     #[arg(long, value_name = "F", conflicts_with = "template")]
     pub(crate) file: Option<PathBuf>,
-    /// Start from this template
-    #[arg(long, value_name = "T")]
+    /// Start from this template (blank, sample, letter, resume or report)
+    #[arg(long, value_name = "T", value_parser = template)]
     pub(crate) template: Option<String>,
     /// A script to run first (`-` is stdin)
     #[arg(long, value_name = "FILE")]
@@ -342,6 +348,8 @@ pub(crate) enum UsageError {
     EmptyFolder,
     #[error("unknown Zotero command `{0}` (addEditCitation, addEditBibliography, addNote, refresh, removeCodes or setDocPrefs)")]
     Zotero(String),
+    #[error("unknown template `{0}` (blank, sample, letter, resume or report)")]
+    Template(String),
     #[error("mcp: --when-closed takes launch, headless or error")]
     WhenClosed,
 }
