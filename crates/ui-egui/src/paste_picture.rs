@@ -55,6 +55,7 @@ fn paste_files(app: &mut WordApp, files: Vec<PathBuf>) -> Option<Result<Value, S
     if files.is_empty() {
         return None;
     }
+    leave_equation(app);
     let mut r = Err(String::new());
     for path in files {
         // A clipboard path can name a pipe or device that reports no length and never ends.
@@ -78,6 +79,14 @@ fn paste_files(app: &mut WordApp, files: Vec<PathBuf>) -> Option<Result<Value, S
     Some(r)
 }
 
+/// `insert.picture` doesn't leave an equation being edited the way the paste commands do (the
+/// caret sits at its start), so leave it once there is a picture to insert: it lands after it.
+fn leave_equation(app: &mut WordApp) {
+    if app.session.math.is_some() {
+        let _ = app.run("equation.exit", json!({}));
+    }
+}
+
 /// Paste copied picture files, or the bitmap if allowed and there are no copied files.
 pub(crate) fn paste(app: &mut WordApp, allow_bitmap: bool) -> Option<Result<Value, String>> {
     let clip = system_clipboard::handle(app)?;
@@ -85,7 +94,10 @@ pub(crate) fn paste(app: &mut WordApp, allow_bitmap: bool) -> Option<Result<Valu
         Some(files) => paste_files(app, files)?,
         None if !allow_bitmap => return None,
         None => match bitmap_png(&clip) {
-            Ok(Some(png)) => return Some(insert_bitmap(app, &png)),
+            Ok(Some(png)) => {
+                leave_equation(app);
+                return Some(insert_bitmap(app, &png));
+            }
             Ok(None) => return None,
             Err(e) => {
                 log::warn!("clipboard picture: {e}");
@@ -196,6 +208,36 @@ mod tests {
         app.run("edit.paste", json!({})).unwrap();
         let objects = app.session.run("arrange.selectionPane", &json!({})).unwrap();
         assert!(objects.as_array().is_some_and(|objects| objects.iter().any(|object| object["kind"] == "picture")));
+    }
+
+    /// Paste as Nested Table and Merge Formatting insert a bitmap-only clipboard like Paste does,
+    /// also while an equation is being edited.
+    #[test]
+    fn bitmap_fallback_covers_merge_and_nested_table() {
+        for id in ["edit.pasteMerge", "edit.pasteNestedTable"] {
+            let mut app = app_holding(&[rgba8(4, 4, 200)]);
+            app.run(id, json!({})).unwrap();
+            assert_eq!(pictures(&mut app), 1, "{id}");
+
+            let mut in_equation = app_holding(&[rgba8(4, 4, 200)]);
+            in_equation.run("insert.equation", json!({"linear": "abc"})).unwrap();
+            in_equation.run(id, json!({})).unwrap();
+            assert_eq!(pictures(&mut in_equation), 1, "{id} in an equation");
+        }
+    }
+
+    /// With nothing to insert, the picture paste leaves an equation being edited alone.
+    #[test]
+    fn picture_paste_keeps_the_equation_when_there_is_no_picture() {
+        let mut empty = app_holding(&[]);
+        empty.run("insert.equation", json!({"linear": "abc"})).unwrap();
+        assert!(paste(&mut empty, true).is_none());
+        assert!(empty.session.math.is_some());
+
+        let mut unreadable = app_holding_with_image_error(&[rgba8(4, 4, 200)], Some("malformed bitmap"));
+        unreadable.run("insert.equation", json!({"linear": "abc"})).unwrap();
+        assert!(paste(&mut unreadable, true).is_some_and(|r| r.is_err()));
+        assert!(unreadable.session.math.is_some());
     }
 
     /// Text on the clipboard wins over a picture beside it (#584).

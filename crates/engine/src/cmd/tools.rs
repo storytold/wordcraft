@@ -23,7 +23,7 @@ pub use autocorrect::{AUTOCORRECT, AutoCap, AutoCorrectPrefs, lenient_autocorrec
 #[cfg(test)]
 use compare::{
     CompareOptions, MAX_SIM_WORDS, Op, RunPair, align_block_run, collapse_noise_matches, lcs_len, lcs_len_bounded, lcs_ops, sample_chars,
-    sample_words,
+    sample_words, token_borrowing_stats,
 };
 pub use specs::specs;
 pub use typing::{INITIAL_CAPS_EXCEPTIONS, autocorrect, autocorrect_word, emphasis_autoformat, has_emphasis};
