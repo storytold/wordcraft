@@ -588,8 +588,11 @@ fn packs_from_undismissed_tags(app: &WordApp, index: &[Pack]) -> HashSet<String>
 }
 
 fn reset_dismissals(app: &mut WordApp) {
+    let document = app.session.document_id();
     app.ui.proofing_pack_dismissals.clear();
     app.packs_rt.acknowledged_errors.clear();
+    app.packs_rt.dismissed.retain(|(saved_document, _)| *saved_document != document);
+    app.packs_rt.dismissed_tags.retain(|(saved_document, _)| *saved_document != document);
     app.packs_rt.missing = None;
     let _ = app.flush_prefs();
 }
@@ -2154,6 +2157,26 @@ mod tests {
         assert!(!super::bar_offer(&mut app), "closing the notice must not surface its sibling alias");
         assert!(app.ui.proofing_pack_dismissals.is_empty());
         assert!(!packs::fetched() && !packs::fetching());
+    }
+
+    #[test]
+    fn reset_dismissed_pack_offers_restores_current_document_without_clearing_other_documents() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let current = app.session.document_id();
+        let other = current.wrapping_add(1);
+        app.packs_rt.dismissed.insert((current, "nl".into()));
+        app.packs_rt.dismissed.insert((other, "fr".into()));
+        app.packs_rt.dismissed_tags.insert((current, "nl-NL".into()));
+        app.packs_rt.dismissed_tags.insert((other, "fr-FR".into()));
+        super::remember_dismissal(&mut app, crate::prefs::ProofingPackDismissal::Pack("nl".into()), None);
+        app.packs_rt.acknowledged_errors.insert(("nl".into(), "old error".into()));
+        super::reset_dismissals(&mut app);
+        assert!(app.ui.proofing_pack_dismissals.is_empty());
+        assert!(app.packs_rt.acknowledged_errors.is_empty());
+        assert!(!app.packs_rt.dismissed.iter().any(|(document, _)| *document == current));
+        assert!(!app.packs_rt.dismissed_tags.iter().any(|(document, _)| *document == current));
+        assert!(app.packs_rt.dismissed.contains(&(other, "fr".into())));
+        assert!(app.packs_rt.dismissed_tags.contains(&(other, "fr-FR".into())));
     }
 
     #[test]
