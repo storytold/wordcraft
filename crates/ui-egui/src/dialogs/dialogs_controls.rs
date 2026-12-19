@@ -10,6 +10,7 @@ use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, CollectionEvent, ColumnSpec, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, clicked};
 use craft::ui::dialog::DialogId;
+use craft::ui::display::{Elide, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{ListRow, RowEvent, TrailingFace, TrailingPart};
@@ -21,6 +22,7 @@ use craft::ui::text::TextField;
 use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use wordcraft_doc::control::DataBinding;
 
 use super::host::{Asks, WordForm, open_form};
 use crate::WordApp;
@@ -56,6 +58,8 @@ pub struct ControlForm {
     pub format: String,
     pub checked_symbol: String,
     pub unchecked_symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_binding: Option<DataBinding>,
 }
 
 impl ControlForm {
@@ -96,6 +100,7 @@ impl ControlForm {
             format: s("format"),
             checked_symbol: s("checkedSymbol"),
             unchecked_symbol: s("uncheckedSymbol"),
+            data_binding: v.get("dataBinding").and_then(|binding| serde_json::from_value(binding.clone()).ok()),
         })
     }
 
@@ -255,6 +260,18 @@ impl WordForm for ControlForm {
             check(ui, "Can't be deleted", &mut self.lock_delete);
             check(ui, "Contents can't be edited", &mut self.lock_edit);
             check(ui, "Remove the control once edited", &mut self.temporary);
+            if let Some(binding) = &self.data_binding {
+                Field::new(word("XML mapping")).id_salt("dataBinding").show(ui, |ui, _| {
+                    Stack::new().show(ui, |ui, _| {
+                        for label in [
+                            crate::i18n::fmt(tl!("XPath: {value}"), &[("value", &binding.xpath)]),
+                            crate::i18n::fmt(tl!("Store ID: {value}"), &[("value", &binding.store_item_id)]),
+                        ] {
+                            Text::new(label.clone()).elide(Elide::End).tooltip(label).show(ui);
+                        }
+                    });
+                });
+            }
             match self.kind.as_str() {
                 "plainText" => check(ui, "Allow line breaks", &mut self.multi_line),
                 "comboBox" | "dropDown" => self.entries(ui),

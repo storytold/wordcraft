@@ -53,6 +53,33 @@ fn app_harness(app: WordApp) -> egui_kittest::Harness<'static, WordApp> {
     )
 }
 
+#[test]
+fn content_control_properties_shows_a_read_only_data_binding() {
+    let mut app = app_with("Mapped");
+    app.run("select.text", json!({"text": "Mapped"})).unwrap();
+    app.run("developer.plainText", json!({"tag": "mapped"})).unwrap();
+    let range = app.session.doc.control_at(&app.session.sel.focus).unwrap();
+    let binding = wordcraft_doc::control::DataBinding {
+        xpath: "/root/item".into(),
+        store_item_id: "{00000000-0000-0000-0000-000000000001}".into(),
+        ..Default::default()
+    };
+    app.session.doc.control_mut(&range.start).unwrap().data_binding = Some(binding.clone());
+    let mut h = app_harness(app);
+    open_named(&mut h, "controlProperties", json!({}));
+    h.run_steps(4);
+    assert!(h.query_all_by_label("XML mapping").next().is_some());
+    assert!(h.query_by_label("XPath: /root/item").is_some());
+    let store = format!("Store ID: {}", binding.store_item_id);
+    assert!(h.query_by_label(&store).is_some());
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::TextInput, &store).is_none());
+    h.get_by_label("OK").click();
+    h.run_steps(4);
+    assert!(!is_open(h.state(), "controlProperties"));
+    let range = h.state().session.doc.control_ranges(wordcraft_doc::StoryRef::Body).pop().unwrap();
+    assert_eq!(range.control.data_binding, Some(binding));
+}
+
 /// The keys of the open dialogs, bottom first.
 fn open_keys(app: &WordApp) -> Vec<String> {
     app.dialog_host.open_dialogs().into_iter().filter_map(|d| d.key).collect()

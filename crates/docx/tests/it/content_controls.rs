@@ -2,7 +2,7 @@
 //! All markup here is synthetic, written from ECMA-376 §17.5.2 and the [MS-DOCX] `w14`/`w15`
 //! extensions.
 
-use wordcraft_doc::control::{ControlKind, ControlLock, ListItem};
+use wordcraft_doc::control::{ControlKind, ControlLock, DataBinding, ListItem};
 use wordcraft_doc::{Block, ContentControl, Document, StoryRef};
 use wordcraft_docx::{read, write};
 
@@ -141,7 +141,12 @@ fn assert_control_kinds(d: &Document) {
     assert!(
         matches!(by_id(d, 10).kind, ControlKind::Date { ref full_date, ref format, .. } if full_date == "2026-10-11T00:00:00Z" && format == "d.M.yyyy")
     );
-    assert_eq!(by_id(d, 10).extra.len(), 1, "data binding kept");
+    let date = by_id(d, 10);
+    assert_eq!(
+        date.data_binding,
+        Some(DataBinding { xpath: "/root/when".into(), store_item_id: "{00000000-0000-0000-0000-000000000001}".into(), ..Default::default() })
+    );
+    assert!(date.extra.is_empty(), "the binding is modelled");
     assert_eq!(by_id(d, 12).kind, ControlKind::RichText);
     assert!(matches!(by_id(d, 13).kind, ControlKind::Gallery { list: false, ref gallery, unique: true, .. } if gallery == "Cover Pages"));
     assert!(matches!(by_id(d, 20).kind, ControlKind::RepeatingSection { ref title, .. } if title == "Items"));
@@ -183,6 +188,72 @@ fn controls_round_trip() {
     // The block control is around the paragraphs, the inline ones inside theirs.
     assert!(xml.contains("<w:sdtContent><w:p>"));
     assert!(xml.contains(r#"<w:dataBinding w:xpath="/root/when" w:storeItemID="{00000000-0000-0000-0000-000000000001}"/><w:date"#));
+}
+
+#[test]
+fn data_bindings_round_trip_at_run_table_row_and_cell_levels() {
+    let binding = r#"<w:dataBinding w:prefixMappings="xmlns:a='urn:a' xmlns:b='urn:b'" w:xpath="/a:root/b:item[@code=&quot;x&amp;y&quot;]" w:storeItemID="{00000000-0000-0000-0000-000000000001}"/>"#;
+    let model = DataBinding {
+        xpath: r#"/a:root/b:item[@code="x&y"]"#.into(),
+        store_item_id: "{00000000-0000-0000-0000-000000000001}".into(),
+        prefix_mappings: "xmlns:a='urn:a' xmlns:b='urn:b'".into(),
+    };
+    let kinds = [
+        "<w:text/>",
+        "<w:richText/>",
+        r#"<w14:checkbox><w14:checked w14:val="0"/><w14:checkedState w14:val="2612" w14:font="Symbola"/><w14:uncheckedState w14:val="2610" w14:font="Symbola"/></w14:checkbox>"#,
+        r#"<w:dropDownList><w:listItem w:displayText="Value" w:value="v"/></w:dropDownList>"#,
+        r#"<w:comboBox><w:listItem w:displayText="Value" w:value="v"/></w:comboBox>"#,
+        r#"<w:date w:fullDate="2026-10-11T00:00:00Z"><w:dateFormat w:val="d.M.yyyy"/><w:lid w:val="de-DE"/><w:storeMappedDataAs w:val="dateTime"/><w:calendar w:val="gregorian"/></w:date>"#,
+    ];
+    let props = |id, kind: &str| format!(r#"<w:id w:val="{id}"/><w:label w:val="42"/>{binding}{kind}"#);
+    let mut body = String::new();
+    for (i, kind) in kinds.iter().enumerate() {
+        body.push_str(&p(&sdt(&props(i + 100, kind), &t("Value"))));
+    }
+    let wrapped_cell = sdt(&props(108, ""), &cell("Cell"));
+    let row = sdt(&props(107, ""), &format!("<w:tr>{wrapped_cell}</w:tr>"));
+    let table = sdt(&props(106, ""), &format!(r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid>{row}</w:tbl>"#));
+    body.push_str(&table);
+    let doc = read(&package(&body)).unwrap();
+    for id in 100..109 {
+        let control = by_id(&doc, id);
+        assert_eq!(control.data_binding.as_ref(), Some(&model), "control {id}");
+        assert_eq!(control.extra, vec![r#"<w:label w:val="42"/>"#]);
+    }
+    let saved = write(&doc).unwrap();
+    let xml = document_xml(&saved);
+    // The existing shared writer escapes apostrophes in retained attributes.
+    let written_binding = binding.replace('\'', "&apos;");
+    assert_eq!(xml.matches(&format!(r#"<w:label w:val="42"/>{written_binding}"#)).count(), 9, "{xml}");
+    let back = read(&saved).unwrap();
+    assert_eq!(controls(&back), controls(&doc));
+}
+
+#[test]
+fn data_binding_limits_and_empty_values_leave_other_markup_safe() {
+    let long = "x".repeat(16 * 1024 + 1);
+    let oversized = format!(r#"<w:dataBinding w:xpath="{long}"/>"#);
+    let store_only = r#"<w:dataBinding w:xpath="" w:storeItemID="{00000000-0000-0000-0000-000000000001}"/>"#;
+    let repeating = r#"<w15:dataBinding w:xpath="/root/item"/>"#;
+    let body = p(&[r#"<w:dataBinding/>"#, &oversized, store_only, repeating]
+        .iter()
+        .enumerate()
+        .map(|(i, binding)| sdt(&format!(r#"<w:id w:val="{}"/>{binding}<w:text/>"#, i + 1), &t("Value")))
+        .collect::<String>());
+    let doc = read(&package(&body)).unwrap();
+    assert!(by_id(&doc, 1).data_binding.is_none() && by_id(&doc, 1).extra.is_empty());
+    assert!(by_id(&doc, 2).data_binding.is_none());
+    assert_eq!(by_id(&doc, 2).extra, vec![oversized.clone()]);
+    assert_eq!(
+        by_id(&doc, 3).data_binding,
+        Some(DataBinding { store_item_id: "{00000000-0000-0000-0000-000000000001}".into(), ..Default::default() })
+    );
+    assert!(by_id(&doc, 4).data_binding.is_none());
+    assert_eq!(by_id(&doc, 4).extra, vec![repeating]);
+    let xml = document_xml(&write(&doc).unwrap());
+    assert!(xml.contains(&oversized) && xml.contains(store_only) && xml.contains(repeating));
+    assert!(!xml.contains("<w:dataBinding/>"));
 }
 
 #[test]

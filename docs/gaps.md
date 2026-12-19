@@ -2,6 +2,8 @@
 
 > **Last updated:** 2026-12-15 · Gap 5 narrowed. Resolving a tracked paragraph break preserves the following mark's pending formatting (#10893). Terminal marks without a following paragraph remain a separate case (#8113).
 
+> **XML mapping update** · 2026-12-19 · Gap 5 narrowed. Ordinary XML-bound content controls expose their retained XPath and store ID via Properties and automation (#11284, part 1). Binding evaluation and synchronization remain open.
+
 > **Syllable justification update** · 2026-12-15 · Gap 4 narrowed for justified Balinese, Javanese and Kawi text (#7869). The layout tests cover cluster positions. Visual comparison with native fonts remains open.
 
 > **Selection toolbar update** · 2026-12-12 · A hover that would add or remove a page waits for a click before reflowing the document (#10591).
@@ -273,6 +275,8 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 > 2026-11-10 · Gap 1: the opt-in `cargo xtask docx-corpus` runner opens, renders, saves and reopens a local `.docx` directory and reports text and page-count differences; no corpus is checked in and no Word comparison exists, so the gap stays open and readiness is unchanged.
 
 > 2026-11-05 · Gap 16: Arabic letters join across a change of formatting and past hidden or deleted text (#4093); readiness unchanged.
+> 2026-12-19 · Gap 5: typed content-control XML mapping metadata, including cross-document copies and recovery snapshots (#11284, part 1).
+
 > 2026-12-06 · Gap 5: remapped tracked cell merge records in pasted formatting history (#9867).
 >
 

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use craft_docx::DocxError;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use wordcraft_doc::control::{ContentControl, ControlWrap, DataBinding, DataBindingSource};
 
 pub(crate) fn convert<T, U>(value: T) -> Result<U, DocxError>
 where
@@ -57,6 +58,82 @@ fn styles_to_shared(styles: &wordcraft_doc::styles::StyleSheet) -> Result<craft_
         }
     }
     Ok(sheet)
+}
+
+// Interim bridge for the pin where craft-wordmodel still carries w:dataBinding in extra.
+// Remove this when the shared reader and writer have their own DataBinding field.
+const MAX_BINDING_TEXT: usize = 16 * 1024;
+const MAX_BINDING_XML_BYTES: usize = 6 * 3 * MAX_BINDING_TEXT + 4096;
+
+fn parse_binding(xml: &str) -> Option<DataBinding> {
+    if xml.len() > MAX_BINDING_XML_BYTES
+        || !xml.strip_prefix("<w:dataBinding").is_some_and(|rest| rest.starts_with([' ', '\t', '\r', '\n', '/', '>']))
+    {
+        return None;
+    }
+    let node = craft_xml::Options::default().strict().parse(xml.as_bytes()).ok()?;
+    let xpath = node.attr("w:xpath").unwrap_or_default();
+    let store_item_id = node.attr("w:storeItemID").unwrap_or_default();
+    let prefix_mappings = node.attr("w:prefixMappings").unwrap_or_default();
+    if [xpath, store_item_id, prefix_mappings]
+        .iter()
+        .any(|value| value.chars().take(MAX_BINDING_TEXT + 1).count() > MAX_BINDING_TEXT || value.contains(wordcraft_doc::para::OBJ))
+    {
+        return None;
+    }
+    Some(DataBinding { xpath: xpath.into(), store_item_id: store_item_id.into(), prefix_mappings: prefix_mappings.into() })
+}
+
+fn bridge_binding_from_extra(control: &mut ContentControl) {
+    let Some((index, binding)) = control.extra.iter().enumerate().find_map(|(i, xml)| parse_binding(xml).map(|binding| (i, binding))) else {
+        return;
+    };
+    let xml = control.extra.remove(index);
+    if binding != DataBinding::default() {
+        control.data_binding = Some(binding);
+        control.data_binding_source = Some(DataBindingSource { xml, index });
+    }
+}
+
+fn binding_xml(binding: &DataBinding) -> String {
+    let mut xml = String::from("<w:dataBinding");
+    for (name, value) in [("w:xpath", &binding.xpath), ("w:storeItemID", &binding.store_item_id), ("w:prefixMappings", &binding.prefix_mappings)] {
+        if !value.is_empty() {
+            xml.push(' ');
+            xml.push_str(name);
+            xml.push_str("=\"");
+            xml.push_str(&craft_xml::esc_attr(value));
+            xml.push('"');
+        }
+    }
+    xml.push_str("/>");
+    xml
+}
+
+fn bridge_binding_into_extra(source: &ContentControl, target: &mut craft_wordmodel::control::ContentControl) {
+    if let Some(binding) = &source.data_binding {
+        if let Some(raw) = source.data_binding_source.as_ref().filter(|raw| parse_binding(&raw.xml).as_ref() == Some(binding)) {
+            target.extra.insert(raw.index.min(target.extra.len()), raw.xml.clone());
+        } else {
+            target.extra.insert(0, binding_xml(binding));
+        }
+    }
+}
+
+fn wrap_from_shared(source: craft_wordmodel::control::ControlWrap) -> Result<ControlWrap, DocxError> {
+    let mut wrap: ControlWrap = convert(source)?;
+    for control in &mut wrap.open {
+        bridge_binding_from_extra(control);
+    }
+    Ok(wrap)
+}
+
+fn wrap_to_shared(source: &ControlWrap) -> Result<craft_wordmodel::control::ControlWrap, DocxError> {
+    let mut wrap: craft_wordmodel::control::ControlWrap = convert_ref(source)?;
+    for (control, shared) in source.open.iter().zip(&mut wrap.open) {
+        bridge_binding_into_extra(control, shared);
+    }
+    Ok(wrap)
 }
 
 // ---------------------------------------------------------------------------
@@ -136,6 +213,11 @@ fn object_value_from_shared(
             children: group_children_from_shared(children, graphics)?,
             canvas: canvas.map(convert).transpose()?,
         }),
+        Source::ControlStart { control } => {
+            let mut control: Box<ContentControl> = convert(control)?;
+            bridge_binding_from_extra(&mut control);
+            Ok(Target::ControlStart { control })
+        }
         other => convert(other),
     }
 }
@@ -169,7 +251,7 @@ fn table_value_from_shared(source: craft_wordmodel::table::Table, graphics: &mut
         props: convert(source.props)?,
         grid: source.grid,
         rows: source.rows.into_iter().map(|r| row_value_from_shared(r, graphics)).collect::<Result<_, _>>()?,
-        controls: convert(source.controls)?,
+        controls: wrap_from_shared(source.controls)?,
     })
 }
 
@@ -177,7 +259,7 @@ fn row_value_from_shared(source: craft_wordmodel::table::Row, graphics: &mut Gra
     Ok(wordcraft_doc::table::Row {
         props: convert(source.props)?,
         cells: source.cells.into_iter().map(|c| cell_value_from_shared(c, graphics)).collect::<Result<_, _>>()?,
-        controls: convert(source.controls)?,
+        controls: wrap_from_shared(source.controls)?,
     })
 }
 
@@ -185,7 +267,7 @@ fn cell_value_from_shared(source: craft_wordmodel::table::Cell, graphics: &mut G
     Ok(wordcraft_doc::table::Cell {
         props: convert(source.props)?,
         blocks: blocks_from_shared(source.blocks, graphics)?,
-        controls: convert(source.controls)?,
+        controls: wrap_from_shared(source.controls)?,
     })
 }
 
@@ -382,6 +464,11 @@ fn object_value_to_shared(source: &wordcraft_doc::para::InlineObject) -> Result<
             children: children.iter().map(group_child_value_to_shared).collect::<Result<_, _>>()?,
             canvas: canvas.as_ref().map(convert_ref).transpose()?,
         }),
+        Source::ControlStart { control } => {
+            let mut shared: Box<craft_wordmodel::control::ContentControl> = convert_ref(control)?;
+            bridge_binding_into_extra(control, &mut shared);
+            Ok(Target::ControlStart { control: shared })
+        }
         other => convert_ref(other),
     }
 }
@@ -395,7 +482,7 @@ fn table_value_to_shared(source: &wordcraft_doc::table::Table) -> Result<craft_w
         props: convert_ref(&source.props)?,
         grid: source.grid.clone(),
         rows: source.rows.iter().map(row_value_to_shared).collect::<Result<_, _>>()?,
-        controls: convert_ref(&source.controls)?,
+        controls: wrap_to_shared(&source.controls)?,
     })
 }
 
@@ -403,7 +490,7 @@ fn row_value_to_shared(source: &wordcraft_doc::table::Row) -> Result<craft_wordm
     Ok(craft_wordmodel::table::Row {
         props: convert_ref(&source.props)?,
         cells: source.cells.iter().map(cell_value_to_shared).collect::<Result<_, _>>()?,
-        controls: convert_ref(&source.controls)?,
+        controls: wrap_to_shared(&source.controls)?,
     })
 }
 
@@ -411,7 +498,7 @@ fn cell_value_to_shared(source: &wordcraft_doc::table::Cell) -> Result<craft_wor
     Ok(craft_wordmodel::table::Cell {
         props: convert_ref(&source.props)?,
         blocks: blocks_to_shared(&source.blocks)?,
-        controls: convert_ref(&source.controls)?,
+        controls: wrap_to_shared(&source.controls)?,
     })
 }
 

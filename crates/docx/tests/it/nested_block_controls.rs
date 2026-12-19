@@ -149,7 +149,18 @@ fn assert_section_block_level(body: &str) {
 
 #[test]
 fn a_bound_repeating_section_followed_by_a_body_bookmark_stays_block_level() {
-    assert_section_block_level(&bound_section_body(true, true));
+    let body = bound_section_body(true, true);
+    assert_section_block_level(&body);
+    let doc = read(&package(&body)).unwrap();
+    let controls = controls(&doc);
+    let outer = controls.iter().find(|c| c.title == "notes").unwrap();
+    assert!(outer.data_binding.is_none());
+    assert!(outer.extra.iter().any(|xml| xml.starts_with("<w15:dataBinding ")));
+    let inner = controls.iter().find(|c| c.title == "note").unwrap();
+    let binding = inner.data_binding.as_ref().unwrap();
+    assert_eq!(binding.xpath, "/a[1]/n[1]");
+    assert_eq!(binding.store_item_id, "{00000000-0000-0000-0000-0000000000AA}");
+    assert!(!inner.extra.iter().any(|xml| xml.starts_with("<w:dataBinding ")));
 }
 
 #[test]

@@ -227,6 +227,29 @@ pub struct RadioState {
     pub default_selected: bool,
 }
 
+/// A control's mapping to a node in a custom XML data store (OOXML `w:dataBinding`).
+/// The repeating-section extension `w15:dataBinding` is separate and stays in `extra`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DataBinding {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub xpath: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub store_item_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub prefix_mappings: String,
+}
+
+/// Original binding markup and its position among the retained properties. The interim
+/// DOCX bridge uses this to preserve attribute order and extensions until the shared
+/// reader and writer support typed bindings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataBindingSource {
+    pub xml: String,
+    pub index: usize,
+}
+
 /// A content control's properties (`w:sdtPr`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -259,6 +282,10 @@ pub struct ContentControl {
     /// takes (ECMA-376 §17.5.2.27). `None` when the control names none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_props: Option<crate::props::CharProps>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_binding: Option<DataBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_binding_source: Option<DataBindingSource>,
     /// Other `w:sdtPr` children we don't model, kept verbatim (XML) in file order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra: Vec<String>,
