@@ -47,7 +47,7 @@ impl Chains {
         Chains { pages, ..Default::default() }
     }
 
-    /// Where the chains split from now on start ([`Chains::rollback`], [`Chains::split_since`]).
+    /// Where the chains split from now on start ([`Chains::rollback`]).
     pub(crate) fn mark(&self) -> usize {
         self.flows.mark()
     }
@@ -56,21 +56,6 @@ impl Chains {
     /// and box, so the layout that is kept splits it again.
     pub(crate) fn rollback(&mut self, mark: usize) {
         self.flows.rollback(mark);
-    }
-
-    /// The chains split since `mark`.
-    pub(crate) fn split_since(&self, mark: usize) -> Vec<usize> {
-        self.flows.added_since(mark).to_vec()
-    }
-
-    /// Set the splits of `chains` aside, for a layout that does again what the one that split
-    /// them did; [`Chains::put_back`] puts them back.
-    pub(crate) fn set_aside(&mut self, chains: &[usize]) -> Vec<(usize, Vec<Vec<Placed>>)> {
-        self.flows.set_aside(chains)
-    }
-
-    pub(crate) fn put_back(&mut self, splits: Vec<(usize, Vec<Vec<Placed>>)>) {
-        self.flows.put_back(splits);
     }
 
     fn build(&mut self, doc: &wordcraft_doc::Document) {
@@ -166,21 +151,99 @@ fn lay(ctx: &mut Ctx, id: u32, blocks: &Blocks, len: f32, vert: TextVert, depth:
 pub(crate) fn box_items(ctx: &mut Ctx, id: u32, rect: Rect, depth: usize) -> Vec<Placed> {
     let body = ctx.doc.parts.get(&id).map(|p| p.body).unwrap_or_default();
     let (len, across) = frame(&body, rect.w, rect.h);
-    let items = match chain_share(ctx, id, depth) {
-        Some(items) => items,
-        None => {
-            if !enter_box(ctx, id) {
-                return Vec::new();
+    // The layout kept shows a box laid out again as the first layout showed it ([`Takes`]).
+    let key = (id, [rect.w.to_bits(), rect.h.to_bits()]);
+    let kept = !ctx.boxes.measuring();
+    let shown = match kept.then(|| ctx.takes.next(key)).flatten() {
+        Some(shown) => shown,
+        None => match chain_share(ctx, id, depth) {
+            Some(items) => Some(items),
+            None if !enter_box(ctx, id) => None,
+            None => {
+                let blocks = ctx.doc.parts.get(&id).map(|p| p.blocks.clone()).unwrap_or_default();
+                let inner = lay(ctx, id, &blocks, len, body.vert, depth);
+                ctx.boxes.leave();
+                // Text that doesn't fit inside the margins is hidden, as in Word; a box that
+                // resizes to fit its text shows it all (#743).
+                Some(if body.auto_fit { inner } else { fit_box(inner, across) })
             }
-            let blocks = ctx.doc.parts.get(&id).map(|p| p.blocks.clone()).unwrap_or_default();
-            let inner = lay(ctx, id, &blocks, len, body.vert, depth);
-            ctx.boxes.leave();
-            // Text that doesn't fit inside the margins is hidden, as in Word; a box that resizes
-            // to fit its text shows it all (#743).
-            if body.auto_fit { inner } else { fit_box(inner, across) }
-        }
+        },
     };
-    place(items, &body, rect, across)
+    if kept {
+        ctx.takes.record(key, &shown);
+    }
+    shown.map_or_else(Vec::new, |items| place(items, &body, rect, across))
+}
+
+/// A text box shown by a layout: its story and frame size (as bits), and its text in its frame,
+/// or `None` if the budget left it blank.
+pub(crate) type Shown = (u32, [u32; 2], Option<Vec<Placed>>);
+
+/// The text boxes the layout kept shows while a turned table cell is laid out, in order, so that
+/// laying the cell out again (at another length, [`crate::table::lay_out_again`]) shows the same
+/// ones with the same text without laying them out, or counting them, again: the budget the first
+/// layout spent isn't spent twice, and boxes it left blank stay blank. Layouts that only measure
+/// leave them alone.
+#[derive(Default)]
+pub(crate) struct Takes {
+    open: Vec<Take>,
+}
+
+enum Take {
+    /// A first layout: the boxes it shows.
+    Record(Vec<Shown>),
+    /// A layout again: the boxes the first one showed, the next one, and whether they still match.
+    Play(Vec<Shown>, usize, bool),
+}
+
+impl Takes {
+    /// Start noting the boxes a layout shows ([`Takes::end_record`]).
+    pub(crate) fn start_record(&mut self) {
+        self.open.push(Take::Record(Vec::new()));
+    }
+
+    /// The boxes shown since [`Takes::start_record`].
+    pub(crate) fn end_record(&mut self) -> Vec<Shown> {
+        match self.open.pop() {
+            Some(Take::Record(shown)) => shown,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Show `shown` (noted by a first layout) again in order, until [`Takes::end_play`].
+    pub(crate) fn start_play(&mut self, shown: Vec<Shown>) {
+        self.open.push(Take::Play(shown, 0, true));
+    }
+
+    pub(crate) fn end_play(&mut self) {
+        self.open.pop();
+    }
+
+    /// The box `key` shows next in the layouts being done again: from the innermost one whose
+    /// boxes still match (each moves on to its next box).
+    fn next(&mut self, key: (u32, [u32; 2])) -> Option<Option<Vec<Placed>>> {
+        let mut found = None;
+        for take in &mut self.open {
+            if let Take::Play(shown, at, ok) = take {
+                let here = shown.get(*at).filter(|(id, size, _)| (*id, *size) == key);
+                *ok &= here.is_some();
+                *at += 1;
+                if *ok {
+                    found = here.map(|(.., items)| items.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// Note box `key` showing `shown` in the first layouts being done.
+    fn record(&mut self, key: (u32, [u32; 2]), shown: &Option<Vec<Placed>>) {
+        for take in &mut self.open {
+            if let Take::Record(all) = take {
+                all.push((key.0, key.1, shown.clone()));
+            }
+        }
+    }
 }
 
 /// The height of a `w` wide text box `id` that resizes to fit its text (`a:spAutoFit`): its text's

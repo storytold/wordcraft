@@ -200,24 +200,21 @@ struct Turned {
 struct CellStart {
     /// List counters (for the lists used in the cell) and the equation count before the cell.
     counts: (Counters, u32),
-    /// The text-box budget before the cell.
-    boxes: wordcraft_doc::BoxBudget,
-    /// The linked boxes' chains its layout split.
-    splits: Vec<usize>,
+    /// The text boxes its layout showed, in order ([`crate::textbox::Takes`]).
+    boxes: Vec<crate::textbox::Shown>,
 }
 
 /// Lay a turned cell's content (`input`, at another length) out again in place of its first
-/// layout, as that layout did: from the list numbers, equation count and text-box budget it
-/// started with, splitting again the chains it split (so the same boxes are let in and counted).
+/// layout, as that layout did: from the list numbers and equation count it started with, showing
+/// the text boxes it showed as it showed them, without laying them out (or counting them) again.
 /// The state the layout carries on with stays as it is: the first layout counted the cell.
 fn lay_out_again(ctx: &mut Ctx, start: &CellStart, input: BoxInput<'_>) -> BoxLayout {
-    let aside = ctx.chains.set_aside(&start.splits);
     let now = ctx.retained(false);
     (ctx.counters, ctx.eq_count) = start.counts.clone();
-    ctx.boxes.restore(start.boxes.clone());
+    ctx.takes.start_play(start.boxes.clone());
     let b = layout_box(ctx, input);
+    ctx.takes.end_play();
     ctx.rewind(now);
-    ctx.chains.put_back(aside);
     b
 }
 /// The minimum height of the rows a vertically merged cell starting at row `ri`, grid column
@@ -1239,9 +1236,9 @@ fn layout_table_rows_in(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32],
                     }
                 };
                 let prev_nums = ctx.num_log.replace(Vec::new());
-                let (boxes, splits) = (ctx.boxes.clone(), ctx.chains.mark());
+                ctx.takes.start_record();
                 let layout = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
-                let splits = ctx.chains.split_since(splits);
+                let boxes = ctx.takes.end_record();
                 let nums = ctx.num_log.take().unwrap_or_default();
                 ctx.num_log = prev_nums.map(|mut prev| {
                     for &num in &nums {
@@ -1253,7 +1250,7 @@ fn layout_table_rows_in(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32],
                 });
                 let across = turned_across(cell, &layout);
                 let items = layout.items;
-                let start = CellStart { counts: (snap.0.subset(&ctx.numbering, &nums), snap.1), boxes, splits };
+                let start = CellStart { counts: (snap.0.subset(&ctx.numbering, &nums), snap.1), boxes };
                 turned = Some(Turned { turn, len, across, start, region, ci, top: margins[0] + band_t });
                 (items, len)
             } else {
@@ -2655,9 +2652,21 @@ fn turned_content(ctx: &mut Ctx, s: Sizing<'_>, at: At<'_>, len: Option<f32>, ke
     let b = match len {
         Some(len) => lay(ctx, len),
         None => {
-            let probe = measure_box(ctx, input(TURNED_MAX));
+            // The probe is the layout itself when the text needs the whole length.
+            let then = ctx.retained(true);
+            let probe = layout_box(ctx, input(TURNED_MAX));
             let len = natural_length(&probe.items).clamp(4.0, TURNED_MAX);
-            if keep || (len - TURNED_MAX).abs() > 0.01 { lay(ctx, len) } else { probe }
+            if (len - TURNED_MAX).abs() > 0.01 {
+                ctx.rewind(then);
+                lay(ctx, len)
+            } else {
+                if keep {
+                    ctx.keep(then)
+                } else {
+                    ctx.rewind(then)
+                }
+                probe
+            }
         }
     };
     // Up to the far side of its lines, nested tables, paragraph borders and shading (and the

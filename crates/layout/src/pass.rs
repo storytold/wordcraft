@@ -125,6 +125,7 @@ fn new_ctx<'a>(
         alphas: Default::default(),
         header_repeats: 0,
         fitted_columns: None,
+        takes: Default::default(),
     }
 }
 

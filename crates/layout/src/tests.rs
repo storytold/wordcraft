@@ -6194,6 +6194,69 @@ fn turned_text_laid_out_again_over_a_merge_lets_in_the_same_boxes() {
     assert!(!shows_story(items, StoryRef::Part(u)), "the box after it is refused, laid out again too");
 }
 
+/// #11411 review: turned text laid out again over its merge shows the text boxes its first
+/// layout showed without laying them out again: ten boxes in it are expanded ten times inside the
+/// outer text box, not twenty, so the layout kept never expands more than `MAX_NESTED` boxes in
+/// an outermost box.
+#[test]
+fn turned_text_laid_out_again_shows_its_boxes_without_expanding_them_again() {
+    use wordcraft_doc::props::{HeightRule, VMerge};
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    let inner = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::with_text("X", Default::default()))]);
+    let mut t = Table::new(2, 2, 320.0);
+    t.props.style = None;
+    t.props.fixed = true;
+    t.grid = vec![100.0, 220.0];
+    for row in &mut t.rows {
+        row.props.height = Some(40.0);
+        row.props.height_rule = HeightRule::Exact;
+        for (c, w) in row.cells.iter_mut().zip([100.0, 220.0]) {
+            c.props.width = Some(w);
+        }
+    }
+    t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[1].cells[0].props.vmerge = VMerge::Continue;
+    t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(paragraph_of_boxes(inner, 10))];
+    let outer = d.add_part(wordcraft_doc::PartKind::TextBox, vec![Arc::new(Block::Table(t)), wordcraft_doc::para_block(Paragraph::new())]);
+    d.insert_object(&Pos::body(0, 0), box_shape(outer, 400.0, 600.0), &Default::default()).unwrap();
+    crate::textbox::MOST_NESTED_EXPANSIONS.with(|c| c.set(0));
+    let l = lay(&d);
+    let most = crate::textbox::MOST_NESTED_EXPANSIONS.with(|c| c.get());
+    assert!(shows_story(&l.pages[0].items, StoryRef::Part(inner)), "the boxes show their text");
+    assert_eq!(most, 10, "each box is expanded once");
+}
+
+/// #11411 review: nested tables of turned text, two turned cells to a table, seven deep: the
+/// tables laid out stay at what fitting each table once per width costs (10451 before measuring
+/// was isolated in one pass). A turned cell whose text needs the whole length is measured with one
+/// layout, kept when the cells after it need its counts.
+#[test]
+fn seven_levels_of_two_turned_cells_lay_out_no_more_tables() {
+    crate::test_fonts();
+    let mut blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Turned", Default::default()))];
+    for _ in 0..7 {
+        let mut t = Table::new(1, 3, 320.0);
+        t.props.style = None;
+        t.grid = vec![12.0, 12.0, 296.0];
+        for (c, w) in t.rows[0].cells.iter_mut().zip([12.0, 12.0, 296.0]) {
+            c.props.width = Some(w);
+        }
+        for c in &mut t.rows[0].cells[..2] {
+            c.props.text_direction = TextDirection::Up;
+            c.blocks = blocks.clone();
+        }
+        t.rows[0].cells[2].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+        blocks = vec![Arc::new(Block::Table(t)), wordcraft_doc::para_block(Paragraph::new())];
+    }
+    let mut d = Document::from_text("Body");
+    d.insert_block(StoryRef::Body, &Path::top(0), blocks[0].as_ref().clone()).unwrap();
+    crate::table::TABLE_LAYOUTS.with(|c| c.set(0));
+    lay(&d);
+    let layouts = crate::table::TABLE_LAYOUTS.with(|c| c.get());
+    assert!(layouts <= 10451, "{layouts} tables laid out");
+}
 /// #11411 review: measuring turned text for its column doesn't keep the heights it found for
 /// text boxes that resize to fit their text: the layout kept works them out on its own budget. In
 /// a text box whose first row shows 64 boxes, a resizing box in turned text after them can't be

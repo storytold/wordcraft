@@ -87,6 +87,9 @@ pub(crate) struct Ctx<'a> {
     /// table measured or laid out again from the same widths isn't fitted again
     /// ([`crate::table::FittedColumns`]).
     pub(crate) fitted_columns: Option<crate::table::FittedColumns>,
+    /// The text boxes shown while turned table cells are laid out, to show them again when a
+    /// cell is laid out again ([`textbox::Takes`]).
+    pub(crate) takes: textbox::Takes,
 }
 
 /// A map that keeps the order its keys were added in, so that the keys added since a point can
@@ -128,26 +131,11 @@ impl<K: std::hash::Hash + Eq + Clone, V> Journaled<K, V> {
         self.added.len()
     }
 
-    /// The keys added since `mark`, in order.
-    pub(crate) fn added_since(&self, mark: usize) -> &[K] {
-        self.added.get(mark..).unwrap_or_default()
-    }
-
     /// Take out the keys added since `mark`.
     pub(crate) fn rollback(&mut self, mark: usize) {
         for k in self.added.drain(mark.min(self.added.len())..) {
             self.map.remove(&k);
         }
-    }
-
-    /// Set the entries of `keys` aside: [`Journaled::put_back`] puts them back where they were.
-    pub(crate) fn set_aside(&mut self, keys: &[K]) -> Vec<(K, V)> {
-        keys.iter().filter_map(|k| self.map.remove(k).map(|v| (k.clone(), v))).collect()
-    }
-
-    /// Put back entries set aside ([`Journaled::set_aside`]), each still where it was added.
-    pub(crate) fn put_back(&mut self, entries: Vec<(K, V)>) {
-        self.map.extend(entries);
     }
 }
 
@@ -567,6 +555,12 @@ impl Ctx<'_> {
         }
     }
 
+    /// Keep what was laid out since `r` ([`Ctx::retained`] made measuring): the layouts after it
+    /// are only no longer ones that measure.
+    pub(crate) fn keep(&mut self, r: Retained) {
+        self.boxes.stop_measuring(&r.boxes);
+    }
+
     /// Run `f` as a layout made only to measure: the state the layout kept carries on with is
     /// left as it was ([`Retained`]).
     pub(crate) fn measure<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -769,6 +763,7 @@ mod tests {
             alphas: Default::default(),
             header_repeats: 0,
             fitted_columns: None,
+            takes: Default::default(),
         };
 
         ctx.fitted_boxes(&p);
