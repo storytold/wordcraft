@@ -1165,6 +1165,31 @@ mod tests {
         }
     }
 
+    /// Copying a lone shape publishes its rendered HTML/RTF so pasting into another window inserts
+    /// its picture, while pasting back into the same window keeps the editable shape (#3146).
+    #[test]
+    fn copied_shape_pastes_editable_in_same_window_and_as_picture_across_windows() {
+        let shared = SharedMemoryClipboard::default();
+        let mut source = app_with_shared_clipboard(shared.clone());
+        source.run("insert.shape", json!({"kind": "rectangle", "width": 80.0, "height": 30.0, "fill": "FF0000"})).unwrap();
+        source.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 3}})).unwrap();
+        let ctx = source.ctx.clone().unwrap();
+        let r = source.run("edit.copy", json!({})).unwrap();
+        put_result(&mut source, &ctx, &r);
+        assert!(source.clipboard_published);
+
+        let mut other = app_with_shared_clipboard(shared);
+        other.run("edit.paste", json!({})).unwrap();
+        let other_para = other.session.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        assert!(matches!(other_para.objects.as_slice(), [wordcraft_doc::para::InlineObject::Image { .. }]));
+
+        source.run("caret.set", json!({"pos": {"block": 0, "off": 3}})).unwrap();
+        source.run("edit.paste", json!({})).unwrap();
+        let source_para = source.session.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        assert_eq!(source_para.objects.len(), 2);
+        assert!(source_para.objects.iter().all(|o| matches!(o, wordcraft_doc::para::InlineObject::Shape { .. })));
+    }
+
     /// After our own copy the paste keeps the fragment, not the clipboard's bitmap.
     #[test]
     fn pasting_own_image_uses_private_clipboard_fragment() {

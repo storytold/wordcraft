@@ -236,8 +236,34 @@ pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String) -> Cmd
     if d.media.is_empty() {
         d.media = s.doc.media.clone();
     }
-    let html = wordcraft_formats::html::export_fragment(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as HTML: {e}")))?;
-    let rtf = wordcraft_formats::rtf::export(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as RTF: {e}")))?;
+    // The HTML and RTF writers cannot draw a shape, text box or group: they get its picture, in
+    // the export document only (the fragment keeps the editable shape; #3146).
+    let base = d.clone();
+    let drawing_pngs = super::copy_picture::pictures_for_drawings(s, &mut d);
+    let export = |d: &wordcraft_doc::Document| -> Result<(String, String), CmdError> {
+        let html = wordcraft_formats::html::export_fragment(d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as HTML: {e}")))?;
+        let rtf = wordcraft_formats::rtf::export(d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as RTF: {e}")))?;
+        Ok((html, rtf))
+    };
+    let fits = |v: &str| !v.is_empty() && v.len() <= super::paste::MAX_PASTE_BYTES;
+    let (mut html, mut rtf) = export(&d)?;
+    // A format the drawings' pictures push over the transfer limit falls back to the copy without
+    // them, so adding pictures never loses a format the plain copy would have carried.
+    if drawing_pngs > 0 && (!fits(&html) || !fits(&rtf)) {
+        let (base_html, base_rtf) = export(&base)?;
+        if !fits(&html) {
+            html = base_html;
+        }
+        if !fits(&rtf) {
+            rtf = base_rtf;
+        }
+    }
+    // A format over the limit is left out: Paste Special refuses a bundle with any oversized field.
+    for v in [&mut html, &mut rtf] {
+        if !fits(v) {
+            v.clear();
+        }
+    }
     let mut r = json!({"text": text});
     for (k, v) in [("html", &html), ("rtf", &rtf)] {
         if !v.is_empty() {
