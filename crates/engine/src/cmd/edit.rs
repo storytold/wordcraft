@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::{Path, Pos, StoryRef};
 
-use super::{delete_selection, find_pattern, pos_json, sel_result};
+use super::{find_pattern, pos_json, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 /// Ribbon location of the linked Cut, Copy and Paste commands.
@@ -285,7 +285,7 @@ fn cut(s: &mut Session, _: &Value) -> CmdResult {
     }
     // A tracked cut of a paragraph or sentence may become a move when pasted.
     if !super::moves::cut_tracked(s)? {
-        delete_selection(s)?;
+        super::delete_selection_effect(s)?;
     }
     super::controls::restore_placeholder(s)?;
     Ok(r)
@@ -305,7 +305,7 @@ fn spike(s: &mut Session, _: &Value) -> CmdResult {
     if piece.blocks.is_empty() {
         return Err(CmdError::Disabled("edit.spike: this selection can't be collected".into()));
     }
-    delete_selection(s)?;
+    super::delete_selection_effect(s)?;
     super::controls::restore_placeholder(s)?;
     let document_id = s.document_id();
     s.building_blocks.entry(SPIKE.to_string()).or_default().append_spike_piece(piece, document_id)?;

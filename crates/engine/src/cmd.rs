@@ -242,8 +242,10 @@ pub(crate) fn delete_selection_effect(s: &mut Session) -> Result<SelectionDelete
 /// Delete the selection (respecting track changes); returns the collapsed position. With a
 /// Drawing Canvas member picked (#2637) the selection is the whole canvas, which a command that
 /// replaces the selection (Insert › Table, Equation, Symbol, Field…) would take away: refused.
+/// A linked text box it removes leaves its chain (#11477); a cut, whose box may be pasted back
+/// linked, uses [`delete_selection_effect`].
 pub fn delete_selection(s: &mut Session) -> Result<Pos, CmdError> {
-    delete_selection_effect(s).map(|e| e.at)
+    text::delete_text_selection_effect(s).map(|e| e.at)
 }
 
 /// A revision record for the current author.

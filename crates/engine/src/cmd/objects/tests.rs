@@ -3280,3 +3280,60 @@ fn word_delete_and_typing_over_follower_reconnect_chain() {
         assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]], "{command}");
     }
 }
+
+/// Three linked boxes A → B → C, each in a paragraph of its own, then an unlinked box D; the
+/// boxes' stories in that order.
+fn chain_and_spare_box() -> (Session, [u32; 4]) {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("\n\n\n"));
+    let ids = [0, 1, 2, 3].map(|i| {
+        s.run("caret.set", &json!({"pos": Pos::body(i, 0)})).unwrap();
+        let text = ["Flow", "", "", "Spare"][i];
+        s.run("insert.textBox", &json!({"text": text})).unwrap()["story"].as_u64().unwrap() as u32
+    });
+    for i in 0..2 {
+        s.run("select.objects", &json!({"index": i})).unwrap();
+        s.run("shape.link", &json!({"target": i + 1})).unwrap();
+    }
+    assert_eq!(s.doc.text_box_chains(), vec![vec![ids[0], ids[1], ids[2]]]);
+    (s, ids)
+}
+
+/// #11477: whatever replaces a selected follower takes it out of its chain, as Delete does: the
+/// box before it links on to the one after it, or to none. Undo brings the chain back.
+#[test]
+fn replacing_a_linked_follower_reconnects_its_chain() {
+    let data = super::super::insert::base64_encode(&png(19, 13));
+    let replace: [(&str, Value); 6] = [
+        ("edit.paste", json!({})),
+        ("edit.pasteMerge", json!({})),
+        ("edit.pasteText", json!({})),
+        ("insert.textBox", json!({})),
+        ("insert.picture", json!({"data": data})),
+        ("insert.table", json!({"rows": 1, "cols": 1})),
+    ];
+    for (command, params) in &replace {
+        for (follower, left) in [(1, vec![0, 2]), (2, vec![0, 1])] {
+            let (mut s, ids) = chain_and_spare_box();
+            s.run("select.objects", &json!({"index": 3})).unwrap();
+            s.run("edit.copy", &json!({})).unwrap();
+            s.run("select.objects", &json!({"index": follower})).unwrap();
+            s.run(command, params).unwrap();
+            assert!(!s.doc.parts.contains_key(&ids[follower]), "{command}");
+            assert_eq!(s.doc.text_box_chains(), vec![left.iter().map(|i| ids[*i]).collect::<Vec<_>>()], "{command} over box {follower}");
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc.text_box_chains(), vec![vec![ids[0], ids[1], ids[2]]], "{command} undone");
+        }
+    }
+}
+
+/// #11477: a copy of the follower pasted over that follower takes its place in the chain.
+#[test]
+fn a_follower_pasted_over_itself_stays_in_its_chain() {
+    let (mut s, ids) = chain_and_spare_box();
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("edit.copy", &json!({})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    let chains = s.doc.text_box_chains();
+    let [chain] = &chains[..] else { panic!("one chain after the paste: {chains:?}") };
+    assert_eq!((chain.len(), chain[0], chain[2]), (3, ids[0], ids[2]));
+}
