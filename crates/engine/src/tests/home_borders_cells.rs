@@ -155,11 +155,18 @@ fn one_side_toggles_along_the_block_edge_and_no_border_clears_the_cells() {
 }
 
 #[test]
-fn a_caret_in_a_cell_still_borders_its_paragraph() {
+fn a_caret_in_a_cell_borders_only_that_cell_and_shared_edges() {
     let mut s = doc();
     borders(&mut s, "all");
-    assert!(para_borders(&s), "without whole cells selected, the paragraph is bordered as before");
-    assert_eq!(table(&s).rows[0].cells[0].props.borders, None);
+    assert!(!para_borders(&s));
+    assert_eq!(shown(&s, 0, 0), [true; 4]);
+    assert_eq!(shown(&s, 0, 1), [false, true, false, false]);
+    assert_eq!(shown(&s, 1, 0), [true, false, false, false]);
+    assert_eq!(shown(&s, 1, 1), [false; 4]);
+    s.run("para.borders", &json!({"kind": "none", "style": "double"})).unwrap();
+    assert_eq!(shown(&s, 0, 0), [false; 4]);
+    assert_eq!(shown(&s, 0, 1), [false; 4]);
+    assert_eq!(shown(&s, 1, 0), [false; 4]);
 }
 
 /// A line the table's style draws counts as shown: the first press of one side takes it off,
