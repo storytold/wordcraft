@@ -2,6 +2,8 @@
 
 > **Last reviewed:** 2026-10-12 · **Last updated:** 2026-12-11 · **Change:** trivial (touchpad inertia on Wayland, X11 limitation, #9185), previously trivial (Windows: a document window maximizes and goes full screen again, #8838); previously trivial (touchpad and mouse-wheel scroll speed preferences, Slow / Normal / Fast, #6146); previously trivial (newly opened window dimensions are constrained to fit available screen dimensions, #5871); previously trivial (print helpers erase loaded plaintext inputs before driver work, #5710); previously trivial (Windows print submissions use isolated helpers so a cancelled driver cannot block a retry, #5710); previously trivial (print cancellation remains available without a document; sending-boundary limitation clarified, #5710); previously trivial (a print job waiting on its driver can be cancelled, and quitting doesn't wait for it, #5710); previously trivial (the printer list no longer waits on printer drivers, #5710); previously trivial (Linux Read Aloud: a sentence a screen reader cuts off is said again); previously trivial (ink page lookup work, #3614); previously trivial (only the PDF sent to the printer has no link annotations; Save these pages as PDF keeps them, #4734); previously trivial (a document with links prints: the print job's PDF has no link annotations, #4734; previously trivial: Pen / stylus row: two-stroke and closed-head arrows; previously trivial: Pen / stylus row: ink, eraser and Ink to Shape incl. arrows landed; previously trivial: a window too big for its screen shrinks to fit when it opens, #1215; previously trivial: 32-bit Windows starts on OpenGL; previously major: first version) · **Target:** Microsoft Word (Microsoft 365) for Mac 16.113.4 and Word for Windows
 
+> **Graphics diagnostics update:** 2026-12-19 · Desktop graphics device probes can run before normal launch through `wordcraft --test-graphics-start MODE` (#11249).
+
 > **Printing update:** 2026-12-11 · Desktop jobs request paper using the pagination of the printed text (#8443).
 
 Word is not a hardware-heavy app, but a few devices matter to its users: printers above all, then
@@ -22,12 +24,16 @@ pens, microphones (Dictate) and speakers (Read Aloud), and displays.
 | Scanners/cameras (Insert from device / Continuity Camera on Mac) | ✅ | ❌ | ❌ | ❌ | ❌ | 0% | 2–4 |
 
 Ink replay, eraser picking, lasso selection and arrow-candidate discovery reuse the paragraph prefixes they have already scanned (#3614). Page item order, stroke geometry and saved data retain their behavior. This narrows the stability work; ink import fidelity, native pen input and broader corpus qualification remain open.
+
+The isolated graphics diagnostic `wordcraft --test-graphics-start MODE` writes JSON progress lines and exits with the result of device creation. The pinned shared startup library accepts `default` on every desktop, `dx12` and `software` on Windows, and `low-power` and `software` on Linux and BSD. The probe works without a launch profile or application window. Automatic fallback and its settings remain future work (#11249).
+
 File > Print offers 2, 4, 6, 9 or 16 logical pages per physical sheet side and left/right-bound booklets (#641). Preview and print PDF share the sheet plan, selected pages, parity, copy padding and markup geometry. Custom-range changes reset the preview to the first sheet; Print Markup invalidates preview layout and textures. Native jobs omit link annotations as required by upstream #4734, while saved print PDFs keep their remapped links. Native printing submits copies to the spooler without multiplying them in the PDF. Ordinary PDF export remains single-page by default. Translations are reviewed separately in craft-i18n#38. Physical-printer qualification and driver-specific options remain unverified.
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-19 | minor | Added the isolated graphics device probe entry point before launch-profile validation (#11249). |
 | 2026-12-11 | trivial | Clarified where touchpad inertia works. Wayland supplies the end of a swipe. The X11 backend reports motion alone (#9185). |
 | 2026-12-11 | trivial | With Print Markup off, the first selected page determines the paper after tracked deletions have been hidden (#8443). |
 | 2026-12-04 | trivial | Windows: a document window maximizes (button, Win+Up, snap to the top) and goes full screen again (#8838, #8861); since v0.20.0 the window was sent back to its normal place after the system maximized it. Fixed in craft-libs#5339, repinned. |

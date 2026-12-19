@@ -436,6 +436,7 @@ wordcraft — the WordCraft desktop app
 
 USAGE:
   wordcraft [--sample] [--control PORT] [--control-token TOKEN | --control-token-file PATH] [FILE…]
+  wordcraft --test-graphics-start MODE
 
 OPTIONS:
   --sample                     open the sample document
@@ -445,6 +446,7 @@ OPTIONS:
                                (or set WORDCRAFT_CONTROL_TOKEN); without one a token is generated
   --control-token-file PATH    read the token from a file instead
                                (or set WORDCRAFT_CONTROL_TOKEN_FILE)
+  --test-graphics-start MODE   probe graphics device creation without opening a window (diagnostic)
   --version                    print the version
   -h, --help                   print this help
 ";
@@ -579,10 +581,9 @@ fn report_launch_profile_error(error: &str) {
 }
 
 /// Select the immutable launch profile before any startup service or side effect.
-fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
+fn prepare_launch(argv: Vec<std::ffi::OsString>) -> Option<Vec<std::ffi::OsString>> {
     // The launch profile is decided before logging, crash handling, the update helper,
     // fonts, preferences or the settings folder.
-    let argv: Vec<_> = std::env::args_os().skip(1).collect();
     // Plain `--version` / `-V` on nightly: answered before root resolution, validation,
     // process identity, IPC or any window.
     if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && build_flavor::version_query(&argv) {
@@ -679,7 +680,17 @@ fn main() -> eframe::Result {
     if let Some(code) = craft::print::spool::isolated::helper_main() {
         std::process::exit(code);
     }
-    let Some(arguments) = prepare_launch() else { return Ok(()) };
+    // The isolated graphics probe creates a device without opening a window. Even in a
+    // Nightly build it needs no launch profile, settings, or document services (#11249).
+    let argv: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(code) = craft::gpu::startup::probe::child_main(&argv, |mode| {
+        let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        craft::gpu::startup::apply(&mut setup, mode);
+        eframe::egui_wgpu::WgpuSetup::CreateNew(setup)
+    }) {
+        std::process::exit(code);
+    }
+    let Some(arguments) = prepare_launch(argv) else { return Ok(()) };
     // Windows: the update helper is a copy of this program started with `--finish-update`.
     // A Nightly never updates itself: the Launcher owns its updates.
     #[cfg(windows)]
