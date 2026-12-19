@@ -107,7 +107,10 @@ fn unjoin(ctx: &mut Ctx, p: &Paragraph) {
 /// paragraph is, in the text flow, as Word lays it out (#10287). There it still takes the place
 /// across its frame gives it ([`flow_frame_column`]).
 fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize, body_top: f32) -> bool {
-    if pb.web {
+    // Read view's pages are reflowed columns as wide as the window, where a position on the
+    // printed page means nothing: the frame stays in the text flow there, as in the continuous
+    // views (#8533).
+    if pb.web || ctx.opts.view == ViewMode::Read {
         return false;
     }
     let Some(fr) = ctx.doc.styles.resolve_para_in(&p.props, None).frame else { return false };
@@ -270,8 +273,9 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
         // paragraph with a hidden mark is laid out as nothing at all (#3982).
         let closes_section = p.section.is_some() && (ctx.opts.show_hidden || !ctx.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark).hidden);
         let mut y_left = y;
+        let below_content = !pb.at_top();
         if closes_section
-            && !pb.at_top()
+            && below_content
             && let Some(above) = prev.as_mut()
             && drops_space_after(above, &ctx.doc.styles.resolve_para(&p.props), ctx.has_label(p))
         {
@@ -288,8 +292,16 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
             // space after above it (`y_left`) drops only as it would before the mark itself.
             // (Only a section's visible closing mark: a hidden empty paragraph is no paragraph at all.)
             let (style, labelled) = (ctx.doc.styles.resolve_para(&p.props).style, ctx.has_label(p));
+            // Under a table (no paragraph above) it is the paragraph above all the same, with no
+            // space after left above it (#11436).
             let prev = if closes_section {
-                prev.map(|(above, ctxl, after, after_auto, listed)| (style.clone(), ctxl && above == style, after, after_auto && listed, labelled))
+                match prev {
+                    Some((above, ctxl, after, after_auto, listed)) => {
+                        Some((style.clone(), ctxl && above == style, after, after_auto && listed, labelled))
+                    }
+                    None if below_content => Some((style, false, 0.0, false, labelled)),
+                    None => None,
+                }
             } else {
                 prev
             };

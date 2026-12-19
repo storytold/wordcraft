@@ -1572,6 +1572,66 @@ fn replace_all_keeps_the_retained_search_after_refusing_a_typo() {
 }
 
 #[test]
+fn replace_all_refuses_wrong_typed_parameters_before_editing() {
+    let original = "cedar Cedar maple";
+    let mut fresh = Session::new(wordcraft_doc::Document::from_text(original));
+    let selection = fresh.sel.clone();
+    let undo = fresh.undo_mark();
+
+    for bad in [
+        json!({"text": "cedar", "with": "birch", "matchCase": "true"}),
+        json!({"text": "cedar", "with": "birch", "matchCase": 1}),
+        json!({"text": "cedar", "with": "birch", "wholeWord": "false"}),
+    ] {
+        let err = fresh.run("edit.replaceAll", &bad).unwrap_err();
+        assert!(matches!(err, crate::CmdError::Params(msg) if msg.contains("must be a boolean")));
+        assert_eq!(text(&fresh), original);
+        assert_eq!(fresh.sel, selection);
+        assert_eq!(fresh.undo_mark(), undo);
+        assert!(!fresh.dirty);
+        assert!(fresh.find.query.is_empty() && fresh.find.replace.is_empty());
+    }
+
+    // `null` is treated as absent, keeping the default value.
+    let ok = run(&mut fresh, "edit.replaceAll", json!({"text": "cedar", "with": "birch", "matchCase": null}));
+    assert_eq!(ok["replaced"], 2);
+    assert_eq!(text(&fresh), "birch birch maple");
+}
+
+#[test]
+fn replace_all_refuses_wrong_typed_text_with_or_non_object_with_retained_search() {
+    let original = "cedar Cedar maple";
+    let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "cedar", "matchCase": true}))["count"], 1);
+    s.find.replace = "oak".into();
+    let selection = s.sel.clone();
+    let undo = s.undo_mark();
+
+    for (bad, expected) in [
+        (json!({"text": 123, "with": "birch"}), "`text` must be a string"),
+        (json!({"with": 123}), "`with` must be a string"),
+        (json!("cedar"), "parameters must be an object"),
+        (json!(42), "parameters must be an object"),
+        (json!(["x"]), "parameters must be an object"),
+    ] {
+        let err = s.run("edit.replaceAll", &bad).unwrap_err();
+        assert!(matches!(err, crate::CmdError::Params(msg) if msg == expected), "bad={bad}");
+        assert_eq!(text(&s), original);
+        assert_eq!(s.sel, selection);
+        assert_eq!(s.undo_mark(), undo);
+        assert!(!s.dirty);
+        assert_eq!(s.find.query, "cedar");
+        assert_eq!(s.find.replace, "oak");
+        assert!(s.find.match_case);
+    }
+
+    // A `null` `params` counts as absent, like `{}`: the retained search is used.
+    let retained = run(&mut s, "edit.replaceAll", json!(null));
+    assert_eq!(retained["replaced"], 1);
+    assert_eq!(text(&s), "oak Cedar maple");
+}
+
+#[test]
 fn find_replace_special_codes() {
     // ^p finds paragraph marks across paragraphs; Replace All with ^p splits paragraphs and is one undo step.
     let mut s = s();
@@ -2616,6 +2676,48 @@ fn paste_merge_keeps_emphasis_on_note_marks_and_generated_fields() {
         run(&mut s, "edit.pasteMerge", json!({}));
 
         let target = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap();
+        let pasted = target.props_of_char("Target Z".len());
+        assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), expected, "{label}");
+    }
+}
+
+#[test]
+fn paste_merge_keeps_emphasis_on_document_property_fields() {
+    // #11451: with no stored result, TITLE, AUTHOR and FILENAME show the document's title,
+    // author and file name, so a run made only of one keeps the emphasis that text shows.
+    let both = json!({"bold": true, "italic": true});
+    let complex_italic = json!({"bold": true, "boldCs": false, "italic": false, "italicCs": true});
+    for (label, instr, title, props, expected) in [
+        ("FILENAME", "FILENAME", "", both.clone(), (true, true)),
+        ("TITLE", "TITLE", "Report", both.clone(), (true, true)),
+        ("AUTHOR", "AUTHOR", "", both.clone(), (true, true)),
+        ("TITLE with no title", "TITLE", "", both.clone(), (false, false)),
+        ("Arabic TITLE", "TITLE", "عنوان", complex_italic, (false, true)),
+    ] {
+        let mut doc = wordcraft_doc::Document::from_text("Source \nTarget Z");
+        doc.core.title = title.into();
+        doc.core.creator = if label == "AUTHOR" { "Ada".into() } else { String::new() };
+        let mut s = Session::new(doc);
+        let start = "Source ".len();
+        let field = wordcraft_doc::InlineObject::Field {
+            instr: instr.into(),
+            result: String::new(),
+            locked: true,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        s.doc.insert_object(&Pos::body(0, start), field, &wordcraft_doc::CharProps::default()).unwrap();
+        let end = start + wordcraft_doc::para::OBJ.len_utf8();
+        let selection = json!({"anchor": Pos::body(0, start), "focus": Pos::body(0, end)});
+        run(&mut s, "select.range", selection.clone());
+        run(&mut s, "format.set", json!({"props": props}));
+        run(&mut s, "select.range", selection);
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.pasteMerge", json!({}));
+
+        let target = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
         let pasted = target.props_of_char("Target Z".len());
         assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), expected, "{label}");
     }
@@ -18949,6 +19051,36 @@ fn foreign_building_block_reserves_local_form_retained_only_in_a_session_entry()
     assert_eq!(s.doc, without_local);
 }
 
+#[test]
+fn text_from_file_keeps_inserted_radio_forms_separate_from_destination_forms() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-text-from-file-radios-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("other.odt");
+    std::fs::write(&path, odt_radio_fixture_with_prefix("Other")).unwrap();
+    let mut s = Session::new(crate::io::open_bytes("directions.odt", &odt_radio_fixture_with_prefix("")).unwrap());
+    let south = clipboard_radio(&s.doc, "South");
+    let east = clipboard_radio(&s.doc, "East");
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.textFromFile", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let inserted = [clipboard_radio(&s.doc, "OtherNorth").0, clipboard_radio(&s.doc, "OtherEast").0];
+    assert_eq!(clipboard_radio(&s.doc, "OtherSouth").0, inserted[0], "a group stays one group");
+    let forms = std::collections::BTreeSet::from([south.0, east.0, inserted[0], inserted[1]]);
+    assert_eq!(forms.len(), 4, "each inserted form gets an identity of its own");
+
+    run(&mut s, "developer.toggleCheckBox", json!({"control": "OtherNorth"}));
+    assert!(clipboard_radio(&s.doc, "OtherNorth").2);
+    assert!(!clipboard_radio(&s.doc, "OtherSouth").2);
+    assert_eq!(clipboard_radio(&s.doc, "South"), south, "the destination's choice is untouched");
+    assert_eq!(clipboard_radio(&s.doc, "East"), east);
+
+    let reopened = crate::io::open_bytes("directions.odt", &crate::io::save_bytes("directions.odt", &s.doc).unwrap()).unwrap();
+    assert!(clipboard_radio(&reopened, "South").2, "the groups stay apart in the saved file");
+    assert!(clipboard_radio(&reopened, "OtherNorth").2);
+    assert_ne!(clipboard_radio(&reopened, "South").0, clipboard_radio(&reopened, "OtherNorth").0);
+}
+
 fn spike_radio(s: &mut Session, label: &str) {
     let range = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.title == label).unwrap();
     let end = Pos { off: range.end.off + wordcraft_doc::para::OBJ.len_utf8(), ..range.end };
@@ -19127,6 +19259,31 @@ fn copying_or_moving_a_radio_within_its_document_preserves_its_form() {
         assert!(north.iter().all(|r| r.control.radio_state().unwrap().form == form), "{command}");
         assert_eq!(clipboard_radio(&s.doc, "South"), (form, false, true), "{command}");
     }
+}
+
+/// RTF has no radio groups, and a save to it adopts the RTF file as the document's own (#11444):
+/// refused, nothing written, the document still unsaved and still the ODT's. A file named only
+/// `.rtf` or `.xml` is written in that format, so it is refused too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rtf_save_of_radio_groups_is_refused_and_keeps_the_odt() {
+    let dir = scratch_dir("radio-rtf");
+    let source = dir.join("directions.odt");
+    std::fs::write(&source, odt_radio_fixture()).unwrap();
+    let mut s = Session::new(crate::io::open_path(&source).unwrap());
+    s.path = Some(source.clone());
+    s.dirty = true;
+    for name in ["directions.rtf", ".rtf", ".xml"] {
+        let out = dir.join(name);
+        for (command, args) in [("file.saveAs", json!({"path": out})), ("file.save", json!({"path": out, "copy": true}))] {
+            let refused = s.run(command, &args).map_or_else(|e| e.to_string(), |r| format!("not refused: {r}"));
+            assert!(refused.contains("radio groups"), "{command} {name}: {refused}");
+            assert!(!out.exists(), "{command} {name}");
+            assert_eq!(s.path.as_ref(), Some(&source));
+            assert!(s.dirty);
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(not(target_arch = "wasm32"))]

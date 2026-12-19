@@ -3949,6 +3949,52 @@ fn note_pr_listing_inside_unresolved_wrapper_is_withheld() {
     assert!(report.coverage_notes.iter().any(|n| n.contains("could not be fully joined")), "notes: {:?}", report.coverage_notes);
 }
 
+/// The listing sits in both branches of a resolved mc:AlternateContent (and,
+/// in the second shape, under an unresolved wrapper nested inside one). The
+/// scan skips every branch, so the listing is unestablished, not absent: the
+/// join withholds NOTE-PR-LISTING and reports Incomplete.
+#[test]
+fn note_pr_listing_inside_mc_alternate_content_is_withheld() {
+    let listing = r#"<w:footnotePr><w:footnote w:id="0"/></w:footnotePr>"#;
+    let shapes = [
+        (
+            "",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="w14">{listing}</mc:Choice><mc:Fallback>{listing}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            r#"<!DOCTYPE w:settings SYSTEM "ext.dtd">"#,
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="w14"><x:AlternateContent xmlns:x="&ext;">{listing}</x:AlternateContent></mc:Choice></mc:AlternateContent>"#
+            ),
+        ),
+    ];
+    for (doctype, inner) in shapes {
+        let mut d = Doc::minimal();
+        d.add_with_override(
+            "word/footnotes.xml",
+            CT_FOOTNOTES,
+            format!(
+                r#"<?xml version="1.0"?><w:footnotes xmlns:w="{W_NS}"><w:footnote w:type="separator" w:id="0"><w:p/></w:footnote></w:footnotes>"#
+            ),
+        );
+        d.add_with_override(
+            "word/settings.xml",
+            CT_SETTINGS,
+            format!(
+                r#"<?xml version="1.0"?>{doctype}<w:settings xmlns:w="{W_NS}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">{inner}</w:settings>"#
+            ),
+        );
+        d.set_doc_rels(
+            r#"<Relationship Id="rfootnotes" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/><Relationship Id="rsettings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>"#,
+        );
+        let report = validate(&d);
+        assert!(!has(&report, "NOTE-PR-LISTING"), "{inner}: {:?}", report.findings);
+        assert!(report.coverage_notes.iter().any(|n| n.contains("could not be fully joined")), "{inner}: notes: {:?}", report.coverage_notes);
+    }
+}
+
 /// A listing inside a section's sectPr does NOT count: the listing
 /// child exists only in the document-wide form (CT_FtnDocProps); the
 /// section-wide footnotePr (CT_FtnProps) admits only numbering and
