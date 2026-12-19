@@ -3529,21 +3529,26 @@ fn compare_equal_paragraph_preserves_matching_section_format_revision() {
     acc_same.run("review.acceptAll", &json!({})).unwrap();
     assert_eq!(acc_same.doc.body[0].as_para().unwrap().section.as_deref().unwrap().margin_left, 50.0, "Accept All keeps matching margin");
 
-    // 3. Differing visible section properties: Compare does not currently track section-property
-    //    differences on equal paragraphs (pre-existing gap, so `changes == 0`); revised's foreign
-    //    `sectPrChange` stays stripped and base's stale `sectPrChange` is not attached to the
-    //    differing section.
+    // 3. Differing visible section properties: `build_same_para` tracks the section difference
+    //    as a formatting change by the compare author (base's "Prior" record is not own-author,
+    //    so the baseline is the base's visible section); revised's foreign `sectPrChange` does
+    //    not leak, Reject All restores the base margin, and Accept All keeps the revised one.
     let rev_diff = make_two_section_doc(36.0, Some((90.0, "Foreign")));
     let (cmp_diff, res_diff) = compare_docs(&base_doc, &rev_diff, "equal-para-sect-diff");
-    assert_eq!(res_diff["changes"], 0);
+    assert_eq!(res_diff["changes"], 1);
     assert_all_revision_indices_valid(&cmp_diff.doc);
     let diff_s0 = cmp_diff.doc.body[0].as_para().unwrap().section.as_deref().unwrap();
     assert_eq!(diff_s0.margin_left, 36.0);
-    assert!(diff_s0.fmt_change.is_none(), "differing section must keep revised sectPrChange stripped");
+    let diff_ch = diff_s0.fmt_change.as_ref().expect("differing section tracked as formatting change");
+    assert_eq!(diff_ch.old.margin_left, 50.0, "baseline is the base section, not the foreign record");
+    assert_ne!(cmp_diff.doc.revisions[diff_ch.rev as usize].author, "Foreign");
 
     let mut rej_diff = Session::new(cmp_diff.doc.clone());
     rej_diff.run("review.rejectAll", &json!({})).unwrap();
-    assert_eq!(rej_diff.doc.body[0].as_para().unwrap().section.as_deref().unwrap().margin_left, 36.0);
+    assert_eq!(rej_diff.doc.body[0].as_para().unwrap().section.as_deref().unwrap().margin_left, 50.0, "Reject All restores base margin");
+    let mut acc_diff = Session::new(cmp_diff.doc.clone());
+    acc_diff.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(acc_diff.doc.body[0].as_para().unwrap().section.as_deref().unwrap().margin_left, 36.0, "Accept All keeps revised margin");
 }
 
 fn build_many_run_overlap_paras(segments: usize) -> (Paragraph, Paragraph) {

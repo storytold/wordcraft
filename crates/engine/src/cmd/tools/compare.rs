@@ -215,6 +215,137 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
     }))
 }
 
+/// Builds the comparison output paragraph for an unchanged block pair. The run sweep is
+/// `O(runs_a + runs_b)`; when `pa.text != pb.text`, byte-offset mapping adds `O(a.len() + b.len())`
+/// work. Preserves the original's tracked revision metadata and records formatting differences
+/// when formatting comparison is enabled.
+fn build_same_para(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &DiffCtx<'_>) -> (Paragraph, bool) {
+    let track_fmt = ctx.opts.formatting && !ctx.plain_revised;
+    // Without formatting tracking the original paragraph stands, unless the revised side
+    // carries pending deletions Combine must preserve (remapped to `ctx.preserve_del`).
+    let revised_del = pb.mark.del.is_some() || pb.runs.iter().any(|r| r.props.del.is_some());
+    if pa.text == pb.text && !track_fmt && !revised_del {
+        return (pa.clone(), false);
+    }
+
+    let mut p = pb.clone();
+    let mut new_fmt = false;
+    let map = if pa.text == pb.text { None } else { Some(map_byte_offsets(&pa.text, &pb.text, ctx.opts)) };
+    let (ra, rb): (Vec<_>, Vec<_>) = (pa.run_ranges().collect(), pb.run_ranges().collect());
+    let mut out_runs: Vec<wordcraft_doc::para::Run> = Vec::with_capacity(ra.len().max(rb.len()));
+    let push_run = |out: &mut Vec<wordcraft_doc::para::Run>, len: usize, props: CharProps| {
+        if len == 0 {
+            return;
+        }
+        match out.last_mut() {
+            Some(last) if last.props == props => last.len += len,
+            _ => out.push(wordcraft_doc::para::Run { len, props }),
+        }
+    };
+    let gap_props = |props_b: &CharProps, props_a: Option<&CharProps>| -> CharProps {
+        if !track_fmt && let Some(pa_props) = props_a {
+            return CharProps { del: pa_props.del.or(props_b.del), ..pa_props.clone() };
+        }
+        let mut pr = props_b.clone();
+        pr.ins = props_a.and_then(|p| p.ins);
+        // The original's deletion stamp wins; otherwise a revised-side pending deletion
+        // (already remapped to `ctx.preserve_del` under Combine) survives.
+        pr.del = props_a.and_then(|p| p.del).or(props_b.del);
+        pr.fmt_change = props_a.and_then(|p| p.fmt_change.clone());
+        pr
+    };
+    let (mut ia, mut ib, mut cur) = (0usize, 0usize, 0usize);
+    while let (Some((r_a, props_a)), Some((r_b, props_b))) = (ra.get(ia), rb.get(ib)) {
+        let (a_start, a_end) = match &map {
+            Some(m) => (m.get(r_a.start).copied().unwrap_or(pb.text.len()), m.get(r_a.end).copied().unwrap_or(pb.text.len())),
+            None => (r_a.start, r_a.end),
+        };
+        let from = a_start.max(r_b.start).max(cur);
+        let gap_end = from.min(r_b.end);
+        if cur < gap_end {
+            push_run(&mut out_runs, gap_end - cur, gap_props(props_b, Some(props_a)));
+            cur = gap_end;
+        }
+        let to = a_end.min(r_b.end);
+        if from < to {
+            let props = if !track_fmt {
+                CharProps { del: props_a.del.or(props_b.del), ..(*props_a).clone() }
+            } else {
+                let mut pr = (*props_b).clone();
+                pr.ins = props_a.ins;
+                pr.del = props_a.del.or(props_b.del);
+                if props_a.formatting() != props_b.formatting() {
+                    pr.fmt_change = merge_fmt_change(doc, ctx, props_a.formatting(), &props_b.formatting(), props_a.fmt_change.as_deref());
+                    new_fmt = true;
+                } else {
+                    pr.fmt_change = props_a.fmt_change.clone();
+                }
+                pr
+            };
+            push_run(&mut out_runs, to - from, props);
+            cur = to;
+        }
+        if a_end <= r_b.end {
+            ia += 1;
+        }
+        if r_b.end <= a_end {
+            ib += 1;
+        }
+    }
+    let tail_a = ra.last().map(|(_, p)| *p);
+    while let Some((r_b, props_b)) = rb.get(ib) {
+        let gap_from = r_b.start.max(cur);
+        if gap_from < r_b.end {
+            push_run(&mut out_runs, r_b.end - gap_from, gap_props(props_b, tail_a));
+            cur = r_b.end;
+        }
+        ib += 1;
+    }
+    p.runs = out_runs;
+    p.normalize();
+    p.touch();
+    if !track_fmt {
+        p.mark = pa.mark.clone();
+        p.mark.del = pa.mark.del.or(pb.mark.del);
+        p.props = pa.props.clone();
+        p.section = pa.section.clone();
+        return (p, false);
+    }
+    p.mark.ins = pa.mark.ins;
+    p.mark.del = pa.mark.del.or(pb.mark.del);
+    if pa.mark.formatting() != pb.mark.formatting() {
+        p.mark.fmt_change = merge_fmt_change(doc, ctx, pa.mark.formatting(), &pb.mark.formatting(), pa.mark.fmt_change.as_deref());
+        new_fmt = true;
+    } else {
+        p.mark.fmt_change = pa.mark.fmt_change.clone();
+    }
+    p.props.num_change = pa.props.num_change.clone();
+    if pa.props.formatting() != pb.props.formatting() {
+        p.props.fmt_change = merge_fmt_change(doc, ctx, pa.props.formatting(), &pb.props.formatting(), pa.props.fmt_change.as_deref());
+        new_fmt = true;
+    } else {
+        p.props.fmt_change = pa.props.fmt_change.clone();
+    }
+    match (&pa.section, &mut p.section) {
+        (Some(sa), Some(sb)) => {
+            let (old_sec, new_sec) = (strip_section_props(sa), strip_section_props(sb));
+            if old_sec != new_sec {
+                sb.fmt_change = merge_fmt_change(doc, ctx, old_sec, &new_sec, sa.fmt_change.as_deref());
+                new_fmt = true;
+            } else {
+                sb.fmt_change = sa.fmt_change.clone();
+            }
+        }
+        (None, Some(sb)) => {
+            sb.fmt_change = None;
+            sb.headers = Default::default();
+            sb.footers = Default::default();
+        }
+        _ => {}
+    }
+    (p, new_fmt)
+}
+
 /// Calls `f` on every paragraph inside `blocks` (walking nested tables iteratively to full depth).
 fn for_each_para(blocks: &[Arc<Block>], mut f: impl FnMut(&Paragraph)) {
     let mut stack: Vec<&Block> = blocks.iter().rev().map(|b| &**b).collect();
@@ -1205,20 +1336,9 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         out.push(para_block(word_diff(doc, pa, pb, ctx)));
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
-                        let mut p = pb.clone();
-                        // `revised.revisions` is not imported into `doc.revisions`, so source
-                        // revision marks must be cleared before formatting comparison or output.
-                        strip_para_revisions(&mut p, ctx.preserve_del);
-                        if ctx.opts.formatting && pa.text == p.text {
-                            if crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date) {
-                                ctx.changes = ctx.changes.saturating_add(1);
-                            }
-                            if let (Some(sb), Some(sa)) = (pa.section.as_deref(), p.section.as_deref_mut())
-                                && let Some(ch) = preserve_base_fmt(sb, sa, strip_section_props, |s| &s.fmt_change)
-                            {
-                                sa.fmt_change = Some(ch);
-                                p.touch();
-                            }
+                        let (p, changed) = build_same_para(doc, pa, pb, ctx);
+                        if changed {
+                            ctx.changes = ctx.changes.saturating_add(1);
                         }
                         out.push(para_block(p));
                     }
@@ -2470,6 +2590,28 @@ fn fmt_prop_change<T: PartialEq>(doc: &mut Document, ctx: &DiffCtx<'_>, old: T, 
     wordcraft_doc::props::PropChange::boxed(fmt_rev, old)
 }
 
+/// Build a formatting [`wordcraft_doc::props::PropChange`] while preserving an existing own-author
+/// baseline so Reject restores the formatting from before the author's first edit, or clearing the
+/// change if formatting was reverted back to that baseline.
+fn merge_fmt_change<T: Clone + PartialEq>(
+    doc: &mut Document,
+    ctx: &DiffCtx<'_>,
+    old: T,
+    new: &T,
+    prior: Option<&wordcraft_doc::props::PropChange<T>>,
+) -> Option<Box<wordcraft_doc::props::PropChange<T>>> {
+    if !ctx.opts.formatting || ctx.plain_revised || old == *new {
+        return prior.cloned().map(Box::new);
+    }
+    let own = prior.filter(|c| doc.revisions.get(c.rev as usize).is_some_and(|r| r.author == ctx.author));
+    let baseline = own.map(|c| c.old.clone()).unwrap_or(old);
+    if baseline == *new {
+        return None;
+    }
+    let rev = own.map(|c| c.rev).unwrap_or_else(|| format_revision(doc, ctx.author, ctx.date));
+    wordcraft_doc::props::PropChange::boxed(rev, baseline)
+}
+
 /// Like [`fmt_prop_change`], also counting a container-level formatting change in `ctx.changes`.
 fn record_prop_change<T: PartialEq>(doc: &mut Document, ctx: &mut DiffCtx<'_>, old: T, new: &T) -> Option<Box<wordcraft_doc::props::PropChange<T>>> {
     let ch = fmt_prop_change(doc, ctx, old, new);
@@ -3246,7 +3388,45 @@ fn map_byte_offsets(a: &str, b: &str, opts: &CompareOptions) -> Vec<usize> {
     let (key_a, offsets_a) = key_with_offsets(a, opts);
     let (key_b, offsets_b) = key_with_offsets(b, opts);
     if key_a != key_b || offsets_a.is_empty() || offsets_b.is_empty() {
-        return (0..=a.len()).map(|off| if a.is_empty() { 0 } else { ((off as u64 * b.len() as u64) / a.len() as u64) as usize }).collect();
+        // The keys differ (say, object text expanded on one side): align inline object markers
+        // when both sides carry the same object sequence, and snap every mapped offset to a
+        // UTF-8 character boundary in `b`, so run boundaries never split a character.
+        let snap_b = |mut pos: usize| -> usize {
+            pos = pos.min(b.len());
+            while pos < b.len() && !b.is_char_boundary(pos) {
+                pos += 1;
+            }
+            pos
+        };
+        let objs_a: Vec<usize> = a.match_indices(OBJ).map(|(i, _)| i).collect();
+        let objs_b: Vec<usize> = b.match_indices(OBJ).map(|(i, _)| i).collect();
+        if !objs_a.is_empty() && objs_a.len() == objs_b.len() {
+            let mut seg_a = Vec::with_capacity(objs_a.len() * 2 + 2);
+            let mut seg_b = Vec::with_capacity(objs_b.len() * 2 + 2);
+            seg_a.push(0);
+            seg_b.push(0);
+            for (&oa, &ob) in objs_a.iter().zip(&objs_b) {
+                seg_a.push(oa);
+                seg_a.push(oa + OBJ.len_utf8());
+                seg_b.push(ob);
+                seg_b.push(ob + OBJ.len_utf8());
+            }
+            seg_a.push(a.len());
+            seg_b.push(b.len());
+            let mut out = Vec::with_capacity(a.len() + 1);
+            let mut s = 0usize;
+            for byte_a in 0..=a.len() {
+                while s + 1 < seg_a.len() && seg_a[s + 1] <= byte_a {
+                    s += 1;
+                }
+                let (sa0, sa1) = (seg_a[s], seg_a.get(s + 1).copied().unwrap_or(a.len()));
+                let (sb0, sb1) = (seg_b[s], seg_b.get(s + 1).copied().unwrap_or(b.len()));
+                let mapped = if sa1 == sa0 { sb0 } else { sb0 + (((byte_a - sa0) as u64 * (sb1 - sb0) as u64) / (sa1 - sa0) as u64) as usize };
+                out.push(snap_b(mapped));
+            }
+            return out;
+        }
+        return (0..=a.len()).map(|off| if a.is_empty() { 0 } else { snap_b(((off as u64 * b.len() as u64) / a.len() as u64) as usize) }).collect();
     }
     let mut out = vec![0; a.len() + 1];
     let mut k = 0;
@@ -3363,17 +3543,25 @@ fn emit_same_multi(
             continue;
         }
         let a0 = map_b_to_a.get(b0).copied().unwrap_or(0);
-        let old_props = strip_char_props(advance_run(runs_a, &mut idx_a, &mut acc_a, a0, fallback));
+        let old_raw = advance_run(runs_a, &mut idx_a, &mut acc_a, a0, fallback).clone();
         let props = if plain_revised {
-            old_props
+            old_raw
         } else {
             let src = advance_run(runs_b, &mut idx_b, &mut acc_b, b0, fallback_b);
-            let mut p_b = strip_char_props(src);
-            p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
-            match mode {
-                Some(mode) => revised_seg_props(&p_b, src, mode),
-                None => p_b,
+            let p_b = strip_char_props(src);
+            let merged = same_token_props(doc, &old_raw, &p_b, ctx);
+            let mut props = match mode {
+                Some(mode) => revised_seg_props(&merged, src, mode),
+                None => merged,
+            };
+            // The original's own revision stamps win over the revised side's.
+            if old_raw.ins.is_some() {
+                props.ins = old_raw.ins;
             }
+            if old_raw.del.is_some() {
+                props.del = old_raw.del;
+            }
+            props
         };
         slices.push((slice, props));
     }
@@ -3403,6 +3591,17 @@ fn append_object_segment(p: &mut Paragraph, obj: InlineObject, props: &CharProps
     p.text.push(OBJ);
     p.objects.push(obj);
     push_run_segment(&mut p.runs, OBJ.len_utf8(), props);
+}
+
+fn same_token_props(doc: &mut Document, props_a: &CharProps, props_b: &CharProps, ctx: &DiffCtx<'_>) -> CharProps {
+    if ctx.plain_revised || !ctx.opts.formatting {
+        return props_a.clone();
+    }
+    let mut pr = props_b.clone();
+    pr.ins = props_a.ins;
+    pr.del = props_a.del;
+    pr.fmt_change = merge_fmt_change(doc, ctx, props_a.formatting(), &props_b.formatting(), props_a.fmt_change.as_deref());
+    pr
 }
 
 /// Add a token at the end of `p` with `props`.
@@ -3499,6 +3698,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             && para_mostly_cjk(a)
             && para_mostly_cjk(b)
     };
+    let track_fmt = ctx.opts.formatting && !ctx.plain_revised;
     let plain_revised = ctx.plain_revised;
     let revised_preserve_del = (!plain_revised).then_some(ctx.preserve_del).flatten();
     let (ta, tb) = (tokens(a, chars), tokens(b, chars));
@@ -3510,25 +3710,54 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     // a short interior match need folding back into its surrounding edit.
     let ops = if chars { collapse_noise_matches(&ops) } else { ops };
     let mut p = Paragraph::new();
-    // The revised paragraph's properties are used with its revision bookkeeping stripped, like runs
-    // (`tok_props`) and the mark, because `fmt_change`/`num_change` are indices into the revised
-    // document's own revision table and are meaningless in the result document. A plain-text
-    // revised side, which carries no paragraph properties of its own, falls back to the original's,
-    // stripped the same way, so pre-existing revision state never leaks into the rebuilt paragraph.
-    p.props = if plain_revised && b.props.is_empty() { a.props.formatting() } else { b.props.formatting() };
-    p.props.fmt_change = fmt_prop_change(doc, ctx, a.props.formatting(), &p.props);
-    // The paragraph mark (the formatting typing into the paragraph's end would get) is the revised
-    // paragraph's when it comes from a document, and the original's when the revised side is plain
-    // text and has no mark of its own. Foreign revision bookkeeping (`ins`, `del`, `fmt_change`)
-    // is cleared, except under Combine where a revised pending deletion is remapped onto
-    // `revised_preserve_del`.
-    p.mark = if plain_revised {
-        CharProps { ins: None, del: None, fmt_change: None, ..a.mark.clone() }
+    // With formatting tracking, the revised paragraph's properties stand and the difference from
+    // the original is recorded with `merge_fmt_change`, preserving an own-author baseline; the
+    // original's `num_change` record carries over. Without it (or a plain-text revised side,
+    // which carries no properties of its own), the original's records stand.
+    if track_fmt {
+        p.props = b.props.formatting();
+        p.props.num_change = a.props.num_change.clone();
+        p.props.fmt_change = merge_fmt_change(doc, ctx, a.props.formatting(), &b.props.formatting(), a.props.fmt_change.as_deref());
+    } else if plain_revised && b.props.is_empty() {
+        p.props = a.props.clone();
     } else {
-        CharProps { ins: None, del: b.mark.del.and(revised_preserve_del), fmt_change: None, ..b.mark.clone() }
+        p.props = if plain_revised { a.props.formatting() } else { b.props.formatting() };
+        p.props.num_change = a.props.num_change.clone();
+        p.props.fmt_change = a.props.fmt_change.clone();
+    }
+    // The paragraph mark (the formatting typing into the paragraph's end would get) likewise:
+    // the revised mark's formatting when tracking, the original's revision stamps either way,
+    // and under Combine a revised pending deletion remapped onto `revised_preserve_del`.
+    p.mark = if track_fmt {
+        CharProps {
+            ins: a.mark.ins,
+            del: a.mark.del.or(b.mark.del.and(revised_preserve_del)),
+            fmt_change: merge_fmt_change(doc, ctx, a.mark.formatting(), &b.mark.formatting(), a.mark.fmt_change.as_deref()),
+            ..b.mark.formatting()
+        }
+    } else {
+        CharProps { del: a.mark.del.or(b.mark.del.and(revised_preserve_del)), ..a.mark.clone() }
     };
-    p.mark.fmt_change = fmt_prop_change(doc, ctx, a.mark.formatting(), &p.mark.formatting());
-    let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
+    p.section = match (&a.section, &b.section) {
+        (Some(sa), Some(sb)) if track_fmt => {
+            let mut sec = (**sb).clone();
+            sec.fmt_change = merge_fmt_change(doc, ctx, strip_section_props(sa), &strip_section_props(sb), sa.fmt_change.as_deref());
+            Some(Box::new(sec))
+        }
+        (Some(sa), Some(_)) => Some(sa.clone()),
+        (None, Some(sb)) if track_fmt => {
+            let mut sec = (**sb).clone();
+            sec.fmt_change = None;
+            // Headers and footers are not compared; the revised side's part ids do not name
+            // parts of the result document.
+            sec.headers = Default::default();
+            sec.footers = Default::default();
+            Some(Box::new(sec))
+        }
+        (Some(sa), None) if !track_fmt => Some(sa.clone()),
+        _ => None,
+    };
+    let fallback = a.runs.first().map(|r| r.props.clone()).unwrap_or_else(|| a.mark.clone());
     let fallback_b = b.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
     while let Some(&first) = ops.get(k) {
@@ -3547,16 +3776,23 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 // `ctx.opts.formatting` is enabled so Reject All restores the original formatting;
                 // a plain-text revised side has no runs to speak of, so the original run's
                 // formatting is kept instead.
-                let old_props = tok_props(ta.get(i), &fallback);
+                let old_raw = tok_source_props(ta.get(i)).cloned().unwrap_or_else(|| fallback.clone());
                 let props = if plain_revised {
-                    old_props
+                    old_raw
                 } else {
-                    let mut p_b = tok_props(tb.get(j), &fallback_b);
-                    p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
-                    match (mode, tok_source_props(tb.get(j))) {
-                        (Some(mode), Some(src)) => revised_seg_props(&p_b, src, mode),
-                        _ => p_b,
+                    let p_b = tok_props(tb.get(j), &fallback_b);
+                    let merged = same_token_props(doc, &old_raw, &p_b, ctx);
+                    let mut props = match (mode, tok_source_props(tb.get(j))) {
+                        (Some(mode), Some(src)) => revised_seg_props(&merged, src, mode),
+                        _ => merged,
+                    };
+                    if old_raw.ins.is_some() {
+                        props.ins = old_raw.ins;
                     }
+                    if old_raw.del.is_some() {
+                        props.del = old_raw.del;
+                    }
+                    props
                 };
                 put(&mut p, tb.get(j), &props);
             }
@@ -3572,10 +3808,20 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             match op {
                 Op::Del => {
                     if let Some(Tok::Text { text, runs }) = ta.get(i) {
-                        emit_tok_runs(&mut p, text, runs, |props_a| CharProps { ins: None, del: Some(ctx.del), fmt_change: None, ..props_a.clone() });
+                        emit_tok_runs(&mut p, text, runs, |props_a| {
+                            // An existing deletion keeps its author's stamp; a prior insertion
+                            // stamp goes, so Reject All restores the token instead of dropping
+                            // it as a rejected insertion.
+                            let mut props = props_a.clone();
+                            props.ins = None;
+                            props.del.get_or_insert(ctx.del);
+                            props
+                        });
                     } else {
-                        let props = tok_props(ta.get(i), &fallback);
-                        put(&mut p, ta.get(i), &CharProps { del: Some(ctx.del), ..props });
+                        let mut props = tok_source_props(ta.get(i)).cloned().unwrap_or_else(|| fallback.clone());
+                        props.ins = None;
+                        props.del.get_or_insert(ctx.del);
+                        put(&mut p, ta.get(i), &props);
                     }
                     i += 1;
                 }
