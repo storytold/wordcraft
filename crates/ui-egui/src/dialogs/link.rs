@@ -81,9 +81,7 @@ fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
     let result = match answer {
         HyperlinkAnswer::Set { link, text, .. } => {
             let places = link_places(app).map(|(_, refs)| refs).unwrap_or_default();
-            // The marker is UI text only when the selection cannot be shown in this field.
-            let plain_selection = wordcraft_engine::cmd::insert::selection_is_one_line(&app.session);
-            let text = text.filter(|t| plain_selection || *t != tl!("<<Selection in document>>"));
+            // The dialog only returns text that differs from its opening value, even if the selection moved.
             match link_params(&link.target, text.as_deref(), &places) {
                 Some(params) => app.run("insert.link", params).map(|_| ()).map_err(Label::from),
                 None => Err(Label::from(tl!("That place is no longer in the document."))),
@@ -98,9 +96,9 @@ fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
 }
 
 /// The text Text to display shows: the selected text, or a placeholder when the selection is not
-/// plain text in one line of one paragraph (#8286). `insert.link` keeps such a selection as it is,
-/// so the placeholder is never written. lean: still editable, craft-libs has no read-only field;
-/// text typed over the placeholder is not applied, and `insert.link` says so on the status line (#8541).
+/// plain text in one line of one paragraph (#8286). The dialog omits an unchanged placeholder
+/// from its answer. For a complex selection, `insert.link` keeps the selected text and warns
+/// if a different label could not be applied (#8541).
 fn display_text(app: &WordApp) -> String {
     if wordcraft_engine::cmd::insert::selection_is_one_line(&app.session) {
         app.session.selected_text()
