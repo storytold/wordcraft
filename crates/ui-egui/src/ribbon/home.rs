@@ -10,7 +10,7 @@ use craft::ui::display::Divider;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem};
-use craft::ui::primitives::{HAlign, TextRun};
+use craft::ui::primitives::{FacePaint, HAlign, TextRun};
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
 use wordcraft_doc::props::Align;
 
@@ -22,6 +22,10 @@ use serde_json::Value;
 use super::insert::symbol_tip;
 use super::{Ui, WordApp, json};
 use crate::colors::{Remember, Target};
+use crate::theme::Tokens;
+use craft::ui::primitives::TextureCache;
+use egui::{Color32, Rect, Stroke, StrokeKind, pos2};
+use wordcraft_doc::numbering::{Counters, LevelSuffix};
 
 /// A wheel run in a ribbon combo box, kept between passes until the picker commits or cancels it.
 #[derive(Clone)]
@@ -212,17 +216,182 @@ const BULLETS: [&str; 7] = ["•", "○", "▪", "◆", "➢", "✓", "–"];
 
 /// Change List Level › and Define New Bullet… at the foot of the Bullets drop-down (#2786).
 /// Change List Level is for a paragraph in a list of its own numbering, the one `para.listLevel`
-/// changes (a style's numbering it leaves alone).
-fn bullet_list_items(ui: &mut Ui, app: &mut WordApp) {
+/// changes (a style's numbering it leaves alone), whose list defines a level to move to.
+fn bullet_list_items(ui: &mut Ui, menu: &mut BodyCx<'_>, app: &mut WordApp) {
     Divider::horizontal().show(ui);
-    let in_list = app.session.doc.para_at(&app.session.sel.focus).and_then(|p| p.props.numbering).is_some_and(|n| n.num != 0);
-    Menu::submenu_row_enabled(ui, tl!("Change List Level").to_string(), in_list, |ui, _| {
-        for level in 0..9u8 {
-            let label = format!("{} {}", tl!("Level"), level + 1);
-            MenuItem::command(CommandRef::with_params("para.listLevel", json!({"level": level}))).label(label).show(ui);
-        }
-    });
+    let numbering = app.session.doc.para_at(&app.session.sel.focus).and_then(|p| p.props.numbering).filter(|n| n.num != 0);
+    // A damaged file can point at a list with no definition: nothing to show then.
+    let in_list = numbering.is_some_and(|n| (0..9u8).any(|k| app.session.doc.numbering.level(n.num, k).is_some()));
+    let mut picked = false;
+    Menu::submenu_row_enabled(ui, tl!("Change List Level").to_string(), in_list, |ui, _| picked |= list_level_tiles(ui, app));
+    // A submenu's own close leaves the Bullets menu open: a pick closes the menu, and the submenu with it.
+    if picked {
+        menu.request_close();
+        // The paragraph keeps the caret: the page takes the keyboard back, as after a Bullet Library pick.
+        app.canvas.focus_page(ui.ctx());
+    }
     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "defineBullet"}))).label(tl!("Define New Bullet…").to_string()).show(ui);
+}
+
+/// One level of the caret's list, as its tile draws it.
+#[derive(Clone, Debug)]
+struct LevelTile {
+    /// The label, with the formatting it takes and its alignment.
+    label: Option<String>,
+    chr: wordcraft_doc::props::CharProps,
+    align: Align,
+    /// The aligned-at and text positions in points, then the suffix after the label.
+    at: f32,
+    text_at: f32,
+    suffix: LevelSuffix,
+}
+
+/// The room, in points, a text line keeps at the tile's right end.
+const MIN_BAR: f32 = 8.0;
+/// The tile's margin to its left and right.
+const TILE_PAD: f32 = 6.0;
+
+/// The width a level's label gets in its tile: a bullet one character, a number room for its digits
+/// and punctuation.
+fn label_width(label: &str) -> f32 {
+    label.chars().count() as f32 * 7.5
+}
+
+/// How far each point of a level's indent moves it in a tile `width` wide: the deepest level's label
+/// and its text line, whichever level that is, still fit.
+fn level_scale(levels: &[LevelTile], width: f32) -> f32 {
+    let avail = (width - 2.0 * TILE_PAD).max(0.0);
+    let mut scale = 0.6f32;
+    for l in levels {
+        // The label's end, with the gap and the line after it, and a line from the text position.
+        let label_end = l.label.as_deref().map_or(0.0, |s| label_width(s).max(18.0) + 3.0);
+        for (at, room) in [(l.at, label_end + MIN_BAR), (l.text_at, MIN_BAR)] {
+            if at > 0.0 {
+                scale = scale.min(((avail - room) / at).max(0.0));
+            }
+        }
+    }
+    scale
+}
+
+/// Paints one level's tile into `r`: its bullet or number at its aligned-at position, then a grey
+/// line from its text position. The caret's level (`on`) has the accent border.
+fn paint_level_tile(cx: &craft::ui::primitives::ContentPainterCx<'_>, r: Rect, level: &LevelTile, scale: f32, on: bool, enabled: bool) {
+    let ctx = cx.painter.ctx();
+    let t = Tokens::get(ctx);
+    let ppp = ctx.pixels_per_point();
+    let line = if enabled { t.page_line } else { t.text_disabled };
+    let tile = r.shrink2(vec2(0.0, 1.0));
+    let border = if on { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, if enabled { t.border_strong } else { t.border }) };
+    cx.painter.rect(tile, 1.0, t.page, border, StrokeKind::Inside);
+    let left = tile.left() + TILE_PAD;
+    let avail = (tile.width() - 2.0 * TILE_PAD).max(0.0);
+    let x_of = |v: f32| left + (v * scale).min(avail);
+    let y = tile.center().y;
+    let x = x_of(level.at);
+    // A level with no label still starts its text at its own indent.
+    let mut text_x = x_of(level.text_at);
+    if let Some(label) = &level.label {
+        let r = label_rect(label, level.align, x, tile);
+        let (gw, gh) = (r.width().max(1.0), r.height().max(1.0));
+        let sized = wordcraft_doc::props::CharProps { size: Some(gh * 0.7), ..level.chr.clone() };
+        let align = level.align;
+        let key = format!("list-level-glyph:{label}:{sized:?}:{align:?}:{gw}:{gh}:{ppp}:{}", t.dark);
+        let tex = TextureCache::texture(ctx, key, || {
+            // The label sits at the edge of its box that its alignment names, so it is drawn at its aligned-at position.
+            let edge = match align {
+                Align::Center => Align::Center,
+                Align::Right => Align::Right,
+                _ => Align::Left,
+            };
+            let img = crate::previews::glyph_image_aligned(label, &sized, (gw, gh, ppp), false, edge);
+            let mut img = img.unwrap_or_else(|| egui::ColorImage::new([1, 1], vec![Color32::TRANSPARENT]));
+            // The page tint of the galleries, so the tile isn't the brightest thing on a dark interface.
+            if t.dark {
+                crate::previews::dim(&mut img);
+            }
+            img
+        });
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let tint = if enabled { Color32::WHITE } else { Color32::WHITE.gamma_multiply(0.45) };
+        cx.painter.image(tex, r, uv, tint);
+        text_x = match level.suffix {
+            LevelSuffix::Tab => text_x.max(r.right() + 2.0),
+            LevelSuffix::Space => r.right() + 3.0,
+            LevelSuffix::Nothing => r.right(),
+        };
+    }
+    let bar = Rect::from_min_max(pos2(text_x, y - 2.0), pos2(tile.right() - TILE_PAD, y + 2.0));
+    if bar.width() > 0.0 {
+        cx.painter.rect_filled(bar, 1.0, if on && enabled { t.accent } else { line });
+    }
+}
+
+/// Change List Level ›: a menu row per level the caret's list defines, drawn as a tile with its
+/// bullet or number at its aligned-at position and a grey line from its text indent, each level
+/// further in; the caret's level is marked. A row runs `para.listLevel` and gives true, for the
+/// menu to close. Being rows, they take the menu's keys: Escape, Left, Home and End, and a
+/// level's number as its access key. A level the list doesn't define has no row: a paragraph
+/// moved there would lose its label.
+pub(super) fn list_level_tiles(ui: &mut Ui, app: &mut WordApp) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let doc = &app.session.doc;
+    // The paragraph's own list, the one `para.listLevel` changes.
+    let Some(n) = doc.para_at(&app.session.sel.focus).and_then(|p| p.props.numbering).filter(|n| n.num != 0) else { return false };
+    let levels: Vec<(u8, LevelTile)> = (0..9u8)
+        .filter_map(|k| {
+            let def = doc.numbering.level(n.num, k)?.clone();
+            // Every level above at its start value, as the Define dialogs' previews show it.
+            let label = Counters::default().next_label(&doc.numbering, n.num, k).map(|(s, _)| s).filter(|s| !s.trim().is_empty());
+            // The label fits its tile whatever size the level gives it.
+            let chr = wordcraft_doc::props::CharProps { size: None, ..def.chr.clone() };
+            let tile =
+                LevelTile { label, chr, align: def.align, at: (def.indent - def.hanging).max(0.0), text_at: def.indent.max(0.0), suffix: def.suffix };
+            Some((k, tile))
+        })
+        .collect();
+    let enabled = app.session.why_disabled("para.listLevel").is_none();
+    // The tile's width in line heights: a whole list's deepest level still has room for its label and line.
+    let aspect = ThumbAspect::new(10, 1);
+    let tiles: std::sync::Arc<[LevelTile]> = levels.iter().map(|(_, l)| l.clone()).collect();
+    let mut picked = false;
+    for (k, level) in levels {
+        let name = format!("{} {}", tl!("Level"), k + 1);
+        let on = k == n.level;
+        let scales = std::sync::Arc::clone(&tiles);
+        let mut hasher = std::hash::DefaultHasher::new();
+        let key = (k, on, enabled, t.dark, [t.page, t.accent, t.border, t.border_strong, t.page_line, t.text_disabled]);
+        std::hash::Hash::hash(&key, &mut hasher);
+        std::hash::Hash::hash(&format!("{level:?}"), &mut hasher);
+        let face = FacePaint::new(std::hash::Hasher::finish(&hasher), move |cx, r| {
+            paint_level_tile(cx, r, &level, level_scale(&scales, r.width()), on, enabled);
+        });
+        let mut row = MenuItem::new(name.clone()).tooltip(name).sample(aspect, face).sample_only().check(on).enabled(enabled).hide_shortcut();
+        // The level's number runs its row, as the digit of a numbered menu does.
+        if let Some(digit) = char::from_digit(u32::from(k) + 1, 10) {
+            row = row.mnemonic(digit);
+        }
+        if row.show(ui).ran {
+            let _ = app.run("para.listLevel", json!({"level": k}));
+            picked = true;
+        }
+    }
+    picked
+}
+
+/// Where a level tile draws its label, aligned at `x`. Bullets are one character; a number gets
+/// room for its digits and punctuation, a legal list's deep levels too ("1.1.1.1.1."), moved in
+/// from the tile's right edge so all of it shows.
+pub(super) fn label_rect(label: &str, align: wordcraft_doc::props::Align, x: f32, tile: Rect) -> Rect {
+    let glyph = (tile.height() - 4.0).max(8.0);
+    let (min, max) = (tile.left() + 1.0, tile.right() - TILE_PAD);
+    let gw = label_width(label).max(glyph).min(max - min);
+    let gx = match align {
+        wordcraft_doc::props::Align::Center => x - gw / 2.0,
+        wordcraft_doc::props::Align::Right => x - gw,
+        _ => x,
+    };
+    Rect::from_min_size(pos2(gx.min(max - gw).max(min), tile.center().y - glyph / 2.0), vec2(gw, glyph))
 }
 
 /// The Bullets drop-down: the Bullet Library as tiles, None, and the list-level rows.
@@ -248,7 +417,7 @@ fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         }
     }
     MenuItem::command(CommandRef::with_params("para.bullets", json!({"off": true}))).label(tl!("None").to_string()).show(ui);
-    bullet_list_items(ui, app);
+    bullet_list_items(ui, cx, app);
 }
 
 /// One Bullet Library tile. The interface fonts have no ➢, so its tile draws the arrowhead, scaled from the tile.
