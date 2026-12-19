@@ -1,4 +1,6 @@
 use super::*;
+use crate::connector::{ConnEnd, ShapeExtra};
+use crate::para::{GroupChild, ShapeKind};
 use crate::{StoryRef, Table};
 
 fn doc(lines: &[&str]) -> Document {
@@ -381,6 +383,44 @@ fn box_shape(story: Option<u32>) -> InlineObject {
         effects: Default::default(),
         extra: Default::default(),
     }
+}
+
+fn drawn_shape(kind: ShapeKind, extra: ShapeExtra, story: Option<u32>) -> InlineObject {
+    InlineObject::Shape {
+        kind,
+        w: 10.0,
+        h: 10.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float: Default::default(),
+        story,
+        freeform: None,
+        effects: Default::default(),
+        extra,
+    }
+}
+
+/// Every shape's `(id, glued start id)` in a paragraph, groups included, in document order.
+fn shape_pairs(p: &Paragraph) -> Vec<(u32, Option<u32>)> {
+    let mut out = Vec::new();
+    let mut stack: Vec<&InlineObject> = p.objects.iter().rev().collect();
+    while let Some(o) = stack.pop() {
+        match o {
+            InlineObject::Shape { extra, .. } => out.push((extra.id, extra.start.map(|e| e.id))),
+            InlineObject::Group { children, .. } => stack.extend(children.iter().rev().map(|c| &c.obj)),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn body_shapes(d: &Document) -> Vec<(u32, Option<u32>)> {
+    let mut out = Vec::new();
+    for b in &d.body {
+        each_para(b, 0, &mut |p| out.extend(shape_pairs(p)));
+    }
+    out
 }
 
 /// Story ids of the boxes in a body paragraph, in order.
@@ -856,6 +896,318 @@ fn fan_out(story: Vec<Arc<Block>>, refs: usize) -> Fragment {
     let mut parts = BTreeMap::new();
     parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: story, body: Default::default() });
     Fragment { blocks: vec![Block::Para(p)], parts, ..Default::default() }
+}
+
+/// #8168: two boxes showing one fragment story each get their own shape ids and connectors.
+#[test]
+fn insert_fragment_remaps_drawing_ids_per_shared_text_box() {
+    let mut d = doc(&["destination"]);
+    let dest = drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, dest, &CharProps::default()).unwrap();
+
+    let mut story = Paragraph::new();
+    story.insert_object(0, drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None), &CharProps::default()).unwrap();
+    story
+        .insert_object(
+            story.len(),
+            drawn_shape(ShapeKind::StraightConnector, ShapeExtra { start: Some(ConnEnd { id: 1, site: 0 }), ..Default::default() }, None),
+            &CharProps::default(),
+        )
+        .unwrap();
+    let mut body = Paragraph::new();
+    body.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    body.insert_object(body.len(), box_shape(Some(1)), &CharProps::default()).unwrap();
+    let frag = Fragment {
+        blocks: vec![Block::Para(body)],
+        parts: BTreeMap::from([(1, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(story)], body: Default::default() })]),
+        ..Default::default()
+    };
+
+    d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+
+    let stories: Vec<u32> = boxes_in(&d, &Path::top(0)).into_iter().flatten().collect();
+    assert_eq!(stories.len(), 2, "two adopted stories");
+    let mut all = Vec::new();
+    for id in stories {
+        let part = d.parts.get(&id).expect("an adopted story");
+        let mut pairs = Vec::new();
+        for b in &part.blocks {
+            each_para(b, 0, &mut |p| pairs.extend(shape_pairs(p)));
+        }
+        let shape = pairs.first().expect("the story shape").0;
+        let glued = pairs.get(1).and_then(|p| p.1).expect("the story connector");
+        assert_ne!(shape, 1, "each story shape gets a fresh id");
+        assert_eq!(glued, shape, "each connector points into its own story");
+        all.push(shape);
+    }
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), 2, "the two stories do not share an id");
+}
+
+/// #8168: a story with a shape and text is charged to the paste budget before it is copied.
+#[test]
+fn adopt_text_box_charges_shape_holding_blocks_to_the_budget() {
+    let mut d = doc(&["destination"]);
+    let mut story = Paragraph::with_text(&"x".repeat(10_000), CharProps::default());
+    story.insert_object(0, drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None), &CharProps::default()).unwrap();
+    let parts = BTreeMap::from([(1, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(story)], body: Default::default() })]);
+    let mut body = Paragraph::new();
+    body.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    let mut blocks = vec![Block::Para(body)];
+    let mut budget = BoxBudget { bytes: 100, ..BoxBudget::new() };
+    budget.remap_shapes = true;
+    budget.shape_ids = d.shape_ids();
+
+    d.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+
+    assert_eq!(budget.skipped, 1, "the oversized shape-holding story is skipped");
+    assert!(
+        matches!(&blocks[0], Block::Para(p) if p.objects.iter().any(|o| matches!(o, InlineObject::Shape { story: None, .. }))),
+        "the box gets no story"
+    );
+}
+
+/// #8168: a shape with no drawing id and no glue is shared, so it is not charged to the budget.
+#[test]
+fn adopt_text_box_does_not_charge_a_shape_without_a_drawing_id() {
+    let mut d = doc(&["destination"]);
+    let mut story = Paragraph::with_text(&"x".repeat(10_000), CharProps::default());
+    story.insert_object(0, drawn_shape(ShapeKind::Rectangle, ShapeExtra::default(), None), &CharProps::default()).unwrap();
+    let parts = BTreeMap::from([(1, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(story)], body: Default::default() })]);
+    let mut body = Paragraph::new();
+    body.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    let mut blocks = vec![Block::Para(body)];
+    let mut budget = BoxBudget { bytes: 100, ..BoxBudget::new() };
+    budget.remap_shapes = true;
+    budget.shape_ids = d.shape_ids();
+
+    d.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+
+    assert_eq!(budget.skipped, 0, "the id-less shape does not make the story too large");
+    assert!(
+        matches!(&blocks[0], Block::Para(p) if p.objects.iter().any(|o| matches!(o, InlineObject::Shape { story: Some(_), .. }))),
+        "the box keeps a story"
+    );
+}
+
+/// #8168: a copied shape and its glued connector get fresh drawing ids; the destination keeps its.
+#[test]
+fn insert_fragment_remaps_drawing_ids_and_connectors() {
+    let mut d = doc(&["destination"]);
+    let dest = drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, dest, &CharProps::default()).unwrap();
+
+    let source = drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None);
+    let connector = drawn_shape(ShapeKind::StraightConnector, ShapeExtra { start: Some(ConnEnd { id: 1, site: 0 }), ..Default::default() }, None);
+    let mut src_p = Paragraph::new();
+    src_p.insert_object(0, source, &CharProps::default()).unwrap();
+    src_p.insert_object(src_p.len(), connector, &CharProps::default()).unwrap();
+    let frag = Fragment { blocks: vec![Block::Para(src_p)], ..Default::default() };
+
+    d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+
+    let pairs = body_shapes(&d);
+    // insert_fragment puts the copy before the destination: [inserted shape, connector, dest].
+    let inserted = pairs.first().expect("the inserted shape").0;
+    let glued = pairs.get(1).and_then(|p| p.1).expect("the inserted connector's glued end");
+    assert_ne!(inserted, 1, "the inserted shape gets a fresh id: {pairs:?}");
+    assert_eq!(glued, inserted, "the connector follows the inserted shape: {pairs:?}");
+    assert_eq!(pairs.iter().filter(|(id, _)| *id == 1).count(), 1, "the destination keeps id 1: {pairs:?}");
+}
+
+/// #8168: a connector binds to a shape in another paragraph of the same fragment.
+#[test]
+fn insert_fragment_remaps_connector_across_paragraphs() {
+    let mut d = doc(&["destination"]);
+    let dest = drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, dest, &CharProps::default()).unwrap();
+
+    let source = drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None);
+    let connector = drawn_shape(ShapeKind::StraightConnector, ShapeExtra { start: Some(ConnEnd { id: 1, site: 0 }), ..Default::default() }, None);
+    let mut first = Paragraph::new();
+    first.insert_object(0, source, &CharProps::default()).unwrap();
+    let mut second = Paragraph::new();
+    second.insert_object(0, connector, &CharProps::default()).unwrap();
+    let frag = Fragment { blocks: vec![Block::Para(first), Block::Para(second)], ..Default::default() };
+
+    d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+
+    let pairs = body_shapes(&d);
+    // insert_fragment puts the copy before the destination: [inserted shape, connector, dest].
+    let inserted = pairs.first().expect("the inserted shape").0;
+    let glued = pairs.get(1).and_then(|p| p.1).expect("the inserted connector's glued end");
+    assert_ne!(inserted, 1, "the inserted shape gets a fresh id: {pairs:?}");
+    assert_eq!(glued, inserted, "the connector in the next paragraph follows the inserted shape: {pairs:?}");
+}
+
+/// #8168: a shape and connector inside a group are remapped together.
+#[test]
+fn insert_fragment_remaps_drawing_ids_in_nested_groups() {
+    let mut d = doc(&["destination"]);
+    let dest = drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, dest, &CharProps::default()).unwrap();
+
+    let child = drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None);
+    let connector = drawn_shape(ShapeKind::StraightConnector, ShapeExtra { start: Some(ConnEnd { id: 1, site: 0 }), ..Default::default() }, None);
+    let group = InlineObject::Group {
+        w: 20.0,
+        h: 20.0,
+        ch_w: 20.0,
+        ch_h: 20.0,
+        float: Default::default(),
+        canvas: None,
+        children: vec![GroupChild { x: 0.0, y: 0.0, obj: child }, GroupChild { x: 0.0, y: 0.0, obj: connector }],
+    };
+    let mut src_p = Paragraph::new();
+    src_p.insert_object(0, group, &CharProps::default()).unwrap();
+    let frag = Fragment { blocks: vec![Block::Para(src_p)], ..Default::default() };
+
+    d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+
+    let group = d
+        .body
+        .iter()
+        .filter_map(|b| b.as_para())
+        .flat_map(|p| p.objects.iter())
+        .find_map(|o| match o {
+            InlineObject::Group { children, .. } => Some(children),
+            _ => None,
+        })
+        .expect("the inserted group");
+    let child_id = match &group[0].obj {
+        InlineObject::Shape { extra, .. } => extra.id,
+        _ => panic!("the child shape"),
+    };
+    let glued = match &group[1].obj {
+        InlineObject::Shape { extra, .. } => extra.start.map(|e| e.id),
+        _ => panic!("the child connector"),
+    };
+    assert_ne!(child_id, 1, "the group child gets a fresh id");
+    assert_eq!(glued, Some(child_id), "the group connector follows the child");
+}
+
+/// #8168: drawing-id remap walks group nesting beyond the text-box depth limit.
+#[test]
+fn insert_fragment_remaps_drawing_ids_in_deeply_nested_groups() {
+    let mut d = doc(&["destination"]);
+    let dest = drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, dest, &CharProps::default()).unwrap();
+
+    let child = drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None);
+    let connector = drawn_shape(ShapeKind::StraightConnector, ShapeExtra { start: Some(ConnEnd { id: 1, site: 0 }), ..Default::default() }, None);
+    let mut obj = InlineObject::Group {
+        w: 20.0,
+        h: 20.0,
+        ch_w: 20.0,
+        ch_h: 20.0,
+        float: Default::default(),
+        canvas: None,
+        children: vec![GroupChild { x: 0.0, y: 0.0, obj: child }, GroupChild { x: 0.0, y: 0.0, obj: connector }],
+    };
+    // Ten nested groups: deeper than MAX_BOX_DEPTH, which only limits text-box adoption.
+    for _ in 0..9 {
+        obj = InlineObject::Group {
+            w: 20.0,
+            h: 20.0,
+            ch_w: 20.0,
+            ch_h: 20.0,
+            float: Default::default(),
+            canvas: None,
+            children: vec![GroupChild { x: 0.0, y: 0.0, obj }],
+        };
+    }
+    let mut src_p = Paragraph::new();
+    src_p.insert_object(0, obj, &CharProps::default()).unwrap();
+    let frag = Fragment { blocks: vec![Block::Para(src_p)], ..Default::default() };
+
+    d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+
+    let pairs = body_shapes(&d);
+    let shape = pairs.first().expect("the deep child shape").0;
+    let glued = pairs.get(1).and_then(|p| p.1).expect("the deep connector");
+    assert_ne!(shape, 1, "the deep child gets a fresh id: {pairs:?}");
+    assert_eq!(glued, shape, "the deep connector follows its shape: {pairs:?}");
+}
+
+/// #8168: a shape and connector in a text-box story carried by the fragment are remapped together.
+#[test]
+fn insert_fragment_remaps_drawing_ids_in_text_box_parts() {
+    let mut d = doc(&["destination"]);
+    let dest = drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, dest, &CharProps::default()).unwrap();
+
+    let mut box_p = Paragraph::new();
+    box_p.insert_object(0, drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None), &CharProps::default()).unwrap();
+    box_p
+        .insert_object(
+            box_p.len(),
+            drawn_shape(ShapeKind::StraightConnector, ShapeExtra { start: Some(ConnEnd { id: 1, site: 0 }), ..Default::default() }, None),
+            &CharProps::default(),
+        )
+        .unwrap();
+    let mut body_p = Paragraph::new();
+    body_p.insert_object(0, drawn_shape(ShapeKind::TextBox, ShapeExtra::default(), Some(1)), &CharProps::default()).unwrap();
+    let frag = Fragment {
+        blocks: vec![Block::Para(body_p)],
+        parts: BTreeMap::from([(1, Part { kind: PartKind::TextBox, blocks: vec![para_block(box_p)], ..Default::default() })]),
+        ..Default::default()
+    };
+
+    d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+
+    let story = d
+        .body
+        .iter()
+        .filter_map(|b| b.as_para())
+        .flat_map(|p| p.objects.iter())
+        .find_map(|o| match o {
+            InlineObject::Shape { kind: ShapeKind::TextBox, story, .. } => *story,
+            _ => None,
+        })
+        .expect("the inserted text box story");
+    let part = d.parts.get(&story).expect("the adopted text box part");
+    let mut pairs = Vec::new();
+    for b in &part.blocks {
+        each_para(b, 0, &mut |p| pairs.extend(shape_pairs(p)));
+    }
+    let shape = pairs.first().expect("the text box shape").0;
+    let glued = pairs.get(1).and_then(|p| p.1).expect("the text box connector");
+    assert_ne!(shape, 1, "the text box shape gets a fresh id");
+    assert_eq!(glued, shape, "the text box connector follows its shape");
+}
+
+/// #8168: inserting the same template twice keeps every non-zero id unique and both connectors glued.
+#[test]
+fn insert_fragment_twice_keeps_drawing_ids_unique() {
+    let mut d = doc(&["destination"]);
+    let dest = drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, dest, &CharProps::default()).unwrap();
+
+    let mut src_p = Paragraph::new();
+    src_p.insert_object(0, drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None), &CharProps::default()).unwrap();
+    src_p
+        .insert_object(
+            src_p.len(),
+            drawn_shape(ShapeKind::StraightConnector, ShapeExtra { start: Some(ConnEnd { id: 1, site: 0 }), ..Default::default() }, None),
+            &CharProps::default(),
+        )
+        .unwrap();
+    let frag = Fragment { blocks: vec![Block::Para(src_p)], ..Default::default() };
+
+    d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+    d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+
+    let pairs = body_shapes(&d);
+    let mut ids: Vec<u32> = pairs.iter().map(|(id, _)| *id).filter(|id| *id != 0).collect();
+    let count = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), count, "every non-zero drawing id is unique: {pairs:?}");
+    let glued: Vec<u32> = pairs.iter().filter_map(|(_, end)| *end).collect();
+    assert_eq!(glued.len(), 2, "two inserted connectors");
+    assert!(glued.iter().all(|id| ids.contains(id)), "both connectors point at real shapes: {pairs:?}");
+    assert!(!glued.contains(&1), "neither connector points at the destination: {pairs:?}");
 }
 
 #[test]

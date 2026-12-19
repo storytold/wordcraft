@@ -437,6 +437,10 @@ struct BoxBudget {
     /// Which links (Create Link) the pasted boxes may keep ([`KeptLinks`]). `None`: every
     /// pasted box stands alone.
     links: Option<KeptLinks>,
+    /// Whether adopted stories also remap drawing ids (insert/paste; not Compare).
+    remap_shapes: bool,
+    /// The destination's drawing ids in use, updated as body and stories are remapped.
+    shape_ids: BTreeSet<u32>,
 }
 
 /// A cut or moved text box comes back still linked, as Word keeps the chain when the anchor is
@@ -659,6 +663,8 @@ impl BoxBudget {
             alloc: BoxAllocFailures::default(),
             local: true,
             links: None,
+            remap_shapes: false,
+            shape_ids: BTreeSet::new(),
         }
     }
 }
@@ -666,6 +672,28 @@ impl BoxBudget {
 /// Rough size of a block's content, and whether it holds text boxes (and so must be copied).
 fn block_cost(b: &Block) -> (usize, bool) {
     let (mut cost, mut boxes) = (std::mem::size_of::<Block>(), false);
+    if let Block::Table(t) = b {
+        // The table's own storage is cloned with it: its properties (a description can be long),
+        // the grid and the row/cell lists. A cell's block list holds shared blocks, so only the
+        // list is charged here; each_para below charges the paragraph content it walks.
+        cost = cost
+            .saturating_add(serialized_len(&t.props))
+            .saturating_add(serialized_len(&t.controls))
+            .saturating_add(t.grid.len().saturating_mul(std::mem::size_of::<f32>()))
+            .saturating_add(t.rows.len().saturating_mul(std::mem::size_of::<crate::table::Row>()));
+        for row in &t.rows {
+            cost = cost
+                .saturating_add(serialized_len(&row.props))
+                .saturating_add(serialized_len(&row.controls))
+                .saturating_add(row.cells.len().saturating_mul(std::mem::size_of::<crate::table::Cell>()));
+            for cell in &row.cells {
+                cost = cost
+                    .saturating_add(serialized_len(&cell.props))
+                    .saturating_add(serialized_len(&cell.controls))
+                    .saturating_add(cell.blocks.len().saturating_mul(std::mem::size_of::<std::sync::Arc<Block>>()));
+            }
+        }
+    }
     each_para(b, 0, &mut |p| {
         let items = p
             .runs
@@ -700,7 +728,12 @@ fn object_cost(o: &InlineObject) -> usize {
                     let adj = w.adj.iter().map(|(name, _)| std::mem::size_of::<(String, i64)>().saturating_add(name.len()));
                     adj.fold(w.preset.len(), usize::saturating_add)
                 });
-                float(f).saturating_add(warp)
+                // A custom dash owns its stop list; the other dashes are plain enums.
+                let dash = match &extra.dash {
+                    crate::line_dash::LineDash::Custom(stops) => stops.len().saturating_mul(std::mem::size_of::<(u32, u32)>()),
+                    _ => 0,
+                };
+                float(f).saturating_add(warp).saturating_add(dash)
             }
             InlineObject::Group { float: f, children, .. } => {
                 todo.extend(children.iter().map(|c| &c.obj));
@@ -1103,6 +1136,122 @@ fn remap_media_in(blocks: &mut [Block], parts: &mut BTreeMap<u32, Part>, map: &B
         }
     }
 }
+
+/// Whether a block holds a shape with a drawing id, or a glued connector end. A shape with
+/// `extra.id == 0` and no glue has nothing to remap, so it stays shared.
+fn block_has_drawing_id(b: &Block) -> bool {
+    let mut found = false;
+    each_para(b, 0, &mut |p| {
+        let mut stack: Vec<&InlineObject> = p.objects.iter().collect();
+        while let Some(o) = stack.pop() {
+            match o {
+                InlineObject::Shape { extra, .. } => {
+                    if extra.id != 0 || extra.start.is_some() || extra.end.is_some() {
+                        found = true;
+                        break;
+                    }
+                }
+                InlineObject::Group { children, .. } => stack.extend(children.iter().map(|c| &c.obj)),
+                _ => {}
+            }
+        }
+    });
+    found
+}
+
+/// Walk shapes and groups at every depth, in document order (children are pushed in reverse).
+fn each_shape_obj(o: &InlineObject, f: &mut dyn FnMut(&InlineObject)) {
+    let mut stack = vec![o];
+    while let Some(obj) = stack.pop() {
+        match obj {
+            InlineObject::Shape { .. } => f(obj),
+            InlineObject::Group { children, .. } => stack.extend(children.iter().rev().map(|c| &c.obj)),
+            _ => {}
+        }
+    }
+}
+
+/// Walk shapes and groups at every depth, in document order (children are pushed in reverse).
+fn each_shape_obj_mut(o: &mut InlineObject, f: &mut dyn FnMut(&mut InlineObject)) {
+    let mut stack = vec![o];
+    while let Some(obj) = stack.pop() {
+        match obj {
+            InlineObject::Shape { .. } => f(obj),
+            InlineObject::Group { children, .. } => stack.extend(children.iter_mut().rev().map(|c| &mut c.obj)),
+            _ => {}
+        }
+    }
+}
+
+/// Give every shape in `b` a fresh drawing id, recording old → new in `first`; false when no id
+/// is left. Shapes with id 0 keep it.
+fn take_shape_ids(b: &Block, used: &mut BTreeSet<u32>, first: &mut BTreeMap<u32, u32>) -> bool {
+    let mut ok = true;
+    each_para(b, 0, &mut |p| {
+        for o in &p.objects {
+            each_shape_obj(o, &mut |obj| {
+                let InlineObject::Shape { extra, .. } = obj else { return };
+                if extra.id == 0 || !ok {
+                    return;
+                }
+                let largest = used.iter().next_back().copied();
+                let Some(id) = crate::parts::free_id(largest, used.iter().copied(), 1) else {
+                    ok = false;
+                    return;
+                };
+                used.insert(id);
+                first.entry(extra.id).or_insert(id);
+            });
+        }
+    });
+    ok
+}
+
+/// Point the shapes of `b` at their copies in `first`, and their connectors' ends at theirs; an
+/// end whose old id is absent from the scope is cleared.
+fn bind_shape_ids(b: &mut Block, first: &BTreeMap<u32, u32>) {
+    each_para_mut(b, 0, &mut |p| {
+        for o in &mut p.objects {
+            each_shape_obj_mut(o, &mut |obj| {
+                let InlineObject::Shape { extra, .. } = obj else { return };
+                if extra.id != 0
+                    && let Some(new) = first.get(&extra.id)
+                {
+                    extra.id = *new;
+                }
+                for slot in [&mut extra.start, &mut extra.end] {
+                    let Some(id) = slot.as_ref().map(|e| e.id) else { continue };
+                    match first.get(&id) {
+                        Some(new) => {
+                            if let Some(end) = slot.as_mut() {
+                                end.id = *new;
+                            }
+                        }
+                        None => *slot = None,
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Remap every shape in `blocks` that has a drawing id or glued end, with one id map for the
+/// whole scope: a connector may bind to a shape in another block.
+fn remap_shape_ids_in(blocks: &mut [Block], used: &mut BTreeSet<u32>) -> Result<()> {
+    let mut first: BTreeMap<u32, u32> = BTreeMap::new();
+    for b in blocks.iter().filter(|b| block_has_drawing_id(b)) {
+        if !take_shape_ids(b, used, &mut first) {
+            return Err(DocError::Invalid("no free drawing id".into()));
+        }
+    }
+    for b in blocks.iter_mut() {
+        if block_has_drawing_id(b) {
+            bind_shape_ids(b, &first);
+        }
+    }
+    Ok(())
+}
+
 /// Visit `(index, item)` in forward (`!last`) or reverse (`last`) order, returning the first `Some`.
 fn find_in_slice<T>(slice: &[T], last: bool, mut f: impl FnMut(usize, &T) -> Option<Path>) -> Option<Path> {
     if last { slice.iter().enumerate().rev().find_map(|(i, x)| f(i, x)) } else { slice.iter().enumerate().find_map(|(i, x)| f(i, x)) }
@@ -2151,14 +2300,16 @@ impl Document {
             return None;
         }
         let src = parts.get(&old).or_else(|| self.parts.get(&old).filter(|p| budget.local && p.kind == PartKind::TextBox))?;
-        // Charge what the copy really allocates before making any of it: the block slots, and the
-        // blocks holding text boxes (deep-copied below). The rest are shared `Arc`s, however many
-        // boxes show them, so they cost nothing more. Worked out once per paste.
+        let remap = budget.remap_shapes;
+        // Charge what the copy really allocates before making any of it: the block slots, the
+        // blocks holding text boxes (deep-copied below), and, when shape ids are remapped, the
+        // blocks holding shapes (copied so their ids can change). The rest are shared `Arc`s,
+        // however many boxes show them, so they cost nothing more. Worked out once per paste.
         let cost = *budget.costs.entry(old).or_insert_with(|| {
             let slots = src.blocks.len().saturating_mul(std::mem::size_of::<Arc<Block>>());
-            src.blocks.iter().fold(slots, |a, b| match block_cost(b) {
-                (c, true) => a.saturating_add(c),
-                (_, false) => a,
+            src.blocks.iter().fold(slots, |a, b| {
+                let (c, boxes) = block_cost(b);
+                if boxes || (remap && block_has_drawing_id(b)) { a.saturating_add(c) } else { a }
             })
         });
         let Some(left) = budget.bytes.checked_sub(cost) else {
@@ -2173,13 +2324,34 @@ impl Document {
         let kept = budget.links.as_mut().map(|l| l.keep(self, old, src.body.next, parts));
         let body = crate::TextBody { next: kept.as_ref().and_then(|k| k.next), ..src.body };
         budget.active.push(old);
+        // One id map for the whole story, assigned before any nested story is adopted: a
+        // connector may bind to a shape in another block, and a failure leaves nothing behind.
+        let mut first: BTreeMap<u32, u32> = BTreeMap::new();
+        if remap {
+            for b in &src_blocks {
+                if block_has_drawing_id(b) && !take_shape_ids(b, &mut budget.shape_ids, &mut first) {
+                    budget.active.pop();
+                    budget.alloc.failed = budget.alloc.failed.saturating_add(1);
+                    if budget.alloc.error.is_none() {
+                        budget.alloc.error = Some(DocError::Invalid("no free drawing id".into()).to_string());
+                    }
+                    return None;
+                }
+            }
+        }
         let mut blocks: Blocks = Vec::with_capacity(src_blocks.len());
         for b in src_blocks {
             let mut boxes = false;
             each_para(&b, 0, &mut |p| boxes |= box_ids(p).next().is_some());
-            if boxes {
+            let shape = remap && block_has_drawing_id(&b);
+            if boxes || shape {
                 let mut copy = (*b).clone();
-                self.adopt_text_boxes_with(std::slice::from_mut(&mut copy), parts, depth + 1, budget, add_part);
+                if shape {
+                    bind_shape_ids(&mut copy, &first);
+                }
+                if boxes {
+                    self.adopt_text_boxes_with(std::slice::from_mut(&mut copy), parts, depth + 1, budget, add_part);
+                }
                 blocks.push(Arc::new(copy));
             } else {
                 blocks.push(b);
@@ -2413,10 +2585,24 @@ impl Document {
         let table_para = table_style_para(self, pos);
         let destination_shading = self.styles.resolve_para_in(&dest_para.props, table_para.as_ref()).shading;
         let mut parts = frag.parts.clone();
+        let mut budget = BoxBudget::new();
+        budget.remap_shapes = true;
+        let has_text_box = |b: &Block| {
+            let mut any = false;
+            each_para(b, 0, &mut |p| any |= box_ids(p).next().is_some());
+            any
+        };
+        // A plain-text paste has nothing to remap; avoid walking the whole document for it.
+        let needs_ids = blocks.iter().any(block_has_drawing_id)
+            || parts.values().any(|p| p.blocks.iter().any(|b| block_has_drawing_id(b)))
+            || blocks.iter().any(has_text_box);
+        if needs_ids {
+            budget.shape_ids = self.shape_ids();
+            remap_shape_ids_in(&mut blocks, &mut budget.shape_ids)?;
+        }
+        budget.alloc.merge(frag.box_alloc.take());
         remap_media_in(&mut blocks, &mut parts, &media_remap);
         // Pasted text boxes get stories of their own (never shared with the copy's source).
-        let mut budget = BoxBudget::new();
-        budget.alloc.merge(frag.box_alloc.take());
         // A fragment without its parts shows this document's own stories (`BoxBudget::local`).
         if !frag.link_in.is_empty() || parts.values().chain(self.parts.values()).any(|p| p.kind == PartKind::TextBox && p.body.next.is_some()) {
             budget.links = Some(KeptLinks::new(self, frag, pos.story, same_doc));
