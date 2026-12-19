@@ -8,7 +8,9 @@ use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _, 
 use craft::ui::display::{Divider, Text};
 use craft::ui::layout::{GridFit, empty_cell};
 use craft::ui::layout_components::{Grid, Row, Stack};
+use craft::ui::list::ThumbAspect;
 use craft::ui::menu::MenuItem;
+use craft::ui::primitives::FacePaint;
 use craft::ui::runtime::env::{Env, LengthUnits};
 use craft::ui::style::TypeRole;
 use craft::ui::text::NumberField;
@@ -108,7 +110,10 @@ pub(super) fn table_design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         MenuItem::command(CommandRef::with_params("table.borderStyle", json!({"value": style.name()})))
                             .label(tl!(label))
                             .check(pen.style == style)
-                            .sample(move |cx, rect| line_sample(&cx.painter, rect, style, 1.0, cx.ink()))
+                            .sample(
+                                ThumbAspect::new(4, 1),
+                                FacePaint::new(style as u64, move |cx, rect| line_sample(&cx.painter, rect, style, 1.0, cx.ink())),
+                            )
                             .show(ui);
                     }
                 },
@@ -124,7 +129,12 @@ pub(super) fn table_design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         MenuItem::command(CommandRef::with_params("table.borderWidth", json!({"value": w})))
                             .label(weight_label(w))
                             .check((pen.width - w).abs() < 0.01)
-                            .sample(move |cx, rect| line_sample(&cx.painter, rect, BorderStyle::Single, w.max(pixel), cx.ink()))
+                            .sample(
+                                ThumbAspect::new(4, 1),
+                                FacePaint::new(u64::from(w.to_bits()), move |cx, rect| {
+                                    line_sample(&cx.painter, rect, BorderStyle::Single, w.max(pixel), cx.ink())
+                                }),
+                            )
                             .show(ui);
                     }
                 },
