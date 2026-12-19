@@ -23,7 +23,7 @@ use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::Notice;
 use craft::ui::primitives::{Glyph, HAlign, IconSpec, paint_icon};
-use craft::ui::runtime::env::{Env, Label, with_env};
+use craft::ui::runtime::env::{Env, Label, ThemeScope, with_env};
 use craft::ui::runtime::inspect;
 use craft::ui::style::{DataColor, SurfaceKind, TypeRole, UiTokens, rgba_color};
 use egui::Ui;
@@ -198,9 +198,14 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         side_menu(ui, band, &current, has_document, show_discord, &choice);
         let print = current == "print";
         // Stacked rows' spacing between a page's controls, as production's (Browse… over Browse in WordCraft…).
-        // The page stands on the window's background (production's `t.ribbon`, #f9f9f9 light), not the white panel,
-        // a page's margin off the window and the side menu (production's 40 pt sides, 30 pt top).
-        let mut body = Stack::new().fill().pad(Pad::Page).gap(Gap::Stack).surface(SurfaceKind::Background);
+        // Options uses the canvas. Other pages use the window background (production's `t.ribbon`, #f9f9f9 light),
+        // all with a page's margin off the window and the side menu (production's 40 pt sides, 30 pt top).
+        let body = Stack::new().fill().pad(Pad::Page).gap(Gap::Stack);
+        let mut body = if current == "options" {
+            body.surface(SurfaceKind::Canvas).theme(ThemeScope::new().density(craft::theme::Size::Comfortable))
+        } else {
+            body.surface(SurfaceKind::Background)
+        };
         // The Print page fills the pane and scrolls its settings and its preview itself (#1156).
         if !print {
             body = body.scroll(Scroll::vertical());
