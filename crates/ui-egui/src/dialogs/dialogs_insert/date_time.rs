@@ -233,7 +233,9 @@ mod tests {
         form.language = "pt-BR".into();
         form.update = true;
         form.applied(&mut app, Filed::Extra(0), Ok(&[]));
-        assert_eq!(DateTimeForm::new(&app).params(), json!({"format": "'Day 'dd/MM/yyyy", "language": "en-US", "update": false}));
+        let mut reopened = DateTimeForm::new(&app);
+        reopened.restore_saved_format(&app.ui.date_time_format);
+        assert_eq!(reopened.params(), json!({"format": "'Day 'dd/MM/yyyy", "language": "en-US", "update": false}));
         assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some(tl!("Defaults were kept. Choose a date format to save new defaults.")));
 
         form.format = "another".into();
