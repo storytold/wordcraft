@@ -80,9 +80,57 @@ struct CellNode {
     children: Vec<StructNode>,
 }
 
+fn collect_block_anchors(
+    blocks: &[std::sync::Arc<wordcraft_doc::Block>],
+    story: StoryRef,
+    prefix: &mut Vec<u32>,
+    anchors: &mut HashMap<u32, (StoryRef, DocPath)>,
+) {
+    for (i, block) in blocks.iter().enumerate() {
+        prefix.push(i as u32);
+        match &**block {
+            wordcraft_doc::Block::Para(p) => {
+                for obj in &p.objects {
+                    for part_id in obj.text_boxes() {
+                        anchors.entry(part_id).or_insert_with(|| (story, DocPath(prefix.clone())));
+                    }
+                }
+            }
+            wordcraft_doc::Block::Table(t) => {
+                for (ri, row) in t.rows.iter().enumerate() {
+                    prefix.push(ri as u32);
+                    for (ci, cell) in row.cells.iter().enumerate() {
+                        prefix.push(ci as u32);
+                        collect_block_anchors(&cell.blocks, story, prefix, anchors);
+                        prefix.pop();
+                    }
+                    prefix.pop();
+                }
+            }
+        }
+        prefix.pop();
+    }
+}
+
+fn textbox_anchors(doc: &Document) -> HashMap<u32, (StoryRef, DocPath)> {
+    let mut anchors = HashMap::new();
+    if !doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
+        return anchors;
+    }
+    let mut prefix = Vec::new();
+    for story in doc.shown_stories() {
+        if let Some(blocks) = doc.story(story) {
+            prefix.clear();
+            collect_block_anchors(blocks, story, &mut prefix, &mut anchors);
+        }
+    }
+    anchors
+}
+
 /// Build the structure tree in reading order. A text box has its own section at its anchor.
 /// Within it, paragraphs, figures and tables keep the same structure as in the body.
 pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
+    let anchors = textbox_anchors(doc);
     let mut roots = Vec::new();
     for e in tags {
         let group = (!e.children.is_empty()).then(|| TagGroup::with_children(e.kind, e.children));
@@ -90,25 +138,27 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
         if group.is_none() && e.source.as_ref().is_none_or(|(_, path)| path.0.len() < 4) {
             continue;
         }
-        let nodes = if let Some((StoryRef::Part(id), _)) = &e.source
+        if let Some((StoryRef::Part(id), _)) = &e.source
             && doc.parts.get(id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox)
         {
-            // Only join consecutive entries on the same output page. A repeated page gets
-            // its own section even when the box is the only content on it.
-            if !matches!(roots.last(), Some(StructNode::TextBox { part, page, .. }) if part == id && *page == e.at.0) {
-                roots.push(StructNode::TextBox { part: *id, page: e.at.0, children: Vec::new() });
+            let id = *id;
+            let push_to_box = |parent_nodes: &mut Vec<StructNode>| {
+                // Only join consecutive entries on the same output page. A repeated page gets
+                // its own section even when the box is the only content on it.
+                if !matches!(parent_nodes.last(), Some(StructNode::TextBox { part, page, .. }) if *part == id && *page == e.at.0) {
+                    parent_nodes.push(StructNode::TextBox { part: id, page: e.at.0, children: Vec::new() });
+                }
+                let Some(StructNode::TextBox { children, .. }) = parent_nodes.last_mut() else { return };
+                push_entry(children, e.source, group, e.at.0);
+            };
+            match anchors.get(&id) {
+                Some((anchor_story, anchor_path)) if anchor_path.0.len() >= 4 => {
+                    with_cell_children(&mut roots, *anchor_story, anchor_path, e.at.0, push_to_box)
+                }
+                _ => push_to_box(&mut roots),
             }
-            let Some(StructNode::TextBox { children, .. }) = roots.last_mut() else { continue };
-            children
         } else {
-            &mut roots
-        };
-        if let Some((story, path)) = e.source
-            && path.0.len() >= 4
-        {
-            insert_into_nodes(nodes, story, &path, e.at.0, group);
-        } else if let Some(group) = group {
-            nodes.push(StructNode::Leaf(group));
+            push_entry(&mut roots, e.source, group, e.at.0);
         }
     }
     // Where each later part of a table split across pages starts, in reading order: a part's row
@@ -163,7 +213,21 @@ fn part_starts(doc: &Document, nodes: &[StructNode], copy: bool, parts: &mut Par
     }
 }
 
-fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &DocPath, page: usize, group: Option<TagGroup>) {
+fn push_entry(nodes: &mut Vec<StructNode>, source: Option<(StoryRef, DocPath)>, group: Option<TagGroup>, page: usize) {
+    if let Some((story, path)) = source
+        && path.0.len() >= 4
+    {
+        with_cell_children(nodes, story, &path, page, |target| {
+            if let Some(group) = group {
+                target.push(StructNode::Leaf(group));
+            }
+        });
+    } else if let Some(group) = group {
+        nodes.push(StructNode::Leaf(group));
+    }
+}
+
+fn with_cell_children(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &DocPath, page: usize, f: impl FnOnce(&mut Vec<StructNode>)) {
     let mut k = 0usize;
     while k.saturating_add(3) < path.0.len() {
         let Some(prefix) = path.0.get(..=k) else { break };
@@ -197,7 +261,7 @@ fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &Do
                 pos
             }
         };
-        let Some(row) = table.rows.get_mut(row_pos) else { return };
+        let row = &mut table.rows[row_pos];
 
         let cell_pos = match row.cells.binary_search_by_key(&cell_idx, |c| c.index) {
             Ok(pos) => pos,
@@ -206,14 +270,12 @@ fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &Do
                 pos
             }
         };
-        let Some(cell) = row.cells.get_mut(cell_pos) else { return };
+        let cell = &mut row.cells[cell_pos];
 
         nodes = &mut cell.children;
         k = k.saturating_add(3);
     }
-    if let Some(group) = group {
-        nodes.push(StructNode::Leaf(group));
-    }
+    f(nodes);
 }
 
 /// `copy` as for [`part_starts`], which met the tables in this same order.
