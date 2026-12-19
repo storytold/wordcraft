@@ -15511,6 +15511,251 @@ fn tight_text_below_an_object_starts_on_a_line_slot() {
     }
 }
 
+/// #11483: a tall run on the line above a Tight/Through object must not inflate the slot pitch
+/// below the object; text resumes on the paragraph's spacing-derived slot grid.
+#[test]
+fn tight_text_below_a_tall_line_starts_on_normal_pitch_slot() {
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    let text = "Words flow around the shape here. ".repeat(400);
+    for spacing in [LineSpacing::AtLeast(5.0), LineSpacing::Multiple(1.5)] {
+        let uniform = tops_around(Wrap::Square, spacing, &[(100.0, 100.0, 468.0)]);
+        let pitch = uniform[2] - uniform[1];
+
+        // Put a 36pt run on an early line, then place a column-wide Tight rectangle just below it.
+        let mut d = Document::from_text(&text);
+        Arc::make_mut(&mut d.styles).default_chr.font = Some(WRAP_TEST_FONT.into());
+        Arc::make_mut(&mut d.styles).default_para.line_spacing = Some(spacing);
+        d.settings.compat_mode = Some(15);
+        d.format_range(&Pos::body(0, 70), &Pos::body(0, 80), &|c| c.size = Some(36.0)).unwrap();
+
+        let spans_without_rect = line_spans(&lay(&d));
+        let tall = spans_without_rect.iter().find(|l| l.1 - l.0 > pitch * 1.5).expect("expected a tall line");
+        let tall_bottom = tall.1;
+        let y = tall_bottom + 2.0;
+        let h = 100.0 + pitch * 0.4;
+
+        let float = Float { wrap: Wrap::Tight, y, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: 9.0, ..Default::default() };
+        let shape = InlineObject::Shape {
+            kind: ShapeKind::Rectangle,
+            w: 468.0,
+            h,
+            fill: None,
+            stroke: None,
+            stroke_width: 1.0,
+            float,
+            story: None,
+            effects: Default::default(),
+            freeform: None,
+            extra: Default::default(),
+        };
+        d.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
+
+        let below = line_spans(&lay(&d)).into_iter().map(|l| l.0).find(|t| *t >= y + h - 0.01).unwrap();
+        let expected = tall_bottom + ((y + h - tall_bottom) / pitch - 1e-3).ceil() * pitch;
+        assert!(
+            (below - expected).abs() < 0.5,
+            "{spacing:?}: first line below should be on normal-pitch slot {expected} (pitch {pitch}, tall_bottom {tall_bottom}), got {below}",
+        );
+    }
+}
+
+/// #11483: when the paragraph mark is smaller or superscripted relative to the paragraph's text
+/// runs, slot pitch below a Tight object still follows the text's line pitch.
+#[test]
+fn tight_text_below_object_follows_text_pitch_not_mark_pitch() {
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    let text = "Words flow around the shape here. ".repeat(400);
+    let len = text.len();
+    let mut d = Document::from_text(&text);
+    Arc::make_mut(&mut d.styles).default_chr.font = Some(WRAP_TEST_FONT.into());
+    Arc::make_mut(&mut d.styles).default_para.line_spacing = Some(LineSpacing::Multiple(1.2));
+    d.settings.compat_mode = Some(15);
+    d.format_range(&Pos::body(0, 0), &Pos::body(0, len), &|c| c.size = Some(14.0)).unwrap();
+    if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(0).map(Arc::make_mut) {
+        p.mark.size = Some(8.0);
+        p.mark.vert_align = Some(wordcraft_doc::props::VertAlign::Superscript);
+    }
+
+    let y = 50.0;
+    let h = 100.0;
+    let float = Float { wrap: Wrap::Tight, y, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: 9.0, ..Default::default() };
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w: 468.0,
+        h,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float,
+        story: None,
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    d.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
+
+    let spans = line_spans(&lay(&d));
+    let above: Vec<f32> = spans.iter().map(|l| l.0).filter(|t| *t < y).collect();
+    assert!(above.len() >= 2, "{above:?}");
+    let pitch = above[1] - above[0];
+    let last = *above.last().unwrap();
+    let below = spans.into_iter().map(|l| l.0).find(|t| *t >= y + h - 0.01).unwrap();
+    let expected = last + ((y + h - last) / pitch - 1e-3).ceil() * pitch;
+    assert!((below - expected).abs() < 0.5, "expected slot {expected} (pitch {pitch}, last {last}), got {below}");
+}
+
+#[test]
+fn tight_text_below_object_groups_pitch_by_line_extent() {
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+    use wordcraft_doc::{Rgb, TextColor};
+    crate::test_fonts();
+    // Each colored 11pt slice is shorter than the single 24pt slice, but together they share the
+    // same `line_extent()` and dominate the paragraph.
+    let seg = "ab ".repeat(15);
+    let big = "CD ".repeat(20);
+    let tail = "ef ".repeat(300);
+    let text = format!("{seg}{seg}{seg}{tail}{big}");
+    let s1 = seg.len();
+    let s2 = s1 + seg.len();
+    let s3 = s2 + seg.len();
+    let tail_end = s3 + tail.len();
+    let mut d = Document::from_text(&text);
+    Arc::make_mut(&mut d.styles).default_chr.font = Some(WRAP_TEST_FONT.into());
+    Arc::make_mut(&mut d.styles).default_chr.size = Some(11.0);
+    Arc::make_mut(&mut d.styles).default_para.line_spacing = Some(LineSpacing::Multiple(1.2));
+    d.settings.compat_mode = Some(15);
+    d.format_range(&Pos::body(0, 0), &Pos::body(0, s1), &|c| c.color = Some(TextColor::Rgb(Rgb(200, 0, 0)))).unwrap();
+    d.format_range(&Pos::body(0, s1), &Pos::body(0, s2), &|c| c.color = Some(TextColor::Rgb(Rgb(0, 200, 0)))).unwrap();
+    d.format_range(&Pos::body(0, s2), &Pos::body(0, s3), &|c| c.color = Some(TextColor::Rgb(Rgb(0, 0, 200)))).unwrap();
+    // Format the tail into distinct colors too so no single 11pt style index outnumbers `big` on its own.
+    let mut cur = s3;
+    let mut idx = 0u8;
+    while cur < tail_end {
+        let next = (cur + 30).min(tail_end);
+        let color = TextColor::Rgb(Rgb(idx.wrapping_mul(37), idx.wrapping_mul(73), idx.wrapping_mul(19)));
+        d.format_range(&Pos::body(0, cur), &Pos::body(0, next), &|c| c.color = Some(color)).unwrap();
+        cur = next;
+        idx = idx.wrapping_add(1);
+    }
+    d.format_range(&Pos::body(0, tail_end), &Pos::body(0, text.len()), &|c| c.size = Some(24.0)).unwrap();
+
+    let y = 50.0;
+    let h = 100.0;
+    let float = Float { wrap: Wrap::Tight, y, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: 9.0, ..Default::default() };
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w: 468.0,
+        h,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float,
+        story: None,
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    d.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
+
+    let spans = line_spans(&lay(&d));
+    // First line has 11pt text; find two consecutive normal 11pt lines above the object to get normal pitch.
+    let above: Vec<f32> = spans.iter().map(|l| l.0).filter(|t| *t < y).collect();
+    assert!(above.len() >= 2, "{above:?}");
+    let normal_pitch = above[1] - above[0];
+    let last_above = *above.last().unwrap();
+    let below = spans.into_iter().map(|l| l.0).find(|t| *t >= y + h - 0.01).unwrap();
+    let expected = last_above + ((y + h - last_above) / normal_pitch - 1e-3).ceil() * normal_pitch;
+    assert!((below - expected).abs() < 0.5, "expected slot {expected} (pitch {normal_pitch}, last {last_above}), got {below}");
+}
+
+#[test]
+fn tight_text_below_object_ignores_whitespace_pitch() {
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    let spaces = " ".repeat(800);
+    let body = "Word ".repeat(80);
+    let text = format!("{body}{spaces}");
+    let mut d = Document::from_text(&text);
+    Arc::make_mut(&mut d.styles).default_chr.font = Some(WRAP_TEST_FONT.into());
+    Arc::make_mut(&mut d.styles).default_chr.size = Some(11.0);
+    Arc::make_mut(&mut d.styles).default_para.line_spacing = Some(LineSpacing::Multiple(1.2));
+    d.settings.compat_mode = Some(15);
+    d.format_range(&Pos::body(0, body.len()), &Pos::body(0, text.len()), &|c| c.size = Some(24.0)).unwrap();
+
+    let y = 50.0;
+    let h = 100.0;
+    let float = Float { wrap: Wrap::Tight, y, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: 9.0, ..Default::default() };
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w: 468.0,
+        h,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float,
+        story: None,
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    d.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
+
+    let spans = line_spans(&lay(&d));
+    let above: Vec<f32> = spans.iter().map(|l| l.0).filter(|t| *t < y).collect();
+    assert!(above.len() >= 2, "{above:?}");
+    let pitch = above[1] - above[0];
+    let last = *above.last().unwrap();
+    let below = spans.into_iter().map(|l| l.0).find(|t| *t >= y + h - 0.01).unwrap();
+    let expected = last + ((y + h - last) / pitch - 1e-3).ceil() * pitch;
+    assert!((below - expected).abs() < 0.5, "expected slot {expected} (pitch {pitch}, last {last}), got {below}");
+}
+
+#[test]
+fn tight_empty_superscript_mark_keeps_reduced_pitch() {
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+    use wordcraft_doc::props::{LineSpacing, VertAlign};
+    crate::test_fonts();
+    let mut d = Document::from_text("");
+    Arc::make_mut(&mut d.styles).default_chr.font = Some(WRAP_TEST_FONT.into());
+    Arc::make_mut(&mut d.styles).default_chr.size = Some(12.0);
+    Arc::make_mut(&mut d.styles).default_para.line_spacing = Some(LineSpacing::Multiple(1.0));
+    d.settings.compat_mode = Some(15);
+
+    // Measure baseline empty superscript paragraph height (no object).
+    let mut sup_doc = d.clone();
+    if let Some(wordcraft_doc::Block::Para(p)) = sup_doc.body.get_mut(0).map(Arc::make_mut) {
+        p.mark.vert_align = Some(VertAlign::Superscript);
+    }
+    let reduced_h = line_spans(&lay(&sup_doc))[0].1;
+
+    // Now place a Tight object at y = 0.0, h = reduced_h * 2.5; empty paragraph should step by reduced_h.
+    let float = Float { wrap: Wrap::Tight, y: 0.0, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: 9.0, ..Default::default() };
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w: 468.0,
+        h: reduced_h * 2.5,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float,
+        story: None,
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    sup_doc.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
+
+    let top = line_spans(&lay(&sup_doc))[0].0;
+    let expected = 3.0 * reduced_h;
+    assert!((top - expected).abs() < 0.5, "expected slot {expected} (reduced_h {reduced_h}), got {top}");
+}
+
 /// #6354: many Tight objects one under the other (more single steps than the loop's guard) all
 /// are cleared: text never runs over the last of them.
 #[test]

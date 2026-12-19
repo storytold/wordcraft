@@ -58,6 +58,7 @@ struct Breaker<'e> {
     grid: Option<Grid>,
     bidi: bool,
     est_h: f32,
+    pitch_h: f32,
     table_h: f32,
     first_x0: Option<f32>,
     hcache: Vec<(u32, u32, f32)>,
@@ -225,11 +226,36 @@ impl<'e> Breaker<'e> {
         let rp = pl.rp.clone();
         let width = env.width.max(MIN_LINE_WIDTH);
         let settings = &env.doc.settings;
-        let est_h = pl
-            .styles
-            .get(mark_style as usize)
-            .map(|st| (st.ascent + st.descent) * if let LineSpacing::Multiple(m) = rp.line_spacing { m } else { 1.0 })
-            .unwrap_or(14.0)
+        let mult = if let LineSpacing::Multiple(m) = rp.line_spacing { m } else { 1.0 };
+        let est_h = pl.styles.get(mark_style as usize).map(|st| (st.ascent + st.descent) * mult).unwrap_or(14.0).max(1.0);
+        let mut style_counts = vec![0usize; pl.styles.len()];
+        for c in &pl.clusters {
+            if c.kind == ClKind::Text
+                && let Some(n) = style_counts.get_mut(c.style as usize)
+            {
+                *n += 1;
+            }
+        }
+        let mut metric_counts: Vec<((u32, u32), usize)> = Vec::new();
+        for (i, &count) in style_counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            if let Some(st) = pl.styles.get(i) {
+                let (a, d) = st.line_extent();
+                let key = (a.to_bits(), d.to_bits());
+                if let Some(entry) = metric_counts.iter_mut().find(|(k, _)| *k == key) {
+                    entry.1 += count;
+                } else {
+                    metric_counts.push((key, count));
+                }
+            }
+        }
+        let pitch_h = metric_counts
+            .into_iter()
+            .max_by_key(|&(_, count)| count)
+            .map(|((a_bits, d_bits), _)| (f32::from_bits(a_bits) + f32::from_bits(d_bits)) * mult)
+            .unwrap_or(est_h)
             .max(1.0);
         Breaker {
             aksara_gaps: mark_aksara_gaps(pl, text),
@@ -263,6 +289,7 @@ impl<'e> Breaker<'e> {
             grid: Some(env.grid).filter(|g| g.line.is_some() && rp.snap_to_grid),
             bidi: rp.bidi || !pl.bidi_levels.is_empty(),
             est_h,
+            pitch_h,
             // Exact spacing fixes the table-contact boundary even when the mark has other metrics.
             // Keep the existing estimate for shapes and for non-exact spacing.
             table_h: if let LineSpacing::Exactly(h) = rp.line_spacing { h } else { est_h },
@@ -471,19 +498,16 @@ impl<'e> Breaker<'e> {
         };
     }
 
-    /// The pitch of the line slots below an object: the last line laid out here, else the first
-    /// line's height from the spacing (at-least spacing keeps its minimum, the document grid
+    /// The pitch of the line slots below an object, derived from the paragraph's spacing and
+    /// dominant text style's line height (at-least spacing keeps its minimum, the document grid
     /// rounds up to its pitch).
     fn line_pitch(&self) -> f32 {
-        if let Some(l) = self.lines.last().filter(|l| l.height > 0.0) {
-            return l.height;
-        }
         match (self.rp.line_spacing, self.grid.as_ref()) {
             (LineSpacing::Exactly(v), _) => v,
-            (LineSpacing::AtLeast(v), Some(g)) => g.snap_height(self.est_h).max(v),
-            (LineSpacing::AtLeast(v), None) => self.est_h.max(v),
-            (LineSpacing::Multiple(m), Some(g)) => g.snap_height(self.est_h / m.max(f32::EPSILON)) * m,
-            (LineSpacing::Multiple(..), None) => self.est_h,
+            (LineSpacing::AtLeast(v), Some(g)) => g.snap_height(self.pitch_h).max(v),
+            (LineSpacing::AtLeast(v), None) => self.pitch_h.max(v),
+            (LineSpacing::Multiple(m), Some(g)) => g.snap_height(self.pitch_h / m.max(f32::EPSILON)) * m,
+            (LineSpacing::Multiple(..), None) => self.pitch_h,
         }
     }
 
