@@ -117,6 +117,86 @@ fn a_setting_changed_by_command_survives_a_restart() {
     assert!(a.ui.alignment_guides, "a rejected value keeps the setting");
 }
 
+/// #10979: the native window returns to View › Full Screen after a restart. The
+/// startup document and Start screen preserve the setting, and a user can leave
+/// Full Screen even before opening a document.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn full_screen_survives_a_restart_and_can_be_left_on_the_start_screen() {
+    use egui::ViewportCommand::Fullscreen;
+
+    let dir = store_dir("full-screen");
+    let mut first = app().with_settings(open(&dir));
+    assert!(!first.session.view.full_screen);
+    first.run("view.fullScreen", json!({"value": true})).unwrap();
+    assert!(matches!(first.flush_prefs(), Some(Ok(()))));
+    let path = dir.join("startup.docx");
+    first.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    assert!(first.close_requested());
+    drop(first);
+
+    let mut from_file = app().with_settings(open(&dir));
+    from_file.replace_startup_document(wordcraft_doc::Document::new());
+    from_file.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(from_file.session.path.as_deref(), Some(path.as_path()));
+    assert!(from_file.session.view.full_screen, "opening a document from a launch keeps the mode");
+    drop(from_file);
+
+    let mut reopened = app().with_settings(open(&dir));
+    reopened.replace_startup_document(wordcraft_doc::Document::new());
+    assert!(reopened.session.view.full_screen);
+    assert!(reopened.start_screen());
+    assert!(!reopened.has_document());
+    // Collect the startup pass too: the harness's build-time settling would consume its
+    // viewport command before the test could inspect it.
+    let ctx = crate::test_harness::context();
+    let requests = |app: &mut WordApp, mut key: Option<egui::Event>| {
+        let mut out = Vec::new();
+        for _ in 0..6 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+                events: key.take().into_iter().collect(),
+                ..Default::default()
+            };
+            craft::ui::shell::embed::before_input(&ctx, |out| app.frame_input(out));
+            let output = ctx.run_ui(input, |ui| {
+                crate::test_harness::logic(ui.ctx(), app);
+                app.ui(ui);
+            });
+            out.extend(output.viewport_output.values().flat_map(|v| v.commands.iter()).filter(|c| matches!(c, Fullscreen(_))).cloned());
+            output.drop_without_applying_deltas();
+        }
+        out
+    };
+    assert_eq!(requests(&mut reopened, None), vec![Fullscreen(true)], "the restored mode reaches the native window once");
+    assert!(reopened.session.view.full_screen);
+    let f11 =
+        egui::Event::Key { key: egui::Key::F11, physical_key: Some(egui::Key::F11), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    assert_eq!(requests(&mut reopened, Some(f11)), vec![Fullscreen(false)], "Full Screen can be left from the Start screen");
+    assert!(matches!(reopened.flush_prefs(), Some(Ok(()))));
+    drop(reopened);
+
+    let next = app().with_settings(open(&dir));
+    assert!(!next.session.view.full_screen);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn screen_mode_defaults_to_normal_and_only_ordinary_full_screen_is_saved() {
+    let legacy: Prefs = serde_json::from_str("{}").unwrap();
+    let mut a = app();
+    a.apply_prefs(legacy);
+    assert!(!a.session.view.full_screen);
+    for mode in ["view.focus", "view.fullScreenView"] {
+        a.run(mode, json!({"value": true})).unwrap();
+        let mut reopened = app();
+        reopened.apply_prefs(a.prefs());
+        assert_eq!(reopened.screen_mode(), craft::ui::shell::ScreenMode::Standard);
+        a.run(mode, json!({"value": false})).unwrap();
+    }
+}
+
 /// #4368: a saved empty user name stays empty; one of only spaces keeps the default.
 #[test]
 fn a_blank_user_name_survives_a_restart() {

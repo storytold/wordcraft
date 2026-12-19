@@ -16,6 +16,8 @@ Recovery discovery no longer interrupts an explicitly created or opened document
 
 > **Opening local files** · 2026-12-17 · In the browser, use File › Open › Browse to reopen a local document. The desktop app still offers Recent (#7338).
 
+> **Full Screen update** · 2026-12-19 · Native View › Full Screen is restored across launches and F11 can leave it on the Start screen (#10979).
+
 > **Window placement update** · 2026-12-11 · New windows keep the previous window’s client size and include its frame when checking whether the next step fits on the monitor (#8943).
 
 > **Export folder update:** 2026-12-11 · Both File › Export choosers start PDF and other exports in the saved document’s folder (#7855).
@@ -162,6 +164,8 @@ Right-click and Shift+F10 keep the compact suggestions menu. The pane is shared 
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
 ## Revision history
+
+> 2026-12-19 · Restored native Full Screen on startup from per-user settings and supported exiting it on the Start screen (#10979).
 
 > 2026-12-11 · New document windows wrap on each axis independently, using the previous window’s outer dimensions (#8943).
 
