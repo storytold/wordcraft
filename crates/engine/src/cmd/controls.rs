@@ -298,33 +298,36 @@ fn replacement_props(s: &Session, r: &ControlRange) -> CharProps {
 // ---------------------------------------------------------------------------------------------
 // Rules for typing and deleting
 
+/// Where text typed at the collapsed caret `p` goes: a caret at the end of a paragraph steps
+/// back into a block control it follows, and one at the very edge of a control that takes no
+/// typing sits beside it instead.
+pub(crate) fn typing_caret(s: &Session, p: &Pos) -> Pos {
+    let mut f = super::protect::typing_pos(s, &s.doc.typing_pos(p));
+    let w = OBJ.len_utf8();
+    for _ in 0..16 {
+        let Some(r) = s.doc.control_at(&f) else { break };
+        if r.control.lock.can_edit() && r.control.kind.takes_typing() {
+            break;
+        }
+        if f == r.end {
+            f = Pos { off: r.end.off + w, ..r.end.clone() };
+        } else if f == r.content_start() {
+            f = r.start.clone();
+        } else {
+            break;
+        }
+    }
+    f
+}
+
 /// Before text goes in at the selection: refuse what a locked or list-only control doesn't
 /// take; a control showing its placeholder gets the placeholder selected (so it is replaced)
 /// and stops showing it. Returns the formatting the text should get, when it changes.
 pub fn prepare_edit(s: &mut Session) -> Result<Option<CharProps>, CmdError> {
     if s.sel.is_collapsed() {
-        let at = super::protect::typing_pos(s, &s.doc.typing_pos(&s.sel.focus));
+        let at = typing_caret(s, &s.sel.focus);
         if at != s.sel.focus {
             s.sel = Selection::caret(at);
-        }
-    }
-    // A caret at the very edge of a control that takes no typing types beside it instead.
-    for _ in 0..16 {
-        if !s.sel.is_collapsed() {
-            break;
-        }
-        let f = s.sel.focus.clone();
-        let Some(r) = s.doc.control_at(&f) else { break };
-        if r.control.lock.can_edit() && r.control.kind.takes_typing() {
-            break;
-        }
-        let w = OBJ.len_utf8();
-        if f == r.end {
-            s.sel = Selection::caret(Pos { off: r.end.off + w, ..r.end.clone() });
-        } else if f == r.content_start() {
-            s.sel = Selection::caret(r.start.clone());
-        } else {
-            break;
         }
     }
     let (a, b) = s.sel.ordered();
