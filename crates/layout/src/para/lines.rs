@@ -610,7 +610,11 @@ impl<'e> Breaker<'e> {
             let holds_text = object.is_some_and(|o| pl.text_objects.contains(&o));
             // A picture sits on the baseline of its run (raised or lowered by its position):
             // the line keeps that font's ascent and descent, and grows to fit it.
-            let (a, d, single_h) = if check_box {
+            let (a, d, single_h) = if c.warichu {
+                // 割注: its two half-size sub-lines sit in a normal line, which keeps the
+                // run's full-size height (Word does not grow the line for them).
+                (c.obj_h, c.obj_d, c.obj_h + c.obj_d)
+            } else if check_box {
                 // Word sizes a line by a legacy check box as by text of the box's size (measured
                 // with Arial at 10 and 20 pt: a 20 pt box's line is 23 pt, times the spacing).
                 // The box is drawn on the unshifted baseline, so the line still holds all of it.

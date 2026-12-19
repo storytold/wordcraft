@@ -153,6 +153,7 @@ fn clusters(pattern: &str) -> Vec<para::Cluster> {
                 obj_d: 0.0,
                 run_h: 0.0,
                 dot: false,
+                warichu: false,
                 kern: 0.0,
                 font_notice: 0,
             }
