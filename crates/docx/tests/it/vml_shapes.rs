@@ -119,6 +119,22 @@ fn nested_vml_groups_are_flattened_into_the_outer_one() {
 }
 
 #[test]
+fn a_hidden_linked_nested_vml_group_hides_only_its_members() {
+    let d = read_body(&pict(concat!(
+        r#"<v:group style="width:100pt;height:100pt" coordsize="1000,1000">"#,
+        r#"<v:rect style="left:100;top:100;width:50;height:50"/>"#,
+        r#"<v:group href="https://example.com/" style="visibility:hidden;left:400;top:400;width:500;height:500" coordsize="1000,1000">"#,
+        r#"<v:oval style="left:200;top:600;width:100;height:100"/>"#,
+        r#"</v:group></v:group>"#,
+    )));
+    let InlineObject::Group { children, .. } = &objects(&d)[0] else { panic!() };
+    assert_eq!(children.len(), 2);
+    assert!(!children[0].obj.frame().unwrap().2.hidden);
+    assert_eq!((children[1].x, children[1].y), (500.0, 700.0));
+    assert!(children[1].obj.frame().unwrap().2.hidden);
+}
+
+#[test]
 fn a_vml_group_with_no_member_we_can_show_is_left_out() {
     // Only a shape definition, and a shape we draw nothing for (no stroke, no fill).
     let d = read_body(&pict(concat!(
