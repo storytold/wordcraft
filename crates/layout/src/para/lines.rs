@@ -226,29 +226,35 @@ impl<'e> Breaker<'e> {
         let rp = pl.rp.clone();
         let width = env.width.max(MIN_LINE_WIDTH);
         let settings = &env.doc.settings;
-        let est_h = pl
-            .styles
-            .get(mark_style as usize)
-            .map(|st| (st.ascent + st.descent) * if let LineSpacing::Multiple(m) = rp.line_spacing { m } else { 1.0 })
-            .unwrap_or(14.0)
-            .max(1.0);
+        let mult = if let LineSpacing::Multiple(m) = rp.line_spacing { m } else { 1.0 };
+        let est_h = pl.styles.get(mark_style as usize).map(|st| (st.ascent + st.descent) * mult).unwrap_or(14.0).max(1.0);
         let mut style_counts = vec![0usize; pl.styles.len()];
         for c in &pl.clusters {
-            if !matches!(c.kind, ClKind::Object(_) | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak | ClKind::Marker)
+            if c.kind == ClKind::Text
                 && let Some(n) = style_counts.get_mut(c.style as usize)
             {
                 *n += 1;
             }
         }
-        let pitch_style =
-            style_counts.iter().enumerate().filter(|(_, n)| **n > 0).max_by_key(|(_, n)| *n).map(|(i, _)| i).unwrap_or(mark_style as usize);
-        let pitch_h = pl
-            .styles
-            .get(pitch_style)
-            .map(|st| {
+        let mut metric_counts: Vec<((u32, u32), usize)> = Vec::new();
+        for (i, &count) in style_counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            if let Some(st) = pl.styles.get(i) {
                 let (a, d) = st.line_extent();
-                (a + d) * if let LineSpacing::Multiple(m) = rp.line_spacing { m } else { 1.0 }
-            })
+                let key = (a.to_bits(), d.to_bits());
+                if let Some(entry) = metric_counts.iter_mut().find(|(k, _)| *k == key) {
+                    entry.1 += count;
+                } else {
+                    metric_counts.push((key, count));
+                }
+            }
+        }
+        let pitch_h = metric_counts
+            .into_iter()
+            .max_by_key(|&(_, count)| count)
+            .map(|((a_bits, d_bits), _)| (f32::from_bits(a_bits) + f32::from_bits(d_bits)) * mult)
             .unwrap_or(est_h)
             .max(1.0);
         Breaker {
