@@ -123,15 +123,16 @@ fn properties(ui: &mut Ui, app: &mut WordApp, _info: &serde_json::Value) {
     // PLAN: the `info_editing` field of `WordApp`/`WindowUi` (lib.rs, window_ui.rs, app.rs; app-hub) is unused now and goes.
     // Each field shows its name beside it, the names in one column so the fields line up (production's two-column table).
     let _ = FieldGroup::new(label("Properties")).show(ui, |ui, _| {
-        for (name, value) in [
-            ("Title", &mut props.title),
-            ("Subject", &mut props.subject),
-            ("Author", &mut props.creator),
-            ("Keywords", &mut props.keywords),
-            ("Category", &mut props.category),
+        for (name, value, lines) in [
+            ("Title", &mut props.title, 1),
+            ("Subject", &mut props.subject, 1),
+            ("Author", &mut props.creator, 1),
+            ("Keywords", &mut props.keywords, 1),
+            ("Category", &mut props.category, 1),
+            ("Comments", &mut props.description, 3),
         ] {
             let _ = Field::new(label(name)).show(ui, |ui, _| {
-                let out = TextField::new(label(name), Bind::bound(&mut *value)).id_salt(("info-prop", name)).show(ui);
+                let out = TextField::new(label(name), Bind::bound(&mut *value)).lines(lines).id_salt(("info-prop", name)).show(ui);
                 if out.value().is_some() {
                     edited = true;
                     join = !out.events.began() && out.events.ended().is_none();
@@ -145,7 +146,10 @@ fn properties(ui: &mut Ui, app: &mut WordApp, _info: &serde_json::Value) {
         }
         let _ = app.run(
             "file.properties",
-            json!({"title": props.title, "subject": props.subject, "author": props.creator, "keywords": props.keywords, "category": props.category}),
+            json!({
+                "title": props.title, "subject": props.subject, "author": props.creator,
+                "keywords": props.keywords, "category": props.category, "comments": props.description,
+            }),
         );
     }
     // Advanced Properties › Custom (#2982): view and edit the document's custom properties.
