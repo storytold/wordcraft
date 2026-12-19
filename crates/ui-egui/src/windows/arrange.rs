@@ -211,6 +211,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::test_harness::AppFrames as _;
     use crate::{Services, WordApp};
     use craft_ui_test_kit::windows::Windows as Kit;
 
@@ -308,5 +309,44 @@ mod tests {
         poll(&mut app, &ctx);
         assert_eq!(app.canvas.sync_in, 0.0);
         assert_eq!((app.session.windows.side_by_side, app.session.windows.sync_scroll), (None, false));
+    }
+
+    #[test]
+    fn command_scroll_precedes_sync_and_incoming_only_clamp_does_not_echo() {
+        let mut app =
+            WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(&"A page of text.\n".repeat(180))), Services::default());
+        app.new_window();
+        app.windows.native = false;
+        let keys: Vec<u64> = app.windows.list.ids().map(WindowId::get).collect();
+        assert_eq!(keys.len(), 2);
+        let shown = app.windows.shown();
+        let partner = *keys.iter().find(|key| **key != shown).unwrap();
+        app.windows.arranged.pair = Some((shown, partner));
+        app.windows.arranged.sync = true;
+
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1100.0, 760.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                // The non-native `WordApp::ui` branch draws `window_ui` directly, so it does not
+                // cross the `draw_entry` seam that forwards scroll to a paired window. Exercise
+                // that same window entry point here so this regression observes the real handoff.
+                app.draw_entry(ui, shown);
+            },
+            app,
+        );
+        for _ in 0..6 {
+            h.app_frame();
+        }
+        h.state_mut().canvas.sync_in = 1.0e6;
+        h.state_mut().canvas.pending_scroll = 1;
+        h.app_frame();
+        assert_eq!(h.state().canvas.sync_in, 1.0e6, "incoming movement waits while the local command runs");
+        let forwarded = *h.state().windows.arranged.waiting.get(&partner).expect("the command's applied movement reaches its partner");
+        assert!(forwarded > 0.0);
+
+        h.app_frame();
+        assert_eq!(h.state().canvas.sync_in, 0.0, "the incoming movement is consumed on the following pass");
+        assert_eq!(h.state().windows.arranged.waiting.get(&partner), Some(&forwarded), "an incoming-only clamp does not echo back");
     }
 }
