@@ -117,6 +117,10 @@ fn readouts(app: &mut WordApp, ui: &mut Ui) -> (egui::Rect, f32) {
         Text::new(tl!("Track Changes: On").to_string()).show(ui);
     }
     missing_fonts(app, ui);
+    // The document carries a VBA project; macros never run.
+    if wordcraft_engine::io::has_macros(&app.session.doc) {
+        item(ui, tl!("Macros").to_string(), Some(tl!("This document carries a VBA project; macros never run in WordCraft").to_string()));
+    }
     if app.session.prefs.overtype && item(ui, tl!("Overtype").to_string(), Some(tl!("Click to switch back to inserting").to_string())).clicked() {
         let _ = app.run("text.overtype", json!({"value": false}));
     }

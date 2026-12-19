@@ -2,7 +2,9 @@
 //! macro-enabled document keeps its VBA project (as opaque bytes) when it is saved again.
 
 use std::collections::BTreeMap;
+use std::io::{Cursor, Write};
 
+use serde_json::json;
 use wordcraft_doc::Document;
 use wordcraft_engine::io::{open_bytes, save_bytes};
 
@@ -46,6 +48,48 @@ fn fake_vba() -> Vec<u8> {
     let mut v = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
     v.extend((0..4000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8));
     v
+}
+
+/// A minimal real MS-OVBA project: one procedural module whose stream carries a four-byte
+/// performance cache and raw source. The `dir` stream uses all-literal compressed chunks.
+fn readable_vba() -> (Vec<u8>, &'static str) {
+    fn record(out: &mut Vec<u8>, id: u16, payload: &[u8]) {
+        out.extend(id.to_le_bytes());
+        out.extend((payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+    }
+    fn compress_literals(bytes: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x01];
+        for literals in bytes.chunks(3600) {
+            let data_len = literals.len().div_ceil(8) + literals.len();
+            out.extend((0xB000u16 | (data_len - 1) as u16).to_le_bytes());
+            for group in literals.chunks(8) {
+                out.push(0x00);
+                out.extend_from_slice(group);
+            }
+        }
+        out
+    }
+
+    let source = "Sub Hello()\n    MsgBox \"Hi\"\nEnd Sub\n";
+    let mut dir = Vec::new();
+    record(&mut dir, 0x0001, &1u32.to_le_bytes()); // PROJECTSYSKIND: Windows
+    record(&mut dir, 0x0003, &0x04E4u16.to_le_bytes()); // PROJECTCODEPAGE: cp1252
+    record(&mut dir, 0x000F, &1u16.to_le_bytes()); // PROJECTMODULES: one module
+    record(&mut dir, 0x0019, b"Module1"); // MODULENAME
+    record(&mut dir, 0x001A, b"Module1"); // MODULESTREAMNAME
+    record(&mut dir, 0x0031, &4u32.to_le_bytes()); // MODULEOFFSET
+    record(&mut dir, 0x0021, &0u32.to_le_bytes()); // MODULETYPE: procedural
+    record(&mut dir, 0x002B, &0u32.to_le_bytes()); // MODULEEND
+    let mut module = vec![0xDE, 0xAD, 0xBE, 0xEF];
+    module.extend_from_slice(source.as_bytes());
+
+    let mut comp = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    comp.create_storage("/VBA").unwrap();
+    comp.create_stream("/VBA/dir").unwrap().write_all(&compress_literals(&dir)).unwrap();
+    comp.create_stream("/VBA/Module1").unwrap().write_all(&module).unwrap();
+    comp.flush().unwrap();
+    (comp.into_inner().into_inner(), source)
 }
 
 /// A `.docm` the way Word lays one out: macro-enabled main part, `word/vbaProject.bin` related
@@ -469,4 +513,48 @@ fn vba_part_names_with_a_colon_stay_relative_references() {
         assert_package_consistent(&out);
         pkg = zip(&out);
     }
+}
+
+/// The macros audit (`document.macros`) reads what `word/vbaProject.bin` carries, read-only
+/// (#5444), and `file.info` flags a macro document. Nothing runs.
+#[test]
+fn the_macros_audit_reports_the_project_without_running_it() {
+    let mut doc = Document::from_text("Macro host\nSecond paragraph");
+    doc.passthrough.insert("word/vbaProject.bin".into(), std::sync::Arc::new(fake_vba()));
+    let mut s = wordcraft_engine::Session::new(doc);
+    assert_eq!(s.run("file.info", &json!({})).unwrap()["hasMacros"], true);
+    // fake_vba is not a readable project: the audit says an error, never a panic.
+    assert!(s.run("document.macros", &json!({})).is_err());
+    // A document without a project: no macros, and the audit reads nothing.
+    let mut plain = wordcraft_engine::Session::new(Document::from_text("Plain"));
+    assert_eq!(plain.run("file.info", &json!({})).unwrap()["hasMacros"], false);
+    let report = plain.run("document.macros", &json!({})).unwrap();
+    assert_eq!(report["hasMacros"], false);
+    assert_eq!(report["modules"], json!([]));
+}
+
+/// A valid project: the audit reads its module metadata without putting source text in the
+/// default reply; `source: true` asks for the module's text explicitly.
+#[test]
+fn the_macros_audit_reads_a_valid_project_and_source_only_on_request() {
+    let (vba, source) = readable_vba();
+    let mut doc = Document::from_text("Macro host");
+    doc.passthrough.insert(wordcraft_docx::VBA_PROJECT_PART.into(), std::sync::Arc::new(vba));
+    let mut s = wordcraft_engine::Session::new(doc);
+
+    let report = s.run("document.macros", &json!({})).unwrap();
+    assert_eq!(report["hasMacros"], true);
+    assert_eq!(report["codePage"], 0x04E4);
+    assert_eq!(report["truncated"], false);
+    let module = &report["modules"][0];
+    assert_eq!(module["name"], "Module1");
+    assert_eq!(module["streamName"], "Module1");
+    assert_eq!(module["procedural"], true);
+    assert_eq!(module["textOffset"], 4);
+    assert_eq!(module["sourceLen"], source.chars().count());
+    assert_eq!(module["truncated"], false);
+    assert!(module.get("text").is_none(), "the default report must not carry source text: {report}");
+
+    let report = s.run("document.macros", &json!({"source": true})).unwrap();
+    assert_eq!(report["modules"][0]["text"], source);
 }
