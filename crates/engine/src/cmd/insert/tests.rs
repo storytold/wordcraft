@@ -335,6 +335,68 @@ fn edit_header_from_the_body_links_to_previous_sections() {
 }
 
 #[test]
+fn inserting_header_or_footer_sets_page_hint_to_the_body_page() {
+    let mut s = two_pages();
+    s.run("select.text", &json!({"text": "Two"})).unwrap();
+    assert_eq!(s.layout().page_of(&s.sel.focus), Some(1));
+    s.run("insert.header", &json!({"text": "Head"})).unwrap();
+    assert_eq!(s.page_hint, 1, "page_hint updated to page 2 when inserting header");
+}
+
+/// Calling `insert.editHeader`/`insert.editFooter` without a `page` while already editing a header
+/// or footer opens the part shown on the page being edited: First-page and Even-page slots as well
+/// as parts inherited from an earlier section via Link to Previous.
+#[test]
+fn edit_hf_without_page_opens_the_pages_first_even_or_linked_slot() {
+    // 1. Different First Page: Go to Footer from page 1's header opens the first-page footer.
+    let mut s = two_pages();
+    s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+    let first_h = s.run("insert.editHeader", &json!({"page": 0})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("text.insert", &json!({"text": "First H"})).unwrap();
+    let def_f = s.run("insert.editFooter", &json!({"page": 1})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("text.insert", &json!({"text": "Default F"})).unwrap();
+    // With no first-page footer yet, Go to Footer on page 1 makes one rather than opening default.
+    assert_eq!(s.run("insert.editHeader", &json!({"page": 0})).unwrap()["story"].as_u64(), Some(first_h as u64));
+    let first_f = s.run("insert.editFooter", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("text.insert", &json!({"text": "First F"})).unwrap();
+    assert_ne!(first_f, def_f);
+    assert_eq!(s.doc.sections()[0].1.footers.first, Some(first_f));
+    assert_eq!(s.run("insert.editHeader", &json!({"page": 0})).unwrap()["story"].as_u64(), Some(first_h as u64));
+    assert_eq!(s.run("insert.editFooter", &json!({})).unwrap()["story"].as_u64(), Some(first_f as u64));
+
+    // 2. Different Odd & Even Pages: Go to Footer from an even page's header opens the even footer.
+    let mut s = two_pages();
+    s.run("layout.differentOddEven", &json!({"value": true})).unwrap();
+    let even_f = s.run("insert.editFooter", &json!({"page": 1})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("text.insert", &json!({"text": "Even F"})).unwrap();
+    let def_f = s.run("insert.editFooter", &json!({"page": 0})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("text.insert", &json!({"text": "Odd F"})).unwrap();
+    let even_h = s.run("insert.editHeader", &json!({"page": 1})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("text.insert", &json!({"text": "Even H"})).unwrap();
+    assert_ne!(even_f, def_f);
+    assert_eq!(s.run("insert.editHeader", &json!({"page": 1})).unwrap()["story"].as_u64(), Some(even_h as u64));
+    assert_eq!(s.run("insert.editFooter", &json!({})).unwrap()["story"].as_u64(), Some(even_f as u64));
+
+    // 3. Linked later section: Go to Footer from a linked header on section 2 opens section 1's footer.
+    let mut s = two_pages();
+    s.run("insert.header", &json!({"text": "Shared H"})).unwrap();
+    s.run("insert.footer", &json!({"text": "Shared F"})).unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    let shared_f = s.doc.sections()[0].1.footers.default.expect("shared footer");
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "Sec 2"})).unwrap();
+    let last = s.layout().pages.len() - 1;
+    assert_eq!(s.layout().pages[last].section, 1);
+    let sec2_end = s.doc.sections()[1].0;
+    s.doc.section_mut(sec2_end).headers = Default::default();
+    s.doc.section_mut(sec2_end).footers = Default::default();
+    s.run("insert.editHeader", &json!({"page": last})).unwrap();
+    assert_eq!(s.run("insert.editFooter", &json!({})).unwrap()["story"].as_u64(), Some(shared_f as u64));
+    assert_eq!(s.doc.sections()[1].1.footers.default, None, "section 2 stays linked");
+}
+
+#[test]
 fn base64_round_trip() {
     let data = b"hello world!?";
     assert_eq!(base64_decode(&base64_encode(data)).unwrap(), data);
