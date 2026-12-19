@@ -325,21 +325,19 @@ fn insert_spike(s: &mut Session, _: &Value) -> CmdResult {
 /// else another program's HTML or RTF (#687). The system clipboard's text has none, so it pastes
 /// as Keep Text Only does.
 fn paste(s: &mut Session, v: &Value) -> CmdResult {
-    let pasted = super::paste::paste_content(s, v)?;
-    insert_pasted(s, pasted)
+    let (pasted, external) = super::paste::paste_content_with_source(s, v)?;
+    insert_pasted(s, pasted, external)
 }
 
-fn insert_pasted(s: &mut Session, pasted: super::paste::Pasted) -> CmdResult {
+fn insert_pasted(s: &mut Session, pasted: super::paste::Pasted, external: bool) -> CmdResult {
     if let super::paste::Pasted::Fragment(frag) = &pasted
-        && super::paste_cells::paste_over_selection(s, frag)?
+        && super::paste_cells::paste_over_selection(s, frag, external)?
     {
         return sel_result(s);
     }
     super::column::delete_cell_segments(s)?;
     match pasted {
-        super::paste::Pasted::Fragment(frag) => {
-            super::paste::insert_spaced(s, frag)?;
-        }
+        super::paste::Pasted::Fragment(frag) => super::paste::insert_with(s, frag, true, external)?,
         super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
     }
     sel_result(s)
@@ -348,10 +346,9 @@ fn insert_pasted(s: &mut Session, pasted: super::paste::Pasted) -> CmdResult {
 /// Paste as Nested Table: like Paste, but a copied table goes inside the cell the caret is in
 /// instead of laying its rows or cells over the table (#6739).
 fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
-    match super::paste::paste_content(s, v)? {
-        super::paste::Pasted::Fragment(frag) => {
-            super::paste::insert_as_is_spaced(s, frag)?;
-        }
+    let (pasted, external) = super::paste::paste_content_with_source(s, v)?;
+    match pasted {
+        super::paste::Pasted::Fragment(frag) => super::paste::insert_fragment(s, frag, true, external)?,
         super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
     }
     sel_result(s)
@@ -481,7 +478,7 @@ fn clip_index(s: &Session, v: &Value) -> Result<usize, CmdError> {
 fn paste_clip(s: &mut Session, mut f: Fragment) -> CmdResult {
     s.remap_pasted_radio_forms(&mut f)?;
     s.forget_carried();
-    insert_pasted(s, super::paste::Pasted::Fragment(f))
+    insert_pasted(s, super::paste::Pasted::Fragment(f), false)
 }
 
 fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
