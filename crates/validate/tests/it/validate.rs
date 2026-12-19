@@ -2984,6 +2984,73 @@ fn fld_end_in_every_alternative_after_an_undecided_choice_is_unbalanced() {
     assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
 }
 
+/// A `Fallback` whose namespace is not resolved may be another element, so after an undecided Choice it does not
+/// show that some branch is used: the end in each branch may be in no outcome, and is not reported as extra. The
+/// same document with a resolved mc:Fallback still reports it (#11454).
+#[test]
+fn fld_end_in_every_alternative_with_an_unresolved_fallback_is_not_unbalanced() {
+    let declaration = r#"<!DOCTYPE w:document [<!ENTITY foreign "urn:vendor">]>"#;
+    let body = |fallback: &str| {
+        format!(
+            concat!(
+                "<w:p><w:r><mc:AlternateContent>",
+                "<mc:Choice Requires=\"q\" xmlns:q=\"urn:vendor\"><w:fldChar w:fldCharType=\"end\"/></mc:Choice>",
+                "{fallback}",
+                "</mc:AlternateContent></w:r></w:p>",
+            ),
+            fallback = fallback
+        )
+    };
+    let mut d = Doc::minimal();
+    let unresolved = body(r#"<q:Fallback xmlns:q="&foreign;"><w:fldChar w:fldCharType="end"/></q:Fallback>"#);
+    d.set("word/document.xml", with_doctype(document_xml(&unresolved), declaration));
+    let report = validate(&d);
+    assert!(!has(&report, "FLD-UNBALANCED"), "{report:?}");
+    let resolved = body(r#"<mc:Fallback><w:fldChar w:fldCharType="end"/></mc:Fallback>"#);
+    d.set("word/document.xml", with_doctype(document_xml(&resolved), declaration));
+    let report = validate(&d);
+    assert!(has(&report, "FLD-UNBALANCED"), "{report:?}");
+}
+
+/// A nested block leaves 0 or 1 begins open, so an end after it in the same branch may close nothing there: with
+/// the inner block empty in one outcome, the outer Choice closes the visible begin and then has an extra end, so
+/// the visible end after the block cannot be paired for certain and the part cannot pass (#11454).
+#[test]
+fn fld_end_after_a_nested_block_with_an_uncertain_begin_is_undecided() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>",
+        "<w:r><mc:AlternateContent><mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"end\"/>",
+        "<mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:t/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"begin\"/></mc:Fallback>",
+        "</mc:AlternateContent>",
+        "<w:fldChar w:fldCharType=\"end\"/><w:fldChar w:fldCharType=\"begin\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"end\"/><w:fldChar w:fldCharType=\"begin\"/></mc:Fallback>",
+        "</mc:AlternateContent></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(!has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+}
+
+/// A begin in each branch with no end anywhere is left open whichever branch is chosen, so the part cannot pass;
+/// with skipped content present that pairing is reported as not checked (#11454).
+#[test]
+fn fld_begin_left_open_in_every_alternative_with_nothing_after_is_pending() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"begin\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"begin\"/></mc:Fallback>",
+        "</mc:AlternateContent></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(!has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+}
+
 /// A noncanonical field character type in skipped branches makes field balance unreliable, as it does in visible
 /// content (#8850), so an extra end there is not reported (#11454).
 #[test]

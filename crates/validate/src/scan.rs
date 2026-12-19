@@ -1936,6 +1936,7 @@ fn enter_alt(
             is_mc,
             choice_seen: false,
             fallback_seen: false,
+            fld_fallback_seen: false,
             selected_seen: false,
             selection_unresolved: !is_mc,
             in_selected_branch: false,
@@ -1992,14 +1993,14 @@ fn exit_alt(state: &mut State, part: &str, out: &mut PartScan, acc: &mut Acc) {
     // A block with no `mc:Fallback` may render nothing (no `Choice` supported), so it may leave out every end its
     // branches hold, and the count it started from is still possible: its branches' ends cannot lower it.
     let extra = match closed.fld_extra_range {
-        Some(range) if closed.fallback_seen => range,
+        Some(range) if closed.fld_fallback_seen => range,
         Some((_, most)) => (0, most),
         None => (0, 0),
     };
     // Each branch's ends that found nothing open come before the begins it leaves open, so they are counted first.
     hand_out_fld_extra_ends(state, extra);
     let (fewest, most) = match (closed.fld_min_open, closed.fld_max_open) {
-        (Some(min), Some(max)) if closed.fallback_seen => (min, max),
+        (Some(min), Some(max)) if closed.fld_fallback_seen => (min, max),
         (Some(min), Some(max)) => (min.min(closed.fld_in), max.max(closed.fld_in)),
         _ => (closed.fld_in, closed.fld_in),
     };
@@ -3378,6 +3379,10 @@ struct AltCtx {
     /// Whether this block has already seen any direct `Fallback` child (`mc:Fallback` or
     /// unresolved).
     fallback_seen: bool,
+    /// Whether this block has seen a direct `mc:Fallback` of resolved namespace in a block that is itself
+    /// `mc:AlternateContent`: only that establishes that some branch is used, for field accounting. A `Fallback`
+    /// of unresolved namespace may be another element, so it does not.
+    fld_fallback_seen: bool,
     /// Whether this `mc:AlternateContent` block has already seen its established selected branch
     /// (the first `Supported` `mc:Choice` while no uncertainty is pending and no leading
     /// `Fallback` preceded it).
@@ -3544,6 +3549,7 @@ fn assign_alt_branch(
     if id.local == "Choice" {
         ctx.choice_seen = true;
     }
+    ctx.fld_fallback_seen |= ctx.is_mc && id.ns == Some(NS_MC.as_bytes()) && id.local == "Fallback";
     if ctx.selection_unresolved {
         // Which branch is used is unknown, but a `Fallback` still means some branch is.
         if ctx.is_mc && id.local == "Fallback" {
@@ -4041,6 +4047,10 @@ fn note_skipped_fld_char(state: &mut State, id: &ElemId, attrs: &[Attribute], re
     match (kind.as_deref(), in_branch) {
         (Some("separate"), _) | (Some("end"), false) => {}
         (Some("end"), true) if ctx.fld_open > 0 => {
+            // An inexact count may really be 0 here, so this end may close nothing in the branch: it may be extra.
+            if ctx.fld_inexact {
+                ctx.fld_extra.1 = ctx.fld_extra.1.saturating_add(1);
+            }
             ctx.fld_open -= 1;
             ctx.fld_inexact &= ctx.fld_open > 0;
         }
@@ -4580,7 +4590,7 @@ fn completion_dependent_pending(state: &State) -> bool {
         package_loss: "independent";
     }
 
-    ((state.fld_depth > 0 || state.fld_end_withheld) && !state.fld_noncanonical)
+    ((state.fld_depth > 0 || state.fld_end_withheld || state.fld_alt_begins > 0) && !state.fld_noncanonical)
         || state.move_from_start != state.move_from_end
         || state.move_to_start != state.move_to_end
         || state.move_from_names != state.move_to_names
