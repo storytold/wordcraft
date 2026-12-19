@@ -838,6 +838,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         auto_space,
         joined: env.joined,
         row_est: 0.0,
+        gone: false,
     };
     let auto = env.doc.settings.auto_hyphenation && !pl.rp.suppress_hyphens;
     pl.hyph_after = hyphenation_points(&bt.text, |i| bt.to_para(i), &pl, auto, env.doc.settings.hyphenate_caps, &runs);
@@ -904,6 +905,7 @@ pub(crate) fn word_widths(clusters: &[Cluster], hyph_after: &[u32]) -> Vec<f32> 
 /// Lays a paragraph out as nothing: no height, no spacing, no label, its lines (kept for the
 /// caret and hit testing) all at its top with no height.
 fn collapse(pl: &mut ParaLayout) {
+    pl.gone = true;
     for l in &mut pl.lines {
         l.top = 0.0;
         l.height = 0.0;
