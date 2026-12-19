@@ -531,6 +531,53 @@ fn autocorrect_as_you_type() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "½ cup. iPhone. See readme.txt ");
 }
 
+/// #11595: an IME commits a Vietnamese word together with its finishing delimiter.
+#[test]
+fn ime_word_boundary_runs_sentence_autocorrect_and_has_its_own_undo() {
+    for ending in [" ", ".", "!"] {
+        let mut s = s();
+        s.set_editing_language(Some("vi-VN"));
+        let before = "Xin chào. ";
+        run(&mut s, "text.insert", json!({"text": before}));
+        s.run_ime("text.insert", &json!({"text": format!("đây{ending}")})).unwrap();
+        let expected = format!("{before}Đây{ending}");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), expected);
+        assert_eq!(s.sel.focus.off, expected.len());
+        assert!(s.ime_edit_outcome().transformed, "the capitalization is an application change");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{before}đây{ending}"));
+    }
+}
+
+#[test]
+fn ime_word_boundary_respects_preferences_and_literal_insertions() {
+    for (before, ime, raw, capitals, commit) in [
+        ("Xin chào. ", false, false, true, "đây "), // ordinary bulk insertion
+        ("Xin chào. ", true, true, true, "đây "),   // explicit raw insertion
+        ("Xin chào. ", true, false, false, "đây "), // sentence capitals off
+        ("Hỏi Dr. ", true, false, true, "đây "),    // abbreviation
+        ("Xin chào ", true, false, true, "đây "),   // mid-sentence
+        ("Xin chào. ", true, false, true, "đây"),   // word still being typed
+    ] {
+        let mut s = s();
+        s.set_editing_language(Some("vi-VN"));
+        run(&mut s, "tools.autocorrect", json!({"capSentences": capitals}));
+        run(&mut s, "text.insert", json!({"text": before}));
+        let params = json!({"text": commit, "raw": raw});
+        if ime {
+            s.run_ime("text.insert", &params).unwrap();
+        } else {
+            s.run("text.insert", &params).unwrap();
+        }
+        assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{before}{commit}"));
+        assert!(!s.ime_edit_outcome().transformed);
+        if !commit.ends_with(' ') {
+            typ(&mut s, " ");
+            assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{before}Đây "));
+        }
+    }
+}
+
 #[test]
 fn smart_quotes_nested_and_opening_delimiters() {
     let s = typed("\"'nested'\" '\"inner\"' (\"'parens'\")");

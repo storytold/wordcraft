@@ -2,6 +2,8 @@
 
 > **Last updated:** 2026-12-15 · Gap 5 narrowed. Resolving a tracked paragraph break preserves the following mark's pending formatting (#10893). Terminal marks without a following paragraph remain a separate case (#8113).
 
+> **Input method update** · 2026-12-19 · Word-final IME commits run sentence capitalization and other existing word-level AutoCorrect checks (#11595).
+
 > **Syllable justification update** · 2026-12-15 · Gap 4 narrowed for justified Balinese, Javanese and Kawi text (#7869). The layout tests cover cluster positions. Visual comparison with native fonts remains open.
 
 > **Subpixel page text update** · 2026-12-19 · Newly requested page rasters await an exact settled pixel size before using LCD text (#9441).
@@ -262,6 +264,8 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 > 2026-12-19 · Insert Table keeps explicit caret font and size on new cells’ paragraph marks; regression covers typing and DOCX reopen (#11536).
 
 > 2026-12-19 · Newly rasterised pages use greyscale until the exact settled pixel size is known for subpixel text (#9441).
+
+> 2026-12-19 · AutoCorrect runs when the input method commits a word with its finishing space or punctuation (#11595).
 
 > 2026-12-15 · Justification can wrap after a syllable and spread spare width across the line when spaces are scarce (#7869).
 
