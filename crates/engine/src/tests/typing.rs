@@ -67,6 +67,58 @@ fn typed(keys: &str) -> Session {
     s
 }
 
+/// #11536: selecting a font and size before inserting a table applies to every new cell,
+/// including cells visited after pending caret formatting has been discarded and after reopening.
+#[test]
+fn new_table_cells_inherit_direct_caret_font_and_size() {
+    for existing_text in [false, true] {
+        let mut s = if existing_text { typed("Text") } else { s() };
+        if existing_text {
+            run(&mut s, "select.all", json!({}));
+        }
+        run(&mut s, "format.font", json!({"name": "DejaVu Serif", "eastAsia": "Noto Sans CJK JP"}));
+        run(&mut s, "format.size", json!({"size": 20}));
+        if existing_text {
+            run(&mut s, "caret.docEnd", json!({}));
+        }
+        run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+        let (table, _, _) = s.sel.focus.path.cell().unwrap();
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        for doc in [s.doc.clone(), reopened] {
+            let mut session = Session::new(doc);
+            for row in 0..2 {
+                for col in 0..2 {
+                    let mut path = table.clone();
+                    path.0.extend([row, col, 0]);
+                    let pos = Pos::new(StoryRef::Body, path, 0);
+                    run(&mut session, "caret.set", json!({"pos": pos}));
+                    typ(&mut session, "Ab");
+                    let p = session.doc.para_at(&pos).unwrap();
+                    assert_eq!(p.plain_text(), "Ab");
+                    let props = p.props_of_char(0);
+                    assert_eq!(props.font.as_deref(), Some("DejaVu Serif"));
+                    assert_eq!(props.font_cs.as_deref(), Some("DejaVu Serif"));
+                    assert_eq!(props.font_ea.as_deref(), Some("Noto Sans CJK JP"));
+                    assert_eq!(props.size, Some(20.0));
+                    assert_eq!(props.size_cs, Some(20.0));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn new_table_cells_leave_inherited_font_and_size_unset() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    let (path, _, _) = s.sel.focus.path.cell().unwrap();
+    let t = s.doc.table(StoryRef::Body, &path).unwrap();
+    for p in t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).filter_map(|b| b.as_para()) {
+        assert!(p.mark.font.is_none() && p.mark.font_cs.is_none() && p.mark.font_ea.is_none());
+        assert!(p.mark.size.is_none() && p.mark.size_cs.is_none());
+    }
+}
+
 #[test]
 fn sample_text_formulas_expand_on_enter() {
     for name in ["rand", "lorem"] {
@@ -479,6 +531,53 @@ fn autocorrect_as_you_type() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "½ cup. iPhone. See readme.txt ");
 }
 
+/// #11595: an IME commits a Vietnamese word together with its finishing delimiter.
+#[test]
+fn ime_word_boundary_runs_sentence_autocorrect_and_has_its_own_undo() {
+    for ending in [" ", ".", "!"] {
+        let mut s = s();
+        s.set_editing_language(Some("vi-VN"));
+        let before = "Xin chào. ";
+        run(&mut s, "text.insert", json!({"text": before}));
+        s.run_ime("text.insert", &json!({"text": format!("đây{ending}")})).unwrap();
+        let expected = format!("{before}Đây{ending}");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), expected);
+        assert_eq!(s.sel.focus.off, expected.len());
+        assert!(s.ime_edit_outcome().transformed, "the capitalization is an application change");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{before}đây{ending}"));
+    }
+}
+
+#[test]
+fn ime_word_boundary_respects_preferences_and_literal_insertions() {
+    for (before, ime, raw, capitals, commit) in [
+        ("Xin chào. ", false, false, true, "đây "), // ordinary bulk insertion
+        ("Xin chào. ", true, true, true, "đây "),   // explicit raw insertion
+        ("Xin chào. ", true, false, false, "đây "), // sentence capitals off
+        ("Hỏi Dr. ", true, false, true, "đây "),    // abbreviation
+        ("Xin chào ", true, false, true, "đây "),   // mid-sentence
+        ("Xin chào. ", true, false, true, "đây"),   // word still being typed
+    ] {
+        let mut s = s();
+        s.set_editing_language(Some("vi-VN"));
+        run(&mut s, "tools.autocorrect", json!({"capSentences": capitals}));
+        run(&mut s, "text.insert", json!({"text": before}));
+        let params = json!({"text": commit, "raw": raw});
+        if ime {
+            s.run_ime("text.insert", &params).unwrap();
+        } else {
+            s.run("text.insert", &params).unwrap();
+        }
+        assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{before}{commit}"));
+        assert!(!s.ime_edit_outcome().transformed);
+        if !commit.ends_with(' ') {
+            typ(&mut s, " ");
+            assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{before}Đây "));
+        }
+    }
+}
+
 #[test]
 fn smart_quotes_nested_and_opening_delimiters() {
     let s = typed("\"'nested'\" '\"inner\"' (\"'parens'\")");
@@ -522,6 +621,50 @@ fn double_hyphen_arrow_respects_autocorrect_preferences() {
     run(&mut s, "tools.autocorrect", json!({"add": {"from": "-->", "to": "custom"}}));
     typ(&mut s, "go --> here");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Go custom here");
+}
+
+/// #10630: a user rule "==>" -> "➜" wins; the built-in "=>" -> "⇒" must not fire inside it.
+#[test]
+fn user_autocorrect_rule_for_triple_equals_arrow() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"add": {"from": "==>", "to": "\u{279C}"}}));
+    typ(&mut s, "a ==> b");
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(text.contains('\u{279C}'), "got {text:?}");
+    assert!(!text.contains('\u{21D2}'), "got {text:?}");
+    assert_eq!(text.to_lowercase(), "a \u{279C} b");
+}
+
+/// #10630: a user rule replaces the built-in "-->" -> "→".
+#[test]
+fn user_autocorrect_rule_overrides_builtin_arrow() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"add": {"from": "-->", "to": "\u{279C}"}}));
+    typ(&mut s, "a --> b");
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert_eq!(text.to_lowercase(), "a \u{279C} b");
+    assert!(!text.contains('\u{2192}'), "got {text:?}");
+}
+
+/// #10630: the inserted arrow keeps the surrounding character formatting.
+#[test]
+fn user_autocorrect_arrow_keeps_surrounding_char_props() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"add": {"from": "==>", "to": "\u{279C}"}}));
+    // A font and size other than the defaults, so a replacement inserted with default
+    // formatting would show.
+    run(&mut s, "format.font", json!({"name": "Courier New"}));
+    run(&mut s, "format.size", json!({"size": 18.0}));
+    typ(&mut s, "a ==> b");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    // props_of_char takes byte offsets.
+    let byte_of = |ch: char| p.text.char_indices().find(|&(_, c)| c == ch).map(|(i, _)| i);
+    let arrow = byte_of('\u{279C}').expect("arrow inserted");
+    let b = byte_of('b').expect("b typed");
+    assert_eq!(p.props_of_char(arrow).font.as_deref(), Some("Courier New"));
+    assert_eq!(p.props_of_char(arrow).size, Some(18.0));
+    assert_eq!(p.props_of_char(arrow), p.props_of_char(0));
+    assert_eq!(p.props_of_char(arrow), p.props_of_char(b));
 }
 
 /// #835: the English replacement list applies only to English text. Polish "i" ("and") stays
@@ -2780,6 +2923,97 @@ fn overtype_replaces_the_characters_after_the_caret() {
     run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
     typ(&mut s, "Z");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "ZAXYde123\nXy", "insert mode again");
+
+    run(&mut s, "text.overtype", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "XY"}));
+    typ(&mut s, "Q");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "ZAQde123\nXy", "overtype still replaces an explicit selection");
+}
+
+#[test]
+fn overtype_keeps_combining_characters_whole_through_autocorrect_history() {
+    let original = "tehe\u{301}";
+    let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+    run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
+    run(&mut s, "tools.autocorrect", json!({"enabled": true, "replaceText": true, "capSentences": false}));
+    run(&mut s, "text.overtype", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+
+    for (command, params, expected, offset) in [
+        ("text.insert", json!({"text": " "}), "the ", 4),
+        ("edit.undo", json!({}), "teh ", 4),
+        ("edit.redo", json!({}), "the ", 4),
+        ("edit.undo", json!({}), "teh ", 4),
+        ("edit.undo", json!({}), original, 3),
+        ("edit.redo", json!({}), "teh ", 4),
+        ("edit.redo", json!({}), "the ", 4),
+    ] {
+        run(&mut s, command, params);
+        assert_eq!(s.doc.plain_text(StoryRef::Body), expected, "{command}");
+        assert_eq!(s.sel.anchor, Pos::body(0, offset), "{command}: anchor");
+        assert_eq!(s.sel.focus, Pos::body(0, offset), "{command}: focus");
+    }
+}
+
+#[test]
+fn overtype_keeps_caret_after_a_cluster_joined_to_the_untouched_suffix() {
+    let original = "e\u{301}x\u{1f1e6}\u{1f1e7}";
+    let joined = "X\u{1f1fa}\u{1f1e6}\u{1f1e7}";
+    let after_flag = "X\u{1f1fa}\u{1f1e6}".len();
+    for paragraphs in [false, true] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+        run(&mut s, "text.overtype", json!({"value": true}));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+        for (command, params, expected, offset) in [
+            ("text.insert", json!({"text": "X\u{1f1fa}", "paragraphs": paragraphs}), joined, after_flag),
+            ("edit.undo", json!({}), original, 0),
+            ("edit.redo", json!({}), joined, after_flag),
+        ] {
+            run(&mut s, command, params);
+            assert_eq!(s.doc.plain_text(StoryRef::Body), expected, "{command}");
+            assert_eq!(s.sel.anchor, Pos::body(0, offset), "{command}: anchor");
+            assert_eq!(s.sel.focus, Pos::body(0, offset), "{command}: focus");
+        }
+    }
+}
+
+#[test]
+fn overtype_typed_key_by_key_completes_conjuncts_and_marks_without_erasing_more() {
+    let hindi_old = "\u{917}\u{918}\u{91a}\u{91b}\u{91c}\u{91d}";
+    let cases = [
+        ("\u{915}\u{94d}\u{937}", hindi_old, "\u{915}\u{94d}\u{937}\u{918}\u{91a}\u{91b}\u{91c}\u{91d}"),
+        ("\u{1781}\u{17d2}\u{1798}", "\u{1782}\u{1783}\u{1784}", "\u{1781}\u{17d2}\u{1798}\u{1783}\u{1784}"),
+        ("\u{1019}\u{1039}\u{1018}", "\u{101a}\u{101b}\u{101c}", "\u{1019}\u{1039}\u{1018}\u{101b}\u{101c}"),
+        ("\u{915}\u{94d}\u{937}", "\u{915}\u{94d}\u{937} abc", "\u{915}\u{94d}\u{937} abc"),
+        ("\u{915}\u{93f}\u{938}\u{940}", "\u{915}\u{93f}\u{938}\u{940} abc", "\u{915}\u{93f}\u{938}\u{940} abc"),
+        ("e\u{301}", "e\u{301}bcd", "e\u{301}bcd"),
+    ];
+    for (typed, old, expected) in cases {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(old));
+        run(&mut s, "text.overtype", json!({"value": true}));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+        for c in typed.chars() {
+            run(&mut s, "text.insert", json!({"text": c.to_string(), "raw": true}));
+        }
+        assert_eq!(s.doc.plain_text(StoryRef::Body), expected, "typing {typed:?} over {old:?}");
+    }
+}
+
+#[test]
+fn overtype_counts_typed_clusters_and_stops_before_an_invisible_marker() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("abc"));
+    let at = Pos::body(0, 2);
+    let bookmark = wordcraft_doc::InlineObject::BookmarkStart { name: "anchor".into() };
+    s.doc.insert_object(&at, bookmark.clone(), &Default::default()).unwrap();
+    run(&mut s, "text.overtype", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+    run(&mut s, "text.insert", json!({"text": "e\u{301}", "raw": true}));
+    assert_eq!(s.doc.para_at(&at).unwrap().text, "e\u{301}b\u{fffc}c");
+
+    run(&mut s, "text.insert", json!({"text": "XY", "raw": true}));
+    let para = s.doc.para_at(&at).unwrap();
+    assert_eq!(para.text, "e\u{301}XY\u{fffc}c");
+    assert_eq!(para.objects_with_offsets().next(), Some((5, &bookmark)));
 }
 
 #[test]
@@ -4176,6 +4410,41 @@ fn a_break_on_a_selected_picture_goes_in_front_of_it() {
 }
 
 #[test]
+fn insert_page_break_commands_keep_selected_pictures_and_shapes() {
+    use wordcraft_doc::para::{OBJ, PAGE_BREAK};
+
+    for (command, breaks) in [("insert.pageBreak", 1), ("insert.blankPage", 2)] {
+        for kind in ["picture", "shape"] {
+            let mut s = Session::new(wordcraft_doc::Document::from_text("One\nTwo"));
+            s.sel = crate::Selection::caret(Pos::body(1, 0));
+            if kind == "picture" {
+                run(&mut s, "insert.picture", json!({"data": crate::cmd::insert::base64_encode(&crate::tests::tiny_png()), "width": 50}));
+                s.sel = crate::Selection { anchor: Pos::body(1, 0), focus: Pos::body(1, OBJ.len_utf8()) };
+            } else {
+                run(&mut s, "insert.shape", json!({"kind": "rectangle"}));
+            }
+            let before_doc = s.doc.clone();
+            let before_sel = s.sel.clone();
+            let object = crate::cmd::objects::object_selection(&s).map(|(_, o)| o.clone()).expect("the inserted object is selected");
+            let undo_depth = s.undo_depth();
+
+            run(&mut s, command, json!({}));
+
+            let expected = vec!["One".to_string()]
+                .into_iter()
+                .chain(std::iter::repeat_n(PAGE_BREAK.to_string(), breaks))
+                .chain([format!("{OBJ}Two")])
+                .collect::<Vec<_>>();
+            assert_eq!(paras(&s).into_iter().map(|p| p.0).collect::<Vec<_>>(), expected, "{command}, {kind}");
+            assert_eq!(crate::cmd::objects::object_selection(&s).map(|(_, o)| o), Some(&object), "{command} keeps the same {kind} selected");
+            assert_eq!(s.undo_depth(), undo_depth + 1, "{command} is one undo step");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!((&s.doc, &s.sel), (&before_doc, &before_sel), "Undo restores the {kind} and neighboring text");
+        }
+    }
+}
+
+#[test]
 fn a_break_on_a_picture_in_a_picture_control_keeps_the_picture_selected() {
     // The break goes in front of the control, and the picture (not the control's start) stays
     // selected (#4126).
@@ -5191,6 +5460,37 @@ fn enter_in_a_drop_cap_paragraph_makes_a_normal_paragraph() {
     }
 }
 
+/// #6074, Word for Windows (build 16.0.20527): `a^b^c` + Space typed key by key, as the canvas
+/// sends each key to `equation.type` while an equation is edited, builds a^(b^c).
+#[test]
+fn stacked_scripts_typed_key_by_key_nest_to_the_right() {
+    use wordcraft_doc::InlineObject;
+    use wordcraft_doc::math::{MNode, ScriptKind, parse_linear};
+    let mut s = s();
+    run(&mut s, "insert.equation", json!({}));
+    for c in "a^b^c ".chars() {
+        run(&mut s, "equation.type", json!({"text": c.to_string()}));
+    }
+    let at = s.math.as_ref().expect("still editing the equation").at.clone();
+    let nodes = match s.doc.para_at(&at).and_then(|p| p.object_at(at.off)) {
+        Some(InlineObject::Equation { math, linear, .. }) => {
+            if math.nodes.is_empty() && !math.linear {
+                parse_linear(linear)
+            } else {
+                math.nodes.clone()
+            }
+        }
+        other => panic!("no equation at the caret: {other:?}"),
+    };
+    let [MNode::Script { kind: ScriptKind::Sup, base, sup, .. }] = &nodes[..] else { panic!("{nodes:#?}") };
+    assert!(matches!(base.as_slice(), [MNode::Run(r)] if r.text == "a"), "{nodes:#?}");
+    assert!(
+        matches!(sup.as_slice(), [MNode::Script { kind: ScriptKind::Sup, base, sup, .. }]
+            if matches!(base.as_slice(), [MNode::Run(r)] if r.text == "b") && matches!(sup.as_slice(), [MNode::Run(r)] if r.text == "c")),
+        "{nodes:#?}"
+    );
+}
+
 #[test]
 fn setting_caret_to_same_position_preserves_pending_formatting() {
     let mut s = typed("Hello ");
@@ -5892,4 +6192,14 @@ fn a_tracked_page_break_is_one_undo_step() {
     assert!(para(&s, 1).is_some_and(|p| p.mark.ins.is_some() && p.props_of_char(0).ins.is_some()));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(texts(&s), ["onetwo"]);
+}
+
+#[test]
+fn undo_right_after_enter_undoes_only_the_autocorrect() {
+    let mut s = typed("hello\n");
+    let exact = |s: &Session| paras(s).into_iter().map(|p| p.0).collect::<Vec<_>>();
+    assert_eq!(exact(&s), ["Hello", ""]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(exact(&s), ["hello", ""]);
+    assert_eq!(s.sel.focus, Pos::body(1, 0));
 }

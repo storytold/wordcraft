@@ -633,6 +633,23 @@ fn typed_multi_letter_scripts_stay_whole() {
 }
 
 #[test]
+fn typed_stacked_scripts_nest_to_the_right() {
+    // #6074, Word for Windows (build 16.0.20527): `a^b^c` + Space builds a^(b^c).
+    use wordcraft_doc::math::ScriptKind;
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "a^b^c "})).unwrap();
+    let nodes = nodes_of(&s, &s.math.as_ref().unwrap().at).unwrap();
+    let [MNode::Script { kind: ScriptKind::Sup, base, sup, .. }] = &nodes[..] else { panic!("{nodes:#?}") };
+    assert!(matches!(base.as_slice(), [MNode::Run(r)] if r.text == "a"), "{nodes:#?}");
+    assert!(
+        matches!(sup.as_slice(), [MNode::Script { kind: ScriptKind::Sup, base, sup, .. }]
+            if matches!(base.as_slice(), [MNode::Run(r)] if r.text == "b") && matches!(sup.as_slice(), [MNode::Run(r)] if r.text == "c")),
+        "{nodes:#?}"
+    );
+}
+
+#[test]
 fn a_built_script_keeps_the_letter_typed_after_it() {
     // #1609 review: `x_i y ` built x_{iy}: the letter after a script is its own item.
     let mut s = session();
@@ -1019,6 +1036,27 @@ fn paste_formatting_keeps_an_open_equation_open() {
 
     s.run("edit.pasteText", &json!({"text": "y"})).unwrap();
     assert!(s.math.is_none(), "edit.pasteText closes the open equation");
+}
+
+/// A failed paste while editing an equation leaves the equation open with the caret and
+/// `math_left` unchanged.
+#[test]
+fn failed_paste_keeps_open_equation_and_caret() {
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear": "x"})).unwrap();
+    let math_before = s.math.clone();
+    let sel_before = s.sel.clone();
+    assert!(math_before.is_some());
+
+    for id in ["edit.paste", "edit.pasteMerge"] {
+        assert!(s.run(id, &json!({})).is_err(), "{id} should fail with an empty clipboard");
+        assert_eq!(s.math, math_before, "{id} failure keeps the equation open");
+        assert_eq!(s.sel, sel_before, "{id} failure keeps the caret inside the equation");
+        assert!(!s.math_left, "{id} failure resets math_left");
+    }
+
+    s.run("edit.pasteText", &json!({"text": "y"})).unwrap();
+    assert!(s.math.is_none(), "a succeeding paste still closes the open equation");
 }
 
 /// Each run of the equation at `at` with whether it is bold.
