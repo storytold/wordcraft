@@ -1,5 +1,6 @@
 //! The small questions: a protected file's password, the password a document is saved with,
-//! discarding a recovery copy, and what to do with an embedded object's file.
+//! discarding a recovery copy, reclaiming temporary save backups, and what to do with an
+//! embedded object's file.
 
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, PromptChoice, StackDialog, StandardPrompt, dialog_id};
 use craft::ui::patterns::form_dialogs::{PasswordDialog, PasswordPurpose, Secret};
@@ -25,6 +26,7 @@ pub(super) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
         }
         "encryptPassword" => Some(open_prompt(app, parent, Ask::Encrypt, None)),
         "discardRecovery" if !text("id").is_empty() => Some(open_discard_recovery(app, text("id"), text("name"))),
+        "reclaimBackups" => Some(open_reclaim_backups(app, params.get("count").and_then(Value::as_u64).unwrap_or(0))),
         _ => None,
     }
 }
@@ -202,6 +204,38 @@ fn settle_discard(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Sett
         && matches!(answer.choice, PromptChoice::Proceed)
         && let Some(recovery) = answer.take_tag::<String>()
         && let Err(e) = app.execute("file.recover", json!({"discard": recovery}))
+    {
+        app.status(e);
+    }
+    Settle::Done
+}
+
+/// Asks whether to delete the `count` previous versions that saves keep beside their documents.
+pub(crate) fn open_reclaim_backups(app: &mut WordApp, count: u64) -> DialogId {
+    let prompt = StandardPrompt::custom(tl!("Reclaim temporary save backups?"))
+        .title(tl!("Reclaim temporary save backups"))
+        .paragraph(crate::i18n::fmt(
+            tl!("{count} previous versions kept beside your documents will be deleted permanently. The saved documents themselves are not touched."),
+            &[("count", &count.to_string())],
+        ))
+        .button(PromptChoice::Proceed, tl!("Reclaim"))
+        .button(PromptChoice::Cancel, tl!("Cancel"));
+    open_with(app, None, Keyed::new("reclaimBackups", prompt), DialogHooks { prepare: None, settle: settle_reclaim })
+}
+
+/// The open reclaim prompt, for `ui.recoveryReclaim {answer}` to answer through the host.
+pub(crate) fn pending_reclaim_backups(app: &WordApp) -> Option<DialogId> {
+    app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("reclaimBackups")).map(|d| d.id)
+}
+
+/// The only code that runs `file.recover {reclaimBackups}`.
+fn settle_reclaim(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+    let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
+        return Settle::Keep;
+    };
+    if let DialogResult::Ok(answer) = result
+        && matches!(answer.choice, PromptChoice::Proceed)
+        && let Err(e) = app.execute("file.recover", json!({"reclaimBackups": true}))
     {
         app.status(e);
     }
