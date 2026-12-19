@@ -4217,7 +4217,7 @@ fn unreadable_entry_after_a_duplicate_keeps_its_own_identity() {
         r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:styleId="List"><w:pPr><w:numPr><w:numId w:val="99"/></w:numPr></w:pPr></w:style></w:styles>"#
     );
     d.set("word/styles.xml", styles.clone());
-    d.set("word/style0.xml", format!("{styles} ")); // same 15-byte name length; one byte more, so not an exact twin
+    d.set("word/style0.xml", styles.clone()); // exact twin: same bytes and the same 15-byte name length
     d.set("word/comments.xml", comments(r#"<w:comment w:id="1"><w:p/></w:comment>"#));
     d.set_doc_rels(concat!(
         r#"<Relationship Id="rC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>"#,
@@ -4251,6 +4251,24 @@ fn unreadable_entry_after_a_duplicate_keeps_its_own_identity() {
     // The duplicated part's retained CONTENT survived the index hazard: the real styles part's
     // dangling `numId` still produces its finding. A lost or blanked duplicated entry could not.
     assert_finding(&report, "NUM-DANGLING", Some("word/styles.xml"));
+
+    use std::io::{Cursor, Read};
+    let mut archive = zip::ZipArchive::new(Cursor::new(d.build())).unwrap();
+    let mut payload = |name: &str| {
+        let mut body = Vec::new();
+        archive.by_name(name).unwrap().read_to_end(&mut body).unwrap();
+        body
+    };
+    let original = payload("word/styles.xml");
+    let duplicate = payload("word/style0.xml");
+    assert!(
+        original == duplicate,
+        "styles payloads differ: lengths {} and {}, final bytes {:?} and {:?}",
+        original.len(),
+        duplicate.len(),
+        original.last(),
+        duplicate.last()
+    );
 }
 
 /// §2 canary: an unreadable part-level `.rels` must not make the part's `r:id` values look
