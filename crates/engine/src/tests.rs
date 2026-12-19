@@ -15030,6 +15030,32 @@ fn updating_table_formulas_does_not_drop_malformed_grouping_commas() {
     assert_eq!(formula_result(&s, 1, 0), None);
 }
 
+/// #10011: a formula's `\#` picture with unambiguous separators decides how operands are read
+/// and how the result is written, whatever the cells' language.
+#[test]
+fn table_formula_picture_separators_win_over_the_cell_language() {
+    let total = |lang: &str, cells: &[&str], formula: &str, picture: Option<&str>| {
+        let mut s = column_table(lang, cells);
+        let formula = match picture {
+            Some(picture) => format!("{formula} \\# \"{picture}\""),
+            None => formula.to_string(),
+        };
+        run(&mut s, "table.formula", json!({"formula": formula}));
+        run(&mut s, "references.updateFields", json!({}));
+        formula_result(&s, cells.len() - 1, 0)
+    };
+    for lang in ["en-US", "de-DE"] {
+        let sum = |cells: &[&str], picture: &str| total(lang, cells, "=SUM(ABOVE)", Some(picture));
+        assert_eq!(sum(&["190,00", "808,00", ""], "#.##0,00").as_deref(), Some("998,00"), "{lang}");
+        assert_eq!(sum(&["1.234,50", "1,50", ""], "#.##0,00").as_deref(), Some("1.236,00"), "{lang}");
+        assert_eq!(total(lang, &["190,00", ""], "=A1*1", Some("#.##0,00")).as_deref(), Some("190,00"), "{lang}");
+        assert_eq!(sum(&["1,234.50", "0.50", ""], "#,##0.00").as_deref(), Some("1,235.00"), "{lang}");
+    }
+    // Without a picture, or with an ambiguous one, the cell's language still decides.
+    assert_eq!(total("de-DE", &["1,5", "1,5", ""], "=SUM(ABOVE)", None).as_deref(), Some("3"));
+    assert_eq!(total("de-DE", &["1,5", "1,5", ""], "=SUM(ABOVE)", Some("0")).as_deref(), Some("3"));
+}
+
 /// #837: text sorts follow the language's alphabet: Polish `ł` after `l`, `ć` after `c`.
 #[test]
 fn table_and_paragraph_sort_use_polish_alphabet() {
