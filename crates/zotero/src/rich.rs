@@ -42,36 +42,55 @@ fn style_props(base: &CharProps, src: &CharProps) -> CharProps {
 
 /// The body paragraphs of `d` (Zotero's RTF or HTML, read), at most [`MAX_PARAS`], formatted on
 /// top of `base` with the run styling they carry (past [`MAX_RUNS`] runs, text keeps the
-/// formatting before it; each paragraph still needs its first run, so at most [`MAX_PARAS`] more). Objects are dropped.
+/// formatting before it; each paragraph still needs its first run, so at most [`MAX_PARAS`] more).
+/// A table's cells give their paragraphs, in document order, nested tables included (HTML rows
+/// without a `<table>` are read as one). Objects are dropped.
 fn from_doc(d: &Document, base: &CharProps) -> Vec<Paragraph> {
     let mut out = Vec::new();
     let mut runs = 0usize;
-    for b in d.body.iter().take(MAX_PARAS) {
-        let Some(src) = b.as_para() else { continue };
-        let mut p = Paragraph::new();
-        p.mark = base.clone();
-        // Appended run by run, merging only with the run before; normalized once at the end.
-        for (range, props) in src.run_ranges() {
-            let Some(t) = src.text.get(range) else { continue };
-            let t: String = t.chars().filter(|c| *c != OBJ).collect();
-            if t.is_empty() {
-                continue;
-            }
-            let props = style_props(base, props);
-            p.text.push_str(&t);
-            match p.runs.last_mut() {
-                Some(last) if last.props == props || runs >= MAX_RUNS => last.len += t.len(),
-                _ => {
-                    p.runs.push(Run { len: t.len(), props });
-                    runs += 1;
+    push_blocks(&d.body, base, &mut runs, &mut out);
+    out
+}
+
+fn push_blocks(blocks: &[std::sync::Arc<Block>], base: &CharProps, runs: &mut usize, out: &mut Vec<Paragraph>) {
+    for b in blocks {
+        if out.len() >= MAX_PARAS {
+            return;
+        }
+        match &**b {
+            Block::Table(t) => {
+                for cell in t.rows.iter().flat_map(|r| &r.cells) {
+                    push_blocks(&cell.blocks, base, runs, out);
                 }
             }
+            Block::Para(src) => out.push(convert_para(src, base, runs)),
         }
-        p.normalize();
-        p.touch();
-        out.push(p);
     }
-    out
+}
+
+fn convert_para(src: &Paragraph, base: &CharProps, runs: &mut usize) -> Paragraph {
+    let mut p = Paragraph::new();
+    p.mark = base.clone();
+    // Appended run by run, merging only with the run before; normalized once at the end.
+    for (range, props) in src.run_ranges() {
+        let Some(t) = src.text.get(range) else { continue };
+        let t: String = t.chars().filter(|c| *c != OBJ).collect();
+        if t.is_empty() {
+            continue;
+        }
+        let props = style_props(base, props);
+        p.text.push_str(&t);
+        match p.runs.last_mut() {
+            Some(last) if last.props == props || *runs >= MAX_RUNS => last.len += t.len(),
+            _ => {
+                p.runs.push(Run { len: t.len(), props });
+                *runs += 1;
+            }
+        }
+    }
+    p.normalize();
+    p.touch();
+    p
 }
 
 fn plain(text: &str, base: &CharProps) -> Vec<Paragraph> {
