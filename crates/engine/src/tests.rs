@@ -18831,6 +18831,49 @@ fn selecting_a_radio_choice_clears_its_group_in_every_story() {
     assert_eq!(s.doc, locked, "a locked selected peer in the body vetoes selecting in the header");
 }
 
+#[test]
+fn a_content_locked_control_around_a_selected_peer_vetoes_selecting_another_choice() {
+    use wordcraft_doc::{Block, ContentControl, ControlKind, ControlLock, InlineObject};
+
+    // Wrap a paragraph holding a radio choice in a rich-text control whose contents can't be edited.
+    fn lock_around(block: &mut Arc<Block>) {
+        let Block::Para(p) = Arc::make_mut(block) else { panic!("a radio choice's paragraph") };
+        let mut wrapper = ContentControl::new(ControlKind::RichText);
+        wrapper.lock = ControlLock::from_flags(false, true);
+        let end = p.text.len();
+        p.insert_object(end, InlineObject::ControlEnd, &Default::default()).unwrap();
+        p.insert_object(0, InlineObject::ControlStart { control: Box::new(wrapper) }, &Default::default()).unwrap();
+    }
+    let find = |doc: &wordcraft_doc::Document, label: &str| {
+        doc.control_stories().into_iter().flat_map(|story| doc.control_ranges(story)).find(|r| r.control.title == label).unwrap()
+    };
+
+    for other_story in [true, false] {
+        let mut doc = crate::io::open_bytes("directions.odt", &odt_radio_fixture()).unwrap();
+        let south = find(&doc, "South").start.path.0[0] as usize;
+        let mut s = if other_story {
+            // South (selected) sits in a header, inside the locked control.
+            let mut block = doc.body.remove(south);
+            lock_around(&mut block);
+            let mut s = Session::new(doc);
+            let id = run(&mut s, "insert.header", json!({}))["story"].as_u64().unwrap() as u32;
+            s.doc.parts.get_mut(&id).unwrap().blocks = vec![block];
+            s
+        } else {
+            lock_around(&mut doc.body[south]);
+            Session::new(doc)
+        };
+        let south = find(&s.doc, "South");
+        assert!(south.control.lock.can_edit() && matches!(south.control.kind, ControlKind::CheckBox { checked: true, .. }));
+        assert_eq!(south.start.story == StoryRef::Body, !other_story);
+
+        let before = s.doc.clone();
+        let at = find(&s.doc, "North").content_start();
+        assert!(s.run("developer.toggleCheckBox", &json!({"at": at})).is_err(), "other story: {other_story}");
+        assert_eq!(s.doc, before, "a content-locked control around the selected peer vetoes the change (other story: {other_story})");
+    }
+}
+
 fn clipboard_radio(doc: &wordcraft_doc::Document, label: &str) -> (u32, bool, bool) {
     let range = doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.title == label).unwrap();
     let radio = range.control.radio_state().unwrap();

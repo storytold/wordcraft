@@ -705,6 +705,11 @@ fn toggle_check_box(s: &mut Session, v: &Value) -> CmdResult {
         {
             return Err(CmdError::Disabled("The radio choices overlap or span multiple paragraphs.".into()));
         }
+        // Check every choice before changing any, so a lock (the choice's own or an enclosing
+        // control's) refuses the whole group change rather than leaving it half done.
+        for (range, _) in &changes {
+            check_edit(s, &range.content_start(), &range.end)?;
+        }
         for (range, value) in changes {
             set_checkbox_state(s, &range, value)?;
         }
