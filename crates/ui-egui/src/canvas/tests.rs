@@ -4186,6 +4186,8 @@ fn i_beam_over_page_and_arrow_off_page() {
     app.run("text.insert", json!({"text": "Page one"})).unwrap();
     app.run("layout.break", json!({"kind": "page"})).unwrap();
     app.run("text.insert", json!({"text": "Page two"})).unwrap();
+    app.run("ui.theme", json!({"value": "dark"})).unwrap();
+    app.run("view.darkMode", json!({"value": true})).unwrap();
     app.session.view.zoom = 0.4;
     app.run("view.commentsPane", json!({"value": false})).unwrap();
 
@@ -4224,6 +4226,13 @@ fn i_beam_over_page_and_arrow_off_page() {
     let off_left = egui::pos2(p0.rect.min.x - 20.0, p0.rect.center().y);
     assert_eq!(cursor_at(&mut h, off_left), Some(Cursor::System(BehaviorCursorIcon::Default)), "off the page edge");
 
+    // #11576: opt into the OS cursor even on dark pages, then restore the painted cursor.
+    h.state_mut().run("ui.systemTextCursor", json!({"value": true})).unwrap();
+    assert_eq!(cursor_at(&mut h, p0.rect.center()), Some(Cursor::System(BehaviorCursorIcon::Text)), "system pointer on the page");
+    assert_eq!(cursor_at(&mut h, gap), Some(Cursor::System(BehaviorCursorIcon::Default)), "system arrow between the pages");
+    h.state_mut().run("ui.systemTextCursor", json!({"value": false})).unwrap();
+    assert_eq!(cursor_at(&mut h, p0.rect.center()), Some(Cursor::Painted(PaintedCursor::IBeam)), "painted pointer restored");
+
     // With Hide White Space on, page rects overlap across the cut margins (eliminating the
     // inter-page rect gap, leaving only a thin seam between visible bands). Hovering page 1's
     // text band or the hairline seam keeps the painted I-beam, while hovering off the page edge
@@ -4253,9 +4262,14 @@ fn text_cursor_by_shell_uses_painted_ibeam_only_on_native_windows() {
     use craft::behavior::cursor::{Cursor, CursorIcon as BehaviorCursorIcon, PaintedCursor};
     use craft::host::target::{Os, Runtime, ShellInfo};
 
-    assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Native)), Cursor::Painted(PaintedCursor::IBeam));
-    assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Linux).runtime(Runtime::Native)), Cursor::System(BehaviorCursorIcon::Text));
-    assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Web)), Cursor::System(BehaviorCursorIcon::Text));
+    let windows = ShellInfo::default().os(Os::Windows).runtime(Runtime::Native);
+    assert_eq!(super::input::text_cursor(&windows, false), Cursor::Painted(PaintedCursor::IBeam));
+    assert_eq!(super::input::text_cursor(&windows, true), Cursor::System(BehaviorCursorIcon::Text));
+    for shell in [ShellInfo::default().os(Os::Linux).runtime(Runtime::Native), ShellInfo::default().os(Os::Windows).runtime(Runtime::Web)] {
+        for system_pointer in [false, true] {
+            assert_eq!(super::input::text_cursor(&shell, system_pointer), Cursor::System(BehaviorCursorIcon::Text));
+        }
+    }
 }
 
 /// #7802: on native Windows the system crosshair is a monochrome XOR cursor that turns white over a
