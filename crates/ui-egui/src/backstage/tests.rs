@@ -115,6 +115,135 @@ fn opening_a_missing_recent_file_keeps_file_open_with_the_error() {
     h.get_by_label(err.as_str());
 }
 
+/// The dark File menu softens the window's strong accent without losing text contrast.
+#[test]
+fn dark_file_menu_softens_the_accent_and_keeps_its_labels_legible() {
+    use craft::theme::{Contrast, Mode, Rgba, contrast_ratio, text_contrast_min};
+    use egui::{Color32, Shape};
+
+    fn collect<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
+        match shape {
+            Shape::Vec(children) => children.iter().for_each(|child| collect(child, out)),
+            Shape::PaintChunk(chunk) => chunk.iter().for_each(|child| collect(&child.shape, out)),
+            _ => out.push(shape),
+        }
+    }
+
+    let mut standard = None;
+    for contrast in [Contrast::Standard, Contrast::High] {
+        let mut app = new_app();
+        app.ui.theme = crate::theme::Appearance::Dark;
+        app.run("ui.backstage", json!({"value": true, "page": "home"})).unwrap();
+        // Supply the contrast setting ourselves. The eframe harness would replace it with the app default.
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        let ctx = h.ctx.clone();
+        for _ in 0..4 {
+            craft::ui::shell::embed::before_input(&ctx, |out| {
+                let mut input = h.state_mut().frame_input(out);
+                input.root = input.root.contrast(contrast);
+                input
+            });
+            h.step();
+        }
+        let root = craft::ui::runtime::env::Env::of_root(&ctx);
+        assert_eq!(root.view().mode(), Mode::Dark);
+        if let Some(previous) = standard.replace(root.tokens.clone()) {
+            assert_ne!(previous, root.tokens, "high contrast must change the window theme");
+        }
+        // Info is unselected, so its label sits directly on the menu surface.
+        let info = h.get_by_label("Info").rect();
+        let about = h.get_by_label("About").rect();
+        let mut shapes = Vec::new();
+        for clipped in &h.output().shapes {
+            collect(&clipped.shape, &mut shapes);
+        }
+        let fill = shapes
+            .iter()
+            .rev()
+            .find_map(|s| match s {
+                Shape::Rect(r)
+                    if r.fill.is_opaque()
+                        && r.rect.contains(info.center())
+                        && r.rect.contains(about.center())
+                        && !r.rect.contains(ctx.content_rect().center()) =>
+                {
+                    Some(r.fill)
+                }
+                _ => None,
+            })
+            .expect("painted File menu behind both the page rows and footer");
+        let ink = shapes
+            .iter()
+            .find_map(|s| match s {
+                Shape::Text(t) if t.galley.text() == "Info" && info.contains(s.visual_bounding_rect().center()) => {
+                    let color = t.galley.job.sections.first()?.format.color;
+                    Some(t.override_text_color.unwrap_or(if color == Color32::PLACEHOLDER { t.fallback_color } else { color }))
+                }
+                _ => None,
+            })
+            .expect("painted Info label");
+        let bg = Rgba(fill.to_array());
+        assert_eq!(bg, root.tokens.color.accent.soft, "{contrast:?}: File should use the soft accent");
+        assert_ne!(bg, root.tokens.color.accent.strong, "{contrast:?}: File kept the window accent");
+        let ratio = contrast_ratio(Rgba(ink.to_array()), bg);
+        assert!(ratio >= text_contrast_min(contrast), "{contrast:?}: {ink:?} on {fill:?} has contrast {ratio}");
+    }
+}
+
+#[test]
+fn home_open_error_clears_the_window_move_band() {
+    let mut h = file_page(new_app(), "home");
+    let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
+    let pad = |tier| craft::ui::contract::pad_of(&env.tokens, tier);
+    let page = h.get_by_label("File").rect();
+    let greeting = h.get_by_label_contains("Good ").rect();
+    let top = page.top() + env.tokens.size.bar.title.max(pad(super::Pad::Page)) + pad(super::Pad::Regular);
+    assert!((greeting.top() - top).abs() <= 1.0, "the greeting keeps its page inset: {greeting:?}, expected top {top}");
+    let error = "The document could not be opened.";
+    h.state_mut().backstage_state.open_error = Some(error.into());
+    h.run_steps(4);
+    let margin = pad(super::Pad::PageMargin);
+    let window = h.ctx.content_rect();
+    let rail = h.get_by_label("Info").rect();
+    let notice = h.get_by_label(error).rect();
+    assert!(notice.top() >= window.top() + env.tokens.size.bar.title);
+    assert!(notice.bottom() <= h.get_by_label_contains("Good ").rect().top(), "the error precedes the greeting");
+    assert!((notice.left() - rail.right() - margin).abs() <= 1.0, "only the page margin separates {rail:?} and {notice:?}");
+    assert!(notice.right() <= window.right() - margin + 1.0, "the notice keeps its end margin: {notice:?}");
+}
+
+#[test]
+fn home_scrolls_past_a_long_open_error_to_recent_files() {
+    let mut app = new_app();
+    app.ui.recent = vec!["sample.docx".into()];
+    app.run("ui.backstage", json!({"value": true, "page": "home"})).unwrap();
+    let error = format!("Could not open /{}missing.docx", "folder/".repeat(300));
+    app.backstage_state.open_error = Some(error.clone());
+    let mut h = harness(app, egui::vec2(680.0, 400.0));
+    let window = h.ctx.content_rect();
+    let notice = h.get_by_label(error.as_str()).rect();
+    // AccessKit can clip the notice's bounds to the viewport.
+    assert!(notice.height() > window.height() * 0.75, "the error fills the page: {notice:?}");
+    h.event(egui::Event::PointerMoved(window.center()));
+    h.run_steps(1);
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -window.height() * 4.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Default::default(),
+        source: egui::MouseWheelSource::Unknown,
+    });
+    h.run_steps(12);
+    let row = recent_row(&h, "sample.docx").expect("Recent is reachable below the error").rect();
+    assert!(row.is_positive() && window.contains(row.center()), "the recent file scrolled into view: {row:?}");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn recovery_fixture() -> (WordApp, std::path::PathBuf) {
     let root = std::env::temp_dir().join(format!(
