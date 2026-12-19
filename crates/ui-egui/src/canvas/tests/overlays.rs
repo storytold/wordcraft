@@ -220,6 +220,71 @@ fn a_click_on_a_shape_over_a_selected_behind_picture_selects_the_shape() {
     assert_eq!(picked(&h), Some(shape), "a click on the shape drawn over the selected picture selects the shape");
 }
 
+/// With a Behind Text picture selected, dragging inside an In Front of Text text box placed over
+/// it selects text inside the text box instead of dragging the picture behind it.
+#[test]
+fn dragging_inside_a_text_box_over_a_selected_behind_picture_selects_text() {
+    use egui::{Event, Modifiers, PointerButton};
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    a.run("text.insert", json!({"text": "The picture sits behind these lines of text. ".repeat(10)})).unwrap();
+    let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap();
+    a.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": 200})).unwrap();
+    a.run("arrange.wrap", json!({"wrap": "behindText"})).unwrap();
+    a.run("arrange.bounds", json!({"page": 0, "x": 120, "y": 100})).unwrap();
+    let picture = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+    let end = Pos { off: picture.off + wordcraft_doc::para::OBJ.len_utf8(), ..picture.clone() };
+    a.run("select.range", json!({"anchor": end, "focus": end})).unwrap();
+    a.run("insert.textBox", json!({})).unwrap();
+    a.run("arrange.wrap", json!({"wrap": "inFrontOfText"})).unwrap();
+    a.run("arrange.bounds", json!({"width": 120, "height": 50, "page": 0, "x": 150, "y": 115})).unwrap();
+    let text_box = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+    let box_part = match a.session.doc.para_at(&text_box).unwrap().object_at(text_box.off).unwrap() {
+        wordcraft_doc::InlineObject::Shape { story: Some(id), .. } => *id,
+        other => panic!("expected text box shape, got {other:?}"),
+    };
+    a.run("select.range", json!({"anchor": Pos { story: wordcraft_doc::StoryRef::Part(box_part), path: wordcraft_doc::Path::top(0), off: 0 }, "focus": Pos { story: wordcraft_doc::StoryRef::Part(box_part), path: wordcraft_doc::Path::top(0), off: 0 }})).unwrap();
+    a.run("text.insert", json!({"text": "Select this text"})).unwrap();
+    a.run("select.range", json!({"anchor": picture, "focus": end})).unwrap();
+
+    let rect = |a: &mut WordApp, pos: &Pos| a.session.layout().object(pos, 0).unwrap().rect;
+    let (pic_before, box_rect) = (rect(&mut a, &picture), rect(&mut a, &text_box));
+    assert!(pic_before.contains(wordcraft_geom::Point::new(box_rect.x + box_rect.w / 2.0, box_rect.y + box_rect.h / 2.0)));
+
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    assert_eq!(wordcraft_engine::cmd::objects::object_selection(&h.state().session).map(|(p, _)| p), Some(picture.clone()));
+
+    let from = page_to_screen(h.state_mut(), 0, box_rect.x + 12.0, box_rect.y + 18.0).expect("from on screen");
+    let to = page_to_screen(h.state_mut(), 0, box_rect.x + 90.0, box_rect.y + 18.0).expect("to on screen");
+    h.event(Event::PointerMoved(from));
+    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.app_frame();
+    for k in 1..=4 {
+        h.event(Event::PointerMoved(from + (to - from) * (k as f32 / 4.0)));
+        h.app_frame();
+    }
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+
+    let pic_after = rect(h.state_mut(), &picture);
+    assert_eq!(pic_after, pic_before, "Behind Text picture must not move when dragging inside front text box");
+    let sel = &h.state().session.sel;
+    assert_eq!(sel.focus.story, wordcraft_doc::StoryRef::Part(box_part), "drag must select inside the text box");
+    assert!(!sel.is_collapsed(), "drag inside the text box must grow the text selection: {sel:?}");
+}
+
 /// 0.5 cm in points.
 const HALF_CM: f32 = 72.0 * 0.5 / 2.54;
 
