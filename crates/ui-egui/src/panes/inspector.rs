@@ -282,6 +282,7 @@ fn describe(prop: &str, v: &Value) -> String {
             "right" => "Right",
             "justify" => "Justified",
             "distribute" => "Distributed",
+            "thaiDistribute" => "Thai Distributed",
             _ => "Left",
         })
         .to_string(),
@@ -327,6 +328,11 @@ fn camel_words(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_names_thai_distributed_alignment() {
+        assert_eq!(describe("align", &serde_json::json!("thaiDistribute")), "Alignment: Thai Distributed");
+    }
 
     #[test]
     fn inspector_direct_formatting_preserves_script_specific_font_names() {
