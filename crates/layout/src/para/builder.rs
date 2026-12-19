@@ -152,6 +152,19 @@ impl<'a> Builder<'a> {
         self.env.numeral.map(c, dir)
     }
 
+    fn small_caps(rc: &ResolvedChar, cur: Option<SegKey>, c: char, mark: bool) -> bool {
+        // A mark is set like the character it belongs to, as for `complex`: in small capitals at
+        // that character's size, even when the run's font already draws the mark, so the two
+        // stay in one shaping run, can compose or position together, and match their cluster
+        // whole (#7865, #8571). Any other character: Small Caps draws lowercase letters, and
+        // the space and ideographic space, at the small-caps size, as Word does; a no-break
+        // space, digits and punctuation keep the full size (#7062).
+        match cur {
+            Some(k) if mark => k.small,
+            _ => rc.small_caps && !rc.caps && (c.is_lowercase() || c == ' ' || c == '\u{3000}'),
+        }
+    }
+
     fn segment_keys(&self, input: SegmentInput<'_>) -> Vec<(usize, usize, SegKey)> {
         let SegmentInput { text, rc, rc_cs, primary, primary_cs, primary_ea, run_face, ea_face, sym, levels, lbase, use_levels, context } = input;
         let show = |c: char| sym.map_or(c, |m| m.show(self.db, c));
@@ -250,16 +263,7 @@ impl<'a> Builder<'a> {
                 Some(k) if mark => k.arabic,
                 _ => sym.is_none() && wordcraft_fonts::word::is_arabic_script(dc),
             };
-            // A mark is set like the character it belongs to, as for `complex`: in small capitals at
-            // that character's size, even when the run's font already draws the mark, so the two
-            // stay in one shaping run, can compose or position together, and match their cluster
-            // whole (#7865, #8571). Any other character: Small Caps draws lowercase letters, and
-            // the space and ideographic space, at the small-caps size, as Word does; a no-break
-            // space, digits and punctuation keep the full size (#7062).
-            let small = match cur {
-                Some(k) if mark => k.small,
-                _ => rc.small_caps && !rc.caps && (c.is_lowercase() || c == ' ' || c == '\u{3000}'),
-            };
+            let small = Self::small_caps(rc, cur, c, mark);
             let key = SegKey { face, small, complex, arabic, rtl, twin_height };
             match cur {
                 Some(previous) if previous.same(&key) => {}
