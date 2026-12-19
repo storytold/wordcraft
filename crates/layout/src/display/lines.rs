@@ -4,7 +4,7 @@ use super::options::DisplayOptions;
 use super::page::{char_box, stroke_of};
 use super::paint::Stroke;
 use super::{
-    Block, Border, ClKind, DeleteMark, Document, Draw, InlineObject, InsertMark, LineEnd, MItem, MarkFont, ParaLayout, Path, Rect, Rgb, SectionStart,
+    Block, Border, ClKind, DeleteMark, Document, Draw, InlineObject, InsertMark, LineEnd, MItem, ParaLayout, Path, Rect, Rgb, SectionStart,
     Spin, StoryRef, TextColor, Underline,
 };
 use crate::display::Paint;
@@ -651,7 +651,9 @@ fn formatting_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                     out.push(Draw::Mark { x: cx + ((nx - cx) / 2.0 - size * 0.3).max(0.0), baseline: base, size, ch: arrow, color: None, font: None })
                 }
                 ClKind::LineBreak if marks.paragraphs => {
-                    out.push(Draw::Mark { x: cx + 1.0, baseline: base, size, ch: '↵', color: None, font: None })
+                    // Word's Chinese locale draws a manual line break (Shift+Enter) as a down
+                    // arrow ↓, distinct from the ↵ paragraph mark, so the two can't be confused.
+                    out.push(Draw::Mark { x: cx + 1.0, baseline: base, size, ch: '↓', color: None, font: None })
                 }
                 ClKind::PageBreak | ClKind::ColumnBreak if marks.paragraphs => {
                     let label = if c.kind == ClKind::PageBreak { '⤓' } else { '⇥' };
@@ -671,7 +673,7 @@ fn formatting_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 _ => {}
             }
         }
-        // A deleted paragraph mark that isn't shown (no markup, or its mark is Hidden) draws no ¶.
+        // A deleted paragraph mark that isn't shown (no markup, or its mark is Hidden) draws no ↵.
         let mark_gone =
             para.is_some_and(|p| p.mark.del.is_some() && (!opts.markup || opts.revisions.hides_deletion(doc.move_name(p.mark.del).is_some())));
         if line.end == LineEnd::Para && marks.paragraphs && !mark_gone {
@@ -691,19 +693,15 @@ fn formatting_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 (Some(r), None) => Some(m.insert_color.unwrap_or_else(|| by_author(r))),
                 _ => None,
             });
-            // The last paragraph of a section ends in a section break instead of a plain ¶.
+            // The last paragraph of a section ends in a section break instead of a plain ↵.
             if let Some(start) = section_break_after(doc, story, path) {
                 let (x0, x1) = if line.rtl { (x + line.left, ex - 2.0) } else { (ex + 2.0, x + line.right) };
                 section_break_mark(start, x0, x1, base, size, alpha, out);
             } else {
-                // Drawn in the paragraph mark's own font, weight and slant, as Word does (the
-                // mark's style is the paragraph's first); a face without a ¶ keeps the fixed one.
-                let font = pl.styles.first().filter(|s| s.face.glyph_for('¶') != 0).map(|s| MarkFont {
-                    face: s.face,
-                    synth_bold: s.synth_bold,
-                    synth_italic: s.synth_italic,
-                });
-                out.push(Draw::Mark { x: mx, baseline: base, size, ch: '¶', color, font });
+                // Word draws a paragraph mark as a bent return arrow ↵ in a fixed face and its
+                // editing-mark colour, never as a ¶ glyph that reads like printable text. Keep the
+                // size following the paragraph's font size (Word does too), but not family/weight.
+                out.push(Draw::Mark { x: mx, baseline: base, size, ch: '↵', color, font: None });
             }
         }
     }

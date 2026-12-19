@@ -8,14 +8,15 @@ use craft::ui::contract::{
     Bind, CollectionEvent, ColumnSpec, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, TooltipSpec, clicked,
 };
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
-use craft::ui::display::{Picture, PictureSize, Shade, Text};
+use craft::ui::display::{Divider, Picture, PictureSize, Shade, Text};
 use craft::ui::form::Field;
+use craft::ui::layout_components::Row;
 use craft::ui::list::{List, ListRow};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::textures::Revision;
 use craft::ui::runtime::env::{Env, Label};
-use craft::ui::layout_components::{Row, Stack};
 use craft::ui::sections::{DialogRole, FooterButton};
+use craft::ui::style::SurfaceKind;
 use egui::{ColorImage, Context, Ui, Vec2, vec2};
 use serde_json::{Value, json};
 
@@ -173,9 +174,9 @@ impl ManageStylesDialog {
         if let Some(alphabetical) = picked {
             self.alphabetical = alphabetical;
         }
-        // A band between the filter row and the list, so the dropdowns read as the dialog's
-        // controls and the rows as the content (#10131 user report).
-        ui.add_space(8.0);
+        // The two dropdowns are controls, not styles. A rule makes the line between the filter
+        // row and the list it filters visible instead of leaving them to run together (#UI).
+        Divider::horizontal().show(ui);
         let reveal = (self.revealed != self.selected).then(|| self.selected.clone());
         self.revealed = self.selected.clone();
         let mut selection = Selection::single(self.selected.clone());
@@ -183,6 +184,9 @@ impl ManageStylesDialog {
         let source = keyed(styles, |st| text_of(st, "id"));
         let mut list = List::<String>::new(label(tl!("Styles")))
             .header(false)
+            // A framed list is a clear "picker" region, separate from the controls above and the
+            // selected style's details below (#UI).
+            .surface(SurfaceKind::Frame)
             .columns(vec![ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))])
             .select(SelectMode::Single)
             // The list scrolls its own rows, as main's 200 pt box did, so the dialog's body (which scrolls when the
@@ -222,62 +226,41 @@ impl ManageStylesDialog {
         if self.styles.is_empty() {
             Text::new(label(tl!("No styles match this filter."))).shade(Shade::Muted).show(ui);
         }
-        // Header tools: New Style stays reachable with no rows (that is how the first custom
-        // style gets created, based on Normal; #10124 review); Import/Export opens the Organizer
-        // and needs no current style, so it sits at the header's right (#10131 user report).
-        let based_on = self.current()
-            .map(|st| text_of(st, "name").to_owned())
-            .unwrap_or_else(|| "Normal".to_owned());
-        Row::new().show(ui, |ui, _| {
-            if action(ui, "new", label(tl!("New Style…")), true, Some(label(tl!("Creates a style based on the current selection or Normal.")))) {
-                self.requests.push(Request::New(based_on.clone()));
-            }
-            ui.add_space(16.0);
-            if action(ui, "import_export", label(tl!("Import/Export…")), true, None) {
-                self.requests.push(Request::ImportExport);
-            }
-        });
-        ui.add_space(8.0);
-        // Info card: the selected style's preview, description and its two visibility checkboxes
-        // as one block, so they read as the style's details instead of loose rows.
+        // New Style and Import/Export live in the dialog's footer, on the bottom line with Close.
+        // The details below describe the selected style, not the list: a rule separates the two.
+        Divider::horizontal().show(ui);
         let Some(cur) = self.current().cloned() else { return };
         let ty = text_of(&cur, "type");
-        Stack::new().show(ui, |ui, _| {
-            let lines = if ty == "table" { 3.0 } else { 2.0 };
-            let room = vec2(ui.available_width(), lines * ui.text_style_height(&egui::TextStyle::Body));
-            self.room = Some((room, Env::of(ui).view().mode()));
-            if let Some((key, image)) = &self.preview {
-                let image = image.clone();
-                let make = move || image.clone();
-                Picture::new(label(tl!("Preview")), self.made, &make).revision(key.styles).extent(PictureSize::DevicePixels).show(ui);
+        let lines = if ty == "table" { 3.0 } else { 2.0 };
+        let room = vec2(ui.available_width(), lines * ui.text_style_height(&egui::TextStyle::Body));
+        self.room = Some((room, Env::of(ui).view().mode()));
+        if let Some((key, image)) = &self.preview {
+            let image = image.clone();
+            let make = move || image.clone();
+            Picture::new(label(tl!("Preview")), self.made, &make).revision(key.styles).extent(PictureSize::DevicePixels).show(ui);
+        }
+        Text::new(label(describe(&cur))).shade(Shade::Muted).show(ui);
+        let style = self.selected.clone();
+        if ty != "table" {
+            let gallery = flag(&cur, "inGallery", false);
+            if let Some(on) =
+                Checkbox::new(Bind::given(gallery)).label(label(tl!("Show in the Styles gallery"))).id_salt("gallery").show(ui).value().copied()
+            {
+                self.requests.push(Request::Visibility { style: style.clone(), gallery: Some(on), hidden: None });
             }
-            Text::new(label(describe(&cur))).shade(Shade::Muted).show(ui);
-            ui.add_space(4.0);
-            let style = self.selected.clone();
-            if ty != "table" {
-                let gallery = flag(&cur, "inGallery", false);
-                if let Some(on) =
-                    Checkbox::new(Bind::given(gallery)).label(label(tl!("Show in the Styles gallery"))).id_salt("gallery").show(ui).value().copied()
-                {
-                    self.requests.push(Request::Visibility { style: style.clone(), gallery: Some(on), hidden: None });
-                }
-            }
-            let hidden = flag(&cur, "hidden", false);
-            if let Some(on) = Checkbox::new(Bind::given(hidden)).label(label(tl!("Hide from style lists"))).id_salt("hidden").show(ui).value().copied() {
-                self.requests.push(Request::Visibility { style: style.clone(), gallery: None, hidden: Some(on) });
-            }
-        });
-        ui.add_space(8.0);
-        // Bottom action bar: the destructive Delete apart from the main actions.
+        }
+        let hidden = flag(&cur, "hidden", false);
+        if let Some(on) = Checkbox::new(Bind::given(hidden)).label(label(tl!("Hide from style lists"))).id_salt("hidden").show(ui).value().copied() {
+            self.requests.push(Request::Visibility { style: style.clone(), gallery: None, hidden: Some(on) });
+        }
         let builtin = flag(&cur, "builtIn", true);
         let table = ty == "table";
-        Row::new().show(ui, |ui, _| {
-            if action(ui, "delete", label(tl!("Delete")), !builtin, Some(label(tl!("Built-in styles can't be deleted.")))) {
-                self.requests.push(Request::Delete(self.selected.clone()));
-            }
-            ui.add_space(16.0);
+        Row::new().wrap(true).show(ui, |ui, _| {
             if action(ui, "modify", label(tl!("Modify…")), !table, Some(label(tl!("Table styles are edited from Table Design.")))) {
-                self.requests.push(Request::Modify(self.selected.clone()));
+                self.requests.push(Request::Modify(style.clone()));
+            }
+            if action(ui, "delete", label(tl!("Delete")), !builtin, Some(label(tl!("Built-in styles can't be deleted.")))) {
+                self.requests.push(Request::Delete(style.clone()));
             }
         });
     }
@@ -296,7 +279,29 @@ impl StackDialog for ManageStylesDialog {
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<()>> {
         let close = [FooterButton::new(label(tl!("Close")), DialogRole::Cancel)];
-        let shown = Dialog::new(label(tl!("Manage Styles"))).buttons(close).show(ui, |ui, _| self.body(ui));
+        // A new style is based on the selected one (or Normal). Import/Export needs no selection.
+        // Both sit on the footer's bottom line with Close, on the left (footer content fills the
+        // start of the buttons' row), so they read as dialog-wide actions, not list-row actions.
+        let based_on = self.current().map(|st| text_of(st, "name").to_owned()).unwrap_or_else(|| "Normal".to_owned());
+        let new_clicked = std::cell::Cell::new(false);
+        let import_clicked = std::cell::Cell::new(false);
+        let shown = Dialog::new(label(tl!("Manage Styles")))
+            .footer(|ui, _| {
+                if action(ui, "new", label(tl!("New Style…")), true, None) {
+                    new_clicked.set(true);
+                }
+                if action(ui, "import_export", label(tl!("Import/Export…")), true, None) {
+                    import_clicked.set(true);
+                }
+            })
+            .buttons(close)
+            .show(ui, |ui, _| self.body(ui));
+        if new_clicked.get() {
+            self.requests.push(Request::New(based_on));
+        }
+        if import_clicked.get() {
+            self.requests.push(Request::ImportExport);
+        }
         shown.output.closed.map(|_| DialogResult::Ok(()))
     }
 

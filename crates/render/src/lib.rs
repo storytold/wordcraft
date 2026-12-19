@@ -156,7 +156,7 @@ pub struct RenderOptions {
     pub display: DisplayOptions,
     /// Paper colour (page colour from Design › Page Color, else white).
     pub paper: Rgb,
-    /// Colour for formatting marks.
+    /// Colour for formatting marks: Word's editing-mark blue by default.
     pub mark_color: Rgb,
     /// Thicken glyphs slightly the way macOS draws text on screen ("font smoothing"), so pages
     /// look like they do in other Mac apps: 0 is none, 1 the system's default strength
@@ -296,7 +296,7 @@ impl Default for RenderOptions {
         RenderOptions {
             display: DisplayOptions::default(),
             paper: Rgb::WHITE,
-            mark_color: Rgb(0x2B, 0x57, 0x9A),
+            mark_color: Rgb(0x6A, 0xAD, 0xF9),
             text_darkening: 0.0,
             baseline_snap: false,
             hinting: false,

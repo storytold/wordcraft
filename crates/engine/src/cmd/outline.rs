@@ -369,18 +369,19 @@ fn set_levels(s: &mut Session, level: Option<u8>) -> CmdResult {
     sel_result(s)
 }
 
-/// The headings hidden under collapsed headings in the selection, with their levels: promoting
-/// or demoting a collapsed heading carries them along (Outline view only).
-pub(crate) fn hidden_subheadings(s: &Session) -> Vec<(usize, u8)> {
+/// The headings hidden under the collapsed roots in `roots` (block indices whose own heading
+/// level will change in this command), with their levels: promoting or demoting a collapsed
+/// heading carries its own children along (Outline view only). Another, unchanged collapsed root
+/// in the selection must not have its hidden child promoted (#10123 review).
+pub(crate) fn hidden_subheadings(s: &Session, roots: &std::collections::BTreeSet<usize>) -> Vec<(usize, u8)> {
     if s.view.mode != ViewMode::Outline || s.view.outline.collapsed.is_empty() {
         return Vec::new();
     }
-    let Some((i0, i1)) = selected_blocks(s) else { return Vec::new() };
     let levels = ol::levels(&s.doc);
     let hidden = ol::hidden(&levels, &s.view.outline.view());
     let mut out = Vec::new();
     for &(h, _) in &s.view.outline.collapsed {
-        if h < i0 || h > i1 {
+        if !roots.contains(&h) {
             continue;
         }
         for j in h + 1..ol::subtree_end(&levels, h) {

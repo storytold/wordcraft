@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, PoisonError};
 
 use serde_json::{Value, json};
-use wordcraft_doc::control::control_covers_path;
 use wordcraft_doc::eq::{EncloseShape, EncloseStyle, Enclosure};
 use wordcraft_doc::props::{Border, CharProps, Highlight, Rgb, TextColor, Underline, VertAlign};
 use wordcraft_doc::resolve::ResolvedChar;
@@ -296,7 +295,7 @@ fn apply_to_mark(
     // content-locked control, so preflight every range before the first write (#10123 round-5
     // review, styles.rs:641). Text shading does the same at its own entry point.
     if let Some(rows) = column_rows(s) {
-        crate::cmd::para::check_ranges_unlocked(s)?;
+        crate::cmd::para::check_ranges_unlocked(s, write_mark)?;
         for (a, b) in rows {
             // `selectAllTables` can admit a collapsed cell paragraph nested past
             // `PARA_WALK_DEPTH`, but `format_range` walks no deeper and silently skips it; the
@@ -309,8 +308,6 @@ fn apply_to_mark(
                     wordcraft_doc::PARA_WALK_DEPTH
                 )));
             }
-            // Text-only writes (No Color shading over a char-style column) must not reach the
-            // paragraph mark even when the run covers the whole paragraph (#10123 review).
             if write_mark {
                 s.doc.format_range(&a, &b, f)?;
             } else {
@@ -953,7 +950,7 @@ fn check_write_range_unlocked(s: &Session, a: &Pos, b: &Pos) -> Result<(), CmdEr
     let positions = s.doc.paths_between(a, b).into_iter()
         .map(|path| Pos { story: a.story, path, off: 0 })
         .collect::<Vec<_>>();
-    super::para::check_ranges_unlocked(s)?;
+    super::para::check_ranges_unlocked(s, true)?;
     let wrappers = s.doc.locked_wrappers_at(&positions);
     if wrappers.into_iter().any(|locked| locked) {
         return Err(CmdError::Disabled("text formatting: selected text is inside a locked content control".into()));
@@ -963,13 +960,10 @@ fn check_write_range_unlocked(s: &Session, a: &Pos, b: &Pos) -> Result<(), CmdEr
         .map(|r| (r.content_start(), r.end.clone()))
         .collect::<Vec<_>>();
     if locked.iter().any(|(cs, end)| {
-        // A whole-paragraph path check would wrongly refuse an unlocked suffix of a paragraph
-        // that also holds a separate locked inline control: the selection offsets are what matter
-        // within one paragraph. Use path coverage only for a range spanning paragraphs, where a
-        // control can close at a boundary (#10123 local review, format.rs:973).
-        let whole_para = a.path != b.path
-            && (control_covers_path(cs, end, &a.path) || control_covers_path(cs, end, &b.path));
-        whole_para || ((&a.path, a.off) < (&end.path, end.off) && (&b.path, b.off) > (&cs.path, cs.off))
+        // Compare the actual write boundaries: a selection that starts after a locked inline
+        // control in the same paragraph and ends in editable text does not touch the control
+        // (#10123 review: a path-only `control_covers_path` match wrongly refused it).
+        (&a.path, a.off) < (&end.path, end.off) && (&b.path, b.off) > (&cs.path, cs.off)
     }) {
         return Err(CmdError::Disabled("text formatting: selected text is inside a locked content control".into()));
     }
@@ -1083,12 +1077,11 @@ fn compute_state(s: &Session) -> Value {
         if all.iter().all(|r| f(r) == v0) { v0 } else { Value::Null }
     };
     // A selected text box shows its own (first) paragraph's style, like its text's formatting.
-    // A non-collapsed selection shows its FIRST paragraph's style: reading the focus (the
-    // selection's end) resolves the paragraph AFTER the selection, so double-clicking a whole
-    // paragraph highlighted the next paragraph's style (#10131 user report).
-    let at = selected_text_box(s).map_or_else(|| {
-        if s.sel.anchor != s.sel.focus { s.sel.anchor.clone() } else { s.sel.focus.clone() }
-    }, |(a, _)| a);
+    // For a text selection use its start, not `focus`: selecting a whole paragraph ends at the
+    // start of the NEXT paragraph (its mark is part of the selection), so `focus` there would
+    // report the following paragraph's style — a double-click on the body would highlight the
+    // heading below it, and vice versa.
+    let at = selected_text_box(s).map_or_else(|| std::cmp::min(&s.sel.anchor, &s.sel.focus).clone(), |(a, _)| a);
     let style = s.doc.para_at(&at).and_then(|p| p.props.style.clone()).unwrap_or_else(|| "Normal".into());
     let style_name = s.doc.styles.get(&style).map(|st| st.name.clone()).unwrap_or(style.clone());
     let font = same(&|r| json!(r.font));
@@ -1266,6 +1259,26 @@ mod tests {
         assert_eq!(convert("pi is 3.14. next sentence.", "sentence", true), "Pi is 3.14. Next sentence.");
     }
 
+    /// Selecting a whole paragraph puts the selection's focus at the start of the NEXT paragraph
+    /// (its mark is part of the selection). The style shown must be the selected paragraph's.
+    #[test]
+    fn a_whole_paragraph_selection_shows_its_own_style() {
+        use serde_json::json;
+
+        let mut s = crate::Session::new(wordcraft_doc::Document::from_text("body\nheading"));
+        s.run("select.text", &json!({"text": "heading"})).unwrap();
+        s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+
+        s.run("select.text", &json!({"text": "body"})).unwrap();
+        s.run("select.paragraph", &json!({})).unwrap();
+        assert_ne!(s.sel.anchor, s.sel.focus, "the paragraph mark is included, so this is a real selection");
+        assert_eq!(super::state(&s)["style"], json!("Normal"), "a selected body paragraph must not show the heading below it");
+
+        s.run("select.text", &json!({"text": "heading"})).unwrap();
+        s.run("select.paragraph", &json!({})).unwrap();
+        assert_eq!(super::state(&s)["style"], json!("Heading1"), "a selected heading must not show the body paragraph after it");
+    }
+
     #[test]
     fn cached_state_hits_until_selection_format_or_pending_changes() {
         use serde_json::json;
@@ -1290,27 +1303,5 @@ mod tests {
         let e = super::cached_state(&s);
         assert!(!Arc::ptr_eq(&d, &e), "selection change updates format state");
         assert_eq!(e["bold"], json!(false));
-    }
-
-    /// A selection covering a whole paragraph (its focus sits at the NEXT paragraph's start)
-    /// reports the FIRST selected paragraph's style, not the following one's (#10131 user report:
-    /// double-clicking a paragraph highlighted the next paragraph's style in the Styles pane).
-    #[test]
-    fn selection_style_reads_the_anchor_paragraph() {
-        use serde_json::json;
-        use wordcraft_doc::{Path, Pos, StoryRef};
-
-        let mut s = crate::Session::new(wordcraft_doc::Document::new());
-        s.run("document.setText", &json!({"text": "Alpha\nBeta"})).unwrap();
-        s.run("para.style", &json!({"style": "Heading2"})).unwrap();
-        // Move the caret to the second paragraph, then select the whole first paragraph
-        // (anchor at its start, focus at the second paragraph's start).
-        s.run("caret.docEnd", &json!({})).unwrap();
-        let anchor = Pos { story: StoryRef::Body, path: Path::top(0), off: 0 };
-        let focus = Pos { story: StoryRef::Body, path: Path::top(1), off: 0 };
-        s.run("select.range", &json!({"anchor": anchor, "focus": focus})).unwrap();
-        let st = super::cached_state(&s);
-        assert_eq!(st["style"], json!("Heading2"), "a whole-paragraph selection shows its own style");
-        assert_eq!(st["styleName"], json!("Heading 2"));
     }
 }

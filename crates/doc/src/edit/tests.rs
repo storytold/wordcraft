@@ -3868,6 +3868,11 @@ fn adopt_fragment_handles_a_symmetric_ring_without_blowing_up() {
     use crate::styles::{Style, StyleKind, StyleSheet};
     let mut live = doc(&["target"]);
     let mut snap = StyleSheet::empty();
+    // #10123 review: give both sheets the same defaults so `Root` is reused as-is (no rename);
+    // otherwise every destination candidate fails the external-parent check at the first ring
+    // member and the search never runs, hiding a missing budget.
+    snap.default_para = live.styles.default_para.clone();
+    snap.default_chr = live.styles.default_chr.clone();
     let n = 12usize;
     for i in 0..n {
         let id = format!("S{i}");
@@ -3893,7 +3898,7 @@ fn adopt_fragment_handles_a_symmetric_ring_without_blowing_up() {
     {
         let st = Arc::make_mut(&mut live.styles);
         st.upsert(root());
-        for i in 0..n {
+        for i in 0..2 * n {
             let id = format!("T{i}");
             st.upsert(Style {
                 id: id.clone(), name: id.clone(), kind: StyleKind::Paragraph,
@@ -3907,8 +3912,12 @@ fn adopt_fragment_handles_a_symmetric_ring_without_blowing_up() {
     p.props.style = Some("S0".into());
     let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
     // Must complete (bounded search) and import the whole component with a valid ring of 12
-    // distinct ids — not collapse into the self-linked T styles.
+    // distinct ids — not collapse into the self-linked T styles. The search must actually run and
+    // exhaust its trial budget before falling back (#10123 review).
+    super::SEARCH_TRIALS.with(|trials| trials.set(0));
     let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let trials = super::SEARCH_TRIALS.with(|trials| trials.get());
+    assert_eq!(trials, 100_000, "the bounded search spends its full trial budget before falling back");
     let Block::Para(pasted) = &out.blocks[0] else { panic!() };
     let mut seen = std::collections::BTreeSet::new();
     let mut cur_id = pasted.props.style.as_deref().unwrap().to_string();

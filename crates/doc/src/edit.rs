@@ -12,6 +12,14 @@ use crate::props::{CellMergeChange, CellProps, CharProps, ParaProps};
 use crate::{Block, Blocks, DocError, Document, Paragraph, Part, PartKind, Path, Pos, Result, para_block};
 use crate::{Table, table::MAX_TABLE_DEPTH};
 
+/// Test-only: candidate trials the style-reuse search has spent since the last reset, per test
+/// thread so tests running in parallel cannot count each other's trials. Lets the ring test
+/// assert the search budget is actually being exercised (#10123 review).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SEARCH_TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A copied piece of a document: blocks, where the first and last paragraphs may be partial.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct Fragment {
@@ -2877,6 +2885,8 @@ impl Document {
                 // previously went uncharged (#10123 local review round2, edit.rs:2306).
                 if *budget == 0 { return None; }
                 *budget -= 1;
+                #[cfg(test)]
+                SEARCH_TRIALS.with(|trials| trials.set(trials.get() + 1));
                 if !used.insert(candidate.clone()) { continue; }
                 chosen.push(candidate.clone());
                 // Partial validation: once the mapping covers a member's in-component links, check
@@ -3212,7 +3222,11 @@ impl Document {
                         continue;
                     }
                 }
-                let new_id = if self.styles.get(&id).is_none() && !given.contains(&id) {
+                // #10123 review: never install a copy-time `Normal` as the destination fallback.
+                // When the destination omits `Normal`, an import under that id becomes its default
+                // and changes the size of every unstyled paragraph; give the copy a fresh id and
+                // remap the pasted references instead.
+                let new_id = if id != "Normal" && self.styles.get(&id).is_none() && !given.contains(&id) {
                     id.clone()
                 } else {
                     let fresh = (1..=room)
@@ -3245,14 +3259,35 @@ impl Document {
             // (#10123 local review, edit.rs:2545).
             let source_defined: std::collections::BTreeSet<String> = styles.styles.iter().map(|s| s.id.clone()).collect();
             let normal_target = renamed.get("Normal").map(|s| s.as_str()).unwrap_or("Normal");
-            let adopt_link = |want: Option<&String>| -> Option<String> {
+            let adopt_link = |want: Option<&String>, kind: u8| -> Option<String> {
                 let w = want?;
                 if let Some(to) = renamed.get(w) {
-                    Some(to.clone())
-                } else if !source_defined.contains(w) {
-                    Some(normal_target.to_string())
-                } else {
-                    Some(w.clone())
+                    return Some(to.clone());
+                }
+                if source_defined.contains(w) {
+                    return Some(w.clone());
+                }
+                match kind {
+                    // #10123 review: an undefined `based_on` ends the inheritance chain.
+                    0 => None,
+                    // #10123 review: an undefined `next` stays a transition to an undefined style,
+                    // kept clear of any id a real destination style could take.
+                    1 => {
+                        let taken = |c: &str| {
+                            self.styles.get(c).is_some()
+                                || renamed.values().any(|v| v == c)
+                                || pending.iter().any(|(pid, pst)| pid == c || pst.id == c)
+                        };
+                        let mut cand = w.clone();
+                        let mut n = 1u32;
+                        while taken(&cand) {
+                            cand = format!("{w}~{n}");
+                            n += 1;
+                        }
+                        Some(cand)
+                    }
+                    // `linked` resolves through the adopted Normal as before.
+                    _ => Some(normal_target.to_string()),
                 }
             };
             // The copy-time `based_on` as it will exist in the destination after adoption. A
@@ -3260,7 +3295,7 @@ impl Document {
             // parent it inherits from the live parent and cannot be reused. On a repeated paste
             // a child already retargeted to the imported parent still reuses cleanly
             // (#10123 round-9 local review, edit.rs:1984/2045).
-            let adopted_parent = adopt_link(copy_style.based_on.as_ref());
+            let adopted_parent = adopt_link(copy_style.based_on.as_ref(), 0);
             let parent_ok = |candidate: &crate::Style| -> bool {
                 match (&candidate.based_on, &adopted_parent) {
                     (None, None) => true,
@@ -3272,7 +3307,7 @@ impl Document {
             // match but source B was imported as B1, reusing live A would leave Enter on live B
             // (#10123 local R11 review, edit.rs:2140). Dependencies are ordered first so the
             // rename map is already known here.
-            let adopted_next = adopt_link(copy_style.next.as_ref());
+            let adopted_next = adopt_link(copy_style.next.as_ref(), 1);
             let next_ok = |candidate: &crate::Style| -> bool {
                 match (&candidate.next, &adopted_next) {
                     (None, None) => true,
@@ -3283,7 +3318,7 @@ impl Document {
             // A linked paragraph/character pair has the same back-link hazard: a reused character
             // style with `linked = P` would point at the live P after P was imported as P1
             // (local R11 review round4, edit.rs:2284).
-            let adopted_linked = adopt_link(copy_style.linked.as_ref());
+            let adopted_linked = adopt_link(copy_style.linked.as_ref(), 2);
             let linked_ok = |candidate: &crate::Style| -> bool {
                 match (&candidate.linked, &adopted_linked) {
                     (None, None) => true,
@@ -3377,7 +3412,8 @@ impl Document {
             }
             // Free id: import under the original id. Collision (or a differing definition under
             // the same id): import under a fresh id and remap the fragment's references.
-            let new_id = if self.styles.get(&id).is_none() && !given.contains(&id) {
+            // #10123 review: `Normal` is never taken as a fresh fallback id (see above).
+            let new_id = if id != "Normal" && self.styles.get(&id).is_none() && !given.contains(&id) {
                 id.clone()
             } else {
                 let fresh = (1..=room)
@@ -3422,11 +3458,39 @@ impl Document {
         }
         let normal_target = renamed.get("Normal").map(|s| s.as_str());
         let defined: std::collections::BTreeSet<String> = styles.styles.iter().map(|s| s.id.clone()).collect();
+        // Destination ids after this adoption: used below to keep an unresolved `next` free of
+        // any real destination style.
+        let dest_ids: std::collections::BTreeSet<String> =
+            self.styles.styles.iter().map(|s| s.id.clone()).chain(pending.iter().map(|(_, st)| st.id.clone())).collect();
         // Now the rename map is complete: rewrite each imported style's own links with it. A link
-        // to an id the copy-time sheet never defined resolved through Normal in the source; without
-        // the same rewrite here, Enter after a pasted style would bind to an unrelated live style
-        // that happens to reuse the undefined id (#10123 full review, edit.rs:2470). A defined
-        // target that was imported keeps its remap via `renamed`.
+        // to an id the copy-time sheet never defined:
+        //  - `based_on` ends the inheritance chain (no adopted Normal parent, #10123 review);
+        //  - `next` stays a transition to an undefined style, so Enter still clears direct
+        //    numbering and does not see a self-link, while never binding to an unrelated
+        //    destination style that happens to carry the source name (#10123 review);
+        //  - `linked` resolves through the adopted Normal as before.
+        let normalize_based_on = |link: &mut Option<String>| {
+            let Some(current) = link.as_deref().map(str::to_string) else { return };
+            if let Some(to) = renamed.get(&current) {
+                *link = Some(to.clone());
+            } else if !defined.contains(&current) {
+                *link = None;
+            }
+        };
+        let normalize_next = |link: &mut Option<String>| {
+            let Some(current) = link.as_deref().map(str::to_string) else { return };
+            if let Some(to) = renamed.get(&current) {
+                *link = Some(to.clone());
+            } else if !defined.contains(&current) {
+                let mut cand = current.clone();
+                let mut n = 1u32;
+                while dest_ids.contains(&cand) {
+                    cand = format!("{current}~{n}");
+                    n += 1;
+                }
+                *link = Some(cand);
+            }
+        };
         let normalize_link = |link: &mut Option<String>| {
             let Some(current) = link.as_deref() else { return };
             if let Some(to) = renamed.get(current) {
@@ -3436,9 +3500,9 @@ impl Document {
             }
         };
         for (_, mut style) in pending {
-            for link in [&mut style.based_on, &mut style.next, &mut style.linked] {
-                normalize_link(link);
-            }
+            normalize_based_on(&mut style.based_on);
+            normalize_next(&mut style.next);
+            normalize_link(&mut style.linked);
             Arc::make_mut(&mut self.styles).upsert(style);
         }
         let mut out = frag.clone();

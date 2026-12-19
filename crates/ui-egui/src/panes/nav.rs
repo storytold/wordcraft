@@ -283,6 +283,7 @@ fn heading_menu(
     asked: Option<(Path, Pos2, bool, Option<usize>)>,
     id: egui::Id,
     outline_key: u64,
+    read_mode: bool,
 ) -> Option<(Path, &'static str)> {
     // Keep the heading's path, not its row number, and dismiss the menu if the outline changes
     // while it is open. Either guard keeps a destructive action from landing on the heading that
@@ -301,15 +302,18 @@ fn heading_menu(
         set_section_menu_touch(ui.ctx(), id, asked_touch);
     }
     let entries = || {
+        // #10132 review: an edit command is refused while Read Mode is on — the section menu's
+        // modifying entries (Cut, Promote, Demote, Delete) are disabled in the same way.
+        let edit = !read_mode;
         vec![
             Entry::new("nav.select", tl!("Select Section").to_owned()),
             Entry::new("nav.copy", tl!("Copy Section").to_owned()),
-            Entry::new("nav.cut", tl!("Cut Section").to_owned()),
+            Entry::new("nav.cut", tl!("Cut Section").to_owned()).enabled(edit),
             Entry::separator(),
-            Entry::new("nav.promote", tl!("Promote").to_owned()),
-            Entry::new("nav.demote", tl!("Demote").to_owned()),
+            Entry::new("nav.promote", tl!("Promote").to_owned()).enabled(edit),
+            Entry::new("nav.demote", tl!("Demote").to_owned()).enabled(edit),
             Entry::separator(),
-            Entry::new("nav.remove", tl!("Delete Section").to_owned()),
+            Entry::new("nav.remove", tl!("Delete Section").to_owned()).enabled(edit),
         ]
     };
     // The context request names the list's id, so the anchor must keep it to fire. Its rect is
@@ -555,7 +559,10 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     {
         asked = Some((path.clone(), at, true, Some(release_idx)));
     }
+    // #10132 review: heading drag-and-drop reordering (`nav.move`) is an edit and is refused in
+    // Read Mode, like the other section commands.
     if let Some(after) = moved
+        && !app.session.view.read_mode
         && let Some((path, ..)) = items.get(after.key)
     {
         let before = move_before(&outline.shown, &items, &after);
@@ -566,7 +573,7 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         app.canvas.focus_page(ctx);
     }
     let outline_key = section_menu_key(app, &items);
-    if let Some((path, picked)) = heading_menu(ui, tl!("Section"), &out.response, asked, menu_id, outline_key)
+    if let Some((path, picked)) = heading_menu(ui, tl!("Section"), &out.response, asked, menu_id, outline_key, app.session.view.read_mode)
         && items.iter().any(|(item, ..)| item == &path)
     {
         // The menu takes focus away from the canvas; give it back so Command+C copies a section

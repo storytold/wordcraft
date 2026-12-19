@@ -459,20 +459,12 @@ impl StyleSheet {
         let copied = self.copied_defaults_for(&style);
         defaults.overlay(&copied);
         if let Some(t) = table {
+            // #10123 review: apply the same precedence to live and copied default flags — an
+            // explicit table flag still overrides either default, and a saved `false` still
+            // prevents the destination's automatic-spacing default from taking effect. Do not
+            // clear a copied automatic flag merely because the table restates an amount: a live
+            // document's own automatic default survives that restatement too (14 pt, not 0).
             defaults.overlay(&ParaProps { style: None, ..t.clone() });
-            // A table that gives a spacing *amount* replaces the copied default amount; a copied
-            // automatic flag must not survive and turn that fixed amount back into AUTO_SPACING.
-            // Only clear when the copied layer actually supplied the flag: a live document's own
-            // automatic spacing (no paste involved) must not be turned into a fixed 0 pt just
-            // because a cell restates the amount without an auto flag. A paragraph style later in
-            // the chain can still set auto spacing, and a table that explicitly turns it on keeps
-            // it (#10123 R11 review, resolve.rs:279/425; full review, resolve.rs:444/X4I).
-            if t.space_before.is_some() && t.space_before_auto.is_none() && copied.space_before_auto.is_some() {
-                defaults.space_before_auto = None;
-            }
-            if t.space_after.is_some() && t.space_after_auto.is_none() && copied.space_after_auto.is_some() {
-                defaults.space_after_auto = None;
-            }
         }
         let (mut base, _) = self.para_style_props_over(&style, defaults, CharProps::default());
         let mut direct = p.clone();
@@ -689,30 +681,48 @@ mod tests {
         assert_eq!(s.resolve_char_in(None, Some(&table_c), &CharProps::default()).size, 11.0);
     }
 
-    /// R11: a copied automatic-spacing flag must not turn a table style's fixed amount back into
-    /// AUTO_SPACING. Clearing it at the defaults layer keeps explicitly automatic table spacing
-    /// and leaves ordinary paragraphs unchanged (#10123 R11 review, resolve.rs:279/425).
+    /// #10123 review: a copied default's automatic-spacing flag gets the same precedence as a live
+    /// default's flag: a table that only restates the amount (no auto flag) still shows automatic
+    /// spacing (14 pt), as the live document does; an explicit table flag still overrides either
+    /// default, and a saved false still turns the destination's automatic default off.
     #[test]
-    fn copied_auto_spacing_does_not_override_fixed_table_spacing() {
-        let mut s = StyleSheet::builtin();
-        if let Some(n) = s.get_mut("Normal") {
+    fn copied_auto_spacing_has_the_same_precedence_as_live_defaults() {
+        let mut copied = StyleSheet::builtin();
+        if let Some(n) = copied.get_mut("Normal") {
             n.copied_default_para = Some(Box::new(ParaProps {
                 space_before: Some(6.0), space_before_auto: Some(true),
                 space_after: Some(8.0), space_after_auto: Some(true),
                 ..Default::default()
             }));
         }
+        let mut live = StyleSheet::builtin();
+        live.default_para.space_before_auto = Some(true);
+        live.default_para.space_after_auto = Some(true);
+
+        // The same table (amount only, no auto flag) against both representations.
         let table = ParaProps { space_before: Some(0.0), space_after: Some(0.0), ..Default::default() };
-        let p = s.resolve_para_in(&ParaProps::default(), Some(&table));
-        assert_eq!((p.space_before, p.space_after), (0.0, 0.0), "the table's fixed spacing wins");
-        assert!(!p.before_auto && !p.after_auto, "the copied auto flags are cleared for that table");
+        let a = copied.resolve_para_in(&ParaProps::default(), Some(&table));
+        let b = live.resolve_para_in(&ParaProps::default(), Some(&table));
+        assert_eq!((a.space_before, a.space_after), (AUTO_SPACING, AUTO_SPACING), "copied auto spacing survives the table's amount-only restatement");
+        assert_eq!((b.space_before, b.space_after), (AUTO_SPACING, AUTO_SPACING), "a live default's automatic spacing does too");
+        assert!(a.before_auto && a.after_auto && b.before_auto && b.after_auto);
 
+        // An explicit table flag still overrides either default.
         let explicit_auto = ParaProps { space_before_auto: Some(true), space_after_auto: Some(true), ..table.clone() };
-        let p = s.resolve_para_in(&ParaProps::default(), Some(&explicit_auto));
-        assert_eq!((p.space_before, p.space_after), (AUTO_SPACING, AUTO_SPACING));
-        assert!(p.before_auto && p.after_auto, "a table can still turn automatic spacing on");
+        let a = copied.resolve_para_in(&ParaProps::default(), Some(&explicit_auto));
+        assert_eq!((a.space_before, a.space_after), (AUTO_SPACING, AUTO_SPACING));
+        assert!(a.before_auto && a.after_auto, "a table can still turn automatic spacing on");
 
-        let p = s.resolve_para(&ParaProps::default());
+        // A saved false still prevents the destination's automatic-spacing default from taking effect.
+        let mut off = StyleSheet::builtin();
+        off.default_para.space_after_auto = Some(true);
+        if let Some(n) = off.get_mut("Normal") {
+            n.copied_default_para = Some(Box::new(ParaProps { space_after_auto: Some(false), ..Default::default() }));
+        }
+        let p = off.resolve_para(&ParaProps::default());
+        assert!(!p.after_auto, "a copied saved false turns the destination's automatic default off");
+
+        let p = copied.resolve_para(&ParaProps::default());
         assert_eq!(p.space_after, AUTO_SPACING, "copied auto spacing survives outside a table");
     }
 

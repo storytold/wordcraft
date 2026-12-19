@@ -555,42 +555,46 @@ fn skip_para(s: &Session, path: &Path, field_paths: &BTreeSet<Path>) -> bool {
 /// character keeps its original byte offset so cleanup deletes the right span.
 fn live_prefix(s: &Session, p: &wordcraft_doc::Paragraph) -> Option<(Prefix, usize, usize)> {
     let mut live = String::new();
+    let mut visible = String::new();
     let mut bookmark_bytes = 0usize;
     // `ends[live byte offset]` is the original byte offset immediately after that live byte.
-    // A char boundary must keep the value written by the previous char: the next live char may
-    // start later in the original text when tracked-deleted text sits between them.
     let mut ends = vec![0usize];
+    // `visible_ends[visible byte offset]` maps visible-string byte offsets back to live-string
+    // byte offsets, so a prefix found in `visible` can be mapped to the original text via `ends`.
+    let mut visible_ends = vec![0usize];
     for (range, props) in p.run_ranges() {
         if props.del.is_some() {
             continue;
         }
-        // Hidden text (Show Hidden off) is not drawn by layout, so it must not count as evidence
-        // that a visible title survives the prefix cleanup (#10126 review, finding 4901418329).
-        // Resolve character formatting the way layout does: a character style can hide a run
-        // without a direct `hidden` flag (#10126 review, finding 4901569338).
         if s.doc.styles.resolve_char(p.props.style.as_deref(), &props).hidden {
             continue;
         }
         let start = range.start;
         for (at, ch) in p.text[range].char_indices() {
-            let byte_start = live.len();
+            let byte_start_live = live.len();
             live.push(ch);
-            // A bookmark is a U+FFFC anchor with no glyphs. Its bytes occupy `ends`/`live` so the
-            // deletion endpoint still maps to the original text, but the whole-paragraph suffix
-            // guard must not read it as surviving content: `1.1 ` + only an empty bookmark keeps
-            // its number and its bookmark, while `1.1 Scope` is still cleaned (#10126 review).
-            if matches!(p.object_at(start + at), Some(InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. })) {
+            let is_bookmark = matches!(p.object_at(start + at), Some(InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. }));
+            if is_bookmark {
                 bookmark_bytes += ch.len_utf8();
+            } else {
+                let byte_start_vis = visible.len();
+                visible.push(ch);
+                visible_ends.resize(visible.len() + 1, byte_start_live);
+                for k in 1..ch.len_utf8() {
+                    visible_ends[byte_start_vis + k] = byte_start_live + k;
+                }
+                visible_ends[visible.len()] = live.len();
             }
             ends.resize(live.len() + 1, 0);
             for k in 1..ch.len_utf8() {
-                ends[byte_start + k] = start + at + k;
+                ends[byte_start_live + k] = start + at + k;
             }
             ends[live.len()] = start + at + ch.len_utf8();
         }
     }
-    let prefix = parse_prefix(&live)?;
-    let end = ends.get(prefix.bytes).copied().unwrap_or(p.text.len());
+    let prefix = parse_prefix(&visible)?;
+    let live_end = visible_ends.get(prefix.bytes).copied().unwrap_or(live.len());
+    let end = ends.get(live_end).copied().unwrap_or(p.text.len());
     Some((prefix, end, live.len() - bookmark_bytes))
 }
 
@@ -691,12 +695,18 @@ fn style_chain_is_body_text(s: &Session, id: &str) -> bool {
 fn heading_style_id(s: &Session, level: u8) -> Option<String> {
     // A style whose name says "Heading 4" but whose resolved outline is empty is not a heading
     // in this document: applying it would report a new heading the navigation pane cannot show.
+    // Pre-build a resolved-level index once so the fallback scan does not call `resolve_para`
+    // (a linear style-ID lookup) for every style on every level (#10126 review, finding 4854341180).
+    let resolved_levels: std::collections::HashMap<&str, Option<u8>> = s.doc.styles.styles
+        .iter()
+        .map(|st| (st.id.as_str(), resolved_level(s, &st.id)))
+        .collect();
     let eligible = |st: &wordcraft_doc::Style| {
         // A customized TOC style may carry an outline level, but it is never a valid heading
         // target: assigning it would make Clean Manual Numbering skip the paragraph (#10126 review).
         st.kind == StyleKind::Paragraph
             && !is_toc_style(&st.id, &st.name)
-            && resolved_level(s, &st.id) == Some(level)
+            && resolved_levels.get(st.id.as_str()).copied().flatten() == Some(level)
     };
     let builtin = format!("Heading{level}");
     if s.doc.styles.get(&builtin).is_some_and(&eligible) {
@@ -1916,6 +1926,36 @@ fn remap_removed_position(mut pos: Pos, story: StoryRef, removed: &[(Path, usize
     pos
 }
 
+/// True when `paths[idx]` is laid out on the previous paragraph's last line because that
+/// paragraph's mark is hidden (Show Hidden off): layout `place_para_joined` counts the paragraph's
+/// list number but does not draw it. A manual number prefix is then the only visible number and
+/// must not be cleaned (#10126 review, finding 4854787187).
+fn joined_after_hidden_mark(s: &Session, paths: &[wordcraft_doc::Path], idx: usize) -> bool {
+    if idx == 0 {
+        return false;
+    }
+    let (path, prev_path) = (&paths[idx], &paths[idx - 1]);
+    if prev_path.parent() != path.parent() || prev_path.0.len() != path.0.len() {
+        return false;
+    }
+    // With Show Hidden on the paragraph is not joined: its own label is drawn.
+    if s.view.marks || s.prefs.marks.hidden {
+        return false;
+    }
+    let Some(prev) = s.doc.para(StoryRef::Body, prev_path) else { return false };
+    // Layout's `mark_hidden`: the previous paragraph's mark resolves to hidden.
+    let mark_hidden = prev.section.is_none()
+        && s.doc.styles.resolve_char_in(prev.props.style.as_deref(), None, &prev.mark).hidden;
+    if !mark_hidden {
+        return false;
+    }
+    // Layout's `goes_on` guard on the continuing paragraph.
+    let Some(cur) = s.doc.para(StoryRef::Body, path) else { return false };
+    cur.section.is_none()
+        && !s.doc.styles.resolve_para(&cur.props).page_break_before
+        && !s.doc.styles.resolve_para(&cur.props).bidi
+}
+
 fn clean_manual_numbering(s: &mut Session, _v: &Value) -> CmdResult {
     let mut forms = form_counts();
     let mut cleaned = 0u64;
@@ -1979,6 +2019,14 @@ fn clean_manual_numbering(s: &mut Session, _v: &Value) -> CmdResult {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
         let auto = resolved_numbering_is_automatic(s, p) && !empty_numbers.contains(&path);
         if !is_heading(s, p) && !auto {
+            continue;
+        }
+        // A paragraph joined to the previous one through a hidden paragraph mark (Show Hidden off)
+        // has its generated list label counted but not drawn (layout `place_para_joined`). The
+        // manual prefix is then the only visible number and must be kept (#10126 review, finding
+        // 4854787187).
+        if auto && joined_after_hidden_mark(s, &paths, idx) {
+            skipped += 1;
             continue;
         }
         // A pending heading conversion can make today's Heading2 look eligible while Reject All
@@ -2342,6 +2390,27 @@ mod tests {
             assert_eq!(r["cleaned"], json!(1), "template {template:?}: {r}");
             assert_eq!(texts(&s), ["1.1 Zero", "One"], "template {template:?}: keep the prefix whose list renders no number");
         }
+    }
+
+    #[test]
+    fn cleanup_keeps_the_manual_number_when_a_joined_paragraphs_label_is_not_drawn() {
+        // The paragraph after a hidden paragraph mark continues on the previous paragraph's
+        // line: layout counts its automatic list number but does not draw it (place_para_joined).
+        // The manual `1.1 ` is then the only visible number and must stay (#10126 review, finding
+        // 4854787187).
+        let mut s = session("See\n1.1 Scope");
+        let num = s.run("list.define", &json!({"levels": [{"format": "decimal", "text": "%1.", "start": 1}], "apply": false})).unwrap()["num"].as_u64().unwrap() as u32;
+        s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.hidden = Some(true);
+        let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
+        assert_eq!(r["cleaned"], json!(0), "the joined paragraph keeps its manual number: {r}");
+        assert_eq!(texts(&s), ["See", "1.1 Scope"], "the manual prefix is the only visible number");
+        // With Show Hidden on the paragraph is not joined: its generated label is drawn, so the
+        // redundant manual prefix is cleaned.
+        s.view.marks = true;
+        let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
+        assert_eq!(r["cleaned"], json!(1), "{r}");
+        assert_eq!(texts(&s), ["See", "Scope"]);
     }
 
     #[test]

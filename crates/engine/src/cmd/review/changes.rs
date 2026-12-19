@@ -138,6 +138,10 @@ fn resolve_para(
                 Pos { story, path: path.clone(), off: s.doc.para(story, path).map_or(0, |p| p.len()) }
             };
             crate::cmd::controls::check_delete(s, &Pos { story, path: path.clone(), off: 0 }, &end)?;
+            // The enclosing table/row/cell ControlWrap locks are not in `control_ranges`.
+            if enclosing_table_content_locked(s, story, path) {
+                return Err(CmdError::Failed("The contents of this content control can't be edited.".into()));
+            }
             s.doc.remove_block(story, path)?;
             return Ok(Some(0));
         }
@@ -147,6 +151,29 @@ fn resolve_para(
     para.mark.del = None;
     para.touch();
     Ok(None)
+}
+
+/// Whether an enclosing table, row or cell `ControlWrap` is content-locked (its `lock` forbids
+/// editing). `control_ranges` only walks paragraph-level control markers; the locks carried on
+/// the table wrappers around a cell paragraph must be checked before removing its block
+/// (#10131 review).
+fn enclosing_table_content_locked(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -> bool {
+    let mut p = path.clone();
+    loop {
+        let Some((tp, row, col)) = p.cell() else { break };
+        let Some(t) = s.doc.table(story, &tp) else { break };
+        let locked = |w: &wordcraft_doc::ControlWrap| w.open.iter().any(|c| !c.lock.can_edit());
+        if locked(&t.controls) {
+            return true;
+        }
+        if let Some(r) = t.rows.get(row)
+            && (locked(&r.controls) || r.cells.get(col).is_some_and(|c| locked(&c.controls)))
+        {
+            return true;
+        }
+        p = tp;
+    }
+    false
 }
 
 /// Remove the whole paragraph at `path` when a whole-paragraph revision on its mark resolved to
@@ -161,6 +188,9 @@ fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::
     let Some(container) = s.doc.container(story, path) else { return Ok(false) };
     if container.iter().filter(|b| b.as_para().is_some()).count() <= 1 {
         return Ok(false);
+    }
+    if enclosing_table_content_locked(s, story, path) {
+        return Err(CmdError::Failed("The contents of this content control can't be edited.".into()));
     }
     s.doc.remove_block(story, path)?;
     Ok(true)

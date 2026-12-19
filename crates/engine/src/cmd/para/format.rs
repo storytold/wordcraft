@@ -169,7 +169,9 @@ pub(super) fn check_shade_cells_unlocked(s: &Session) -> Result<(), CmdError> {
 /// including a run inside a content-locked control. The character formatter writes each column
 /// range directly; a control's own `lock` does not activate the document-protection guard. Refuse
 /// the whole command if any range is locked, before the first write (#10123 round-4 review).
-pub(crate) fn check_ranges_unlocked(s: &Session) -> Result<(), CmdError> {
+/// `write_mark` is the writer's mark policy: only a writer that also changes the paragraph mark
+/// is refused by the mark check (#10123 review).
+pub(crate) fn check_ranges_unlocked(s: &Session, write_mark: bool) -> Result<(), CmdError> {
     // The character formatter writes each non-empty column segment, clamped to its paragraph.
     // Gather them directly (as `crate::cmd::format::column_rows` does) so a locked run anywhere
     // in a disjoint style column is caught before the first write.
@@ -230,7 +232,7 @@ pub(crate) fn check_ranges_unlocked(s: &Session) -> Result<(), CmdError> {
         } else {
             false
         };
-        if mark_write && locked.iter().any(|(cs, end)| control_covers_path(cs, end, &a.path)) {
+        if write_mark && mark_write && locked.iter().any(|(cs, end)| control_covers_path(cs, end, &a.path)) {
             return Err(CmdError::Disabled("text formatting: a selected paragraph mark is inside a locked content control".into()));
         }
     }

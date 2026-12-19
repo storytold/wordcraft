@@ -555,6 +555,12 @@ impl ClipHistory {
         self.items.is_empty()
     }
 
+    /// Drop history items beyond `len`, restoring a previous state after a rejected operation
+    /// (#10131 review, finding 4841100656).
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.items.truncate(len);
+    }
+
     pub(crate) fn push(&mut self, f: &Fragment, text: &str, styles: Arc<StyleSheet>, numbering: Arc<Numbering>, revisions: Arc<Vec<wordcraft_doc::Revision>>) {
         // Text plus per-paragraph overhead, plus the picture bytes the fragment keeps alive.
         let paras = text.matches('\n').count().saturating_add(f.blocks.len()).saturating_add(f.parts.len()).saturating_add(1);

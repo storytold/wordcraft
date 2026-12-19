@@ -494,7 +494,14 @@ impl Session {
         // `nav.` commands (selection and section navigation) are recorded too: a macro that
         // selects a section before formatting it must replay that selection, not act on whatever
         // happens to be selected next time.
-        let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat" | "tools.cleanUnusedStyles")
+        // `nav.select` is pure but selects a section: like `tools.selectAllTables`, it is
+        // recorded only once it succeeded (see note_successful_selection_for_macro), so a failed
+        // call (an invalid path) never lands in a macro where replay would abort the whole
+        // playback (#10131 review).
+        let record = !matches!(
+            id,
+            "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat" | "tools.cleanUnusedStyles" | "nav.select"
+        )
             && !template_command
             && (mutates || id.starts_with("caret.") || id.starts_with("select.") || id.starts_with("nav."));
         // A password never lands in a recorded macro or Repeat. Neither does a preview stamp:
@@ -560,8 +567,11 @@ impl Session {
     /// succeeds: a failed selection left in a macro would replay before the following formatting
     /// step and silently format a stale selection (#10127 review). It is recorded after the
     /// handler returns Ok, never made a Repeat target (it is not an edit), and keeps passwords out.
+    /// `nav.select` is pure too but selects a section; recording it only after success keeps a
+    /// failed call (an invalid path) out of a macro, where replay would abort the whole playback
+    /// (#10131 review).
     fn note_successful_selection_for_macro(&mut self, id: &str, params: &Value) {
-        if id != "tools.selectAllTables" {
+        if !matches!(id, "tools.selectAllTables" | "nav.select") {
             return;
         }
         let mut kept = params.clone();
@@ -786,6 +796,10 @@ impl Session {
         // Extra selected objects last until something else is edited or selected; formatting
         // them keeps them selected, as in Word.
         let keeps_multi_select = matches!(id, "select.addObject" | "arrange.ungroup")
+            // A no-op `nav.move` (the destination is inside the moved section: `{"moved": 0}`)
+            // leaves the caret where it was. The selected drawing objects stay selected, as they
+            // do for an unchanged selection after the formatting commands below (#10131 review).
+            || (id == "nav.move" && self.sel == *sel_before)
             || (self.sel == *sel_before
                 && matches!(
                     id,

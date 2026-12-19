@@ -2,13 +2,14 @@ use std::borrow::Cow;
 
 use craft::behavior::{IconId, Selection, SelectionChange, keyed};
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
-use craft::ui::contract::{Bind, CollectionEvent, Entry, LeadSource, Props, SelectMode, Show, ShowCollection, ShowContainer, Sizing, clicked};
-use craft::ui::display::Text;
+use craft::ui::contract::{Bind, CollectionEvent, Entry, LeadSource, Pad, Props, SelectMode, Show, ShowCollection, ShowContainer, Sizing, clicked};
+use craft::ui::display::{Divider, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow};
 use craft::ui::menu::Menu;
-use craft::ui::pickers::{Select, SelectLook};
+use craft::ui::pickers::Select;
 use craft::ui::primitives::IconSpec;
+use craft::ui::style::SurfaceKind;
 use egui::Ui;
 use serde_json::{Value, json};
 
@@ -130,48 +131,28 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         .get(&cur)
         .map(crate::i18n::style_name)
         .unwrap_or_else(|| st.get("styleName").and_then(Value::as_str).unwrap_or("").to_string());
-    // The pane's header: the current style, then the actions in one wrapped row, then the
-    // filter - separated so the blocks read as groups instead of one dense strip (#10131 user report).
     Text::new(crate::i18n::fmt(tl!("Current style: {style}"), &[("style", &current_name)])).show(ui);
-    ui.add_space(4.0);
+    // "Update to Match" is deliberately not a button here: the same command lives in the row's
+    // ellipsis and right-click menus (with the clicked style), so a third copy just cluttered the
+    // pane. See `style_row_entries` / the "update" menu arm.
+    // The pane-level controls that act on the current selection sit together at the top.
+    // "Update to Match" is intentionally absent: it works on a specific style, so it stays in
+    // the list's row menu. New/Manage Styles open dialogs and sit below the list instead.
     Row::new().wrap(true).show(ui, |ui, _| {
-        if Button::new(tl!("New Style…").to_owned()).show(ui).clicked() {
-            // PLAN: assumed `dialogs::open(app, name, &Value) -> Option<DialogId>` (dg.A2, dialogs-w13)
-            let _ = crate::dialogs::open(app, "newStyle", &Value::Null);
-        }
-        if Button::new(tl!("Update to Match").to_owned()).show(ui).clicked() {
-            let _ = app.run("styles.updateToMatch", json!({}));
+        if clicked(&ToggleButton::new(tl!("Style Inspector").to_owned(), Bind::given(app.session.view.style_inspector)).show(ui).response) {
+            let _ = app.run("styles.inspector", json!({}));
         }
         if Button::new(tl!("Clear").to_owned()).show(ui).clicked() {
             let _ = app.run("format.clear", json!({}));
         }
     });
-    ui.add_space(6.0);
-    // The management row: Manage Styles and the Style Inspector toggle together.
-    Row::new().show(ui, |ui, _| {
-        if Button::new(tl!("Manage Styles…").to_owned()).show(ui).clicked() {
-            let _ = app.run("styles.manage", json!({}));
-        }
-        ui.add_space(8.0);
-        if clicked(&ToggleButton::new(tl!("Style Inspector").to_owned(), Bind::given(app.session.view.style_inspector)).show(ui).response) {
-            let _ = app.run("styles.inspector", json!({}));
-        }
-    });
-    ui.add_space(6.0);
     // The same Show filter as Manage Styles, kept between runs. Used styles by default: an
-    // unreferenced linked character twin ("标题 7 字符") stays out of this pane too. Drawn as a
-    // normal select (not quiet) so the filter is findable at a glance.
+    // unreferenced linked character twin ("标题 7 字符") stays out of this pane too.
     let mut filter = app.ui.styles_pane_filter;
     let options: Vec<Entry<StyleFilter>> = [StyleFilter::InUse, StyleFilter::All, StyleFilter::Custom]
         .into_iter()
         .map(|f| Entry::new(f, tl!(f.label()).to_owned()))
         .collect();
-    let _ = Select::new(tl!("Show:").to_owned(), Bind::bound(&mut filter), &options)
-        .id_salt("styles_pane_filter")
-        .sizing(Sizing::Content)
-        .show(ui);
-    app.ui.styles_pane_filter = filter;
-    ui.add_space(6.0);
     // One source of truth with Manage Styles: `manage_list` folds a linked pair into its
     // paragraph half, marks `inUse`/`custom` for the filter, and carries `useCount`.
     let all = wordcraft_engine::cmd::para::manage_list(&app.session, false);
@@ -224,18 +205,46 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
     let names: Vec<(usize, String)> = list.iter().enumerate().map(|(at, s)| (at, s.1.clone())).collect();
     let source = keyed(&names, |name: &(usize, String)| name.0).with_text(|name: &(usize, String)| Cow::Borrowed(name.1.as_str()));
     let current = list.iter().position(|s| s.0 == cur);
-    // The task pane's body scrolls, and a collection owns its own scroll: the list shows this many styles and scrolls
-    // the rest itself.
-    let out = List::<usize>::new(tl!("Styles").to_owned())
-        .max_rows(18)
-        .select(SelectMode::Single)
-        .row_menu()
-        .selection(Bind::given(current.map_or_else(Selection::default, Selection::single)))
-        .show_items(ui, &source, &mut |key, _| {
-            let (_, name, is_char, _, _, _) = &list[*key];
-            // The marker tells a character style from a paragraph style.
-            ListRow::new(name.clone()).trailing(if *is_char { "a" } else { "¶" })
-        });
+    // The filter and the list are one control: the dropdown selects what the list shows, so they
+    // share a frame. This keeps the filter from reading as a stray button above the styles (#UI).
+    let mut out = None;
+    Stack::new().surface(SurfaceKind::Frame).pad(Pad::Regular).show(ui, |ui, _| {
+        let _ = Select::new(tl!("Show:").to_owned(), Bind::bound(&mut filter), &options)
+            .id_salt("styles_pane_filter")
+            // Keep the field's edge so the filter reads as a control, but size it to its content:
+            // a full-width field overflows the narrowest dockable pane (178 pt).
+            .sizing(Sizing::Content)
+            .show(ui);
+        Divider::horizontal().show(ui);
+        // The task pane's body scrolls, and a collection owns its own scroll: the list shows this many styles and scrolls
+        // the rest itself.
+        out = Some(
+            List::<usize>::new(tl!("Styles").to_owned())
+                .max_rows(18)
+                .select(SelectMode::Single)
+                .row_menu()
+                .selection(Bind::given(current.map_or_else(Selection::default, Selection::single)))
+                .show_items(ui, &source, &mut |key, _| {
+                    let (_, name, is_char, _, _, _) = &list[*key];
+                    // Keep the type marker next to the name, in a fixed-width leading slot, so it reads
+                    // as part of the style rather than a stray glyph stranded on the far right (#UI).
+                    let glyph = if *is_char { "a" } else { "¶" };
+                    ListRow::new(name.clone()).lead_text(glyph.to_owned(), "¶a".to_owned())
+                }),
+        );
+    });
+    app.ui.styles_pane_filter = filter;
+    // The two dialog-opening actions sit at the very bottom, under the list: New Style and
+    // Manage Styles change the style set rather than the selection above.
+    Row::new().wrap(true).show(ui, |ui, _| {
+        if Button::new(tl!("Manage Styles…").to_owned()).show(ui).clicked() {
+            let _ = app.run("styles.manage", json!({}));
+        }
+        if Button::new(tl!("New Style…").to_owned()).show(ui).clicked() {
+            let _ = crate::dialogs::open(app, "newStyle", &Value::Null);
+        }
+    });
+    let Some(out) = out else { return };
     let secondary_pointer = ui.input(|i| i.pointer.secondary_pressed() || i.pointer.secondary_down() || i.pointer.secondary_released());
     let mut asked = None;
     let mut picked_style = None;

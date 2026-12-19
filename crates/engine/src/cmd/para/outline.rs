@@ -147,16 +147,6 @@ fn preceding_heading_level(s: &Session, story: wordcraft_doc::StoryRef, path: &w
 /// promoted becomes a heading at the level of the heading before it (Heading 1 when there is
 /// none) and can't be demoted further; a list item changes list level like Shift+Tab / Tab.
 pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
-    let table_paragraphs = s.column.as_ref().is_some_and(|c| c.table_paragraphs);
-    // Outline view: the headings hidden under a collapsed heading move a level with it. A
-    // table-paragraph selection resolves to exact cross-story targets, so a carry computed from
-    // the merged selection would also move collapsed headings outside the selected tables. Skip
-    // the carry there; ordinary collapsed-heading selections keep it (#10127 review).
-    let carried = if table_paragraphs {
-        Vec::new()
-    } else {
-        crate::cmd::outline::hidden_subheadings(s)
-    };
     let (a, b) = s.sel.ordered();
     // Styles › Select All Instances installs a disjoint column whose instances can sit in
     // different stories. `selected_paths()` drops the story and `paths_between()` only reads
@@ -228,7 +218,6 @@ pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
     // here, before the lock preflight, would leave those definitions behind when a later target
     // is locked and the command fails. Plan only the level; resolve the id after preflight
     // (#10123 local review, outline.rs:221/238).
-    let target_plan_start = plan.len();
     for ((story, path), before) in targets.iter().zip(befores.iter()) {
         let Some(p) = s.doc.para(*story, path) else { continue };
         let at = wordcraft_doc::Pos { story: *story, path: path.clone(), off: 0 };
@@ -254,16 +243,18 @@ pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
             (None, None) => {}
         }
     }
-    // Hidden subheadings move *with* their collapsed parent. If the selected parent itself has no
-    // change (a Heading1 cannot promote), promoting its Heading2 child on its own would make them
-    // siblings while the parent stays put — nothing was actually promoted (#10123 local review,
-    // outline.rs:238). Only carry children when a selected target is really moving.
-    if plan.len() > target_plan_start {
-        for (j, h) in &carried {
-            let n = if promote { h.saturating_sub(1).max(1) } else { (h + 1).min(9) };
-            if n != *h {
-                plan.push(Planned::Heading(wordcraft_doc::Pos::body(*j, 0), n));
-            }
+    // Hidden subheadings move *with* their collapsed parent. #10123 review: build the carry plan
+    // from the collapsed roots whose own heading level changes in this plan — promoting one style
+    // match must not promote a hidden child of a different, unchanged collapsed Heading1.
+    let changed_roots: std::collections::BTreeSet<usize> = plan.iter().filter_map(|p| match p {
+        Planned::Heading(at, _) if at.story == wordcraft_doc::StoryRef::Body && at.path.0.len() == 1 => Some(at.path.0[0] as usize),
+        _ => None,
+    }).collect();
+    let carried = crate::cmd::outline::hidden_subheadings(s, &changed_roots);
+    for (j, h) in &carried {
+        let n = if promote { h.saturating_sub(1).max(1) } else { (h + 1).min(9) };
+        if n != *h {
+            plan.push(Planned::Heading(wordcraft_doc::Pos::body(*j, 0), n));
         }
     }
     let locked_targets: Vec<wordcraft_doc::Pos> = plan.iter().map(|p| match p {

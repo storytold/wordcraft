@@ -91,7 +91,7 @@ struct PagePointer<'a> {
 
 /// The page under `p` and the point on it. With Hide White Space the pages' rects overlap in the margins it hides: a
 /// point there belongs to the page whose shown band is nearest, so a click just past one page's text is still on it.
-fn page_of(pages: &[PlacedPage], p: Pos2) -> Option<(usize, f32, f32)> {
+pub(crate) fn page_of(pages: &[PlacedPage], p: Pos2) -> Option<(usize, f32, f32)> {
     let away = |pl: &PlacedPage| {
         let y = p.y - pl.rect.min.y;
         (pl.band.0 - y).max(0.0).max(y - pl.band.1)
@@ -437,7 +437,13 @@ pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages
     if app.session.math.is_some() {
         return;
     }
-    if secondary_click_in_selection(app, layout, page, point) {
+    // Right-click on a picture/shape/text box: select it, as the tool path's `objects::select_at`
+    // does; without a PageBody the fallback hit-tests the placed pages directly. Otherwise a
+    // second right-click over another picture opens the menu without selecting it, and its
+    // commands act on the earlier selection (#10132 review).
+    if crate::objects::select_at_pages(app, layout, pages, at) {
+        app.canvas.context_issue = None;
+        app.canvas.context_synonyms = None;
         return;
     }
     // In Read Mode the focus story may belong to a header/footer the user is not clicking.

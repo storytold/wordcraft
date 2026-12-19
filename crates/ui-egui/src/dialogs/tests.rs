@@ -3040,8 +3040,8 @@ fn cell_margins_dialog_converts_a_typed_length_back_to_points() {
     assert!(left.is_some_and(|l| (l - 28.35).abs() < 0.5), "1 cm is about 28.35 pt: {left:?}");
 }
 
-/// #7980: the Organizer shows this document's styles and the other file's side by side, with Copy, Delete and
-/// Rename between them and the template chooser under the list it controls.
+/// #7980: the Organizer shows this document's styles and the other file's side by side, with the two
+/// directional transfer buttons, Delete and Rename between them and the template chooser under the list it controls.
 #[test]
 fn organizer_shows_both_lists_and_its_buttons() {
     use egui::accesskit::Role;
@@ -3056,8 +3056,9 @@ fn organizer_shows_both_lists_and_its_buttons() {
     // Each list is wider than the button column between them, empty (no other file) or not.
     let rename = rect(&h, Role::Button, "Rename…");
     assert!(mine.width() > rename.width() && other.width() > rename.width(), "the lists are wider than the buttons: {mine:?} {other:?} {rename:?}");
-    // The ribbon has its own Copy: the one that counts stands between the lists.
-    for name in ["Copy", "Delete", "Rename…"] {
+    // The ribbon has its own Copy: the one that counts stands between the lists. The two
+    // transfer buttons name their direction so the user never has to guess which way a click goes.
+    for name in ["← Copy", "Export →", "Delete", "Rename…"] {
         let between = h
             .query_all(egui_kittest::kittest::By::new().role(Role::Button).label(name))
             .any(|b| b.rect().left() >= mine.right() - 1.0 && b.rect().right() <= other.left() + 1.0);
@@ -3639,6 +3640,13 @@ fn modify_style_fractional_spacing_in_lines_survives_paragraph_tab_focus() {
 
 /// #5833: opening Modify Style and clicking OK with no edits preserves the style's own properties
 /// without saving unedited values, so derived styles continue inheriting updates from their base style.
+#[test]
+#[test]
+#[test]
+#[test]
+#[test]
+#[test]
+#[test]
 #[test]
 fn modify_style_ok_with_no_edits_preserves_own_properties_and_base_inheritance() {
     let mut app = app_with("Some document text.");

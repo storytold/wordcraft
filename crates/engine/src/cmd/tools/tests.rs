@@ -2244,6 +2244,23 @@ fn macro_records_nav_select() {
     assert_eq!(s.sel.anchor.path, wordcraft_doc::Path::top(0), "playback reselects the recorded section");
 }
 
+/// #10131 review: a failed nav.select (an invalid path) is not recorded. A recorded failure would
+/// make the macro replay abort on that step and skip everything after it.
+#[test]
+fn failed_nav_select_is_not_recorded_in_a_macro() {
+    let mut s = Session::new(Document::from_text("One\nTwo"));
+    s.set_selection(crate::Selection::caret(wordcraft_doc::Pos::body(0, 0)));
+    s.run("para.heading1", &json!({})).unwrap();
+    s.run("tools.recordMacro", &json!({"name": "bad"})).unwrap();
+    assert!(s.run("nav.select", &json!({"path": [9]})).is_err(), "a path with no paragraph fails");
+    s.run("text.insert", &json!({"text": "x"})).unwrap();
+    s.run("tools.recordMacro", &json!({})).unwrap();
+    let macros = s.run("tools.macros", &json!({})).unwrap();
+    let cmds: Vec<_> = macros["bad"].as_array().unwrap().iter().map(|st| st["command"].as_str().unwrap()).collect();
+    assert_eq!(cmds, ["text.insert"], "the failed nav.select must not be recorded: {macros}");
+    s.run("tools.macros", &json!({"run": "bad"})).unwrap();
+}
+
 #[test]
 fn autocorrect_on_space() {
     let mut s = Session::new(Document::new());

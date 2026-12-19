@@ -116,9 +116,10 @@ pub enum Draw {
     /// An inline chart, diagram or described shape's draws, as one figure with its alt text (for
     /// tagged PDF). `kind` is the graphic's, `None` for a shape (see [`crate::shape_figure_alt`]).
     Figure { alt: String, kind: Option<GraphicKind>, draws: Vec<Draw> },
-    /// A formatting mark (¶ · → ↵) in the UI's mark colour, or in `color` (a tracked
-    /// paragraph mark in its reviser's colour). `font`: the face to draw it in (the ¶ in its
-    /// paragraph mark's font, as Word does); `None` draws it in the fixed mark face.
+    /// A formatting mark (↵ · →, plus section-break labels) in the UI's mark colour, or in
+    /// `color` (a tracked paragraph mark in its reviser's colour). `font` overrides the face;
+    /// formatting marks draw in the fixed mark face so their shape stays a recognisable,
+    /// non-printing mark (as in Word, where a paragraph ends in a bent ↵ arrow, not a ¶ glyph).
     Mark { x: f32, baseline: f32, size: f32, ch: char, color: Option<Rgb>, font: Option<MarkFont> },
     /// Turned text (a table cell's text direction): `items` are drawn in a frame turned `turn`
     /// whose origin is page point (`x`, `y`) (see [`crate::turn_point`]).

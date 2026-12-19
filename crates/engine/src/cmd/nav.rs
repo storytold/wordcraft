@@ -52,7 +52,15 @@ fn is_toc_style(s: &Session, id: &str) -> bool {
     s.doc.styles.get(id).is_some_and(|st| {
         let name = st.name.trim();
         let lower = name.to_ascii_lowercase();
-        lower.starts_with("toc")
+        // Only Word's complete built-in TOC names count: `TOC 1`..`TOC 9` and `TOC Heading`.
+        // A custom style such as `Tocqueville` merely starts with `toc` and is an ordinary heading
+        // that must stay a section boundary (#10131 review).
+        let english_toc = lower.strip_prefix("toc").is_some_and(|rest| {
+            let rest = rest.trim();
+            rest.eq_ignore_ascii_case("heading")
+                || (rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit() && rest.as_bytes()[0] != b'0')
+        });
+        english_toc
             || (name.starts_with("目录")
                 && (name == "目录标题"
                     || {
@@ -306,6 +314,12 @@ fn path_from(v: &Value, key: &str) -> Result<Path, CmdError> {
 }
 
 fn target(s: &Session, v: &Value) -> Result<Path, CmdError> {
+    // A non-object parameter (an array, a scalar) must be refused, not silently treated as `{}`
+    // (the caret default): `nav.remove` with `[0]` would delete the section at the caret
+    // (#10131 review).
+    if !v.is_object() {
+        return Err(CmdError::Params("parameters must be a JSON object".into()));
+    }
     if v.get("path").is_some() {
         return path_from(v.get("path").unwrap(), "path");
     }
@@ -464,7 +478,16 @@ fn section_selection_focus(s: &Session, path: &Path, blocks: usize, fallback: Po
     }
     let mut last = Path(path.parent().to_vec());
     last.0.push((path.last() + blocks - 1) as u32);
-    last_para_in_block(s, &last).unwrap_or(fallback)
+    // A table with no rows (or empty cells) has no paragraph position, so `last_para_in_block`
+    // returns None. Falling back to `fallback` (the next heading's start) would copy an empty
+    // paragraph with the peer heading's style into the clipboard fragment (#10131 review,
+    // finding 4841100624). Use the table block's own end position instead: the clipboard fragment
+    // ends at the table, not at the next heading.
+    if let Some(p) = last_para_in_block(s, &last) {
+        return p;
+    }
+    let off = s.doc.clamp(&Pos { story: StoryRef::Body, path: last.clone(), off: usize::MAX }).off;
+    Pos { story: StoryRef::Body, path: last, off }
 }
 
 /// A section is a stream selection, not whatever cell or column selection was active when the
@@ -483,6 +506,9 @@ fn set_section_selection(s: &mut Session, anchor: &Pos, focus: &Pos) {
     // Typing after a section selection must use the selected text's formatting, not the caret
     // formatting pending from wherever the command was invoked (`select.range` does the same).
     s.pending = None;
+    // A fresh section selection replaces the selection a pending review change ("Next Change")
+    // targeted; keeping it would apply the next accept/reject to a stale target (#10131 review).
+    s.review_target = None;
 }
 
 /// VBA `SectionSelectOnly`: make the whole section the selection without changing it.
@@ -530,16 +556,37 @@ fn clipboard_section(s: &mut Session, v: &Value, copy: bool) -> CmdResult {
         check_section_deletion(s, &container, path.last(), path.last() + blocks, "cutting")?;
     }
     let focus = section_selection_focus(s, &path, blocks, focus);
-    // `copy_section` uses these endpoints directly. Do not move the selection until the export
-    // succeeds, or a failed HTML/RTF conversion would leave a new selection behind.
-    let mut r = copy_section(s, &anchor, &focus)?;
-    set_section_selection(s, &anchor, &focus);
+    // For Cut: stage the clipboard/history update so a rejected cut (dispatcher protection
+    // check or delete failure) does not leave the rejected section in the clipboard (#10131
+    // review, finding 4841100656). Save the current clipboard state, do the copy+delete, and
+    // only commit the clipboard if the delete succeeds.
     if !copy {
-        delete_section_blocks(s, &path, blocks)?;
+        let saved_clipboard = s.clipboard.clone();
+        let saved_text = s.clipboard_text.clone();
+        let saved_styles = s.clipboard_styles.clone();
+        let saved_numbering = s.clipboard_numbering.clone();
+        let saved_history_len = s.clip_history.len();
+        let mut r = copy_section(s, &anchor, &focus)?;
+        set_section_selection(s, &anchor, &focus);
+        if let Err(e) = delete_section_blocks(s, &path, blocks) {
+            // Restore the clipboard/history to the pre-cut state.
+            s.clipboard = saved_clipboard;
+            s.clipboard_text = saved_text;
+            s.clipboard_styles = saved_styles;
+            s.clipboard_numbering = saved_numbering;
+            s.clip_history.truncate(saved_history_len);
+            return Err(e);
+        }
+        r["path"] = json!(path.0);
+        r["blocks"] = json!(blocks);
+        Ok(r)
+    } else {
+        let mut r = copy_section(s, &anchor, &focus)?;
+        set_section_selection(s, &anchor, &focus);
+        r["path"] = json!(path.0);
+        r["blocks"] = json!(blocks);
+        Ok(r)
     }
-    r["path"] = json!(path.0);
-    r["blocks"] = json!(blocks);
-    Ok(r)
 }
 
 /// Whether a marker paragraph at `p` lies in one of the whole blocks `[first, end)` of
@@ -1218,6 +1265,23 @@ fn section_end(s: &Session, path: &Path) -> Result<usize, CmdError> {
     for i in first + 1..container.len() {
         let mut p = Path(path.parent().to_vec());
         p.0.push(i as u32);
+        // A table-cell heading at the same or a shallower level ends the section in the outline
+        // just like a body heading does (#10131 review, finding 4843681801). `collect_step_headings`
+        // already recurses into tables, so `section_end` must too, or step/demote would include
+        // cell headings that the outline never counted as part of the section.
+        if let Some(Block::Table(t)) = s.doc.block(StoryRef::Body, &p) {
+            for (row, r) in t.rows.iter().enumerate() {
+                for (col, c) in r.cells.iter().enumerate() {
+                    for block in 0..c.blocks.len() {
+                        let mut cp = p.clone();
+                        cp.0.extend([row as u32, col as u32, block as u32]);
+                        if level(s, &cp).is_some_and(|n| n <= l) {
+                            return Ok(i);
+                        }
+                    }
+                }
+            }
+        }
         if level(s, &p).is_some_and(|n| n <= l) {
             return Ok(i);
         }
@@ -2589,6 +2653,37 @@ mod tests {
         assert!(!super::is_toc_style(&s, "YearCatalog"),
             "目录 2026 is a custom style, not a built-in TOC name");
         assert_eq!(super::level(&s, &Path::top(0)), Some(1), "目录 2026 stays a section boundary");
+    }
+
+    #[test]
+    fn a_custom_style_named_tocqueville_is_still_a_section_boundary() {
+        // #10131 review: a display name that only starts with `toc` is not a built-in TOC name.
+        // `Tocqueville` must stay an ordinary heading and a section boundary.
+        let mut s = two_sections();
+        std::sync::Arc::make_mut(&mut s.doc.styles).upsert(Style {
+            id: "ProductCatalog".into(),
+            name: "Tocqueville".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps { outline_level: Some(0), ..Default::default() },
+            priority: Some(0),
+            ..Default::default()
+        });
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("ProductCatalog".into());
+        assert!(!super::is_toc_style(&s, "ProductCatalog"), "Tocqueville is a custom style, not a TOC style");
+        assert_eq!(super::level(&s, &Path::top(0)), Some(1), "Tocqueville stays a section boundary");
+
+        // The complete built-in English TOC names are still recognised as TOC and excluded.
+        for (id, name) in [("RealToc1", "TOC 1"), ("RealToc9", "TOC 9"), ("RealTocHeading", "TOC Heading")] {
+            std::sync::Arc::make_mut(&mut s.doc.styles).upsert(Style {
+                id: id.into(),
+                name: name.into(),
+                kind: wordcraft_doc::StyleKind::Paragraph,
+                para: wordcraft_doc::props::ParaProps { outline_level: Some(0), ..Default::default() },
+                priority: Some(0),
+                ..Default::default()
+            });
+            assert!(super::is_toc_style(&s, id), "{name} is a built-in TOC name");
+        }
     }
 
     #[test]

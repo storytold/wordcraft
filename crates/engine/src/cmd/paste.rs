@@ -488,11 +488,54 @@ pub(crate) fn adopt_fragment_styles(
         });
         let carry = (has_tracked_style || frag_has_revisions) && revisions_differ(s, source_revisions);
         if carry {
+            // #10131 review: import only the revision records the pasted content actually
+            // references (fragment indices + the tracked changes of the styles being imported)
+            // instead of appending the whole source revision table.
+            let mut referenced = fragment_revision_indices(frag);
+            for id in &closure {
+                if s.doc.styles.get(id).is_none()
+                    && let Some(st) = source_styles.get(id)
+                {
+                    if let Some(c) = &st.para_change { referenced.insert(c.rev); }
+                    if let Some(c) = &st.chr_change { referenced.insert(c.rev); }
+                }
+            }
             let offset = s.doc.revisions.len();
-            for (i, rev) in source_revisions.iter().enumerate() {
-                let new_rev = u32::try_from(offset.saturating_add(i)).unwrap_or(u32::MAX);
-                s.doc.revisions.push(rev.clone());
-                rev_map.insert(i as u32, new_rev);
+            // #10131 review: a tracked move keeps its source `move_name` (both documents can use
+            // "move1"); accepting or rejecting the pasted change would then also resolve the
+            // destination's unrelated move. Rename each imported move to a destination-unique
+            // name, the same new name for both of its ends.
+            let mut taken: std::collections::BTreeSet<String> =
+                s.doc.revisions.iter().filter_map(|r| r.move_name.clone()).collect();
+            let mut moved: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+            let mut next_num = 1u64;
+            let mut carried = 0usize;
+            for &i in &referenced {
+                let Some(rev) = source_revisions.get(i as usize) else { continue };
+                let new_rev = u32::try_from(offset.saturating_add(carried)).unwrap_or(u32::MAX);
+                let mut clone = rev.clone();
+                if let Some(name) = &rev.move_name {
+                    let dest_name = moved.entry(name.clone()).or_insert_with(|| {
+                        if taken.contains(name) {
+                            let fresh = loop {
+                                let cand = format!("move{next_num}");
+                                next_num += 1;
+                                if !taken.contains(&cand) {
+                                    break cand;
+                                }
+                            };
+                            taken.insert(fresh.clone());
+                            fresh
+                        } else {
+                            taken.insert(name.clone());
+                            name.clone()
+                        }
+                    });
+                    clone.move_name = Some(dest_name.clone());
+                }
+                s.doc.revisions.push(clone);
+                rev_map.insert(i, new_rev);
+                carried += 1;
             }
         }
     }
@@ -545,7 +588,8 @@ fn structural_has_revision(b: &Block) -> bool {
             return true;
         }
         for cell in &row.cells {
-            if cell.props.fmt_change.is_some() {
+            // A tracked cell merge or split carries its own revision index too (#10131 review).
+            if cell.props.fmt_change.is_some() || cell.props.merge_change.is_some() {
                 return true;
             }
             for cb in &cell.blocks {
@@ -556,6 +600,42 @@ fn structural_has_revision(b: &Block) -> bool {
         }
     }
     false
+}
+
+/// The source revision indices a fragment references: paragraph/run/mark ins/del/fmt_change,
+/// retained paragraph/table/row/cell format changes, cell merge/split changes, in nested tables
+/// and fragment parts too. Only these records need carrying across (#10131 review).
+fn fragment_revision_indices(frag: &Fragment) -> std::collections::BTreeSet<u32> {
+    fn char(c: &CharProps, out: &mut std::collections::BTreeSet<u32>) {
+        if let Some(v) = c.ins { out.insert(v); }
+        if let Some(v) = c.del { out.insert(v); }
+        if let Some(ch) = &c.fmt_change { out.insert(ch.rev); }
+    }
+    fn block(b: &Block, out: &mut std::collections::BTreeSet<u32>) {
+        walk_paras(b, &mut |p| {
+            char(&p.mark, out);
+            if let Some(ch) = &p.props.fmt_change { out.insert(ch.rev); }
+            if let Some(ch) = &p.props.num_change { out.insert(ch.rev); }
+            for run in &p.runs { char(&run.props, out); }
+        });
+        if let Block::Table(t) = b {
+            if let Some(ch) = &t.props.fmt_change { out.insert(ch.rev); }
+            for row in &t.rows {
+                if let Some(ch) = &row.props.fmt_change { out.insert(ch.rev); }
+                for cell in &row.cells {
+                    if let Some(ch) = &cell.props.fmt_change { out.insert(ch.rev); }
+                    if let Some(ch) = &cell.props.merge_change { out.insert(ch.rev); }
+                    for cb in &cell.blocks { block(cb, out); }
+                }
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for b in &frag.blocks { block(b, &mut out); }
+    for part in frag.parts.values() {
+        for b in &part.blocks { block(b, &mut out); }
+    }
+    out
 }
 
 /// Visit every paragraph of a block (tables included), without mutating it.
@@ -601,15 +681,22 @@ fn remap_fragment_revisions(frag: &mut Fragment, rev_map: &BTreeMap<u32, u32>) {
         each_para(b, 0, &mut apply);
         // #10131 review 4918756183: the same remap must reach retained table, row and cell
         // format changes or Reject All attributes them to the wrong author in the destination.
-        if let Block::Table(t) = b {
-            if let Some(ch) = &mut t.props.fmt_change { ch.rev = rev_map.get(&ch.rev).copied().unwrap_or(ch.rev); }
-            for row in &mut t.rows {
-                if let Some(ch) = &mut row.props.fmt_change { ch.rev = rev_map.get(&ch.rev).copied().unwrap_or(ch.rev); }
-                for cell in &mut row.cells {
-                    if let Some(ch) = &mut cell.props.fmt_change { ch.rev = rev_map.get(&ch.rev).copied().unwrap_or(ch.rev); }
+        // A tracked cell merge/split (`merge_change`) carries a revision index too; recurse into
+        // nested tables so their structural revisions are remapped as well (#10131 review).
+        fn structure(b: &mut Block, rev_map: &BTreeMap<u32, u32>) {
+            if let Block::Table(t) = b {
+                if let Some(ch) = &mut t.props.fmt_change { ch.rev = rev_map.get(&ch.rev).copied().unwrap_or(ch.rev); }
+                for row in &mut t.rows {
+                    if let Some(ch) = &mut row.props.fmt_change { ch.rev = rev_map.get(&ch.rev).copied().unwrap_or(ch.rev); }
+                    for cell in &mut row.cells {
+                        if let Some(ch) = &mut cell.props.fmt_change { ch.rev = rev_map.get(&ch.rev).copied().unwrap_or(ch.rev); }
+                        if let Some(ch) = &mut cell.props.merge_change { ch.rev = rev_map.get(&ch.rev).copied().unwrap_or(ch.rev); }
+                        for cb in &mut cell.blocks { structure(Arc::make_mut(cb), rev_map); }
+                    }
                 }
             }
         }
+        structure(b, rev_map);
     }
     for b in &mut frag.blocks { block(b, rev_map); }
     for part in frag.parts.values_mut() {

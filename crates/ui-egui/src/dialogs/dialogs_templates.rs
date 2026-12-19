@@ -160,6 +160,16 @@ enum Request {
     Rename { style: String, name: String },
 }
 
+/// Which list the user last touched. Delete/Rename act on the document (left) only, so they must
+/// not stay enabled when the focus moved to the file on the right — otherwise a click that looks
+/// like it deletes the right-hand style silently deletes the left-hand one (#UI).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Side {
+    #[default]
+    Left,
+    Right,
+}
+
 /// The Organizer: this document's styles on the left (read live), another document's or template's on the right.
 pub(crate) struct OrganizerDialog {
     id: DialogId,
@@ -173,6 +183,8 @@ pub(crate) struct OrganizerDialog {
     left: String,
     /// Selected style name in the other file.
     right: String,
+    /// Last list the user selected in; gates the document-only Delete/Rename actions.
+    active: Side,
     message: String,
     requests: Vec<Request>,
 }
@@ -228,6 +240,7 @@ impl OrganizerDialog {
             mine: Vec::new(),
             left: String::new(),
             right: String::new(),
+            active: Side::default(),
             message: String::new(),
             requests: Vec::new(),
         }
@@ -260,18 +273,42 @@ impl OrganizerDialog {
         self.apply_loaded(path, loaded);
     }
 
-    /// The command Copy runs: the selected style of the other file into this document.
+    /// The command Copy runs: the selected style of the other file into this document (right → left).
     fn copy_command(&self) -> (&'static str, Value) {
         ("styles.copyFrom", json!({"path": self.file, "styles": [self.right]}))
     }
 
-    /// The command Export runs: the selected style of this document into the other file.
+    /// The command Export runs: the selected style of this document into the other file (left → right).
     fn export_command(&self) -> (&'static str, Value) {
         ("styles.copyTo", json!({"path": self.file, "styles": [self.left]}))
     }
 
+    /// Both directions need a destination file. Copy also needs a chosen style on the right;
+    /// Export needs one on the left. Keep the enable state here so the tooltip can say why.
+    fn can_copy(&self) -> bool {
+        !self.file.trim().is_empty() && !self.right.is_empty()
+    }
+
+    fn can_export(&self) -> bool {
+        !self.file.trim().is_empty() && !self.left.is_empty()
+    }
+
+    fn direction_reason(&self, copy: bool) -> Option<Label> {
+        if self.file.trim().is_empty() {
+            return Some(label(tl!("Choose a template file first")));
+        }
+        let nothing_selected = if copy { self.right.is_empty() } else { self.left.is_empty() };
+        nothing_selected.then(|| label(tl!("Select a style first")))
+    }
+
     fn left_builtin(&self) -> bool {
         self.mine.iter().find(|x| text_of(x, "id") == self.left).is_none_or(|x| x.get("builtIn").and_then(Value::as_bool).unwrap_or(true))
+    }
+
+    /// Delete and Rename edit this document, so they are offered only while the left list is
+    /// the active one. A stale left selection must not make a right-list click delete it.
+    fn can_edit_document(&self) -> bool {
+        self.active == Side::Left && !self.left_builtin()
     }
 
     fn body(&mut self, ui: &mut Ui) {
@@ -304,6 +341,7 @@ impl OrganizerDialog {
                         CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => {
                             if let Some(key) = keys.last() {
                                 self.left = key.clone();
+                                self.active = Side::Left;
                             }
                         }
                         CollectionEvent::Rename(EditEvent::Commit { after, .. }) => {
@@ -313,52 +351,20 @@ impl OrganizerDialog {
                     }
                 }
             });
-            // The middle column's actions name their direction: the left list is this document,
-            // the right list is the other file. Copy/Delete/Rename act on the document's list, so
-            // they are disabled unless that list has the selection - selecting a template style
-            // must not delete or rename the document's (#10131 user report).
-            let tooltip_copied = tl!("Copies the selected style of the other file into this document").to_string();
-            let tooltip_exported = tl!("Copies the selected style of this document into the other file").to_string();
-            let tooltip_deleted = tl!("Deletes the selected style from this document").to_string();
-            let tooltip_renamed = tl!("Renames the selected style in this document").to_string();
             Stack::new().show(ui, |ui, _| {
-                if action(
-                    ui,
-                    "copy",
-                    label(tl!("Copy to Document")),
-                    !self.right.is_empty(),
-                    Some(label(tooltip_copied.as_str())),
-                ) {
+                // Word's Organizer has two one-way arrows between the columns. Put the direction
+                // in the button itself so nobody has to guess which list a click copies from.
+                if action(ui, "copy", label(tl!("← Copy")), self.can_copy(), self.direction_reason(true)) {
                     self.requests.push(Request::Copy);
                 }
-                if action(
-                    ui,
-                    "export",
-                    label(tl!("Copy to Template")),
-                    !self.left.is_empty() && !self.file.is_empty(),
-                    Some(label(tooltip_exported.as_str())),
-                ) {
+                if action(ui, "export", label(tl!("Export →")), self.can_export(), self.direction_reason(false)) {
                     self.requests.push(Request::Export);
                 }
-                // 主操作（转移样式）与次级操作（删除/重命名）之间留白分组。
-                ui.add_space(12.0);
-                if action(
-                    ui,
-                    "delete",
-                    label(tl!("Delete (Document)")),
-                    !self.left.is_empty() && !self.left_builtin(),
-                    Some(label(tooltip_deleted.as_str())),
-                ) {
+                if action(ui, "delete", label(tl!("Delete")), self.can_edit_document(), None) {
                     self.requests.push(Request::Delete(self.left.clone()));
                 }
                 // The list's own rename field takes the name in place.
-                if action(
-                    ui,
-                    "rename",
-                    label(tl!("Rename (Document)…")),
-                    !self.left.is_empty() && !self.left_builtin(),
-                    Some(label(tooltip_renamed.as_str())),
-                ) {
+                if action(ui, "rename", label(tl!("Rename…")), self.can_edit_document(), None) {
                     request_rename(ui.ctx(), mine_id, &self.left);
                 }
             });
@@ -388,6 +394,7 @@ impl OrganizerDialog {
                         && let Some(key) = keys.last()
                     {
                         self.right = key.clone();
+                        self.active = Side::Right;
                     }
                 }
                 // Keep the row at the column's own fill width. Clamping `ui.set_width` here makes
@@ -479,7 +486,16 @@ fn organizer_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
             Request::Export => {
                 let (command, params) = d.export_command();
                 let path = d.file.clone();
-                let selected = d.right.clone();
+                // The left list is keyed by id, the right one by name: resolve the style we are
+                // exporting to its name so the reloaded right list can select it and show the
+                // result of the click. Remember the old selection as a fallback (#10125 review).
+                let exported = d
+                    .mine
+                    .iter()
+                    .find(|x| text_of(x, "id") == d.left)
+                    .map(|x| text_of(x, "name"))
+                    .filter(|name| !name.is_empty());
+                let previous = d.right.clone();
                 let r = app.run(command, params);
                 // `apply_loaded` owns the reload message: it clears it on success and records a
                 // read error on failure. Only an export error may replace what it recorded.
@@ -491,10 +507,16 @@ fn organizer_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
                 if let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) {
                     d.apply_loaded(&path, loaded);
                     // A linked pair can fold the exported character style into its paragraph
-                    // partner, hiding the old name from the reloaded list. Keeping `right` then
-                    // would leave Copy enabled while no visible row is selected (#10125 review).
-                    if !reload_failed && other_has(&d.other, &selected) {
-                        d.right = selected;
+                    // partner, hiding the old name from the reloaded list. Then keep only a
+                    // selection the list still shows, so Copy never looks enabled without a row
+                    // (#10125 review).
+                    if !reload_failed {
+                        let keep = exported
+                            .filter(|name| other_has(&d.other, name))
+                            .or_else(|| other_has(&d.other, &previous).then_some(previous));
+                        if let Some(name) = keep {
+                            d.right = name;
+                        }
                     }
                     if !export_failed && let Some(message) = export_skipped {
                         append_export_notice(&mut d.message, &message, reload_failed);
@@ -571,6 +593,107 @@ mod tests {
     use craft::host::{Picked, ScriptedFiles};
     use egui_kittest::kittest::Queryable;
     use wordcraft_engine::Session;
+
+    /// The two buttons must remain one-way and use opposite lists; a missing file disables both.
+    #[test]
+    fn organizer_buttons_carry_opposite_directions() {
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        let mut d = OrganizerDialog::new(&mut a, "");
+        assert!(!d.can_copy(), "Copy needs a destination file");
+        assert!(!d.can_export(), "Export needs a destination file");
+
+        d.file = "House.dotx".into();
+        d.left = "Heading 3".into();
+        d.right = "Heading 1".into();
+        assert!(d.can_copy() && d.can_export());
+
+        let (command, params) = d.copy_command();
+        assert_eq!(command, "styles.copyFrom");
+        assert_eq!(params["path"], json!("House.dotx"));
+        assert_eq!(params["styles"], json!(["Heading 1"]), "Copy takes the right-hand style");
+
+        let (command, params) = d.export_command();
+        assert_eq!(command, "styles.copyTo");
+        assert_eq!(params["styles"], json!(["Heading 3"]), "Export takes the left-hand style");
+
+        d.right.clear();
+        assert!(!d.can_copy() && d.can_export(), "Copy has nothing on the right");
+        d.right = "Heading 1".into();
+        d.left.clear();
+        assert!(d.can_copy() && !d.can_export(), "Export has nothing on the left");
+    }
+
+    /// Delete/Rename edit the document, so a stale left selection must not stay actionable once
+    /// the user has clicked a style on the right (the file side).
+    #[test]
+    fn organizer_delete_rename_follow_the_active_list() {
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        let id = "Memo";
+        std::sync::Arc::make_mut(&mut a.session.doc.styles).upsert(wordcraft_doc::styles::Style {
+            id: id.into(),
+            name: id.into(),
+            kind: wordcraft_doc::styles::StyleKind::Paragraph,
+            ..Default::default()
+        });
+        let mut d = OrganizerDialog::new(&mut a, "");
+        d.mine = wordcraft_engine::cmd::templates::style_list(&a.session.doc).as_array().cloned().unwrap_or_default();
+        d.left = id.into();
+        d.right = "Heading 1".into();
+
+        // Left is the default focus: a custom style on the left is editable.
+        assert_eq!(d.active, Side::Left);
+        assert!(d.can_edit_document(), "a custom style on the left can be deleted/renamed");
+
+        // Clicking a style on the right moves focus; the stale left selection must be protected.
+        d.active = Side::Right;
+        assert!(!d.can_edit_document(), "focus on the file must disable document Delete/Rename");
+
+        // Clicking back on the left restores them.
+        d.active = Side::Left;
+        assert!(d.can_edit_document(), "focus back on the document restores Delete/Rename");
+    }
+
+    /// After Export the reloaded right list must show what was just written, not the old selection.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn organizer_export_selects_the_exported_style_after_reload() {
+        let dir = std::env::temp_dir().join(format!("wordcraft-ui-export-select-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Target.dotx");
+        let mut t = wordcraft_doc::Document::new();
+        std::sync::Arc::make_mut(&mut t.styles).upsert(wordcraft_doc::styles::Style {
+            id: "OldStyle".into(),
+            name: "OldStyle".into(),
+            kind: wordcraft_doc::styles::StyleKind::Paragraph,
+            ..Default::default()
+        });
+        wordcraft_engine::io::save_path(&path, &t).unwrap();
+        let p = path.to_string_lossy().to_string();
+
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        std::sync::Arc::make_mut(&mut a.session.doc.styles).upsert(wordcraft_doc::styles::Style {
+            id: "NewStyle".into(),
+            name: "NewStyle".into(),
+            kind: wordcraft_doc::styles::StyleKind::Paragraph,
+            ..Default::default()
+        });
+        let id = open_organizer(&mut a, &p, None);
+        organizer_prepare(&mut a, id);
+        {
+            let org = a.dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
+            assert!(org.other.iter().any(|(n, _, _)| n == "OldStyle"), "the target loads on the right");
+            assert!(org.mine.iter().any(|x| text_of(x, "id") == "NewStyle"), "the document loads on the left");
+            org.left = "NewStyle".into();
+            org.right = "OldStyle".into();
+            org.requests.push(Request::Export);
+        }
+        let _ = organizer_settle(&mut a, &egui::Context::default(), id);
+        let org = a.dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
+        assert_eq!(org.right, "NewStyle", "the exported style is selected, not the old right-hand one");
+        assert!(org.other.iter().any(|(n, _, _)| n == "NewStyle"), "the export reached the file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_successful_export_with_skipped_styles_still_shows_a_notice() {

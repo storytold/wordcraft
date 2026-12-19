@@ -24,8 +24,8 @@ pub use format::{cur as selection_para, fmt, indent, outdent};
 
 /// Crate-wide access to the character-format lock preflight (the column character formatter in
 /// `cmd::format` calls this before writing any range).
-pub(crate) fn check_ranges_unlocked(s: &Session) -> Result<(), CmdError> {
-    format::check_ranges_unlocked(s)
+pub(crate) fn check_ranges_unlocked(s: &Session, write_mark: bool) -> Result<(), CmdError> {
+    format::check_ranges_unlocked(s, write_mark)
 }
 /// Crate-wide access to the paragraph-property lock preflight. `format.clear` resets paragraph
 /// props as well as character props, so the style-column dispatcher must validate both before
@@ -219,12 +219,25 @@ pub fn specs() -> Vec<CommandSpec> {
                     // A text-only style column can match runs inside content-locked controls.
                     // The character formatter writes each column range without a lock check, so
                     // preflight every range before applying the colour (#10123 round-4 review).
-                    format::check_ranges_unlocked(s)?;
-                    // Text-only shading must not write the paragraph mark. A style-column
-                    // instance can cover every character of its paragraph (`[0,len]` with no
-                    // mark selected); format_range would then shade/clear the mark too, so No
-                    // Color would remove a mark shading the user never selected (#10123 review).
-                    return super::format::apply_text_only(s, &|x| x.shading = c);
+                    format::check_ranges_unlocked(s, false)?;
+                    // #10123 review: only an exact text-only style-column selection uses the
+                    // text-only writer (it can cover every character without selecting the
+                    // mark). Ordinary selections keep the shared formatter, which handles the
+                    // paragraph mark as before (Shading › No Color clears both).
+                    let text_only_column = styles::is_style_column(s)
+                        && s.column_segments().is_some_and(|segs| {
+                            !segs.iter().any(|(_, b)| s.doc.para(b.story, &b.path).is_some_and(|p| b.off > p.len()))
+                                && segs.iter().any(|(from, to)| {
+                                    from.story == to.story
+                                        && from.path == to.path
+                                        && from.off < to.off
+                                        && s.doc.para(from.story, &from.path).is_some_and(|p| to.off <= p.len())
+                                })
+                        });
+                    if text_only_column {
+                        return super::format::apply_text_only(s, &|x| x.shading = c);
+                    }
+                    return super::format::apply(s, &|x| x.shading = c);
                 }
                 // In a table the cells are shaded, to their edges, as in Word: a paragraph's shading stops at the
                 // cell's margins (#7873). No Color also takes off what the paragraphs carry.
