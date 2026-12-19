@@ -586,20 +586,26 @@ fn anchor_floats_but(
     let (col_x, width) = (pb.col_x(), pb.col_w());
     let mut rects = HashMap::new();
     let mut areas = HashMap::new();
-    if !pb.web && place {
+    let continuous_wrap = matches!(ctx.opts.view, super::ViewMode::Web | super::ViewMode::Draft);
+    if place && (!pb.web || continuous_wrap) {
         // (A mark from a page before may be short of the areas this page started with.)
         pb.excl.truncate(excl_mark.max(pb.seeded));
         let page = pb.pages.len().saturating_sub(1);
         let early = pb.early.get(&page);
         // The paragraph's top, and whether text was placed before it on the page.
         let top = y0 - before;
-        let text_before = top > pb.top + 0.5 || pb.col > 0;
+        let text_before = top > (if continuous_wrap { pb.page_top } else { pb.top }) + 0.5 || pb.col > 0;
         let frame = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
         // An object left out of the layout (hidden, or deleted in the final text) is not placed, so
         // it takes no room either.
         let left_out = left_out_objects(ctx.doc, p, None, ctx.opts.show_hidden, ctx.hide_deleted);
         for (oi, o) in p.objects.iter().enumerate() {
             let Some((w, h, float)) = floating(o) else { continue };
+            // In a continuous view, objects intentionally drawn over or under the text keep
+            // their existing placement and take no room in the text flow.
+            if continuous_wrap && matches!(float.wrap, Wrap::BehindText | Wrap::InFrontOfText) {
+                continue;
+            }
             if left_out(oi) {
                 continue;
             }
@@ -614,7 +620,10 @@ fn anchor_floats_but(
             let outline = outline.as_deref().map(Vec::as_slice);
             let wrap = drawing_wrap(ctx.doc, float);
             let mut area = wrap_area(r, &wrap, outline);
-            if pb.settle && text_before {
+            // A continuous view doesn't rewrap preceding text in another pagination pass.
+            // Move a wrap area above its anchor down to the paragraph, so it cannot cover
+            // text that has already been laid out.
+            if (pb.settle || continuous_wrap) && text_before {
                 let seed = early.and_then(|v| v.iter().find(|(b, k, _)| (*b, *k) == (block, oi))).map(|(_, _, a)| a);
                 (r, area) = settle_early(r, area, seed, top, |r| wrap_area(r, &wrap, outline));
             }
@@ -622,7 +631,9 @@ fn anchor_floats_but(
             // Above the paragraph, beside text laid out before it: the page is laid out again
             // with it known from the start (#2048).
             let above = area.as_ref().filter(|a| text_before && a.0.y < top - 0.5).map(|a| (page, a.clone()));
-            ctx.floats_above.insert((block, oi), above);
+            if !continuous_wrap {
+                ctx.floats_above.insert((block, oi), above);
+            }
             let slot = if let Some(area) = area {
                 let b = area.0.bottom();
                 let k = match early.and_then(|v| v.iter().position(|(b, k, _)| (*b, *k) == (block, oi))).filter(|k| *k < pb.seeded) {

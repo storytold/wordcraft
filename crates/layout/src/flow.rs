@@ -485,6 +485,12 @@ impl<'a> Flow<'a> {
         // Spacing in lines is a line of the section's grid, as the paragraph will be laid out.
         let rp = ctx.resolve_spaced(&p.props);
         let space_before = rp.space_before;
+        // A continuous page can contain the whole document. Release old wrap areas once
+        // even removing the previous paragraph's space after cannot reach them.
+        if pb.web {
+            let earliest = pb.y - pb.prev.as_ref().map_or(0.0, |(_, _, after, _, _)| *after);
+            pb.excl.retain(|(rect, ..)| rect.bottom() > earliest);
+        }
         let excl_mark = pb.excl.len();
         let guess = pb.y + space_before;
         let label = ctx.next_label(p);
