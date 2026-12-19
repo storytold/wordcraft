@@ -234,6 +234,11 @@ pub(super) fn help(row: &mut RibbonRow<'_>, _app: &mut WordApp) {
             .icon(crate::icons::spec("help"))
             .arrangement(Arrangement::Stacked)
             .show(ui);
+        Button::command(CommandRef::new("ui.wiki"))
+            .label(tl!("WordCraft\nWiki").to_string())
+            .icon(IconId::new("readMode"))
+            .arrangement(Arrangement::Stacked)
+            .show(ui);
         Button::command(CommandRef::new("ui.checkForUpdates"))
             .label(tl!("Check for\nUpdates…").to_string())
             .icon(IconId::new("update"))
