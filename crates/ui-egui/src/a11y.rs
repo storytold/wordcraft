@@ -12,9 +12,10 @@
 //! The framework builds the nodes, caps the tree and describes only the pages on screen and one
 //! either side, and only when a screen reader (or a test) reads the node.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use egui::Rect;
@@ -30,6 +31,20 @@ use craft::pages::ui::access::{AccessBuilder, AccessDescriber, AccessNode, Acces
 /// Where floating pictures sit on a page, by (paragraph path, byte offset of the anchor character).
 type Pictures = HashMap<(Vec<u32>, usize), Rect>;
 
+/// The last description and what it was made from. Most passes (the first pass of a typed key's frame, a caret blink)
+/// describe the same pages of the same document and layout with the same selection: they take this copy instead of
+/// walking every line again.
+pub(crate) type DescribedCache = Rc<RefCell<Option<Described>>>;
+
+pub(crate) struct Described {
+    doc: Arc<Document>,
+    layout: Arc<DocLayout>,
+    placed: Vec<(usize, Rect)>,
+    sel: (Pos, Pos),
+    built: AccessBuilder,
+    selection: Option<(AccessPosition, AccessPosition)>,
+}
+
 /// Describes the document the pages are drawn from, and its selection.
 pub(crate) struct DocumentDescriber {
     doc: Arc<Document>,
@@ -39,6 +54,7 @@ pub(crate) struct DocumentDescriber {
     /// The caret and the selection's other end, found while describing: a run's handle exists only once
     /// the builder made it.
     selection: Cell<Option<(AccessPosition, AccessPosition)>>,
+    cache: DescribedCache,
 }
 
 impl DocumentDescriber {
@@ -47,12 +63,47 @@ impl DocumentDescriber {
     /// Insert › Table's preview shows (#3931) the pages and caret are drawn from the preview copy, so the caller
     /// passes that copy's document and selection, not the real document the preview's layout does not belong to.
     pub(crate) fn new(doc: Arc<Document>, layout: Arc<DocLayout>, sel: (Pos, Pos)) -> Self {
-        DocumentDescriber { doc, layout, sel, selection: Cell::new(None) }
+        DocumentDescriber { doc, layout, sel, selection: Cell::new(None), cache: DescribedCache::default() }
+    }
+
+    /// Keeps the description in `cache`, shared across passes, and reuses it while nothing it is made from changed.
+    pub(crate) fn cached(mut self, cache: &DescribedCache) -> Self {
+        self.cache = Rc::clone(cache);
+        self
     }
 }
 
 impl AccessDescriber for DocumentDescriber {
     fn describe(&self, placed: &[PlacedPage], out: &mut AccessBuilder) {
+        let shown: Vec<(usize, Rect)> = placed.iter().map(|pp| (pp.page, pp.rect)).collect();
+        if let Some(last) = self.cache.borrow().as_ref()
+            && Arc::ptr_eq(&last.doc, &self.doc)
+            && Arc::ptr_eq(&last.layout, &self.layout)
+            && last.placed == shown
+            && last.sel == self.sel
+        {
+            out.clone_from(&last.built);
+            self.selection.set(last.selection);
+            return;
+        }
+        self.walk(placed, out);
+        *self.cache.borrow_mut() = Some(Described {
+            doc: Arc::clone(&self.doc),
+            layout: Arc::clone(&self.layout),
+            placed: shown,
+            sel: self.sel.clone(),
+            built: out.clone(),
+            selection: self.selection.get(),
+        });
+    }
+
+    fn selection(&self) -> Option<(AccessPosition, AccessPosition)> {
+        self.selection.get()
+    }
+}
+
+impl DocumentDescriber {
+    fn walk(&self, placed: &[PlacedPage], out: &mut AccessBuilder) {
         let mut walk = Walk::new(&self.doc, out);
         'pages: for pp in placed {
             let Some(page) = self.layout.pages.get(pp.page) else { continue };
@@ -82,10 +133,6 @@ impl AccessDescriber for DocumentDescriber {
             (Some(focus), None) => Some((focus, focus)),
             _ => None,
         });
-    }
-
-    fn selection(&self) -> Option<(AccessPosition, AccessPosition)> {
-        self.selection.get()
     }
 }
 
