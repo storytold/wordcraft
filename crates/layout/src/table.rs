@@ -906,6 +906,7 @@ impl TableLayout {
                     }
                     let content_start = items.len();
                     let mut content_end = content_start;
+                    let mut clip = false;
                     if let Some(cell) = t.rows.get(ri).and_then(|r| r.cells.get(ci)) {
                         let mut cpath = path.to_vec();
                         cpath.extend([ri as u32, ci as u32]);
@@ -917,12 +918,23 @@ impl TableLayout {
                         ctx.boxes.restore_counts(boxes);
                         let across = b.height.max(b.floats_bottom);
                         (ctx.counters, ctx.eq_count) = now;
+                        // The column was sized for the merge's whole length: shorter lines that
+                        // stack past it are cut off at the cell's edge, as Word does, rather than
+                        // run across the next column.
+                        clip = across > tn.frame.cw + 0.01;
                         place_turned(&mut b.items, tn.frame, new_len, across);
                         items.extend(b.items);
                         content_end = items.len();
                     }
                     if let Some(suffix) = row.items.get(tn.content.end..part.items.end) {
-                        items.extend(suffix.iter().cloned());
+                        items.extend(suffix.iter().cloned().map(|mut it| {
+                            if let Placed::Cell { row: r, cell: c, clip: cut, .. } = &mut it
+                                && (*r, *c) == (ri, ci)
+                            {
+                                *cut |= clip;
+                            }
+                            it
+                        }));
                     }
                     cells.push(CellPart { top: part.top, items: first..items.len(), content: content_start..content_end, end: None, align: None });
                     continue;
@@ -2325,8 +2337,8 @@ fn measure_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
 /// the row's top margin and the cell's border bands (an exact height leaves the bottom margin
 /// out). A cell starting a vertical merge runs its lines over the rows it spans (the second pass
 /// lays it out again at that length): their exact heights and bottom margins, and for rows
-/// without an exact height the least they can be ([`merge_rest_min`]); but not in a table that
-/// pages split. `None` when the row's height isn't exact.
+/// without an exact height the least they can be ([`merge_rest_min`]). `None` when the row's
+/// height isn't exact.
 fn exact_turned_len(
     ctx: &mut Ctx,
     story: StoryRef,
@@ -2360,11 +2372,9 @@ fn exact_turned_len(
             ag += aspan;
         }
     }
-    // A top-level body table's merge can end its page after this row: the text is laid out again
-    // in the merge's part on the page, only this row long (`TableLayout::align_row_in`, #8529),
-    // and the column has to hold it then too.
-    let paged = story == StoryRef::Body && depth == 1;
-    let merged = if !paged && row.cells.get(ci).is_some_and(|c| c.props.vmerge == VMerge::Restart) {
+    // As in Word, also when the page cuts the merge short (Word keeps this width and cuts the
+    // text off at the cell's edge: `TableLayout::align_row_in`).
+    let merged = if row.cells.get(ci).is_some_and(|c| c.props.vmerge == VMerge::Restart) {
         merge_rest_min(ctx, story, t, style, (ri, g, ncols), margins_def, depth)
     } else {
         0.0

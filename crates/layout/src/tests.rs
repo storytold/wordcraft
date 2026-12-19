@@ -5603,32 +5603,26 @@ fn merged_turned_table(auto: bool) -> Table {
     t
 }
 
-/// The header's items with `t` laid out as its table: one that pages don't split.
-fn laid_in_header(t: Table) -> Vec<Placed> {
-    let mut d = Document::from_text("Body");
-    let header = d.add_part(wordcraft_doc::PartKind::Header, vec![Arc::new(Block::Table(t)), wordcraft_doc::para_block(Paragraph::new())]);
-    d.last_section.headers.default = Some(header);
+/// The first page's items with `t` laid out as the body's first block.
+fn laid_in_body(t: Table) -> Vec<Placed> {
+    let mut d = Document::from_text("After");
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
     let mut l = lay(&d);
-    l.pages.swap_remove(0).header
+    l.pages.swap_remove(0).items
 }
 
 /// #11411 review: turned text starting a vertical merge of rows of exact heights runs the whole
-/// merge, so its autofit column is measured at that length, not at its first row's height. But
-/// not in a top-level body table: there the page can cut the merge after its first row, and the
-/// text is laid out again in that row's length.
+/// merge, so its autofit column is measured at that length, not at its first row's height.
+/// (Word 16 via COM, this table: both columns autofit to 19.35pt and 24.15pt, the turned text on
+/// one line.)
 #[test]
 fn an_autofit_column_measures_merged_turned_text_at_the_merge_length() {
     crate::test_fonts();
-    let items = laid_in_header(merged_turned_table(false));
+    let items = laid_in_body(merged_turned_table(false));
     let cell = autofit_turned_cell(&items);
     let (left, right) = turned_reach(&items, &[0, 0, 0]).unwrap();
     assert!(right - left < 20.0, "one line over the merge's 80pt: {left}..{right}");
     assert!(cell.w <= right - left + 4.0 + 1.0, "the column is as wide as that line and its margins: {left}..{right} in {cell:?}");
-    let mut d = Document::from_text("After");
-    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(merged_turned_table(false))).unwrap();
-    let l = lay(&d);
-    let body = autofit_turned_cell(&l.pages[0].items);
-    assert!(body.w > cell.w + 5.0, "a body table's column holds the text wrapped at the first row's 40pt: {body:?}");
 }
 
 /// #11411 review: measuring turned text for its column doesn't use up the text-box budget of the
@@ -5689,12 +5683,12 @@ fn measuring_turned_text_leaves_the_text_box_budget_alone() {
 /// A body table at block 1 of `d` ("Body", table, "after") with one turned cell (in the first
 /// row) and the given rows; the turned cell holds an empty paragraph with a text box `a` and
 /// then `rest`, and box `b` in the paragraph after the table continues `a` (linked). `a`'s
-/// story is `story`. Returns (a, b).
-fn linked_box_in_turned_cell(d: &mut Document, mut t: Table, story: Vec<Arc<Block>>, rest: Vec<Arc<Block>>) -> (u32, u32) {
+/// story is `story`, and it is `w` × `h`. Returns (a, b).
+fn linked_box_in_turned_cell(d: &mut Document, mut t: Table, (story, (w, h)): (Vec<Arc<Block>>, (f32, f32)), rest: Vec<Arc<Block>>) -> (u32, u32) {
     t.rows[0].cells[0].props.text_direction = TextDirection::Up;
     t.rows[0].cells[0].blocks = std::iter::once(wordcraft_doc::para_block(Paragraph::new())).chain(rest).collect();
     d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
-    let a = text_box_at(d, &Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 }, "", 40.0, 24.0, Default::default());
+    let a = text_box_at(d, &Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 }, "", w, h, Default::default());
     let b = text_box_at(d, &Pos::body(2, 0), "", 100.0, 60.0, Default::default());
     let part = d.parts.get_mut(&a).unwrap();
     part.blocks = story;
@@ -5723,7 +5717,7 @@ fn turned_text_laid_out_again_over_a_merge_keeps_its_linked_box_counted() {
     t.rows[0].cells[0].props.vmerge = VMerge::Restart;
     t.rows[1].cells[0].props.vmerge = VMerge::Continue;
     let story = vec![wordcraft_doc::para_block(Paragraph::with_text("Linked", Default::default()))];
-    let (a, _) = linked_box_in_turned_cell(&mut d, t, story, Vec::new());
+    let (a, _) = linked_box_in_turned_cell(&mut d, t, (story, (40.0, 24.0)), Vec::new());
     let l = lay(&d);
     assert!(l.pages[0].items.iter().any(|it| matches!(it, Placed::Lines { story, .. } if *story == StoryRef::Part(a))), "the chain's text shows");
     assert_eq!(l.text_boxes, 1, "the chain is laid out once");
@@ -5746,20 +5740,18 @@ fn measuring_turned_text_leaves_a_linked_box_to_the_cell_s_layout() {
     t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
     let mut items = items.into_iter().map(wordcraft_doc::para_block);
     let story = vec![items.next().unwrap()];
-    let (a, _) = linked_box_in_turned_cell(&mut d, t, story, items.collect());
+    let (a, _) = linked_box_in_turned_cell(&mut d, t, (story, (100.0, 40.0)), items.collect());
     let l = lay(&d);
-    // Each story's numbered paragraphs' labels.
+    // Each story's numbered paragraphs' labels. (The chain's story fits in its first box.)
     let label_of = |story: StoryRef| -> Vec<String> {
-        let mut out: Vec<String> = l.pages[0]
+        l.pages[0]
             .items
             .iter()
             .filter_map(|it| match it {
                 Placed::Lines { story: s, para, l0: 0, .. } if *s == story => para.label.as_ref().map(|lb| lb.text.clone()),
                 _ => None,
             })
-            .collect();
-        out.dedup();
-        out
+            .collect()
     };
     assert_eq!(label_of(StoryRef::Part(a)), ["1."], "the chain's item");
     assert_eq!(label_of(StoryRef::Body), ["2."], "the cell's item comes after it");
@@ -5772,7 +5764,7 @@ fn measuring_turned_text_leaves_a_linked_box_to_the_cell_s_layout() {
 #[test]
 fn an_autofit_column_measures_merged_turned_text_over_a_row_without_a_height() {
     crate::test_fonts();
-    let items = laid_in_header(merged_turned_table(true));
+    let items = laid_in_body(merged_turned_table(true));
     let cell = autofit_turned_cell(&items);
     let (left, right) = turned_reach(&items, &[0, 0, 0]).unwrap();
     assert!(cell.h > 80.0, "the merge runs over both rows: {cell:?}");
@@ -5781,28 +5773,40 @@ fn an_autofit_column_measures_merged_turned_text_over_a_row_without_a_height() {
 }
 
 /// #11411 review: turned text starting a vertical merge that runs past the bottom of the page is
-/// laid out again in the room left there (shorter lines than the merge's): the column still holds
-/// its lines.
+/// laid out again in the room left there (#8529), in shorter lines than the merge's. Its column
+/// keeps the width it has when the merge fits, and the lines that stack past the column are cut
+/// off at the cell's edge instead of running across the next column. Word 16 via COM, this table
+/// with room for the first row only: the same 19.35pt column as when the whole merge fits, the
+/// text wrapped shorter and cut off at the cell's edge.
 #[test]
 fn merged_turned_text_cut_short_by_the_page_stays_in_its_column() {
     crate::test_fonts();
-    let mut d = Document::from_text("Before\nAfter");
+    let at = |room: f32| {
+        let mut d = Document::from_text("Before\nAfter");
+        d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.space_after = Some(room);
+        d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(merged_turned_table(false))).unwrap();
+        let mut l = lay(&d);
+        let items = l.pages.swap_remove(0).items;
+        let (rect, clip) = items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Cell { rect, table, row: 0, cell: 0, clip, .. } if table.0 == [1] => Some((*rect, *clip)),
+                _ => None,
+            })
+            .expect("the merge starts on the first page");
+        let rows = items.iter().filter(|it| matches!(it, Placed::Cell { table, cell: 1, .. } if table.0 == [1])).count();
+        let reach = turned_reach(&items, &[1, 0, 0]).unwrap();
+        (rect, clip, rows, reach)
+    };
+    let (whole, clip, rows, (left, right)) = at(0.0);
+    assert_eq!(rows, 2);
+    assert!(!clip && left >= whole.x - 0.5 && right <= whole.x + whole.w + 0.5, "the whole merge fits its column: {left}..{right} in {whole:?}");
     // Room for the first row only at the bottom of the first page.
-    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.space_after = Some(560.0);
-    d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(merged_turned_table(false))).unwrap();
-    let l = lay(&d);
-    let items = &l.pages[0].items;
-    let cell = items
-        .iter()
-        .find_map(|it| match it {
-            Placed::Cell { rect, table, row: 0, cell: 0, .. } if table.0 == [1] => Some(*rect),
-            _ => None,
-        })
-        .expect("the merge starts on the first page");
-    let rows_on_page = items.iter().filter(|it| matches!(it, Placed::Cell { table, cell: 1, .. } if table.0 == [1])).count();
-    assert_eq!(rows_on_page, 1, "only the first row fits on the first page");
-    let (left, right) = turned_reach(items, &[1, 0, 0]).unwrap();
-    assert!(left >= cell.x - 0.5 && right <= cell.x + cell.w + 0.5, "the column holds the lines: {left}..{right} in {cell:?}");
+    let (cut, clip, rows, (left, right)) = at(560.0);
+    assert_eq!(rows, 1, "only the first row fits on the first page");
+    assert!((cut.w - whole.w).abs() < 0.01, "the same column: {cut:?} {whole:?}");
+    assert!(right - left > cut.w, "the shorter lines stack wider than the column: {left}..{right} in {cut:?}");
+    assert!(clip, "the cell cuts them off at its edge");
 }
 
 /// #11411 review: the boxes expanded inside a text box are bounded across the layouts that only
