@@ -3346,3 +3346,49 @@ fn column_autoformat_typing_repairs_intermediate_undo_link() {
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
 }
+
+/// Pasting plain text or a copied table over whole selected cells (both disjoint cell columns
+/// and stream-contiguous whole tables) splices a removed follower out of its chain (#11354).
+#[test]
+fn column_cell_paste_reconnects_linked_text_box() {
+    for select_cmd in ["table.selectColumn", "table.selectTable"] {
+        for paste_table in [false, true] {
+            let mut s = Session::new(wordcraft_doc::Document::new());
+            let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
+            s.run("caret.set", &json!({"pos": Pos::body(0, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+            s.run("text.newParagraph", &json!({})).unwrap();
+            s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+            let path = s.doc.para_paths(StoryRef::Body).into_iter().find(|p| p.depth() > 0).unwrap();
+            let pos = Pos { story: StoryRef::Body, path, off: 0 };
+            s.run("caret.set", &json!({"pos": pos})).unwrap();
+            let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+            s.run("select.objects", &json!({"index": 0})).unwrap();
+            s.run("shape.link", &json!({"target": 1})).unwrap();
+            assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+
+            let paste_text = if paste_table {
+                let last_para = s.doc.para_paths(StoryRef::Body).into_iter().rfind(|p| p.depth() == 0).unwrap();
+                s.run("caret.set", &json!({"pos": Pos { story: StoryRef::Body, path: last_para, off: 0 }})).unwrap();
+                s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+                let second_cell = s.doc.para_paths(StoryRef::Body).into_iter().rfind(|p| p.depth() > 0).unwrap();
+                s.run("caret.set", &json!({"pos": Pos { story: StoryRef::Body, path: second_cell, off: 0 }})).unwrap();
+                s.run("text.insert", &json!({"text": "clean"})).unwrap();
+                s.run("table.selectTable", &json!({})).unwrap();
+                s.run("edit.copy", &json!({})).unwrap()["text"].as_str().unwrap().to_owned()
+            } else {
+                "x".to_owned()
+            };
+
+            s.run("select.objects", &json!({"index": 1})).unwrap();
+            s.run(select_cmd, &json!({})).unwrap();
+            assert!(s.cell_range().is_some(), "{select_cmd}");
+            assert_eq!(s.column_segments().is_some(), select_cmd == "table.selectColumn", "{select_cmd}");
+            s.run("edit.paste", &json!({"text": paste_text})).unwrap();
+            assert!(!s.doc.parts.contains_key(&b), "{select_cmd} paste_table={paste_table}");
+            assert!(s.doc.parts[&a].body.next.is_none(), "{select_cmd} paste_table={paste_table}");
+            assert!(s.doc.text_box_chains().is_empty(), "{select_cmd} paste_table={paste_table}");
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]], "{select_cmd} paste_table={paste_table}");
+        }
+    }
+}
