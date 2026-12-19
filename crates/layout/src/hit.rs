@@ -458,6 +458,15 @@ fn band_dist(v: f32, top: f32, h: f32) -> f32 {
     }
 }
 
+/// Result of probing selectable objects in a story at a page point.
+#[derive(Clone, Debug)]
+pub enum StoryObjectHit {
+    /// A selectable object (or its grab border).
+    Object(ObjectHit),
+    /// Inside a non-behind text box (or group text box): its interior belongs to its text.
+    FrontTextBox,
+}
+
 impl DocLayout {
     /// The position nearest to (x, y) on `page`, in `story`.
     pub fn hit(&self, page: usize, x: f32, y: f32, story: StoryRef) -> Option<Pos> {
@@ -539,7 +548,18 @@ impl DocLayout {
     /// The object of `story` a press at (x, y) grabs. Body looks only at the page's own items
     /// (as before); a header/footer part looks only at that part's objects in the page's
     /// header and footer, so a header picture placed over the body never steals body clicks.
+    /// Probes selectable objects in `story` at `(x, y)` (returning `None` inside a text box's
+    /// text so a press there lands on the text).
     pub fn object_at_in(&self, page: usize, x: f32, y: f32, edge: f32, story: StoryRef) -> Option<ObjectHit> {
+        match self.story_object_at_in(page, x, y, edge, story) {
+            Some(StoryObjectHit::Object(o)) => Some(o),
+            _ => None,
+        }
+    }
+
+    /// Probes selectable objects in `story` at `(x, y)`, distinguishing the interior of a
+    /// non-behind text box from empty space so callers know a front text box owns the press.
+    pub fn story_object_at_in(&self, page: usize, x: f32, y: f32, edge: f32, story: StoryRef) -> Option<StoryObjectHit> {
         let p = self.pages.get(page)?;
         // A rotated object is grabbed on its rotated shape: the point is taken into its frame.
         let grabs = |o: &ObjectHit| {
@@ -571,10 +591,10 @@ impl DocLayout {
         };
         let topmost = |behind: bool| cands.iter().find(|o| o.behind() == behind && (grabs(o) || inside_text_box(o)));
         match topmost(false) {
-            Some(o) if inside_text_box(o) || in_group_box(o) => None,
-            Some(o) => Some(o.clone()),
+            Some(o) if inside_text_box(o) || in_group_box(o) => Some(StoryObjectHit::FrontTextBox),
+            Some(o) => Some(StoryObjectHit::Object(o.clone())),
             None if text_here => None,
-            None => topmost(true).filter(|o| !inside_text_box(o) && !in_group_box(o)).cloned(),
+            None => topmost(true).filter(|o| !inside_text_box(o) && !in_group_box(o)).cloned().map(StoryObjectHit::Object),
         }
     }
 

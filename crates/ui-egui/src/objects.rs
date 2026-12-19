@@ -45,7 +45,7 @@ use serde_json::json;
 use wordcraft_doc::para::{InlineObject, OBJ, Wrap};
 use wordcraft_doc::{PartKind, Pos, StoryRef};
 use wordcraft_layout::DocLayout;
-use wordcraft_layout::hit::ObjectHit;
+use wordcraft_layout::hit::{ObjectHit, StoryObjectHit};
 
 use crate::WordApp;
 
@@ -984,14 +984,15 @@ fn grab_at(app: &WordApp, layout: &DocLayout, body: &PageBody, at: Pos2) -> Opti
         .filter(|o| o.behind() && o.page == page && movable(app, o) && o.rect.expand(edge).contains(o.unspin(x, y)));
     // Selectable: body objects (table cells too) or the header/footer's own objects;
     // notes' objects aren't yet. Inside a canvas, the member there.
-    let o = layout.object_at_in(page, x, y, edge, story);
-    // An object in front of the text or in line with it is drawn over every object behind the
-    // text, so it keeps its click over the selected picture.
-    if selected_picture.is_some() && o.as_ref().is_none_or(|o| o.behind()) {
-        return selected_picture;
+    // An object in front of the text or in line with it (including the interior of a front text
+    // box, which belongs to its text) is drawn over every object behind the text, so it keeps its
+    // click/drag over the selected picture.
+    match layout.story_object_at_in(page, x, y, edge, story) {
+        None => selected_picture,
+        Some(StoryObjectHit::FrontTextBox) => None,
+        Some(StoryObjectHit::Object(o)) if selected_picture.is_some() && o.behind() => selected_picture,
+        Some(StoryObjectHit::Object(o)) => Some(member_at(app, &o, x, y, edge).unwrap_or(o)),
     }
-    let o = o?;
-    Some(member_at(app, &o, x, y, edge).unwrap_or(o))
 }
 
 /// Objects that can be dragged to a new place: those in the own paragraphs of the body or of a
@@ -1021,6 +1022,9 @@ fn behind_drag_at(app: &WordApp, layout: &DocLayout, body: &PageBody, at: Pos2) 
     let story = active_story(app, layout);
     let (pp, x, y) = page_at(body, layout, at)?;
     let (page, edge) = (pp.page, edge_of(pp));
+    if matches!(layout.story_object_at_in(page, x, y, edge, story), Some(StoryObjectHit::FrontTextBox)) {
+        return None;
+    }
     layout.find_object(page, |o| {
         o.page == page
             && o.story == story
