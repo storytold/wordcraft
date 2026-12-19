@@ -214,6 +214,8 @@ pub struct CanvasState {
     pub context_menu_open: bool,
     /// Where the open context menu is anchored: the framework keeps an anchor only for a context opening, and this menu opens by the app's one ask.
     pub(crate) context_menu_at: Option<Pos2>,
+    /// Cached `open_with::openable` verdict for the embedded file in the open context menu (#11441).
+    pub(crate) context_openable: Option<context_menu::ContextOpenable>,
     /// Screen rect of the selection's first line, for the floating mini toolbar.
     pub mini_anchor: Option<Rect>,
     /// The selection the mini toolbar was put away for by a click outside the document (the
@@ -502,6 +504,7 @@ impl Default for CanvasState {
             context_synonyms: None,
             context_menu_open: false,
             context_menu_at: None,
+            context_openable: None,
             mini_anchor: None,
             mini_dismissed: None,
             crop: None,
