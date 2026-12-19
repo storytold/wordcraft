@@ -750,6 +750,7 @@ impl DocLayout {
         self.caret_on(pos, 0)
     }
 
+    /// Caret geometry on the hinted occurrence of a repeating or continued story.
     pub fn caret_on(&self, pos: &Pos, page_hint: usize) -> Option<Caret> {
         for (pi, it) in self.pieces(pos.story, &pos.path, page_hint) {
             let Placed::Lines { para, l0, l1, x, y, turn, .. } = it else { continue };
@@ -771,6 +772,27 @@ impl DocLayout {
             return Some(Caret { page: pi, x: r.x, top: r.y, height: r.h, width: r.w });
         }
         None
+    }
+
+    /// Lines available to arrow navigation. A repeated table heading is drawn on later pages,
+    /// but its original line is the editable position; a split paragraph's new lines remain.
+    fn navigation_lines(&self, page: usize, story: StoryRef) -> Vec<LineHit<'_>> {
+        let Some(p) = self.pages.get(page) else { return Vec::new() };
+        page_lines(p, story)
+            .into_iter()
+            .filter(|line| {
+                if story != StoryRef::Body || line.path.cell().is_none() {
+                    return true;
+                }
+                if let Some(&(original_page, item)) = self.index.get(&(story, line.path.clone())).and_then(|pieces| pieces.first())
+                    && original_page < page
+                    && let Some(Placed::Lines { l0, l1, .. }) = self.pages.get(original_page).and_then(|p| p.items.get(item))
+                {
+                    return !(*l0..*l1).contains(&line.li);
+                }
+                true
+            })
+            .collect()
     }
 
     /// The style run text typed at `pos` would take (the character's before it, or at the start
@@ -857,19 +879,43 @@ impl DocLayout {
         Some((Pos { story: pos.story, path: (*path).clone(), off }, gx))
     }
 
-    /// The position one line up (`dir < 0`) or down from `pos`, keeping `goal_x` (page x).
+    /// Find a destination cell of a split row when its text lies on a different page from
+    /// the row's nearest line. Stay inside the same table and stop when that row ends.
+    fn split_row_column(&self, from: &Path, target: &Path, story: StoryRef, lines: &[LineHit<'_>], mut page: usize, dir: i32) -> Option<LineHit<'_>> {
+        let (table, _, column) = from.cell()?;
+        let (target_table, _, target_column) = target.cell()?;
+        if table != target_table || column == target_column {
+            return None;
+        }
+        let row = &target.0[..target.0.len() - 2];
+        let column_at = |path: &Path| path.0.strip_prefix(row).and_then(|tail| tail.first()).map(|col| *col as usize);
+        if lines.iter().any(|line| column_at(line.path) == Some(column)) {
+            return None;
+        }
+        let step = if dir < 0 { -1 } else { 1 };
+        loop {
+            page = page.checked_add_signed(step)?;
+            let lines = self.navigation_lines(page, story);
+            if !lines.iter().any(|line| column_at(line.path).is_some()) {
+                return None;
+            }
+            let candidates: Vec<_> = lines.iter().filter(|line| column_at(line.path) == Some(column)).collect();
+            if let Some(line) = nearest(&candidates, dir) {
+                return Some(line.clone());
+            }
+        }
+    }
+
+    /// The position one line up (dir < 0) or down from pos, keeping the goal page x.
     pub fn vertical(&self, pos: &Pos, goal_x: Option<f32>, dir: i32, page_hint: usize) -> Option<(Pos, f32)> {
         let c = self.caret_on(pos, page_hint)?;
         let gx = goal_x.unwrap_or(c.x);
-        let page = self.pages.get(c.page)?;
-        let lines = page_lines(page, pos.story);
-        let cands: Vec<&LineHit> = lines.iter().filter(|l| beyond(l, &c, dir)).collect();
+        let lines = self.navigation_lines(c.page, pos.story);
+        let cands: Vec<&LineHit> = lines.iter().filter(|l| beyond(l, &c, dir) && !beside(&pos.path, l.path)).collect();
         let across: Vec<&LineHit> = cands.iter().copied().filter(|l| gx >= l.left - 2.0 && gx <= l.right + 2.0).collect();
         let target = match nearest(&across, dir) {
-            // The nearest line across `gx`, unless lines between the caret's paragraph and that
-            // line's in document order come before it on the way: a table row whose cells' text
-            // `gx` misses (left of the table, or in the gap between two cells) is the next line,
-            // as in Word.
+            // The nearest line across gx, unless a table row whose text gx misses
+            // comes first in document order.
             Some(t) => {
                 let skipped: Vec<&LineHit> = cands
                     .iter()
@@ -880,17 +926,31 @@ impl DocLayout {
             }
             None => in_row(&cands, gx, dir),
         };
-        if let Some(l) = target {
-            let off = l.para.off_at_x(l.li, gx - l.x);
-            return Some((Pos { story: l.story, path: l.path.clone(), off }, gx));
+        let land = |page, lines: &[LineHit<'_>], line: &LineHit<'_>| {
+            let on_split_row = self.split_row_column(&pos.path, line.path, pos.story, lines, page, dir);
+            let line = on_split_row.as_ref().unwrap_or(line);
+            let off = line.para.off_at_x(line.li, gx - line.x);
+            (Pos { story: line.story, path: line.path.clone(), off }, gx)
+        };
+        if let Some(line) = target {
+            return Some(land(c.page, &lines, line));
         }
-        // Next/previous page.
-        let np = if dir < 0 { c.page.checked_sub(1)? } else { c.page + 1 };
-        let p = self.pages.get(np)?;
-        let lines = page_lines(p, pos.story);
-        let l = if dir < 0 { lines.iter().max_by(|a, b| a.top.total_cmp(&b.top))? } else { lines.iter().min_by(|a, b| a.top.total_cmp(&b.top))? };
-        let off = l.para.off_at_x(l.li, gx - l.x);
-        Some((Pos { story: l.story, path: l.path.clone(), off }, gx))
+
+        // A short cell can end before the rest of its row. Pass over pages that
+        // contain only continuations of its neighbours.
+        let step = if dir < 0 { -1 } else { 1 };
+        let mut page = c.page;
+        loop {
+            page = page.checked_add_signed(step)?;
+            let lines = self.navigation_lines(page, pos.story);
+            if lines.is_empty() {
+                return None;
+            }
+            let candidates: Vec<&LineHit> = lines.iter().filter(|l| !beside(&pos.path, l.path)).collect();
+            if let Some(line) = in_row(&candidates, gx, dir) {
+                return Some(land(page, &lines, line));
+            }
+        }
     }
 
     /// Page Up (`dir < 0`) or Page Down within the caret's page: of the lines above (or below)
@@ -1194,6 +1254,7 @@ impl DocLayout {
     }
 }
 
+/// Distance from a page point to a line, preferring a nearby line whose horizontal span contains it.
 fn score(l: &LineHit, x: f32, y: f32) -> f32 {
     let dy = if y < l.top {
         l.top - y
