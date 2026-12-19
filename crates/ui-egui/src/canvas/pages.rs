@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use craft::ui::primitives::textures::MAX_TEXTURE;
 
-use super::{DocLayout, Hash, Hasher, Page, Placed, Pos, Rect, WordApp, json};
+use super::{DocLayout, Hash, Hasher, Page, Placed, Rect, WordApp, json};
 
 /// Streams `Debug` formatting directly into a [`Hasher`] without intermediate `String` allocations.
 struct HashFmt<'a>(&'a mut std::collections::hash_map::DefaultHasher);
@@ -15,12 +15,11 @@ impl std::fmt::Write for HashFmt<'_> {
 }
 
 /// Fingerprint of everything outside the layout that changes how pages render: the view's
-/// marks and markup, dark mode, the page colour and watermark, header/body dimming, the media,
-/// and (while a drag lasts) the object left out of the page.
+/// marks and markup, dark mode, the page colour and watermark, header/body dimming, and media.
 /// Taken once per pass.
 // lean: a hash of the view inputs stands in for the page-raster revision; the upgrade is an engine render-inputs
 // revision that the pages' pictures key on directly.
-pub(super) fn view_key(app: &WordApp, dim_body: bool, hidden: Option<&Pos>) -> u64 {
+pub(super) fn view_key(app: &WordApp, dim_body: bool) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     // A page drawn under the system's earlier text settings, or the user's earlier smoothing choice, must not pass
     // for one drawn under these.
@@ -33,9 +32,6 @@ pub(super) fn view_key(app: &WordApp, dim_body: bool, hidden: Option<&Pos>) -> u
     app.session.doc.settings.page_color.map(|c| (c.0, c.1, c.2)).hash(&mut h);
     let _ = write!(HashFmt(&mut h), "{:?}|{:?}", app.session.doc.settings.page_picture, app.session.doc.settings.watermark);
     app.session.doc.media.len().hash(&mut h);
-    // A page drawn without a dragged object must not pass for the page with it: the drag starts
-    // and ends change the key once each, so the page is rendered again then and only then.
-    hidden.hash(&mut h);
     h.finish()
 }
 
