@@ -111,6 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 return Ok(json!({"exported": false}));
             };
             let path = if path.to_ascii_lowercase().ends_with(".pdf") { path.to_string() } else { format!("{path}.pdf") };
+            check_copy_destination(s, std::path::Path::new(&path))?;
             let opts = export_options(s, v);
             crate::io::save_path_with(std::path::Path::new(&path), &s.doc, None, &opts).map_err(CmdError::Failed)?;
             Ok(json!({"path": path, "markup": opts.markup}))
@@ -398,6 +399,23 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Executes `file.save`: writes the document or text to disk, preserving exact file text for
 /// unedited Markdown files, and updating session path and dirty state.
+fn check_copy_destination(s: &Session, output: &std::path::Path) -> Result<(), CmdError> {
+    if let Some(source) = s.path.as_deref() {
+        let same_path = source == output
+            || crate::io::canonical(source).is_some_and(|source| crate::io::canonical(output).as_ref() == Some(&source));
+        #[cfg(unix)]
+        let same_path = same_path || {
+            use std::os::unix::fs::MetadataExt;
+            matches!((std::fs::metadata(source), std::fs::metadata(output)),
+                (Ok(source), Ok(output)) if (source.dev(), source.ino()) == (output.dev(), output.ino()))
+        };
+        if same_path {
+            return Err(CmdError::Params("An export copy cannot replace the working document".into()));
+        }
+    }
+    Ok(())
+}
+
 fn save(s: &mut Session, v: &Value) -> CmdResult {
     // A copy (File › Export, #6131) is written and nothing else: the document keeps its own file,
     // its unsaved changes and its save stamps, so the next Save still goes to the original.
@@ -414,6 +432,9 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
             return Ok(json!({"saved": false}));
         }
     };
+    if as_copy {
+        check_copy_destination(s, &path)?;
+    }
     check_strict_output(p::bool(v, "strict").unwrap_or(false), &path.to_string_lossy())?;
     let radio_warning = radio_export_warning(&s.doc, &path.to_string_lossy(), v).map_err(CmdError::Params)?;
     if radio_warning.is_some() {
@@ -694,6 +715,7 @@ fn export_png(s: &mut Session, v: &Value) -> CmdResult {
         s.push_ui_request(json!({"open": "exportPng"}));
         return Ok(json!({"exported": false}));
     };
+    check_copy_destination(s, std::path::Path::new(path))?;
     let page = crate::p::page_index(p::u64(v, "page").unwrap_or(1));
     let strict = p::bool(v, "strict").unwrap_or(false);
     let scale = p::f32(v, "scale").unwrap_or(2.0).clamp(0.1, 8.0);
