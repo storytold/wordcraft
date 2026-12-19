@@ -27,6 +27,9 @@ fn open(path: &Path, password: Option<&str>) -> Result<Session> {
     let (doc, encrypted) = wordcraft_engine::io::open_path_in(path, password, &region).map_err(engine_error)?;
     let mut s = session(doc);
     s.path = Some(path.into());
+    if !s.doc.skipped_parts.is_empty() {
+        s.damaged_source = Some((path.into(), s.doc.skipped_parts.clone()));
+    }
     if encrypted {
         s.password = password.map(wordcraft_engine::io::Password::new);
     }
@@ -476,6 +479,28 @@ fn write_stdout(io: &mut Io, write: impl FnOnce(&mut dyn Write) -> std::io::Resu
     Ok(())
 }
 
+fn ensure_save_completed(result: &Value, path: &str) -> Result<()> {
+    if result.get("saved").and_then(Value::as_bool) == Some(false)
+        && result.get("confirmationRequired").and_then(Value::as_str) == Some("damagedDocx")
+    {
+        return Err(CliError::Failed(format!("refusing to replace damaged source {path}; review skipped parts and confirm the save explicitly")));
+    }
+    Ok(())
+}
+
+fn ensure_command_save_completed(id: &str, result: &Value, params: &Value, session: &Session) -> Result<()> {
+    if matches!(id, "file.save" | "file.saveAs") {
+        let path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| session.path.as_ref().map(|p| p.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "current document".into());
+        ensure_save_completed(result, &path)?;
+    }
+    Ok(())
+}
+
 fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     let o = unicode(&a.output)?.to_owned();
     // Before the input is opened: a wrong output type is a usage error, not a file error.
@@ -496,6 +521,12 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     }
     let password = password_from(&a.open)?;
     let mut s = open(&a.input, password.as_deref())?;
+    if !s.doc.skipped_parts.is_empty() {
+        errln!(io, "{}", wordcraft_engine::cmd::file::skipped_parts_warning(&s.doc.skipped_parts));
+        if !a.confirm_damaged && wordcraft_engine::io::same_file_path(&a.input, &a.output) {
+            return Err(CliError::Failed("convert: refusing to replace damaged source; pass --confirm-damaged to continue".into()));
+        }
+    }
     if a.update_fields {
         update_fields(&mut s, io)?;
     }
@@ -514,6 +545,9 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
         s.run("file.exportPng", &json!({"path": o, "page": 1, "markup": a.markup, "strict": a.strict}))
     } else {
         let mut params = json!({"path": o, "markup": a.markup, "strict": a.strict});
+        if a.confirm_damaged {
+            params["confirmDamaged"] = json!(true);
+        }
         if let Some(f) = a.format {
             params["format"] = json!(f.name());
         }
@@ -535,6 +569,7 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
         Ok(saved) => saved,
         Err(e) => return Err(if a.strict { refusal(&mut s, e, a.markup, to_png.then_some(1)) } else { engine_error(e) }),
     };
+    ensure_save_completed(&saved, &o)?;
     if to_png {
         for (word, used) in wordcraft_engine::cmd::font::first_page_metric_font_notices(&s, a.markup) {
             report_missing_metric_font(io, word, &used);
@@ -687,10 +722,12 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     let mut stdout = RunOutput::default();
     for (n, (id, params)) in script.iter().flat_map(|c| c.commands.iter()).enumerate() {
         let r = s.run(id, params).map_err(|e| engine_error(format!("command {} ({id}): {e}", n + 1)))?;
+        ensure_command_save_completed(id, &r, params, &s)?;
         report_run_result(io, &mut stdout, id, &r, a.print);
     }
     for args::Cmd { id, params } in &a.cmds {
         let r = s.run(id, params).map_err(|e| engine_error(format!("{id}: {e}")))?;
+        ensure_command_save_completed(id, &r, params, &s)?;
         report_run_result(io, &mut stdout, id, &r, a.print);
     }
     // The script's saves come first, then the command line's, in the order given.
@@ -741,7 +778,8 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
             }
             s.run("file.save", &v)
         };
-        r.map_err(|e| engine_error(format!("{out}: {e}")))?;
+        let result = r.map_err(|e| engine_error(format!("{out}: {e}")))?;
+        ensure_save_completed(&result, &out)?;
         // The confirmation is a result, so it goes to stdout. A reader that hung up only loses it; the remaining saves run.
         stdout.write(io, |w| writeln!(w, "wrote {}", escape_output_path(&out)));
     }
@@ -850,7 +888,8 @@ fn zotero(a: ZoteroArgs, io: &mut Io) -> Result<()> {
     let save = a.save.as_deref().map(unicode).transpose()?;
     let mut s = open(&a.file, None)?;
     for args::Cmd { id, params } in &a.cmds {
-        s.run(id, params).map_err(|e| engine_error(format!("{id}: {e}")))?;
+        let result = s.run(id, params).map_err(|e| engine_error(format!("{id}: {e}")))?;
+        ensure_command_save_completed(id, &result, params, &s)?;
     }
     let mut opts = wordcraft_zotero::client::Options::default();
     if let Some(p) = a.port {
@@ -873,7 +912,8 @@ fn zotero(a: ZoteroArgs, io: &mut Io) -> Result<()> {
     }
     errln!(io, "{} calls, {}", out.calls, if out.completed { "completed" } else { "ended without completing (cancelled?)" });
     if let Some(o) = save {
-        s.run("file.save", &json!({"path": o, "copy": plain_copy(o)})).map_err(engine_error)?;
+        let result = s.run("file.save", &json!({"path": o, "copy": plain_copy(o)})).map_err(engine_error)?;
+        ensure_save_completed(&result, o)?;
         match write_stdout(io, |w| writeln!(w, "wrote {}", escape_output_path(o))) {
             Ok(()) | Err(CliError::StdoutClosed) => {}
             Err(e) => return Err(e),

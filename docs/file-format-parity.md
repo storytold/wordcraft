@@ -165,7 +165,7 @@ Measured by grepping `crates/docx/src/read` and `src/write` for the OOXML elemen
 | `w:fitText` | ❌ | ❌ | East Asian layout |
 | Glossary document (building blocks) | ✅ | ✅ | `w:docPart` entries (name, style, gallery, category, types, behaviours, description, guid, body) are read into `Document::glossary` and offered by Insert › Quick Parts and AutoText; `save` with `"in": "document"` stores one in the file. An untouched glossary is written back byte for byte with its own parts (styles, settings, fonts…); an edited one, or one whose parts weren't kept, is written from the model as `word/glossary1.xml` with copies of the document's styles and numbering. The glossary's own styles, settings and fonts, text boxes inside entries, and the notes and comments of a selection saved into the document don't survive an edit. Tests: `crates/docx/tests/it/glossary.rs` |
 | Sub-documents | ❌ | ❌ | |
-| Hostile input | ✅ | — | `malformed.rs`, capped allocations, never-crash standard. Failed zip entries count against the size limit, case variants of a part name are one part, embedded fonts and charts are written within budgets, and Flat OPC inlines kept XML only when it is one well-formed element (2026-10-22) |
+| Hostile input | ✅ | — | `malformed.rs`, capped allocations, never-crash standard. Failed zip entries count against the size limit, case variants of a part name are one part, embedded fonts and charts are written within budgets, and Flat OPC inlines kept XML only when it is one well-formed element (2026-10-22). Damaged DOCX parts are named when skipped; overwriting their source requires confirmation in the GUI, engine commands, and CLI (`--save`, `--cmd`, scripts; #3724) |
 | Document paragraph defaults (`w:pPrDefault`) | ✅ | ✅ | Omission and explicit empty defaults remain distinct across repeated saves; nonempty defaults and later default-spacing edits are written |
 
 ## Saving many content controls
@@ -295,6 +295,11 @@ in `w:compat` only `compatibilityMode` is replaced. Kept children that point at 
 `crates/docx/tests/it/settings_merge.rs`.
 
 ## Unmodelled-part preservation
+
+When a DOCX zip entry cannot be read, WordCraft skips that entry but keeps the readable document
+open. `file.open` returns the skipped part names and the status warning names up to three. Saving
+over the same source asks for explicit confirmation first; Cancel leaves the source unchanged.
+Headless callers receive the same skipped-part names, and the CLI reports them on stderr.
 
 Parts the package or the main document relate to that WordCraft neither models nor writes (web
 settings, styles-with-effects, add-in task panes, people, the thumbnail, future parts) are

@@ -58,6 +58,8 @@ pub struct Session {
     /// Last highlighter choice for the shortcut; palette state, outside document undo.
     pub(crate) last_highlight: wordcraft_doc::props::Highlight,
     pub path: Option<std::path::PathBuf>,
+    /// Source file whose unreadable parts were omitted during open; saves to it need confirmation.
+    pub damaged_source: Option<(std::path::PathBuf, Vec<String>)>,
     /// How `path` looked on disk (size and modified time) when the document was read from it or
     /// last saved to it: AutoSave writes it only while it still looks so (#7069). `None` when the
     /// document didn't come from that file here.
