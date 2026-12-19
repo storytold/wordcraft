@@ -918,6 +918,33 @@ pub fn select_at(app: &mut WordApp, layout: &DocLayout, body: &PageBody, at: Pos
     // While editing a header/footer, `grab_at` looks at its own objects, so its picture is picked
     // too and the menu's Reset Picture or Wrap Text acts on it.
     let Some(object) = grab_at(app, layout, body, at) else { return false };
+    select_object(app, object)
+}
+
+/// Right-click at `at` with only the placed pages at hand (no `PageBody`): the context-menu
+/// fallback, which repositions an open menu, still selects the picture or shape under the
+/// pointer so the menu acts on it rather than on the previous click's selection (#10132 review).
+pub fn select_at_pages(app: &mut WordApp, layout: &DocLayout, pages: &[PlacedPage], at: Pos2) -> bool {
+    let Some((page, x, y)) = placed_page_at(pages, at) else { return false };
+    let Some(pp) = pages.iter().find(|p| p.page == page) else { return false };
+    let Some(object) = grab_at_on_page(app, layout, pp, x, y) else { return false };
+    select_object(app, object)
+}
+
+/// The placed page and point-of-page (page points) under the screen point `at`, nearest band
+/// first; the same pick as the canvas input fallback's own lookup.
+fn placed_page_at(pages: &[PlacedPage], at: Pos2) -> Option<(usize, f32, f32)> {
+    let away = |pl: &PlacedPage| {
+        let y = at.y - pl.rect.min.y;
+        (pl.band.0 - y).max(0.0).max(y - pl.band.1)
+    };
+    let placed = pages.iter().filter(|pl| pl.rect.contains(at)).min_by(|a, b| away(a).total_cmp(&away(b)))?;
+    let p = placed.to_page(at);
+    Some((placed.page, p.x as f32, p.y as f32))
+}
+
+/// Make `object` the selection (a click on it), keeping an already-selected hit. Returns true.
+fn select_object(app: &mut WordApp, object: ObjectHit) -> bool {
     let pos = object.pos();
     // Already selected (alone or among several picked for Group): keep the selection.
     if !wordcraft_engine::cmd::objects::picked_objects(&app.session).contains(&pos) {
@@ -961,8 +988,13 @@ fn object_link(app: &WordApp, object: &ObjectHit) -> Option<String> {
 /// The object of the story being edited (body, or the header/footer) that a press at `at` would
 /// grab. The handles of a shown frame are the box's, taken before the tool.
 fn grab_at(app: &WordApp, layout: &DocLayout, body: &PageBody, at: Pos2) -> Option<ObjectHit> {
-    let story = active_story(app, layout);
     let (pp, x, y) = page_at(body, layout, at)?;
+    grab_at_on_page(app, layout, pp, x, y)
+}
+
+/// [`grab_at`] at the point `(x, y)` (page points) of the already-placed page `pp`.
+fn grab_at_on_page(app: &WordApp, layout: &DocLayout, pp: &PlacedPage, x: f32, y: f32) -> Option<ObjectHit> {
+    let story = active_story(app, layout);
     let (page, edge) = (pp.page, edge_of(pp));
     // A Behind Text picture is normally hit only where no body text is present, so text above
     // it remains easy to edit. Once the picture is selected (for example with the arrow keys

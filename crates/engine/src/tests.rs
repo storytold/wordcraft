@@ -1255,6 +1255,23 @@ fn thesaurus_at_a_caret_looks_up_a_quoted_word_without_its_quotes() {
 }
 
 #[test]
+fn thesaurus_word_selects_a_numeric_token_for_read_mode_copy() {
+    // A Read Mode right click on ordinary text uses this word range for Copy; digits are word
+    // characters too, so a numeric token must still leave a non-collapsed selection (#10132
+    // re-review).
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "year 2026 now", "raw": true}));
+    for off in [7, 9] {
+        // Both the middle digit and the ending caret of "2026" must resolve to the same word.
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": off}}));
+        let (a, b) = crate::cmd::review::thesaurus_word(&s).expect("a numeric token is a word");
+        assert_eq!((a.off, b.off), (5, 9), "the clicked numeric word at {off}");
+        assert!(a.off <= off && off <= b.off, "the clicked digit is inside {a:?}..{b:?}");
+        assert!(a.off < b.off, "Copy gets a non-empty range");
+    }
+}
+
+#[test]
 fn a_synonym_replaces_the_word_and_keeps_its_quotes() {
     // The range a chosen synonym replaces (the context menu's): the word without its quotes or the
     // space after it, while an apostrophe inside a word stays part of it (#6517).

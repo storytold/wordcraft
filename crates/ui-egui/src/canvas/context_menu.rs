@@ -16,6 +16,10 @@ use crate::WordApp;
 pub(crate) enum ContextAsk {
     /// At a point on screen: a right click, or the equation strip's lower left corner.
     AtPointer(Pos2),
+    /// A right click whose matched secondary release index is known. The index, not the last
+    /// release of any button in the batch, is the opening touch dismissal must compare against
+    /// (#10132 re-review): an outside left release later in the same batch must still close it.
+    AtPointerTouched(Pos2, usize),
     /// Below the caret: the Menu key, Shift+F10 or `ui.contextMenu`.
     AtCaret,
 }
@@ -49,18 +53,45 @@ pub(crate) fn issue_heading(issue: &serde_json::Value) -> String {
 /// opens nothing new and keeps an open menu up. The open state is `CanvasState::context_menu_open`
 /// and its point `CanvasState::context_menu_at`: the framework keeps an anchor only for a context
 /// opening, and this menu opens by the app's one ask.
+/// Index of this pass's secondary release event, used to tell post-paint dismissal which event
+/// opened or moved the menu so an earlier outside release cannot close it (#10132 review).
+fn touch_index(ctx: &egui::Context) -> Option<usize> {
+    ctx.input(|i| {
+        // The release that opened the menu may be primary (equation options strip) or
+        // secondary (canvas right-click / fallback). Record either so post-paint dismissal
+        // cannot treat the opening release itself as a later outside click (#10132 review,
+        // finding 4901369395).
+        i.events.iter().enumerate().rev().find_map(|(idx, event)| match event {
+            egui::Event::PointerButton { pressed: false, .. } => Some(idx),
+            _ => None,
+        })
+    })
+}
+
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Option<ContextAsk>) {
     let mut open = app.canvas.context_menu_open;
+    // A pointer ask opens or moves the menu at this pass's secondary release. Remember that
+    // event's index so dismissal compares against it, not an earlier release in the same batch
+    // (#10132 review). A fallback that paired the exact release passes it in `AtPointerTouched`;
+    // other producers (the equation strip's primary opener) fall back to the last release.
+    // A keyboard ask (AtCaret) has no release to touch.
+    match ask {
+        Some(ContextAsk::AtPointerTouched(_, idx)) => app.canvas.context_menu_touch = Some(idx),
+        Some(ContextAsk::AtPointer(_)) => app.canvas.context_menu_touch = touch_index(ui.ctx()),
+        _ => {}
+    }
     match ask {
         Some(ContextAsk::AtCaret) => {
             context_suggestions(app);
+            app.canvas.context_menu_pointer = false;
             if let Some((p, h)) = super::cursor::caret_screen(app) {
                 app.canvas.context_menu_at = Some(p + vec2(0.0, h));
             }
             open = true;
         }
-        Some(ContextAsk::AtPointer(p)) => {
+        Some(ContextAsk::AtPointer(p)) | Some(ContextAsk::AtPointerTouched(p, _)) => {
             app.canvas.context_menu_at = Some(p);
+            app.canvas.context_menu_pointer = true;
             // The equation strip's menu is the equation's own: it has no proofing rows.
             if app.session.math.is_none() {
                 if wordcraft_engine::cmd::objects::selected(&app.session).is_some() {
@@ -75,14 +106,44 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         None => {}
     }
     if !open || app.modal_open() {
+        // Only a menu that was actually open owns the stored secondary press. The canvas pass runs
+        // every frame even when no canvas menu exists; clearing then would erase a navigation-menu
+        // press held across frames before its release can retarget that menu.
+        let was_open = app.canvas.context_menu_open;
         app.canvas.context_menu_open = false;
         app.canvas.context_menu_at = None;
+        app.canvas.context_menu_pointer = false;
+        if was_open {
+            app.canvas.clear_secondary_press();
+        }
         return;
     }
     let at = app.canvas.context_menu_at.unwrap_or(opener.rect.left_top());
-    let menu = Menu::new(tl!("Context Menu").to_string()).opened_by(opener, Trigger::Manual).anchor(Anchor::Point(at)).open(Bind::bound(&mut open));
+    // The canvas is the opener, so its rect would be the menu's "outside" zone: a left click
+    // anywhere near the menu would be swallowed and would not close it. Hang the menu from a
+    // 1x1 point at the click instead, keeping the opener's id so the trigger and focus return
+    // still name the canvas. The menu itself stays in the zone, so its rows remain clickable.
+    let opener = ui.interact(egui::Rect::from_center_size(at, vec2(1.0, 1.0)), opener.id, egui::Sense::hover());
+    // `Anchor::Pointer` is remembered by the overlay layer and is only refreshed when a
+    // context opener fires while the layer is open. The app keeps this menu open through an
+    // `open` binding, so that refresh is not reliable here: a second right click left the menu
+    // at the first pointer. Pass the current point explicitly instead, mapped from screen space
+    // into the opener's layer space; `Anchor::Point` is in that layer's coordinates.
+    let at_layer = ui.ctx().layer_transform_to_global(opener.layer_id).map_or(at, |xf| xf.inverse() * at);
+    let anchor = Anchor::Point(at_layer);
+    // This must be a real context opener, not `Trigger::Manual`: the framework only forgets the
+    // recorded pointer anchor when a `Trigger::Context` opener fires with `Opening::Pointer`.
+    // With `Manual`, a second right click while the menu is open kept the first pointer and the
+    // menu never moved. The 1x1 response keeps the dismiss zone from covering the canvas.
+    let menu = Menu::new(tl!("Context Menu").to_string())
+        .id(app.window_id("canvas_row_menu"))
+        .opened_by(&opener, Trigger::Context)
+        .anchor(anchor)
+        .open(Bind::bound(&mut open));
 
-    if app.session.math.is_some() {
+    // Defense in depth: a stale editor from before entering Read Mode must never resurrect
+    // equation rows, which would write to the saved (wrong) equation (#10132 review).
+    if app.session.math.is_some() && !app.session.view.read_mode {
         let rows = super::equation_frame::equation_menu_rows(app);
         let pick = menu.pick(ui, &rows);
         if let Some(act) = pick.picked {
@@ -108,6 +169,8 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
     app.canvas.context_menu_open = open;
     if !open {
         app.canvas.context_menu_at = None;
+        app.canvas.context_menu_pointer = false;
+        app.canvas.clear_secondary_press();
     }
 }
 
@@ -150,6 +213,7 @@ fn rule(ui: &mut Ui) {
 
 /// The text menu's rows.
 fn rows(app: &mut WordApp, ui: &mut Ui) {
+    let reading = app.session.view.read_mode;
     if let Some(issue) = app.canvas.context_issue.clone() {
         let sugg: Vec<String> = issue
             .get("suggestions")
@@ -161,16 +225,33 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
             let _ = MenuItem::heading(tl!("(no suggestions)").to_string()).show(ui);
         }
         for sgt in sugg {
-            if MenuItem::new(sgt.clone()).show(ui).ran {
+            // Read Mode targets the clicked word for reading actions. A disabled row keeps the
+            // proofing information visible without letting a click close the menu and do nothing
+            // (#10132 review 6322943177).
+            let row = MenuItem::new(sgt.clone()).enabled(!reading);
+            if row.show(ui).ran {
                 let _ = app.run("review.applySuggestion", json!({"text": sgt}));
                 refocus_canvas(app, ui);
             }
         }
-        if issue.get("kind").and_then(|k| k.as_str()) == Some("spelling") {
+        // Ignore/Add change proofing state rather than the document, but a reading menu is
+        // read-only as a whole: leave those rows in Page View only.
+        if !reading && issue.get("kind").and_then(|k| k.as_str()) == Some("spelling") {
             item(app, ui, "Ignore All", "review.ignoreAll", json!({}));
             item(app, ui, "Add to Dictionary", "review.addToDictionary", json!({}));
         }
         rule(ui);
+        if reading {
+            item(app, ui, "Copy", "edit.copy", json!({}));
+            return;
+        }
+    }
+    // A pointer right-click in Read Mode selects text so Copy and Lookup act on what was clicked.
+    // The menu itself must stay reading-only: Link… and the other document edits below would turn
+    // that fresh caret into an insertion point without leaving Read Mode (#10132 review).
+    if reading {
+        item(app, ui, "Copy", "edit.copy", json!({}));
+        return;
     }
     item(app, ui, "Cut", "edit.cut", json!({}));
     item(app, ui, "Copy", "edit.copy", json!({}));
@@ -184,7 +265,10 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
     if let Some(syn) = app.canvas.context_synonyms.clone().and_then(|v| v.as_array().cloned()).filter(|a| !a.is_empty()) {
         let _ = Menu::submenu_row(ui, tl!("Synonyms").to_string(), |ui, _cx| {
             for w in syn.iter().filter_map(|x| x.as_str()) {
-                if MenuItem::new(w.to_string()).show(ui).ran {
+                // Build the row read-only in Read Mode; a click on an enabled row could otherwise
+                // dismiss the menu without replacing anything (#10132 review 6322943177).
+                let row = MenuItem::new(w.to_string()).enabled(!reading);
+                if row.show(ui).ran {
                     // The word the synonyms were looked up for: quotes around it stay (#6517).
                     if let Some((a, b)) = wordcraft_engine::cmd::review::thesaurus_word(&app.session) {
                         app.session.set_selection(wordcraft_engine::Selection { anchor: a, focus: b });
@@ -199,13 +283,18 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
     item(app, ui, "Paragraph…", "ui.dialog", json!({"name": "paragraph"}));
     item(app, ui, "Link…", "ui.dialog", json!({"name": "link"}));
     item(app, ui, "New Comment", "review.newComment", json!({}));
-    if !wordcraft_engine::cmd::fields::selected(&app.session).is_empty() {
+    // Read Mode can now select a clicked field/TOC entry, but field updates rewrite the document
+    // (an imported TOC range is converted in place). Keep field editing rows in Page View only;
+    // Copy above stays available (#10132 re-review).
+    if !app.session.view.read_mode && !wordcraft_engine::cmd::fields::selected(&app.session).is_empty() {
         rule(ui);
         item(app, ui, "Update Field", "references.updateFields", json!({}));
         item(app, ui, "Edit Field…", "fields.setCode", json!({}));
         item(app, ui, "Toggle Field Codes", "fields.toggleCode", json!({}));
-    } else if wordcraft_engine::cmd::references::caret_in_toc(&app.session) {
-        // The TOC field sits in the table's heading; its entries are plain paragraphs.
+    } else if !app.session.view.read_mode && wordcraft_engine::cmd::references::caret_in_toc(&app.session) {
+        // The TOC field sits in the table's heading; its entries are plain paragraphs. Read Mode
+        // can now select a clicked TOC entry, but a reading menu must not remove document content
+        // (#10132 re-review). Copy stays available above; Page View keeps both TOC rows.
         rule(ui);
         item(app, ui, "Update Field", "references.updateToc", json!({}));
         item(app, ui, "Remove Table of Contents", "references.removeToc", json!({}));
@@ -242,7 +331,9 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
     if craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("shape.fill")).enabled {
         item(app, ui, "Format Shape…", "view.formatShapePane", json!({"value": true}));
     }
-    if app.session.sel.focus.path.cell().is_some() {
+    // Read Mode is read-only: a right-click on a cell may move the caret there for Copy/Lookup,
+    // but must not expose table edits such as Delete Table (#10132 review, finding 4901369393).
+    if app.session.sel.focus.path.cell().is_some() && !app.session.view.read_mode {
         // The table's items follow what is selected, as in Word (2019, Windows).
         let pick = table_pick(&app.session);
         rule(ui);
