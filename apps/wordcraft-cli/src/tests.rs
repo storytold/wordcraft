@@ -93,7 +93,36 @@ fn cmd_and_script_values_are_checked_by_the_parser() {
         usage(&argv);
     }
     assert!(usage(&["run", "--cmd", "text.insert={nope"]).contains("bad JSON params"));
+    assert!(usage(&["run", "--cmd", ""]).contains("empty command id"));
+    assert!(usage(&["run", "--cmd", r#"={"text":"Hi"}"#]).contains("empty command id"));
     assert_eq!(run(&args(&["run", "--cmd", "caret.docEnd", "--cmd", "caret.docStart"])), Ok(()));
+}
+
+#[test]
+fn cmd_and_script_reject_non_object_params_as_usage_error() {
+    let dir = std::env::temp_dir().join(format!("wc-cli-cmd-nonobj-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("out.docx");
+    let out_str = out.to_string_lossy().into_owned();
+
+    assert!(
+        usage(&["run", "--cmd", r#"file.open="in.docx""#, "--cmd", r#"text.insert={"text":"Hi"}"#, "--save", &out_str])
+            .contains("params must be a JSON object")
+    );
+    assert!(!out.exists(), "must write nothing on non-object --cmd params");
+
+    assert!(usage(&["run", "--cmd", r#"file.new="sample""#, "--save", &out_str]).contains("params must be a JSON object"));
+    assert!(!out.exists(), "must write nothing on non-object --cmd params");
+
+    for bad in ["file.open=123", "file.open=[]", "file.open=true", "file.open=null"] {
+        assert!(usage(&["run", "--cmd", bad]).contains("params must be a JSON object"), "{bad}");
+    }
+
+    let script_err = script::parse(r#"{"commands":[{"command":"file.new","params":"sample"}]}"#, None).unwrap_err();
+    assert!(script_err.contains("must be a JSON object"), "{script_err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
