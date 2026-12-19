@@ -179,6 +179,9 @@ pub struct Exclusion {
     /// A paragraph continuing after a hidden paragraph mark (`Joint::fit`): keeps the 20pt minimum
     /// span rather than the 18pt floating-object minimum (#9160).
     pub joint: bool,
+    /// A floating table nested in a table cell: Word puts text beside it in a slightly narrower
+    /// gap than beside a top-level one (#6356).
+    pub in_cell: bool,
 }
 
 impl Exclusion {

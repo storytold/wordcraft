@@ -1433,9 +1433,22 @@ fn line_end_kern(pl: &ParaLayout, j: usize) -> f32 {
     }
 }
 
-/// Narrowest span text flows into beside a floating table, points. Word puts an empty
-/// paragraph beside a floating table in a 21.3pt gap but not in an 18.6pt one.
+/// Narrowest span text flows into beside a paragraph continuing after a hidden paragraph mark
+/// (`Joint::fit`), points (#9160).
 const MIN_SPAN: f32 = 20.0;
+
+/// Narrowest span text flows into beside a floating table at the top level of the body with
+/// Word 2013 layout or later, points: Word puts a line in an 18.55pt gap but not in an 18.5pt
+/// one (#6356, docxide-pdf case145/146).
+const MIN_SPAN_TABLE: f32 = 18.55;
+
+/// The same for a floating table nested in a table cell: 18.75pt fits, 18.70pt doesn't
+/// (docxide-pdf case142/143).
+const MIN_SPAN_TABLE_CELL: f32 = 18.75;
+
+/// The same before Word 2013 layout (compatibility mode 14 and below): 19.5pt fits, 19pt
+/// doesn't. Measured at the top level; used in cells too, where it is unknown.
+const MIN_SPAN_TABLE_OLD: f32 = 19.5;
 
 /// Narrowest span text flows into beside a floating picture or shape, points: Word puts a line
 /// in an 18pt gap to its wrap area but not in a 17.95pt one, for square, tight and through
@@ -1446,11 +1459,18 @@ const MIN_SPAN_OBJECT: f32 = 18.0;
 /// only half that: 9pt fits, 8.95pt doesn't.
 const MIN_SPAN_CONTOUR_OLD: f32 = 9.0;
 
+/// Slack in comparing a span with its minimum: the minimums are measured to 0.05pt, and a span
+/// computed in `f32` from page coordinates can land a hair under the value it equals.
+const SPAN_EPS: f32 = 0.001;
+
 /// The narrowest span text goes into beside `e`, with Word 2013 layout or later (`current`).
 fn min_span(e: &Exclusion, current: bool) -> f32 {
-    match (e.table || e.joint, e.tight) {
-        (true, _) => MIN_SPAN,
-        (false, true) if !current => MIN_SPAN_CONTOUR_OLD,
+    match (e.table, e.joint, e.tight) {
+        (_, true, _) => MIN_SPAN,
+        (true, ..) if !current => MIN_SPAN_TABLE_OLD,
+        (true, ..) if e.in_cell => MIN_SPAN_TABLE_CELL,
+        (true, ..) => MIN_SPAN_TABLE,
+        (false, false, true) if !current => MIN_SPAN_CONTOUR_OLD,
         _ => MIN_SPAN_OBJECT,
     }
 }
@@ -1564,7 +1584,7 @@ fn wrap_spans(
             })
             .collect();
     }
-    let spans: VecDeque<(f32, f32)> = spans.into_iter().filter(|(a, b, ml, mr)| b - a >= ml.max(*mr)).map(|(a, b, ..)| (a, b)).collect();
+    let spans: VecDeque<(f32, f32)> = spans.into_iter().filter(|(a, b, ml, mr)| b - a + SPAN_EPS >= ml.max(*mr)).map(|(a, b, ..)| (a, b)).collect();
     if spans.is_empty() {
         // Nothing wide enough: the line goes below the first object that ends.
         return Err(taken.iter().map(|t| t.2).reduce(f32::min).unwrap_or(top));
@@ -1589,6 +1609,7 @@ mod tests {
             table,
             tight,
             joint: false,
+            in_cell: false,
         }
     }
 
@@ -1599,23 +1620,22 @@ mod tests {
     }
 
     /// #6316: 18pt beside pictures and shapes; Tight and Through 9pt before Word 2013 layout;
-    /// floating tables keep 20.
+    /// #6356: floating tables have their own minimums (see `floating_table_minimums`).
     #[test]
     fn the_narrowest_span_depends_on_the_object() {
         for current in [true, false] {
             assert!(fits(area(50.0, false, false), 18.0, current) && !fits(area(50.0, false, false), 17.9, current));
-            assert!(fits(area(50.0, true, false), 20.0, current) && !fits(area(50.0, true, false), 19.9, current));
         }
         assert!(fits(area(50.0, false, true), 18.0, true) && !fits(area(50.0, false, true), 17.9, true));
         assert!(fits(Exclusion { joint: true, ..area(50.0, false, false) }, 20.0, true));
         assert!(!fits(Exclusion { joint: true, ..area(50.0, false, false) }, 19.9, true));
         assert!(fits(area(50.0, false, true), 9.0, false) && !fits(area(50.0, false, true), 8.9, false));
-        // A span between a picture and a table needs the table's 20.
+        // A span between a picture and a table needs the table's minimum.
         let both = |gap: f32| {
             let table = Exclusion { left: 50.0 + gap, right: 300.0, ..area(0.0, true, false) };
             row_spans(&[area(50.0, false, false), table], (0.0, 12.0, 12.0), (0.0, 300.0), false, true).is_ok()
         };
-        assert!(both(20.0) && !both(19.9));
+        assert!(both(18.55) && !both(18.5));
         // A span bordered only by a picture needs 18, whichever order the objects come in, also
         // when a table cut the span first (a table at 0..70, a picture at 80..100, a 19pt span
         // right of the picture).
@@ -1627,21 +1647,39 @@ mod tests {
         }
     }
 
-    /// A picture and a table ending at the same edge: the span after them needs the table's 20,
+    /// A picture and a table ending at the same edge: the span after them needs the table's minimum,
     /// whichever comes first, and on the other side too.
     #[test]
     fn objects_sharing_an_edge_need_the_larger_minimum() {
         let row = (0.0, 12.0, 12.0);
         let (picture, table) = (area(70.0, false, false), area(70.0, true, false));
         for order in [[picture.clone(), table.clone()], [table.clone(), picture.clone()]] {
-            assert!(row_spans(&order, row, (0.0, 89.0), false, true).is_err(), "19pt: {order:?}");
-            assert_eq!(row_spans(&order, row, (0.0, 90.0), false, true), Ok(VecDeque::from([(70.0, 90.0)])), "20pt: {order:?}");
+            assert!(row_spans(&order, row, (0.0, 88.5), false, true).is_err(), "18.5pt: {order:?}");
+            assert_eq!(row_spans(&order, row, (0.0, 89.0), false, true), Ok(VecDeque::from([(70.0, 89.0)])), "19pt: {order:?}");
         }
         let picture = Exclusion { left: 30.0, right: 100.0, ..picture };
         let table = Exclusion { left: 30.0, right: 100.0, ..table };
         for order in [[picture.clone(), table.clone()], [table.clone(), picture.clone()]] {
-            assert!(row_spans(&order, row, (11.0, 100.0), false, true).is_err(), "19pt: {order:?}");
-            assert_eq!(row_spans(&order, row, (10.0, 100.0), false, true), Ok(VecDeque::from([(10.0, 30.0)])), "20pt: {order:?}");
+            assert!(row_spans(&order, row, (11.5, 100.0), false, true).is_err(), "18.5pt: {order:?}");
+            assert_eq!(row_spans(&order, row, (11.0, 100.0), false, true), Ok(VecDeque::from([(11.0, 30.0)])), "19pt: {order:?}");
         }
+    }
+
+    /// #6356: a line goes beside a floating table from 18.55pt (Word 2013 layout), 19.5pt before
+    /// it, and 18.75pt beside a table nested in a cell; just under each, it goes below. Gaps are
+    /// computed as page coordinates are, in `f32`.
+    #[test]
+    fn floating_table_minimums() {
+        let cell = |right: f32| Exclusion { in_cell: true, ..area(right, true, false) };
+        for right in [50.0, 123.4, 480.7] {
+            assert!(fits(area(right, true, false), 18.55, true), "top level fits at 18.55");
+            assert!(!fits(area(right, true, false), 18.5, true), "top level not at 18.5");
+            assert!(fits(area(right, true, false), 19.5, false), "old mode fits at 19.5");
+            assert!(!fits(area(right, true, false), 19.0, false), "old mode not at 19");
+            assert!(fits(cell(right), 18.75, true), "in a cell fits at 18.75");
+            assert!(!fits(cell(right), 18.7, true), "in a cell not at 18.7");
+        }
+        // 20pt stays for a continued paragraph (#9160), whatever the layout.
+        assert!(!fits(Exclusion { joint: true, ..area(50.0, true, false) }, 19.9, true));
     }
 }

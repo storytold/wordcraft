@@ -189,8 +189,10 @@ pub(crate) enum AreaKind {
     Object,
     /// A floating object wrapped Tight or Through, with or without an outline.
     Tight,
-    /// A floating table.
+    /// A floating table at the top level of a page, column or text box.
     Table,
+    /// A floating table nested in a table cell (a narrower minimum span beside it, #6356).
+    CellTable,
     /// A paragraph continuing after a hidden paragraph mark (`Joint::fit`).
     Joint,
 }
@@ -319,7 +321,8 @@ pub(crate) fn rel_exclusions(excl: &[WrapArea], x0: f32, y0: f32, space_before: 
             top_bottom: *tb,
             contour: c.clone(),
             side: *side,
-            table: *kind == AreaKind::Table,
+            table: matches!(kind, AreaKind::Table | AreaKind::CellTable),
+            in_cell: *kind == AreaKind::CellTable,
             tight: *kind == AreaKind::Tight,
             joint: *kind == AreaKind::Joint,
         })
