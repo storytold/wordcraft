@@ -39,8 +39,8 @@ pub use io::Password;
 pub use locale::{set_bookmark_error, set_reference_error, system_locale};
 pub use ribbon::RibbonLayout;
 pub use session::{
-    CellRange, ColumnBlock, DocInfo, DocState, EditSnapshot, FindState, MathEdit, Prefs, Selection, Session, StylesPaneDock, UNDO_LIST_MAX,
-    ViewState, WindowView, next_math_session, set_system_locale,
+    CellRange, ColumnBlock, CompletedLayout, DocInfo, DocState, EditSnapshot, FindState, MathEdit, PendingLayoutJob, Prefs, Selection, Session,
+    StylesPaneDock, UNDO_LIST_MAX, ViewState, WindowView, next_math_session, set_system_locale,
 };
 /// The outcome a command reports for IME receipt classification.
 ///
