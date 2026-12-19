@@ -2622,6 +2622,48 @@ fn paste_merge_keeps_emphasis_on_note_marks_and_generated_fields() {
 }
 
 #[test]
+fn paste_merge_keeps_emphasis_on_document_property_fields() {
+    // #11451: with no stored result, TITLE, AUTHOR and FILENAME show the document's title,
+    // author and file name, so a run made only of one keeps the emphasis that text shows.
+    let both = json!({"bold": true, "italic": true});
+    let complex_italic = json!({"bold": true, "boldCs": false, "italic": false, "italicCs": true});
+    for (label, instr, title, props, expected) in [
+        ("FILENAME", "FILENAME", "", both.clone(), (true, true)),
+        ("TITLE", "TITLE", "Report", both.clone(), (true, true)),
+        ("AUTHOR", "AUTHOR", "", both.clone(), (true, true)),
+        ("TITLE with no title", "TITLE", "", both.clone(), (false, false)),
+        ("Arabic TITLE", "TITLE", "عنوان", complex_italic, (false, true)),
+    ] {
+        let mut doc = wordcraft_doc::Document::from_text("Source \nTarget Z");
+        doc.core.title = title.into();
+        doc.core.creator = if label == "AUTHOR" { "Ada".into() } else { String::new() };
+        let mut s = Session::new(doc);
+        let start = "Source ".len();
+        let field = wordcraft_doc::InlineObject::Field {
+            instr: instr.into(),
+            result: String::new(),
+            locked: true,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        s.doc.insert_object(&Pos::body(0, start), field, &wordcraft_doc::CharProps::default()).unwrap();
+        let end = start + wordcraft_doc::para::OBJ.len_utf8();
+        let selection = json!({"anchor": Pos::body(0, start), "focus": Pos::body(0, end)});
+        run(&mut s, "select.range", selection.clone());
+        run(&mut s, "format.set", json!({"props": props}));
+        run(&mut s, "select.range", selection);
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.pasteMerge", json!({}));
+
+        let target = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+        let pasted = target.props_of_char("Target Z".len());
+        assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), expected, "{label}");
+    }
+}
+
+#[test]
 fn paste_merge_uses_the_copied_documents_paragraph_style() {
     use wordcraft_doc::styles::{Style, StyleKind};
     use wordcraft_doc::{CharProps, Document, Path};
@@ -18947,6 +18989,36 @@ fn foreign_building_block_reserves_local_form_retained_only_in_a_session_entry()
         run(&mut s, "edit.undo", json!({}));
     }
     assert_eq!(s.doc, without_local);
+}
+
+#[test]
+fn text_from_file_keeps_inserted_radio_forms_separate_from_destination_forms() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-text-from-file-radios-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("other.odt");
+    std::fs::write(&path, odt_radio_fixture_with_prefix("Other")).unwrap();
+    let mut s = Session::new(crate::io::open_bytes("directions.odt", &odt_radio_fixture_with_prefix("")).unwrap());
+    let south = clipboard_radio(&s.doc, "South");
+    let east = clipboard_radio(&s.doc, "East");
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.textFromFile", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let inserted = [clipboard_radio(&s.doc, "OtherNorth").0, clipboard_radio(&s.doc, "OtherEast").0];
+    assert_eq!(clipboard_radio(&s.doc, "OtherSouth").0, inserted[0], "a group stays one group");
+    let forms = std::collections::BTreeSet::from([south.0, east.0, inserted[0], inserted[1]]);
+    assert_eq!(forms.len(), 4, "each inserted form gets an identity of its own");
+
+    run(&mut s, "developer.toggleCheckBox", json!({"control": "OtherNorth"}));
+    assert!(clipboard_radio(&s.doc, "OtherNorth").2);
+    assert!(!clipboard_radio(&s.doc, "OtherSouth").2);
+    assert_eq!(clipboard_radio(&s.doc, "South"), south, "the destination's choice is untouched");
+    assert_eq!(clipboard_radio(&s.doc, "East"), east);
+
+    let reopened = crate::io::open_bytes("directions.odt", &crate::io::save_bytes("directions.odt", &s.doc).unwrap()).unwrap();
+    assert!(clipboard_radio(&reopened, "South").2, "the groups stay apart in the saved file");
+    assert!(clipboard_radio(&reopened, "OtherNorth").2);
+    assert_ne!(clipboard_radio(&reopened, "South").0, clipboard_radio(&reopened, "OtherNorth").0);
 }
 
 fn spike_radio(s: &mut Session, label: &str) {
