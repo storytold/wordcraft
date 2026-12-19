@@ -167,7 +167,9 @@ impl WordForm for DateTimeForm {
 
     fn applied(&mut self, app: &mut WordApp, filed: Filed, outcome: Result<&[Value], &str>) {
         if matches!(filed, Filed::Extra(0)) && outcome.is_ok() {
-            if wordcraft_engine::cmd::insert::valid_date_picture(&self.format) {
+            if self.format.is_empty() {
+                app.status(tl!("Defaults were kept. Choose a date format to save new defaults."));
+            } else if wordcraft_engine::cmd::insert::valid_date_picture(&self.format) {
                 app.ui.date_time_format = self.format.clone();
                 app.ui.date_time_language = self.language.clone();
                 app.ui.date_time_update = self.update;
@@ -221,14 +223,18 @@ mod tests {
         let mut form = DateTimeForm { format: "bad\\picture".into(), language: "en-US".into(), update: false };
         form.applied(&mut app, Filed::Extra(0), Ok(&[]));
         assert_eq!(app.ui.date_time_format, "M/d/yyyy");
+        assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some(tl!("Invalid date format. Default was not changed.")));
 
         form.format = "'Day 'dd/MM/yyyy".into();
         form.applied(&mut app, Filed::Extra(0), Ok(&[]));
         assert_eq!(app.ui.date_time_format, "'Day 'dd/MM/yyyy");
 
         form.format.clear();
+        form.language = "pt-BR".into();
+        form.update = true;
         form.applied(&mut app, Filed::Extra(0), Ok(&[]));
-        assert_eq!(app.ui.date_time_format, "'Day 'dd/MM/yyyy");
+        assert_eq!(DateTimeForm::new(&app).params(), json!({"format": "'Day 'dd/MM/yyyy", "language": "en-US", "update": false}));
+        assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some(tl!("Defaults were kept. Choose a date format to save new defaults.")));
 
         form.format = "another".into();
         form.applied(&mut app, Filed::Extra(0), Err("invalid date picture"));
