@@ -261,6 +261,7 @@ pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
     s.merge.headers = headers;
     s.merge.source = rows.clone();
     s.merge.numbers = numbers;
+    s.merge.revision = next_revision();
     s.merge.order = (0..rows.len()).collect();
     s.merge.rows = rows;
     s.merge.filter.clear();
@@ -275,6 +276,12 @@ pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
         r["sheet"] = sheet;
     }
     Ok(r)
+}
+
+/// A recipient-list revision no list in this process has had.
+fn next_revision() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 /// A text list's records as cells: text, never a stored number.

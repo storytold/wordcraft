@@ -357,6 +357,27 @@ fn recipient_list_dialog_keeps_record_and_field_identity() {
     assert_eq!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "1.23");
 }
 
+/// #11453 review: the dialog's rows are records of the list it opened on. When automation
+/// replaces the list while it is open, OK refuses with a message instead of giving the new list's
+/// records the old rows' identity, and the new list is left as it was.
+#[test]
+fn recipient_list_dialog_refuses_an_edit_of_a_replaced_list() {
+    use crate::dialogs::host::testing;
+    use craft::ui::dialog::StackDialog as _;
+    let mut a = app();
+    a.run("mailings.recipients", json!({"rows": [{"Name": "Ana"}, {"Name": "Bo"}]})).unwrap();
+    dialogs::open(&mut a, "recipientList", &json!({})).expect("the dialog opens");
+    let mut h = testing::harness(a);
+    h.run_steps(4);
+    h.state_mut().run("mailings.recipients", json!({"rows": [{"Name": "Cy"}, {"Name": "Dee"}]})).unwrap();
+    let id = craft::ui::dialog::dialog_id("recipientList");
+    testing::confirm(&mut h, id);
+    h.run_steps(3);
+    let d = h.state().dialog_host.get::<RecipientListDialog>().expect("a refused OK keeps the dialog open");
+    assert!(d.json_fields().is_some_and(|f| f["message"].as_str().is_some_and(|m| !m.is_empty())), "the refusal says why");
+    assert_eq!(h.state().session.merge.source, [["Cy"], ["Dee"]], "the replacing list is unchanged");
+}
+
 /// #1576: the real Edit Recipient List grid in a harness (the dialog body, without the app
 /// around it): Find, merged-only, an edit while the search hides rows, remove, New Entry.
 #[test]

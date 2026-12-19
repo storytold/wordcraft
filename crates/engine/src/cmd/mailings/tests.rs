@@ -490,6 +490,22 @@ fn a_typed_recipient_amount_is_text_though_another_record_stores_it() {
     assert_eq!(merged(&mut s), "12.35\n12346.00");
 }
 
+/// #11453 review: record indexes read from one list never reach another. An edit that names the
+/// revision it read is refused once the list was replaced, and the new list stays as it was.
+#[test]
+fn a_recipient_edit_read_from_a_replaced_list_is_refused() {
+    let (mut s, list) = german_amounts(json!([{"Cost": "12.346"}]), "Cost");
+    s.run("mailings.recipients", &json!({"rows": [{"Cost": 12.346}]})).unwrap();
+    let now = s.run("mailings.editRecipients", &json!({})).unwrap();
+    assert_ne!(now["revision"], list["revision"], "a new list is a new revision");
+    let stale = json!({"fields": list["headers"], "rows": list["rows"], "rowsFrom": [0], "revision": list["revision"]});
+    assert!(s.run("mailings.editRecipients", &stale).is_err(), "the edit read another list");
+    // The same edit of the list it read applies, and the record keeps its stored number.
+    let fresh = json!({"fields": now["headers"], "rows": now["rows"], "rowsFrom": [0], "revision": now["revision"]});
+    s.run("mailings.editRecipients", &fresh).unwrap();
+    assert_eq!(merged(&mut s), "12.35");
+}
+
 /// #11453: a rule without a picture reads the recipient's amount and its typed value in the
 /// document's language, so `12,35` equals `12,350` in a German letter.
 #[test]
@@ -650,9 +666,10 @@ fn merge_kinds_and_edit_list_needs_recipients() {
     assert_eq!(s.merge.kind, "directory", "a rejected kind leaves the current one");
     assert!(matches!(s.run("mailings.editRecipients", &json!({})), Err(CmdError::Disabled(_))));
     s.run("mailings.recipients", &json!({"csv": "Name\nAda"})).unwrap();
+    let revision = s.merge.revision;
     assert_eq!(
         s.run("mailings.editRecipients", &json!({})).unwrap(),
-        json!({"headers": ["Name"], "rows": [["Ada"]], "records": 1, "rules": [], "sort": []})
+        json!({"headers": ["Name"], "rows": [["Ada"]], "records": 1, "rules": [], "sort": [], "revision": revision})
     );
 }
 

@@ -286,12 +286,15 @@ pub struct RecipientListDialog {
     /// The draft is the session's list: OK edits it (`mailings.editRecipients`), so cells left
     /// as they were keep the numbers the list stores; otherwise OK loads a new list.
     edits: bool,
+    /// The session list's revision when the dialog opened: the draft's `rows_from` and
+    /// `fields_from` index that list, so OK refuses once another list or edit replaced it.
+    revision: u64,
     held: HeldAnswer<RecipientDraft>,
 }
 
 impl RecipientListDialog {
-    fn new(draft: RecipientDraft, edits: bool) -> Self {
-        RecipientListDialog { draft, editing: false, pick: false, edits, held: HeldAnswer::new() }
+    fn new(draft: RecipientDraft, edits: bool, revision: u64) -> Self {
+        RecipientListDialog { draft, editing: false, pick: false, edits, revision, held: HeldAnswer::new() }
     }
 }
 
@@ -303,6 +306,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
     }
     let m = &app.session.merge;
     let edits = name == "recipientList" && !m.headers.is_empty();
+    let revision = m.revision;
     let draft = if edits {
         // Every record (not only the filtered ones), with the filter to edit.
         RecipientDraft {
@@ -317,15 +321,15 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
         let rows = vec![vec![String::new(); fields.len()]];
         RecipientDraft { fields, rows, filter: RecipientFilter::default(), rows_from: Vec::new(), fields_from: Vec::new() }
     };
-    Some(open_with(app, parent, RecipientListDialog::new(draft, edits), DialogHooks { prepare: None, settle }))
+    Some(open_with(app, parent, RecipientListDialog::new(draft, edits, revision), DialogHooks { prepare: None, settle }))
 }
 
 /// Files the held draft: loads the table, then applies the filter; a refusal is the dialog's.
 /// "Use an Existing List…" hands over to the picker and closes.
 /// Returns `true` only once the dialog is gone and its result is taken: the hook files again after a refusal.
 fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
-    let Some((filed, pick, edits)) =
-        app.dialog_host.get_mut_by_id::<RecipientListDialog>(id).map(|d| (d.held.take(), std::mem::take(&mut d.pick), d.edits))
+    let Some((filed, pick, edits, revision)) =
+        app.dialog_host.get_mut_by_id::<RecipientListDialog>(id).map(|d| (d.held.take(), std::mem::take(&mut d.pick), d.edits, d.revision))
     else {
         let _ = app.dialog_host.take_by_id::<RecipientListDialog>(id);
         return Settle::Done;
@@ -336,11 +340,26 @@ fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
         return Settle::Keep;
     }
     let Some(draft) = filed else { return Settle::Keep };
+    // The draft's rows and fields are records and fields of the list read at open; a list
+    // replaced or edited since (by automation: the dialog is modal) is another list.
+    if edits && revision != app.session.merge.revision {
+        let stale = tl!("The recipient list changed while this dialog was open. Cancel, then open Edit Recipient List again.").to_string();
+        if let Some(d) = app.dialog_host.get_mut_by_id::<RecipientListDialog>(id) {
+            d.held.answer(Err(stale.into()));
+        }
+        return Settle::Keep;
+    }
     let edits = edits && !app.session.merge.headers.is_empty();
     let ids = edits.then_some(draft.fields_from.as_slice());
     let result = recipient_table(&draft.fields, &draft.rows, &draft.rows_from, ids)
         .map_err(|e| tl!(e).to_string())
-        .and_then(|params| if edits { app.run("mailings.editRecipients", params) } else { app.load_recipients(params) })
+        .and_then(|mut params| {
+            if !edits {
+                return app.load_recipients(params);
+            }
+            params["revision"] = json!(revision);
+            app.run("mailings.editRecipients", params)
+        })
         // A new list starts unfiltered, an edited one keeps its filter; the dialog's filter and
         // sort replace it.
         .and_then(|_| {

@@ -41,6 +41,10 @@ pub struct MergeState {
     /// The numbers the cells of [`MergeState::source`] store (a JSON number, a spreadsheet's
     /// number or currency cell): the same amount in any document language.
     pub numbers: Vec<Vec<Option<f64>>>,
+    /// Which load or edit of the list this is: a new value each time the list is replaced or
+    /// edited, never reused in the process, so indexes into [`MergeState::source`] read at one
+    /// revision are refused at another (0: no list loaded yet).
+    pub revision: u64,
     /// The [`MergeState::source`] record each of [`MergeState::rows`] is.
     pub order: Vec<usize>,
     /// Filter Recipients: which records merge (none: all).
@@ -82,6 +86,15 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure(),
         CommandSpec::new("mailings.editRecipients", "Edit Recipient List", "Mailings › Start Mail Merge", |s, v| {
             if v.get("rows").and_then(Value::as_array).is_some() {
+                // `rowsFrom` and `fieldsFrom` index the list as it was read: never another list.
+                if let Some(x) = v.get("revision").filter(|x| !x.is_null()) {
+                    let read = x.as_u64().ok_or_else(|| CmdError::Params("`revision` must be the list's revision, a whole number".into()))?;
+                    if read != s.merge.revision {
+                        return Err(CmdError::Failed(
+                            "the recipient list changed after it was read; read it again and repeat the edit".into(),
+                        ));
+                    }
+                }
                 // Edited records keep the list's filter and sort (rules on removed fields drop).
                 // Copies, so a list that fails to load leaves the filter and sort as they were.
                 let (filter, sort) = (s.merge.filter.clone(), s.merge.sort.clone());
@@ -108,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 s.merge.filter = filter;
                 s.merge.sort = sort;
                 apply_filter(s);
-                return Ok(json!({"fields": r.get("fields"), "records": s.merge.rows.len(), "of": s.merge.source.len()}));
+                return Ok(json!({"fields": r.get("fields"), "records": s.merge.rows.len(), "of": s.merge.source.len(), "revision": s.merge.revision}));
             }
             Ok(json!({
                 "headers": s.merge.headers,
@@ -116,9 +129,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 "records": s.merge.rows.len(),
                 "rules": rules_json(&s.merge),
                 "sort": sort_json(&s.merge),
+                "revision": s.merge.revision,
             }))
         })
-        .params(r#"{"rows"?: [{field: value}] | [[value]], "fields"?: [string], "rowsFrom"?: [index | null] (per row: the record it was, 0 = the first of the list's rows; null: new; absent: every row is new), "fieldsFrom"?: [index | null] (per field: the field it was, 0 = the first header; null: new; default: the field with its name)} (a cell of a row with rowsFrom, still that record's text in that field, keeps the number the list stores; other cells are as given, a JSON number stored, text read in the document's language; no params: the list as {headers, rows (every record), records (how many merge), rules, sort})"#)
+        .params(r#"{"rows"?: [{field: value}] | [[value]], "fields"?: [string], "rowsFrom"?: [index | null] (per row: the record it was, 0 = the first of the list's rows; null: new; absent: every row is new), "fieldsFrom"?: [index | null] (per field: the field it was, 0 = the first header; null: new; default: the field with its name), "revision"?: number (the list's revision from reading it; a list replaced or edited since then refuses the edit and changes nothing)} (a cell of a row with rowsFrom, still that record's text in that field, keeps the number the list stores; other cells are as given, a JSON number stored, text read in the document's language; no params: the list as {headers, rows (every record), records (how many merge), rules, sort, revision})"#)
         .key(super::non_mac("Alt+Shift+E"))
         .when(has_list)
         .pure(),
