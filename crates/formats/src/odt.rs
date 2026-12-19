@@ -21,10 +21,10 @@ fn from_shared(shared: craft_wordmodel::Document) -> Result<Document, String> {
 
 /// A page's header and footer bands grow its margins, and a band as tall as the page (to fit a
 /// full-page picture, #5806) takes all the text's room: every page then draws one line below the
-/// paper and the rest of the body is missing from the render and PDF. The bands grow the margins
-/// only while the text keeps half an inch (Page Setup's rule for margins): the larger margin, the
-/// larger band with it, gives up the excess first, so the smaller band is kept whole. The band's
-/// own height is untouched: the header still draws as tall as its content.
+/// paper and the rest of the body is missing from the render and PDF. Apply Page Setup's half-inch
+/// minimum to the combined margins, even on a label without bands (#8457). Reduce the larger
+/// margin first (top on a tie), then the other if needed. The header still draws as tall as its
+/// content.
 ///
 /// `craft-odf` caps a band at the page's longer side rather than at the room left for text; this
 /// is the guard that keeps the text on the page until the shared reader makes the same one.
