@@ -108,7 +108,7 @@ pub(super) fn info(ui: &mut Ui, app: &mut WordApp) {
     });
 }
 
-/// The editable properties and the password controls.
+/// The editable properties and the document's saved dates.
 fn properties(ui: &mut Ui, app: &mut WordApp, _info: &serde_json::Value) {
     subheading(ui, "Properties");
     // The fields edit a copy of the document's properties that is read afresh every pass, so each
@@ -148,6 +148,10 @@ fn properties(ui: &mut Ui, app: &mut WordApp, _info: &serde_json::Value) {
             json!({"title": props.title, "subject": props.subject, "author": props.creator, "keywords": props.keywords, "category": props.category}),
         );
     }
+    for (caption, stamp) in [(tl!("Created: {date}"), &props.created), (tl!("Last Modified: {date}"), &props.modified)] {
+        let date = property_date(stamp).map(|d| craft::i18n::ltr(&d)).unwrap_or_else(|| tl!("Not available").to_owned());
+        let _ = Text::new(crate::i18n::fmt(caption, &[("date", &date)])).show(ui);
+    }
     // Advanced Properties › Custom (#2982): view and edit the document's custom properties.
     if clicked(
         &Button::new(label("Advanced Properties…"))
@@ -159,6 +163,18 @@ fn properties(ui: &mut Ui, app: &mut WordApp, _info: &serde_json::Value) {
     ) {
         let _ = app.run("ui.dialog", json!({"name": "customProperties"}));
     }
+}
+
+/// Show the offset stored in the document. W3CDTF can omit the seconds or the whole time.
+fn property_date(stamp: &str) -> Option<String> {
+    let stamp = stamp.trim();
+    if let Ok(date) = chrono::DateTime::parse_from_rfc3339(stamp) {
+        return Some(date.format("%Y-%m-%d %H:%M:%S %:z").to_string());
+    }
+    if let Ok(date) = chrono::DateTime::parse_from_str(stamp, "%Y-%m-%dT%H:%M%#z") {
+        return Some(date.format("%Y-%m-%d %H:%M %:z").to_string());
+    }
+    chrono::NaiveDate::parse_from_str(stamp, "%Y-%m-%d").ok().map(|d| d.to_string())
 }
 
 /// Protect Document › Encrypt with Password (#55): whether a password guards the document, and the buttons that set
