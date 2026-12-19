@@ -4761,14 +4761,10 @@ fn an_earlier_merge_stops_at_a_fitting_row_whose_merge_overflows_a_drawing_band(
             .unwrap();
         // Row 1 moved past the drawing, so row 0's merge fragment closed at row 0's bottom.
         assert!((restart_rect.h - 30.0).abs() < 1.0, "{valign:?}: expected row 0 fragment height ~30, got {restart_rect:?}");
-        let Placed::Lines { para, l1, y: top, .. } =
-            page.items.iter().find(|item| matches!(item, Placed::Lines { path, .. } if path.0 == [1, 0, 0, 0])).unwrap()
-        else {
-            panic!("{valign:?}: expected lines for EARLIER");
-        };
-        let bottom = para.lines[*l1 - 1].top + para.lines[*l1 - 1].height;
+        let text = page.items.iter().find(|item| matches!(item, Placed::Lines { path, .. } if path.0 == [1, 0, 0, 0])).unwrap();
+        let (top, bottom) = text.vertical_span();
         assert!(
-            *top >= restart_rect.y - 0.01 && bottom <= restart_rect.bottom() + 0.01,
+            top >= restart_rect.y - 0.01 && bottom <= restart_rect.bottom() + 0.01,
             "{valign:?}: text {top}..{bottom} outside closed merge rect {restart_rect:?}"
         );
     }
