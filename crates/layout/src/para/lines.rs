@@ -198,6 +198,22 @@ fn mirrored_exclusions(exclusions: &[Exclusion], width: f32) -> Vec<Exclusion> {
 
 const THAI_JUSTIFY_SPACE_MAX_EM: f32 = 0.5;
 const THAI_JUSTIFY_GROUP_MAX_EM: f32 = 0.15;
+const THAI_JUSTIFY_FRONT_PAIR_MAX_EM: f32 = 0.08;
+
+/// Whether a Thai preposed vowel and its base consonant must stay on the same line.
+pub(super) fn thai_front_pair_after(pl: &ParaLayout, p: &Paragraph, i: usize) -> bool {
+    let Some(left) = pl.clusters.get(i) else {
+        return false;
+    };
+    let Some(right) = pl.clusters.get(i + 1) else {
+        return false;
+    };
+    if left.end != right.start {
+        return false;
+    }
+    matches!(text_cluster_source(pl, p, i).and_then(|s| s.chars().next_back()), Some('\u{0E40}'..='\u{0E44}'))
+        && matches!(text_cluster_source(pl, p, i + 1).and_then(|s| s.chars().next()), Some('\u{0E01}'..='\u{0E2E}'))
+}
 
 /// Shares available line slack evenly without exceeding any opportunity's cap.
 fn capped_equal_spacing(slack: f32, caps: &[f32]) -> Vec<f32> {
@@ -320,18 +336,13 @@ fn apply_thai_justification(
         }
         run_start = run_end;
     }
-    let space_added = capped_equal_spacing(slack, &space_caps);
-    let mut remaining = slack.max(0.0);
-    for (k, add) in space_indices.iter().zip(space_added) {
-        if let Some(slot) = increments.get_mut(k - c0) {
-            *slot += add;
-        }
-        remaining = (remaining - add).max(0.0);
-    }
-
     let group_indices = line_thai_groups(thai_justify_after, c0, c1, align_from);
-    let group_caps: Vec<f32> = group_indices.iter().map(|k| THAI_JUSTIFY_GROUP_MAX_EM * style_size(pl, *k).min(style_size(pl, k + 1))).collect();
-    for (k, add) in group_indices.iter().zip(capped_equal_spacing(remaining, &group_caps)) {
+    for &k in group_indices {
+        let cap = if thai_front_pair_after(pl, p, k) { THAI_JUSTIFY_FRONT_PAIR_MAX_EM } else { THAI_JUSTIFY_GROUP_MAX_EM };
+        space_indices.push(k);
+        space_caps.push(cap * style_size(pl, k).min(style_size(pl, k + 1)));
+    }
+    for (k, add) in space_indices.iter().zip(capped_equal_spacing(slack, &space_caps)) {
         if let Some(slot) = increments.get_mut(k - c0) {
             *slot += add;
         }
@@ -1405,7 +1416,10 @@ impl Scan {
         }
         // A grapheme can have several drawing segments; fit it as one unit while keeping
         // each segment's font, glyphs and position for painting.
-        let advance = pl.atomic_advance(j);
+        let keep_thai_front_pair = bk.rp.align == Align::ThaiDistribute && bk.has_thai;
+        let front_pair = keep_thai_front_pair && thai_front_pair_after(pl, bk.p, j);
+        let joins_front = keep_thai_front_pair && j > c0 && thai_front_pair_after(pl, bk.p, j - 1);
+        let advance = pl.atomic_advance(j) + if front_pair { pl.atomic_advance(j + 1) } else { 0.0 };
         let absorbs = self.absorbs(pl, advance);
         let shrink = if bk.shrink_spaces && self.shrink_tab {
             space_room(self.space_w, self.space_n, self.x + advance - pl.auto_space_after(j) - self.word_from)
@@ -1416,7 +1430,7 @@ impl Scan {
             || self.x + advance - pl.auto_space_after(j) - line_end_kern(pl, j) <= self.right_edge + shrink + 0.01
             || c.kind == ClKind::Space
             || c.kind == ClKind::Marker;
-        if !fits && pl.is_edit_boundary(c.start) && (c0..j).any(|k| pl.clusters.get(k).is_some_and(takes_room)) {
+        if !fits && !joins_front && pl.is_edit_boundary(c.start) && (c0..j).any(|k| pl.clusters.get(k).is_some_and(takes_room)) {
             self.wrap(bk, pl);
             return true;
         }
@@ -1435,7 +1449,7 @@ impl Scan {
             self.end_display(pl, bk.n);
             return true;
         }
-        if c.break_after {
+        if c.break_after && !front_pair {
             self.note_break(bk, pl, c, shrink);
         }
         self.j += 1;
@@ -1589,7 +1603,8 @@ impl Scan {
         // lines: back up to their first segment (unless it starts the line).
         let glyphless = |k: usize| pl.clusters.get(k).is_some_and(|c| c.kind == ClKind::Text && c.g1 <= c.g0);
         let mut b = j;
-        while b > c0 + 1 && (glyphless(b) || pl.clusters.get(b).is_some_and(|c| !pl.is_edit_boundary(c.start))) {
+        let joins_front = |b: usize| bk.rp.align == Align::ThaiDistribute && bk.has_thai && b > c0 && thai_front_pair_after(pl, bk.p, b - 1);
+        while b > c0 + 1 && (glyphless(b) || joins_front(b) || pl.clusters.get(b).is_some_and(|c| !pl.is_edit_boundary(c.start))) {
             b -= 1;
         }
         while b > c0 && pl.clusters.get(b).is_some_and(|c| !pl.is_edit_boundary(c.start)) {

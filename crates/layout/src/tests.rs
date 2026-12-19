@@ -10725,7 +10725,7 @@ fn thai_distributed_uses_safe_capped_group_spacing() {
 }
 
 #[test]
-fn thai_distributed_uses_spaces_before_group_gaps_and_respects_size_caps() {
+fn thai_distributed_shares_spaces_and_group_gaps_with_size_caps() {
     let word = "ภาษาไทย";
     let text = format!("A {word} {word} Z");
     let (mut d, _) = thai_justification_layout_with_wrap(&text, Align::ThaiDistribute, 190.0, 11.0, true);
@@ -10769,8 +10769,8 @@ fn thai_distributed_uses_spaces_before_group_gaps_and_respects_size_caps() {
         group_adds.iter().any(|added| (*added - 1.65).abs() < 0.04),
         "a Thai group gap uses the smaller 11pt size and reaches 0.15em: {group_adds:?}"
     );
-    assert!(space_adds.iter().any(|added| *added > 0.02), "internal spaces receive the first share");
-    assert!(group_adds.iter().any(|added| *added > 0.02), "remaining room reaches safe Thai group gaps");
+    assert!(space_adds.iter().any(|added| *added > 0.02), "internal spaces receive a share");
+    assert!(group_adds.iter().any(|added| *added > 0.02), "safe Thai group gaps share the available room");
 }
 
 #[test]
@@ -10822,7 +10822,7 @@ fn thai_justify_stretches_wrapped_and_manual_break_lines_like_ordinary_justify()
 }
 
 #[test]
-fn thai_justification_never_adds_spacing_inside_thai_clusters_or_format_boundaries() {
+fn thai_justification_preserves_combining_marks_across_format_boundaries() {
     let motif = "\u{0E40}\u{0E01}\u{0E48}\u{0E01}\u{0E33}";
     let text = motif.repeat(24);
     let (mut d, _) = thai_justification_layout(&text, Align::ThaiDistribute, 120.0, 24.0);
@@ -10851,7 +10851,7 @@ fn thai_justification_never_adds_spacing_inside_thai_clusters_or_format_boundari
     let unsafe_offsets: Vec<usize> = (0..text.len() / motif.len())
         .flat_map(|i| {
             let base = i * motif.len();
-            [base + 3, base + 6, base + 12]
+            [base + 6, base + 12]
         })
         .collect();
     let mut checked = 0;
@@ -10867,6 +10867,58 @@ fn thai_justification_never_adds_spacing_inside_thai_clusters_or_format_boundari
         }
     }
     assert!(checked > 0, "the layout keeps at least one forced formatting seam for the unsafe boundaries");
+}
+
+#[test]
+fn thai_distributed_keeps_preposed_vowels_with_their_consonants_on_narrow_lines() {
+    let text = "ไปเดินเปิดไปเดินเปิด";
+    for width in [1.0, 12.0, 28.0, 48.0] {
+        let (_, l) = thai_justification_layout(text, Align::ThaiDistribute, width, 16.0);
+        let (para, _) = body_para_and_x(&l).unwrap();
+        assert!(para.lines.iter().any(|line| line.end == LineEnd::Wrap), "expected wrapping at {width}pt");
+        for line in &para.lines {
+            if line.end != LineEnd::Wrap {
+                continue;
+            }
+            let end = text.get(..line.stop).and_then(|s| s.chars().next_back());
+            let next = text.get(line.stop..).and_then(|s| s.chars().next());
+            assert!(
+                !matches!((end, next), (Some('\u{0E40}'..='\u{0E44}'), Some('\u{0E01}'..='\u{0E2E}'))),
+                "a preposed vowel was left before its consonant at {} for {width}pt",
+                line.stop
+            );
+        }
+    }
+}
+
+#[test]
+fn thai_distributed_may_space_a_preposed_pair_without_changing_justify_spacing() {
+    let text = "ไปเดินเปิดตู้ควบคุมก่อนเปิดงาน".repeat(8);
+    let mut added_room = false;
+    for align in [Align::ThaiDistribute, Align::Justify] {
+        for width in [60.0, 95.0, 140.0] {
+            let (_, layout) = thai_justification_layout(&text, align, width, 16.0);
+            let (para, _) = body_para_and_x(&layout).unwrap();
+            for line in para.lines.iter().filter(|line| line.end == LineEnd::Wrap) {
+                for k in line.c0..line.c1.saturating_sub(1) {
+                    let (Some(a), Some(b)) = (para.clusters.get(k), para.clusters.get(k + 1)) else { continue };
+                    let prev = text.get(a.start..a.end).and_then(|s| s.chars().next_back());
+                    let next = text.get(b.start..b.end).and_then(|s| s.chars().next());
+                    if a.end != b.start || !matches!((prev, next), (Some('\u{0E40}'..='\u{0E44}'), Some('\u{0E01}'..='\u{0E2E}'))) {
+                        continue;
+                    }
+                    let added = added_after(para, line, k);
+                    if align == Align::ThaiDistribute {
+                        assert!(added <= 16.0 * 0.08 + 0.03, "preposed-pair gap exceeds cap: {added}");
+                        added_room |= added > 0.02;
+                    } else {
+                        assert!(added.abs() < 0.03, "ordinary Justify added a preposed-pair gap: {added}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(added_room, "at least one wrapped Thai Distributed line shares room with a preposed pair");
 }
 
 #[test]

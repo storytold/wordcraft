@@ -865,7 +865,15 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
                     return None;
                 }
                 let visible = bt.to_visible(left.end)?;
-                crate::kinsoku::is_safe_line_break(&bt.text, visible).then_some(i)
+                // Unlike wrapping, spacing can touch a drawing boundary inside a front pair,
+                // but must never divide a shaped cluster or joined grapheme.
+                let front_spacing = pl.rp.align == wordcraft_doc::props::Align::ThaiDistribute
+                    && super::lines::thai_front_pair_after(&pl, p, i)
+                    && wordcraft_doc::cluster::is_cluster_boundary(&bt.text, visible)
+                    && pl.is_edit_boundary(right.start)
+                    && left.g1 > left.g0
+                    && right.g1 > right.g0;
+                (crate::kinsoku::is_safe_line_break(&bt.text, visible) || front_spacing).then_some(i)
             })
             .collect()
     } else {
