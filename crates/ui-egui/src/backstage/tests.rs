@@ -1092,6 +1092,41 @@ fn web_export_reports_delivery_failure_on_the_file_page() {
     }
 }
 
+#[test]
+fn web_print_pdf_reports_an_open_file_picker_and_allows_retry() {
+    let files = Arc::new(ScriptedFiles::held().in_browser());
+    let mut app = app_with_files(&files);
+    app.run("text.insert", json!({"text": "Ready to print"})).unwrap();
+    let mut h = file_page(app, "print");
+    h.state_mut().open_dialog();
+    h.run_steps(2);
+    assert!(h.state().file_dialog_open());
+
+    let print = |h: &mut egui_kittest::Harness<'_, WordApp>| {
+        h.get_by_label("Save these pages as PDF…").focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(4);
+    };
+    print(&mut h);
+    let busy = "A file dialog is already open.";
+    assert_eq!(files.requests().len(), 1, "the existing picker is the only host request");
+    assert!(h.state().file_dialog_open());
+    assert!(page_text_exists(&h, busy), "the Print page explains why the PDF has not been sent");
+    assert!(is_announced(&h, busy), "the Print page announces the refusal");
+
+    files.answer(Picked::Cancelled).expect("the original picker is still pending");
+    h.run_steps(4);
+    assert!(!h.state().file_dialog_open());
+    print(&mut h);
+    let requests = files.requests();
+    assert_eq!(requests.len(), 2, "retry starts one print download");
+    assert_eq!(requests[1].kind, craft::host::PickKind::Save);
+    assert!(!requests[1].save_as);
+    assert!(h.state().export_error.is_empty());
+    assert!(!page_text_exists(&h, busy));
+}
+
 /// The browser delivers the selected print sheets as a copy and keeps the document's save state.
 #[test]
 fn web_print_pdf_delivers_selected_sheets_once_without_saving_the_document() {
@@ -1133,27 +1168,168 @@ fn web_print_pdf_delivers_selected_sheets_once_without_saving_the_document() {
 }
 
 #[test]
+fn browser_print_includes_the_pending_comment_edit_in_the_delivered_pdf() {
+    use wordcraft_doc::StoryRef;
+
+    let files = Arc::new(ScriptedFiles::new().in_browser().saving_suggested());
+    let mut app = app_with_files(&files);
+    app.run("text.insert", json!({"text": "Quarterly report"})).unwrap();
+    app.run("select.text", json!({"text": "report"})).unwrap();
+    app.run("review.newComment", json!({"text": "Check the original totals."})).unwrap();
+    app.run("file.printMarkup", json!({"value": true})).unwrap();
+    app.session.prefs.markup.comments = true;
+    app.session.doc.core.created = "2020-01-01T00:00:00Z".into();
+
+    let id = *app.session.doc.comments.keys().next().expect("the report has one comment");
+    let story = StoryRef::Part(app.session.doc.comments[&id].part);
+    let draft = "The new totals were independently verified.";
+    app.canvas.comments.editing = Some((craft::review::ThreadId(u64::from(id)), 0, draft.into()));
+    app.canvas.comment_draft_id = Some(id);
+    assert_eq!(app.session.doc.plain_text(story), "Check the original totals.");
+    assert!(crate::panes::has_comment_drafts(&app));
+
+    let settings = app.print.settings.params();
+    let (before_edit, _) = app.session.print_pdf(&settings).unwrap();
+    app.print_pdf_dialog();
+
+    let requests = files.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].save_as);
+    let name = requests[0].file_name.as_ref().expect("the copy has a filename");
+    let delivered = files.file(std::path::Path::new(name)).expect("the host received the PDF bytes");
+    assert_eq!(app.session.doc.plain_text(story), draft);
+    assert!(!crate::panes::has_comment_drafts(&app));
+    let (after_edit, _) = app.session.print_pdf(&settings).unwrap();
+    assert_ne!(before_edit, after_edit, "the edit changes the printed markup");
+    assert_eq!(delivered, after_edit, "the browser receives the rendering with the committed comment");
+}
+
+#[test]
 fn browser_print_and_export_avoid_open_document_names() {
     let files = Arc::new(ScriptedFiles::new().in_browser().saving_suggested());
     let mut app = app_with_files(&files);
     app.session.path = Some("Report.docx".into());
-    app.run("text.insert", json!({"text": "Print and export as separate copies"})).unwrap();
-    for name in ["Report.pdf", "report (1).PDF"] {
+    app.run("text.insert", json!({"text": "The complete report includes this page."})).unwrap();
+    app.run("insert.pageBreak", json!({})).unwrap();
+    app.run("text.insert", json!({"text": "This page is also in the print copy."})).unwrap();
+    app.print.settings.range = "custom".into();
+    app.print.settings.pages = "2".into();
+    let report = app.session.document_id();
+    for name in ["Report.pdf", "report (1).PDF", "report (Print).PDF"] {
         let parked = app.session.add_document(wordcraft_doc::Document::new());
         app.session.with_document(parked, |session| session.path = Some(name.into())).unwrap();
     }
+    app.session.switch_document(report).unwrap();
 
+    let print_path = std::path::Path::new("Report (print) (1).pdf");
+    let export_path = std::path::Path::new("Report (2).pdf");
     app.print_pdf_dialog();
+    let printed = files.file(print_path).expect("the host stored the print copy");
     app.settle_saves();
     app.export_dialog("pdf");
 
     let requests = files.requests();
     assert_eq!(requests.len(), 2);
-    for request in requests {
-        assert_eq!(request.file_name.as_deref(), Some("Report (2).pdf"));
-        assert!(!request.save_as);
-    }
+    assert_eq!(requests[0].file_name.as_deref(), print_path.to_str());
+    assert_eq!(requests[1].file_name.as_deref(), export_path.to_str());
+    assert!(requests.iter().all(|request| !request.save_as));
+    assert_eq!(files.file(print_path).unwrap(), printed);
+    assert_ne!(files.file(export_path).unwrap(), printed);
     assert_eq!(app.session.path.as_deref(), Some(std::path::Path::new("Report.docx")));
+
+    // Both routes use the last filename component of a title, even with a trailing separator.
+    app.settle_saves();
+    app.session.path = None;
+    app.session.file_name = None;
+    let untitled = app.session.document_id();
+    let max_name = craft::web_host::MAX_NAME_CHARS;
+    let long_title = "é".repeat(max_name + 1);
+    let long_name = |tail: &str| format!("{}{tail}", "é".repeat(max_name - tail.chars().count()));
+    for name in [
+        "Résults.v2.pdf".into(),
+        "Résults.v2 (print).pdf".into(),
+        "rÉSULTS.v2 (1).PDF".into(),
+        "rÉSULTS.v2 (PRINT) (1).PDF".into(),
+        format!(" {} ", long_name(" (print).pdf")),
+        long_name(".pdf"),
+    ] {
+        let parked = app.session.add_document(wordcraft_doc::Document::new());
+        app.session.with_document(parked, |session| session.path = Some(name.into())).unwrap();
+    }
+    app.session.switch_document(untitled).unwrap();
+    let long_print = long_name(" (print) (1).pdf");
+    let long_export = long_name(" (1).pdf");
+    for (title, print_name, export_name) in [
+        ("Quarterly/Résults.v2/", "Résults.v2 (print) (2).pdf", "Résults.v2 (2).pdf"),
+        (r"Quarterly\ Résults.v2 \", "Résults.v2 (print) (2).pdf", "Résults.v2 (2).pdf"),
+        ("///", "Document1 (print).pdf", "Document1.pdf"),
+        ("Quarterly/.", "Document1 (print).pdf", "Document1.pdf"),
+        (r"Quarterly\.", "Document1 (print).pdf", "Document1.pdf"),
+        (long_title.as_str(), long_print.as_str(), long_export.as_str()),
+    ] {
+        let before = files.requests().len();
+        app.session.doc.core.title = title.into();
+        app.print_pdf_dialog();
+        app.settle_saves();
+        app.export_dialog("pdf");
+        app.settle_saves();
+
+        let requests = files.requests();
+        assert_eq!(requests.len(), before + 2);
+        assert_eq!(requests[before].file_name.as_deref(), Some(print_name));
+        assert_eq!(requests[before + 1].file_name.as_deref(), Some(export_name));
+        assert_ne!(requests[before].file_name, requests[before + 1].file_name);
+        for request in &requests[before..] {
+            assert_eq!(craft::web_host::cleaned_name(request.file_name.as_deref()), request.file_name);
+        }
+        assert!(requests[before..].iter().all(|request| !request.save_as));
+    }
+}
+
+#[test]
+fn browser_print_and_export_keep_distinct_long_pdf_names_in_either_order() {
+    let max = craft::web_host::MAX_NAME_CHARS;
+    let prefix = "x".repeat(max - " (print).pdf".len());
+    let title = format!("{prefix} (print) continued");
+    let export_name = format!("{prefix} (print).pdf");
+    let print_prefix = "x".repeat(max - " (print) (1).pdf".len());
+    let print_name = format!("{print_prefix} (print) (1).pdf");
+
+    for (print_first, use_export_command) in [(true, false), (false, false), (true, true), (false, true)] {
+        let files = Arc::new(ScriptedFiles::new().in_browser().saving_suggested());
+        let mut app = app_with_files(&files);
+        app.run("text.insert", json!({"text": "Whole-document export includes this page."})).unwrap();
+        app.run("insert.pageBreak", json!({})).unwrap();
+        app.run("text.insert", json!({"text": "Print PDF starts on this page."})).unwrap();
+        app.session.doc.core.title = title.clone();
+        app.print.settings.range = "custom".into();
+        app.print.settings.pages = "2".into();
+
+        for print in [print_first, !print_first] {
+            if print {
+                app.print_pdf_dialog();
+            } else if use_export_command {
+                let result = app.run("file.exportPdf", json!({})).unwrap();
+                assert_eq!(result["downloaded"].as_str(), Some(export_name.as_str()));
+            } else {
+                app.export_dialog("pdf");
+            }
+            app.settle_saves();
+        }
+
+        let expected_names = if print_first { [&print_name, &export_name] } else { [&export_name, &print_name] };
+        let requests = files.requests();
+        assert_eq!(requests.len(), 2);
+        for (request, expected) in requests.iter().zip(expected_names) {
+            assert_eq!(request.file_name.as_deref(), Some(expected.as_str()));
+            assert_eq!(craft::web_host::cleaned_name(request.file_name.as_deref()), request.file_name);
+            assert!(!request.save_as);
+        }
+        let printed = files.file(std::path::Path::new(&print_name)).expect("the host kept the selected-page PDF");
+        let exported = files.file(std::path::Path::new(&export_name)).expect("the host kept the whole-document PDF");
+        assert_ne!(printed, exported);
+        assert!(app.session.path.is_none());
+    }
 }
 
 /// Browser Print PDF includes pending Markdown Source edits without changing file association.

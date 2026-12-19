@@ -10,7 +10,7 @@
 //! zenity, #576) the service opens the framework's fallback chooser itself; the app only asks
 //! for it by name with [`PickRequest::fallback`].
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 #[cfg(not(target_arch = "wasm32"))]
 use craft::host::PickKind;
@@ -27,19 +27,44 @@ pub const PICTURES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif
 const DOCUMENTS: &[&str] =
     &["docx", "docm", "dotx", "dotm", "doc", "dot", "odt", "ott", "fodt", "rtf", "txt", "md", "html", "htm", "mht", "mhtml", "tex", "json", "xml"];
 
+/// Match the basename and filename cleanup performed by the browser save bridge.
+fn browser_basename(path: &std::path::Path) -> Option<String> {
+    craft::web_host::cleaned_name(path.file_name().and_then(std::ffi::OsStr::to_str))
+}
+
 /// Browser copies are delivered to the host by basename. Avoid the names of all open documents.
-fn available_browser_copy_name(session: &wordcraft_engine::Session, stem: &str, extension: &str) -> String {
-    let paths = session.open_paths();
-    let in_use = |name: &str| {
-        paths.iter().filter_map(|path| path.file_name().and_then(std::ffi::OsStr::to_str)).any(|open| open.eq_ignore_ascii_case(name))
+pub(crate) fn available_browser_copy_name(session: &wordcraft_engine::Session, title: &str, extension: &str, decoration: Option<&str>) -> String {
+    let default_stem = || craft::web_host::file_name(Some(tl!("Document1")), "Document1");
+    let title = title.trim_end_matches(['/', '\\']);
+    let stem = craft::web_host::cleaned_name(Some(title)).unwrap_or_else(default_stem);
+    let mut used_names: HashSet<_> = session.open_paths().iter().filter_map(|path| browser_basename(path)).map(|name| name.to_lowercase()).collect();
+    let extension_len = extension.chars().count() + 1;
+    let mut reserve = |decoration: Option<&str>| {
+        let decorate = |stem: &str| match decoration {
+            Some(template) => crate::i18n::fmt_plain(template, &[("name", stem)]),
+            None => stem.to_owned(),
+        };
+        let decoration_len = decorate("").chars().count();
+        let mut number = 0;
+        loop {
+            let suffix = if number == 0 { String::new() } else { format!(" ({number})") };
+            // Shorten the title before decorating it, leaving the suffix and extension on the wire.
+            let stem_limit = craft::web_host::MAX_NAME_CHARS.saturating_sub(extension_len + suffix.chars().count());
+            let title: String = stem.chars().take(stem_limit.saturating_sub(decoration_len)).collect();
+            let decorated = decorate(&title);
+            let cleaned = craft::web_host::cleaned_name(Some(&decorated)).unwrap_or_else(default_stem);
+            let name_stem: String = cleaned.chars().take(stem_limit).collect();
+            let name = format!("{name_stem}{suffix}.{extension}");
+            if used_names.insert(name.to_lowercase()) {
+                return name;
+            }
+            number += 1;
+        }
     };
-    let mut name = format!("{stem}.{extension}");
-    let mut suffix = 1;
-    while in_use(&name) {
-        name = format!("{stem} ({suffix}).{extension}");
-        suffix += 1;
-    }
-    name
+    // Reserve the whole-document export name before choosing a Print copy. Truncation can make
+    // the title's own suffix and the added print decoration produce the same basename.
+    let export_name = reserve(None);
+    decoration.map_or(export_name, |template| reserve(Some(template)))
 }
 
 /// The file types Open offers, as (label, extensions; `*` is any file): pictures for Insert/Change
@@ -255,16 +280,23 @@ impl WordApp {
     /// user's gesture, since the browser's picker needs its activation. Ignored while another
     /// dialog is open.
     pub(crate) fn ask_file(&mut self, req: PickRequest, after: AfterPick) -> Asked {
+        let browser_print = matches!(after, AfterPick::PrintPdf { .. }) && self.browser_saves();
         if self.file_dialog_open() {
             log::debug!("file dialog already open; ignoring {req:?}");
-            self.status(tl!("A file dialog is already open."));
+            let error = tl!("A file dialog is already open.");
+            if browser_print {
+                self.fail_export(error.to_owned());
+            } else {
+                self.status(error);
+            }
             return Asked::Busy;
         }
         // In a browser, File > Print's PDF destination is a download, not a native picker.
         // Keep this in the user's gesture so the host can start the download immediately.
-        if self.browser_saves() && matches!(after, AfterPick::PrintPdf { .. }) {
-            let stem = self.title_stem();
-            let name = available_browser_copy_name(&self.session, &stem, "pdf");
+        if browser_print {
+            // A host storing by basename should keep this copy beside a whole-document PDF export.
+            let title = self.title_stem();
+            let name = available_browser_copy_name(&self.session, &title, "pdf", Some(tl!("{name} (print)")));
             return Asked::Done(self.finish_pick(after, Some(name)));
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -788,8 +820,8 @@ impl WordApp {
                 return;
             }
             let file_ext = crate::print_page::export_file_ext(ext);
-            let stem = self.title_stem();
-            let name = available_browser_copy_name(&self.session, &stem, file_ext);
+            let title = self.title_stem();
+            let name = available_browser_copy_name(&self.session, &title, file_ext, None);
             let _ = self.finish_pick(after, Some(name));
         } else {
             let _ = self.ask_file(self.export_request(ext), after);
