@@ -482,7 +482,7 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     let lower_output = o.to_ascii_lowercase();
     let to_png = lower_output.ends_with(".png");
     let to_pdf = lower_output.ends_with(".pdf");
-    let extension = std::path::Path::new(&lower_output).extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let extension = &output_extension(&lower_output);
     if a.flatten_radio_controls && !wordcraft_engine::io::is_word_package(extension) {
         return Err(CliError::Usage("convert: --flatten-radio-controls needs a .docx, .docm, .dotx or .dotm output".into()));
     }
@@ -629,10 +629,16 @@ fn report_run_result(io: &mut Io, out: &mut RunOutput, id: &str, result: &Value,
     }
 }
 
+/// The extension of `out` as the writer reads it: what follows the file name's last dot, lower-case, so a
+/// file named only `.rtf` is an RTF file.
+fn output_extension(out: &str) -> String {
+    let file = Path::new(out).file_name().and_then(|name| name.to_str()).unwrap_or("");
+    file.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default()
+}
+
 /// Is `out` a Word package (.docx, .docm, .dotx, .dotm) by its extension?
 fn is_word_output(out: &str) -> bool {
-    let extension = Path::new(out).extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
-    wordcraft_engine::io::is_word_package(&extension)
+    wordcraft_engine::io::is_word_package(&output_extension(out))
 }
 
 /// Does `run --flatten-radio-controls` write `out` as a copy with locked radio labels? Only a Word package can.
@@ -705,8 +711,7 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
                 } else {
                     "Save to ODT, or to a .docx with --flatten-radio-controls to write locked radio labels"
                 };
-                let extension = Path::new(out).extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
-                let what = if is_word_output(out) { "Word files".to_string() } else { format!("an .{extension} file") };
+                let what = if is_word_output(out) { "Word files".to_string() } else { format!("an .{} file", output_extension(out)) };
                 return Err(CliError::Failed(escape_text(&format!("{out}: {what} cannot keep editable radio groups. {advice}"), false)));
             }
             let options = wordcraft_engine::io::ExportOptions { flatten_radio_controls: flatten, ..Default::default() };

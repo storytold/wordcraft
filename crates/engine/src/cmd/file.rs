@@ -604,7 +604,8 @@ fn radio_copy_is_open_file(open: &std::path::Path, output: &std::path::Path) -> 
 
 /// Guard a radio conversion before either the native or browser save mutates session state.
 pub fn radio_export_warning(doc: &wordcraft_doc::Document, name: &str, params: &Value) -> Result<Option<&'static str>, String> {
-    let ext = std::path::Path::new(name).extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+    // The writer's reading of the name, so a file named only `.rtf` or `.xml` is refused as it is written.
+    let ext = crate::io::ext_of(name);
     let word_package = crate::io::is_word_package(&ext);
     // RTF has no radio groups either, and a save to it adopts the RTF file as the document's own
     // (#11444): refused like an .xml file, so the loss is never taken for a save.
