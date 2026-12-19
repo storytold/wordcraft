@@ -3,6 +3,24 @@ use super::*;
 mod raw_zip;
 use raw_zip::{Record, build};
 
+#[test]
+fn folded_name_collisions_trim_slashes_and_fold_only_ascii() {
+    for (names, expected) in [
+        (["/A.xml", "a.xml"], true),
+        (["/a.xml", "b.xml"], false),
+        (["//X", "/x"], true),
+        (["//same", "/same"], true),
+        (["/", "//"], true),
+        (["/Ä.xml", "ä.xml"], false),
+    ] {
+        let bytes = build(&names.map(|name| Record::new(name, 0x800, b"")));
+        let zip = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let collides = folded_names_collide(&zip);
+        eprintln!("{names:?} -> {collides}");
+        assert_eq!(collides, expected, "{names:?}");
+    }
+}
+
 /// H6-P12: the independent ZIP reader is the oracle for every decoding branch.
 #[test]
 fn h6_p12_decoder_matches_zip_file_name() {

@@ -2676,8 +2676,8 @@ fn trimmed_names_collide(zip: &zip::ZipArchive<Cursor<&[u8]>>) -> bool {
 }
 
 /// C7: whether two reader keys are equal after the slash trim and ASCII case folding. Such keys make
-/// the report's first-match lookups order dependent, so the package keeps the base path. Keys are
-/// borrowed from the reader.
+/// the report's first-match lookups order dependent, so the package keeps the base path. Each key is
+/// folded once, then adjacent folded keys are compared.
 fn folded_names_collide(zip: &zip::ZipArchive<Cursor<&[u8]>>) -> bool {
     observation_contract! {
         rules: "-";
@@ -2688,10 +2688,12 @@ fn folded_names_collide(zip: &zip::ZipArchive<Cursor<&[u8]>>) -> bool {
         package_loss: "independent";
     }
 
-    let fold = |name: &&str| name.trim_start_matches('/').bytes().map(|b| b.to_ascii_lowercase()).collect::<Vec<u8>>();
-    let mut keys: Vec<&str> = (0..zip.len()).filter_map(|i| zip.name_for_index(i)).collect();
-    keys.sort_unstable_by_key(fold);
-    keys.windows(2).any(|w| fold(&w[0]) == fold(&w[1]))
+    let mut keys: Vec<Vec<u8>> = (0..zip.len())
+        .filter_map(|i| zip.name_for_index(i))
+        .map(|name| name.trim_start_matches('/').bytes().map(|b| b.to_ascii_lowercase()).collect())
+        .collect();
+    keys.sort_unstable();
+    keys.windows(2).any(|w| w[0] == w[1])
 }
 
 /// T4 and the footer half of T1, read-free: the archive ends in exactly one plain end-of-directory
