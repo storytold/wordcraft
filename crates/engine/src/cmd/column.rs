@@ -1,4 +1,4 @@
-//! Column (block) selection: Alt+drag, or Ctrl+Shift+F8 then the arrow keys, selects the same
+﻿//! Column (block) selection: Alt+drag, or Ctrl+Shift+F8 then the arrow keys, selects the same
 //! horizontal range on a run of lines. Copy and Cut take one line per block row, Delete /
 //! Backspace remove just the block, character formatting applies to each row's piece, paragraph
 //! formatting to the paragraphs it touches. Typing or pasting first deletes the block; any other
@@ -192,16 +192,38 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             Ok(r)
         }
         "text.delete" | "text.backspace" | "text.deleteWordBack" | "text.deleteWordForward" => {
+            // Column deletion cannot remove a selected paragraph mark: deleting the text would
+            // leave the marks and clear the selection. Refuse just as Cut does, until column
+            // deletion supports marks (#10123 round-7 review).
+            if super::edit::style_column_has_mark(s) {
+                return Err(CmdError::Disabled("the selected mark cannot be deleted; copy is still available".into()));
+            }
             delete(s, &segs)?;
             super::sel_result(s)
         }
-        "format.changeCase" | "format.clear" | "format.resetChar" => per_row(s, run, v, &segs),
+        "format.clear" | "format.resetChar" => {
+            // `per_row` removes the column before calling the handler, so the handler's ordinary
+            // single-selection preflight only sees one row at a time — and `clear`/`resetChar`
+            // have none of their own. Preflight every affected range here, before the first
+            // write, and additionally validate the paragraph properties `clear` resets
+            // (#10123 R11 review, styles.rs:708). Editable targets keep both commands.
+            super::para::check_ranges_unlocked(s, true)?;
+            if id == "format.clear" {
+                super::para::check_fmt_unlocked(s, &super::selected_positions(s))?;
+            }
+            per_row(s, run, v, &segs)
+        }
+        "format.changeCase" => per_row(s, run, v, &segs),
         _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column" => run(s, v),
         // Pasting formatting (the format painter) leaves the text alone.
         _ if mutates && (id.starts_with("text.") || (id.starts_with("edit.paste") && id != "edit.pasteFormat")) => {
             // A paste that replaces a block of words keeps what is around them, as it does for
             // an ordinary selection (#6931): the text is gone once deleted, so decide first.
             let replaces_word = id.starts_with("edit.paste") && super::paste::block_starts_with_word(s, &segs);
+            // A replacement first deletes the column; the same mark limitation applies.
+            if super::edit::style_column_has_mark(s) {
+                return Err(CmdError::Disabled("the selected mark cannot be replaced; copy is still available".into()));
+            }
             delete(s, &segs)?;
             let adjusts = s.prefs.paste_adjusts_spacing;
             s.prefs.paste_adjusts_spacing = adjusts && !replaces_word;
@@ -256,7 +278,10 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     // The plain text is the fragment's own, so a paste that hands it back matches the saved
     // fragment and keeps its formatting and links.
     let text = f.clipboard_text();
-    super::edit::copy_result(s, f, text)
+    // A style-column copy is a real copy: record it in the Clipboard pane history just like
+    // ordinary Copy, so it can still be retrieved after a later copy replaces the clipboard
+    // (#10123 round-3 review).
+    super::edit::copy_result_with_history(s, f, text)
 }
 
 /// Delete each row's piece (bottom up, so earlier positions stay valid) and leave the caret at

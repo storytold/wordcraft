@@ -357,9 +357,24 @@ const MAX_CHARS: f32 = 1584.0;
 const MAX_LINES: f32 = 132.0;
 
 impl StyleSheet {
+    /// The copy-time defaults-layer paragraph properties folded into a style's chain. An
+    /// undefined style resolves to Normal first, so it and an explicit Normal see the same
+    /// copied defaults. Used by all paragraph-resolution entry points so they stay consistent
+    /// (#10123 round-9 local review, resolve.rs:411).
+    fn copied_defaults_for(&self, style: &str) -> ParaProps {
+        let style = if self.get(style).is_some() { style } else { "Normal" };
+        let mut out = ParaProps::default();
+        for s in self.chain(style) {
+            if let Some(d) = &s.copied_default_para { out.overlay(d); }
+        }
+        out
+    }
+
     /// Paragraph properties after defaults and the style chain (without direct formatting).
     pub fn para_style_props(&self, style: &str) -> (ParaProps, CharProps) {
-        self.para_style_props_over(style, self.default_para.clone(), self.default_chr.clone())
+        let mut pp = self.default_para.clone();
+        pp.overlay(&self.copied_defaults_for(style));
+        self.para_style_props_over(style, pp, self.default_chr.clone())
     }
 
     /// The paragraph style chain of `style` applied over `pp` / `cp`. A style the document doesn't
@@ -391,10 +406,16 @@ impl StyleSheet {
     /// that the chain doesn't set. Formats without table styles state these directly.
     pub fn table_para_patch(&self, p: &ParaProps, table: &ParaProps) -> ParaProps {
         let style = p.style.clone().unwrap_or_else(|| "Normal".into());
+        // Compare the table override against the copied-default baseline, not the live defaults,
+        // so the patch reflects what adoption actually resolved (#10123 round-9 local review).
+        let baseline = self.copied_defaults_for(&style);
         let mut with = self.default_para.clone();
+        with.overlay(&baseline);
         with.overlay(&ParaProps { style: None, ..table.clone() });
         let (with, _) = self.para_style_props_over(&style, with, CharProps::default());
-        let (without, _) = self.para_style_props_over(&style, self.default_para.clone(), CharProps::default());
+        let mut without = self.default_para.clone();
+        without.overlay(&baseline);
+        let (without, _) = self.para_style_props_over(&style, without, CharProps::default());
         diff_patch(&with, &without)
     }
 
@@ -432,7 +453,17 @@ impl StyleSheet {
     pub fn resolve_para_in(&self, p: &ParaProps, table: Option<&ParaProps>) -> ResolvedPara {
         let style = p.style.clone().unwrap_or_else(|| "Normal".into());
         let mut defaults = self.default_para.clone();
+        // Copy-time defaults sit *below* the table style (ECMA order: defaults -> table ->
+        // style chain), so an ordinary paragraph keeps its copied spacing while a table cell's
+        // own spacing still wins.
+        let copied = self.copied_defaults_for(&style);
+        defaults.overlay(&copied);
         if let Some(t) = table {
+            // #10123 review: apply the same precedence to live and copied default flags — an
+            // explicit table flag still overrides either default, and a saved `false` still
+            // prevents the destination's automatic-spacing default from taking effect. Do not
+            // clear a copied automatic flag merely because the table restates an amount: a live
+            // document's own automatic default survives that restatement too (14 pt, not 0).
             defaults.overlay(&ParaProps { style: None, ..t.clone() });
         }
         let (mut base, _) = self.para_style_props_over(&style, defaults, CharProps::default());
@@ -648,6 +679,51 @@ mod tests {
         }
         assert_eq!(s.resolve_para_in(&ParaProps::default(), Some(&table_p)).space_after, 10.0);
         assert_eq!(s.resolve_char_in(None, Some(&table_c), &CharProps::default()).size, 11.0);
+    }
+
+    /// #10123 review: a copied default's automatic-spacing flag gets the same precedence as a live
+    /// default's flag: a table that only restates the amount (no auto flag) still shows automatic
+    /// spacing (14 pt), as the live document does; an explicit table flag still overrides either
+    /// default, and a saved false still turns the destination's automatic default off.
+    #[test]
+    fn copied_auto_spacing_has_the_same_precedence_as_live_defaults() {
+        let mut copied = StyleSheet::builtin();
+        if let Some(n) = copied.get_mut("Normal") {
+            n.copied_default_para = Some(Box::new(ParaProps {
+                space_before: Some(6.0), space_before_auto: Some(true),
+                space_after: Some(8.0), space_after_auto: Some(true),
+                ..Default::default()
+            }));
+        }
+        let mut live = StyleSheet::builtin();
+        live.default_para.space_before_auto = Some(true);
+        live.default_para.space_after_auto = Some(true);
+
+        // The same table (amount only, no auto flag) against both representations.
+        let table = ParaProps { space_before: Some(0.0), space_after: Some(0.0), ..Default::default() };
+        let a = copied.resolve_para_in(&ParaProps::default(), Some(&table));
+        let b = live.resolve_para_in(&ParaProps::default(), Some(&table));
+        assert_eq!((a.space_before, a.space_after), (AUTO_SPACING, AUTO_SPACING), "copied auto spacing survives the table's amount-only restatement");
+        assert_eq!((b.space_before, b.space_after), (AUTO_SPACING, AUTO_SPACING), "a live default's automatic spacing does too");
+        assert!(a.before_auto && a.after_auto && b.before_auto && b.after_auto);
+
+        // An explicit table flag still overrides either default.
+        let explicit_auto = ParaProps { space_before_auto: Some(true), space_after_auto: Some(true), ..table.clone() };
+        let a = copied.resolve_para_in(&ParaProps::default(), Some(&explicit_auto));
+        assert_eq!((a.space_before, a.space_after), (AUTO_SPACING, AUTO_SPACING));
+        assert!(a.before_auto && a.after_auto, "a table can still turn automatic spacing on");
+
+        // A saved false still prevents the destination's automatic-spacing default from taking effect.
+        let mut off = StyleSheet::builtin();
+        off.default_para.space_after_auto = Some(true);
+        if let Some(n) = off.get_mut("Normal") {
+            n.copied_default_para = Some(Box::new(ParaProps { space_after_auto: Some(false), ..Default::default() }));
+        }
+        let p = off.resolve_para(&ParaProps::default());
+        assert!(!p.after_auto, "a copied saved false turns the destination's automatic default off");
+
+        let p = copied.resolve_para(&ParaProps::default());
+        assert_eq!(p.space_after, AUTO_SPACING, "copied auto spacing survives outside a table");
     }
 
     #[test]

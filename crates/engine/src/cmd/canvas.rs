@@ -353,6 +353,7 @@ fn copy_member(s: &mut Session, pos: &Pos, index: usize) -> CmdResult {
     let end = Pos { off: pos.off + wordcraft_doc::para::OBJ.len_utf8(), ..pos.clone() };
     let mut f = s.doc.copy_range(pos, &end);
     let mut copied = false;
+    let mut keep_stories: Vec<u32> = Vec::new();
     for b in &mut f.blocks {
         let wordcraft_doc::Block::Para(p) = b else { continue };
         for o in &mut p.objects {
@@ -360,6 +361,10 @@ fn copy_member(s: &mut Session, pos: &Pos, index: usize) -> CmdResult {
                 && let Some(c) = children.get(index)
             {
                 *o = c.obj.clone();
+                // Only the selected member's text-box stories belong in the history fragment;
+                // `copy_range` also collected the unselected members' stories, whose styles and
+                // lists must not be imported on paste (#10123 full review, Eck9g).
+                keep_stories.extend(o.text_boxes());
                 copied = true;
             }
         }
@@ -367,10 +372,13 @@ fn copy_member(s: &mut Session, pos: &Pos, index: usize) -> CmdResult {
     if !copied {
         return Err(CmdError::Failed("the member vanished".into()));
     }
+    f.retain_stories_from(&keep_stories);
     let text = f.clipboard_text();
     let r = super::edit::copy_result(s, f, text)?;
     if let Some(f) = &s.clipboard {
-        s.clip_history.push(f, &s.clipboard_text);
+        let styles = s.clipboard_styles.clone().unwrap_or_else(|| s.doc.styles.clone());
+        let numbering = s.clipboard_numbering.clone().unwrap_or_else(|| s.doc.numbering.clone());
+        s.clip_history.push(f, &s.clipboard_text, styles, numbering);
     }
     Ok(r)
 }

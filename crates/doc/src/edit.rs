@@ -1,4 +1,4 @@
-//! Range editing on a [`Document`]: insert text, split paragraphs, delete ranges across
+﻿//! Range editing on a [`Document`]: insert text, split paragraphs, delete ranges across
 //! paragraphs and tables, apply character/paragraph formatting, copy a range to a fragment and
 //! paste a fragment.
 
@@ -11,6 +11,14 @@ use crate::para::{InlineObject, OBJ, Run};
 use crate::props::{CellMergeChange, CellProps, CharProps, ParaProps};
 use crate::{Block, Blocks, DocError, Document, Paragraph, Part, PartKind, Path, Pos, Result, para_block};
 use crate::{Table, table::MAX_TABLE_DEPTH};
+
+/// Test-only: candidate trials the style-reuse search has spent since the last reset, per test
+/// thread so tests running in parallel cannot count each other's trials. Lets the ring test
+/// assert the search budget is actually being exercised (#10123 review).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SEARCH_TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// A copied piece of a document: blocks, where the first and last paragraphs may be partial.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
@@ -68,6 +76,30 @@ impl Fragment {
             ids.extend(self.parts.iter().filter(|(_, p)| p.kind == crate::PartKind::TextBox).map(|(id, _)| *id));
         }
         ids
+    }
+
+    /// Keep only the text-box stories reachable from `roots` (a selected member's objects).
+    /// A canvas copy collects every member's story before the selection narrows it to one member;
+    /// dropping the unreachable stories stops history paste from importing styles/lists used only
+    /// by an unselected box (#10123 full review, Eck9g).
+    pub fn retain_stories_from(&mut self, roots: &[u32]) {
+        let mut keep: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let mut todo: Vec<u32> = roots.to_vec();
+        while let Some(id) = todo.pop() {
+            if !keep.insert(id) { continue; }
+            if let Some(part) = self.parts.get(&id) {
+                for b in &part.blocks {
+                    each_para(b, 0, &mut |p| {
+                        for o in &p.objects {
+                            for child in o.text_boxes() {
+                                if self.parts.contains_key(&child) { todo.push(child); }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        self.parts.retain(|id, _| keep.contains(id));
     }
 
     /// The plain text representation of the fragment's body, falling back to text box part stories
@@ -1412,6 +1444,21 @@ impl Document {
         Ok(())
     }
 
+    /// Apply `f` to the character formatting of `a..b` but never to a paragraph mark. A text-only
+    /// selection (e.g. a character-style column whose instance covers every character of its
+    /// paragraph) selects characters, not marks, so shading it must leave the mark untouched:
+    /// otherwise No Color clears a mark shading the user never selected (#10123 review).
+    pub fn format_range_text_only(&mut self, a: &Pos, b: &Pos, f: &dyn Fn(&mut CharProps)) -> Result<()> {
+        let (a, b) = order(a, b);
+        for p in self.paths_between(&a, &b) {
+            let para = self.para_mut(a.story, &p)?;
+            let from = if p == a.path { a.off } else { 0 };
+            let to = if p == b.path { b.off } else { para.len() };
+            para.format(from, to, f)?;
+        }
+        Ok(())
+    }
+
     /// The paragraphs paragraph formatting of `a..b` applies to: [`Self::paths_between`] without
     /// the last paragraph when a non-empty range ends at its start (Select Paragraph ends there
     /// to include the paragraph mark). A caret applies to its own paragraph (Word, #418).
@@ -2209,6 +2256,1366 @@ impl Document {
     /// has no story for keeps none.
     pub fn adopt_fragment(&mut self, frag: &Fragment) -> Vec<Block> {
         self.adopt_fragment_with(frag, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    /// Return `style` with a stylesheet's document defaults folded into it when it is a *root*
+    /// style (`based_on.is_none()` and not a character style). A root style leaves inherited
+    /// properties such as font size unset; resolution then fills them from whatever defaults the
+    /// destination sheet currently has. Folding the copy-time defaults into the root style makes
+    /// those values travel with the style, so they win over the destination's live defaults
+    /// (paragraph style chain beats document defaults, ECMA-376 §17.7.2). Non-root styles inherit
+    /// through `based_on`, and injecting there would override table-style precedence and
+    /// character-style inheritance — so they are deliberately left untouched. This mirrors the
+    /// whole-document adopt path (edit.rs:1376) (#10123 round-7 review, edit.rs:1912).
+    fn style_with_defaults(style: &crate::Style, styles: &crate::styles::StyleSheet) -> crate::Style {
+        let mut out = style.clone();
+        if out.based_on.is_none() && out.kind != crate::styles::StyleKind::Character {
+            let mut chr = styles.default_chr.clone();
+            chr.overlay(&out.chr);
+            out.chr = chr;
+            let mut para = styles.default_para.clone();
+            // Spacing must stay *below* the table style while still surviving for ordinary
+            // paragraphs. Park the copy-time spacing on a dedicated defaults-layer field that
+            // resolution applies before the table style, instead of folding it into the style
+            // chain (which would override TableGrid's spacing) or dropping it (which would lose
+            // the copied spacing entirely). Character defaults, incl. copy-time font size, are
+            // carried in the character layer above and untouched
+            // (#10123 round-8 review edit.rs:1832; round-9 local review edit.rs:1831).
+            // Start from spacing saved by an earlier adoption so a re-copy keeps its copy-time
+            // values; fill only what this source leaves unset. An unset source default means the
+            // implicit 0pt/0pt/single, stored explicitly so a destination's spacing cannot leak
+            // in (#10123 round-9 local review, edit.rs:1839).
+            let mut spacing = out.copied_default_para.take().map(|b| *b).unwrap_or_default();
+            if spacing.space_before.is_none() {
+                spacing.space_before = Some(styles.default_para.space_before.unwrap_or(0.0));
+            }
+            if spacing.space_after.is_none() {
+                spacing.space_after = Some(styles.default_para.space_after.unwrap_or(0.0));
+            }
+            if spacing.line_spacing.is_none() {
+                spacing.line_spacing = Some(styles.default_para.line_spacing
+                    .unwrap_or(crate::props::LineSpacing::Multiple(1.0)));
+            }
+            // Automatic-spacing flags belong with their spacing amounts in the defaults layer.
+            // Leaving `default_para`'s auto flags in `para` would let them override a table
+            // style that explicitly turns automatic spacing back on (#10123 round-9 local
+            // review, edit.rs:1848).
+            // An unset copy-time flag means fixed spacing: store an explicit `false` so the
+            // destination's automatic-spacing default cannot leak through the overlay. A table
+            // style can still turn it on because this stays in the defaults layer
+            // (#10123 round-9 local review, edit.rs:1852).
+            if spacing.space_before_auto.is_none() {
+                spacing.space_before_auto = Some(styles.default_para.space_before_auto.unwrap_or(false));
+            }
+            if spacing.space_after_auto.is_none() {
+                spacing.space_after_auto = Some(styles.default_para.space_after_auto.unwrap_or(false));
+            }
+            out.copied_default_para = Some(Box::new(spacing));
+            para.space_before = None;
+            para.space_after = None;
+            para.space_before_auto = None;
+            para.space_after_auto = None;
+            para.line_spacing = None;
+            para.overlay(&out.para);
+            out.para = para;
+        }
+        out
+    }
+
+    /// Collect every style id referenced by a fragment (body blocks and text-box stories).
+    /// A paragraph with no explicit `props.style` is the implicit built-in "Normal"; include it
+    /// so a copy-time Normal edited since the copy is adopted too. Tables and runs do not carry
+    /// that implicit reference (#10123 round-7 review, edit.rs:1813).
+    fn fragment_style_ids(frag: &Fragment, styles: &crate::styles::StyleSheet) -> std::collections::BTreeSet<String> {
+        // A paragraph style the copy-time sheet never defined resolves through Normal there. Add
+        // Normal as a dependency so it is adopted too; otherwise an undefined reference could
+        // keep pointing at a destination style that happens to reuse that id (local review R10).
+        // Character-style references are deliberately excluded: `None` there means no override.
+        // `StyleSheet::get` walks its style vector, so ask about each distinct id once: a history
+        // item with thousands of paragraphs sharing one style must not repeat the scan for every
+        // paragraph (#10123 R11 review, edit.rs:1909).
+        type Exists = std::collections::BTreeMap<String, bool>;
+        fn para_style(id: &str, out: &mut std::collections::BTreeSet<String>, styles: &crate::styles::StyleSheet, exists: &mut Exists) {
+            out.insert(id.to_string());
+            let defined = exists.entry(id.to_string()).or_insert_with(|| styles.get(id).is_some());
+            if !*defined { out.insert("Normal".into()); }
+        }
+        fn collect_para(p: &Paragraph, out: &mut std::collections::BTreeSet<String>, styles: &crate::styles::StyleSheet, exists: &mut Exists) {
+            para_style(p.props.style.as_deref().unwrap_or("Normal"), out, styles, exists);
+            if let Some(id) = &p.mark.style { out.insert(id.clone()); }
+            for r in &p.runs {
+                if let Some(id) = &r.props.style { out.insert(id.clone()); }
+            }
+            // A tracked paragraph-format change carries the old style id too; an absent one is
+            // implicit Normal and must be adopted like the current style (#10123 full review,
+            // Eck86). Character-format changes keep `None` = no character-style override.
+            if let Some(c) = &p.props.fmt_change {
+                para_style(c.old.style.as_deref().unwrap_or("Normal"), out, styles, exists);
+            }
+            for c in p.runs.iter().map(|r| &r.props).chain([&p.mark]) {
+                if let Some(f) = &c.fmt_change {
+                    if let Some(id) = &f.old.style { out.insert(id.clone()); }
+                }
+            }
+        }
+        fn collect_blocks(blocks: &[Block], out: &mut std::collections::BTreeSet<String>, styles: &crate::styles::StyleSheet, exists: &mut Exists) {
+            for b in blocks {
+                match b {
+                    Block::Para(p) => collect_para(p, out, styles, exists),
+                    Block::Table(t) => {
+                        if let Some(id) = &t.props.style { out.insert(id.clone()); }
+                        // A saved table-props change references the old style too: rejecting the
+                        // change must resolve to the copy-time definition, not the edited live one
+                        // (#10123 round-7 review, edit.rs:1873).
+                        if let Some(c) = &t.props.fmt_change {
+                            if let Some(id) = &c.old.style { out.insert(id.clone()); }
+                        }
+                        for row in &t.rows {
+                            for cell in &row.cells {
+                                for cb in &cell.blocks { collect_blocks(std::slice::from_ref(&**cb), out, styles, exists); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = std::collections::BTreeSet::new();
+        let mut exists = Exists::new();
+        collect_blocks(&frag.blocks, &mut out, styles, &mut exists);
+        for part in frag.parts.values() {
+            for b in &part.blocks { collect_blocks(std::slice::from_ref(&**b), &mut out, styles, &mut exists); }
+        }
+        out
+    }
+
+    /// Remap style references in a fragment in place, following a `from -> to` rename map.
+    /// `normal_target`, when set, is the imported Normal id: paragraphs with no explicit style
+    /// carried the implicit Normal reference, so they must be retargeted to the copy-time
+    /// definition too (#10123 round-7 review, edit.rs:1813).
+    fn restyle_fragment(
+        frag: &mut Fragment,
+        renamed: &std::collections::BTreeMap<String, String>,
+        normal_target: Option<&str>,
+        defined: &std::collections::BTreeSet<String>,
+    ) {
+        fn apply(renamed: &std::collections::BTreeMap<String, String>, id: &mut Option<String>) {
+            if let Some(new) = id.as_ref().and_then(|i| renamed.get(i)) {
+                *id = Some(new.clone());
+            }
+        }
+        // Paragraph style reference: an absent id is implicit Normal, and an id the copy-time
+        // sheet never defined also resolves through copy-time Normal. Both must follow the
+        // imported Normal so rejecting a saved change restores the copied formatting, not the
+        // live Normal. Character references keep `None` = no override (#10123 full review,
+        // Eb9fs / Eck86).
+        fn para_ref(
+            id: &mut Option<String>,
+            renamed: &std::collections::BTreeMap<String, String>,
+            normal_target: Option<&str>,
+            defined: &std::collections::BTreeSet<String>,
+        ) {
+            let undefined = id.as_deref().is_some_and(|x| !defined.contains(x));
+            if undefined {
+                // An undefined style resolved through copy-time Normal. Even when Normal needed
+                // no rename (`normal_target` is None), the reference must be normalized to the
+                // literal Normal id — otherwise it could bind to an unrelated destination style
+                // that happens to reuse the undefined id (local review R10).
+                *id = Some(normal_target.unwrap_or("Normal").into());
+                return;
+            }
+            if id.is_none() {
+                if let Some(target) = normal_target { *id = Some(target.into()); }
+                return;
+            }
+            apply(renamed, id);
+        }
+        fn restyle_para(
+            p: &mut Paragraph,
+            renamed: &std::collections::BTreeMap<String, String>,
+            normal_target: Option<&str>,
+            defined: &std::collections::BTreeSet<String>,
+        ) {
+            para_ref(&mut p.props.style, renamed, normal_target, defined);
+            apply(renamed, &mut p.mark.style);
+            for r in &mut p.runs { apply(renamed, &mut r.props.style); }
+            if let Some(c) = &mut p.props.fmt_change {
+                para_ref(&mut c.old.style, renamed, normal_target, defined);
+            }
+            for c in p.runs.iter_mut().map(|r| &mut r.props).chain([&mut p.mark]) {
+                if let Some(f) = &mut c.fmt_change { apply(renamed, &mut f.old.style); }
+            }
+            p.touch();
+        }
+        fn restyle_blocks(
+            blocks: &mut [Block],
+            renamed: &std::collections::BTreeMap<String, String>,
+            normal_target: Option<&str>,
+            defined: &std::collections::BTreeSet<String>,
+        ) {
+            for b in blocks.iter_mut() {
+                match b {
+                    Block::Para(p) => restyle_para(p, renamed, normal_target, defined),
+                    Block::Table(t) => {
+                        apply(renamed, &mut t.props.style);
+                        if let Some(c) = &mut t.props.fmt_change { apply(renamed, &mut c.old.style); }
+                        for row in &mut t.rows {
+                            for cell in &mut row.cells {
+                                for cb in &mut cell.blocks {
+                                    restyle_blocks(std::slice::from_mut(Arc::make_mut(cb)), renamed, normal_target, defined);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        restyle_blocks(&mut frag.blocks, renamed, normal_target, defined);
+        for part in frag.parts.values_mut() {
+            for b in &mut part.blocks { restyle_blocks(std::slice::from_mut(Arc::make_mut(b)), renamed, normal_target, defined); }
+        }
+    }
+
+    /// Re-adopt a copied fragment against the stylesheet it was copied with, producing a fragment
+    /// whose style ids resolve to those definitions in this document. Only the style definitions
+    /// actually referenced by the fragment are imported: a style whose copy-time definition equals
+    /// the document's is reused as-is, while one that collides with a *different* definition is
+    /// imported under a fresh id and the fragment's references remapped. This preserves the
+    /// copy-time formatting after a style was edited, without the full `Document::adopt_with`
+    /// side effects that would zero out numbering ids, dangle note/comment references and import
+    /// unrelated styles (#10123 round-5 review + round-6 review, edit.rs:1815).
+    pub fn adopt_fragment_with_styles(
+        &mut self,
+        frag: &Fragment,
+        styles: &std::sync::Arc<crate::styles::StyleSheet>,
+    ) -> Fragment {
+        let styles = Self::copy_time_sheet(styles);
+        self.adopt_fragment_with_styles_inner(
+            frag,
+            &styles,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
+        ).0
+    }
+
+    /// Return the copy-time sheet with an explicit `Normal` when the source omitted it. An
+    /// implicit or undefined paragraph style resolves through Normal at copy time; without a
+    /// copy-time definition the adoption rewrites it to the destination's Normal and it silently
+    /// takes the destination defaults. Insert a blank style (the keep-styles path does the same at
+    /// edit.rs:1339) and let `style_with_defaults` fold the source defaults into the defaults
+    /// layer, so both passes below reuse the ordinary adoption machinery (#10123 R11 review,
+    /// edit.rs:1990; local R11 review, edit.rs:2088).
+    fn copy_time_sheet(styles: &std::sync::Arc<crate::styles::StyleSheet>) -> std::sync::Arc<crate::styles::StyleSheet> {
+        if styles.get("Normal").is_some() {
+            return styles.clone();
+        }
+        let mut sheet = (**styles).clone();
+        // Leave the style itself blank: `style_with_defaults` folds the source document defaults
+        // into its defaults layer (spacing below the table style, character props in the style).
+        // Copying `default_para` onto `para` here would let source spacing behave like direct
+        // style formatting and beat an explicit table spacing override (local R11 review).
+        let normal = crate::styles::Style {
+            id: "Normal".into(),
+            name: "Normal".into(),
+            kind: crate::styles::StyleKind::Paragraph,
+            ..Default::default()
+        };
+        sheet.upsert(normal);
+        std::sync::Arc::new(sheet)
+    }
+
+    /// Root-first `based_on` id chain, cycle-safe with a generous cap. `StyleSheet::chain`
+    /// stops at 32 levels as a resolution DoS guard; adoption must not silently drop a root
+    /// beyond that cap, or a reused descendant would bind to the live root and lose the
+    /// copy-time inheritance (#10123 round-9 local review, edit.rs:2010).
+    fn adoption_chain(sheet: &crate::styles::StyleSheet, id: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut cur = Some(id.to_string());
+        while let Some(cid) = cur {
+            if out.len() >= 256 || !seen.insert(cid.clone()) { break; }
+            out.push(cid.clone());
+            cur = sheet.get(&cid).and_then(|s| s.based_on.clone());
+        }
+        out.reverse();
+        out
+    }
+
+    /// Expand the style ids a paste depends on: `based_on` ancestors supply inherited formatting,
+    /// `next` links decide what Enter applies after the paste, and numbering levels can name styles
+    /// no copied paragraph uses. The worklist is cycle-safe through `used` and cap-safe through
+    /// `adoption_chain` (#10123 R11 review, edit.rs:2084/2096).
+    fn style_dependency_closure(
+        styles: &std::sync::Arc<crate::styles::StyleSheet>,
+        seeds: std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        let mut used = seeds;
+        let mut pending: Vec<String> = used.iter().cloned().collect();
+        while let Some(id) = pending.pop() {
+            for ancestor in Self::adoption_chain(styles, &id) {
+                if used.insert(ancestor.clone()) {
+                    pending.push(ancestor);
+                }
+            }
+            if let Some(style) = styles.get(&id) {
+                // A link to an id the copy-time sheet never defined resolves through copy-time
+                // Normal on install. Bring Normal into the closure so it is adopted *before* a
+                // style that falls back to it; otherwise that style can be reused while still
+                // pointing at the live Normal, whose formatting differs (#10123 local review
+                // round2, edit.rs:2639).
+                if [style.based_on.as_ref(), style.next.as_ref(), style.linked.as_ref()]
+                    .into_iter().flatten().any(|link| styles.get(link.as_str()).is_none())
+                    && used.insert("Normal".into())
+                {
+                    pending.push("Normal".into());
+                }
+                for follow in [style.next.as_ref(), style.linked.as_ref()].into_iter().flatten() {
+                    if used.insert((*follow).clone()) {
+                        pending.push((*follow).clone());
+                    }
+                }
+            }
+        }
+        used
+    }
+
+    /// Normalize a style for cyclic reuse comparison. Returns the comparison key and, alongside
+    /// it, explicit self-reference flags for `based_on`/`next`/`linked`. A true self-link is
+    /// cleared in the key and recorded in the flag; a style ID that literally spells `@self` is
+    /// left in the key, so the two can never be mistaken for each other (local R11 review round6,
+    /// edit.rs:2160 — `@self` is a valid Word style ID). References inside the same component stay
+    /// symbolic, so a whole component can be compared under one consistent mapping. External
+    /// references on a copy are rewritten with the already-known renames (`renamed = Some`)
+    /// before comparison: a copy whose `based_on` was imported as `Base1` must not be mistaken
+    /// for a live style still pointing at the changed live `Base`. Destination candidates pass
+    /// `None` — their ids are already destination ids (local R11 review round5, edit.rs:2364).
+    fn normalize_style_for_reuse(
+        style: &crate::Style,
+        self_id: &str,
+        component: &std::collections::BTreeSet<String>,
+        renamed: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> (crate::Style, (bool, bool, bool)) {
+        let mut style = style.clone();
+        let mut self_refs = (false, false, false);
+        for (link, is_self) in [
+            (&mut style.based_on, &mut self_refs.0),
+            (&mut style.next, &mut self_refs.1),
+            (&mut style.linked, &mut self_refs.2),
+        ] {
+            let Some(current) = link.as_deref() else { continue };
+            if current == self_id {
+                *is_self = true;
+                *link = None;
+            } else if component.contains(current) {
+                // In-component reference: keep symbolic under the batch mapping.
+            } else if let Some(map) = renamed {
+                if let Some(to) = map.get(current) {
+                    *link = Some(to.clone());
+                }
+            }
+        }
+        style.id.clear();
+        style.name.clear();
+        style.default = false;
+        // A prior import clears `builtin` so the alias is deletable; the source copy still carries
+        // the built-in marker. Exclude it here so a singleton cyclic built-in P with P.next=P
+        // reuses its P1 import instead of minting P2 on every paste (#10123 local review,
+        // edit.rs:2760).
+        style.builtin = false;
+        style.para_change = None;
+        style.chr_change = None;
+        (style, self_refs)
+    }
+
+    /// Find a prior import of a whole cyclic component under a consistent id mapping. A reciprocal
+    /// `linked` pair imported once as `P1/C1` must be reused as a pair on the next paste after the
+    /// live `P` changes — the same-id check cannot see `P1/C1`, and a per-member check would reuse
+    /// only half and leave its back-link pointing at the wrong style (#10123 full review,
+    /// edit.rs:2413). Returns a source→destination map when every member's stored definition and
+    /// all in-component links match under one mapping, otherwise `None`.
+    fn matched_component_map(
+        &self,
+        members: &[String],
+        styles: &crate::styles::StyleSheet,
+        num_map: &std::collections::BTreeMap<u32, u32>,
+        component: &std::collections::BTreeSet<String>,
+        renamed: &std::collections::BTreeMap<String, String>,
+    ) -> Option<std::collections::BTreeMap<String, String>> {
+        // Compare the styles' own fields only. Links are validated later under a consistent id
+        // mapping, so excluding them here is what lets a prior import under different ids (P1/C1)
+        // be found at all: a key that blanked only *source*-component links still saw the import's
+        // aliases P1/C1 and never matched (#10123 local review, edit.rs:2220).
+        let key = |style: &crate::Style| {
+            let mut k = style.clone();
+            k.based_on = None; k.next = None; k.linked = None;
+            k.id.clear(); k.name.clear(); k.default = false; k.builtin = false;
+            k.para_change = None; k.chr_change = None;
+            k
+        };
+        let source_effective: Vec<crate::Style> = members.iter().map(|member| {
+            let mut source = Self::style_with_defaults(styles.get(member)?, styles);
+            if let Some(n) = &mut source.para.numbering {
+                if let Some(to) = num_map.get(&n.num) { n.num = *to; }
+            }
+            Some(source)
+        }).collect::<Option<Vec<_>>>()?;
+        // `is_normal_table` is name-based, so it must be recorded before `key` clears the name;
+        // otherwise an ordinary table style could reuse a Normal Table with identical fields and
+        // silently gain the copied fill/borders (#10123 local review, edit.rs:2238).
+        let source_keys: Vec<(crate::Style, bool)> = source_effective.iter()
+            .map(|s| (key(s), s.is_normal_table())).collect();
+        let candidates: Vec<Vec<String>> = source_keys.iter().enumerate().map(|(i, (source_key, normal_table))| {
+            let mut ids: Vec<String> = self.styles.styles.iter().filter(|candidate| {
+                candidate.is_normal_table() == *normal_table && key(candidate) == *source_key
+            }).map(|candidate| candidate.id.clone()).collect();
+            // Prefer an unchanged same-ID style over an equivalent alias: with two distinct
+            // reciprocal pairs of identical formatting, mapping both source pairs to the first
+            // alias would merge styles the user kept separate. Search same-id first so the
+            // identity mapping wins when it is valid (#10123 local review round2, edit.rs:2243).
+            let same = &members[i];
+            if let Some(pos) = ids.iter().position(|id| id == same) {
+                let picked = ids.remove(pos);
+                ids.insert(0, picked);
+            }
+            ids
+        }).collect();
+        if candidates.iter().any(|c| c.is_empty()) { return None; }
+
+        // Resolve an expected destination link. `None` means "target not mapped yet, skip this
+        // check" (partial validation); `Some(None)` means "expect no link"; `Some(Some(id))` is
+        // the expected destination id. In-component links go through the current mapping, external
+        // links through the already-known renames (a copied `Base` imported as `Base1` must expect
+        // `Base1`, not the changed live `Base`; #10123 local review, edit.rs:2272).
+        fn expected_link(
+            want: Option<&str>,
+            mapping: &std::collections::BTreeMap<&str, &str>,
+            component: &std::collections::BTreeSet<String>,
+            renamed: &std::collections::BTreeMap<String, String>,
+            source: &crate::styles::StyleSheet,
+        ) -> Option<Option<String>> {
+            let Some(w) = want else { return Some(None) };
+            // An undefined target resolves through copy-time Normal on install. Convert it to the
+            // logical source id Normal and continue through the same component/external branches:
+            // when Normal is itself a member of this cyclic component its destination id comes
+            // from `mapping`, not from `renamed` (not yet populated) (#10123 local review round3).
+            let w = if source.get(w).is_some() { w } else { "Normal" };
+            if component.contains(w) {
+                // Unmapped (not yet assigned in a partial mapping): defer to the leaf check.
+                mapping.get(w).map(|s| Some((*s).to_string()))
+            } else {
+                Some(Some(renamed.get(w).map(String::as_str).unwrap_or(w).to_string()))
+            }
+        }
+        fn links_match(
+            member: &str,
+            destination_id: &str,
+            styles: &crate::styles::StyleSheet,
+            mapping: &std::collections::BTreeMap<&str, &str>,
+            component: &std::collections::BTreeSet<String>,
+            renamed: &std::collections::BTreeMap<String, String>,
+            live: &crate::styles::StyleSheet,
+        ) -> bool {
+            let Some(source) = styles.get(member) else { return false };
+            let Some(destination) = live.get(destination_id) else { return false };
+            for (want, have) in [
+                (&source.based_on, &destination.based_on),
+                (&source.next, &destination.next),
+                (&source.linked, &destination.linked),
+            ] {
+                match expected_link(want.as_deref(), mapping, component, renamed, styles) {
+                    None => continue, // target not mapped yet
+                    Some(expected) if have.as_deref() == expected.as_deref() => {}
+                    Some(_) => return false,
+                }
+            }
+            true
+        }
+
+        fn search(
+            index: usize,
+            members: &[String],
+            styles: &crate::styles::StyleSheet,
+            component: &std::collections::BTreeSet<String>,
+            renamed: &std::collections::BTreeMap<String, String>,
+            candidates: &[Vec<String>],
+            live: &crate::styles::StyleSheet,
+            chosen: &mut Vec<String>,
+            used: &mut std::collections::BTreeSet<String>,
+            budget: &mut usize,
+        ) -> Option<std::collections::BTreeMap<String, String>> {
+            if index == members.len() {
+                let mapping: std::collections::BTreeMap<&str, &str> = members.iter()
+                    .map(|s| s.as_str()).zip(chosen.iter().map(|s| s.as_str())).collect();
+                if members.iter().zip(chosen.iter()).all(|(member, destination_id)| {
+                    links_match(member, destination_id, styles, &mapping, component, renamed, live)
+                }) {
+                    return Some(mapping.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+                }
+                return None;
+            }
+            let member = &members[index];
+            for candidate in &candidates[index] {
+                // Charge every candidate trial, not just recursive calls: a prefix whose links are
+                // not yet assignable can reject hundreds of candidates without descending, which
+                // previously went uncharged (#10123 local review round2, edit.rs:2306).
+                if *budget == 0 { return None; }
+                *budget -= 1;
+                #[cfg(test)]
+                SEARCH_TRIALS.with(|trials| trials.set(trials.get() + 1));
+                if !used.insert(candidate.clone()) { continue; }
+                chosen.push(candidate.clone());
+                // Partial validation: once the mapping covers a member's in-component links, check
+                // them now instead of enumerating every permutation. A 12-style ring with no valid
+                // injective mapping used to walk all 12! assignments (#10123 local review,
+                // edit.rs:2255). The budget bounds the residual search; exhausting it falls back
+                // to importing the component rather than reusing, which is always safe.
+                let partial: std::collections::BTreeMap<&str, &str> = members.iter()
+                    .take(index + 1).map(|s| s.as_str()).zip(chosen.iter().map(|s| s.as_str())).collect();
+                let accepted = links_match(member, candidate, styles, &partial, component, renamed, live);
+                let found = if accepted {
+                    search(index + 1, members, styles, component, renamed, candidates, live, chosen, used, budget)
+                } else { None };
+                if found.is_some() { return found; }
+                chosen.pop();
+                used.remove(candidate);
+            }
+            None
+        }
+        let mut chosen = Vec::with_capacity(members.len());
+        let mut used = std::collections::BTreeSet::new();
+        let mut budget = 100_000usize;
+        search(0, members, styles, component, renamed, &candidates, &self.styles, &mut chosen, &mut used, &mut budget)
+    }
+
+    /// Strongly connected components of the `based_on`/`next` graph. A cyclic component has no
+    /// topological order: its destination ids must be settled as a batch before dependants decide
+    /// whether they can reuse live styles (#10123 local R11 review round3, edit.rs:2218).
+    fn style_sccs(
+        styles: &crate::styles::StyleSheet,
+        used: &std::collections::BTreeSet<String>,
+    ) -> Vec<std::collections::BTreeSet<String>> {
+        fn deps_of(id: &str, styles: &crate::styles::StyleSheet, used: &std::collections::BTreeSet<String>) -> Vec<String> {
+            styles.get(id).into_iter().flat_map(|style| {
+                [style.based_on.as_ref(), style.next.as_ref(), style.linked.as_ref()]
+            }).flatten().filter_map(|d| {
+                // An undefined link resolves through copy-time Normal. Normalize it here exactly
+                // as the component-dependency pass does, or the two graphs disagree: SCC sees
+                // `A -> Missing` while ordering uses `A -> Normal`, manufacturing a cycle the SCC
+                // never planned for and letting A be reused before Normal gets its destination id
+                // (#10123 local review round3, edit.rs:2527).
+                let key = if styles.get(d.as_str()).is_some() { d.as_str() } else { "Normal" };
+                used.contains(key).then(|| key.to_string())
+            }).collect()
+        }
+        // Iterative Tarjan: a long acyclic `next` chain must not consume one call frame per style
+        // (local R11 review round4, edit.rs:2175). Undefined ids get an empty dependency list and
+        // are emitted as leaf components, so a missing `next` target cannot strand a defined style
+        // on the stack (local R11 review round4, edit.rs:2169).
+        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut low: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut stack: Vec<String> = Vec::new();
+        let mut on_stack: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut out: Vec<std::collections::BTreeSet<String>> = Vec::new();
+        let mut counter = 0usize;
+        for root in used {
+            if index.contains_key(root) { continue; }
+            index.insert(root.clone(), counter);
+            low.insert(root.clone(), counter);
+            counter += 1;
+            stack.push(root.clone());
+            on_stack.insert(root.clone());
+            let mut frames: Vec<(String, Vec<String>, usize)> =
+                vec![(root.clone(), deps_of(root, styles, used), 0)];
+            while let Some(frame) = frames.last_mut() {
+                if frame.2 < frame.1.len() {
+                    let dep = frame.1[frame.2].clone();
+                    frame.2 += 1;
+                    let node = frame.0.clone();
+                    if !index.contains_key(&dep) {
+                        index.insert(dep.clone(), counter);
+                        low.insert(dep.clone(), counter);
+                        counter += 1;
+                        stack.push(dep.clone());
+                        on_stack.insert(dep.clone());
+                        frames.push((dep.clone(), deps_of(&dep, styles, used), 0));
+                    } else if on_stack.contains(&dep) {
+                        let d = index[&dep];
+                        let slot = low.get_mut(&node).unwrap();
+                        if d < *slot { *slot = d; }
+                    }
+                    continue;
+                }
+                let (node, _, _) = frames.pop().unwrap();
+                if low[&node] == index[&node] {
+                    let mut component = std::collections::BTreeSet::new();
+                    while let Some(member) = stack.pop() {
+                        on_stack.remove(&member);
+                        component.insert(member.clone());
+                        if member == node { break; }
+                    }
+                    out.push(component);
+                }
+                if let Some(parent) = frames.last().map(|frame| frame.0.clone()) {
+                    let child_low = low[&node];
+                    let slot = low.get_mut(&parent).unwrap();
+                    if child_low < *slot { *slot = child_low; }
+                }
+            }
+        }
+        out
+    }
+
+    /// Style ids reachable from a fragment for numbering discovery. An inline-only paste discards
+    /// the outer paragraph's props, so its style (and any list that style supplies) is excluded;
+    /// retained tables and text-box stories still contribute (#10123 R11 review, edit.rs:2276).
+    fn numbering_style_bases(
+        frag: &Fragment,
+        styles: &crate::styles::StyleSheet,
+        include_outer_para_numbering: bool,
+    ) -> std::collections::BTreeSet<String> {
+        if include_outer_para_numbering {
+            Self::fragment_style_ids(frag, styles)
+        } else {
+            let retained = Fragment::new(
+                frag.blocks.iter().filter(|b| matches!(b, Block::Table(_))).cloned().collect(),
+                frag.parts.clone(),
+                frag.media.clone(),
+            );
+            Self::fragment_style_ids(&retained, styles)
+        }
+    }
+
+    /// Styles named by the selected source list levels and per-num overrides. These must be
+    /// adopted before the lists are installed, or a level link can bind to an unrelated live
+    /// style that reuses the id (#10123 R11 review, edit.rs:2084).
+    fn numbering_style_seeds(
+        numbering: &crate::numbering::Numbering,
+        needed: &std::collections::BTreeSet<u32>,
+    ) -> std::collections::BTreeSet<String> {
+        // Discovery must use the same first-record ids as allocation. A duplicate num/abstract
+        // that allocation ignores must not contribute styles or nested lists to discovery, or the
+        // paste imports unrelated definitions (#10123 full review, edit.rs:2488/2494).
+        let mut first_num: std::collections::BTreeMap<u32, &crate::numbering::Num> =
+            std::collections::BTreeMap::new();
+        for n in &numbering.nums { first_num.entry(n.id).or_insert(n); }
+        let mut first_abs: std::collections::BTreeMap<u32, &crate::numbering::AbstractNum> =
+            std::collections::BTreeMap::new();
+        for a in &numbering.abstracts { first_abs.entry(a.id).or_insert(a); }
+        let wanted_abs: std::collections::BTreeSet<u32> = first_num.values()
+            .filter(|n| needed.contains(&n.id))
+            .map(|n| n.abstract_id)
+            .collect();
+        let mut out = std::collections::BTreeSet::new();
+        for a in first_abs.values().filter(|a| wanted_abs.contains(&a.id)) {
+            for level in &a.levels {
+                if let Some(style) = &level.style { out.insert(style.clone()); }
+                if let Some(style) = &level.chr.style { out.insert(style.clone()); }
+            }
+        }
+        for n in first_num.values().filter(|n| needed.contains(&n.id)) {
+            for (_, level) in &n.level_overrides {
+                if let Some(style) = &level.style { out.insert(style.clone()); }
+                if let Some(style) = &level.chr.style { out.insert(style.clone()); }
+            }
+        }
+        out
+    }
+
+    fn adopt_fragment_with_styles_inner(
+        &mut self,
+        frag: &Fragment,
+        styles: &std::sync::Arc<crate::styles::StyleSheet>,
+        num_map: &std::collections::BTreeMap<u32, u32>,
+        seed_styles: &std::collections::BTreeSet<String>,
+    ) -> (Fragment, std::collections::BTreeMap<String, String>) {
+        let mut bases = Self::fragment_style_ids(frag, styles);
+        // Numbering levels can reference a style no copied paragraph uses; add those ids before
+        // planning the import so the level links are remapped too (#10123 R11 review,
+        // edit.rs:2084).
+        bases.extend(seed_styles.iter().cloned());
+        // Ancestors, `next` links and their own dependencies all travel with the paste; the
+        // shared helper is also used by numbering discovery so both passes see the same closure
+        // (#10123 local R11 review, edit.rs:2452).
+        let used = Self::style_dependency_closure(styles, bases);
+        // Process dependency components before their dependants. Acyclic singletons use the usual
+        // reuse checks; a cyclic component is planned as a batch so no member can reuse a live
+        // style while one of its links still points at an unresolved id (#10123 round-9 local
+        // review, edit.rs:1984; local R11 review rounds 2–3, edit.rs:2218/2227).
+        let sccs = Self::style_sccs(styles, &used);
+        let mut component_of: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for (index, component) in sccs.iter().enumerate() {
+            for id in component { component_of.insert(id.clone(), index); }
+        }
+        let mut component_deps: Vec<std::collections::BTreeSet<usize>> =
+            (0..sccs.len()).map(|_| std::collections::BTreeSet::new()).collect();
+        for id in &used {
+            let Some(style) = styles.get(id.as_str()) else { continue };
+            let from = component_of[id];
+            for dep in [style.based_on.as_ref(), style.next.as_ref(), style.linked.as_ref()].into_iter().flatten() {
+                // An undefined link target resolves through copy-time Normal; depend on the
+                // Normal component instead of an id that is not in the graph (#10123 local
+                // review round2, edit.rs:2639).
+                let key = if styles.get(dep.as_str()).is_some() { dep.as_str() } else { "Normal" };
+                if let Some(&to) = component_of.get(key) && to != from {
+                    component_deps[from].insert(to);
+                }
+            }
+        }
+        let mut remaining: std::collections::BTreeSet<usize> = (0..sccs.len()).collect();
+        let mut done_components: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        let mut groups: Vec<Vec<String>> = Vec::new();
+        while let Some(&first) = remaining.iter().next() {
+            let ready = |component: usize| -> bool {
+                component_deps[component].iter().all(|dep| done_components.contains(dep))
+            };
+            let pick = if ready(first) {
+                first
+            } else {
+                remaining.iter().copied().find(|&c| ready(c)).unwrap_or(first)
+            };
+            remaining.remove(&pick);
+            done_components.insert(pick);
+            groups.push(sccs[pick].iter().cloned().collect());
+        }
+        let mut renamed: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        let mut given = std::collections::HashSet::new();
+        // Every set that can exclude a candidate id must be counted: the live sheet, the
+        // snapshot's reservations and the ids we allocate this pass. Otherwise snapshot-only
+        // holes (A1..A4) exhaust a too-small bound and the import silently keeps the live A
+        // (#10123 round-7 review, edit.rs:1907).
+        let room = used.len().saturating_mul(2)
+            .saturating_add(self.styles.styles.len())
+            .saturating_add(styles.styles.len())
+            .saturating_add(1);
+        // Two phases: allocate and record every destination id first, then rewrite links. A
+        // style renamed later in the batch must be visible to a `based_on`/`next`/`linked`
+        // reference rewritten now (#10123 round-7 review, edit.rs:1935).
+        let mut pending: Vec<(String, crate::Style)> = Vec::new();
+        for members in groups {
+            let cyclic = members.len() > 1 || members.first().is_some_and(|id| {
+                styles.get(id.as_str()).is_some_and(|style| {
+                    style.based_on.as_deref() == Some(id.as_str())
+                        || style.next.as_deref() == Some(id.as_str())
+                        || style.linked.as_deref() == Some(id.as_str())
+                })
+            });
+            let member_count = members.len();
+            let component: std::collections::BTreeSet<String> = members.iter().cloned().collect();
+            // A multi-member cycle can be reused as a whole either under the same ids (an unchanged
+            // live component) or under a consistent set of prior imports (P1/C1 after the live P
+            // changed). This keeps a reciprocal `linked` pair from growing into P2/C2 on every
+            // paste (#10123 full review, edit.rs:2413; local R11 review round5, edit.rs:2152).
+            if cyclic && member_count > 1 {
+                if let Some(map) = self.matched_component_map(&members, &styles, &num_map, &component, &renamed) {
+                    for (from, to) in map {
+                        if from != to { renamed.insert(from, to); }
+                    }
+                    continue;
+                }
+            }
+            if cyclic && member_count > 1 && members.iter().all(|member| {
+                let (Some(copy), Some(live)) = (styles.get(member), self.styles.get(member)) else { return false };
+                let mut source = Self::style_with_defaults(copy, styles);
+                if let Some(n) = &mut source.para.numbering {
+                    if let Some(to) = num_map.get(&n.num) { n.num = *to; }
+                }
+                let destination = Self::style_with_defaults(live, &self.styles);
+                if source.is_normal_table() != destination.is_normal_table() { return false; }
+                Self::normalize_style_for_reuse(&source, member, &component, Some(&renamed))
+                    == Self::normalize_style_for_reuse(&destination, member, &component, None)
+            }) {
+                continue;
+            }
+            for id in members {
+            let Some(copy_style) = styles.get(&id) else { continue };
+            // A cyclic component cannot be checked for reuse member by member: a live style can
+            // match the copy while its link still names an unresolved id that is about to be
+            // renamed. Import the whole component, then let the final link rewrite settle it
+            // (#10123 local R11 review round3, edit.rs:2227).
+            if cyclic {
+                let mut effective = Self::style_with_defaults(copy_style, styles);
+                if let Some(n) = &mut effective.para.numbering {
+                    if let Some(to) = num_map.get(&n.num) { n.num = *to; }
+                }
+                // A self-link is location-independent: an earlier import under P1 is equivalent
+                // to the copy's P.next=P. Compare normalized definitions before allocating a new
+                // id so a second paste reuses that import instead of growing the sheet forever
+                // (local R11 review round4, edit.rs:2332). This is only safe for a single-member
+                // self-referential component: in a multi-member cycle, reusing one member whose
+                // in-component link was renamed would leave that link pointing at the live style
+                // instead of the imported one. There the whole component is planned as a batch.
+                if member_count == 1 {
+                    // Normalize undefined links to copy-time Normal before comparing, exactly as
+                    // installation rewrites them. A self-next style whose `based_on` was Missing
+                    // is stored with `based_on = Normal1` on the first paste; comparing the raw
+                    // Missing on the next paste would mint another alias (#10123 full review,
+                    // edit.rs:2637). An undefined `next` also becomes an effective self-link when
+                    // Normal is the component member.
+                    let mut comparable = effective.clone();
+                    for link in [&mut comparable.based_on, &mut comparable.next, &mut comparable.linked] {
+                        if let Some(w) = link.as_deref()
+                            && styles.get(w).is_none()
+                            && !component.contains(w)
+                        {
+                            // Use the logical source id, not the adopted destination id: the
+                            // `normalize_style_for_reuse` call below applies `renamed` once. Writing
+                            // the destination id here would be renamed a second time, and could turn
+                            // an adopted Normal equal to `id` into a false self-reference
+                            // (#10123 local review round5).
+                            *link = Some("Normal".to_string());
+                        }
+                    }
+                    let wanted = Self::normalize_style_for_reuse(&comparable, &id, &component, Some(&renamed));
+                    let reused = self.styles.styles.iter().find(|candidate| {
+                        if renamed.values().any(|mapped| mapped == &candidate.id) { return false; }
+                        // A prior import is already stored in effective (folded) form: folding it
+                        // again would mix in the destination defaults, so a style pasted twice
+                        // stops matching its own first import when the source left a font unset.
+                        // Compare the stored form for that case, and the folded form for an
+                        // original live definition that was never imported — either match is a
+                        // valid reuse (#10123 full review, edit.rs:2417).
+                        // A self-referential table style must not collapse into a live Normal
+                        // Table with the same normalized fields: that would drop its fill and
+                        // borders (local R11 review round5, edit.rs:2367).
+                        if effective.is_normal_table() != candidate.is_normal_table() { return false; }
+                        let stored = Self::normalize_style_for_reuse(candidate, &candidate.id, &component, None);
+                        stored == wanted
+                            || Self::normalize_style_for_reuse(
+                                &Self::style_with_defaults(candidate, &self.styles),
+                                &candidate.id, &component, None,
+                            ) == wanted
+                    }).map(|candidate| candidate.id.clone());
+                    if let Some(found) = reused {
+                        renamed.insert(id.clone(), found);
+                        continue;
+                    }
+                }
+                // #10123 review: never install a copy-time `Normal` as the destination fallback.
+                // When the destination omits `Normal`, an import under that id becomes its default
+                // and changes the size of every unstyled paragraph; give the copy a fresh id and
+                // remap the pasted references instead.
+                let new_id = if id != "Normal" && self.styles.get(&id).is_none() && !given.contains(&id) {
+                    id.clone()
+                } else {
+                    let fresh = (1..=room)
+                        .map(|n| format!("{id}{n}"))
+                        .find(|cand| self.styles.get(cand).is_none() && styles.get(cand).is_none() && !given.contains(cand));
+                    let Some(fresh) = fresh else { continue };
+                    given.insert(fresh.clone());
+                    fresh
+                };
+                let mut style = effective;
+                style.id = new_id.clone();
+                style.default = false;
+                style.para_change = None;
+                style.chr_change = None;
+                if new_id != id {
+                    renamed.insert(id.clone(), new_id.clone());
+                    // A renamed copy is a distinct, user-created style: keeping `builtin` would
+                    // make the style-deletion command refuse to remove it even when nothing uses
+                    // the alias (#10123 full review, edit.rs:2441).
+                    style.builtin = false;
+                    if !style.is_normal_table() { style.name = format!("{} ({new_id})", style.name); }
+                }
+                pending.push((id, style));
+                continue;
+            }
+            // A copied link to an id the source sheet never defined is normalized to copy-time
+            // Normal on install (see `normalize_link` below). Reuse comparison must apply the same
+            // normalization, or the first import (`Missing` -> Normal) never matches a second
+            // paste whose `adopted_next` still reads `Missing`, minting an alias each time
+            // (#10123 local review, edit.rs:2545).
+            let source_defined: std::collections::BTreeSet<String> = styles.styles.iter().map(|s| s.id.clone()).collect();
+            let normal_target = renamed.get("Normal").map(|s| s.as_str()).unwrap_or("Normal");
+            let adopt_link = |want: Option<&String>, kind: u8| -> Option<String> {
+                let w = want?;
+                if let Some(to) = renamed.get(w) {
+                    return Some(to.clone());
+                }
+                if source_defined.contains(w) {
+                    return Some(w.clone());
+                }
+                match kind {
+                    // #10123 review: an undefined `based_on` ends the inheritance chain.
+                    0 => None,
+                    // #10123 review: an undefined `next` stays a transition to an undefined style,
+                    // kept clear of any id a real destination style could take.
+                    1 => {
+                        let taken = |c: &str| {
+                            self.styles.get(c).is_some()
+                                || renamed.values().any(|v| v == c)
+                                || pending.iter().any(|(pid, pst)| pid == c || pst.id == c)
+                        };
+                        let mut cand = w.clone();
+                        let mut n = 1u32;
+                        while taken(&cand) {
+                            cand = format!("{w}~{n}");
+                            n += 1;
+                        }
+                        Some(cand)
+                    }
+                    // `linked` resolves through the adopted Normal as before.
+                    _ => Some(normal_target.to_string()),
+                }
+            };
+            // The copy-time `based_on` as it will exist in the destination after adoption. A
+            // reused child must point at this id; if a candidate still names the pre-rename
+            // parent it inherits from the live parent and cannot be reused. On a repeated paste
+            // a child already retargeted to the imported parent still reuses cleanly
+            // (#10123 round-9 local review, edit.rs:1984/2045).
+            let adopted_parent = adopt_link(copy_style.based_on.as_ref(), 0);
+            let parent_ok = |candidate: &crate::Style| -> bool {
+                match (&candidate.based_on, &adopted_parent) {
+                    (None, None) => true,
+                    (Some(have), Some(want)) => have == want,
+                    _ => false,
+                }
+            };
+            // The follow-on style has the same reuse hazard as `based_on`: when source and live A
+            // match but source B was imported as B1, reusing live A would leave Enter on live B
+            // (#10123 local R11 review, edit.rs:2140). Dependencies are ordered first so the
+            // rename map is already known here.
+            let adopted_next = adopt_link(copy_style.next.as_ref(), 1);
+            let next_ok = |candidate: &crate::Style| -> bool {
+                match (&candidate.next, &adopted_next) {
+                    (None, None) => true,
+                    (Some(have), Some(want)) => have == want,
+                    _ => false,
+                }
+            };
+            // A linked paragraph/character pair has the same back-link hazard: a reused character
+            // style with `linked = P` would point at the live P after P was imported as P1
+            // (local R11 review round4, edit.rs:2284).
+            let adopted_linked = adopt_link(copy_style.linked.as_ref(), 2);
+            let linked_ok = |candidate: &crate::Style| -> bool {
+                match (&candidate.linked, &adopted_linked) {
+                    (None, None) => true,
+                    (Some(have), Some(want)) => have == want,
+                    _ => false,
+                }
+            };
+            // Compare *effective* definitions: a root style can leave its size unset and inherit
+            // it from the document defaults, which the template may have changed between copy
+            // and paste. Comparing raw styles would call two styles equal while they resolve to
+            // different sizes (#10123 round-7 review, edit.rs:1912).
+            let mut copy_effective = Self::style_with_defaults(copy_style, styles);
+            // Compare numbering through the adopted list ids. `adopt_fragment_full` imports a
+            // copied list under a fresh id; if a reused style kept the old id it would bind
+            // inherited numbering to an unrelated destination list with the same original id
+            // (#10123 round-9 local review, edit.rs:2015). Remapping before comparison makes a
+            // style with a remapped list fail equivalence, so it is imported instead.
+            if let Some(n) = &mut copy_effective.para.numbering {
+                if let Some(to) = num_map.get(&n.num) { n.num = *to; }
+            }
+            // Reuse when this document already holds an identical definition under the same id,
+            // defaults included — but not when an ancestor was renamed: the reused style would
+            // inherit from the live parent (#10123 round-9 local review, edit.rs:1984).
+            if self.styles.get(&id).is_some_and(|cur| {
+                if !parent_ok(cur) || !next_ok(cur) || !linked_ok(cur) { return false; }
+                let mut mine = Self::style_with_defaults(cur, &self.styles);
+                let mut theirs = copy_effective.clone();
+                // `parent_ok` already verified this candidate inherits from the adopted parent.
+                // Compare `based_on` at that adopted id too, so the second paste of a renamed
+                // Parent/Child reuses Child1 instead of minting Child2 (#10123 round-9 local
+                // review, edit.rs:2118).
+                theirs.based_on = cur.based_on.clone();
+                // `next_ok` already matched the candidate's follow-on to the adopted one; align
+                // it so a second paste reuses this import rather than minting another
+                // (#10123 local R11 review, edit.rs:2140).
+                theirs.next = cur.next.clone();
+                theirs.linked = cur.linked.clone();
+                // `default` is destination-owned: an imported copy clears it, so exclude it from
+                // equivalence or a repeated paste would never recognise its own import
+                // (#10123 round-8 review, edit.rs:2019).
+                mine.default = false; theirs.default = false;
+                // `builtin` is cleared on a renamed import; comparing a source built-in against
+                // its own earlier alias must not force another copy (#10123 full review, 2441).
+                mine.builtin = false; theirs.builtin = false;
+                // Imports strip the source's revision indices on install; exclude them from a
+                // snapshot so a repeat paste compares formatting-only and reuses the one import
+                // (the destination style's own revision history is untouched) (#10123 full
+                // review, Eck9J).
+                mine.para_change = None; mine.chr_change = None;
+                theirs.para_change = None; theirs.chr_change = None;
+                mine == theirs
+            }) {
+                continue;
+            }
+            // Reuse an equivalent definition already imported under another id, so pasting the
+            // same history item twice does not keep adding Accent1, Accent2, ... (#10123 round-7
+            // review, edit.rs:544). Compare effective definitions ignoring id/name: those are what
+            // differ after import.
+            let equivalent = self.styles.styles.iter().find(|cur| {
+                if !parent_ok(cur) || !next_ok(cur) || !linked_ok(cur) { return false; }
+                // A Normal Table gives a table no properties at all (resolution ignores its own
+                // parts). Collapsing an ordinary table style into it would silently drop the
+                // copied fill/borders, so the name-based classification must match before reuse
+                // (#10123 round-8 review, edit.rs:1997).
+                if copy_effective.is_normal_table() != cur.is_normal_table() { return false; }
+                let mut a = copy_effective.clone();
+                // Compare the candidate as stored. A previously imported style already carries
+                // the effective (folded) definition; folding it again would mix in the live
+                // defaults and break reuse. A raw destination style has no folded defaults, but
+                // then its missing values cannot equal the copy's effective ones anyway.
+                let mut b = (*cur).clone();
+                // `parent_ok` already matched this candidate's parent to the adopted parent;
+                // align the copy's `based_on` to it so a renamed parent does not force a new
+                // child on the second paste (#10123 round-9 local review, edit.rs:2118).
+                a.based_on = b.based_on.clone();
+                a.next = b.next.clone();
+                a.linked = b.linked.clone();
+                a.id.clear(); a.name.clear(); b.id.clear(); b.name.clear();
+                // `default` is owned by the destination: an imported copy must never stay the
+                // default of its kind, and clearing it here lets a repeated paste reuse that
+                // import instead of adding another (#10123 round-8 review, edit.rs:2019).
+                a.default = false; b.default = false;
+                a.builtin = false; b.builtin = false;
+                a.para_change = None; a.chr_change = None;
+                b.para_change = None; b.chr_change = None;
+                a == b
+            }).map(|cur| cur.id.clone());
+            if let Some(found) = equivalent {
+                if found != id { renamed.insert(id, found); }
+                continue;
+            }
+            // Free id: import under the original id. Collision (or a differing definition under
+            // the same id): import under a fresh id and remap the fragment's references.
+            // #10123 review: `Normal` is never taken as a fresh fallback id (see above).
+            let new_id = if id != "Normal" && self.styles.get(&id).is_none() && !given.contains(&id) {
+                id.clone()
+            } else {
+                let fresh = (1..=room)
+                    .map(|n| format!("{id}{n}"))
+                    .find(|cand| self.styles.get(cand).is_none() && styles.get(cand).is_none() && !given.contains(cand));
+                let Some(fresh) = fresh else { continue };
+                given.insert(fresh.clone());
+                fresh
+            };
+            // Import the effective definition so a root style carries the copy-time defaults and
+            // resolves to the same size/f spacing even after a template changed the live defaults
+            // (#10123 round-7 review, edit.rs:1912).
+            let mut style = copy_effective.clone();
+            style.id = new_id.clone();
+            // `copy_effective` already carries the adopted list id: it was remapped once before
+            // the equivalence checks. Remapping again here could chain 7 -> 2 -> 3 when the
+            // destination happens to allocate overlapping ids (#10123 round-9 local review).
+            // An imported style must not become a second default of its kind: the destination
+            // owns that marker. `adopt_with` does the same (#10123 round-8 review, edit.rs:2019).
+            style.default = false;
+            if new_id != id {
+                // A renamed copy is deletable: the built-in marker belongs to the original style
+                // only, and a named alias is user data (#10123 full review, edit.rs:2441).
+                style.builtin = false;
+                if !style.is_normal_table() {
+                    // Keep the "Normal Table" classification: `is_normal_table` is name-based,
+                    // so renaming it would make resolution start applying a saved fill
+                    // (#10123 round-7 review, edit.rs:1929).
+                    style.name = format!("{} ({new_id})", style.name);
+                }
+            }
+            // A style adopted from a clipboard item has no revision records here. Keep the copied
+            // formatting (in `para`/`chr`) but drop the source's revision indices so review cannot
+            // attribute them to an unrelated local revision (#10123 round-7 review, edit.rs:1926).
+            style.para_change = None;
+            style.chr_change = None;
+            if new_id != id { renamed.insert(id.clone(), new_id); }
+            pending.push((id, style));
+            }
+        }
+        let normal_target = renamed.get("Normal").map(|s| s.as_str());
+        let defined: std::collections::BTreeSet<String> = styles.styles.iter().map(|s| s.id.clone()).collect();
+        // Destination ids after this adoption: used below to keep an unresolved `next` free of
+        // any real destination style.
+        let dest_ids: std::collections::BTreeSet<String> =
+            self.styles.styles.iter().map(|s| s.id.clone()).chain(pending.iter().map(|(_, st)| st.id.clone())).collect();
+        // Now the rename map is complete: rewrite each imported style's own links with it. A link
+        // to an id the copy-time sheet never defined:
+        //  - `based_on` ends the inheritance chain (no adopted Normal parent, #10123 review);
+        //  - `next` stays a transition to an undefined style, so Enter still clears direct
+        //    numbering and does not see a self-link, while never binding to an unrelated
+        //    destination style that happens to carry the source name (#10123 review);
+        //  - `linked` resolves through the adopted Normal as before.
+        let normalize_based_on = |link: &mut Option<String>| {
+            let Some(current) = link.as_deref().map(str::to_string) else { return };
+            if let Some(to) = renamed.get(&current) {
+                *link = Some(to.clone());
+            } else if !defined.contains(&current) {
+                *link = None;
+            }
+        };
+        let normalize_next = |link: &mut Option<String>| {
+            let Some(current) = link.as_deref().map(str::to_string) else { return };
+            if let Some(to) = renamed.get(&current) {
+                *link = Some(to.clone());
+            } else if !defined.contains(&current) {
+                let mut cand = current.clone();
+                let mut n = 1u32;
+                while dest_ids.contains(&cand) {
+                    cand = format!("{current}~{n}");
+                    n += 1;
+                }
+                *link = Some(cand);
+            }
+        };
+        let normalize_link = |link: &mut Option<String>| {
+            let Some(current) = link.as_deref() else { return };
+            if let Some(to) = renamed.get(current) {
+                *link = Some(to.clone());
+            } else if !defined.contains(current) {
+                *link = Some(normal_target.unwrap_or("Normal").to_string());
+            }
+        };
+        for (_, mut style) in pending {
+            normalize_based_on(&mut style.based_on);
+            normalize_next(&mut style.next);
+            normalize_link(&mut style.linked);
+            Arc::make_mut(&mut self.styles).upsert(style);
+        }
+        let mut out = frag.clone();
+        Self::restyle_fragment(&mut out, &renamed, normal_target, &defined);
+        Self::renumber_fragment(&mut out, num_map);
+        (out, renamed)
+    }
+
+    /// Collect every numbering id a fragment or its copy-time stylesheet can reference: direct
+    /// paragraph numbering, numbering inherited from a paragraph style (including its `based_on`
+    /// ancestors) and numbering changes. These are the lists a history paste must bring across
+    /// so a nonzero id does not dangle or bind to an unrelated destination list (#10123 round-8
+    /// review, edit.rs:2018).
+    fn fragment_numbering_ids(
+        frag: &Fragment,
+        styles: &crate::styles::StyleSheet,
+        include_outer_para_numbering: bool,
+        style_ids: &std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<u32> {
+        fn blocks_num(blocks: &[Block], out: &mut std::collections::BTreeSet<u32>, include_para: bool) {
+            for b in blocks {
+                match b {
+                    Block::Para(p) => {
+                        if include_para {
+                            if let Some(n) = &p.props.numbering { if n.num != 0 { out.insert(n.num); } }
+                            // A saved paragraph-format change names the old list too; rejecting the
+                            // change must restore a resolvable copy-time list, not a destination
+                            // list with the same id (#10123 round-9 local review, edit.rs:2111).
+                            if let Some(c) = &p.props.fmt_change {
+                                if let Some(n) = &c.old.numbering { if n.num != 0 { out.insert(n.num); } }
+                            }
+                        }
+                    },
+                    Block::Table(t) => for row in &t.rows {
+                        for cell in &row.cells {
+                            for cb in &cell.blocks { blocks_num(std::slice::from_ref(&**cb), out, true); }
+                        }
+                    },
+                }
+            }
+        }
+        let mut out = std::collections::BTreeSet::new();
+        blocks_num(&frag.blocks, &mut out, include_outer_para_numbering);
+        // Text-box stories and tables are retained even by an inline word paste, so their lists
+        // still travel with the fragment (#10123 R11 review, edit.rs:2276).
+        for part in frag.parts.values() {
+            for b in &part.blocks { blocks_num(std::slice::from_ref(&**b), &mut out, true); }
+        }
+        // Only the expanded style dependency set matters. Walking the entire copied sheet would
+        // import lists belonging to unrelated styles, growing the destination table on every
+        // history paste (#10123 round-9 local review, edit.rs:2126). The caller computes the
+        // closure and re-runs discovery when newly discovered `next`/level-only styles add lists
+        // (#10123 local R11 review, edit.rs:2452).
+        for id in style_ids {
+            // Use the same adoption closure as `adopt_fragment_with_styles_inner`, not the
+            // 32-level rendering chain: a root imported at depth >32 can carry a copy-time list
+            // that collection would otherwise miss and bind to an unrelated destination list
+            // (#10123 round-9 local review, edit.rs:2220).
+            for aid in Self::adoption_chain(styles, id) {
+                let Some(a) = styles.get(&aid) else { continue };
+                if let Some(n) = &a.para.numbering { if n.num != 0 { out.insert(n.num); } }
+                // A root style inherits `default_para.numbering` when it defines none of its own
+                // (style_with_defaults folds it in). Import that effective reference too, or the
+                // imported root style would bind to an unrelated destination list with that id
+                // (#10123 round-9 local review, edit.rs:2173).
+                // Match `style_with_defaults`, which folds `default_para.numbering` into every
+                // non-character root style (paragraph AND table). Restricting collection to
+                // paragraph roots would leave an unstyled table cell bound to an unrelated
+                // destination list with the same id (#10123 round-9 local review, edit.rs:2197).
+                if a.based_on.is_none() && a.kind != crate::styles::StyleKind::Character
+                    && a.para.numbering.is_none() {
+                    if let Some(n) = &styles.default_para.numbering {
+                        if n.num != 0 { out.insert(n.num); }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Rewrite every numbering id in a fragment through `num_map` (#10123 round-8 review).
+    fn renumber_fragment(frag: &mut Fragment, num_map: &std::collections::BTreeMap<u32, u32>) {
+        fn walk(items: &mut [Block], m: &std::collections::BTreeMap<u32, u32>) {
+            for b in items.iter_mut() {
+                match b {
+                    Block::Para(p) => {
+                        if let Some(n) = &mut p.props.numbering { if let Some(to) = m.get(&n.num) { n.num = *to; } }
+                        if let Some(c) = &mut p.props.fmt_change {
+                            if let Some(n) = &mut c.old.numbering { if let Some(to) = m.get(&n.num) { n.num = *to; } }
+                        }
+                        p.touch();
+                    },
+                    Block::Table(t) => for row in &mut t.rows {
+                        for cell in &mut row.cells {
+                            for cb in &mut cell.blocks { walk(std::slice::from_mut(Arc::make_mut(cb)), m); }
+                        }
+                    },
+                }
+            }
+        }
+        walk(&mut frag.blocks, num_map);
+        for part in frag.parts.values_mut() {
+            for b in &mut part.blocks { walk(std::slice::from_mut(Arc::make_mut(b)), num_map); }
+        }
+    }
+
+    /// Adopt a fragment against its copy-time stylesheet *and* numbering table. Styles are
+    /// imported as in [`Self::adopt_fragment_with_styles`]; additionally, every list definition
+    /// the fragment (or an inherited style) references is imported and remapped, and the
+    /// fragment's numbering references are rewritten. Returns the remap so the caller can also
+    /// rewrite imported styles' numbering when needed (#10123 round-8 review, edit.rs:2018).
+    pub fn adopt_fragment_full(
+        &mut self,
+        frag: &Fragment,
+        styles: &std::sync::Arc<crate::styles::StyleSheet>,
+        numbering: &std::sync::Arc<crate::numbering::Numbering>,
+    ) -> (Fragment, std::collections::BTreeMap<u32, u32>) {
+        self.adopt_fragment_full_with_numbering(frag, styles, numbering, true)
+    }
+
+    /// As [`Self::adopt_fragment_full`], with an option to drop the outer paragraph's list when
+    /// the paste will take only its runs (an inline word paste restores the destination's
+    /// paragraph props). Retained tables and text boxes keep their lists either way
+    /// (#10123 R11 review, edit.rs:2276).
+    pub fn adopt_fragment_full_with_numbering(
+        &mut self,
+        frag: &Fragment,
+        styles: &std::sync::Arc<crate::styles::StyleSheet>,
+        numbering: &std::sync::Arc<crate::numbering::Numbering>,
+        include_outer_para_numbering: bool,
+    ) -> (Fragment, std::collections::BTreeMap<u32, u32>) {
+        // Use the same synthetic-Normal sheet for numbering discovery and style adoption: both
+        // must see the copy-time Normal when the snapshot omitted its definition.
+        let styles = Self::copy_time_sheet(styles);
+        // Styles and lists form a dependency cycle: `next` links reveal styles that use lists,
+        // and list levels reveal styles no paragraph names. Reach a fixed point before allocating
+        // any ids so every adopted style sees a mapping for the list it uses (#10123 local R11
+        // review, edit.rs:2452).
+        let bases = Self::numbering_style_bases(frag, &styles, include_outer_para_numbering);
+        let mut expanded = Self::style_dependency_closure(&styles, bases);
+        let mut needed = Self::fragment_numbering_ids(frag, &styles, include_outer_para_numbering, &expanded);
+        // Both sets only grow over the finite source references, so this terminates at the fixed
+        // point without an arbitrary pass cap (local R11 review round2, edit.rs:2540). Process each
+        // newly discovered seed once: re-running the full closure over all reached styles each pass
+        // is quadratic (a 1,000-style chain did ~335M lookups in numbering discovery alone), while
+        // the visited sets still stop a cycle (#10123 full review, edit.rs:2764).
+        let mut seen_seeds: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        loop {
+            let seeds: std::collections::BTreeSet<String> = Self::numbering_style_seeds(numbering, &needed)
+                .into_iter().filter(|s| seen_seeds.insert(s.clone())).collect();
+            let mut changed = false;
+            if !seeds.is_empty() {
+                let discovered = Self::style_dependency_closure(&styles, seeds);
+                for id in discovered {
+                    changed |= expanded.insert(id);
+                }
+            }
+            let next_needed = Self::fragment_numbering_ids(frag, &styles, include_outer_para_numbering, &expanded);
+            for id in next_needed {
+                changed |= needed.insert(id);
+            }
+            if !changed { break; }
+        }
+        // Use seeds for the final `needed` set (the loop may have advanced it on its last pass).
+        let style_seeds = Self::numbering_style_seeds(numbering, &needed);
+        let mut num_map: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+        let mut new_abstracts: Vec<crate::numbering::AbstractNum> = Vec::new();
+        let mut new_nums: Vec<crate::numbering::Num> = Vec::new();
+        if !needed.is_empty() {
+            // Select only the needed nums and the abstracts they reference. A snapshot can hold
+            // thousands of unrelated lists; cloning/allocating all of them (then retaining a few)
+            // made a one-list paste O(n²). Read the largest reserved id from the ordered set's
+            // back instead of scanning it each time; `free_id` still guards u32::MAX overflow
+            // (#10123 full review, Eb9gD).
+            // `NumberingIndex` uses the first record for each id. Native JSON can keep duplicates;
+            // the source displays the first definition, so discovery and allocation must both pick
+            // it — the last one winning here would change the pasted list's format (#10123 full
+            // review, edit.rs:2782).
+            let mut first_num: std::collections::BTreeMap<u32, &crate::numbering::Num> = std::collections::BTreeMap::new();
+            for n in &numbering.nums { first_num.entry(n.id).or_insert(n); }
+            let mut first_abs: std::collections::BTreeMap<u32, &crate::numbering::AbstractNum> = std::collections::BTreeMap::new();
+            for a in &numbering.abstracts { first_abs.entry(a.id).or_insert(a); }
+            let wanted_nums: Vec<&crate::numbering::Num> = needed.iter()
+                .filter_map(|id| first_num.get(id).copied()).collect();
+            // A discovered list id can have no num record at all (a saved numbering change that
+            // outlived its list). Leaving it unmapped lets the pasted paragraph bind to an
+            // unrelated destination list of the same id; map it to no-list like a missing abstract
+            // (#10123 full review, edit.rs:2813).
+            for id in needed.iter().filter(|id| !first_num.contains_key(*id)) {
+                num_map.insert(*id, 0);
+            }
+            let wanted_abs: std::collections::BTreeSet<u32> = wanted_nums.iter().map(|n| n.abstract_id).collect();
+            let mut used_abs: std::collections::BTreeSet<u32> = self.numbering.abstracts.iter().map(|a| a.id).collect();
+            let mut abs_map: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+            for a in wanted_abs.iter().filter_map(|id| first_abs.get(id).copied()) {
+                let largest_abs = used_abs.iter().next_back().copied();
+                let Some(id) = crate::free_id(largest_abs, used_abs.iter().copied(), 0) else { break };
+                used_abs.insert(id);
+                abs_map.insert(a.id, id);
+                new_abstracts.push(crate::numbering::AbstractNum { id, ..a.clone() });
+            }
+            let mut used_num: std::collections::BTreeSet<u32> = self.numbering.nums.iter().map(|n| n.id).collect();
+            for n in wanted_nums {
+                // A copied num can name a source abstract that was not copied (the source showed
+                // no label for it). Keeping the raw id can bind the pasted paragraph to an
+                // unrelated destination list with that id. Map it to num 0 — the explicit no-list
+                // reference — instead (#10123 R11 review, edit.rs:2394).
+                let Some(abstract_id) = abs_map.get(&n.abstract_id).copied() else {
+                    num_map.insert(n.id, 0);
+                    continue;
+                };
+                let largest_num = used_num.iter().next_back().copied();
+                let Some(id) = crate::free_id(largest_num, used_num.iter().copied(), 1) else {
+                    num_map.insert(n.id, 0);
+                    break;
+                };
+                used_num.insert(id);
+                num_map.insert(n.id, id);
+                new_nums.push(crate::numbering::Num { id, abstract_id, ..n.clone() });
+            }
+        }
+        let (out, renamed) = self.adopt_fragment_with_styles_inner(frag, &styles, &num_map, &style_seeds);
+        // Imported list levels link to styles by copy-time id: `level.style` names the paragraph
+        // style and `level.chr.style` the character style used to draw the label (layout resolves
+        // it independently of the paragraph link). Style adoption may import either under a fresh
+        // id, so both must be retargeted or the label binds to an unrelated live style — even when
+        // only the label uses it and no copied run does (#10123 full review, Eb9gJ; full review,
+        // edit.rs:2290). A style that was reused keeps its id and is absent from `renamed`.
+        // Drop document-local revision indices from the imported level formatting too: the paste
+        // carries no revision record, so a matching local index would make Accept All blame an
+        // unrelated change and leave its record behind (#10123 full review, edit.rs:2791).
+        let clean_level = |l: &mut crate::numbering::Level| {
+            for link in [&mut l.style, &mut l.chr.style] {
+                if let Some(to) = link.as_ref().and_then(|s| renamed.get(s)) {
+                    *link = Some(to.clone());
+                }
+            }
+            l.chr.fmt_change = None;
+        };
+        for a in &mut new_abstracts {
+            for l in &mut a.levels { clean_level(l); }
+        }
+        for n in &mut new_nums {
+            for (_, l) in &mut n.level_overrides { clean_level(l); }
+        }
+        if !new_abstracts.is_empty() { Arc::make_mut(&mut self.numbering).abstracts.extend(new_abstracts); }
+        if !new_nums.is_empty() { Arc::make_mut(&mut self.numbering).nums.extend(new_nums); }
+        (out, num_map)
     }
 
     fn adopt_fragment_with<F>(&mut self, frag: &Fragment, add_part: &mut F) -> Vec<Block>

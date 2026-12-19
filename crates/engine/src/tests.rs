@@ -3054,6 +3054,103 @@ fn clipboard_pane_collects_copies_and_pastes_one_undoably() {
     assert!(s.run("edit.pasteClipboardItem", &json!({"index": 0})).is_err());
 }
 
+#[test]
+fn clipboard_history_items_carry_their_copy_time_styles() {
+    // A history item must resolve its style IDs against the sheet it was copied from, not a
+    // later copy's or the current document's (#10123 round-4 review). Verify the item keeps the
+    // copy-time snapshot after another copy replaces `clipboard_styles`.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha\nBeta"));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}}));
+    run(&mut s, "edit.copy", json!({}));
+    assert_eq!(s.clip_history.len(), 1);
+    // Give the sheet a marker style id so the two snapshots can be told apart by identity.
+    {
+        let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+        styles.upsert(wordcraft_doc::Style {
+            id: "FirstCopy".into(), name: "FirstCopy".into(),
+            kind: wordcraft_doc::styles::StyleKind::Character, ..Default::default()
+        });
+    }
+    run(&mut s, "select.range", json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 4}}));
+    run(&mut s, "edit.copy", json!({}));
+    assert_eq!(s.clip_history.len(), 2);
+    // The newest item and the live clipboard see the new sheet; the older item keeps its own.
+    let newest_styles = s.clip_history.items()[0].styles.clone();
+    let older_styles = s.clip_history.items()[1].styles.clone();
+    assert!(newest_styles.get("FirstCopy").is_some(), "newest item carries the updated sheet");
+    assert!(older_styles.get("FirstCopy").is_none(), "older item keeps the sheet it was copied with");
+    assert!(!std::sync::Arc::ptr_eq(&newest_styles, &older_styles), "items hold independent snapshots");
+}
+
+#[test]
+fn pasting_an_old_history_item_keeps_its_copy_time_style_definition() {
+    // Copy text using style Accent=red, edit Accent to blue, then paste the old history item. The
+    // inserted run must use red: the fragment is re-adopted against the sheet it was copied with
+    // (#10123 round-5 review, edit.rs:537 history insertion), not the current blue definition.
+    use wordcraft_doc::props::{Rgb, TextColor};
+    let red = TextColor::Rgb(Rgb::parse("FF0000").unwrap());
+    let blue = TextColor::Rgb(Rgb::parse("0000FF").unwrap());
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Alpha"}));
+    {
+        let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+        styles.upsert(wordcraft_doc::Style {
+            id: "Accent".into(), name: "Accent".into(),
+            kind: wordcraft_doc::styles::StyleKind::Character,
+            chr: wordcraft_doc::CharProps { color: Some(red.clone()), ..Default::default() },
+            ..Default::default()
+        });
+    }
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}}));
+    run(&mut s, "format.charStyle", json!({"style": "Accent"}));
+    run(&mut s, "edit.copy", json!({}));
+    assert_eq!(s.clip_history.len(), 1);
+    // Edit the style definition to blue in the live document.
+    {
+        let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+        styles.upsert(wordcraft_doc::Style {
+            id: "Accent".into(), name: "Accent".into(),
+            kind: wordcraft_doc::styles::StyleKind::Character,
+            chr: wordcraft_doc::CharProps { color: Some(blue.clone()), ..Default::default() },
+            ..Default::default()
+        });
+    }
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.pasteClipboardItem", json!({"index": 0}));
+    // The paste appends into the same paragraph ("AlphaAlpha"); its second half is the copied run.
+    assert_eq!(text(&s), "AlphaAlpha");
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let resolved = s.doc.styles.resolve_char(p.props.style.as_deref(), p.props_of_char(6));
+    assert_eq!(resolved.color, red, "old history item keeps its copy-time red: {resolved:?}");
+    assert_ne!(resolved.color, blue, "not the edited blue definition");
+}
+
+#[test]
+fn re_copy_with_a_changed_style_refreshes_the_duplicate_history_item() {
+    // Copying identical text after editing a style definition must refresh the retained item's
+    // snapshot even though fragment+text are equal; suppressing it keeps a stale sheet (#10123
+    // round-5 review, edit.rs:489). Still only one item, and identical copies stay suppressed.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha"));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}}));
+    run(&mut s, "edit.copy", json!({}));
+    assert_eq!(s.clip_history.len(), 1);
+    assert!(s.clip_history.items()[0].styles.get("Marker").is_none());
+    // Change the stylesheet, then copy the exact same text again.
+    {
+        let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+        styles.upsert(wordcraft_doc::Style {
+            id: "Marker".into(), name: "Marker".into(),
+            kind: wordcraft_doc::styles::StyleKind::Character, ..Default::default()
+        });
+    }
+    run(&mut s, "edit.copy", json!({}));
+    assert_eq!(s.clip_history.len(), 1, "a re-copy stays a single history item");
+    assert!(s.clip_history.items()[0].styles.get("Marker").is_some(), "the retained item refreshes its sheet");
+    // A third identical copy with no style change is suppressed and keeps the same sheet.
+    run(&mut s, "edit.copy", json!({}));
+    assert_eq!(s.clip_history.len(), 1);
+}
+
 fn spiked(s: &Session) -> Option<String> {
     s.building_blocks.get("Spike").map(|f| f.plain_text())
 }
@@ -12170,6 +12267,31 @@ More"}),
     assert_eq!((p.props.shading, p.props_of_char(0).shading), (orange, None));
 }
 
+/// #10123 X4Y: text-only shading from a character-style column must not touch the paragraph
+/// mark. When Emphasis covers every character of a paragraph, Select All Instances selects
+/// `[0,len]` with no mark; No Color must clear the selected text's shading but keep a mark
+/// shading the user never selected.
+#[test]
+fn style_column_no_color_keeps_unselected_paragraph_mark_shading() {
+    let orange = wordcraft_doc::Rgb::parse("FFA500");
+    let blue = wordcraft_doc::Rgb::parse("0000FF");
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Emphasis text"}));
+    {
+        let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.runs[0].props.style = Some("Emphasis".into());
+        p.runs[0].props.shading = orange;
+        p.mark.shading = blue;
+    }
+    s.touch();
+    let picked = s.run("styles.selectAll", &json!({"style": "Emphasis"})).unwrap();
+    assert_eq!(picked["count"], json!(1), "the whole-paragraph Emphasis instance is selected: {picked}");
+    run(&mut s, "para.shading", json!({"color": null}));
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(p.props_of_char(0).shading, None, "No Color clears the selected text's shading");
+    assert_eq!(p.mark.shading, blue, "the unselected paragraph mark keeps its own shading");
+}
+
 /// The shading of the cell holding `pos`.
 fn cell_shading(s: &Session, pos: &Pos) -> Option<wordcraft_doc::Rgb> {
     let (tp, r, c) = pos.path.cell().expect("in a cell");
@@ -14933,6 +15055,31 @@ fn spacing_commands_handle_automatic_spacing() {
     run(&mut s, "para.addSpaceBefore", json!({}));
     assert_eq!((rp(&s).space_before, rp(&s).before_auto), (0.0, false), "Ctrl+0 removes the automatic space");
     assert!(s.run("para.spacing", &json!({"beforeAuto": "yes"})).is_ok(), "junk is ignored, never a panic");
+}
+
+#[test]
+fn numeric_spacing_clears_auto_on_every_style_column_target_across_stories() {
+    // A style column can span a body paragraph with manual spacing and a header paragraph with
+    // automatic spacing. A numeric before value must clear the auto flag on BOTH: reading only the
+    // primary paragraph's flag leaves the header's auto on and the resolver ignores the new value
+    // (#10123 round-5 review, para.rs:107 auto spacing).
+    let mut s = s();
+    s.run("insert.editHeader", &json!({})).unwrap();
+    let header = match s.sel.focus.story { StoryRef::Part(id) => id, _ => panic!("header is a part") };
+    for story in [StoryRef::Body, StoryRef::Part(header)] {
+        let p = s.doc.para_mut(story, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.style = Some("Heading1".into());
+        p.props.space_before_auto = Some(matches!(story, StoryRef::Part(_)));
+    }
+    s.touch();
+    let picked = s.run("styles.selectAll", &json!({"style": "Heading1"})).unwrap();
+    assert_eq!(picked["count"], json!(2), "both body and header instances selected: {picked}");
+    s.run("para.spacing", &json!({"before": 24})).unwrap();
+    for story in [StoryRef::Body, StoryRef::Part(header)] {
+        let p = s.doc.para(story, &wordcraft_doc::Path::top(0)).unwrap();
+        assert_eq!(p.props.space_before, Some(24.0), "numeric value written in {story:?}");
+        assert_eq!(p.props.space_before_auto, Some(false), "auto flag cleared in {story:?}");
+    }
 }
 
 /// Spacing in lines (`w:beforeLines`, from WPS Office and East Asian Word files) wins over the
@@ -18519,4 +18666,163 @@ fn a_copied_picture_pastes_into_another_session_from_the_copy_html() {
         _ => false,
     });
     assert!(found, "a paragraph shows the pasted picture");
+}
+
+#[test]
+fn history_paste_preserves_numbering_and_does_not_multiply_styles() {
+    // R5's re-adoption went through `Document::new()`, whose empty numbering table remapped every
+    // nonzero paragraph numbering id to 0 (remove numbering) and imported the entire stylesheet on
+    // every paste. History paste must keep the list and import only referenced styles
+    // (#10123 round-6 review, edit.rs:1815). Paste multiple numbered paragraphs into an *unnumbered*
+    // destination so the assertion reads the inserted paragraphs, not a preserved destination
+    // paragraph's properties (#10123 round-7 review, tests.rs:18128).
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha\nBeta"));
+    // A source-only style neither copied paragraph uses must stay behind (#10123 R11 review,
+    // tests.rs:18143). It is deliberately distinctive so an accidental import is obvious.
+    {
+        let styles = Arc::make_mut(&mut s.doc.styles);
+        styles.upsert(wordcraft_doc::styles::Style {
+            id: "SourceOnly".into(), name: "Source Only".into(),
+            kind: wordcraft_doc::styles::StyleKind::Paragraph,
+            chr: wordcraft_doc::CharProps { size: Some(77.0), ..Default::default() },
+            ..Default::default()
+        });
+    }
+    // Number both source paragraphs. Assert each one explicitly: `filter_map` would hide a
+    // paragraph that setup left unnumbered.
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 1, "off": 4}}));
+    run(&mut s, "para.numbering", json!({}));
+    let nums: Vec<u32> = s.doc.para_paths(StoryRef::Body).into_iter().map(|path| {
+        s.doc.para(StoryRef::Body, &path)
+            .and_then(|p| p.props.numbering.map(|n| n.num))
+            .expect("setup: every source paragraph is numbered")
+    }).collect();
+    assert_eq!(nums.len(), 2, "setup: both source paragraphs were copied, got {nums:?}");
+    assert!(nums.iter().all(|&n| n != 0), "setup: both paragraphs numbered, got {nums:?}");
+    run(&mut s, "edit.copy", json!({}));
+    let styles_before = s.doc.styles.styles.len();
+    // Replace the document with a plain, unnumbered paragraph: the clipboard history item survives
+    // on the session, so the paste now lands in an unnumbered destination.
+    s.doc = wordcraft_doc::Document::from_text("target");
+    s.clipboard_styles = None;
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.pasteClipboardItem", json!({"index": 0}));
+    // The *inserted* Alpha and Beta paragraphs must carry numbering references that actually
+    // resolve to a list definition and level — a nonzero id alone is a dangling reference with
+    // no label (#10123 round-8 review, tests.rs:18134).
+    let kept = ["Alpha", "Beta"].iter().all(|text| {
+        s.doc.para_paths(StoryRef::Body).into_iter().any(|path| {
+            s.doc.para(StoryRef::Body, &path).is_some_and(|p| {
+                p.props.numbering.is_some_and(|n| n.num != 0 && s.doc.numbering.shows_label(n.num, n.level))
+                    && p.text.contains(text)
+            })
+        })
+    });
+    assert!(kept, "history paste keeps numbering that resolves on inserted paragraphs");
+    assert!(s.doc.styles.get("SourceOnly").is_none(),
+        "a source-only style is not imported with the history item");
+    assert!(s.doc.styles.styles.len() <= styles_before + 6,
+        "only referenced styles imported: {styles_before} -> {}", s.doc.styles.styles.len());
+}
+
+#[test]
+fn inline_history_paste_does_not_add_an_unused_list() {
+    // Copy one word out of a numbered paragraph and paste it from the Clipboard pane into a
+    // plain paragraph. The insertion keeps the destination paragraph props, so importing the
+    // source list would leave a definition nothing uses (#10123 R11 review, edit.rs:2276).
+    let mut s = Session::new(wordcraft_doc::Document::from_text("one two\nthree"));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 7}}));
+    run(&mut s, "para.numbering", json!({}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 4}, "focus": {"block": 0, "off": 7}}));
+    run(&mut s, "edit.copy", json!({}));
+    s.doc = wordcraft_doc::Document::from_text("target");
+    s.clipboard_styles = None;
+    run(&mut s, "caret.docEnd", json!({}));
+    let nums_before = s.doc.numbering.nums.len();
+    run(&mut s, "edit.pasteClipboardItem", json!({"index": 0}));
+    assert_eq!(s.doc.numbering.nums.len(), nums_before, "an inline word paste adds no list");
+    let inserted = s.doc.para_paths(StoryRef::Body).into_iter().any(|path| {
+        s.doc.para(StoryRef::Body, &path).is_some_and(|p| {
+            p.text.contains("two") && p.props.numbering.is_none()
+        })
+    });
+    assert!(inserted, "the pasted word sits in the destination paragraph without numbering");
+}
+
+#[test]
+fn select_range_clears_a_widened_table_endpoints_snapshot() {
+    // A widening captured by a cell drag must not survive an explicit `select.range` with the
+    // displayed endpoints: the next Shift-extension would restart from the old gesture
+    // (#10123 round-6 review, caret.rs:554).
+    use crate::doc_state::Widened;
+    use crate::Selection;
+    let mut s = Session::new(wordcraft_doc::Document::from_text("first\nsecond"));
+    let sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 5) };
+    let ends = Selection { anchor: Pos::body(0, 1), focus: Pos::body(0, 4) };
+    s.sel = sel.clone();
+    s.widened = Some(Widened { sel: sel.clone(), ends: ends.clone() });
+    assert_eq!(s.sel_ends(), &ends, "setup: extension starts from the widened endpoints");
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}}));
+    assert!(s.widened.is_none(), "an explicit range clears the widened snapshot");
+    assert_eq!(s.sel_ends(), &s.sel, "extension now starts from the explicit range");
+}
+
+/// Shading a table writes whole cells using the selection's cell rectangle, not the paragraph
+/// stream. Preflight must target the cells the writer actually shades: an editable column next to
+/// a locked cell must still shade, while a locked endpoint cell must be refused
+/// (#10123 round-8 review, para.rs:223).
+#[test]
+fn shading_preflights_the_cell_rectangle_not_the_paragraph_stream() {
+    use wordcraft_doc::{Block, ContentControl, ControlKind, ControlLock, Table};
+
+    let build = |locked_row: usize, locked_col: usize| {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("body"));
+        let mut t = Table::new(2, 2, 200.0);
+        for r in 0..2 { for c in 0..2 {
+            if let Some(cell) = t.rows[r].cells.get_mut(c) {
+                cell.blocks.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("x", Default::default())));
+                // Give every cell a visible original fill so the positive case can prove only
+                // the selected column changed (#10123 R11 review, tests.rs:18197).
+                cell.props.shading = Some(wordcraft_doc::Rgb(0x00, 0x00, 0xFF));
+            }
+        }}
+        let mut ctl = ContentControl::new(ControlKind::RichText);
+        ctl.lock = ControlLock::SdtContentLocked;
+        t.rows[locked_row].cells[locked_col].controls.open.push(ctl);
+        t.rows[locked_row].cells[locked_col].controls.close = 1;
+        if let Some(b) = s.doc.body.first_mut() { *b = Arc::new(Block::Table(t)); }
+        s.touch();
+        s
+    };
+
+    let cell = |r: u32, c: u32, off: usize| json!({"story": "body", "path": [0, r, c, 0], "off": off});
+    // Case 1: lock top-right, select from top-left off 1 to bottom-left off 1. The paragraph
+    // walk includes the top-right cell but the writer shades only the left column: must succeed.
+    let mut s = build(0, 1);
+    run(&mut s, "select.range", json!({
+        "anchor": cell(0, 0, 1), "focus": cell(1, 0, 1)
+    }));
+    let r = s.run("para.shading", &json!({"color": "FF0000"}));
+    assert!(r.is_ok(), "shading an editable column beside a locked cell must succeed: {r:?}");
+    // `Ok` alone would also pass if the writer shaded only the primary/left-top cell.
+    let red = Some(wordcraft_doc::Rgb(0xFF, 0x00, 0x00));
+    let blue = Some(wordcraft_doc::Rgb(0x00, 0x00, 0xFF));
+    let t = s.doc.table(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    for (row, col) in [(0, 0), (1, 0)] {
+        assert_eq!(t.rows[row].cells[col].props.shading, red, "left cell ({row},{col}) is shaded");
+    }
+    for (row, col) in [(0, 1), (1, 1)] {
+        assert_eq!(t.rows[row].cells[col].props.shading, blue, "right cell ({row},{col}) keeps its fill");
+    }
+
+    // Case 2: lock top-right, select from bottom-left off 1 to top-right off 0. The paragraph
+    // walk drops the endpoint cell but the writer still shades it: must refuse.
+    let mut s2 = build(0, 1);
+    run(&mut s2, "select.range", json!({
+        "anchor": cell(1, 0, 1), "focus": cell(0, 1, 0)
+    }));
+    let before = s2.doc.clone();
+    let err = s2.run("para.shading", &json!({"color": "FF0000"})).unwrap_err().to_string();
+    assert!(err.contains("locked content control"), "{err}");
+    assert_eq!(s2.doc, before, "a refused shading leaves the document untouched");
 }
