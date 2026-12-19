@@ -20,6 +20,10 @@ macro_rules! observation_contract {
     (rules: $rules:literal; collections: $collections:literal; scope: $scope:literal;
      loss: $loss:literal; fallback: $fallback:literal; package_loss: $package_loss:literal;) => {};
 }
+// G3 monotonic candidate budget meter: lands ahead of the #8984/#8869 scanner rebases that adopt
+// it. Remove this allow when the first live check constructs `CandidateBudget`.
+#[allow(dead_code)]
+mod budget;
 #[cfg(test)]
 mod contract_tests;
 mod contracts_generated;
