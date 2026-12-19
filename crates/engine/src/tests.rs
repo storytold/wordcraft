@@ -17606,15 +17606,19 @@ fn replace_all_with_track_changes_keeps_caret_in_original_story_when_both_match(
 /// reference was deleted without tracking) and does not count them.
 #[test]
 fn replace_all_skips_removed_header_and_deleted_footnote_stories() {
-    use wordcraft_doc::StoryRef;
+    use wordcraft_doc::{CharProps, Paragraph, PartKind, StoryRef, para_block};
     let mut t = s();
     run(&mut t, "document.setText", json!({"text": "Body."}));
-    let header = run(&mut t, "insert.header", json!({"text": "Header [NAME]"}))["story"].as_u64().unwrap() as u32;
+    let removed = run(&mut t, "insert.header", json!({"text": "Header [NAME]"}))["story"].as_u64().unwrap() as u32;
     run(&mut t, "insert.removeHeader", json!({}));
+    assert!(!t.doc.parts.contains_key(&removed), "Remove Header takes the part with it");
+    // Keep the hidden-story case a removed header used to leave behind: a header part no
+    // section references, as an imported document can still carry.
+    let header = t.doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header [NAME]", CharProps::default()))]);
     run(&mut t, "caret.docStart", json!({}));
     let footnote = run(&mut t, "references.footnote", json!({"text": "Footnote [NAME]"}))["id"].as_u64().unwrap() as u32;
     // Delete the footnote reference from the body without Track Changes, leaving the part behind.
-    t.doc.delete_range(&Pos::body(0, 0), &Pos::body(0, 1)).unwrap();
+    t.doc.delete_range(&Pos::body(0, 0), &Pos::body(0, wordcraft_doc::para::OBJ.len_utf8())).unwrap();
     t.sel = crate::session::Selection::caret(Pos::body(0, 0));
 
     let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
@@ -17634,6 +17638,40 @@ fn replace_all_skips_removed_header_and_deleted_footnote_stories() {
         let first = Pos::new(StoryRef::Part(id), wordcraft_doc::Path::top(0), 0);
         assert!(t.doc.para_at(&first).unwrap().text.contains("[NAME]"));
     }
+}
+
+#[test]
+fn remove_header_footer_clears_every_section_and_its_parts() {
+    use wordcraft_doc::{Block, Paragraph, PartKind, StoryRef};
+    let mut t = s();
+    run(&mut t, "text.insert", json!({"text": "one"}));
+    run(&mut t, "layout.break", json!({"kind": "nextPage"}));
+    run(&mut t, "text.insert", json!({"text": "two"}));
+    assert_eq!(t.doc.sections().len(), 2);
+    let part = |t: &mut Session, kind: PartKind, text: &str| {
+        t.doc.add_part(kind, vec![std::sync::Arc::new(Block::Para(Paragraph::with_text(text, Default::default())))])
+    };
+    let (h1, h2) = (part(&mut t, PartKind::Header, "H1"), part(&mut t, PartKind::Header, "H2"));
+    let (f1, f2) = (part(&mut t, PartKind::Footer, "F1"), part(&mut t, PartKind::Footer, "F2"));
+    t.doc.section_mut(0).headers.default = Some(h1);
+    t.doc.section_mut(0).footers.default = Some(f1);
+    t.doc.last_section.headers.first = Some(h2);
+    t.doc.last_section.footers.even = Some(f2);
+
+    run(&mut t, "insert.removeHeader", json!({}));
+    for (_, sec) in t.doc.sections() {
+        assert_eq!(sec.headers, Default::default(), "no header reference survives");
+    }
+    assert!(!t.doc.parts.contains_key(&h1) && !t.doc.parts.contains_key(&h2), "header parts are removed");
+    assert!(t.doc.parts.contains_key(&f1) && t.doc.parts.contains_key(&f2), "footers are untouched");
+
+    run(&mut t, "insert.removeFooter", json!({}));
+    for (_, sec) in t.doc.sections() {
+        assert_eq!(sec.footers, Default::default(), "no footer reference survives");
+    }
+    assert!(!t.doc.parts.contains_key(&f1) && !t.doc.parts.contains_key(&f2), "footer parts are removed");
+    // The command also works when the caret is in the body, not a header/footer story.
+    assert_eq!(t.sel.focus.story, StoryRef::Body);
 }
 
 #[test]
