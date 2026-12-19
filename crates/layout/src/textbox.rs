@@ -26,8 +26,9 @@ pub(crate) struct Chains {
     /// Box → (chain, place in it).
     member: HashMap<u32, (usize, usize)>,
     chains: Vec<Vec<u32>>,
-    /// Each chain's text split over its boxes: per box, items in its unturned frame.
-    flows: HashMap<usize, Vec<Vec<Placed>>>,
+    /// Each chain's text split over its boxes: per box, items in its unturned frame. A layout made
+    /// only to measure takes back the splits it adds ([`crate::ctx::Retained`]).
+    flows: crate::ctx::Journaled<usize, Vec<Vec<Placed>>>,
     /// Linked boxes sized as a share of the page or a margin that the pass before drew on an even
     /// page ([`chain_pages`]): their text is split at the size they have there.
     pages: Arc<ChainPages>,
@@ -46,18 +47,30 @@ impl Chains {
         Chains { pages, ..Default::default() }
     }
 
-    /// The chains whose text is split so far, for a layout that only measures to forget the
-    /// splits it makes ([`Chains::forget_splits_since`]).
-    pub(crate) fn split_chains(&self) -> Vec<usize> {
-        self.flows.keys().copied().collect()
+    /// Where the chains split from now on start ([`Chains::rollback`], [`Chains::split_since`]).
+    pub(crate) fn mark(&self) -> usize {
+        self.flows.mark()
     }
 
-    /// Forget the chains split since `split` ([`Chains::split_chains`]): splitting a chain counts
-    /// its list numbers, equations and box, so the layout that is kept splits it again.
-    pub(crate) fn forget_splits_since(&mut self, split: &[usize]) {
-        if self.flows.len() > split.len() {
-            self.flows.retain(|ci, _| split.contains(ci));
-        }
+    /// Forget the chains split since `mark`: splitting a chain counts its list numbers, equations
+    /// and box, so the layout that is kept splits it again.
+    pub(crate) fn rollback(&mut self, mark: usize) {
+        self.flows.rollback(mark);
+    }
+
+    /// The chains split since `mark`.
+    pub(crate) fn split_since(&self, mark: usize) -> Vec<usize> {
+        self.flows.added_since(mark).to_vec()
+    }
+
+    /// Set the splits of `chains` aside, for a layout that does again what the one that split
+    /// them did; [`Chains::put_back`] puts them back.
+    pub(crate) fn set_aside(&mut self, chains: &[usize]) -> Vec<(usize, Vec<Vec<Placed>>)> {
+        self.flows.set_aside(chains)
+    }
+
+    pub(crate) fn put_back(&mut self, splits: Vec<(usize, Vec<Vec<Placed>>)>) {
+        self.flows.put_back(splits);
     }
 
     fn build(&mut self, doc: &wordcraft_doc::Document) {

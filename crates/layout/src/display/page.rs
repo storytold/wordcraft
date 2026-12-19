@@ -47,7 +47,7 @@ pub struct ItemDisplay<'a> {
     doc: &'a Document,
     page: &'a Page,
     authors: Authors<'a>,
-    clips: Clips,
+    clips: PageClips,
     /// The page's warped text boxes ([`warped_boxes`]) by story, with their lines on the page in
     /// order: their text is drawn bent, with their first line, as the page draws it, though their
     /// frame is another item. Found once for the page, so each item looks its box up.
@@ -58,8 +58,7 @@ pub struct ItemDisplay<'a> {
 
 impl<'a> ItemDisplay<'a> {
     pub fn new(doc: &'a Document, page: &'a Page) -> Self {
-        let cells: Vec<Placed> =
-            page.header.iter().chain(&page.footer).chain(&page.items).filter(|c| matches!(c, Placed::Cell { clip: true, .. })).cloned().collect();
+        let all: Vec<&Placed> = page.header.iter().chain(&page.footer).chain(&page.items).collect();
         let mut warps: HashMap<u32, WarpedBox<'a>> = HashMap::new();
         for (id, rect, warp) in [&page.header, &page.footer, &page.items].into_iter().flat_map(|items| warped_boxes(doc, items)) {
             warps.entry(id).or_insert(WarpedBox { rect, warp, lines: Vec::new() });
@@ -75,7 +74,7 @@ impl<'a> ItemDisplay<'a> {
             }
         }
         let turned = [&page.items, &page.header, &page.footer].into_iter().flat_map(|items| text_frames(items)).collect();
-        ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), warps, turned }
+        ItemDisplay { doc, page, authors: Authors::new(doc), clips: page_clips(&all), warps, turned }
     }
 
     /// The draw items of `it` alone, as [`page_display`] gives them for a page holding just it
@@ -142,7 +141,7 @@ fn body_change_bars(doc: &Document, page: &Page, items: &[Placed], opts: &Displa
 fn stories_display(
     doc: &Document,
     stories: &[&[Placed]],
-    shared: Option<&Clips>,
+    shared: Option<&PageClips>,
     opts: &DisplayOptions,
     authors: &Authors,
     a: f32,
@@ -157,7 +156,7 @@ fn stories_display(
         let clips = match shared {
             Some(c) => c,
             None => {
-                own = clipped_cells(items);
+                own = page_clips(&items.iter().collect::<Vec<_>>());
                 &own
             }
         };
@@ -169,8 +168,7 @@ fn stories_display(
             }
             // A line in a clipped cell is drawn in its clip; in a turned text box, with the box's
             // other lines (clipped there), so it is drawn once.
-            if let Placed::Lines { story, path, .. } = it
-                && let Some(rect) = cell_clip(clips, *story, &path.0)
+            if let Some(rect) = line_clip(clips, it)
                 && turned_frame(&frames, it).is_none()
             {
                 let mut inner = Vec::new();
@@ -203,9 +201,7 @@ fn stories_display(
                         if let Some((_, rect, spin)) = frames.get(k) {
                             let mut inner = Vec::new();
                             for line in items.iter().filter(|i| turned_frame(&frames, i) == Some(k)) {
-                                if let Placed::Lines { story, path, .. } = line
-                                    && let Some(rect) = cell_clip(clips, *story, &path.0)
-                                {
+                                if let Some(rect) = line_clip(clips, line) {
                                     let mut clipped = Vec::new();
                                     item(doc, line, opts, authors, a, &mut clipped);
                                     inner.push(Draw::Clip { rect, items: clipped });
@@ -306,6 +302,42 @@ fn cell_clip(clips: &Clips, story: StoryRef, path: &[u32]) -> Option<Rect> {
         .map(|(_, r)| *r)
 }
 
+/// What a page's lines are cut off at: its cells cut off at their edge ([`clipped_cells`]), and
+/// its text boxes' frames (story, frame) with the clip of the cell the box sits in, if that cell
+/// is cut off: the box's text, a story of its own, is cut off with the cell's.
+struct PageClips {
+    cells: Clips,
+    boxes: Vec<(u32, Rect, Option<Rect>)>,
+}
+
+fn page_clips(items: &[&Placed]) -> PageClips {
+    let cells: Vec<Placed> = items.iter().filter(|c| matches!(c, Placed::Cell { clip: true, .. })).map(|c| (*c).clone()).collect();
+    let cells = clipped_cells(&cells);
+    let boxes = items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Object { rect, story, path, text_box: Some(id), .. } => Some((*id, *rect, cell_clip(&cells, *story, &path.0))),
+            _ => None,
+        })
+        .collect();
+    PageClips { cells, boxes }
+}
+
+/// The area to clip line `it` to: its cell's, when that cell is cut off, or for a text box's
+/// line, the cell's its box (the frame showing its story nearest it) sits in.
+fn line_clip(clips: &PageClips, it: &Placed) -> Option<Rect> {
+    let Placed::Lines { story, path, x, y, .. } = it else { return None };
+    if let Some(rect) = cell_clip(&clips.cells, *story, &path.0) {
+        return Some(rect);
+    }
+    let StoryRef::Part(id) = story else { return None };
+    let away = |r: &Rect| {
+        let dx = (r.x - x).max(x - r.right()).max(0.0);
+        let dy = (r.y - y).max(y - r.bottom()).max(0.0);
+        dx * dx + dy * dy
+    };
+    clips.boxes.iter().filter(|(s, ..)| s == id).min_by(|a, b| away(&a.1).total_cmp(&away(&b.1)))?.2
+}
 /// A warped text box of a page ([`ItemDisplay`]): its frame, its warp and its lines on the page.
 struct WarpedBox<'a> {
     rect: Rect,
