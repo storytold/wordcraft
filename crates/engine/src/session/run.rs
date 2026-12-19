@@ -435,6 +435,22 @@ impl Session {
         self.drop_stale_pronoun();
     }
 
+    fn update_outline(&mut self, id: &str, before_doc: Option<&RunSnapshot>, sel_before: &Selection, changed: bool) {
+        // Outline view: collapsed headings follow edits; the caret stays where it shows.
+        // Undo and Redo put the document they replaced on the opposite stack.
+        let outline_history = if changed && !self.view.outline.text_hidden.is_empty() {
+            match id {
+                "edit.undo" => self.redo.last().cloned(),
+                "edit.redo" => self.history.last().cloned(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let outline_before = before_doc.map(|b| &b.0).or_else(|| outline_history.as_ref().map(|u| &u.doc));
+        crate::cmd::outline::after_command(self, sel_before, changed, outline_before);
+    }
+
     fn finish_success(&mut self, context: SuccessContext<'_>) {
         let SuccessContext {
             id,
@@ -570,8 +586,7 @@ impl Session {
         if spec.mutates && !no_op && !matches!(id, "edit.undo" | "edit.redo") {
             self.note_edit();
         }
-        // Outline view: collapsed headings follow edits; the caret stays where it shows.
-        crate::cmd::outline::after_command(self, sel_before, self.rev != rev_before);
+        self.update_outline(id, before_doc.as_ref(), sel_before, self.rev != rev_before);
         // Extra selected objects last until something else is edited or selected; formatting
         // them keeps them selected, as in Word.
         let keeps_multi_select = matches!(id, "select.addObject" | "arrange.ungroup")
