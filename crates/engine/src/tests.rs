@@ -19346,3 +19346,51 @@ fn docx_radio_export_refuses_before_writing_and_warns_only_on_flattened_copy() {
     assert!(checkbox_only.is_file());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn template_radio_export_requires_a_confirmed_separate_copy() {
+    let dir = scratch_dir("template-radio-export");
+    let source = dir.join("directions.odt");
+    let input = odt_radio_fixture();
+    std::fs::write(&source, &input).unwrap();
+    let mut s = Session::new(crate::io::open_path(&source).unwrap());
+    s.path = Some(source.clone());
+    s.dirty = true;
+    let before = s.doc.clone();
+    let stamp = s.disk_stamp;
+
+    for (name, filename) in [("template", "template.dotx"), ("template.dotm", "template.dotm")] {
+        let asked = dir.join(name);
+        let output = dir.join(filename);
+        std::fs::write(&output, b"existing template").unwrap();
+        for args in [json!({"path": asked}), json!({"path": asked, "copy": true}), json!({"path": asked, "flattenRadioControls": true})] {
+            let err = s.run("file.saveTemplate", &args).unwrap_err().to_string();
+            assert!(err.contains("Word files cannot keep editable radio groups"), "{err}");
+            assert_eq!(std::fs::read(&output).unwrap(), b"existing template");
+        }
+        let result = run(&mut s, "file.saveTemplate", json!({"path": asked, "copy": true, "flattenRadioControls": true}));
+        assert_eq!(result["path"], json!(output));
+        assert!(result["warning"].as_str().unwrap().contains("locked labels"));
+        let reopened = crate::io::open_path(&output).unwrap();
+        assert!(!reopened.has_radio_controls());
+        let controls = reopened.control_ranges(StoryRef::Body);
+        assert_eq!(controls.len(), 5);
+        assert_eq!(controls.iter().filter(|r| !r.control.lock.can_edit()).count(), 4);
+        assert_eq!(s.doc, before);
+        assert_eq!(s.path.as_ref(), Some(&source));
+        assert_eq!(s.disk_stamp, stamp);
+        assert!(s.dirty);
+        assert_eq!(std::fs::read(&source).unwrap(), input);
+    }
+
+    // Radio data can also have been added to an already opened template.
+    let own = dir.join("template.dotx");
+    s.path = Some(own.clone());
+    let existing = std::fs::read(&own).unwrap();
+    let err = s.run("file.saveTemplate", &json!({"path": own, "copy": true, "flattenRadioControls": true})).unwrap_err();
+    assert!(err.to_string().contains("separate file"));
+    assert_eq!(std::fs::read(&own).unwrap(), existing);
+    assert_eq!(s.doc, before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
