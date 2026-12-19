@@ -190,7 +190,7 @@ fn ribbon_group(key: &'static str, title: &str, icon: &'static str, launcher: Op
 
 /// The Format Painter button. A click arms it for one use (outlined); a double-click keeps
 /// it on across several uses (selected look), like Word. Esc or another click turns it off.
-fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
+pub(crate) fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
     let sticky = matches!(app.session.painter, Some((_, _, true)));
     let armed = app.session.painter.is_some();
     let mut button = Button::command(CommandRef::with_params("edit.formatPainter", json!({})))
@@ -225,8 +225,26 @@ fn bullet_list_items(ui: &mut Ui, app: &mut WordApp) {
     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "defineBullet"}))).label(tl!("Define New Bullet…").to_string()).show(ui);
 }
 
+/// The Numbering drop-down: preset numbering formats, Restart at 1, and None.
+pub(crate) fn numbering_menu(ui: &mut Ui) {
+    for (l, k) in [
+        ("1. 2. 3.", "numbered"),
+        ("1) 2) 3)", "numberedParen"),
+        ("I. II. III.", "outline"),
+        ("A. B. C.", "upperLetter"),
+        ("a) b) c)", "lowerLetter"),
+        ("a. b. c.", "lowerLetterDot"),
+        ("i. ii. iii.", "lowerRoman"),
+    ] {
+        MenuItem::command(CommandRef::with_params("para.numbering", json!({"kind": k}))).label(tl!(l).to_string()).show(ui);
+    }
+    Divider::horizontal().show(ui);
+    MenuItem::command(CommandRef::new("para.restartNumbering")).label(tl!("Restart at 1").to_string()).show(ui);
+    MenuItem::command(CommandRef::with_params("para.numbering", json!({"off": true}))).label(tl!("None").to_string()).show(ui);
+}
+
 /// The Bullets drop-down: the Bullet Library as tiles, None, and the list-level rows.
-fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
+pub(crate) fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     MenuItem::heading(tl!("Bullet Library").to_string()).show(ui);
     let source = keyed(&BULLETS, |c| *c);
     let out = TileGrid::new(tl!("Bullet Library").to_string())
@@ -443,24 +461,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     .show(ui);
                     SplitButton::<String>::command(
                         CommandRef::with_params("para.numbering", json!({})),
-                        SplitMenu::Body(Box::new(|ui, _| {
-                            for (l, k) in [
-                                ("1. 2. 3.", "numbered"),
-                                ("1) 2) 3)", "numberedParen"),
-                                ("I. II. III.", "outline"),
-                                ("A. B. C.", "upperLetter"),
-                                ("a) b) c)", "lowerLetter"),
-                                ("a. b. c.", "lowerLetterDot"),
-                                ("i. ii. iii.", "lowerRoman"),
-                            ] {
-                                MenuItem::command(CommandRef::with_params("para.numbering", json!({"kind": k}))).label(tl!(l).to_string()).show(ui);
-                            }
-                            Divider::horizontal().show(ui);
-                            MenuItem::command(CommandRef::new("para.restartNumbering")).label(tl!("Restart at 1").to_string()).show(ui);
-                            MenuItem::command(CommandRef::with_params("para.numbering", json!({"off": true})))
-                                .label(tl!("None").to_string())
-                                .show(ui);
-                        })),
+                        SplitMenu::Body(Box::new(|ui, _| numbering_menu(ui))),
                     )
                     .icon(crate::icons::spec("numbering"))
                     .selected(lists.numbering)

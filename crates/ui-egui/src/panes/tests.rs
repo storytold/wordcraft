@@ -814,7 +814,13 @@ mod comment_wrapping {
         crate::test_harness::frames(&mut h, 2);
 
         let before_ids: std::collections::BTreeSet<u32> = h.state().session.doc.comments.keys().copied().collect();
-        let new_btn = h.get_by_role_and_label(Role::Button, "New Comment").rect().center();
+        let formatting = h.query_all_by_role_and_label(Role::Group, "Formatting").next().map(|n| n.rect());
+        let new_btn = h
+            .query_all_by_role_and_label(Role::Button, "New Comment")
+            .find(|n| formatting.is_none_or(|r| !r.contains(n.rect().center())))
+            .expect("New Comment button in Comments pane")
+            .rect()
+            .center();
         click_at(&mut h, new_btn);
         crate::test_harness::frames(&mut h, 3);
 

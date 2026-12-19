@@ -48,6 +48,19 @@ pub fn names_picture_files(text: &str) -> bool {
         })
 }
 
+fn check_picture_file(path: &Path) -> Result<(), String> {
+    // A clipboard path can name a pipe or device that reports no length and never ends.
+    let md = std::fs::metadata(path).ok();
+    let size = md.as_ref().map_or(0, |m| m.len());
+    if md.as_ref().is_some_and(|m| !m.is_file()) {
+        Err(format!("{} is not a regular file", path.display()))
+    } else if size > MAX_FILE_BYTES {
+        Err(format!("{} is larger than 200 MB", path.display()))
+    } else {
+        Ok(())
+    }
+}
+
 /// Insert the picture files among `files`. `None` when none of them is a picture, so the usual
 /// paste applies.
 fn paste_files(app: &mut WordApp, files: Vec<PathBuf>) -> Option<Result<Value, String>> {
@@ -58,25 +71,46 @@ fn paste_files(app: &mut WordApp, files: Vec<PathBuf>) -> Option<Result<Value, S
     leave_equation(app);
     let mut r = Err(String::new());
     for path in files {
-        // A clipboard path can name a pipe or device that reports no length and never ends.
-        let md = std::fs::metadata(&path).ok();
-        let size = md.as_ref().map_or(0, |m| m.len());
-        r = if md.as_ref().is_some_and(|m| !m.is_file()) {
-            let e = format!("{} is not a regular file", path.display());
-            app.status(e.clone());
-            Err(e)
-        } else if size > MAX_FILE_BYTES {
-            let e = format!("{} is larger than 200 MB", path.display());
-            app.status(e.clone());
-            Err(e)
-        } else {
-            app.execute("insert.picture", json!({"path": path.to_string_lossy()}))
+        r = match check_picture_file(&path) {
+            Ok(()) => app.execute("insert.picture", json!({"path": path.to_string_lossy()})),
+            Err(e) => {
+                app.status(e.clone());
+                Err(e)
+            }
         };
         if r.is_err() {
             break;
         }
     }
     Some(r)
+}
+
+/// Preview inserting the captured picture files on a cloned [`wordcraft_engine::Session`].
+/// Stops at the first validation or insertion failure while keeping any earlier insertions.
+pub(crate) fn preview_captured_files(session: &mut wordcraft_engine::Session, files: &[PathBuf]) -> bool {
+    let mut inserted = false;
+    for path in files.iter().filter(|p| is_picture_file(p)).take(MAX_FILES) {
+        if check_picture_file(path).is_err() || session.run("insert.picture", &json!({"path": path.to_string_lossy()})).is_err() {
+            break;
+        }
+        inserted = true;
+    }
+    inserted
+}
+
+/// Insert the picture files captured when a menu opened, without rereading the clipboard.
+pub(crate) fn paste_captured_files(app: &mut WordApp, files: Vec<PathBuf>) -> Option<Result<Value, String>> {
+    let r = paste_files(app, files)?;
+    // Selected once, after the last picture: a selected picture is replaced by the next insert.
+    app.select_inserted_picture(&r);
+    Some(r)
+}
+
+/// The picture files on the clipboard, for a menu to capture when it opens.
+pub(crate) fn clipboard_picture_files(app: &WordApp) -> Vec<PathBuf> {
+    let Some(clip) = system_clipboard::handle(app) else { return Vec::new() };
+    let files = clip.read_files().ok().flatten().unwrap_or_default();
+    files.into_iter().filter(|p| is_picture_file(p)).take(MAX_FILES).collect()
 }
 
 /// `insert.picture` doesn't leave an equation being edited the way the paste commands do (the
@@ -458,5 +492,45 @@ mod tests {
         r.unwrap();
         assert_eq!(pictures(&mut a), 2, "files: both pictures are kept");
         assert!(!a.session.sel.is_collapsed() && crate::objects::selected(&a).is_some(), "files: the last picture is selected");
+    }
+
+    #[test]
+    fn preview_captured_files_stops_at_first_failure_and_keeps_earlier_insertions() {
+        let dir = std::env::temp_dir().join(format!("wc-preview-captured-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good1 = dir.join("good1.png");
+        let good2 = dir.join("good2.png");
+        let bad_png = dir.join("bad.png");
+        let notes = dir.join("notes.txt");
+        let png_bytes = png_from_rgba(4, 4, vec![200; 64]).unwrap();
+        std::fs::write(&good1, &png_bytes).unwrap();
+        std::fs::write(&good2, &png_bytes).unwrap();
+        std::fs::create_dir_all(&bad_png).unwrap();
+        std::fs::write(&notes, "notes").unwrap();
+
+        let count_pictures =
+            |session: &mut wordcraft_engine::Session| session.run("arrange.selectionPane", &json!({})).unwrap().as_array().map_or(0, Vec::len);
+
+        // No picture files -> no preview.
+        let mut session = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(""));
+        assert!(!preview_captured_files(&mut session, std::slice::from_ref(&notes)));
+        assert_eq!(count_pictures(&mut session), 0);
+
+        // First picture file fails -> no preview, even if a later file is valid.
+        let mut session = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(""));
+        assert!(!preview_captured_files(&mut session, &[bad_png.clone(), good1.clone()]));
+        assert_eq!(count_pictures(&mut session), 0);
+
+        // Earlier insertion succeeds, later file fails -> keeps earlier insertion and stops.
+        let mut session = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(""));
+        assert!(preview_captured_files(&mut session, &[notes, good1.clone(), bad_png, good2.clone()]));
+        assert_eq!(count_pictures(&mut session), 1);
+
+        // All picture files succeed -> inserts all of them.
+        let mut session = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(""));
+        assert!(preview_captured_files(&mut session, &[good1, good2]));
+        assert_eq!(count_pictures(&mut session), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

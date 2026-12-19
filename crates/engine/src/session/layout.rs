@@ -169,6 +169,12 @@ impl Session {
     /// which is where the caret would be. The document, the selection, the undo history and Repeat
     /// are untouched. `None` when the command fails or isn't allowed here.
     pub fn preview_layout(&mut self, id: &str, params: &Value) -> Option<(Document, Selection, Arc<DocLayout>)> {
+        self.preview_layout_with(|copy| copy.run(id, params).is_ok())
+    }
+
+    /// Like [`Self::preview_layout`], but lets the caller drive the previewed session copy directly
+    /// (for example, to insert multiple captured picture files in one preview).
+    pub fn preview_layout_with(&mut self, run: impl FnOnce(&mut Session) -> bool) -> Option<(Document, Selection, Arc<DocLayout>)> {
         // The word being typed keeps going without a squiggle on the preview: the command moves
         // the copy's caret off it and may split its paragraph, so it is found again by its place.
         let typing = self.typing_word();
@@ -187,9 +193,12 @@ impl Session {
         copy.last_highlight = self.last_highlight;
         copy.system_region = self.system_region.clone();
         copy.editing_lang = self.editing_lang.clone();
+        copy.clipboard = self.clipboard.clone();
+        copy.clipboard_styles = self.clipboard_styles.clone();
+        copy.clipboard_text = self.clipboard_text.clone();
         // The copy shares the paragraph layouts, so only what the command changed is laid out.
         std::mem::swap(&mut copy.cache, &mut self.cache);
-        let layout = copy.run(id, params).is_ok().then(|| {
+        let layout = run(&mut copy).then(|| {
             let typing = typing.and_then(|t| {
                 let p = copy.doc.para_at(&at)?;
                 (t.end <= p.len()).then_some(wordcraft_layout::TypingWord { rev: p.rev, ..t })

@@ -214,6 +214,8 @@ pub struct CanvasState {
     pub context_menu_open: bool,
     /// Where the open context menu is anchored: the framework keeps an anchor only for a context opening, and this menu opens by the app's one ask.
     pub(crate) context_menu_at: Option<Pos2>,
+    /// Clipboard snapshot captured when the right-click context menu opened, for dynamic Paste Options & hover preview.
+    pub(crate) context_paste: Option<context_menu::ContextPasteState>,
     /// Screen rect of the selection's first line, for the floating mini toolbar.
     pub mini_anchor: Option<Rect>,
     /// The selection the mini toolbar was put away for by a click outside the document (the
@@ -266,6 +268,9 @@ pub struct CanvasState {
     pub(crate) command_preview: Option<(String, serde_json::Value)>,
     /// The command preview the page last drew, so the bar repaints only when its hover changes.
     pub(crate) command_previewed: Option<(String, serde_json::Value)>,
+    /// Whether `command_preview` was queued by the open context menu (so closing the menu clears
+    /// only its own preview and does not erase a selection-toolbar preview).
+    pub(crate) context_preview_owned: bool,
     /// The preview a bar list (font, size, highlight, font colour) started: the framework reports a
     /// list's preview once, when it starts (`Preview::Shows`) and once when it ends, so the bar keeps
     /// it here and re-asserts it each frame until the list's `Preview::Ended`.
@@ -502,6 +507,7 @@ impl Default for CanvasState {
             context_synonyms: None,
             context_menu_open: false,
             context_menu_at: None,
+            context_paste: None,
             mini_anchor: None,
             mini_dismissed: None,
             crop: None,
@@ -523,6 +529,7 @@ impl Default for CanvasState {
             table_preview: None,
             command_preview: None,
             command_previewed: None,
+            context_preview_owned: false,
             list_preview: None,
             preview_scroll: None,
             layout_preview: None,

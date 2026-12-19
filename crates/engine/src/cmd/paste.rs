@@ -133,6 +133,16 @@ pub fn available(s: &Session, v: &Value) -> Vec<&'static str> {
     FORMATS.iter().map(|(id, _)| *id).filter(|id| source(s, v, id).is_some()).collect()
 }
 
+/// Whether the clipboard representation [`paste_content`] selects contains a table.
+pub fn clipboard_has_table(s: &Session, v: &Value) -> bool {
+    if matches_session_clipboard(s, v)
+        && let Some(f) = &s.clipboard
+    {
+        return f.blocks.iter().any(|b| b.as_table().is_some());
+    }
+    rich_document(v).is_some_and(|doc| doc.body.iter().any(|b| b.as_table().is_some()))
+}
+
 fn formats_json(ids: &[&str]) -> Value {
     json!(ids.iter().map(|id| json!({"id": id, "label": FORMATS.iter().find(|(f, _)| f == id).map(|(_, l)| *l).unwrap_or(*id)})).collect::<Vec<_>>())
 }

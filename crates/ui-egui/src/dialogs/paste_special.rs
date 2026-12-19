@@ -30,6 +30,15 @@ pub(crate) struct PasteSpecialForm {
 impl PasteSpecialForm {
     /// The form for a clipboard `payload` (`text`, `html`, `rtf`; empty is WordCraft's own copy).
     pub(crate) fn read(app: &WordApp, payload: &Value) -> Self {
+        // An external snapshot without text must not fall back to the private fragment's text.
+        let mut payload = payload.clone();
+        if payload.get("privateClipboard").and_then(Value::as_bool) == Some(false)
+            && payload.get("text").is_none()
+            && let Some(o) = payload.as_object_mut()
+        {
+            o.insert("text".into(), json!(""));
+        }
+        let payload = &payload;
         let formats: Vec<String> = wordcraft_engine::cmd::paste::available(&app.session, payload).into_iter().map(str::to_string).collect();
         let mut kept = json!({});
         for k in ["text", "html", "rtf", "picture"] {
@@ -99,6 +108,7 @@ impl WordForm for PasteSpecialForm {
         };
         let mut params = self.payload.clone();
         params["as"] = json!(f);
+        params[crate::system_clipboard::CAPTURED_CLIPBOARD] = json!(true);
         vec![("edit.pasteSpecial".to_string(), params)]
     }
 }
