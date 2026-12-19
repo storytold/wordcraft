@@ -1156,7 +1156,7 @@ mod tests {
             }
             let first = tl.rows[0].height;
             let remaining: f32 = tl.rows.iter().map(|r| r.height).sum();
-            let start = fit_inline_fragment(ctx, &pb, (&tl, 1), remaining, (first, 0.0), (pb.y, None), true);
+            let start = fit_inline_fragment(ctx, pb, (&tl, 1), remaining, (first, 0.0), (pb.y, None), true);
             assert!(start.is_none_or(|s| s.top >= pb.bottom), "full-width table cannot fit beside the staggered drawings above page bottom");
         });
     }
