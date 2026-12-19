@@ -128,6 +128,8 @@ Active footnote and endnote text stays readable while editing (#2545). This fixe
 
 Russian language-aware sorting now keeps ё with е instead of after я, with the diaeresis as a secondary difference. Composed and decomposed ё and й compare equally. Fixed synthetic collation tests cover order, case and index headings; this does not establish full Cyrillic or CLDR collation parity.
 
+> **Accessibility update** · 2026-12-18 · Check Accessibility can tip about a body without headings at 600 visible prose words. Table contents, hidden text and tracked deletions are excluded from the count (#10035).
+
 Table sorting and formulas use decimal points for Cuban and Peruvian Spanish (`es-CU`, `es-PE`),
 matching their existing region settings. Parsing and result-formatting regression tests cover
 both locales and preserve Spain's decimal comma; see [localization parity](localization-parity.md).
@@ -442,6 +444,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-01 | trivial | N-up and booklet print imposition (#641): integrate current print-job link handling (#4734), preserve markup preview and sheet/copy planning; readiness estimates unchanged. |
 | 2026-11-01 | trivial | #19 narrowed: ODT custom shapes drawn from their own geometry, table cell formulas as formula fields, macros and unknown package parts kept, turned text in cells and text boxes, form control sizes and buttons kept (~90%) |
 | 2026-10-31 | trivial | dialogs are dialogs to screen readers, their tabs are tabs, the one shown selected, and colour fields and swatches say their colour |
+| 2026-12-18 | trivial | Added the missing-outline accessibility tip as a document-level finding; the existing visual-heading warning remains independently available (#10035). |
 | 2026-10-31 | trivial | A list level with numFmt none shows its literal text as its label and still counts, as in Word (#4985); no ranked gap changed; readiness estimates unchanged |
 | 2026-10-31 | trivial | Pagination gap #4: a float anchored right after a page break inside a paragraph, before text, is drawn on the new page (#4262) |
 | 2026-10-31 | trivial | Pagination gap #4: a float anchored on a later page of a long paragraph is drawn on that page, also when footnotes or widow control move its line on (#4250) |
