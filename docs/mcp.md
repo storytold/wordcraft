@@ -338,6 +338,25 @@ refuses it.) Lengths are points. A colour is a hex string `"RRGGBB"` or
   "para": {"spaceBefore": 12, "lineSpacing": {"rule": "multiple", "value": 1.15}, "keepNext": true}}}
 ```
 
+### Style a specific paragraph
+
+> **Added 2026-12-18** · Paragraph styling can use an explicit body block (#10857, first part).
+
+```json
+{"command":"para.style","params":{"style":"Heading1","block":2}}
+```
+
+The optional `block` is the zero-based top-level body block index from `inspect_document`.
+It must name a paragraph, and the style must be a paragraph style. The command applies the
+same paragraph-formatting rules as styling with a caret in that paragraph. It preserves the
+current selection and pending caret formatting, even if the person is editing another story.
+In the app, the reading view stays in place. Undo, Track Changes and Restrict Editing
+apply to the targeted edit. Without `block`,
+`para.style` uses the ordinary current-selection behaviour.
+
+The separate targeted text insertion and range-replacement operations requested in #10857
+remain open work.
+
 ### CharProps
 
 | Field | Type | Values |
