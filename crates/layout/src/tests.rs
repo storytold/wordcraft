@@ -5993,6 +5993,75 @@ fn a_chain_refused_inside_a_spent_text_box_still_flows_into_the_body() {
     assert!(l.pages.iter().any(|p| shown(&p.items)), "box `b` in the body shows the chain's text");
 }
 
+/// #11411 review: the widths fitted for a table nested in turned text are kept only for the list
+/// numbers they were fitted with. Here the nested table's turned cell holds a list item whose label
+/// is long ("999999." before the outer table's first row counts an item, "101010101010." after):
+/// measured for the outer column before the first row, the item takes one line at the nested row's
+/// exact height, laid out after it two. The nested column is fitted again for the item's real
+/// label and holds both lines.
+#[test]
+fn a_nested_table_s_widths_follow_the_list_numbers_it_is_laid_out_with() {
+    use wordcraft_doc::numbering::LevelSuffix;
+    use wordcraft_doc::props::HeightRule;
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    let mut items = numbered(&mut d, &["a", "x y"], ParaProps::default());
+    let numbering = Arc::make_mut(&mut d.numbering);
+    let num = items[0].props.numbering.unwrap().num;
+    let abs = numbering.nums.iter().find(|n| n.id == num).unwrap().abstract_id;
+    let level = &mut numbering.abstracts.iter_mut().find(|a| a.id == abs).unwrap().levels[0];
+    (level.start, level.text, level.suffix, level.indent, level.hanging) = (9, "%1%1%1%1%1%1.".into(), LevelSuffix::Space, 0.0, 0.0);
+    let (x, a) = (items.pop().unwrap(), items.pop().unwrap());
+    let two_cols = |cells: [Vec<Arc<Block>>; 2]| {
+        let mut t = Table::new(1, 2, 320.0);
+        t.props.style = None;
+        t.props.cell_margins = Some([0.0, 2.0, 0.0, 2.0]);
+        t.grid = vec![12.0, 308.0];
+        for ((c, w), blocks) in t.rows[0].cells.iter_mut().zip([12.0, 308.0]).zip(cells) {
+            c.props.width = Some(w);
+            c.blocks = blocks;
+        }
+        t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+        t
+    };
+    let text = || vec![wordcraft_doc::para_block(Paragraph::with_text("Text", Default::default()))];
+    let mut nested = two_cols([vec![wordcraft_doc::para_block(x)], text()]);
+    nested.rows[0].props.height = Some(75.0);
+    nested.rows[0].props.height_rule = HeightRule::Exact;
+    let mut outer = two_cols([vec![Arc::new(Block::Table(nested)), wordcraft_doc::para_block(Paragraph::new())], text()]);
+    // The first row counts the list's first item.
+    let mut first = outer.rows[0].clone();
+    first.cells[0].props.text_direction = TextDirection::Horizontal;
+    first.cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::new())];
+    first.cells[1].blocks = vec![wordcraft_doc::para_block(a)];
+    outer.rows.insert(0, first);
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(outer)).unwrap();
+    let items = lay(&d).pages.swap_remove(0).items;
+    let nested_at = [0u32, 1, 0, 0];
+    let cell = items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row: 0, cell: 0, .. } if table.0 == nested_at => Some(*rect),
+            _ => None,
+        })
+        .expect("the nested table's turned cell");
+    // The nested table turns with the outer cell: its turned column runs across the page's
+    // height, so compare the narrow sides of the cell and of its lines.
+    let lines = items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { path, .. } if path.0.starts_with(&[0, 1, 0, 0, 0, 0]) => it.turned_bounds(),
+            _ => None,
+        })
+        .reduce(|a, b| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            Rect::new(x, y, (a.x + a.w).max(b.x + b.w) - x, (a.y + a.h).max(b.y + b.h) - y)
+        })
+        .expect("the item's lines");
+    let (across, column) = (lines.w.min(lines.h), cell.w.min(cell.h));
+    assert!(across > 30.0, "the item takes two lines: {lines:?}");
+    assert!(column + 0.5 >= across, "the nested column holds both lines: {lines:?} in {cell:?}");
+}
 /// #11411 review: a table nested in turned text is fitted to its columns once for each width it is
 /// laid out at, not again each time the turned cell is measured: a level more of nested tables of
 /// turned text about doubles the tables laid out (the cell's probe and its layout), as it does

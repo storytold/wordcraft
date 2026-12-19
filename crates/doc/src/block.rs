@@ -95,6 +95,12 @@ impl BoxBudget {
         (self.nested, self.total)
     }
 
+    /// What decides which boxes [`BoxBudget::enter`] lets in from here: the boxes open, and inside
+    /// an outermost box the boxes and work counted in it (nothing outside boxes).
+    pub fn admission(&self) -> (Vec<u32>, usize, usize) {
+        if self.open.is_empty() { (Vec::new(), 0, 0) } else { (self.open.clone(), self.nested, self.work) }
+    }
+
     /// Go back to `counts` ([`BoxBudget::counts`]). The boxes open stay as they are: a layout
     /// leaves every box it enters. The work done stays counted.
     pub fn restore_counts(&mut self, (nested, total): (usize, usize)) {

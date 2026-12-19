@@ -712,7 +712,8 @@ fn table_frame(ctx: &mut Ctx, story: StoryRef, t: &Table, avail: f32, depth: usi
         // Measuring lays paragraphs out once more; it mustn't count their equations twice.
         let eq_count = ctx.eq_count;
         let key = FittedColumns::key(t, story, depth, &grid, (avail, total));
-        let fitted = match ctx.fitted_columns.as_ref().and_then(|f| f.get(&key, t)) {
+        let state = FitState::of(ctx);
+        let fitted = match ctx.fitted_columns.as_ref().and_then(|f| f.get(&key, t, &state)) {
             Some(fitted) => fitted,
             None => {
                 let fitted = fit_columns(ctx, Sizing::new(story, t, style, depth), &grid, |content| {
@@ -727,7 +728,7 @@ fn table_frame(ctx: &mut Ctx, story: StoryRef, t: &Table, avail: f32, depth: usi
                     fitted
                 });
                 if let Some(f) = ctx.fitted_columns.as_mut() {
-                    f.0.insert(key, (t.clone(), fitted.clone()));
+                    f.insert(key, t, state, fitted.clone());
                 }
                 fitted
             }
@@ -1013,31 +1014,62 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
 }
 
 /// Column widths autofit gave the tables laid out inside the outermost table being laid out, and
-/// it ([`fit_columns`]), by table and the widths it started from. Measuring turned text lays its
-/// cell out several times (twice for its column, then for its row, and the row's layout), and
-/// each time its nested tables are fitted again: nested tables of turned text would multiply the
-/// work by about four a level. Fitted once for each width it is laid out at, a table nested in
-/// turned text costs about what its layouts cost. The widths are worked out from the table's own
-/// content with the list numbers and other counts as they stand when it is first fitted, which
-/// measuring already doesn't follow from cell to cell ([`measure_box`]).
+/// it ([`fit_columns`]), by table, the widths it started from and the state it was measured in
+/// ([`FitState`]). Measuring turned text lays its cell out several times (twice for its column,
+/// then for its row, and the row's layout), and each time its nested tables are fitted again:
+/// nested tables of turned text would multiply the work by about four a level. Fitted once for
+/// each width and state it is laid out in, a table nested in turned text costs about what its
+/// layouts cost.
 #[derive(Default)]
-pub(crate) struct FittedColumns(HashMap<(usize, StoryRef, usize, Vec<u32>), (Table, Option<Vec<f32>>)>);
+pub(crate) struct FittedColumns(HashMap<FitKey, Vec<Fitted>>);
+
+/// Which table [`FittedColumns`] keeps widths for: its address, story and depth, and the widths
+/// it started from with its room and width.
+type FitKey = (usize, StoryRef, usize, Vec<u32>);
+
+/// Widths fitted for a table in a state.
+struct Fitted {
+    /// The table (whose cells' blocks it holds, so no other block takes their place).
+    table: Table,
+    state: FitState,
+    widths: Option<Vec<f32>>,
+}
+
+/// What a table's fitted widths depend on besides the table and its room: the list numbers and
+/// the equation count it is measured with (a label or an equation number in turned text can
+/// change how many lines it takes), and inside a text box which nested boxes the budget still
+/// lets in.
+#[derive(PartialEq)]
+struct FitState {
+    counters: Counters,
+    eq_count: u32,
+    boxes: (Vec<u32>, usize, usize),
+}
+
+impl FitState {
+    fn of(ctx: &Ctx) -> Self {
+        FitState { counters: ctx.counters.clone(), eq_count: ctx.eq_count, boxes: ctx.boxes.admission() }
+    }
+}
 
 impl FittedColumns {
     /// The key for table `t` in `story` at `depth`, fitted from `grid` in `room` ((the room it
     /// has, its width)).
-    fn key(t: &Table, story: StoryRef, depth: usize, grid: &[f32], room: (f32, f32)) -> (usize, StoryRef, usize, Vec<u32>) {
+    fn key(t: &Table, story: StoryRef, depth: usize, grid: &[f32], room: (f32, f32)) -> FitKey {
         let from = grid.iter().chain([&room.0, &room.1]).map(|w| w.to_bits()).collect();
         (std::ptr::from_ref(t) as usize, story, depth, from)
     }
 
-    /// The widths fitted for `t` under `key`. The address only finds the entry: the table kept
-    /// with it (whose cells' blocks it holds, so no other block takes their place) must be `t`.
-    fn get(&self, key: &(usize, StoryRef, usize, Vec<u32>), t: &Table) -> Option<Option<Vec<f32>>> {
-        self.0.get(key).filter(|(kept, _)| same_table(kept, t)).map(|(_, w)| w.clone())
+    /// The widths fitted for `t` under `key` in `state`. The address only finds the entries: the
+    /// table kept with one must be `t`.
+    fn get(&self, key: &FitKey, t: &Table, state: &FitState) -> Option<Option<Vec<f32>>> {
+        self.0.get(key)?.iter().find(|f| f.state == *state && same_table(&f.table, t)).map(|f| f.widths.clone())
+    }
+
+    fn insert(&mut self, key: FitKey, t: &Table, state: FitState, widths: Option<Vec<f32>>) {
+        self.0.entry(key).or_default().push(Fitted { table: t.clone(), state, widths });
     }
 }
-
 /// Whether `a` and `b` are the same table: the same properties and grid, rows and cells, with the
 /// same blocks in each cell (the same shared blocks, not equal ones).
 fn same_table(a: &Table, b: &Table) -> bool {
