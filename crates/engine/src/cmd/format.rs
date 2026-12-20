@@ -929,7 +929,21 @@ fn reset_char(s: &mut Session, _: &Value) -> CmdResult {
 
 fn char_style(s: &mut Session, v: &Value) -> CmdResult {
     let st = p::req_str(v, "style")?;
-    let id = s.doc.styles.find(st).map(|x| x.id.clone()).ok_or_else(|| CmdError::Params(format!("no style `{st}`")))?;
+    use wordcraft_doc::styles::StyleKind;
+    let style = s.doc.styles.find(st).ok_or_else(|| CmdError::Params(format!("no style `{st}`")))?;
+    // A run's style must be a character style (ECMA-376 §17.3.2.29); a linked paragraph style
+    // gives its character half, as Apply Styles does on part of a paragraph.
+    let linked = || style.linked.as_deref().and_then(|l| s.doc.styles.get(l)).filter(|l| l.kind == StyleKind::Character);
+    let id = match style.kind {
+        StyleKind::Character => style.id.clone(),
+        StyleKind::Paragraph if let Some(l) = linked() => {
+            let id = l.id.clone();
+            // The outer command checks the requested style; check the one applied as well.
+            crate::cmd::protect::check_before(s, "format.charStyle", &json!({"style": id}))?;
+            id
+        }
+        _ => return Err(CmdError::Params(format!("`{st}` is not a character style"))),
+    };
     apply(s, &|c| c.style = Some(id.clone()))
 }
 
