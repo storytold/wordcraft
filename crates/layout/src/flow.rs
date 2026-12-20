@@ -107,7 +107,10 @@ fn unjoin(ctx: &mut Ctx, p: &Paragraph) {
 /// paragraph is, in the text flow, as Word lays it out (#10287). There it still takes the place
 /// across its frame gives it ([`flow_frame_column`]).
 fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize, body_top: f32) -> bool {
-    if pb.web {
+    // Read view's pages are reflowed columns as wide as the window, where a position on the
+    // printed page means nothing: the frame stays in the text flow there, as in the continuous
+    // views (#8533).
+    if pb.web || ctx.opts.view == ViewMode::Read {
         return false;
     }
     let Some(fr) = ctx.doc.styles.resolve_para_in(&p.props, None).frame else { return false };
