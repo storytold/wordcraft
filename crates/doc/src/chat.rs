@@ -182,7 +182,11 @@ impl Chat {
         let list = o.get("messages").and_then(Json::as_array).ok_or("the chat has no `messages` list")?;
         let mut seen = HashSet::new();
         let messages = list.iter().filter_map(Message::from_json).filter(|m| seen.insert(m.id.clone())).take(MAX_MESSAGES).collect();
-        Ok(Chat { cleared_at: o.get("clearedAt").and_then(json_ms), messages })
+        let chat = Chat { cleared_at: o.get("clearedAt").and_then(json_ms), messages };
+        if chat.to_part_bytes().len() > MAX_PART_BYTES {
+            return Err(format!("the chat part is larger than {} MiB", MAX_PART_BYTES >> 20));
+        }
+        Ok(chat)
     }
 
     /// The file part's bytes → the chat.
@@ -232,6 +236,10 @@ impl Chat {
     pub fn send(&mut self, m: Message) -> Result<(), String> {
         self.check_send(&m)?;
         self.messages.push(m);
+        if self.to_part_bytes().len() > MAX_PART_BYTES {
+            self.messages.pop();
+            return Err(format!("the chat part is larger than {} MiB", MAX_PART_BYTES >> 20));
+        }
         Ok(())
     }
 
@@ -239,9 +247,16 @@ impl Chat {
     pub fn edit(&mut self, id: &str, author: &str, text: &str, at: i64) -> Result<(), String> {
         valid_text(text)?;
         let i = self.check_own(id, author)?;
+        let before = self.messages.get(i).map(|m| (m.text.clone(), m.edited));
         if let Some(m) = self.messages.get_mut(i) {
             m.text = Some(text.to_string());
             m.edited = Some(at);
+        }
+        if self.to_part_bytes().len() > MAX_PART_BYTES {
+            if let (Some(before), Some(m)) = (before, self.messages.get_mut(i)) {
+                (m.text, m.edited) = before;
+            }
+            return Err(format!("the chat part is larger than {} MiB", MAX_PART_BYTES >> 20));
         }
         Ok(())
     }
