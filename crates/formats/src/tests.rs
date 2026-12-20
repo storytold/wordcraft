@@ -1418,3 +1418,105 @@ fn odt_list_item_later_paragraphs_stay_in_the_item() {
     assert!(one < still && still < two, "{html}");
     assert!(html[one..still].matches("</li>").count() == 0, "later paragraph left item 1: {html}");
 }
+
+#[test]
+fn unnamed_default_font_exports_as_times_new_roman_in_rtf_and_odt() {
+    let mut doc = Document::from_text("Plain text");
+    doc.styles = std::sync::Arc::new(wordcraft_doc::StyleSheet::empty());
+
+    let first_font = |d: &Document| -> (String, String) {
+        let p = d.body.iter().find_map(|b| b.as_para()).expect("a paragraph");
+        let run = p.runs.first().map(|r| r.props.clone()).unwrap_or_default();
+        let c = d.styles.resolve_char(p.props.style.as_deref(), &run);
+        (c.font, c.font_cs)
+    };
+    let tnr = wordcraft_doc::styles::UNNAMED_FONT.to_string();
+    assert_eq!(first_font(&doc), (tnr.clone(), tnr.clone()));
+
+    let rtf_bytes = export("rtf", &doc).unwrap().unwrap();
+    let rtf_str = String::from_utf8_lossy(&rtf_bytes);
+    assert!(rtf_str.contains("Times New Roman"), "RTF should name Times New Roman: {rtf_str}");
+    assert!(!rtf_str.contains("Aptos"), "RTF must not fall back to Aptos: {rtf_str}");
+    let rtf_back = import("rtf", &rtf_bytes).unwrap().unwrap();
+    assert_eq!(first_font(&rtf_back), (tnr.clone(), tnr.clone()), "reopened RTF");
+
+    for ext in ["odt", "fodt"] {
+        let odt_bytes = export(ext, &doc).unwrap().unwrap();
+        let odt_back = import(ext, &odt_bytes).unwrap().unwrap();
+        assert_eq!(first_font(&odt_back), (tnr.clone(), tnr.clone()), "reopened {ext}");
+    }
+
+    // A new document names its own default font (Inter) and keeps it through RTF/ODT export.
+    let new_doc = Document::from_text("Plain text");
+    let body_font = wordcraft_doc::styles::BODY_FONT.to_string();
+    assert_eq!(first_font(&new_doc), (body_font.clone(), body_font.clone()));
+    for ext in ["rtf", "odt", "fodt"] {
+        let bytes = export(ext, &new_doc).unwrap().unwrap();
+        let back = import(ext, &bytes).unwrap().unwrap();
+        assert_eq!(first_font(&back), (body_font.clone(), body_font.clone()), "new doc {ext}");
+    }
+}
+
+/// Puts a note of `kind` with the paragraphs `text` at offset `at` of the first paragraph of `d`.
+fn add_note(d: &mut Document, at: usize, kind: wordcraft_doc::para::NoteKind, custom: &str, text: Vec<Paragraph>) {
+    let part = match kind {
+        wordcraft_doc::para::NoteKind::Footnote => wordcraft_doc::PartKind::Footnote,
+        wordcraft_doc::para::NoteKind::Endnote => wordcraft_doc::PartKind::Endnote,
+    };
+    let id = d.add_part(part, text.into_iter().map(para_block).collect());
+    d.insert_object(&wordcraft_doc::Pos::body(0, at), InlineObject::NoteRef { kind, id, custom: custom.into() }, &Default::default()).unwrap();
+}
+
+fn txt_of(d: &Document) -> String {
+    String::from_utf8(export("txt", d).unwrap().unwrap()).unwrap()
+}
+
+/// #3272: plain text kept neither the reference mark of a footnote or endnote nor its text.
+#[test]
+fn plain_text_keeps_footnotes_and_endnotes() {
+    use wordcraft_doc::para::NoteKind;
+    let para = |t: &str| Paragraph::with_text(t, CharProps::default());
+    let mut d = Document::from_text("Main sentence.");
+    add_note(&mut d, 14, NoteKind::Footnote, "", vec![para("Note text."), para("More.")]);
+    assert_eq!(txt_of(&d), "Main sentence.[1]\r\n\r\n[1] Note text. More.");
+    add_note(&mut d, 4, NoteKind::Footnote, "*", vec![para("Custom.")]);
+    add_note(&mut d, 0, NoteKind::Endnote, "", vec![para("End text.")]);
+    assert_eq!(txt_of(&d), "[1]Main[*] sentence.[3]\r\n\r\n[1] End text.\r\n[*] Custom.\r\n[3] Note text. More.");
+}
+
+/// A copied fragment's document has the body blocks but not the note parts: no mark and no note.
+#[test]
+fn plain_text_leaves_out_notes_without_a_part() {
+    let mut d = Document::from_text("Main sentence.");
+    add_note(&mut d, 14, wordcraft_doc::para::NoteKind::Footnote, "", vec![Paragraph::with_text("Note text.", CharProps::default())]);
+    let mut copy = Document::new();
+    copy.body = d.body.clone();
+    assert_eq!(txt_of(&copy), "Main sentence.");
+}
+
+/// A note's text goes through the body's run filter: hidden and tracked-deleted runs stay out.
+#[test]
+fn plain_text_note_skips_hidden_and_deleted_runs() {
+    let mut d = Document::from_text("Main sentence.");
+    d.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Bob", "2024-03-15T10:30:00Z"));
+    let mut p = Paragraph::with_text("Seen", CharProps::default());
+    for (text, props) in [
+        (" secret", CharProps { hidden: Some(true), ..Default::default() }),
+        (" gone", CharProps { del: Some(0), ..Default::default() }),
+        (" kept", CharProps::default()),
+    ] {
+        let n = p.len();
+        p.insert_text(n, text, &props).unwrap();
+    }
+    add_note(&mut d, 14, wordcraft_doc::para::NoteKind::Footnote, "", vec![p]);
+    assert_eq!(txt_of(&d), "Main sentence.[1]\r\n\r\n[1] Seen kept");
+}
+
+/// A note reference alone before a page break is text of its own: the paragraph the break splits
+/// still comes back as one line.
+#[test]
+fn plain_text_note_before_a_page_break_keeps_the_paragraph_whole() {
+    let mut d = Document::from_text("\u{000C}after");
+    add_note(&mut d, 0, wordcraft_doc::para::NoteKind::Footnote, "", vec![Paragraph::with_text("Note text.", CharProps::default())]);
+    assert_eq!(txt_of(&d), "[1]\u{000C}after\r\n\r\n[1] Note text.");
+}

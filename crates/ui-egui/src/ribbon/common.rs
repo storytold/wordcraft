@@ -136,21 +136,6 @@ pub(crate) fn gallery_rows<R>(ui: &mut Ui, mut show: impl FnMut(&mut Ui) -> R) -
         .inner
 }
 
-/// Shows a ribbon gallery whose tiles take any height (captioned tiles keep their picture at the top and their name
-/// under it) with its column of three scroll buttons as tall as the ribbon's body, so the gallery fills the body as
-/// the three small rows beside it do.
-pub(crate) fn body_gallery<R>(ui: &mut Ui, show: impl FnOnce(&mut Ui) -> R) -> R {
-    let body = 3.0 * f32::from(super::RIBBON_LOOK.row) + 2.0 * Gap::Tight.points(ui);
-    let row = (body / 3.0).floor() as u8;
-    craft::ui::runtime::env::with_env(
-        ui,
-        |overrides| {
-            overrides.values.set(super::RIBBON_LOOK.row(row));
-        },
-        show,
-    )
-}
-
 /// Custom groups (Customize Ribbon, #379): up to three commands as stacked buttons, more as inline
 /// buttons in columns of three. Each shows the command's own icon and label.
 pub(super) fn custom_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, groups: &[wordcraft_engine::ribbon::CustomGroup]) {
@@ -177,19 +162,6 @@ pub(super) fn custom_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, groups: 
                 }
             });
         });
-    }
-}
-
-/// The size a drawing's ribbon fields show. Resolve a page or margin share on the selected page.
-pub(super) fn object_readout_size(
-    session: &mut wordcraft_engine::Session,
-    at: &wordcraft_doc::Pos,
-    (w, h, float): (f32, f32, &wordcraft_doc::para::Float),
-) -> (f32, f32) {
-    if float.rel_w.is_some() || float.rel_h.is_some() {
-        session.layout().object(at, session.page_hint).map_or((w, h), |placed| (placed.rect.w, placed.rect.h))
-    } else {
-        (w, h)
     }
 }
 

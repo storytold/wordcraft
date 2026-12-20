@@ -307,7 +307,7 @@ fn controls(tab: &str) -> Vec<Control> {
             m("Theme Fonts", "design.themeFonts"),
             m("Paragraph Spacing", "design.paragraphSpacing"),
             c("Effects", "design.effects"),
-            c("Set as Default", "design.setDefault"),
+            d("Set as Default", "designSetDefault"),
             m("Watermark", "design.watermark"),
             m("Page Color", "design.pageColor"),
             m("Page Borders", "design.pageBorders"),
@@ -346,7 +346,7 @@ fn controls(tab: &str) -> Vec<Control> {
             c("Bibliography", "references.bibliography"),
             c("Insert Caption", "references.caption"),
             c("Insert Table of Figures", "references.tableOfFigures"),
-            c("Update Table", "references.updateFigures"),
+            c("Update Generated Lists", "references.updateFigures"),
             c("Cross-reference", "insert.crossReference"),
             c("Mark Entry", "references.markEntry"),
             c("Insert Index", "references.index"),
@@ -391,8 +391,8 @@ fn controls(tab: &str) -> Vec<Control> {
             c("Track Changes", "review.trackChanges"),
             m("Display for Review", "review.markup"),
             c("Reviewing Pane", "review.changes"),
-            m("Accept", "review.accept"),
-            m("Reject", "review.reject"),
+            p("Accept", "review.accept", serde_json::json!({"next": true})),
+            p("Reject", "review.reject", serde_json::json!({"next": true})),
             c("Previous", "review.previousChange"),
             c("Next", "review.nextChange"),
             c("Compare", "review.compare"),
@@ -517,8 +517,13 @@ fn backstage_controls() -> &'static [KeytipControl<'static>] {
         crate::backstage::KEYTIPS
             .iter()
             .map(|(page, letter)| {
-                KeytipControl::new(CommandRef::with_params("ui.backstage", serde_json::json!({ "page": page })), page, Some(letter))
+                KeytipControl::new(CommandRef::with_params("ui.backstage", serde_json::json!({ "value": true, "page": page })), page, Some(letter))
             })
+            .chain(std::iter::once(KeytipControl::new(
+                CommandRef::with_params("ui.backstage", serde_json::json!({ "value": true, "page": "print" })),
+                "print",
+                Some("V"),
+            )))
             .collect()
     })
 }

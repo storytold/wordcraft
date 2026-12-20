@@ -62,6 +62,7 @@ mod options;
 mod paint;
 mod picture;
 mod tags;
+mod viewer_prefs;
 
 #[cfg(test)]
 use export::Fit;
