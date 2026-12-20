@@ -350,9 +350,12 @@ fn page_fill(s: &mut Session, v: &Value) -> CmdResult {
             // a tile or flip) leaves its kind, tile, flip and rotation alone.
             let previous = s.doc.settings.page_gradient.clone();
             let scaled = previous.as_ref().is_some_and(|g| matches!(g.kind, GradientKind::Linear { scaled: true, .. }));
-            let kind = match p::f32(v, "angle") {
-                Some(angle) => GradientKind::Linear { angle: angle.rem_euclid(360.0), scaled },
+            let kind = match v.get("angle") {
                 None => previous.as_ref().map_or(GradientKind::Linear { angle: 90.0, scaled: false }, |g| g.kind),
+                Some(angle) => {
+                    let angle = angle.as_f64().filter(|a| a.is_finite()).ok_or_else(|| CmdError::Params("`angle` must be a finite number".into()))?;
+                    GradientKind::Linear { angle: (angle as f32).rem_euclid(360.0), scaled }
+                }
             };
             let (tile, rot_with_shape, flip) = previous.as_ref().map_or((None, false, GradientFlip::None), |g| (g.tile, g.rot_with_shape, g.flip));
             let g = Gradient { stops, kind, tile, rot_with_shape, flip };
@@ -369,12 +372,20 @@ fn page_fill(s: &mut Session, v: &Value) -> CmdResult {
             }
         }
         "pattern" => {
-            let preset = p::str(v, "preset").unwrap_or("ltDnDiag");
+            let preset = match v.get("preset") {
+                None => "ltDnDiag",
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => return Err(CmdError::Params("`preset` must be a string".into())),
+            };
             if !PagePattern::known(preset) {
                 return Err(CmdError::Params(format!("unknown pattern preset `{preset}`")));
             }
-            let fore = hex(v, "fore").unwrap_or(Rgb::BLACK);
-            let back = hex(v, "back").unwrap_or(Rgb::WHITE);
+            let colour = |key: &str, default: Rgb| match v.get(key) {
+                None => Ok(default),
+                Some(_) => hex(v, key).ok_or_else(|| CmdError::Params(format!("`{key}` must be RRGGBB"))),
+            };
+            let fore = colour("fore", Rgb::BLACK)?;
+            let back = colour("back", Rgb::WHITE)?;
             s.doc.settings.page_pattern = Some(PagePattern { preset: preset.to_string(), fore, back, transparency });
             s.doc.settings.page_picture = None;
             s.doc.settings.page_gradient = None;
@@ -422,8 +433,12 @@ fn gradient_stops(s: &Session, v: &Value) -> Result<Vec<GradStop>, CmdError> {
     let overall = transparency(v, 0.0)?;
     let accent = s.doc.settings.theme_colors.get(4).copied().unwrap_or(Rgb(0x15, 0x60, 0x82));
     let Some(list) = v.get("stops") else {
-        let start = hex(v, "start").unwrap_or(accent);
-        let end = hex(v, "end").unwrap_or(Rgb::WHITE);
+        let colour = |key: &str, default: Rgb| match v.get(key) {
+            None => Ok(default),
+            Some(_) => hex(v, key).ok_or_else(|| CmdError::Params(format!("`{key}` must be RRGGBB"))),
+        };
+        let start = colour("start", accent)?;
+        let end = colour("end", Rgb::WHITE)?;
         return Ok(vec![GradStop { pos: 0.0, color: start, transparency: overall }, GradStop { pos: 100.0, color: end, transparency: overall }]);
     };
     let list = list
@@ -724,5 +739,24 @@ mod tests {
         assert_eq!(resolve(&s, "Heading1"), (0.0, 0.0));
         assert_eq!(resolve(&s, "Heading2"), (0.0, 0.0));
         assert_eq!(resolve(&s, "Subtitle"), (0.0, 0.0));
+    }
+
+    /// An optional field that is present but malformed is refused, not replaced by a default:
+    /// the fill stays as it was and the caller knows the request failed.
+    #[test]
+    fn malformed_optional_page_fill_fields_are_refused() {
+        let mut s = Session::new(Document::from_text("Intro"));
+        s.run("design.pageFill", &json!({"fill": "pattern", "preset": "ltDnDiag", "fore": "000000", "back": "FFFFFF"})).unwrap();
+        for bad in [
+            json!({"fill": "pattern", "fore": "not-a-colour"}),
+            json!({"fill": "pattern", "back": "12345"}),
+            json!({"fill": "pattern", "preset": 7}),
+            json!({"fill": "gradient", "start": "nope", "end": "FFFFFF"}),
+            json!({"fill": "gradient", "start": "000000", "end": "FFFFFF", "angle": "sideways"}),
+        ] {
+            assert!(s.run("design.pageFill", &bad).is_err(), "refused: {bad}");
+        }
+        let p = s.doc.settings.page_pattern.as_ref().expect("the valid pattern stays");
+        assert_eq!((p.fore, p.back), (Rgb::BLACK, Rgb::WHITE));
     }
 }

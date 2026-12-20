@@ -838,7 +838,7 @@ impl WordApp {
             if opened_name.is_some_and(|opened| opened.eq_ignore_ascii_case(&name)) {
                 name = format!("{stem} (1).{file_ext}");
             }
-            let _ = self.finish_pick(after, Some(name));
+            let _ = self.finish_pick(after, Some(name), None);
         } else {
             let _ = self.ask_file(self.export_request(ext), after);
         }
@@ -1079,7 +1079,14 @@ mod picture_dispatch_tests {
         let id = files.answer(Picked::Contents(vec![("picked.png".into(), b"not encoded".to_vec())])).expect("the picker is open");
         app.session.add_document(wordcraft_doc::Document::new());
         assert_ne!(app.session.document_id(), picked_for, "the window shows another document while the picker is open");
-        assert_eq!(app.file_dialog.as_ref().map(|d| d.id), Some(id), "the background picker is still the window's dialog");
+        assert_eq!(
+            app.file_dialog.as_ref().and_then(|d| match d.pick {
+                FilePick::Submitted(id) => Some(id),
+                FilePick::Queued(_) => None,
+            }),
+            Some(id),
+            "the background picker is still the window's dialog"
+        );
         let before = app.background.fill.clone();
         let result = app.poll_file_dialog().expect("the answer is handled");
         assert!(result.is_ok(), "the stale answer is finished cleanly: {result:?}");
@@ -1178,7 +1185,7 @@ mod picture_dispatch_tests {
                 files.answer(Picked::Contents(vec![("picked.png".into(), b"not encoded".to_vec())]));
             } else {
                 std::fs::write(&picked_path, crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap()).unwrap();
-                files.answer(Picked::Paths(vec![picked_path.to_string_lossy().into_owned()]));
+                files.answer(Picked::Paths(vec![picked_path.to_string_lossy().into_owned().into()]));
             }
             app.poll_file_dialog().expect("the answer is handled").unwrap();
             if !bytes {
@@ -1216,13 +1223,13 @@ mod picture_dispatch_tests {
         let (mut app, files) = held_app();
         app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
         confine(roots.as_ref(), || app.pick_background_picture());
-        files.answer(Picked::Paths(vec![outside.to_string_lossy().into_owned()]));
+        files.answer(Picked::Paths(vec![outside.to_string_lossy().into_owned().into()]));
         let before = app.background.fill.clone();
         let refused = app.poll_file_dialog().expect("the answer is handled");
         assert!(refused.is_err(), "a path outside the picker's read root is refused: {refused:?}");
         assert_eq!(app.background.fill, before, "the refused path did not become the draft");
         confine(roots.as_ref(), || app.pick_background_picture());
-        files.answer(Picked::Paths(vec![inside.to_string_lossy().into_owned()]));
+        files.answer(Picked::Paths(vec![inside.to_string_lossy().into_owned().into()]));
         app.poll_file_dialog().expect("the answer is handled").expect("a path inside the root is accepted");
         assert!(
             matches!(app.background.fill, crate::format_background::DraftFill::Picture { ref data, .. } if data.is_some()),
@@ -1246,7 +1253,7 @@ mod picture_dispatch_tests {
         let (mut app, files) = held_app();
         app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
         app.pick_background_picture();
-        files.answer(Picked::Paths(vec![path.to_string_lossy().into_owned()]));
+        files.answer(Picked::Paths(vec![path.to_string_lossy().into_owned().into()]));
         app.poll_file_dialog().expect("the answer is handled").unwrap();
         std::fs::write(&path, &later).unwrap();
         let params = app.background.params();

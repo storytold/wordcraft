@@ -742,7 +742,9 @@ pub(crate) fn draw_page_picture(ctx: &mut RenderContext, doc: &Document, page: &
     let Some(pic) = &doc.settings.page_picture else { return };
     let Some(bytes) = doc.media.get(&pic.media) else { return };
     let Some((nw, nh)) = wordcraft_geom::picture::background_size(bytes).map(|(w, h)| (f64::from(w), f64::from(h))) else { return };
-    let (w, h) = (page.w as f64, (page.h as f64).min(1e6));
+    // The picture covers the document page, not the Print Markup comment column beside it.
+    let Some(fill) = page_fill_rect(page) else { return };
+    let (w, h) = (fill.width(), fill.height().min(1e6));
     if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
         return;
     }
@@ -1063,12 +1065,15 @@ pub(crate) fn page_gradient_paint(
 ) -> Option<wordcraft_layout::display::Paint> {
     use wordcraft_layout::display::Paint;
     let (p0, p1) = page_gradient_line(page, g)?;
-    let stops: Vec<(f32, wordcraft_doc::props::Rgb, f32)> = g
+    let mut stops: Vec<(f32, wordcraft_doc::props::Rgb, f32)> = g
         .stops
         .iter()
         .filter(|s| s.pos.is_finite())
         .map(|s| ((s.pos / 100.0).clamp(0.0, 1.0), ink(s.color), 1.0 - s.transparency.clamp(0.0, 100.0) / 100.0))
         .collect();
+    // A document file can keep its stops out of order; the raster and the caret sample the
+    // same line, so both read them in position order.
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
     (stops.len() >= 2).then_some(Paint::Linear { p0, p1, stops })
 }
 
@@ -1077,17 +1082,17 @@ pub(crate) fn page_gradient_paint(
 fn draw_page_gradient(ctx: &mut RenderContext, doc: &Document, page: &Page, view: Affine, opts: &crate::RenderOptions) {
     let Some(g) = &doc.settings.page_gradient else { return };
     let (Some(rect), Some((p0, p1))) = (page_fill_rect(page), page_gradient_line(page, g)) else { return };
-    let stops: Vec<peniko::ColorStop> = g
+    let mut ordered: Vec<(f32, peniko::ColorStop)> = g
         .stops
         .iter()
         .filter(|s| s.pos.is_finite())
         .map(|s| {
-            peniko::ColorStop::from((
-                (f64::from(s.pos) / 100.0).clamp(0.0, 1.0) as f32,
-                crate::color(opts.ink(s.color), 1.0 - s.transparency.clamp(0.0, 100.0) / 100.0),
-            ))
+            let pos = (f64::from(s.pos) / 100.0).clamp(0.0, 1.0) as f32;
+            (pos, peniko::ColorStop::from((pos, crate::color(opts.ink(s.color), 1.0 - s.transparency.clamp(0.0, 100.0) / 100.0))))
         })
         .collect();
+    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let stops: Vec<peniko::ColorStop> = ordered.into_iter().map(|(_, s)| s).collect();
     if stops.len() < 2 {
         return;
     }
@@ -1218,7 +1223,11 @@ fn in_pattern_tile(t: &wordcraft_doc::PatternTile, x: f32, y: f32) -> bool {
     for [x0, y0, x1, y1, width] in &t.strokes {
         let (dx, dy) = (x1 - x0, y1 - y0);
         let len2 = dx * dx + dy * dy;
-        let k = if len2 > 0.0 { (((x - x0) * dx + (y - y0) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        // Butt caps, as the PDF strokes: a point past either end is outside the stroke.
+        let k = if len2 > 0.0 { ((x - x0) * dx + (y - y0) * dy) / len2 } else { 0.0 };
+        if !(k > 0.0 && k < 1.0) {
+            continue;
+        }
         let (px, py) = (x0 + dx * k, y0 + dy * k);
         if (x - px).hypot(y - py) <= width / 2.0 {
             return true;

@@ -694,7 +694,7 @@ fn paint_gradient(p: &egui::Painter, rect: Rect, stops: &[GradStop], direction: 
     match gradient_mesh(rect, stops, direction) {
         Some(mesh) => p.with_clip_rect(rect.intersect(p.clip_rect())).add(egui::Shape::mesh(mesh)),
         None => p.rect_filled(rect, 0.0, over_paper(*first)),
-    }
+    };
 }
 
 /// The mesh [`paint_gradient`] draws: bands perpendicular to the gradient direction, one row a
@@ -899,7 +899,7 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
     let a = (1.0 - transparency.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
     let tint = Color32::WHITE.gamma_multiply(a);
     if fill_type.eq_ignore_ascii_case("tile") {
-        for (cell, uv) in tile_cells(tex.size(), rect, 28.0) {
+        for (cell, uv) in tile_cells(tex.size_vec2(), rect, 28.0) {
             p.image(tex.id(), cell, uv, tint);
         }
     } else {
