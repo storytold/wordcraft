@@ -535,6 +535,9 @@ impl Session {
         self.clamp_selection();
         let edit_after = self.edit_after.take().unwrap_or_else(|| self.sel.clone());
         self.edit_after = edit_after_before;
+        if selection_only && pushed && !no_op {
+            self.mark_selection_only_step();
+        }
         if spec.mutates
             && !no_op
             && !selection_only

@@ -524,6 +524,30 @@ fn selection_only_gestures_do_not_mark_the_document_dirty() {
     assert_eq!((s.sel.anchor.off, s.sel.focus.off), (0, 0), "undo restores the caret");
 }
 
+/// A selection-only step stays clean across a save, which changes the core revision after the
+/// step's snapshot was taken.
+#[test]
+fn a_saved_selection_only_step_stays_clean_across_undo_and_redo() {
+    let mut s = session("alpha beta");
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    let dir = scratch("selection-save");
+    let path = dir.join("selection.docx");
+    let path = path.to_string_lossy().to_string();
+    s.run("file.saveAs", &json!({"path": path})).unwrap();
+    assert!(!s.dirty, "saving cleans the document");
+    let map = text_map(&mut s);
+    let pts = around(word_box(&map, 6, 10));
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("select"), "{out}");
+    s.run("file.saveAs", &json!({"path": path})).unwrap();
+    assert!(!s.dirty, "the selection gesture and its save are clean");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(!s.dirty, "undoing the selection-only step after a save stays clean");
+    s.run("edit.redo", &json!({})).unwrap();
+    assert!(!s.dirty, "redoing the selection-only step after a save stays clean");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A gesture in another paragraph ends an active equation editing session, so the words typed
 /// after it land at the gesture's caret instead of jumping back into the equation's paragraph.
 #[test]

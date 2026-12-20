@@ -563,6 +563,36 @@ fn enclosed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
     if a >= b {
         return None;
     }
+    // The map must cover the range without gaps, as `crossed` requires for a deletion: a
+    // per-row cap or a missing paragraph must not let the selection span text the map omits.
+    if a.story == b.story && a.path == b.path {
+        let mut covered: Vec<(usize, usize)> = Vec::new();
+        for row in &text.rows {
+            if row.story != a.story || row.path != a.path {
+                continue;
+            }
+            for c in &row.cells {
+                if c.end <= a.off || c.pos.off >= b.off {
+                    continue;
+                }
+                if c.pos.off < a.off || c.end > b.off {
+                    return None;
+                }
+                covered.push((c.pos.off, c.end));
+            }
+        }
+        covered.sort_unstable();
+        let mut cursor = a.off;
+        for (start, end) in covered {
+            if start > cursor {
+                return None;
+            }
+            cursor = cursor.max(end);
+        }
+        if cursor != b.off {
+            return None;
+        }
+    }
     // One logical selection: every mapped non-whitespace character between the first and the
     // last enclosed ones must itself be enclosed; spaces between adjacent words may be skipped.
     for row in &text.rows {
@@ -1416,6 +1446,14 @@ mod tests {
         let poly = vec![[90.0, 90.0], [230.0, 90.0], [230.0, 130.0], [90.0, 130.0]];
         let Some((a, b)) = enclosed(&poly, &contiguous) else { panic!("contiguous words still select") };
         assert_eq!((a.off, b.off), (0, 10));
+    }
+
+    #[test]
+    fn a_loop_rejects_a_selection_whose_map_has_a_gap() {
+        let mut text = page(&["alpha"]);
+        text.rows[0].cells.remove(2);
+        let g = classify(&loop_around(Rect::new(95.0, 95.0, 60.0, 22.0)), &text);
+        assert_ne!(g.map(|g| g.name()), Some("select"), "a byte range the map does not cover is not selected");
     }
 
     #[test]
