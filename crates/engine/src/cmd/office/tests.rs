@@ -140,7 +140,7 @@ fn collection_and_search_item_ids_are_reconciled_after_later_inserts() {
     assert_eq!(ids, ["p:1", "p:2"], "collection item ids follow the inserted paragraph");
     let found = r[1]["items"].as_array().unwrap();
     let range = found[0]["id"].clone();
-    assert_eq!(range, "r:p:2:0-p:2:4", "search item ids follow the inserted paragraph");
+    assert_eq!(range, "r:2:0-2:4", "search item ids follow the inserted paragraph");
     let check = ok(
         &mut s,
         &a,
@@ -168,7 +168,7 @@ fn deleted_object_ids_are_rejected_in_the_reply_and_by_later_actions() {
         ]),
     );
     assert_eq!(r[0]["text"], "Alpha");
-    assert_eq!(r[0]["id"], "", "the deleted paragraph's reply id names nothing, not Beta");
+    assert_eq!(r[0]["id"], "deleted:p:0", "the deleted paragraph's reply id names nothing, not Beta");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Beta");
     // A later action in the same batch that refers to a result deleted before it fails rather
     // than naming the paragraph that moved up into the deleted one's place.

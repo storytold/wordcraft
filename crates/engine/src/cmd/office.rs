@@ -160,12 +160,19 @@ fn current_id(id: &str, since: usize) -> Option<String> {
     })
 }
 
+/// An id for an object a later action deleted: it names nothing (it has no `p:`/`r:` prefix for
+/// `parse_id` to read), while staying distinct so two deleted collection items never share one
+/// cached entry (#8297).
+fn deleted_id(id: &str) -> String {
+    format!("deleted:{id}")
+}
+
 /// Rewrites the ids in one reply result in place: its own `id` and any collection/search item
 /// ids, which the Office.js client caches as objects of their own (#8297).
 fn reconcile_ids(v: &mut Value, since: usize) {
     let Some(obj) = v.as_object_mut() else { return };
     if let Some(id) = obj.get("id").and_then(Value::as_str).map(str::to_string) {
-        let current = current_id(&id, since).unwrap_or_default();
+        let current = current_id(&id, since).unwrap_or_else(|| deleted_id(&id));
         if current != id {
             obj.insert("id".into(), json!(current));
         }
@@ -276,7 +283,7 @@ fn with_results(a: &Action, results: &[Value]) -> Action {
                                 .get(i as usize)
                                 .and_then(|r| r.get("id"))
                                 .and_then(Value::as_str)
-                                .map(|id| json!(current_id(id, i as usize).unwrap_or_default()))
+                                .map(|id| json!(current_id(id, i as usize).unwrap_or_else(|| deleted_id(id))))
                                 .unwrap_or(json!("")),
                             None => v.clone(),
                         })
