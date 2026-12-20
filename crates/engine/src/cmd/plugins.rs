@@ -172,8 +172,13 @@ pub fn install_requirements(s: &mut Session, plugin: &str, root: &std::path::Pat
     const MAX_INSTALLS: usize = 64;
     let (mut installed, mut failed) = (Vec::new(), Vec::new());
     let mut seen: Vec<String> = vec![plugin.to_string()];
+    let mut walked: Vec<String> = Vec::new();
     let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::from([(plugin.to_string(), 0)]);
     while let Some((pid, depth)) = queue.pop_front() {
+        if walked.contains(&pid) || walked.len() >= MAX_INSTALLS {
+            continue;
+        }
+        walked.push(pid.clone());
         for m in wordcraft_plugin::missing(&pid).into_iter().filter(|m| !m.optional) {
             if seen.contains(&m.id) || installed.len() + failed.len() >= MAX_INSTALLS {
                 continue;
@@ -208,6 +213,17 @@ pub fn install_requirements(s: &mut Session, plugin: &str, root: &std::path::Pat
                     }
                 }
                 Err(e) => failed.push(json!({"id": m.id, "error": e})),
+            }
+        }
+        // A dependency that is installed may itself hold a missing requirement: walk it too,
+        // within the same depth and cycle limits (#8297).
+        if depth + 1 < MAX_DEPTH
+            && let Some(p) = wordcraft_plugin::get(&pid)
+        {
+            for r in &p.manifest.requires.addins {
+                if wordcraft_plugin::get(&r.id).is_some() && !walked.contains(&r.id) {
+                    queue.push_back((r.id.clone(), depth + 1));
+                }
             }
         }
     }
