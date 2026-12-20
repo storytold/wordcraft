@@ -415,10 +415,19 @@ fn page_fill(s: &mut Session, v: &Value) -> CmdResult {
                     kind.to_string()
                 }
             };
-            let title = s.doc.settings.page_picture.as_ref().map_or_else(String::new, |p| p.title.clone());
+            // The title names the picture, not the background slot: keep it only while the media
+            // stays the same; a different picture starts without one.
+            let previous = s.doc.settings.page_picture.as_ref();
+            let title = previous.filter(|p| p.media == media).map_or_else(String::new, |p| p.title.clone());
+            // A gradient or pattern stores its fallback in `page_color`; that colour is not this
+            // picture's paper, so it must not remain as the background behind it.
+            let had_fill = s.doc.settings.page_gradient.is_some() || s.doc.settings.page_pattern.is_some();
             s.doc.settings.page_picture = Some(wordcraft_doc::PagePicture { media, fill_type, title, transparency });
             s.doc.settings.page_gradient = None;
             s.doc.settings.page_pattern = None;
+            if had_fill {
+                s.doc.settings.page_color = None;
+            }
         }
         other => return Err(CmdError::Params(format!("unknown fill `{other}`"))),
     }
