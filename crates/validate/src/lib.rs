@@ -489,7 +489,9 @@ fn classify_doctype_entry(
 
     let rels_owner = rels_owner_name(entry_name).filter(|owner| entry_name.eq_ignore_ascii_case(&rels_part_name(owner)));
     let lower = entry_name.to_ascii_lowercase();
-    let entry_content_type = pkg.content_types.of(entry_name);
+    let entry_ct = pkg.content_types.entry(entry_name);
+    let entry_content_type = entry_ct.map(package::ContentTypeEntry::value);
+    let entry_essence = entry_ct.map(package::ContentTypeEntry::essence);
 
     // Base `is_tolerated` precedence: internal forms on diagram definitions or footnotes rels,
     // and external forms on XHTML altChunk targets, resolve to their tolerated/altChunk role
@@ -505,7 +507,7 @@ fn classify_doctype_entry(
         }
     }
     if matches!(form, DoctypeForm::ExternalOnly(_))
-        && entry_content_type.map(package::media_essence) == Some("application/xhtml+xml")
+        && entry_essence == Some("application/xhtml+xml")
         && alt_chunk_targets.get_or_insert_with(|| relationship_targets(pkg, "aFChunk")).contains(lower.as_str())
     {
         return Some(DoctypeRole::XhtmlAltChunk);
@@ -575,7 +577,7 @@ fn classify_doctype_entry(
     if let Some(diagram_role) = diagram_definition_role(entry_name) {
         return Some(diagram_role);
     }
-    if entry_content_type.map(package::media_essence) == Some("application/xhtml+xml")
+    if entry_essence == Some("application/xhtml+xml")
         && alt_chunk_targets.get_or_insert_with(|| relationship_targets(pkg, "aFChunk")).contains(lower.as_str())
     {
         return Some(DoctypeRole::XhtmlAltChunk);
@@ -1613,7 +1615,7 @@ fn retain_skipped_text_xml_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>
     let by_id = package::relationship_bindings(rp);
     ids.retain(|id| match by_id.resolve(id.as_str()) {
         Resolution::One(rel) => {
-            rel.target_abs.as_deref().and_then(|target| pkg.content_types.of(target)).is_some_and(|ct| package::media_essence(ct) == "text/xml")
+            rel.target_abs.as_deref().and_then(|target| pkg.content_types.entry(target)).is_some_and(|ct| ct.essence() == "text/xml")
         }
         Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => false,
     });
@@ -1641,10 +1643,7 @@ fn retain_native_ink_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>, capp
     };
     let by_id = package::relationship_bindings(rp);
     let is_ink = |rel: &package::Rel| {
-        rel.target_abs
-            .as_deref()
-            .and_then(|target| pkg.content_types.of(target))
-            .is_some_and(|ct| package::media_essence(ct) == "application/inkml+xml")
+        rel.target_abs.as_deref().and_then(|target| pkg.content_types.entry(target)).is_some_and(|ct| ct.essence() == "application/inkml+xml")
     };
     let ink_targets = by_id.values().any(&is_ink);
     ids.retain(|id| matches!(by_id.resolve(id.as_str()), Resolution::One(rel) if is_ink(rel)));
@@ -1882,12 +1881,12 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
             }
             let Resolution::One(rel) = by_id.resolve(id.as_str()) else { continue };
             let Some(target) = &rel.target_abs else { continue };
-            let Some(ct) = pkg.content_types.of(target) else { continue };
-            if package::media_essence(ct) != "text/xml" {
+            let Some(ct) = pkg.content_types.entry(target) else { continue };
+            if ct.essence() != "text/xml" {
                 acc.add(
                     &CONTENTPART_TYPE,
                     Some(owner.clone()),
-                    format!("w:contentPart in {owner} references {target} (relationship {id}), whose content type is {ct}, not text/xml"),
+                    format!("w:contentPart in {owner} references {target} (relationship {id}), whose content type is {}, not text/xml", ct.value()),
                 );
             }
         }
@@ -2543,10 +2542,10 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                     continue;
                 }
             }
-            let Some(ct) = pkg.content_types.of(target) else { continue };
+            let Some(ct) = pkg.content_types.entry(target) else { continue };
             // Plain `application/xml` matches by essence to agree with `ContentTypes::of_is_xml`
             // on parameter-bearing values; OOXML/MS-DOCX catalogue types stay exact-match.
-            let matches_required = if want == package::XML_CONTENT_TYPE { package::media_essence(ct) == want } else { ct == want };
+            let matches_required = if want == package::XML_CONTENT_TYPE { ct.essence() == want } else { ct.value() == want };
             if matches_required {
                 continue;
             }
@@ -2561,9 +2560,10 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 Resolution::Ambiguous(_) => target.clone(),
             };
             let message = format!(
-                "relationship {} ({kind}) in {} targets {part}, whose content type {ct} is not the required {}",
+                "relationship {} ({kind}) in {} targets {part}, whose content type {} is not the required {}",
                 r.id,
                 rp.name,
+                ct.value(),
                 package::display_content_type(want)
             );
             match kind {
@@ -11037,28 +11037,45 @@ mod budget_tests {
             }
         }
 
-        // Negative controls matching parameter-free rules.
+        // Negative controls matching parameter-free rules and preserving parameter text verbatim.
         let unconsumed_text = validate_bytes(&tiny_zip(&[
-            ("[Content_Types].xml", content_types_with_override("word/data.xml", "text/xml; charset=utf-8")),
+            ("[Content_Types].xml", content_types_with_override("word/data.xml", r#"TEXT/XML  ; Note=&quot;café;a=b&quot;; Charset=UTF-8"#)),
             ("_rels/.rels", package_rels()),
             ("word/document.xml", document()),
             ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="r1" Type="{NS_R}/customXml" Target="data.xml"/>"#))),
             ("word/data.xml", b"<?xml version=\"1.0\"?><root/>".to_vec()),
         ]));
+        let unconsumed_mismatch = unconsumed_text
+            .findings
+            .iter()
+            .find(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/data.xml"))
+            .unwrap_or_else(|| panic!("unconsumed text/xml with params must still emit CT-MISMATCH: {unconsumed_text:?}"));
+        let expected_text_display = r#"text/xml  ; Note="café;a=b"; Charset=UTF-8"#;
         assert!(
-            unconsumed_text.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/data.xml")),
-            "unconsumed text/xml; charset=utf-8 must still emit CT-MISMATCH: {unconsumed_text:?}"
+            unconsumed_mismatch.message.contains(&format!(
+                "whose content type {expected_text_display} is not the required {}",
+                package::display_content_type(package::XML_CONTENT_TYPE)
+            )),
+            "CT-MISMATCH must preserve parameter text and pre-semicolon gap verbatim: {}",
+            unconsumed_mismatch.message
         );
         let cp_app_xml = validate_bytes(&tiny_zip(&[
-            ("[Content_Types].xml", content_types_with_override("word/data.xml", "application/xml; charset=utf-8")),
+            ("[Content_Types].xml", content_types_with_override("word/data.xml", r#"APPLICATION/XML  ; Note=&quot;café;a=b&quot;; Charset=UTF-8"#)),
             ("_rels/.rels", package_rels()),
             ("word/document.xml", doc_with_mce_and_w14(r#"<w:p><w:r><w:contentPart r:id="r1"/></w:r></w:p>"#)),
             ("word/_rels/document.xml.rels", rels(r#"<Relationship Id="r1" Type="http://example.com/cp" Target="data.xml"/>"#)),
             ("word/data.xml", b"<?xml version=\"1.0\"?><root/>".to_vec()),
         ]));
+        let cp_app_mismatch = cp_app_xml
+            .findings
+            .iter()
+            .find(|f| f.rule == "CONTENTPART-TYPE" && f.part.as_deref() == Some("word/document.xml"))
+            .unwrap_or_else(|| panic!("w:contentPart targeting application/xml with params must still emit CONTENTPART-TYPE: {cp_app_xml:?}"));
+        let expected_app_display = r#"application/xml  ; Note="café;a=b"; Charset=UTF-8"#;
         assert!(
-            cp_app_xml.findings.iter().any(|f| f.rule == "CONTENTPART-TYPE" && f.part.as_deref() == Some("word/document.xml")),
-            "w:contentPart targeting application/xml; charset=utf-8 must still emit CONTENTPART-TYPE: {cp_app_xml:?}"
+            cp_app_mismatch.message.contains(&format!("whose content type is {expected_app_display}, not text/xml")),
+            "CONTENTPART-TYPE must preserve parameter text and pre-semicolon gap verbatim: {}",
+            cp_app_mismatch.message
         );
     }
 
@@ -11104,17 +11121,35 @@ mod budget_tests {
             assert_eq!(finding_signature(&report), finding_signature(&control), "skipped {ct}: {report:?}");
             assert!(report.coverage_notes.iter().any(|n| n.contains("AlternateContent")), "skipped {ct}: {:?}", report.coverage_notes);
         }
-        // Negative check: skipped w:contentPart targeting non-text/xml with parameters stays unexempt.
+        // Negative check: skipped w:contentPart targeting non-text/xml with parameters stays unexempt
+        // and does not produce an extra CONTENTPART-TYPE finding.
         let skipped_octet = validate_bytes(&tiny_zip(&[
-            ("[Content_Types].xml", content_types_with_override("word/data.xml", "application/octet-stream; charset=utf-8")),
+            (
+                "[Content_Types].xml",
+                content_types_with_override("word/data.xml", r#"APPLICATION/OCTET-STREAM  ; Note=&quot;café;a=b&quot;; Charset=UTF-8"#),
+            ),
             ("_rels/.rels", package_rels()),
             ("word/document.xml", doc_with_mce_and_w14(skipped_body)),
             ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="r1" Type="{NS_R}/customXml" Target="data.xml"/>"#))),
             ("word/data.xml", b"payload".to_vec()),
         ]));
+        let octet_mismatch = skipped_octet
+            .findings
+            .iter()
+            .find(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/data.xml"))
+            .unwrap_or_else(|| panic!("skipped non-text/xml with params must still emit CT-MISMATCH: {skipped_octet:?}"));
+        let expected_octet_display = r#"application/octet-stream  ; Note="café;a=b"; Charset=UTF-8"#;
         assert!(
-            skipped_octet.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/data.xml")),
-            "skipped non-text/xml with params must still emit CT-MISMATCH: {skipped_octet:?}"
+            octet_mismatch.message.contains(&format!(
+                "whose content type {expected_octet_display} is not the required {}",
+                package::display_content_type(package::XML_CONTENT_TYPE)
+            )),
+            "CT-MISMATCH must preserve parameter text and pre-semicolon gap verbatim: {}",
+            octet_mismatch.message
+        );
+        assert!(
+            !skipped_octet.findings.iter().any(|f| f.rule == "CONTENTPART-TYPE"),
+            "skipped non-text/xml control must not emit an extra CONTENTPART-TYPE: {skipped_octet:?}"
         );
     }
 
@@ -11144,15 +11179,25 @@ mod budget_tests {
             }
         }
         let cp_ink = validate_bytes(&tiny_zip(&[
-            ("[Content_Types].xml", content_types_with_override("word/ink.xml", "application/inkml+xml; charset=utf-8")),
+            (
+                "[Content_Types].xml",
+                content_types_with_override("word/ink.xml", r#"Application/InkML+XML  ; Note=&quot;café;a=b&quot;; Charset=UTF-8"#),
+            ),
             ("_rels/.rels", package_rels()),
             ("word/document.xml", doc_with_mce_and_w14(active_body)),
             ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="r1" Type="{NS_R}/customXml" Target="ink.xml"/>"#))),
             ("word/ink.xml", b"<?xml version=\"1.0\"?><ink xmlns=\"http://www.w3.org/2003/InkML\"/>".to_vec()),
         ]));
+        let cp_ink_mismatch = cp_ink
+            .findings
+            .iter()
+            .find(|f| f.rule == "CONTENTPART-TYPE" && f.part.as_deref() == Some("word/document.xml"))
+            .unwrap_or_else(|| panic!("w:contentPart targeting application/inkml+xml with params must still emit CONTENTPART-TYPE: {cp_ink:?}"));
+        let expected_ink_display = r#"application/inkml+xml  ; Note="café;a=b"; Charset=UTF-8"#;
         assert!(
-            cp_ink.findings.iter().any(|f| f.rule == "CONTENTPART-TYPE" && f.part.as_deref() == Some("word/document.xml")),
-            "w:contentPart targeting application/inkml+xml; charset=utf-8 must still emit CONTENTPART-TYPE: {cp_ink:?}"
+            cp_ink_mismatch.message.contains(&format!("whose content type is {expected_ink_display}, not text/xml")),
+            "CONTENTPART-TYPE must preserve parameter text and pre-semicolon gap verbatim: {}",
+            cp_ink_mismatch.message
         );
     }
 
@@ -11183,7 +11228,12 @@ mod budget_tests {
             .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/chunk.xhtml"))
             .unwrap_or_else(|| panic!("control missing XML-DOCTYPE: {pub_control:?}"));
         assert_eq!((control_dt.severity, control_dt.evidence), (Severity::Warning, Evidence::ByConstruction));
-        for ct in ["application/xhtml+xml; charset=utf-8", "APPLICATION/XHTML+XML; Charset=UTF-8", "application/xhtml+xml ; charset=utf-8"] {
+        for (ct, expected_display) in [
+            ("application/xhtml+xml; charset=utf-8", "application/xhtml+xml; charset=utf-8"),
+            ("APPLICATION/XHTML+XML; Charset=UTF-8", "application/xhtml+xml; Charset=UTF-8"),
+            ("application/xhtml+xml ; charset=utf-8", "application/xhtml+xml ; charset=utf-8"),
+            (r#"APPLICATION/XHTML+XML  ; Note=&quot;café;a=b&quot;; Charset=UTF-8"#, r#"application/xhtml+xml  ; Note="café;a=b"; Charset=UTF-8"#),
+        ] {
             let zip = run_xhtml(ct, pub_dtd, true);
             let report = validate_bytes(&zip);
             let dt = report
@@ -11197,9 +11247,18 @@ mod budget_tests {
                 "xhtml PUBLIC {ct}: {report:?}"
             );
             // customXml still expects application/xml and preserves parameter text verbatim in CT-MISMATCH.
+            let mismatch = report
+                .findings
+                .iter()
+                .find(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/chunk.xhtml"))
+                .unwrap_or_else(|| panic!("xhtml PUBLIC {ct} missing CT-MISMATCH: {report:?}"));
             assert!(
-                report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/chunk.xhtml")),
-                "xhtml PUBLIC {ct} missing CT-MISMATCH: {report:?}"
+                mismatch.message.contains(&format!(
+                    "whose content type {expected_display} is not the required {}",
+                    package::display_content_type(package::XML_CONTENT_TYPE)
+                )),
+                "xhtml PUBLIC {ct}: CT-MISMATCH must preserve parameter text and pre-semicolon gap verbatim: {}",
+                mismatch.message
             );
 
             let internal_zip = run_xhtml(ct, r#"<!DOCTYPE html [<!ENTITY unused "x">]>"#, false);
