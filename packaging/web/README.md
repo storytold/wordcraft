@@ -8,6 +8,7 @@ static site in `wordcraft-web-<version>/`:
 | `index.html` | The page. It loads everything through relative URLs. |
 | `wordcraft-web-<hash>.js` | wasm-bindgen glue (generated, ES module) |
 | `wordcraft-web-<hash>_bg.wasm` | The app, about 13 MB, or 5 MB with compression |
+| `robots.txt`, `404.html` | Crawler policy and a standalone page for missing routes or assets |
 | `_headers`, `.htaccess` | Sample header rules for Netlify/Cloudflare Pages and Apache |
 
 There is no server-side code. Upload the folder's contents anywhere that serves static files.
@@ -17,7 +18,12 @@ There is no server-side code. Upload the folder's contents anywhere that serves 
 All URLs in `index.html` are relative (`public_url = "./"` in `apps/wordcraft-web/Trunk.toml`),
 so the site works at a domain root (`https://example.com/`), under a prefix
 (`https://example.com/tools/wordcraft/`) and from a CDN bucket. The asset names carry a content
-hash, so they can be cached forever. Only `index.html` needs revalidation.
+hash, so they can be cached forever. The unfingerprinted HTML and crawler policy can be revalidated.
+
+Trunk copies `robots.txt` and `404.html` into the site without fingerprinting their names.
+Hosts such as Cloudflare Pages recognize a root-level `404.html` and return their missing-page
+response for an unknown asset instead of falling back to the editor shell. When hosting under
+a path prefix, the domain's root `robots.txt` remains the crawler policy for that domain.
 
 ## Required server settings
 
