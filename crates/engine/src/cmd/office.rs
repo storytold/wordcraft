@@ -99,41 +99,48 @@ fn note(edit: Edit) {
     });
 }
 
-/// A path as it is after `edit`.
-fn shift_path(path: &mut Path, edit: &Edit) {
+/// A path as it is after `edit`, or false when the edit deleted the paragraph it names.
+fn shift_path(path: &mut Path, edit: &Edit) -> bool {
     let (at, delta) = match edit {
         Edit::InsertPara(at) => (at, 1i64),
         Edit::RemovePara(at) => (at, -1i64),
-        Edit::Text(..) => return,
+        Edit::Text(..) => return true,
     };
     let n = at.0.len();
     if path.0.len() < n || path.0.get(..n - 1) != at.0.get(..n - 1) {
-        return;
+        return true;
     }
-    let (Some(mine), Some(theirs)) = (path.0.get(n - 1).copied(), at.0.last().copied()) else { return };
+    if delta < 0 && path.0 == at.0 {
+        return false;
+    }
+    let (Some(mine), Some(theirs)) = (path.0.get(n - 1).copied(), at.0.last().copied()) else { return true };
     let moves = if delta > 0 { mine >= theirs } else { mine > theirs };
     if moves && let Some(x) = path.0.get_mut(n - 1) {
         *x = (i64::from(mine) + delta).max(0) as u32;
     }
+    true
 }
 
-/// An id handed out by action `since` as it reads after the edits the later actions made.
-fn current_id(id: &str, since: usize) -> String {
+/// An id handed out by action `since` as it reads after the edits the later actions made, or
+/// `None` when a later action deleted the object it names.
+fn current_id(id: &str, since: usize) -> Option<String> {
     EDITS.with(|e| {
         let e = e.borrow();
         let edits: Vec<&Edit> = e.1.iter().filter(|(a, _)| *a > since).map(|(_, x)| x).collect();
         if edits.is_empty() {
-            return id.to_string();
+            return Some(id.to_string());
         }
         if let Some(path) = id.strip_prefix("p:").and_then(parse_path) {
             let mut path = path;
             for edit in edits {
-                shift_path(&mut path, edit);
+                if !shift_path(&mut path, edit) {
+                    return None;
+                }
             }
-            return para_id(&path);
+            return Some(para_id(&path));
         }
         if let Some((a, b)) = id.strip_prefix("r:").and_then(|r| r.split_once('-')) {
-            let (Some(mut a), Some(mut b)) = (parse_pos(a), parse_pos(b)) else { return id.to_string() };
+            let (Some(mut a), Some(mut b)) = (parse_pos(a), parse_pos(b)) else { return Some(id.to_string()) };
             for edit in edits {
                 for (pos, is_end) in [(&mut a, false), (&mut b, true)] {
                     if let Edit::Text(path, off, delta) = edit {
@@ -142,13 +149,32 @@ fn current_id(id: &str, since: usize) -> String {
                             pos.off = (pos.off as isize + delta).max(*off as isize) as usize;
                         }
                     }
-                    shift_path(&mut pos.path, edit);
+                    if !shift_path(&mut pos.path, edit) {
+                        return None;
+                    }
                 }
             }
-            return range_id(&a, &b);
+            return Some(range_id(&a, &b));
         }
-        id.to_string()
+        Some(id.to_string())
     })
+}
+
+/// Rewrites the ids in one reply result in place: its own `id` and any collection/search item
+/// ids, which the Office.js client caches as objects of their own (#8297).
+fn reconcile_ids(v: &mut Value, since: usize) {
+    let Some(obj) = v.as_object_mut() else { return };
+    if let Some(id) = obj.get("id").and_then(Value::as_str).map(str::to_string) {
+        let current = current_id(&id, since).unwrap_or_default();
+        if current != id {
+            obj.insert("id".into(), json!(current));
+        }
+    }
+    if let Some(items) = obj.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items {
+            reconcile_ids(item, since);
+        }
+    }
 }
 
 /// A settings load returns the add-in's saved object verbatim, not a host object with an id to
@@ -223,19 +249,15 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
             }
         }
     }
-    // Later actions may have shifted the objects earlier actions created. Return ids that still
-    // name those objects in the committed document, so a client caching them writes to the right
-    // object on its next sync (#8297).
+    // Later actions may have shifted—or deleted—the objects earlier actions created. Return ids
+    // that still name those objects in the committed document, including the ids inside
+    // collection and search results, so a client caching them writes to the right object on its
+    // next sync and never names a paragraph that moved into a deleted one's place (#8297).
     for (i, v) in results.iter_mut().enumerate() {
         if is_settings_load(&actions[i]) {
             continue;
         }
-        if let Some(id) = v.get("id").and_then(Value::as_str) {
-            let current = current_id(id, i);
-            if current != id {
-                v["id"] = json!(current);
-            }
-        }
+        reconcile_ids(v, i);
     }
     Ok(results)
 }
@@ -254,7 +276,7 @@ fn with_results(a: &Action, results: &[Value]) -> Action {
                                 .get(i as usize)
                                 .and_then(|r| r.get("id"))
                                 .and_then(Value::as_str)
-                                .map(|id| json!(current_id(id, i as usize)))
+                                .map(|id| json!(current_id(id, i as usize).unwrap_or_default()))
                                 .unwrap_or(json!("")),
                             None => v.clone(),
                         })

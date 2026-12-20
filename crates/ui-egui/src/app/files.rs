@@ -69,6 +69,9 @@ impl WordApp {
             match step {
                 GuardStep::Ask(doc) => return self.ask_prompt(doc, reason.take()),
                 GuardStep::Cancelled => {
+                    if self.closing.as_ref().is_some_and(|c| c.then == "file.open") {
+                        crate::plugin_ui::open_cancelled(self);
+                    }
                     self.cancel_closing();
                     return Ok(json!({"done": false}));
                 }
@@ -198,7 +201,21 @@ impl WordApp {
         if !self.activate_close_owner(closing.window, closing.document) {
             return Err("the document the prompt asked about has been replaced".into());
         }
-        self.execute_held_back(&closing.then, closing.params).map(|r| json!({"done": true, "result": r}))
+        let then_open = closing.then == "file.open";
+        let open_path = then_open.then(|| closing.params.get("path").and_then(Value::as_str).map(str::to_string)).flatten();
+        let r = match self.execute_held_back(&closing.then, closing.params) {
+            Ok(r) => r,
+            Err(e) => {
+                if then_open {
+                    crate::plugin_ui::open_cancelled(self);
+                }
+                return Err(e);
+            }
+        };
+        if then_open && let Some(path) = open_path {
+            crate::plugin_ui::finish_pending_open(self, &path, &r);
+        }
+        Ok(json!({"done": true, "result": r}))
     }
 
     /// Activate the recorded owner, never an arbitrary view of the same document.

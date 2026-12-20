@@ -161,6 +161,7 @@ impl WordApp {
             print_gen: _,
             font_generation: _,
             plugin_install: _,
+            plugin_open: _,
             // A live session is the session's, whichever window shows it.
             collab: _,
             office: _,

@@ -196,6 +196,9 @@ struct Room {
     now: u64,
     /// Updates from viewers, dropped.
     dropped: u32,
+    /// `/prepare` answers to fail before succeeding, and how many have been sent (#8297).
+    fail_prepares: usize,
+    prepare_calls: u32,
 }
 
 fn docx_with(text: &str, name: &str) -> Vec<u8> {
@@ -224,6 +227,8 @@ impl Room {
             next_save: 1,
             now: 10_000,
             dropped: 0,
+            fail_prepares: 0,
+            prepare_calls: 0,
         }
     }
 
@@ -479,6 +484,12 @@ impl Room {
                         self.control_all(json!({"type": "saved", "at": 1, "modified": false}));
                     }
                     Action::Prepare { token, .. } => {
+                        self.prepare_calls += 1;
+                        if self.fail_prepares > 0 {
+                            self.fail_prepares -= 1;
+                            self.tabs[i].events.push(Event::Prepared(Err("offline".into())));
+                            continue;
+                        }
                         let seed = !self.seeded && self.lease.is_none();
                         if seed {
                             self.lease = Some(token);
@@ -664,6 +675,48 @@ fn a_seeder_that_leaves_hands_the_seed_over() {
     assert_eq!(room.tabs[b].live.phase, Phase::Live);
     assert!(room.tabs[b].text().contains("Handed over"));
     assert!(room.doc_text().contains("Handed over"));
+}
+
+#[test]
+fn a_failed_reseed_prepare_retries_until_it_gets_the_lease() {
+    let mut room = Room::new("Plan.docx", docx_with("Handed over", "Plan.docx"));
+    let a = room.open("ada", true);
+    room.tabs[a].hold_fetch = true;
+    room.settle();
+    let b = room.open("bo", true);
+    room.settle();
+    room.fail_prepares = 1;
+    let url = room.tabs[a].live.cfg.socket_url();
+    room.connect(a, &url);
+    room.drop_tab(a);
+    room.settle();
+    assert_eq!(room.prepare_calls, 2, "the failed prepare was retried");
+    assert!(room.tabs[b].fetches >= 1, "the retry got the lease and fetched the file");
+    assert_eq!(room.tabs[b].live.phase, Phase::Live);
+    assert!(room.tabs[b].text().contains("Handed over"));
+}
+
+#[test]
+fn a_failed_reseed_prepare_stops_retrying_when_the_client_leaves() {
+    let mut room = Room::new("Plan.docx", docx_with("Handed over", "Plan.docx"));
+    let a = room.open("ada", true);
+    room.tabs[a].hold_fetch = true;
+    room.settle();
+    let b = room.open("bo", true);
+    room.settle();
+    room.fail_prepares = 100;
+    let url = room.tabs[a].live.cfg.socket_url();
+    room.connect(a, &url);
+    room.drop_tab(a);
+    room.settle();
+    assert!(room.prepare_calls >= 1);
+    let t = &mut room.tabs[b];
+    t.live.close(&mut t.s);
+    let calls = room.prepare_calls;
+    for _ in 0..40 {
+        room.step();
+    }
+    assert_eq!(room.prepare_calls, calls, "a closed client does not keep asking for the lease");
 }
 
 #[test]

@@ -116,27 +116,24 @@ impl Ref {
 }
 
 /// What a sync waits for: loads (the action's index, the object's path, how its items are
-/// named), references (the reference, the action answering its id) and listings (the action, the
-/// key its items are kept under, how they're named).
+/// named, and the generation they were queued at), references (the reference, the action
+/// answering its id) and listings (the action, the key its items are kept under, how they're
+/// named, and the generation they were queued at).
 pub struct Pending {
-    loads: Vec<(usize, Path, Option<Named>)>,
+    loads: Vec<(usize, Path, Option<Named>, u64)>,
     refs: Vec<(usize, usize)>,
-    listings: Vec<(usize, Path, Named)>,
+    listings: Vec<(usize, Path, Named, u64)>,
 }
 
 #[derive(Default)]
 pub struct Ctx {
-    /// The stamp of the last `set` and of the last `load`, per property: an older load's answer
-    /// must not hide a write made while it was in flight (#8297).
+    /// The stamp of the last `set`, per property: a load queued before it must not let its
+    /// answer hide the write made while it was in flight (#8297).
     set_at: std::collections::HashMap<(String, String), u64>,
-    loaded_at: std::collections::HashMap<(String, String), u64>,
-    /// The stamp of the last load asking for an object's defaults (no properties named): every
-    /// property that answers is older than a later set.
-    loaded_all_at: std::collections::HashMap<String, u64>,
     stamp: u64,
     queue: Vec<Json>,
-    loads: Vec<(usize, Path, Option<Named>)>,
-    listings: Vec<(usize, Path, Named)>,
+    loads: Vec<(usize, Path, Option<Named>, u64)>,
+    listings: Vec<(usize, Path, Named, u64)>,
     refs: Vec<Ref>,
     listed: usize,
     cache: HashMap<String, Map<String, Json>>,
@@ -229,9 +226,9 @@ impl Ctx {
         self.queue.len() - 1
     }
 
-    fn push_load(&mut self, path: &[Json], props: Vec<String>, items: Option<Named>) {
+    fn push_load(&mut self, path: &[Json], props: Vec<String>, items: Option<Named>, stamp: u64) {
         let i = self.push(json!({"op": "load", "path": path, "props": props}));
-        self.loads.push((i, path.to_vec(), items));
+        self.loads.push((i, path.to_vec(), items, stamp));
     }
 
     /// Queues loading `props` of the object at `path`. A property path (`font/bold`) loads that
@@ -272,29 +269,18 @@ impl Ctx {
         }
         let had_items = items.is_some();
         if let Some(list) = items {
-            self.loaded_at.insert((key(path), "items".to_string()), stamp);
-            for p in &list {
-                self.loaded_at.insert((key(path), p.clone()), stamp);
-            }
             let mut props = vec!["items".to_string()];
             props.extend(list);
-            self.push_load(path, props, items_named);
+            self.push_load(path, props, items_named, stamp);
         }
         if !own.is_empty() {
-            for p in &own {
-                self.loaded_at.insert((key(path), p.clone()), stamp);
-            }
-            self.push_load(path, own, None);
+            self.push_load(path, own, None, stamp);
         } else if nested.is_empty() && !had_items {
             // No properties named: every default the host answers is this load's.
-            self.loaded_all_at.insert(key(path), stamp);
-            self.push_load(path, own, None);
+            self.push_load(path, own, None, stamp);
         }
         for (sub, list) in nested {
-            for p in &list {
-                self.loaded_at.insert((key(&sub), p.clone()), stamp);
-            }
-            self.push_load(&sub, list, None);
+            self.push_load(&sub, list, None, stamp);
         }
         Ok(())
     }
@@ -333,7 +319,7 @@ impl Ctx {
         let i = self.push(json!({"op": "call", "path": path, "method": method, "args": args}));
         self.listed += 1;
         let at = child(path, json!({"listing": self.listed, "m": method}));
-        self.listings.push((i, at.clone(), named));
+        self.listings.push((i, at.clone(), named, self.stamp));
         at
     }
 
@@ -368,23 +354,30 @@ impl Ctx {
         (ready, pending)
     }
 
-    fn keep_items(&mut self, path: &[Json], props: &Map<String, Json>, named: Option<Named>) {
-        // A collection's items become objects of their own: `paragraphs.items[0].text`.
+    fn keep_items(&mut self, path: &[Json], props: &Map<String, Json>, named: Option<Named>, stamp: u64) {
+        // A property set after this load was queued wins over its answer; the check is against
+        // the generation the load was queued at, so a later load cannot make an earlier reply
+        // look current. Collection items are objects of their own and are checked on their own
+        // paths (`paragraphs.items[0].text`).
+        let fresh_at = |set_at: &std::collections::HashMap<(String, String), u64>, at: &[Json], fields: &Map<String, Json>| -> Map<String, Json> {
+            fields
+                .iter()
+                .filter(|(p, _)| !set_at.get(&(key(at), (*p).clone())).is_some_and(|s| *s > stamp))
+                .map(|(p, v)| (p.clone(), v.clone()))
+                .collect()
+        };
         if let (Some(named), Some(Json::Array(items))) = (named, props.get("items")) {
             for item in items {
                 if let Some(id) = item.get("id").and_then(id_string)
                     && let Json::Object(fields) = item
                 {
-                    self.cache.entry(key(&named.path(json!(id)))).or_default().extend(fields.clone());
+                    let at = named.path(json!(id));
+                    let fresh = fresh_at(&self.set_at, &at, fields);
+                    self.cache.entry(key(&at)).or_default().extend(fresh);
                 }
             }
         }
-        let stale = |p: &str| {
-            let k = (key(path), p.to_string());
-            let loaded = [self.loaded_at.get(&k).copied(), self.loaded_all_at.get(&key(path)).copied()].into_iter().flatten().max();
-            self.set_at.get(&k).is_some_and(|s| loaded.is_some_and(|l| *s > l))
-        };
-        let fresh: Map<String, Json> = props.iter().filter(|(p, _)| !stale(p)).map(|(p, v)| (p.clone(), v.clone())).collect();
+        let fresh = fresh_at(&self.set_at, path, props);
         self.cache.entry(key(path)).or_default().extend(fresh);
     }
 
@@ -412,14 +405,14 @@ impl Ctx {
                 self.cache.entry(key(&at)).or_default().insert("id".into(), json!(id));
             }
         }
-        for (i, path, named) in pending.loads {
+        for (i, path, named, stamp) in pending.loads {
             if let Some(Json::Object(props)) = results.get(i) {
-                self.keep_items(&path, props, named);
+                self.keep_items(&path, props, named, stamp);
             }
         }
-        for (i, path, named) in pending.listings {
+        for (i, path, named, stamp) in pending.listings {
             if let Some(Json::Object(props)) = results.get(i) {
-                self.keep_items(&path, props, Some(named));
+                self.keep_items(&path, props, Some(named), stamp);
             }
         }
         Ok(Json::Array(results.to_vec()))
@@ -607,6 +600,35 @@ mod tests {
         c.apply(pending, &json!({"results": [{"text": "old", "style": "Normal"}]})).unwrap();
         assert_eq!(c.get(&body(), "text"), Some(&json!("new")));
         assert_eq!(c.get(&body(), "style"), Some(&json!("Normal")), "a default the load alone knows is kept");
+    }
+
+    #[test]
+    fn a_later_load_does_not_restore_an_earlier_answer_over_a_set() {
+        let mut c = Ctx::new();
+        let font = child(&body(), prop("font"));
+        c.load(&body(), &["font/bold".into()], None).unwrap();
+        let (_, first) = c.take();
+        c.set(&font, "bold", json!(true));
+        c.load(&body(), &["font/bold".into()], None).unwrap();
+        let (_, second) = c.take();
+        // The earlier load's answer arrives after the set and the later load were queued.
+        c.apply(first, &json!({"results": [{"bold": false}]})).unwrap();
+        assert_eq!(c.get(&font, "bold"), Some(&json!(true)), "the earlier load's generation skips its stale answer");
+        c.apply(second, &json!({"results": [{"bold": true}]})).unwrap();
+        assert_eq!(c.get(&font, "bold"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn collection_item_fields_keep_a_set_made_while_the_load_is_in_flight() {
+        let mut c = Ctx::new();
+        let paras = child(&body(), prop("paragraphs"));
+        let item = Named::Paragraph.path(json!("p:0"));
+        c.load(&paras, &["items/text".into()], Some(Named::Paragraph)).unwrap();
+        let (_, pending) = c.take();
+        c.set(&item, "text", json!("new"));
+        c.apply(pending, &json!({"results": [{"items": [{"id": "p:0", "text": "old"}]}]})).unwrap();
+        assert_eq!(c.get(&item, "text"), Some(&json!("new")), "the item's older loaded text doesn't replace the set");
+        assert_eq!(c.get(&paras, "items").and_then(Json::as_array).map(Vec::len), Some(1));
     }
 
     #[test]

@@ -455,6 +455,9 @@ pub struct Live {
     queued_bytes: usize,
     attempts: u32,
     retry_at: Option<u64>,
+    /// A failed `/prepare` (reseed) retry: attempts made and when the next one is due (#8297).
+    prepare_attempts: u32,
+    prepare_at: Option<u64>,
     /// The room's document was built here from the file (`collab.share`) and the server hasn't
     /// confirmed it (`seeded`) yet.
     seeding: bool,
@@ -490,6 +493,8 @@ impl Live {
             queued_bytes: 0,
             attempts: 0,
             retry_at: None,
+            prepare_attempts: 0,
+            prepare_at: None,
             seeding: false,
             modified: None,
             others: Vec::new(),
@@ -618,6 +623,16 @@ impl Live {
             self.retry_at = None;
             self.connect();
         }
+        if self.phase == Phase::Waiting {
+            if let Some(at) = self.prepare_at
+                && now >= at
+            {
+                self.prepare_at = None;
+                self.out.push(Action::Prepare { url: format!("{}/prepare", self.cfg.api), token: self.cfg.token.clone() });
+            }
+        } else {
+            self.prepare_at = None;
+        }
         self.pump(s);
     }
 
@@ -711,6 +726,8 @@ impl Live {
         }
         if self.phase == Phase::Waiting && s.active_room().is_some_and(|r| !r.joining) {
             self.phase = Phase::Live;
+            self.prepare_at = None;
+            self.prepare_attempts = 0;
             self.show(s);
         }
     }
@@ -864,6 +881,8 @@ impl Live {
             "modified" => self.set_modified(s, b("modified")),
             "seeded" => {
                 self.seeding = false;
+                self.prepare_at = None;
+                self.prepare_attempts = 0;
                 self.set_modified(s, b("modified"));
             }
             "notice" => {
@@ -890,6 +909,8 @@ impl Live {
                 if self.cfg.view || self.cfg.api.is_empty() {
                     return;
                 }
+                self.prepare_attempts = 0;
+                self.prepare_at = None;
                 self.out.push(Action::Prepare { url: format!("{}/prepare", self.cfg.api), token: self.cfg.token.clone() });
             }
             "expired" => self.expired(s),
@@ -955,6 +976,8 @@ impl Live {
         self.engine_status(s, "offline");
         self.phase = Phase::Expired;
         self.retry_at = None;
+        self.prepare_at = None;
+        self.prepare_attempts = 0;
         self.disconnect(4401, "expired");
     }
 
@@ -968,6 +991,8 @@ impl Live {
         self.engine_status(s, "offline");
         self.phase = Phase::Failed;
         self.retry_at = None;
+        self.prepare_at = None;
+        self.prepare_attempts = 0;
         self.disconnect(1000, "failed");
     }
 
@@ -1026,13 +1051,27 @@ impl Live {
         match r {
             Ok(v) if v.get("seed").and_then(Json::as_bool) == Some(true) && self.phase == Phase::Waiting => {
                 // The lease is ours: a new connection seeds the room.
+                self.prepare_at = None;
+                self.prepare_attempts = 0;
                 self.disconnect(1000, "reseed");
                 self.fetch();
             }
-            Ok(_) => {}
+            Ok(_) => {
+                // Someone else has the lease or seeded the room: this client needs no retry.
+                self.prepare_at = None;
+                self.prepare_attempts = 0;
+            }
             Err(e) => {
                 log::warn!("craft-live: prepare: {e}");
                 let _ = s;
+                // The socket can stay open, so the reconnect timer never runs: retry while
+                // still joining for the seed lease, stopping if another editor seeds or this
+                // client leaves (#8297).
+                if self.phase == Phase::Waiting && !self.cfg.view && !self.cfg.api.is_empty() {
+                    let delay = BACKOFF_MS.get(self.prepare_attempts as usize).or(BACKOFF_MS.last()).copied().unwrap_or(30_000);
+                    self.prepare_attempts = self.prepare_attempts.saturating_add(1);
+                    self.prepare_at = Some(self.now.saturating_add(delay));
+                }
             }
         }
     }
@@ -1161,6 +1200,8 @@ impl Live {
         self.disconnect(1000, "closed");
         self.leave_engine(s);
         self.retry_at = None;
+        self.prepare_at = None;
+        self.prepare_attempts = 0;
         self.phase = Phase::Closed;
     }
 }

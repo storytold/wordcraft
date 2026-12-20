@@ -123,6 +123,72 @@ fn settings_payload_ids_are_not_reconciled_with_later_edits() {
 }
 
 #[test]
+fn collection_and_search_item_ids_are_reconciled_after_later_inserts() {
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000011", "ReadWriteDocument");
+    let mut s = session("Alpha\nBeta");
+    let r = ok(
+        &mut s,
+        &a,
+        json!([
+            {"op": "load", "path": paragraphs(), "props": ["items", "text"]},
+            {"op": "call", "path": body(), "method": "search", "args": ["Beta"]},
+            {"op": "call", "path": body(), "method": "insertParagraph", "args": ["X", "Start"]},
+        ]),
+    );
+    let items = r[0]["items"].as_array().unwrap();
+    let ids: Vec<&str> = items.iter().map(|it| it["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["p:1", "p:2"], "collection item ids follow the inserted paragraph");
+    let found = r[1]["items"].as_array().unwrap();
+    let range = found[0]["id"].clone();
+    assert_eq!(range, "r:p:2:0-p:2:4", "search item ids follow the inserted paragraph");
+    let check = ok(
+        &mut s,
+        &a,
+        json!([
+            {"op": "load", "path": by_id(&json!(ids[0])), "props": ["text"]},
+            {"op": "load", "path": by_id(&json!(ids[1])), "props": ["text"]},
+            {"op": "load", "path": [{"p": "document"}, {"m": "getRangeById", "a": [range]}], "props": ["text"]},
+        ]),
+    );
+    assert_eq!(check[0]["text"], "Alpha");
+    assert_eq!(check[1]["text"], "Beta");
+    assert_eq!(check[2]["text"], "Beta");
+}
+
+#[test]
+fn deleted_object_ids_are_rejected_in_the_reply_and_by_later_actions() {
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000012", "ReadWriteDocument");
+    let mut s = session("Alpha\nBeta");
+    let r = ok(
+        &mut s,
+        &a,
+        json!([
+            {"op": "load", "path": then(&paragraphs(), json!([{"m": "getFirst"}])), "props": ["id", "text"]},
+            {"op": "call", "path": by_id(&json!({"result": 0})), "method": "delete"},
+        ]),
+    );
+    assert_eq!(r[0]["text"], "Alpha");
+    assert_eq!(r[0]["id"], "", "the deleted paragraph's reply id names nothing, not Beta");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Beta");
+    // A later action in the same batch that refers to a result deleted before it fails rather
+    // than naming the paragraph that moved up into the deleted one's place.
+    let mut s = session("Alpha\nBeta");
+    let e = sync(
+        &mut s,
+        &a,
+        json!([
+            {"op": "load", "path": then(&paragraphs(), json!([{"m": "getFirst"}])), "props": ["id", "text"]},
+            {"op": "call", "path": by_id(&json!({"result": 0})), "method": "delete"},
+            {"op": "load", "path": by_id(&json!({"result": 0})), "props": ["text"]},
+        ]),
+    )
+    .unwrap_err();
+    assert_eq!(e["code"], "ItemNotFound");
+    assert_eq!(e["action"], 2);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Alpha\nBeta", "the failed batch changed nothing");
+}
+
+#[test]
 fn paragraphs_are_added_formatted_read_and_deleted() {
     let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000001", "ReadWriteDocument");
     let mut s = session("First\nSecond");

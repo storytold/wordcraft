@@ -374,6 +374,67 @@ fn load_unpacked(app: &mut WordApp, dir: &std::path::Path, force: bool) -> Resul
     app.run("plugins.load", json!({"path": dir, "force": force}))
 }
 
+/// What follows an add-in's `open` request once its document has actually opened: its dialog
+/// (shown then, bound to the opened document) and its read-only notice. Stored while the open
+/// waits for a password prompt; dropped if that prompt is cancelled (#8297).
+pub(crate) struct DeferredOpen {
+    path: String,
+    plugin: String,
+    read_only: bool,
+    dialog: Option<Value>,
+}
+
+fn apply_open_result(app: &mut WordApp, d: DeferredOpen) {
+    // `readOnly`: WordCraft has no read-only opening, so say what the document got instead of
+    // letting the add-in's ask pass unnoticed (#8297).
+    if d.read_only {
+        app.status(
+            tl!("WordCraft opened this document for editing: it cannot open a document read-only, so the add-in's request was not honored.")
+                .to_string(),
+        );
+    }
+    if let Some(raw) = d.dialog {
+        show_dialog(app, &d.plugin, raw);
+    }
+}
+
+fn show_dialog(app: &mut WordApp, plugin: &str, raw: Value) {
+    match wordcraft_plugin::dialog::parse_dialog(&raw) {
+        Ok(d) if app.dialog.is_none() => {
+            // Bound to the document open now: another one later takes no command from it (#8297).
+            let mut dialog = crate::plugin_dialog::PluginDialog::new(plugin, d);
+            dialog.document = Some(app.session.document_id());
+            app.dialog = Some(crate::office_dialog::OfficeDialog::Plugin(Box::new(dialog)));
+        }
+        Ok(_) => log::info!("add-in {plugin}: its dialog waits for nothing; another dialog is open"),
+        Err(e) => app.status(e),
+    }
+}
+
+/// A deferred `open` finished opening `path` (a later action or the password prompt answered);
+/// show its dialog and read-only notice now, or keep waiting while another step is pending.
+pub(crate) fn finish_pending_open(app: &mut WordApp, path: &str, result: &Value) {
+    let Some(d) = app.plugin_open.take() else { return };
+    if d.path != path {
+        app.plugin_open = Some(d);
+        return;
+    }
+    if result.get("pending").is_some() {
+        app.plugin_open = Some(d);
+        return;
+    }
+    if result.get("done").and_then(Value::as_bool) == Some(false) || result.get("cancelled").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
+    apply_open_result(app, d);
+}
+
+/// The pending open was cancelled (password prompt cancelled, open refused): discard its dialog
+/// and notice rather than letting them run over the document that is still open (#8297).
+pub(crate) fn open_cancelled(app: &mut WordApp) {
+    app.plugin_open = None;
+}
+
 /// After an add-in command the user ran (a ribbon button, a menu item, a dialog's OK): opens the
 /// file it asked for through File › Open's path (so unsaved changes are asked about first), then
 /// shows the dialog it asked for. A script running `plugins.run` gets both in the result instead.
@@ -386,6 +447,7 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
             app.status(e);
         }
     }
+    let dialog = result.get("dialog").filter(|d| !d.is_null()).cloned();
     if let Some(o) = result.get("open").filter(|o| !o.is_null()) {
         match wordcraft_plugin::dialog::parse_open(o) {
             Ok(o) => {
@@ -393,32 +455,37 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
                 if let Some(label) = o.label {
                     params["label"] = json!(label);
                 }
+                let deferred = DeferredOpen { path: o.path.clone(), plugin: plugin.to_string(), read_only: o.read_only, dialog };
                 match app.run("file.open", params) {
-                    Err(e) => app.status(e),
-                    // `readOnly`: WordCraft has no read-only opening, so say what the document got
-                    // instead of letting the add-in's ask pass unnoticed (#8297).
-                    Ok(_) if o.read_only => app.status(
-                        tl!("WordCraft opened this document for editing: it cannot open a document read-only, so the add-in's request was not honored.")
-                            .to_string(),
-                    ),
-                    Ok(_) => {}
+                    Err(e) => {
+                        app.status(e);
+                        return;
+                    }
+                    Ok(v) if v.get("pending").is_some() => {
+                        // The open has not happened yet (a password prompt, say): show the
+                        // dialog and notice only when it succeeds, and drop them if cancelled.
+                        if deferred.dialog.is_some() || deferred.read_only {
+                            app.plugin_open = Some(deferred);
+                        }
+                        return;
+                    }
+                    Ok(v) if v.get("done").and_then(Value::as_bool) == Some(false) || v.get("cancelled").and_then(Value::as_bool) == Some(true) => {
+                        return;
+                    }
+                    Ok(_) => {
+                        apply_open_result(app, deferred);
+                        return;
+                    }
                 }
             }
-            Err(e) => app.status(e),
+            Err(e) => {
+                app.status(e);
+                return;
+            }
         }
     }
-    if let Some(d) = result.get("dialog").filter(|d| !d.is_null()) {
-        match wordcraft_plugin::dialog::parse_dialog(d) {
-            // Not over a question the open asked (Save Changes): the open goes first.
-            Ok(d) if app.dialog.is_none() => {
-                // Bound to the document open now: another one later takes no command from it (#8297).
-                let mut dialog = crate::plugin_dialog::PluginDialog::new(plugin, d);
-                dialog.document = Some(app.session.document_id());
-                app.dialog = Some(crate::office_dialog::OfficeDialog::Plugin(Box::new(dialog)));
-            }
-            Ok(_) => log::info!("add-in {plugin}: its dialog waits for nothing; another dialog is open"),
-            Err(e) => app.status(e),
-        }
+    if let Some(d) = dialog {
+        show_dialog(app, plugin, d);
     }
 }
 
@@ -853,5 +920,58 @@ mod tests {
         assert!(newly_blocked(&[same], &[a.clone()]).is_empty(), "the same dependent is already confirmed");
         let new = newly_blocked(&[other], &[a]);
         assert_eq!(new.len(), 1, "a different dependent needs its own confirmation even with the same message");
+    }
+
+    fn locked_doc(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("wordcraft-plugin-open-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("locked.docx");
+        let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Locked away"));
+        s.run("file.save", &json!({"path": path.to_string_lossy(), "password": "sesame"})).unwrap();
+        (dir, path)
+    }
+
+    fn open_request(path: &std::path::Path) -> Value {
+        json!({
+            "open": {"path": path.to_string_lossy(), "readOnly": true},
+            "dialog": {"title": "After open", "kind": "message", "command": "go"}
+        })
+    }
+
+    #[test]
+    fn a_pending_open_shows_its_dialog_and_readonly_notice_only_after_the_file_opens() {
+        let (dir, path) = locked_doc("success");
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Open")), crate::Services::default());
+        let before = app.session.document_id();
+        after_run(&mut app, "org.wordcraft.pending-open", &open_request(&path));
+        assert!(app.dialog.is_none(), "the dialog waits for the open, not the save prompt or password box");
+        assert!(!app.status.as_ref().is_some_and(|s| s.text.contains("opened this document for editing")), "no read-only notice before the open");
+        // The password prompt's answer re-runs file.open with the password through `execute`.
+        app.execute("file.open", json!({"path": path.to_string_lossy(), "password": "sesame"})).unwrap();
+        assert_ne!(app.session.document_id(), before, "the requested document opened");
+        let Some(crate::office_dialog::OfficeDialog::Plugin(d)) = &app.dialog else { panic!("the dialog shows after the open") };
+        assert_eq!(d.document, Some(app.session.document_id()), "bound to the opened document");
+        assert_eq!(d.dialog.title, "After open");
+        assert!(app.status.as_ref().is_some_and(|s| s.text.contains("opened this document for editing")), "the read-only notice shows only now");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancelled_open_discards_its_deferred_dialog_and_notice() {
+        let (dir, path) = locked_doc("cancel");
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Open")), crate::Services::default());
+        after_run(&mut app, "org.wordcraft.pending-open", &open_request(&path));
+        assert!(app.plugin_open.is_some(), "the open waits for the password prompt");
+        let ctx = crate::test_harness::context();
+        crate::dialogs::host::close_all(&mut app, &ctx);
+        assert!(app.plugin_open.is_none(), "cancelling the password prompt drops the pending dialog");
+        app.execute("file.open", json!({"path": path.to_string_lossy(), "password": "sesame"})).unwrap();
+        assert!(app.dialog.is_none(), "the cancelled request brings no dialog back");
+        assert!(
+            !app.status.as_ref().is_some_and(|s| s.text.contains("opened this document for editing")),
+            "the cancelled request brings no read-only notice"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

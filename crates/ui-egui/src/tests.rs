@@ -4668,6 +4668,23 @@ fn touchpad_and_mouse_scroll_speed_scaling_and_preferences() {
     assert_eq!(restored.ui.scroll_speed, ScrollSpeed::Fast);
 }
 
+/// A dialog opened for one document cannot run its command against another one if `press_ok`
+/// runs after the switch and before the next draw (#8297).
+#[test]
+fn press_ok_closes_a_plugin_dialog_whose_document_is_no_longer_shown() {
+    let mut a = app();
+    let first = a.session.document_id();
+    a.run("file.new", json!({})).unwrap();
+    assert_ne!(a.session.document_id(), first, "another document is shown");
+    let spec = wordcraft_plugin::dialog::parse_dialog(&json!({"title": "Old", "kind": "message", "command": "go"})).unwrap();
+    let mut d = crate::plugin_dialog::PluginDialog::new("org.wordcraft.gone", spec);
+    d.document = Some(first);
+    a.dialog = Some(crate::office_dialog::OfficeDialog::Plugin(Box::new(d)));
+    assert!(!crate::plugin_dialog::press_ok(&mut a), "nothing ran");
+    assert!(a.dialog.is_none(), "the stale dialog closed");
+    assert!(status_text(&a).unwrap_or("").contains("another document"), "{:?}", status_text(&a));
+}
+
 /// #7069: AutoSave doesn't write over a file another program changed after it was saved here: it
 /// says so in the status bar and stops until the user saves.
 #[test]

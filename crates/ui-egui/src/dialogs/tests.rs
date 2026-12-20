@@ -358,6 +358,18 @@ fn the_macros_button_opens_a_dialog_that_runs_deletes_and_records() {
     assert!(!is_open(h.state(), "macros"));
 }
 
+/// The Share dialog is modal as the other standalone dialogs are: the window behind it gets no
+/// pointer or keyboard input while it is open (#8297).
+#[test]
+fn the_share_dialog_has_a_modal_barrier() {
+    let mut app = app_with("Share me");
+    app.run("ui.dialog", json!({"name": "collabShare"})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(3);
+    assert!(matches!(h.state().dialog, Some(crate::office_dialog::OfficeDialog::Share(_))), "the Share dialog opened");
+    assert!(h.ctx.memory(|m| m.top_modal_layer().is_some()), "Share sets a modal layer");
+}
+
 // ---------------------------------------------------------------- command search
 
 /// #819: the text a shortcut sends with its key isn't typed into the box it opened, whether it
