@@ -87,6 +87,8 @@ pub struct Panes {
     pub current: usize,
     /// Pages running a function command (no pane): key → add-in.
     pub function_pages: Vec<(String, String)>,
+    /// The document each hidden function page was opened for (#8297).
+    pub function_documents: std::collections::HashMap<String, u64>,
     /// Function commands not finished yet.
     pub calls: Vec<FunctionCall>,
     next_call: u64,
@@ -218,6 +220,7 @@ pub fn run_function(app: &mut WordApp, plugin: &str, url: &str, function: &str, 
     host.load_hidden(&k, url, &allowed_origins(plugin, url));
     if !app.office.function_pages.iter().any(|(fk, _)| *fk == k) {
         app.office.function_pages.push((k.clone(), plugin.to_string()));
+        app.office.function_documents.insert(k.clone(), app.session.document_id());
     }
     app.office.next_call = app.office.next_call.wrapping_add(1);
     let id = app.office.next_call;
@@ -272,7 +275,8 @@ pub fn pump(app: &mut WordApp, now: f64) {
     for (k, text) in messages {
         // The page is one document's: after a window switch its messages must not run against
         // whichever document is active now (#8297).
-        if app.office.open.iter().any(|p| p.key == k && p.document != app.session.document_id()) {
+        let active = app.session.document_id();
+        if app.office.open.iter().any(|p| p.key == k && p.document != active) || app.office.function_documents.get(&k).is_some_and(|d| *d != active) {
             log::warn!("office pane {k}: a message for another document is dropped");
             continue;
         }
@@ -336,6 +340,7 @@ pub fn expire_calls(app: &mut WordApp, now: f64) {
     for c in &late {
         app.office.calls.retain(|x| x.key != c.key);
         app.office.function_pages.retain(|(k, _)| *k != c.key);
+        app.office.function_documents.remove(&c.key);
         app.office.ready.remove(&c.key);
         if let Some(host) = app.services.office.as_mut() {
             host.close(&c.key);
