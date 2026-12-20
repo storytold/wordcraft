@@ -1369,8 +1369,14 @@ fn action(name: &str) -> Option<Function> {
     if let Some(f) = ACTIONS.with(|a| a.borrow().iter().find(|(n, _)| n == name).map(|(_, f)| f.clone())) {
         return Some(f);
     }
+    let parts: Vec<&str> = name.split('.').collect();
+    // Never run a prefix of the requested name: a dotted name past the supported depth is not
+    // the function the manifest asked for.
+    if parts.is_empty() || parts.len() > 8 {
+        return None;
+    }
     let mut at: JsValue = js_sys::global().into();
-    for part in name.split('.').take(8) {
+    for part in parts {
         at = Reflect::get(&at, &part.into()).ok().filter(|v| v.is_object() || v.is_function())?;
     }
     at.dyn_into::<Function>().ok()

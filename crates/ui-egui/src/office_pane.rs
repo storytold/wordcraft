@@ -168,6 +168,12 @@ fn key(plugin: &str, pane: Option<&str>, url: &str) -> String {
     format!("{plugin}#{}", pane.unwrap_or(url))
 }
 
+/// A hidden function page's key: a kind no `TaskpaneId` can produce (NUL is not valid in an XML
+/// attribute), so it cannot collide with a task pane named `functions`.
+fn function_key(plugin: &str, url: &str) -> String {
+    format!("{plugin}#\u{0}function:{url}")
+}
+
 /// Opens (or brings forward) an add-in's task pane.
 pub fn open(app: &mut WordApp, plugin: &str, title: &str, url: &str, pane: Option<&str>) {
     let k = key(plugin, pane, url);
@@ -199,7 +205,9 @@ pub fn open(app: &mut WordApp, plugin: &str, title: &str, url: &str, pane: Optio
 /// Runs an add-in's function command in a page with no pane: loads its function file (hidden)
 /// and, once the library there is ready, calls the function with `event.source.id` = `control`.
 pub fn run_function(app: &mut WordApp, plugin: &str, url: &str, function: &str, control: &str) {
-    let k = key(plugin, Some("functions"), url);
+    // A function page is not a task pane: a manifest may name a pane "functions", so the key
+    // uses a NUL-prefixed kind no pane id can produce (XML attribute values cannot hold NUL).
+    let k = function_key(plugin, url);
     let Some(host) = app.services.office.as_mut() else {
         app.status(crate::tl!("Office add-ins need the WordCraft desktop app on macOS or Windows."));
         return;
@@ -467,7 +475,15 @@ fn hide_shown(app: &mut WordApp) {
 
 #[cfg(test)]
 mod tests {
-    use super::{may_send, origin, origin_allowed};
+    use super::{function_key, key, may_send, origin, origin_allowed};
+
+    #[test]
+    fn function_pages_cannot_collide_with_a_task_pane() {
+        assert_ne!(
+            function_key("acme", "https://acme.example/functions.html"),
+            key("acme", Some("functions"), "https://acme.example/functions.html")
+        );
+    }
 
     #[test]
     fn origins_are_scheme_host_and_port() {
