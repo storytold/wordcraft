@@ -1121,12 +1121,7 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
     if let Gesture::NewLine { at } = &gesture
         && crate::cmd::controls::refuses_paragraph_at(s, at)
     {
-        s.gesture_refused = true;
-        let mut out = sel_result(s)?;
-        out["gesture"] = Value::from("newLine");
-        out["at"] = pos_json(at);
-        out["refused"] = Value::from(true);
-        return Ok(out);
+        return Err(CmdError::Disabled("a paragraph break is not allowed in this control".into()));
     }
     s.leave_math();
     let name = gesture.name();

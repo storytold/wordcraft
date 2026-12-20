@@ -633,9 +633,7 @@ fn a_backwards_l_respects_content_controls_like_enter() {
     let mut pts = down(x, e.rect.y - 6.0, e.rect.bottom() + 10.0);
     pts.extend(across(x, x - 26.0, e.rect.bottom() + 10.0).into_iter().skip(1));
     let sel_before = s.sel.clone();
-    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
-    assert_eq!(out["gesture"], json!("newLine"), "{out}");
-    assert_eq!(out["refused"], json!(true), "the refused break is reported: {out}");
+    assert!(s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).is_err(), "the refused break is reported as an error");
     assert_eq!(s.sel, sel_before, "a refused paragraph break leaves the selection alone");
     assert_eq!(s.doc.body.len(), 1, "a one-line text control takes no paragraph break");
     assert_eq!(s.doc.plain_text(StoryRef::Body).replace(wordcraft_doc::para::OBJ, ""), "alpha beta gamma");
