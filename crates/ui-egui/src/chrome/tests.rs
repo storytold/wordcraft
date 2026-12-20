@@ -1371,6 +1371,24 @@ fn status_bar_reruns_for_marks_field_codes_and_dictionary_generation_at_same_rev
     assert_ne!(h.state().ribbon_slot_version(), Some(rb_dict));
 }
 
+/// The highlight command can change its remembered colour without changing the document.
+#[test]
+fn remembered_highlight_changes_ribbon_version_without_an_edit() {
+    use wordcraft_doc::props::{CharProps, Highlight};
+    use wordcraft_doc::{Path, StoryRef};
+    let mut doc = wordcraft_doc::Document::from_text("Highlighted text");
+    let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    // Select only the already formatted word, so the command need not format the paragraph mark.
+    p.format(0, "Highlighted".len(), &|c: &mut CharProps| c.highlight = Some(Highlight::Turquoise)).unwrap();
+    let mut app = WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
+    app.run("select.text", json!({"text": "Highlighted"})).unwrap();
+    let rev = app.session.rev();
+    let before = app.ribbon_slot_version().unwrap();
+    app.session.run("format.highlight", &json!({"color": "cyan"})).unwrap();
+    assert_eq!(app.session.rev(), rev, "the already highlighted text needs no edit");
+    assert_ne!(app.ribbon_slot_version(), Some(before), "the remembered colour changed the ribbon's appearance");
+}
+
 #[test]
 fn ribbon_reruns_for_non_rev_state() {
     use egui::accesskit::{Role, Toggled};
@@ -1457,9 +1475,8 @@ fn ribbon_reruns_for_non_rev_state() {
     h.state_mut().canvas.last_shading = "E97132".into();
     assert_ne!(h.state().ribbon_slot_version(), Some(rb_sh));
 
-    let rb_hl = h.state().ribbon_slot_version().unwrap();
-    h.state_mut().canvas.last_highlight = "cyan".into();
-    assert_ne!(h.state().ribbon_slot_version(), Some(rb_hl));
+    // A real highlight-choice change at the same revision is covered separately by
+    // remembered_highlight_changes_ribbon_version_without_an_edit.
     assert_eq!(h.state().session.rev(), rev);
 }
 

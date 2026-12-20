@@ -270,9 +270,39 @@ fn every_control_fits_inside_the_bar() {
 /// #7482: Text Highlight Color appearance follows the picked highlight choice.
 #[test]
 fn highlight_button_appearance_follows_the_picked_colour() {
-    assert_eq!(crate::colors::highlight_button_appearance("cyan"), ("highlight", Some(egui::Color32::from_rgb(0, 255, 255)), "cyan"));
+    // The marker without its baked-in yellow line gets exactly the selected colour bar.
+    assert_eq!(crate::colors::highlight_button_appearance("cyan"), ("highlightNoColor", Some(egui::Color32::from_rgb(0, 255, 255)), "cyan"));
     assert_eq!(crate::colors::highlight_button_appearance("none"), ("highlightNoColor", None, "none"));
     assert_eq!(crate::colors::highlight_button_appearance("unknown"), ("highlightNoColor", None, "none"));
+}
+
+/// A colour applied through the engine command (as MCP does) becomes the bar's next choice.
+#[test]
+fn remembered_highlight_from_automation_reaches_the_mini_toolbar() {
+    let mut h = bar_over("brown fox");
+    h.state_mut().session.run("format.highlight", &json!({"color": "blue"})).unwrap();
+    h.state_mut().run("select.text", json!({"text": "lazy"})).unwrap();
+    steps(&mut h);
+    let main = member(&h, "Text Highlight Color").unwrap().center();
+    hover_at(&mut h, main);
+    assert_eq!(h.state().canvas.command_previewed, Some(("format.highlight".into(), json!({"color": "blue"}))));
+    click_at(&mut h, main);
+    assert_eq!(format_state(&mut h)["highlight"], json!("0000FF"));
+}
+
+/// The Home ribbon's main button uses the same remembered choice as the shortcut and MCP.
+#[test]
+fn remembered_highlight_from_automation_reaches_the_ribbon() {
+    let mut h = bar_over("brown fox");
+    h.state_mut().session.run("format.highlight", &json!({"color": "cyan"})).unwrap();
+    h.state_mut().run("select.text", json!({"text": "lazy"})).unwrap();
+    steps(&mut h);
+    let main = ribbon_member(&h, "Text Highlight Color");
+    click_at(&mut h, main);
+    assert_eq!(format_state(&mut h)["highlight"], json!("00FFFF"));
+    h.state_mut().run("select.text", json!({"text": "quick"})).unwrap();
+    h.state_mut().session.run("format.highlight", &json!({})).unwrap();
+    assert_eq!(format_state(&mut h)["highlight"], json!("00FFFF"));
 }
 
 /// #7447: the mini toolbar anchors to the start of the selection rather than its center,
@@ -760,31 +790,36 @@ fn picking_from_the_bars_own_list_keeps_it() {
 /// #2105: No Color becomes the Highlight button's choice: the next click removes highlighting.
 #[test]
 fn no_color_becomes_the_highlight_buttons_choice() {
+    use wordcraft_doc::props::Highlight;
     let mut h = bar_over("brown fox");
-    h.state_mut().run("format.highlight", json!({"color": "yellow"})).unwrap();
+    // Prepare all the already highlighted text before changing the remembered choice.
+    for text in ["lazy", "dog", "brown fox"] {
+        h.state_mut().run("select.text", json!({"text": text})).unwrap();
+        h.state_mut().run("format.highlight", json!({"color": "yellow"})).unwrap();
+    }
     steps(&mut h);
     let arrow = split_arrow(&h, "Text Highlight Color");
     click_at(&mut h, arrow.center());
     let no_color = h.get_by_label_contains("No Color").rect().center();
     click_at(&mut h, no_color);
     assert_eq!(format_state(&mut h).get("highlight"), Some(&Value::Null), "No Color removed the highlight");
-    assert_eq!(h.state().canvas.last_highlight, "none");
+    assert_eq!(h.state().session.last_highlight(), Highlight::None);
 
     // Other highlighted text, then the button itself (left of its arrow): no highlight.
     h.state_mut().run("select.text", json!({"text": "lazy"})).unwrap();
-    h.state_mut().run("format.highlight", json!({"color": "yellow"})).unwrap();
     steps(&mut h);
     let arrow = split_arrow(&h, "Text Highlight Color");
     click_at(&mut h, pos2(arrow.min.x - 12.0, arrow.center().y));
     assert_eq!(format_state(&mut h).get("highlight"), Some(&Value::Null), "the button applies No Color, not yellow again");
 
-    // A stale or corrupted remembered value looks like No Color and must act like it too.
-    h.state_mut().canvas.last_highlight = "unknown".into();
-    h.state_mut().run("format.highlight", json!({"color": "yellow"})).unwrap();
+    // An invalid command cannot corrupt the remembered choice, which still acts as No Color.
+    h.state_mut().run("select.text", json!({"text": "dog"})).unwrap();
+    assert!(h.state_mut().session.run("format.highlight", &json!({"color": "unknown"})).is_err());
+    assert_eq!(h.state().session.last_highlight(), Highlight::None);
     steps(&mut h);
     let arrow = split_arrow(&h, "Text Highlight Color");
     click_at(&mut h, pos2(arrow.min.x - 12.0, arrow.center().y));
-    assert_eq!(format_state(&mut h).get("highlight"), Some(&Value::Null), "an unknown remembered colour is normalized to No Color");
+    assert_eq!(format_state(&mut h).get("highlight"), Some(&Value::Null), "a rejected colour leaves the No Color choice intact");
 }
 
 /// #3039: picking Automatic from the bar's font-colour list hands the keyboard back to the document.

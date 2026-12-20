@@ -197,7 +197,6 @@ pub struct CanvasState {
     /// A drag after a double-click, triple-click or Ctrl/⌘+click: the unit it extends by, the
     /// unit first selected, and the last position the pointer hit.
     unit_drag: Option<UnitDrag>,
-    pub last_highlight: String,
     pub last_font_color: String,
     pub last_shading: String,
     pub open_url: Option<String>,
@@ -329,7 +328,6 @@ impl CanvasState {
         let old = std::mem::take(self);
         let ime_reset = !old.ime_preedit.is_empty() || old.ime_preedit_range.is_some();
         *self = CanvasState {
-            last_highlight: old.last_highlight,
             last_font_color: old.last_font_color,
             last_shading: old.last_shading,
             tab_kind: old.tab_kind,
@@ -491,7 +489,6 @@ impl Default for CanvasState {
             column_drag: None,
             hf_press_switched: false,
             unit_drag: None,
-            last_highlight: "yellow".into(),
             last_font_color: "C00000".into(),
             last_shading: "FFF2CC".into(),
             open_url: None,

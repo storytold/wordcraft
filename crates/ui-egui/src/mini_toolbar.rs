@@ -257,7 +257,7 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
                         None => Some(("format.highlight".to_string(), json!({"color": "none"}))),
                     });
                     // PLAN: assumed ColorPick::hover (ribbon-w11, S-L413)
-                    let color = app.canvas.last_highlight.clone();
+                    let color = app.session.last_highlight().ooxml();
                     preview_on_hover(app, hl.hover, hl.response.enabled(), "format.highlight", json!({"color": color}), preview);
                     if hl.picked.is_some() {
                         app.canvas.focus_page(ui.ctx());
