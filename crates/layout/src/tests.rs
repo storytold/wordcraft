@@ -15685,6 +15685,52 @@ fn tight_wrap_needs_only_9pt_beside_it_before_word_2013_layout() {
     assert_eq!(empty_lines_beside(Wrap::Square, 18.1, 14), 7);
 }
 
+/// #6353: a paragraph's left, right and first-line indents position its text inside a gap,
+/// but the gap threshold is measured from the column edge, not the indent.
+#[test]
+fn float_wrap_gap_is_measured_from_the_column_edges() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    let first = |mode, gap: f32, left, right, first_indent, gap_on_left: bool| {
+        let mut d = Document::from_text("x");
+        d.settings.compat_mode = Some(mode);
+        let width = d.last_section.text_width();
+        let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut d.body[0]) else { panic!("expected a paragraph") };
+        p.props.indent_left = Some(left);
+        p.props.indent_right = Some(right);
+        p.props.indent_first = Some(first_indent);
+        let f = Float {
+            wrap: Wrap::Square,
+            h_rel: Anchor::Column,
+            v_rel: Anchor::Page,
+            x: if gap_on_left { gap } else { 0.0 },
+            y: d.last_section.margin_top,
+            ..Default::default()
+        };
+        d.insert_object(&Pos::body(0, 0), rect_shape(width - gap, 100.0, f), &Default::default()).unwrap();
+        let l = lay(&d);
+        let r = shapes(&l.pages[0].items)[0];
+        let (top, left, _) = lines_on(&l, 0)[0];
+        (top < r.bottom() - 0.01, left)
+    };
+    for mode in [14, wordcraft_doc::COMPAT_MODE_CURRENT] {
+        for (left, first_indent) in [(0.0, 0.0), (6.0, 0.0), (0.0, 6.0), (12.0, -12.0), (-6.0, 0.0)] {
+            let (beside, x) = first(mode, 18.1, left, 0.0, first_indent, true);
+            assert!(beside, "mode {mode}, left {left}, first {first_indent}: the column gap fits");
+            assert!((x - (left + first_indent)).abs() < 0.01, "the text keeps its indent: {x}");
+            assert!(
+                !first(mode, 17.9, left, 0.0, first_indent, true).0,
+                "mode {mode}, left {left}, first {first_indent}: the column gap is too narrow"
+            );
+        }
+        assert!(first(mode, 18.1, 0.0, 6.0, 0.0, false).0, "right indent in mode {mode}");
+        assert!(!first(mode, 17.9, 0.0, -6.0, 0.0, false).0, "negative right indent in mode {mode}");
+    }
+    let modern = wordcraft_doc::COMPAT_MODE_CURRENT;
+    assert!(first(modern, 34.0, 24.0, 0.0, 0.0, true).0, "the word fits after the indent");
+    assert!(!first(modern, 25.1, 24.0, 0.0, 0.0, true).0, "the modern layout still needs room for the first word");
+}
+
 #[test]
 fn contour_wrap_turns_with_the_object() {
     crate::test_fonts();
