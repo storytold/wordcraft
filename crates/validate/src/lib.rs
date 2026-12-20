@@ -3264,8 +3264,13 @@ fn check_style_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         return;
     }
     // Check each reference against its owner's own definitions only (H2).
+    // `CommentReference` is the built-in style id Word leaves undefined in a package (appearing
+    // only as a latent-styles exception for `annotation reference`); keep all other ids checked.
     let mut reported: HashSet<(&str, &str)> = HashSet::new();
     for (id, part) in facts.style_refs.prefix() {
+        if id.as_str() == "CommentReference" {
+            continue;
+        }
         for &owner in part_owners(owner_map, part) {
             let Some(Some(defs)) = per_owner.get(owner.0) else { continue };
             if defs.missing(id) && reported.insert((id.as_str(), part.as_str())) {
