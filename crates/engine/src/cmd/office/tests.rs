@@ -310,6 +310,7 @@ fn a_failing_action_changes_nothing_and_permissions_hold() {
         json!({"op": "load", "path": body(), "props": ["nope"]}),
         json!({"op": "set", "path": then(&body(), json!([{"p": "font"}])), "prop": "size", "value": -3}),
         json!({"op": "call", "path": body(), "method": "insertParagraph", "args": ["a\nb", "End"]}),
+        json!({"op": "call", "path": body(), "method": "insertParagraph", "args": ["a\u{2029}b", "End"]}),
         json!({"op": "load", "path": [{"p": "document"}, {"m": "getRangeById", "a": ["r:0:99-0:100"]}], "props": ["text"]}),
     ] {
         assert!(sync(&mut s, &a, json!([bad])).is_err(), "{bad}");

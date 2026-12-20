@@ -145,17 +145,27 @@ fn current_id(id: &str, since: usize) -> Option<String> {
         }
         if let Some((a, b)) = id.strip_prefix("r:").and_then(|r| r.split_once('-')) {
             let (Some(mut a), Some(mut b)) = (parse_pos(a), parse_pos(b)) else { return Some(id.to_string()) };
+            let collapsed = a.path == b.path && a.off == b.off;
             for edit in edits {
-                for (pos, is_end) in [(&mut a, false), (&mut b, true)] {
-                    if let Edit::Text(path, off, delta) = edit {
-                        // Text typed at a range's end stays outside it; at its start, it pushes it on.
-                        if *path == pos.path && (pos.off > *off || (pos.off == *off && !is_end)) {
-                            pos.off = (pos.off as isize + delta).max(*off as isize) as usize;
+                if let Edit::Text(path, off, delta) = edit {
+                    if collapsed {
+                        // A caret is one position: both stored endpoints take the start affinity, so an
+                        // insertion at the caret leaves an empty range instead of `r:0:1-0:0`.
+                        if *path == a.path && a.off >= *off {
+                            a.off = (a.off as isize + delta).max(*off as isize) as usize;
+                            b.off = a.off;
+                        }
+                    } else {
+                        for (pos, is_end) in [(&mut a, false), (&mut b, true)] {
+                            // Text typed at a range's end stays outside it; at its start, it pushes it on.
+                            if *path == pos.path && (pos.off > *off || (pos.off == *off && !is_end)) {
+                                pos.off = (pos.off as isize + delta).max(*off as isize) as usize;
+                            }
                         }
                     }
-                    if !shift_path(&mut pos.path, edit) {
-                        return None;
-                    }
+                }
+                if !shift_path(&mut a.path, edit) || !shift_path(&mut b.path, edit) {
+                    return None;
                 }
             }
             return Some(range_id(&a, &b));
@@ -1001,7 +1011,7 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
     if text.len() > 16 << 20 {
         return Err(invalid("text is limited to 16 MiB"));
     }
-    if text.contains(['\n', '\r', '\u{2029}']) {
+    if text.contains('\n') || text.contains('\r') || text.contains('\u{2029}') {
         // One insert cannot describe the paragraphs it would create: refuse it before anything
         // changes, and let the add-in insert each paragraph with `insertParagraph` (#8297).
         return Err(invalid("text with line breaks isn't supported in one insert; insert each paragraph with insertParagraph"));
@@ -1031,7 +1041,7 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
 
 /// A new paragraph with `text` before or after `path`; its id.
 fn insert_paragraph(s: &mut Session, path: &Path, text: &str, after: bool) -> R<Value> {
-    if text.contains('\n') || text.contains('\r') {
+    if text.contains('\n') || text.contains('\r') || text.contains('\u{2029}') {
         return Err(invalid("a paragraph's text has no line breaks (insert one paragraph at a time)"));
     }
     let len = para_len(s, path);
