@@ -1,3 +1,4 @@
+use super::compare::LcsBudget;
 use super::*;
 
 mod compare_stage0;
@@ -390,12 +391,12 @@ fn compare_options_ignore_case_and_white_space() {
 fn collapse_noise_matches_merges_short_interior_runs_but_keeps_prefix_suffix() {
     // "01.09" vs "19.10": a pure LCS finds a scrambled chain of single-character matches
     // ('1', '.', '0') threaded through what a reader expects to be one clean replacement.
-    let ops = lcs_ops(&['0', '1', '.', '0', '9'], &['1', '9', '.', '1', '0'], &mut { u64::MAX });
+    let ops = lcs_ops(&['0', '1', '.', '0', '9'], &['1', '9', '.', '1', '0'], &mut LcsBudget::new(u64::MAX));
     assert!(ops.contains(&Op::Same), "the raw LCS does find spurious matches here, or this test proves nothing");
     assert_eq!(collapse_noise_matches(&ops), vec![Op::Del, Op::Del, Op::Del, Op::Del, Op::Del, Op::Ins, Op::Ins, Op::Ins, Op::Ins, Op::Ins]);
     // A plain single-character replacement flanked by a real common prefix and suffix has no
     // interior match to begin with (the DP's middle is pure delete/insert), so it's untouched.
-    let ops = lcs_ops(&['a', 'b', 'c', 'x', 'd', 'e', 'f'], &['a', 'b', 'c', 'y', 'd', 'e', 'f'], &mut { u64::MAX });
+    let ops = lcs_ops(&['a', 'b', 'c', 'x', 'd', 'e', 'f'], &['a', 'b', 'c', 'y', 'd', 'e', 'f'], &mut LcsBudget::new(u64::MAX));
     assert_eq!(collapse_noise_matches(&ops), ops);
 }
 
@@ -416,7 +417,7 @@ fn lcs_ops_chunks_across_multiple_windows() {
     b.remove(50);
     b.insert(8500, moved);
 
-    let mut budget = u64::MAX;
+    let mut budget = LcsBudget::new(u64::MAX);
     let ops = lcs_ops(&a, &b, &mut budget);
 
     // Replay ops against `a` and `b` to verify exact sequence reconstruction and order.
@@ -487,11 +488,11 @@ fn lcs_ops_forces_successive_full_windows_without_intermediate_prefix_trim() {
     // Window 2: 4,000 * 4,000 = 16,000,000 cells
     // Window 3: 1,000 * 1,000 = 1,000,000 cells
     // Total cells = 33,000,000.
-    let mut budget = 33_000_000u64;
+    let mut budget = LcsBudget::new(33_000_000);
     let ops = lcs_ops(&a, &b, &mut budget);
 
     // Exact budget is fully exhausted (budget == 0), proving all 3 full DP tables were built.
-    assert_eq!(budget, 0, "all 3 successive windows must execute their DP tables without collapsing");
+    assert_eq!(budget.remaining, 0, "all 3 successive windows must execute their DP tables without collapsing");
 
     let mut ia = 0;
     let mut ib = 0;
@@ -538,9 +539,9 @@ fn lcs_ops_forces_successive_full_windows_without_intermediate_prefix_trim() {
     // Total cells = 36,000,000.
     let a_diff: Vec<usize> = (0..9000).collect();
     let b_diff: Vec<usize> = (10_000..19_000).collect();
-    let mut budget_diff = 36_000_000u64;
+    let mut budget_diff = LcsBudget::new(36_000_000);
     let ops_diff = lcs_ops(&a_diff, &b_diff, &mut budget_diff);
-    assert_eq!(budget_diff, 0, "all 3 windows in disjoint comparison must exhaust exact 36,000,000 budget");
+    assert_eq!(budget_diff.remaining, 0, "all 3 windows in disjoint comparison must exhaust exact 36,000,000 budget");
     assert_eq!(ops_diff.iter().filter(|o| **o == Op::Del).count(), 9000);
     assert_eq!(ops_diff.iter().filter(|o| **o == Op::Ins).count(), 9000);
     assert_eq!(ops_diff.iter().filter(|o| **o == Op::Same).count(), 0);
@@ -549,35 +550,37 @@ fn lcs_ops_forces_successive_full_windows_without_intermediate_prefix_trim() {
 /// Tests `lcs_ops` budget behavior across edge cases: zero initial budget, exact-fit allocation,
 /// one-short exhaustion, and multi-window exhaustion after the first chunk.
 #[test]
-fn lcs_ops_exhausted_budget_falls_back_whole() {
-    // 1. Budget 0 before any table: middle degrades whole, budget remains 0
+fn lcs_ops_falls_back_only_for_tables_that_do_not_fit() {
+    // 1. Budget 0 before any table: the middle has no matches.
     let a = vec![1, 2, 3, 4, 5];
     let b = vec![1, 8, 9, 5];
-    let mut budget = 0;
+    let mut budget = LcsBudget::new(0);
     let ops = lcs_ops(&a, &b, &mut budget);
     assert_eq!(ops, vec![Op::Same, Op::Del, Op::Del, Op::Del, Op::Ins, Op::Ins, Op::Same]);
-    assert_eq!(budget, 0, "budget must remain 0");
+    assert_eq!(budget.remaining, 0, "budget must remain 0");
+    assert_eq!(budget.fallbacks, 1);
 
     // 2. Exact-fit: cells == budget
     // Middle has 3 elements in a (2, 3, 4) and 2 in b (8, 9) -> 3 * 2 = 6 cells.
-    let mut budget_exact = 6;
+    let mut budget_exact = LcsBudget::new(6);
     let ops_exact = lcs_ops(&a, &b, &mut budget_exact);
-    assert_eq!(budget_exact, 0, "budget exactly exhausted to 0");
+    assert_eq!(budget_exact.remaining, 0, "budget exactly exhausted to 0");
+    assert_eq!(budget_exact.fallbacks, 0);
     assert_eq!(ops_exact, vec![Op::Same, Op::Del, Op::Del, Op::Del, Op::Ins, Op::Ins, Op::Same]);
 
     // Exact-fit with shared elements in middle
     let a_mid = vec![1, 2, 3, 5];
     let b_mid = vec![1, 2, 9, 5];
     // Middle is (3) vs (9): 1 * 1 = 1 cell
-    let mut budget_mid = 1;
+    let mut budget_mid = LcsBudget::new(1);
     let ops_mid = lcs_ops(&a_mid, &b_mid, &mut budget_mid);
-    assert_eq!(budget_mid, 0);
+    assert_eq!(budget_mid.remaining, 0);
     assert_eq!(ops_mid, vec![Op::Same, Op::Same, Op::Del, Op::Ins, Op::Same]);
 
     // 3. One-short: budget == cells - 1
-    let mut budget_short = 5;
+    let mut budget_short = LcsBudget::new(5);
     let ops_short = lcs_ops(&a, &b, &mut budget_short);
-    assert_eq!(budget_short, 5, "one-short budget must not be charged");
+    assert_eq!(budget_short.remaining, 5, "one-short budget must not be charged");
     assert_eq!(ops_short, vec![Op::Same, Op::Del, Op::Del, Op::Del, Op::Ins, Op::Ins, Op::Same]);
 
     // 4. Multi-window: Exhaustion after the first window
@@ -592,26 +595,64 @@ fn lcs_ops_exhausted_budget_falls_back_whole() {
     b_multi[4499] = 44444;
 
     // Case 4A: budget fits window 1 exactly (16,000,000), exhausts for window 2
-    let mut budget_w1_only = 16_000_000u64;
+    let mut budget_w1_only = LcsBudget::new(16_000_000);
     let ops_w1_only = lcs_ops(&a_multi, &b_multi, &mut budget_w1_only);
-    assert_eq!(budget_w1_only, 0, "budget spent on window 1, 0 remaining for window 2");
-    // Window 1 aligned via DP table, window 2 fell back to 500 Dels and 500 Inss
-    let tail_dels = ops_w1_only.iter().rev().skip(500).take(500).filter(|o| **o == Op::Del).count();
-    let tail_inss = ops_w1_only.iter().rev().take(500).filter(|o| **o == Op::Ins).count();
-    assert_eq!(tail_dels, 500);
-    assert_eq!(tail_inss, 500);
+    assert_eq!(budget_w1_only.remaining, 0, "budget spent on window 1, 0 remaining for window 2");
+    assert_eq!(budget_w1_only.fallbacks, 1);
+    // The fallback window replaces only the two changed ends and preserves all 498 matches.
+    let tail = &ops_w1_only[4001..];
+    assert_eq!(&tail[..2], &[Op::Del, Op::Ins]);
+    assert_eq!(&tail[2..500], &[Op::Same; 498]);
+    assert_eq!(&tail[500..], &[Op::Del, Op::Ins]);
 
     // Case 4B: budget fits both windows exactly: 16,250,000
-    let mut budget_both = 16_250_000u64;
+    let mut budget_both = LcsBudget::new(16_250_000);
     let ops_both = lcs_ops(&a_multi, &b_multi, &mut budget_both);
-    assert_eq!(budget_both, 0, "both windows charged exactly to 0");
+    assert_eq!(budget_both.remaining, 0, "both windows charged exactly to 0");
+    assert_eq!(budget_both.fallbacks, 0);
+    assert_eq!(ops_w1_only, ops_both);
     assert_eq!(ops_both.iter().filter(|o| **o == Op::Del).count(), 3);
     assert_eq!(ops_both.iter().filter(|o| **o == Op::Ins).count(), 3);
 
     // Case 4C: one short on window 2: 16_249_999
-    let mut budget_both_short = 16_249_999u64;
-    let _ = lcs_ops(&a_multi, &b_multi, &mut budget_both_short);
-    assert_eq!(budget_both_short, 249_999, "remaining budget must reflect window 1 spent and window 2 unspent");
+    let mut budget_both_short = LcsBudget::new(16_249_999);
+    let ops_short = lcs_ops(&a_multi, &b_multi, &mut budget_both_short);
+    assert_eq!(budget_both_short.remaining, 249_999, "remaining budget must reflect window 1 spent and window 2 unspent");
+    assert_eq!(budget_both_short.fallbacks, 1);
+    assert_eq!(ops_short, ops_both);
+}
+
+#[test]
+fn lcs_budget_fallback_realigns_after_insertions_and_deletions() {
+    use Op::{Del, Ins, Same};
+    let a = [0, 1, 2, 3, 4, 5, 6, 7];
+    let b = [10, 11, 1, 2, 4, 5, 99];
+    let ops = lcs_ops(&a, &b, &mut LcsBudget::new(0));
+    assert_eq!(ops, [Del, Ins, Ins, Same, Same, Del, Same, Same, Del, Del, Ins]);
+}
+
+#[test]
+fn lcs_budget_fallback_keeps_unmatched_work_linear() {
+    use std::cell::Cell;
+
+    #[derive(Clone)]
+    struct Token<'a>(bool, &'a Cell<usize>);
+    impl PartialEq for Token<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.1.set(self.1.get() + 1);
+            self.0 == other.0
+        }
+    }
+
+    let comparisons = |n| {
+        let count = Cell::new(0);
+        let a = vec![Token(false, &count); n];
+        let b = vec![Token(true, &count); n];
+        let ops = lcs_ops(&a, &b, &mut LcsBudget::new(0));
+        assert_eq!(ops.len(), 2 * n);
+        count.get()
+    };
+    assert!(comparisons(8 * 256) <= 9 * comparisons(256));
 }
 
 /// Tests boundary conditions for `lcs_ops`: empty slices, one-sided empty, exact `MAX_LCS`,
@@ -619,7 +660,7 @@ fn lcs_ops_exhausted_budget_falls_back_whole() {
 #[test]
 fn lcs_ops_boundary_cases_and_break_paths() {
     // 1. Empty sequences
-    let mut b = u64::MAX;
+    let mut b = LcsBudget::new(u64::MAX);
     assert_eq!(lcs_ops::<i32>(&[], &[], &mut b), Vec::<Op>::new());
 
     // 2. One-sided empty
@@ -635,7 +676,7 @@ fn lcs_ops_boundary_cases_and_break_paths() {
     b_max[0] = 88888;
     a_max[len_max - 1] = 77777;
     b_max[len_max - 1] = 66666;
-    let mut b_budget = u64::MAX;
+    let mut b_budget = LcsBudget::new(u64::MAX);
     let ops_max = lcs_ops(&a_max, &b_max, &mut b_budget);
     assert_eq!(ops_max.len(), len_max + 2);
     assert_eq!(ops_max.iter().filter(|o| **o == Op::Same).count(), len_max - 2);
@@ -648,7 +689,7 @@ fn lcs_ops_boundary_cases_and_break_paths() {
     b_p1[0] = 88888;
     a_p1[len_plus1 - 1] = 77777;
     b_p1[len_plus1 - 1] = 66666;
-    let mut b_budget2 = u64::MAX;
+    let mut b_budget2 = LcsBudget::new(u64::MAX);
     let ops_p1 = lcs_ops(&a_p1, &b_p1, &mut b_budget2);
     assert_eq!(ops_p1.len(), len_plus1 + 2);
     assert_eq!(ops_p1.iter().filter(|o| **o == Op::Same).count(), len_plus1 - 2);
@@ -663,7 +704,7 @@ fn lcs_ops_boundary_cases_and_break_paths() {
     b_2m[4000] = 44444;
     a_2m[len_2m - 1] = 55555;
     b_2m[len_2m - 1] = 66666;
-    let mut b_budget3 = u64::MAX;
+    let mut b_budget3 = LcsBudget::new(u64::MAX);
     let ops_2m = lcs_ops(&a_2m, &b_2m, &mut b_budget3);
     assert_eq!(ops_2m.iter().filter(|o| **o == Op::Del).count(), 3);
     assert_eq!(ops_2m.iter().filter(|o| **o == Op::Ins).count(), 3);
@@ -675,7 +716,7 @@ fn lcs_ops_boundary_cases_and_break_paths() {
     let mut b_break_a: Vec<usize> = (0..4008).collect();
     a_break_a[0] = 99999;
     b_break_a[0] = 88888;
-    let mut b_break1 = u64::MAX;
+    let mut b_break1 = LcsBudget::new(u64::MAX);
     let ops_break_a = lcs_ops(&a_break_a, &b_break_a, &mut b_break1);
     assert_eq!(ops_break_a.iter().filter(|o| **o == Op::Del).count(), 1);
     assert_eq!(ops_break_a.iter().filter(|o| **o == Op::Ins).count(), 4);
@@ -685,7 +726,7 @@ fn lcs_ops_boundary_cases_and_break_paths() {
     let mut b_break_b: Vec<usize> = (0..4005).collect();
     a_break_b[0] = 99999;
     b_break_b[0] = 88888;
-    let mut b_break2 = u64::MAX;
+    let mut b_break2 = LcsBudget::new(u64::MAX);
     let ops_break_b = lcs_ops(&a_break_b, &b_break_b, &mut b_break2);
     assert_eq!(ops_break_b.iter().filter(|o| **o == Op::Del).count(), 4);
     assert_eq!(ops_break_b.iter().filter(|o| **o == Op::Ins).count(), 1);
@@ -695,7 +736,7 @@ fn lcs_ops_boundary_cases_and_break_paths() {
     let mut b_break_both: Vec<usize> = (0..4005).collect();
     a_break_both[0] = 99999;
     b_break_both[0] = 88888;
-    let mut b_break3 = u64::MAX;
+    let mut b_break3 = LcsBudget::new(u64::MAX);
     let ops_break_both = lcs_ops(&a_break_both, &b_break_both, &mut b_break3);
     assert_eq!(ops_break_both.iter().filter(|o| **o == Op::Del).count(), 1);
     assert_eq!(ops_break_both.iter().filter(|o| **o == Op::Ins).count(), 1);
@@ -744,6 +785,7 @@ fn compare_character_level_surfaces_fallback_on_long_paragraphs() {
     let mut s = Session::new(Document::from_text(&original_long));
     let r = s.run("review.compare", &json!({"text": revised_long, "level": "character"})).unwrap();
     assert_eq!(r["characterFallback"].as_u64(), Some(1));
+    assert_eq!(r["comparisonBudgetFallback"], 0);
     let not_honoured = r["notHonoured"].as_array().expect("notHonoured array");
     assert!(not_honoured.iter().any(|v| v == "level"), "level should be listed in notHonoured when fallback occurs");
     let p = s.doc.body[0].as_para().expect("body paragraph");
@@ -1892,8 +1934,7 @@ fn compare_marks_a_changed_field_without_a_result() {
 #[test]
 fn compare_bounds_total_diff_work() {
     // Many long, slightly different paragraphs: each pair alone fits one comparison table,
-    // but the work over all pairs must stay bounded. Pairs past the budget are compared
-    // whole (deleted and inserted), and every pair still counts as a change.
+    // but the work over all pairs must stay bounded. Both paths preserve unchanged words.
     let words = 3000;
     let paras = 12;
     let doc = |rev: bool| -> String {
@@ -1906,18 +1947,47 @@ fn compare_bounds_total_diff_work() {
     let mut s = Session::new(Document::from_text(&original));
     let r = s.run("review.compare", &json!({"text": revised})).unwrap();
     assert_eq!(r["changes"], paras);
-    // A pair diffed word by word keeps most of its text unmarked; one replaced whole keeps
-    // only its common start and end.
+    // Each pair has one window with nine unchanged words trimmed off the end.
+    let cells = (words - 9) * (words - 9);
+    let tables = (50_000_000 - paras * paras) / cells;
+    assert_eq!(r["comparisonBudgetFallback"], paras - tables);
     let word_diffed = |b: &Arc<Block>| {
         let p = b.as_para().unwrap();
         let same: usize = p.run_ranges().filter(|(_, c)| c.ins.is_none() && c.del.is_none()).map(|(r, _)| r.len()).sum();
         same * 2 > p.text.len()
     };
-    assert!(word_diffed(&s.doc.body[0]));
-    let diffed = s.doc.body.iter().filter(|b| word_diffed(b)).count() as u64;
-    let cells = (words as u64) * (words as u64);
-    assert!(diffed * cells <= 50_000_000 + cells, "{diffed} pairs diffed word by word");
-    assert!(!word_diffed(s.doc.body.last().unwrap()));
+    assert_eq!(s.doc.body.iter().filter(|b| word_diffed(b)).count(), paras);
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), revised);
+}
+
+#[test]
+fn combine_keeps_q3_unmarked_when_the_shared_comparison_budget_runs_out() {
+    // #11228. Use character level explicitly because less than half the paragraph is CJK.
+    // One pair fits easily. The 51st pair is the first that cannot fit (994² cells each).
+    let line = format!("{} {} Q3 {} suffix", "x".repeat(991), "甲".repeat(495), "乙".repeat(495));
+    let changed = line.replace('甲', "丙").replace('乙', "丁");
+    for command in ["review.compare", "review.combine"] {
+        let mut s = Session::new(Document::from_text(&line));
+        let r = s.run(command, &json!({"text": changed, "level": "character"})).unwrap();
+        assert_eq!(r["comparisonBudgetFallback"], 0);
+    }
+
+    let original = [line.as_str(); 51].join("\n");
+    let revised = [changed.as_str(); 51].join("\n");
+    let mut s = Session::new(Document::from_text(&original));
+    let r = s.run("review.combine", &json!({"text": revised, "level": "character"})).unwrap();
+    assert_eq!(r["comparisonBudgetFallback"], 1);
+    assert_eq!(r["characterFallback"], 0);
+    assert_eq!(r["notHonoured"], json!([]));
+    let last = s.doc.body.last().unwrap().as_para().unwrap();
+    assert_eq!(last.text.matches("Q3").count(), 1);
+    assert!(last.run_ranges().any(|(range, c)| c.ins.is_none() && c.del.is_none() && last.text[range].contains("Q3")));
+
+    // Resolve the same comparison both ways without building the tables again.
+    let mut reject = Session::new(s.doc.clone());
+    reject.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(reject.doc.plain_text(StoryRef::Body), original);
     s.run("review.acceptAll", &json!({})).unwrap();
     assert_eq!(s.doc.plain_text(StoryRef::Body), revised);
 }
@@ -2596,18 +2666,20 @@ fn compare_footnote_docx_roundtrip() {
 /// the comparison cell budget is exhausted (`budget = 0`), without allocating DP tables.
 #[test]
 fn lcs_len_exhausted_budget_bounded_fallback() {
-    let mut zero_budget = 0u64;
+    let mut zero_budget = LcsBudget::new(0);
 
     // 1. Identical slices: matches completely via prefix/suffix.
     let identical_a = vec!["alpha", "beta", "gamma", "delta"];
     let identical_b = vec!["alpha", "beta", "gamma", "delta"];
     assert_eq!(super::lcs_len(&identical_a, &identical_b, &mut zero_budget), 4);
-    assert_eq!(zero_budget, 0);
+    assert_eq!(zero_budget.remaining, 0);
+    assert_eq!(zero_budget.fallbacks, 0);
 
     // 2. Single word substitution in middle: prefix and suffix match surrounding tokens.
     let mid_a = vec!["start", "word_a", "middle", "end"];
     let mid_b = vec!["start", "word_b", "middle", "end"];
     assert_eq!(super::lcs_len(&mid_a, &mid_b, &mut zero_budget), 3);
+    assert_eq!(zero_budget.fallbacks, 1);
 
     // 3. Edits at both ends: greedy scan matches unchanged core tokens in order.
     let core_a = vec!["head1", "core_x", "core_y", "tail1"];
@@ -2620,12 +2692,12 @@ fn lcs_len_exhausted_budget_bounded_fallback() {
     assert_eq!(super::lcs_len(&unrelated_a, &unrelated_b, &mut zero_budget), 0);
 
     // 5. Normal budget debits only core DP cells, not whole sequence length.
-    let mut ample_budget = 100u64;
+    let mut ample_budget = LcsBudget::new(100);
     // Prefix 1 ("p"), suffix 1 ("s"), core 1x1 ("a" vs "b"). Cells = 1.
     let budgeted_a = vec!["p", "a", "s"];
     let budgeted_b = vec!["p", "b", "s"];
     assert_eq!(super::lcs_len(&budgeted_a, &budgeted_b, &mut ample_budget), 2);
-    assert_eq!(ample_budget, 99);
+    assert_eq!(ample_budget.remaining, 99);
 }
 
 /// #5842: When a document has many footnotes (30+) and both reference paragraphs and note
@@ -2665,7 +2737,8 @@ fn compare_pairs_many_notes_when_budget_exhausted() {
         rev.run("caret.set", &json!({"pos": Pos::body(i, rev_para_len)})).unwrap();
         rev.run(
             "references.footnote",
-            &json!({"text": format!("Footnote entry {i} citing detailed historical commentary and background data. {padding}{padding}{padding}{padding}")}),
+            // End differently too, so suffix trimming cannot remove the padding before scoring.
+            &json!({"text": format!("Footnote entry {i} citing detailed historical commentary and background data. {padding}{padding}{padding}{padding}updated.")}),
         )
         .unwrap();
     }
@@ -2678,6 +2751,7 @@ fn compare_pairs_many_notes_when_budget_exhausted() {
     let _ = std::fs::remove_file(&rev_path);
 
     assert!(r["changes"].as_u64().unwrap() >= note_count as u64);
+    assert!(r["comparisonBudgetFallback"].as_u64().unwrap() > 0);
 
     // Ensure all 30 footnotes survived as paired footnotes in the result document.
     let footnotes: Vec<_> = s.doc.parts.values().filter(|p| p.kind == wordcraft_doc::PartKind::Footnote).collect();

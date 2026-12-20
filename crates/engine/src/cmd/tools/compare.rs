@@ -8,10 +8,10 @@ use super::{
 use wordcraft_doc::para::OBJ;
 
 /// Parameters for `review.compare`.
-pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}; pre-existing tracked deletions in both inputs are accepted before diffing"#;
+pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}. The result reports budget-limited block, token and note alignments in comparisonBudgetFallback. Pre-existing tracked deletions in both inputs are accepted before diffing"#;
 
 /// Parameters for `review.combine`.
-pub(super) const COMBINE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
+pub(super) const COMBINE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}. The result reports budget-limited block, token and note alignments in comparisonBudgetFallback"#;
 
 /// What Compare / Combine compares (the More >> settings of Word's dialog).
 struct CompareOptions {
@@ -46,7 +46,7 @@ struct DiffCtx<'a> {
     opts: &'a CompareOptions,
     author: &'a str,
     date: &'a str,
-    budget: &'a mut u64,
+    budget: &'a mut LcsBudget,
     char_fallbacks: &'a mut usize,
     table_fallbacks: &'a mut usize,
     changes: usize,
@@ -114,7 +114,7 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
         ["moves", "comments", "headersFooters", "textBoxes", "fields"].into_iter().filter(|k| v.get(*k).is_some()).collect();
     let author = p::str(v, "author").map(str::trim).filter(|a| !a.is_empty()).map(str::to_string).unwrap_or_else(|| s.author.clone());
     let date = crate::cmd::now_iso();
-    let mut budget = MAX_COMPARE_CELLS;
+    let mut budget = LcsBudget::new(MAX_COMPARE_CELLS);
     let mut revised = revised;
     if accept_deletions {
         accept_tracked_deletions(&mut s.doc);
@@ -212,6 +212,7 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
         "author": author,
         "notHonoured": not_honoured,
         "characterFallback": char_fallbacks,
+        "comparisonBudgetFallback": budget.fallbacks.saturating_add(notes.budget_fallbacks),
     }))
 }
 
@@ -816,6 +817,7 @@ fn accept_tracked_deletions(doc: &mut Document) {
 
 /// Paired, inserted, and deleted footnote/endnote IDs resolved by [`prepare_notes`].
 struct NotePlan {
+    budget_fallbacks: usize,
     paired: Vec<(u32, u32)>,
     inserted: Vec<u32>,
     deleted: Vec<u32>,
@@ -832,7 +834,7 @@ fn prepare_notes(
     compare_notes: bool,
     preserve_del: Option<u32>,
 ) -> NotePlan {
-    let mut note_budget = MAX_NOTE_ALIGN_BUDGET;
+    let mut note_budget = LcsBudget::new(MAX_NOTE_ALIGN_BUDGET);
     let mut note_map = std::collections::HashMap::new();
     let mut paired_notes = Vec::new();
     let mut adopted_notes = Vec::new();
@@ -874,7 +876,7 @@ fn prepare_notes(
             part.blocks = adopted;
         }
     }
-    NotePlan { paired: paired_notes, inserted: inserted_notes, deleted: deleted_notes }
+    NotePlan { budget_fallbacks: note_budget.fallbacks, paired: paired_notes, inserted: inserted_notes, deleted: deleted_notes }
 }
 
 /// Collects note part IDs referenced by any `NoteRef` in `doc.body` (or in text boxes reachable
@@ -1441,7 +1443,7 @@ fn collect_note_info(doc: &Document, ids: &[u32], kind: wordcraft_doc::PartKind,
 /// Computes the length of the longest common subsequence between two slices,
 /// charging dynamic programming cells to `budget` and using a bounded greedy fallback
 /// when the comparison cell budget is exhausted.
-pub(super) fn lcs_len<T: PartialEq>(a: &[T], b: &[T], budget: &mut u64) -> usize {
+pub(super) fn lcs_len<T: PartialEq>(a: &[T], b: &[T], budget: &mut LcsBudget) -> usize {
     if a.is_empty() || b.is_empty() {
         return 0;
     }
@@ -1457,7 +1459,7 @@ pub(super) fn lcs_len<T: PartialEq>(a: &[T], b: &[T], budget: &mut u64) -> usize
         return pre.saturating_add(suf);
     }
     let cells = (n as u64).saturating_mul(m as u64);
-    if cells > *budget {
+    if !budget.charge(cells) {
         // Budget exhausted: use bounded forward and backward greedy subsequence matching
         // (look-ahead of GREEDY_WINDOW tokens) to find a genuine in-order common subsequence
         // in O(GREEDY_WINDOW * n) time without allocating DP tables.
@@ -1488,7 +1490,6 @@ pub(super) fn lcs_len<T: PartialEq>(a: &[T], b: &[T], budget: &mut u64) -> usize
         }
         pre.saturating_add(suf).saturating_add(fwd.max(bwd))
     } else {
-        *budget = budget.saturating_sub(cells);
         let mut prev = vec![0u32; m.saturating_add(1)];
         let mut curr = vec![0u32; m.saturating_add(1)];
         for x in a_core {
@@ -1513,7 +1514,7 @@ pub(super) fn lcs_len<T: PartialEq>(a: &[T], b: &[T], budget: &mut u64) -> usize
 /// - Text LCS similarity: 0..=1000 (falls back to bounded greedy subsequence when budget is exhausted).
 /// - Reference paragraph match bonus: if the body paragraph containing the note reference
 ///   matches between original and revised, gives a substantial bonus or pairs directly.
-fn note_score(a: &NoteInfo, b: &NoteInfo, budget: &mut u64) -> u32 {
+fn note_score(a: &NoteInfo, b: &NoteInfo, budget: &mut LcsBudget) -> u32 {
     if !a.key.is_empty() && a.key == b.key {
         return 1000;
     }
@@ -1705,7 +1706,7 @@ fn align_note_run_by_anchors(old_notes: &[&NoteInfo], new_notes: &[&NoteInfo]) -
 }
 
 /// Aligns a run of original notes and revised notes using dynamic programming over note similarity and reference context.
-fn align_note_run(old_notes: &[&NoteInfo], new_notes: &[&NoteInfo], budget: &mut u64) -> (Vec<(u32, u32)>, Vec<u32>, Vec<u32>) {
+fn align_note_run(old_notes: &[&NoteInfo], new_notes: &[&NoteInfo], budget: &mut LcsBudget) -> (Vec<(u32, u32)>, Vec<u32>, Vec<u32>) {
     let n = old_notes.len();
     let m = new_notes.len();
     if n == 0 {
@@ -2007,7 +2008,7 @@ fn collect_unused_segment<'a>(info: &'a [NoteInfo], used: &[bool], start: usize,
 fn align_note_segment(
     old_seg: &[&NoteInfo],
     new_seg: &[&NoteInfo],
-    budget: &mut u64,
+    budget: &mut LcsBudget,
     paired: &mut Vec<(u32, u32)>,
     inserted: &mut Vec<u32>,
     deleted: &mut Vec<u32>,
@@ -2066,7 +2067,7 @@ fn align_notes(
     rev_ids: &[u32],
     kind: wordcraft_doc::PartKind,
     opts: &CompareOptions,
-    budget: &mut u64,
+    budget: &mut LcsBudget,
 ) -> (Vec<(u32, u32)>, Vec<u32>, Vec<u32>) {
     let old_info = collect_note_info(orig_doc, orig_ids, kind, opts);
     let new_info = collect_note_info(rev_doc, rev_ids, kind, opts);
@@ -2956,9 +2957,66 @@ pub(super) enum Op {
 /// aligned in successive chunked windows rather than truncated, preserving tail alignment.
 const MAX_LCS: usize = 4000;
 
-/// Comparison table cells one compare may fill over all its tables (blocks and every changed
-/// paragraph pair); once spent, the remaining middles are compared as deleted and inserted.
+/// Comparison table cells shared by all block and paragraph diffs in one command.
 const MAX_COMPARE_CELLS: u64 = 50_000_000;
+
+/// Count refused tables, not an empty balance. A smaller table may still fit later.
+pub(super) struct LcsBudget {
+    pub(super) remaining: u64,
+    pub(super) fallbacks: usize,
+}
+
+impl LcsBudget {
+    pub(super) fn new(remaining: u64) -> Self {
+        Self { remaining, fallbacks: 0 }
+    }
+
+    fn charge(&mut self, cells: u64) -> bool {
+        if let Some(left) = self.remaining.checked_sub(cells) {
+            self.remaining = left;
+            true
+        } else {
+            self.fallbacks = self.fallbacks.saturating_add(1);
+            false
+        }
+    }
+}
+
+/// Look for the nearest match on either side. Across long replacements advance both
+/// cursors together so an unchanged island beyond the lookahead can still be found.
+/// Each step consumes input and checks at most two fixed windows. Only the output grows.
+fn greedy_ops<T: PartialEq>(a: &[T], b: &[T], ops: &mut Vec<Op>) {
+    let (mut i, mut j) = (0, 0);
+    // Hold insertions until the next match so each edit run lists deletions first.
+    let mut pending = 0;
+    while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
+        if x == y {
+            ops.extend(std::iter::repeat_n(Op::Ins, pending));
+            pending = 0;
+            ops.push(Op::Same);
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let (del, ins) = (1..=GREEDY_WINDOW)
+            .find_map(|offset| {
+                if a.get(i + offset) == Some(y) {
+                    Some((offset, 0))
+                } else if b.get(j + offset) == Some(x) {
+                    Some((0, offset))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or((1, 1));
+        ops.extend(std::iter::repeat_n(Op::Del, del));
+        pending += ins;
+        i += del;
+        j += ins;
+    }
+    ops.extend(std::iter::repeat_n(Op::Del, a.len() - i));
+    ops.extend(std::iter::repeat_n(Op::Ins, pending + (b.len() - j)));
+}
 
 /// Computes the longest common subsequence (LCS) edit script (`Op::Same`, `Op::Del`, `Op::Ins`)
 /// between sequences `a` and `b`.
@@ -2966,8 +3024,8 @@ const MAX_COMPARE_CELLS: u64 = 50_000_000;
 /// Strips common prefix and suffix first, then iterates over windows capped at [`MAX_LCS`],
 /// charging comparison cells against `budget`. Between windows, intermediate common prefixes
 /// are trimmed to re-anchor alignment without table allocations. When the remaining cells
-/// exceed `budget`, the unaligned tail degrades honestly as whole deletions and insertions.
-pub(super) fn lcs_ops<T: PartialEq>(a: &[T], b: &[T], budget: &mut u64) -> Vec<Op> {
+/// exceed `budget`, finish the unaligned tail with a bounded greedy pass.
+pub(super) fn lcs_ops<T: PartialEq>(a: &[T], b: &[T], budget: &mut LcsBudget) -> Vec<Op> {
     let pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let (ra, rb) = (a.get(pre..).unwrap_or_default(), b.get(pre..).unwrap_or_default());
     let suf = ra.iter().rev().zip(rb.iter().rev()).take_while(|(x, y)| x == y).count();
@@ -2989,10 +3047,11 @@ pub(super) fn lcs_ops<T: PartialEq>(a: &[T], b: &[T], budget: &mut u64) -> Vec<O
         let n = rem_a.len().min(MAX_LCS);
         let m = rem_b.len().min(MAX_LCS);
         let cells = (n as u64).saturating_mul(m as u64);
-        if cells > *budget || n == 0 || m == 0 {
-            break;
+        if !budget.charge(cells) {
+            greedy_ops(rem_a, rem_b, &mut ops);
+            ops.extend(std::iter::repeat_n(Op::Same, suf));
+            return ops;
         }
-        *budget = budget.saturating_sub(cells);
 
         let stride = m.saturating_add(1);
         let table_len = n.saturating_add(1).saturating_mul(stride);
