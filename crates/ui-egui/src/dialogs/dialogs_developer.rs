@@ -39,6 +39,8 @@ pub struct ButtonsForm {
     /// The document's macros, to pick one from.
     pub macros: Vec<String>,
     pub macro_name: String,
+    /// The macro add-in the name belongs to, when the form came from one provider's list.
+    pub plugin: Option<String>,
     pub label: String,
     pub tab: String,
     pub group: String,
@@ -117,15 +119,16 @@ pub fn open(name: &str, app: &mut WordApp) -> Option<DevDialog> {
         }
         "visualBasic" => Some(DevDialog::VisualBasic(editor(app, None))),
         "macroSecurity" => Some(DevDialog::Security),
-        "ribbonButtons" => Some(buttons_dialog(app, None)),
+        "ribbonButtons" => Some(buttons_dialog(app, None, None)),
         _ => None,
     }
 }
 
 /// Developer › Ribbon Buttons, with `macro_name` filled in (the first macro when `None`).
-pub fn buttons_dialog(app: &mut WordApp, macro_name: Option<&str>) -> DevDialog {
+pub fn buttons_dialog(app: &mut WordApp, macro_name: Option<&str>, plugin: Option<&str>) -> DevDialog {
     let mut f = ButtonsForm {
         document: Some(app.session.document_id()),
+        plugin: plugin.map(str::to_string),
         tab: "Macros".into(),
         group: "Macros".into(),
         image: "MacroPlay".into(),
@@ -306,8 +309,8 @@ pub fn body(app: &mut WordApp, ui: &mut Ui, d: &mut DevDialog) -> bool {
                 *d = DevDialog::VisualBasic(editor_of(app, Some(&module), plugin.as_deref()));
                 return false;
             }
-            if let Some(name) = to_ribbon {
-                *d = buttons_dialog(app, Some(&name));
+            if let Some((name, plugin)) = to_ribbon {
+                *d = buttons_dialog(app, Some(&name), plugin.as_deref());
                 return false;
             }
             close
@@ -412,7 +415,7 @@ fn buttons(app: &mut WordApp, ui: &mut Ui, f: &mut ButtonsForm) -> bool {
                 // than write those choices into it (#8297).
                 close = true;
             } else {
-                let params = json!({
+                let mut params = json!({
                     "macro": f.macro_name.trim(),
                     "label": f.label.trim(),
                     "tab": f.tab.trim(),
@@ -420,6 +423,9 @@ fn buttons(app: &mut WordApp, ui: &mut Ui, f: &mut ButtonsForm) -> bool {
                     "image": f.image,
                     "large": !f.small
                 });
+                if let Some(plugin) = &f.plugin {
+                    params["plugin"] = json!(plugin);
+                }
                 match app.run("developer.addRibbonButton", params) {
                     Ok(_) => {
                         f.error = None;
@@ -463,7 +469,7 @@ fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<(
     let enabled = wordcraft_engine::cmd::developer_vba::macros_allowed(&app.session);
     let mut close = false;
     let mut edit: Option<(String, Option<String>)> = None;
-    let mut to_ribbon = None;
+    let mut to_ribbon: Option<(String, Option<String>)> = None;
     if !enabled {
         ui.label(RichText::new(tl!("Macros are disabled for this document. Enable Content in the message bar, or change Macro Security.")).weak());
     }
@@ -517,7 +523,8 @@ fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<(
             .on_hover_text(tl!("A ribbon button that runs this macro, saved with the document"))
             .clicked()
         {
-            to_ribbon = chosen.clone();
+            to_ribbon =
+                chosen.clone().map(|name| (name, f.list.get(f.selected).and_then(|m| m.get("plugin").and_then(Value::as_str).map(str::to_string))));
         }
         let name = f.new_name.trim().to_string();
         let valid =

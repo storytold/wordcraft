@@ -739,7 +739,8 @@ impl WordApp {
             // Developer › Ribbon Buttons with a macro picked (`macro`), as the Macros window's Add to Ribbon.
             "ui.dialog" if s("name") == Some("ribbonButtons") => {
                 let macro_name = s("macro").map(str::to_string);
-                let d = crate::dialogs_developer::buttons_dialog(self, macro_name.as_deref());
+                let plugin = s("plugin").map(str::to_string);
+                let d = crate::dialogs_developer::buttons_dialog(self, macro_name.as_deref(), plugin.as_deref());
                 self.dialog = Some(crate::office_dialog::OfficeDialog::Developer(d));
                 json!({"dialog": "ribbonButtons"})
             }

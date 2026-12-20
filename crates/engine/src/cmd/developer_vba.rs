@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{} → {"tabs": [{"tab", "id", "builtin", "label", "groups": [{"id", "label", "buttons": [{"id", "label", "macro", "image", "large", "screentip", "tag"}]}]}], "editable"}: the document's own ribbon buttons"#)
             .pure(),
         CommandSpec::new("developer.addRibbonButton", "Add Ribbon Button", LOC, add_ribbon_button).params(
-            r#"{"macro": "Module1.Go", "label"?, "tab"?: "Macros"|"Home"|"References"…, "group"?: "Macros", "image"?, "large"?: bool, "screentip"?, "tag"?} → {"id"}: a button that runs the macro, saved with the document"#,
+            r#"{"macro": "Module1.Go", "plugin"?: id, "label"?, "tab"?: "Macros"|"Home"|"References"…, "group"?: "Macros", "image"?, "large"?: bool, "screentip"?, "tag"?} → {"id"}: a button that runs the macro, saved with the document"#,
         ),
         CommandSpec::new("developer.editRibbonButton", "Edit Ribbon Button", LOC, edit_ribbon_button)
             .params(r#"{"id", "macro"?, "label"?, "image"?, "large"?, "screentip"?, "tag"?} → {"id"}"#),
@@ -287,7 +287,14 @@ fn image(v: &Value) -> Result<Option<Option<String>>, CmdError> {
 }
 
 fn add_ribbon_button(s: &mut Session, v: &Value) -> CmdResult {
-    let on_action = macro_name(v)?.ok_or_else(|| CmdError::Params("missing `macro`".into()))?;
+    let name = macro_name(v)?.ok_or_else(|| CmdError::Params("missing `macro`".into()))?;
+    let on_action = match p::str(v, "plugin") {
+        Some(_) => {
+            let (plugin, _) = macro_plugin(v)?;
+            format!("{plugin}!{name}")
+        }
+        None => name,
+    };
     let image = image(v)?.flatten();
     let label = text(v, "label").filter(|l| !l.is_empty()).unwrap_or_else(|| on_action.rsplit(['.', '!']).next().unwrap_or(&on_action).to_string());
     let tab = text(v, "tab").filter(|t| !t.is_empty()).unwrap_or_else(|| "Macros".into());
@@ -388,9 +395,17 @@ fn press_ribbon_button(s: &mut Session, v: &Value) -> CmdResult {
     let id = p::req_str(v, "id")?;
     let (r, _) = current_ribbon(s);
     let b = r.button(id).ok_or_else(|| CmdError::Params(format!("no ribbon button `{id}`")))?;
-    // A macro named with its file (`'Letter.docm'!Module1.Go`) is this document's.
-    let name = b.on_action.rsplit('!').next().unwrap_or(&b.on_action).to_string();
-    run_macro(s, &json!({"name": name, "control": {"id": b.id, "tag": b.tag.clone().unwrap_or_default()}}))
+    // A macro named with its file (`'Letter.docm'!Module1.Go`) is this document's. A button made
+    // for one macro add-in keeps that add-in's id before `!` (#8297).
+    let (plugin, name) = match b.on_action.rsplit_once('!') {
+        Some((p, n)) if macro_plugins().iter().any(|(id, _)| id == p) => (Some(p), n),
+        _ => (None, b.on_action.rsplit('!').next().unwrap_or(&b.on_action)),
+    };
+    let mut params = json!({"name": name, "control": {"id": b.id, "tag": b.tag.clone().unwrap_or_default()}});
+    if let Some(plugin) = plugin {
+        params["plugin"] = json!(plugin);
+    }
+    run_macro(s, &params)
 }
 
 fn modules(s: &mut Session, v: &Value) -> CmdResult {
