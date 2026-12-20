@@ -275,14 +275,17 @@ impl RenderOptions {
             let (mut r, mut gg, mut b, mut a) = (0.0f32, 0.0, 0.0, 0.0f32);
             for s in &g.stops {
                 let c = self.ink(s.color);
-                r += c.0 as f32;
-                gg += c.1 as f32;
-                b += c.2 as f32;
-                a += (1.0 - s.transparency.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
+                let alpha = (1.0 - s.transparency.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
+                // Weight each stop's colour by its own opacity, then composite the mean over
+                // the paper: a transparent stop does not move the visible mean towards its hue.
+                r += c.0 as f32 * alpha;
+                gg += c.1 as f32 * alpha;
+                b += c.2 as f32 * alpha;
+                a += alpha;
             }
             let n = g.stops.len() as f32;
             let alpha = (a / n).clamp(0.0, 1.0);
-            let mix = |fill: f32, under: u8| (fill / n * alpha + under as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
+            let mix = |fill: f32, under: u8| (fill / n + under as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
             return Rgb(mix(r, paper.0), mix(gg, paper.1), mix(b, paper.2));
         }
         self.paper_of(doc)

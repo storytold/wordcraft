@@ -415,10 +415,10 @@ fn page_fill(s: &mut Session, v: &Value) -> CmdResult {
                     kind.to_string()
                 }
             };
-            s.doc.settings.page_picture = Some(wordcraft_doc::PagePicture { media, fill_type, title: String::new(), transparency });
+            let title = s.doc.settings.page_picture.as_ref().map_or_else(String::new, |p| p.title.clone());
+            s.doc.settings.page_picture = Some(wordcraft_doc::PagePicture { media, fill_type, title, transparency });
             s.doc.settings.page_gradient = None;
             s.doc.settings.page_pattern = None;
-            s.doc.settings.page_color = None;
         }
         other => return Err(CmdError::Params(format!("unknown fill `{other}`"))),
     }

@@ -307,11 +307,11 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
                     *angle = DIRECTIONS[usize::from(i)].1;
                 }
                 let mut a = Some(f64::from(*angle));
-                NumberField::new(Label::from(tl!("Angle")), Bind::bound(&mut a)).unit_kind(UnitKind::Degrees).range(0.0..=359.9).show(ui);
+                NumberField::new(Label::from(tl!("Angle")), Bind::bound(&mut a)).unit_kind(UnitKind::Degrees).range(0.0..=360.0).show(ui);
                 if let Some(v) = a
                     && v.is_finite()
                 {
-                    *angle = (v as f32).clamp(0.0, 359.9);
+                    *angle = (v as f32).clamp(0.0, 360.0);
                 }
                 *kind = GradientKind::Linear { angle: *angle, scaled };
             }
@@ -867,7 +867,7 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
     let tex_id = Id::unique(("formatBackground.picture", &key));
     // Only the picture now chosen keeps a texture: a user trying several in the pane would
     // otherwise leave each one's texture, and its pixels, in the context.
-    let shown_id = Id::unique("formatBackground.picture.shown");
+    let shown_id = Id::unique(("formatBackground.picture.shown", app.session.document_id()));
     if ui.ctx().data(|d| d.get_temp::<String>(shown_id)).as_deref() != Some(key.as_str()) {
         ui.ctx().data_mut(|d| {
             if let Some(previous) = d.get_temp::<String>(shown_id) {
@@ -1029,8 +1029,9 @@ mod tests {
         let doc_id = a.session.document_id();
         let good_len = a.session.doc.media.get("good.png").map_or(0, |b| b.len());
         let junk_len = a.session.doc.media.get("junk.png").map_or(0, |b| b.len());
-        let good = format!("media:{doc_id}:good.png:{good_len}");
-        let junk = format!("media:{doc_id}:junk.png:{junk_len}");
+        let rev = a.session.rev();
+        let good = format!("media:{doc_id}:good.png:{good_len}:{rev}");
+        let junk = format!("media:{doc_id}:junk.png:{junk_len}:{rev}");
         a.background.fill =
             DraftFill::Picture { media: Some("good.png".into()), data: None, data_key: None, fill_type: "frame".into(), transparency: 0.0 };
         frame(&ctx, &a);

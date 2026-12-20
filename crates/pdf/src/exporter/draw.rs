@@ -488,8 +488,8 @@ impl Exporter<'_> {
         let (cols, rows) = (cols.max(1.0) as usize, rows.max(1.0) as usize);
         if !tile.rects.is_empty() {
             let mut pb = PathBuilder::new();
-            for ty in 0..rows {
-                for tx in 0..cols {
+            for ty in -1..=rows as i32 {
+                for tx in -1..=cols as i32 {
                     let (ox, oy) = (tx as f32 * TILE, ty as f32 * TILE);
                     for [x, y, rw, rh] in &tile.rects {
                         if let Some(r) = krilla::geom::Rect::from_xywh(ox + x * TILE, oy + y * TILE, rw * TILE, rh * TILE) {
@@ -509,8 +509,8 @@ impl Exporter<'_> {
             // dot, with one path operation per page instead of one per dot per tile.
             const K: f32 = 0.552_284_8;
             let mut pb = PathBuilder::new();
-            for ty in 0..rows {
-                for tx in 0..cols {
+            for ty in -1..=rows as i32 {
+                for tx in -1..=cols as i32 {
                     let (ox, oy) = (tx as f32 * TILE, ty as f32 * TILE);
                     for [cx, cy, r] in &tile.dots {
                         let (cx, cy, rx, ry) = (ox + cx * TILE, oy + cy * TILE, r * TILE, r * TILE);
@@ -540,8 +540,8 @@ impl Exporter<'_> {
             };
             // All stroke segments share one stroked path: one path operation per page.
             let mut pb = PathBuilder::new();
-            for ty in 0..rows {
-                for tx in 0..cols {
+            for ty in -1..=rows as i32 {
+                for tx in -1..=cols as i32 {
                     let (ox, oy) = (tx as f32 * TILE, ty as f32 * TILE);
                     for [x0, y0, x1, y1, _] in &tile.strokes {
                         pb.move_to(ox + x0 * TILE, oy + y0 * TILE);
