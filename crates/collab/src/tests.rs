@@ -454,6 +454,20 @@ fn seeds() -> Vec<u64> {
 }
 
 #[test]
+fn a_sync2_repeating_a_broadcast_counts_the_merged_state_once() {
+    let d = doc_of(&["The fox jumps."]);
+    let (mut ra, mut a, mut rb, mut b) = pair(&d);
+    let sv = rb.state_vector();
+    a.insert_text(&Pos::body(0, 4), "quick ", &CharProps::default()).unwrap();
+    let update = ra.commit(&a, false).unwrap().unwrap();
+    rb.apply_update(&update).unwrap();
+    let reply = ra.diff_for(&sv).unwrap();
+    rb.apply_sync2(&reply).unwrap();
+    assert_eq!(rb.state_bytes(), rb.full_state().len(), "the overlapping sync2 is not double-counted");
+    assert!(!b.plain_text(StoryRef::Body).is_empty());
+}
+
+#[test]
 fn a_room_state_over_the_limit_cannot_be_seeded() {
     let mut r = Replica::new(7);
     let doc = Document::from_text(&"x".repeat((crate::MAX_UPDATE + 1024) * 2));

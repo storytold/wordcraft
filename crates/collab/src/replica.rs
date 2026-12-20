@@ -645,6 +645,24 @@ impl Replica {
         Ok(())
     }
 
+    /// Applies a `sync2` answer exactly: after integrating, the counter is the encoded room state
+    /// as it actually is, so state repeated from broadcasts is not counted twice (#8297).
+    pub fn apply_sync2(&mut self, update: &[u8]) -> Result<(), CollabError> {
+        let before = self.state_bytes;
+        // The reply already covers state this replica may have received by broadcast while its
+        // sync1 was in flight; charge the result of the merge, not the reply's bytes.
+        self.state_bytes = 0;
+        if let Err(e) = self.apply_update(update) {
+            self.state_bytes = before;
+            return Err(e);
+        }
+        self.state_bytes = self.full_state().len();
+        if self.state_bytes > crate::MAX_UPDATE {
+            return Err(CollabError::TooLarge(self.state_bytes));
+        }
+        Ok(())
+    }
+
     /// Whether `u` starts past what we have of one of its clients.
     fn gap(&self, u: &Update) -> bool {
         let have = self.doc.transact().state_vector();

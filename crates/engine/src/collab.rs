@@ -1279,7 +1279,8 @@ fn handle(s: &mut Session, p: Pushed) -> bool {
             } else {
                 method.as_str()
             };
-            match unseal(r, sealed_as, text).and_then(|u| r.replica.apply_update(&u)) {
+            let sync2 = method == "collab/sync2";
+            match unseal(r, sealed_as, text).and_then(|u| if sync2 { r.replica.apply_sync2(&u) } else { r.replica.apply_update(&u) }) {
                 Ok(()) => true,
                 Err(e) => {
                     log::warn!("collab {room}: {method}: {e}");
