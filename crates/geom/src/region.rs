@@ -51,11 +51,15 @@ pub struct Region {
     /// otherwise the territory decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inches: Option<bool>,
+    /// The decimal mark the system sets (a customised Windows or macOS regional format), when
+    /// it does; otherwise the language and territory decide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decimal_mark: Option<char>,
 }
 
 impl Default for Region {
     fn default() -> Self {
-        Region { language: "en".into(), territory: "US".into(), letter: None, inches: None }
+        Region { language: "en".into(), territory: "US".into(), letter: None, inches: None, decimal_mark: None }
     }
 }
 
@@ -92,7 +96,7 @@ impl Region {
         if territory.is_empty() && language == "en" {
             territory = "US".into();
         }
-        Region { language, territory, letter: None, inches: None }
+        Region { language, territory, letter: None, inches: None, decimal_mark: None }
     }
 
     /// This region with another territory (from a platform setting that names only the
@@ -150,6 +154,9 @@ impl Region {
 
     /// The decimal separator numbers are written with here (`,` or `.`).
     pub fn decimal(&self) -> char {
+        if let Some(mark) = self.decimal_mark {
+            return mark;
+        }
         let lang = self.language.as_str();
         let t = self.territory.as_str();
         if COMMA_LANGUAGES.contains(&lang) {
@@ -204,6 +211,12 @@ mod tests {
         let gb = Region::from_tag("en-GB");
         assert_eq!((gb.paper().0, gb.units(), gb.decimal()), ("A4", Unit::Centimeters, '.'));
         assert_eq!(Region::from_tag("de-CH").decimal(), '.');
+        // A decimal mark the system sets wins over the language and territory, both ways.
+        let custom = Region { decimal_mark: Some(','), ..Region::from_tag("en-US") };
+        assert_eq!((custom.decimal(), custom.format(Unit::Centimeters, 72.0)), (',', "2,54 cm".to_string()));
+        let custom = Region { decimal_mark: Some('.'), ..Region::from_tag("de-DE") };
+        assert_eq!(custom.format(Unit::Centimeters, 72.0), "2.54 cm");
+        assert_eq!(Region::from_tag("en-US").decimal_mark, None, "a tag alone sets no mark");
         assert_eq!(Region::from_tag("es-MX").paper().0, "Letter");
         assert_eq!(Region::from_tag("ja-JP").paper().0, "A4");
         assert_eq!(pl.format(Unit::Centimeters, 72.0), "2,54 cm");
