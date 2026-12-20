@@ -199,7 +199,9 @@ they stay with their text.
   room's state.
 - **Limits.** An update is at most 16 MiB before base64 (a larger local change is announced with
   `sync1` so peers fetch it; a larger remote one is refused), awareness 64 KiB, one room per
-  document.
+  document. A room's whole state is bounded to 16 MiB: a share that would start larger is refused
+  with an error, and an edit that would push the room past the limit ends the session with a
+  visible room-state-limit error instead of letting a joiner's `sync2` be undeliverable.
 
 ## In Nextcloud Office (craft-live)
 

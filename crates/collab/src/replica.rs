@@ -303,6 +303,9 @@ pub struct Replica {
     held: Vec<Vec<u8>>,
     /// The lowest id of this person's block not made yet (ids an undo gave up aren't made again).
     floor: u32,
+    /// An upper bound on the encoded room state: every update's bytes, so the room stays within
+    /// the 16 MiB a joiner's `sync2` can apply (#8297).
+    state_bytes: usize,
 }
 
 impl Replica {
@@ -400,7 +403,7 @@ impl Replica {
                 lock(&ch).chat = true;
             }
         });
-        Replica { doc, client_id, undo, tick, changes, outbox, base: None, body_ids: HashMap::new(), held: Vec::new(), floor: 0 }
+        Replica { doc, client_id, undo, tick, changes, outbox, base: None, body_ids: HashMap::new(), held: Vec::new(), floor: 0, state_bytes: 0 }
     }
 
     pub fn client_id(&self) -> u64 {
@@ -519,7 +522,12 @@ impl Replica {
         self.base = Some(d);
         self.index_body();
         *lock(&self.changes) = Changes::default();
-        Ok(self.take_outbox()?.unwrap_or_default())
+        let update = self.take_outbox()?.unwrap_or_default();
+        self.state_bytes = update.len();
+        if self.state_bytes > crate::MAX_UPDATE {
+            return Err(CollabError::TooLarge(self.state_bytes));
+        }
+        Ok(update)
     }
 
     // ------------------------------------------------------------ local edits
@@ -548,7 +556,14 @@ impl Replica {
         next.set_id_space(self.id_space());
         self.base = Some(next);
         self.index_body();
-        self.take_outbox()
+        let update = self.take_outbox()?;
+        if let Some(u) = &update {
+            self.state_bytes = self.state_bytes.saturating_add(u.len());
+            if self.state_bytes > crate::MAX_UPDATE {
+                return Err(CollabError::TooLarge(self.state_bytes));
+            }
+        }
+        Ok(update)
     }
 
     // ------------------------------------------------------------ remote changes
@@ -564,6 +579,10 @@ impl Replica {
             .map_err(|_| CollabError::Corrupt("not an update".into()))?
             .map_err(|e| CollabError::Corrupt(e.to_string()))?;
         foreign_meta(update)?;
+        self.state_bytes = self.state_bytes.saturating_add(update.len());
+        if self.state_bytes > crate::MAX_UPDATE {
+            return Err(CollabError::TooLarge(self.state_bytes));
+        }
         if self.gap(&u) {
             if self.held.len() >= MAX_HELD {
                 self.held.remove(0);
@@ -783,6 +802,12 @@ impl Replica {
     /// The whole document as one update (snapshots, recovery).
     pub fn full_state(&self) -> Vec<u8> {
         self.doc.transact().encode_state_as_update_v1(&StateVector::default())
+    }
+
+    /// An upper bound on the encoded room state, used to keep every `sync2` within
+    /// [`crate::MAX_UPDATE`].
+    pub fn state_bytes(&self) -> usize {
+        self.state_bytes
     }
 
     // ------------------------------------------------------------ positions

@@ -723,6 +723,13 @@ fn send_update(r: &Room, update: &[u8]) {
 }
 
 /// Sends the change since the last sync, if any. `join`: it continues the last undo step.
+fn too_large(r: &mut Room) {
+    let why = "The live session's document has reached the 16 MiB room-state limit; it can no longer be shared with new editors here.";
+    r.refused = Some(why.into());
+    r.message = Some(why.into());
+    r.notices.push(why.into());
+}
+
 fn flush(s: &mut Session, r: &mut Room, join: bool) {
     if !r.replica.is_ready() || r.refused.is_some() || s.rev() == r.synced_rev {
         return;
@@ -740,6 +747,10 @@ fn flush(s: &mut Session, r: &mut Room, join: bool) {
     match r.replica.commit(&s.doc, join) {
         Ok(Some(update)) => send_update(r, &update),
         Ok(None) => {}
+        Err(CollabError::TooLarge(_)) => {
+            log::warn!("collab {}: the room state reached 16 MiB", r.room);
+            too_large(r);
+        }
         Err(e) => {
             log::warn!("collab {}: {e}", r.room);
             r.message = Some(e.to_string());
@@ -1185,6 +1196,11 @@ fn handle(s: &mut Session, p: Pushed) -> bool {
                 return false;
             }
             match r.replica.diff_for(&sv) {
+                Ok(diff) if diff.len() > wordcraft_collab::MAX_UPDATE => {
+                    log::warn!("collab {room}: the room state is larger than the 16 MiB sync limit");
+                    too_large(r);
+                    false
+                }
                 Ok(diff) => match seal(r, "collab/sync2", &diff) {
                     Ok(u) => {
                         let mut out = json!({"room": r.room, "update": u});
@@ -1229,6 +1245,7 @@ fn handle(s: &mut Session, p: Pushed) -> bool {
                             r.message = Some(e.to_string());
                             r.notices.push(e.to_string());
                         }
+                        CollabError::TooLarge(_) => too_large(r),
                         e => r.message = Some(e.to_string()),
                     }
                     true

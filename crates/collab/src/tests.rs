@@ -7,7 +7,7 @@ use std::sync::Arc;
 use wordcraft_doc::para::InlineObject;
 use wordcraft_doc::{Block, CharProps, Comment, Document, Paragraph, PartKind, Path, Pos, StoryRef, Table, para_block};
 
-use crate::{Replica, canonical};
+use crate::{CollabError, Replica, canonical};
 
 fn doc_of(lines: &[&str]) -> Document {
     let mut d = Document::new();
@@ -453,6 +453,12 @@ fn seeds() -> Vec<u64> {
     }
 }
 
+#[test]
+fn a_room_state_over_the_limit_cannot_be_seeded() {
+    let mut r = Replica::new(7);
+    let doc = Document::from_text(&"x".repeat((crate::MAX_UPDATE + 1024) * 2));
+    assert!(matches!(r.seed(&doc, "too large"), Err(CollabError::TooLarge(_))));
+}
 #[test]
 fn two_replicas_converge() {
     let steps = env_num("WORDCRAFT_COLLAB_STEPS", 80) as usize;
