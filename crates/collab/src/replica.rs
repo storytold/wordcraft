@@ -302,7 +302,7 @@ pub struct Replica {
     /// The body's top-level elements → `base`'s blocks (unchanged ones are reused).
     body_ids: HashMap<BranchID, Arc<Block>>,
     /// Updates waiting for earlier ones ([`Replica::apply_update`]), and their total bytes.
-    held: Vec<Vec<u8>>,
+    held: Vec<(Vec<u8>, bool)>,
     held_bytes: usize,
     /// The hashes of remote updates already received: a duplicate delivery adds no room state.
     seen: HashSet<u64>,
@@ -598,6 +598,11 @@ impl Replica {
     /// The model follows at the next [`Replica::refresh`]. An update that skips some of a peer's
     /// changes waits until the gap is filled ([`Replica::has_gaps`]).
     pub fn apply_update(&mut self, update: &[u8]) -> Result<(), CollabError> {
+        self.apply_remote(update, true)
+    }
+
+    /// `charge` false: the caller measures the merged state after integration instead (sync2).
+    fn apply_remote(&mut self, update: &[u8], charge: bool) -> Result<(), CollabError> {
         if update.len() > crate::MAX_UPDATE {
             return Err(CollabError::TooLarge(update.len()));
         }
@@ -614,7 +619,7 @@ impl Replica {
         }
         if self.gap(&u) {
             if self.held.len() >= MAX_HELD {
-                let old = self.held.remove(0);
+                let (old, _) = self.held.remove(0);
                 self.held_bytes = self.held_bytes.saturating_sub(old.len());
                 let mut old_hash = DefaultHasher::new();
                 old.hash(&mut old_hash);
@@ -624,19 +629,22 @@ impl Replica {
                 return Err(CollabError::TooLarge(self.held_bytes.saturating_add(update.len())));
             }
             self.held_bytes = self.held_bytes.saturating_add(update.len());
-            self.held.push(update.to_vec());
+            self.held.push((update.to_vec(), charge));
             return Ok(());
         }
-        self.account(update.len())?;
+        if charge {
+            self.account(update.len())?;
+        }
         self.integrate(u)?;
         loop {
-            let ready = self.held.iter().position(|h| Update::decode_v1(h).is_ok_and(|u| !self.gap(&u)));
+            let ready = self.held.iter().position(|(h, _)| Update::decode_v1(h).is_ok_and(|u| !self.gap(&u)));
             let Some(i) = ready else { break };
-            let h = self.held.remove(i);
+            let (h, charged) = self.held.remove(i);
             self.held_bytes = self.held_bytes.saturating_sub(h.len());
             if let Ok(u) = Update::decode_v1(&h) {
                 match self.integrate(u) {
-                    Ok(()) => self.account(h.len())?,
+                    Ok(()) if charged => self.account(h.len())?,
+                    Ok(()) => self.state_bytes = self.full_state().len(),
                     Err(e @ CollabError::TooLarge(_)) => return Err(e),
                     Err(e) => log::warn!("collab: a held update failed: {e}"),
                 }
@@ -651,8 +659,7 @@ impl Replica {
         let before = self.state_bytes;
         // The reply already covers state this replica may have received by broadcast while its
         // sync1 was in flight; charge the result of the merge, not the reply's bytes.
-        self.state_bytes = 0;
-        if let Err(e) = self.apply_update(update) {
+        if let Err(e) = self.apply_remote(update, false) {
             self.state_bytes = before;
             return Err(e);
         }

@@ -456,7 +456,7 @@ fn seeds() -> Vec<u64> {
 #[test]
 fn a_sync2_repeating_a_broadcast_counts_the_merged_state_once() {
     let d = doc_of(&["The fox jumps."]);
-    let (mut ra, mut a, mut rb, mut b) = pair(&d);
+    let (mut ra, mut a, mut rb, b) = pair(&d);
     let sv = rb.state_vector();
     a.insert_text(&Pos::body(0, 4), "quick ", &CharProps::default()).unwrap();
     let update = ra.commit(&a, false).unwrap().unwrap();
