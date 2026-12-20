@@ -35,6 +35,8 @@ pub struct ChatUi {
     pub editing: Option<String>,
     /// Messages already seen: (document, number of messages, when cleared).
     seen: (u64, usize, Option<i64>),
+    /// Draft, reply and edit targets per document, so a window switch does not mix them.
+    compositions: std::collections::HashMap<u64, (String, Option<String>, Option<String>)>,
     /// New messages from others since the panel was last open.
     pub unread: usize,
     /// A mention of you flashes the button until then.
@@ -96,8 +98,15 @@ pub fn track(app: &mut WordApp) {
         st.seen = (doc, len, cleared);
         st.unread = 0;
         if seen_doc != doc {
-            st.reply_to = None;
-            st.editing = None;
+            let old = (std::mem::take(&mut st.draft), st.reply_to.take(), st.editing.take());
+            if seen_doc != 0 {
+                st.compositions.insert(seen_doc, old);
+            }
+            if let Some((draft, reply, edit)) = st.compositions.remove(&doc) {
+                st.draft = draft;
+                st.reply_to = reply;
+                st.editing = edit;
+            }
             st.confirm_clear = false;
         }
     } else if len > seen_len {
