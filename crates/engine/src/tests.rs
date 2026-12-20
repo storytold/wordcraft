@@ -1572,6 +1572,66 @@ fn replace_all_keeps_the_retained_search_after_refusing_a_typo() {
 }
 
 #[test]
+fn replace_all_refuses_wrong_typed_parameters_before_editing() {
+    let original = "cedar Cedar maple";
+    let mut fresh = Session::new(wordcraft_doc::Document::from_text(original));
+    let selection = fresh.sel.clone();
+    let undo = fresh.undo_mark();
+
+    for bad in [
+        json!({"text": "cedar", "with": "birch", "matchCase": "true"}),
+        json!({"text": "cedar", "with": "birch", "matchCase": 1}),
+        json!({"text": "cedar", "with": "birch", "wholeWord": "false"}),
+    ] {
+        let err = fresh.run("edit.replaceAll", &bad).unwrap_err();
+        assert!(matches!(err, crate::CmdError::Params(msg) if msg.contains("must be a boolean")));
+        assert_eq!(text(&fresh), original);
+        assert_eq!(fresh.sel, selection);
+        assert_eq!(fresh.undo_mark(), undo);
+        assert!(!fresh.dirty);
+        assert!(fresh.find.query.is_empty() && fresh.find.replace.is_empty());
+    }
+
+    // `null` is treated as absent, keeping the default value.
+    let ok = run(&mut fresh, "edit.replaceAll", json!({"text": "cedar", "with": "birch", "matchCase": null}));
+    assert_eq!(ok["replaced"], 2);
+    assert_eq!(text(&fresh), "birch birch maple");
+}
+
+#[test]
+fn replace_all_refuses_wrong_typed_text_with_or_non_object_with_retained_search() {
+    let original = "cedar Cedar maple";
+    let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "cedar", "matchCase": true}))["count"], 1);
+    s.find.replace = "oak".into();
+    let selection = s.sel.clone();
+    let undo = s.undo_mark();
+
+    for (bad, expected) in [
+        (json!({"text": 123, "with": "birch"}), "`text` must be a string"),
+        (json!({"with": 123}), "`with` must be a string"),
+        (json!("cedar"), "parameters must be an object"),
+        (json!(42), "parameters must be an object"),
+        (json!(["x"]), "parameters must be an object"),
+    ] {
+        let err = s.run("edit.replaceAll", &bad).unwrap_err();
+        assert!(matches!(err, crate::CmdError::Params(msg) if msg == expected), "bad={bad}");
+        assert_eq!(text(&s), original);
+        assert_eq!(s.sel, selection);
+        assert_eq!(s.undo_mark(), undo);
+        assert!(!s.dirty);
+        assert_eq!(s.find.query, "cedar");
+        assert_eq!(s.find.replace, "oak");
+        assert!(s.find.match_case);
+    }
+
+    // A `null` `params` counts as absent, like `{}`: the retained search is used.
+    let retained = run(&mut s, "edit.replaceAll", json!(null));
+    assert_eq!(retained["replaced"], 1);
+    assert_eq!(text(&s), "oak Cedar maple");
+}
+
+#[test]
 fn find_replace_special_codes() {
     // ^p finds paragraph marks across paragraphs; Replace All with ^p splits paragraphs and is one undo step.
     let mut s = s();
@@ -15099,6 +15159,15 @@ fn new_documents_follow_the_region() {
     assert_eq!(us.format_length(72.0), "1\"");
     run(&mut us, "file.options", json!({"units": "centimeters"}));
     assert_eq!(us.format_length(72.0), "2.54 cm");
+
+    // A decimal mark the system sets (a customised regional format) is the one lengths use,
+    // until the user picks a region of their own.
+    let mut custom = Session::new(wordcraft_doc::Document::new());
+    custom.system_region = wordcraft_geom::Region { decimal_mark: Some(','), ..wordcraft_geom::Region::from_tag("en-US") };
+    run(&mut custom, "file.options", json!({"units": "centimeters"}));
+    assert_eq!(custom.format_length(72.0), "2,54 cm");
+    run(&mut custom, "file.options", json!({"region": "en-US"}));
+    assert_eq!(custom.format_length(72.0), "2.54 cm", "a chosen region writes numbers its own way");
 
     // Templates keep their own size; a headless session is en-US; junk is refused or read as en-US.
     let mut t = Session::new(wordcraft_doc::Document::new());

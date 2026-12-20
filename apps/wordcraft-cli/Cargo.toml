@@ -25,6 +25,8 @@ wordcraft-zotero = { workspace = true }
 wordcraft-validate = { workspace = true }
 serde_json = { workspace = true }
 sys-locale = "0.3"
+# The system region's decimal mark (craft-i18n); already in the graph through wordcraft-mcp.
+craft = { workspace = true }
 thiserror = { workspace = true }
 clap = { workspace = true }
 
