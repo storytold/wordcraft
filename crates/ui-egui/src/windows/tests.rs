@@ -1190,6 +1190,45 @@ fn new_document_cascade_keeps_the_predecessors_client_size_and_outer_origin() {
     }
 }
 
+/// #11593: new document windows inherit maximization once from the most recent window,
+/// and opening another from a restored window leaves it in the normal state.
+#[test]
+fn new_document_window_inherits_the_last_active_maximized_state() {
+    let mut rig = Rig::new();
+    let mut a = app("First draft");
+    let mut root = rig.info(false);
+    root.maximized = Some(true);
+    root.focused = Some(true);
+    rig.kit.root_info(root.clone());
+    rig.kit.child_info(rig.info(true));
+    rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+
+    a.run("file.new", json!({})).unwrap();
+    let second = a.windows.shown();
+    rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+    let second_viewport = a.window_viewport(second).expect("new native window");
+    assert!(rig.sent(second_viewport, &ViewportCommand::Maximized(true)), "the new window is maximized");
+    assert!(!rig.sent(ViewportId::ROOT, &ViewportCommand::Maximized(true)), "the existing window is untouched");
+
+    // The second window was restored by the user. The first is still maximized.
+    root.focused = Some(false);
+    rig.kit.root_info(root);
+    let mut child = rig.info(true);
+    child.maximized = Some(false);
+    child.focused = Some(true);
+    rig.kit.child_info(child);
+    rig.focus(second_viewport);
+    rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+    assert!(!rig.sent(second_viewport, &ViewportCommand::Maximized(true)), "restoring the new window is respected");
+    assert_eq!(a.windows.active(), Some(second));
+
+    a.run("file.new", json!({})).unwrap();
+    let third = a.windows.shown();
+    rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+    let third_viewport = a.window_viewport(third).expect("third native window");
+    assert!(!rig.sent(third_viewport, &ViewportCommand::Maximized(true)), "opening from a normal window stays normal");
+}
+
 #[test]
 fn new_document_cascade_wraps_only_the_axis_where_the_frame_would_cross_the_edge() {
     let client = egui::vec2(800.0, 600.0);

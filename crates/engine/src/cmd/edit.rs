@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::{Path, Pos, StoryRef};
 
-use super::{delete_selection, find_pattern, pos_json, sel_result};
+use super::{find_pattern, pos_json, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 /// Ribbon location of the linked Cut, Copy and Paste commands.
@@ -285,7 +285,7 @@ fn cut(s: &mut Session, _: &Value) -> CmdResult {
     }
     // A tracked cut of a paragraph or sentence may become a move when pasted.
     if !super::moves::cut_tracked(s)? {
-        delete_selection(s)?;
+        super::delete_selection_effect(s)?;
     }
     super::controls::restore_placeholder(s)?;
     Ok(r)
@@ -305,7 +305,7 @@ fn spike(s: &mut Session, _: &Value) -> CmdResult {
     if piece.blocks.is_empty() {
         return Err(CmdError::Disabled("edit.spike: this selection can't be collected".into()));
     }
-    delete_selection(s)?;
+    super::delete_selection_effect(s)?;
     super::controls::restore_placeholder(s)?;
     let document_id = s.document_id();
     s.building_blocks.entry(SPIKE.to_string()).or_default().append_spike_piece(piece, document_id)?;
@@ -916,15 +916,41 @@ fn replace_stories(s: &Session) -> Vec<StoryRef> {
     s.doc.shown_stories()
 }
 
+const REPLACE_ALL_STR_PARAMS: &[&str] = &["text", "with"];
+const REPLACE_ALL_BOOL_PARAMS: &[&str] =
+    &["matchCase", "wholeWord", "regex", "wildcards", "special", "matchPrefix", "matchSuffix", "ignorePunct", "ignoreSpace"];
+
+/// Validate `edit.replaceAll` parameter shape and types before mutating retained search state or
+/// the document. `null` values are treated as absent, matching `p::props` and `read_opts`.
+fn validate_replace_all_params(v: &Value) -> Result<&serde_json::Map<String, Value>, CmdError> {
+    let params = v.as_object().ok_or_else(|| CmdError::Params("parameters must be an object".into()))?;
+    for (key, value) in params {
+        if value.is_null() {
+            continue;
+        }
+        if REPLACE_ALL_STR_PARAMS.contains(&key.as_str()) {
+            if !value.is_string() {
+                return Err(CmdError::Params(format!("`{key}` must be a string")));
+            }
+        } else if REPLACE_ALL_BOOL_PARAMS.contains(&key.as_str()) && !value.is_boolean() {
+            return Err(CmdError::Params(format!("`{key}` must be a boolean")));
+        }
+    }
+    Ok(params)
+}
+
 /// Every match in every story replaced (wherever the caret is), last first so earlier positions
 /// stay valid (one undo step). A `\r` in the replacement (`^p`) splits the paragraph. Locked
 /// content in any story stops it before anything changes.
 fn replace_all(s: &mut Session, v: &Value) -> CmdResult {
+    // A `null` `params` counts as absent, as it does on the control channel and in the MCP entry.
+    let empty = json!({});
+    let v = if v.is_null() { &empty } else { v };
+    let params = validate_replace_all_params(v)?;
     need_query(s, v)?;
-    if let Some(key) = v.as_object().and_then(|params| {
-        let known =
-            ["text", "with", "matchCase", "wholeWord", "regex", "wildcards", "special", "matchPrefix", "matchSuffix", "ignorePunct", "ignoreSpace"];
-        params.keys().find(|key| !known.contains(&key.as_str()))
+    if let Some(key) = params.keys().find(|key| {
+        let k = key.as_str();
+        !REPLACE_ALL_STR_PARAMS.contains(&k) && !REPLACE_ALL_BOOL_PARAMS.contains(&k)
     }) {
         return Err(CmdError::Params(format!("unknown parameter `{key}`")));
     }

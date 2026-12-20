@@ -1456,3 +1456,141 @@ fn unnamed_default_font_exports_as_times_new_roman_in_rtf_and_odt() {
         assert_eq!(first_font(&back), (body_font.clone(), body_font.clone()), "new doc {ext}");
     }
 }
+
+/// Puts a note of `kind` with the paragraphs `text` at offset `at` of the first paragraph of `d`.
+fn add_note(d: &mut Document, at: usize, kind: wordcraft_doc::para::NoteKind, custom: &str, text: Vec<Paragraph>) {
+    let part = match kind {
+        wordcraft_doc::para::NoteKind::Footnote => wordcraft_doc::PartKind::Footnote,
+        wordcraft_doc::para::NoteKind::Endnote => wordcraft_doc::PartKind::Endnote,
+    };
+    let id = d.add_part(part, text.into_iter().map(para_block).collect());
+    d.insert_object(&wordcraft_doc::Pos::body(0, at), InlineObject::NoteRef { kind, id, custom: custom.into() }, &Default::default()).unwrap();
+}
+
+fn txt_of(d: &Document) -> String {
+    String::from_utf8(export("txt", d).unwrap().unwrap()).unwrap()
+}
+
+/// #3272: plain text kept neither the reference mark of a footnote or endnote nor its text.
+#[test]
+fn plain_text_keeps_footnotes_and_endnotes() {
+    use wordcraft_doc::para::NoteKind;
+    let para = |t: &str| Paragraph::with_text(t, CharProps::default());
+    let mut d = Document::from_text("Main sentence.");
+    add_note(&mut d, 14, NoteKind::Footnote, "", vec![para("Note text."), para("More.")]);
+    assert_eq!(txt_of(&d), "Main sentence.[1]\r\n\r\n[1] Note text. More.");
+    add_note(&mut d, 4, NoteKind::Footnote, "*", vec![para("Custom.")]);
+    add_note(&mut d, 0, NoteKind::Endnote, "", vec![para("End text.")]);
+    assert_eq!(txt_of(&d), "[1]Main[*] sentence.[3]\r\n\r\n[1] End text.\r\n[*] Custom.\r\n[3] Note text. More.");
+}
+
+/// A copied fragment's document has the body blocks but not the note parts: no mark and no note.
+#[test]
+fn plain_text_leaves_out_notes_without_a_part() {
+    let mut d = Document::from_text("Main sentence.");
+    add_note(&mut d, 14, wordcraft_doc::para::NoteKind::Footnote, "", vec![Paragraph::with_text("Note text.", CharProps::default())]);
+    let mut copy = Document::new();
+    copy.body = d.body.clone();
+    assert_eq!(txt_of(&copy), "Main sentence.");
+}
+
+/// A note's text goes through the body's run filter: hidden and tracked-deleted runs stay out.
+#[test]
+fn plain_text_note_skips_hidden_and_deleted_runs() {
+    let mut d = Document::from_text("Main sentence.");
+    d.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Bob", "2024-03-15T10:30:00Z"));
+    let mut p = Paragraph::with_text("Seen", CharProps::default());
+    for (text, props) in [
+        (" secret", CharProps { hidden: Some(true), ..Default::default() }),
+        (" gone", CharProps { del: Some(0), ..Default::default() }),
+        (" kept", CharProps::default()),
+    ] {
+        let n = p.len();
+        p.insert_text(n, text, &props).unwrap();
+    }
+    add_note(&mut d, 14, wordcraft_doc::para::NoteKind::Footnote, "", vec![p]);
+    assert_eq!(txt_of(&d), "Main sentence.[1]\r\n\r\n[1] Seen kept");
+}
+
+/// A note reference alone before a page break is text of its own: the paragraph the break splits
+/// still comes back as one line.
+#[test]
+fn plain_text_note_before_a_page_break_keeps_the_paragraph_whole() {
+    let mut d = Document::from_text("\u{000C}after");
+    add_note(&mut d, 0, wordcraft_doc::para::NoteKind::Footnote, "", vec![Paragraph::with_text("Note text.", CharProps::default())]);
+    assert_eq!(txt_of(&d), "[1]\u{000C}after\r\n\r\n[1] Note text.");
+}
+
+/// "Left", a positional tab, then "Right", in a paragraph indented by `indents` (left, right).
+fn ptab_para(align: wordcraft_doc::para::PTabAlign, base: wordcraft_doc::para::PTabBase, indents: (f32, f32)) -> Arc<Block> {
+    let mut p = Paragraph::with_text("Left", CharProps::default());
+    let n = p.len();
+    p.insert_object(n, InlineObject::PositionalTab { align, relative_to: base, leader: wordcraft_doc::props::TabLeader::Dot }, &CharProps::default())
+        .unwrap();
+    let n = p.len();
+    p.insert_text(n, "Right", &CharProps::default()).unwrap();
+    (p.props.indent_left, p.props.indent_right) = (Some(indents.0), Some(indents.1));
+    para_block(p)
+}
+
+/// The tab stops of the first paragraph of `blocks`.
+fn first_tabs(blocks: &[Arc<Block>]) -> Vec<wordcraft_doc::props::TabStop> {
+    blocks.first().and_then(|b| b.as_para()).and_then(|p| p.props.tabs.clone()).unwrap_or_default()
+}
+
+/// ODF has no positional tab, so an ODT save writes a plain tab with a stop where the positional
+/// tab lands, keeping its alignment and leader (#7293): at the right margin, or midway between
+/// the indents, not at the next default stop.
+#[test]
+fn odt_export_gives_positional_tabs_a_stop_where_they_land() {
+    use wordcraft_doc::para::{PTabAlign, PTabBase};
+    use wordcraft_doc::props::{TabAlign, TabLeader};
+    let mut d = Document::new();
+    d.body = vec![ptab_para(PTabAlign::Right, PTabBase::Margin, (0.0, 0.0)), ptab_para(PTabAlign::Center, PTabBase::Indent, (72.0, 144.0))];
+    let width = d.last_section.text_width();
+    let back = import("odt", &export("odt", &d).unwrap().unwrap()).unwrap().unwrap();
+    let right = first_tabs(&back.body);
+    assert!(right.iter().any(|t| (t.pos - width).abs() < 1.0 && t.align == TabAlign::Right && t.leader == TabLeader::Dot), "{right:?}");
+    let centre = first_tabs(&back.body[1..]);
+    let mid = (72.0 + width - 144.0) / 2.0;
+    assert!(centre.iter().any(|t| (t.pos - mid).abs() < 1.0 && t.align == TabAlign::Center && t.leader == TabLeader::Dot), "{centre:?}");
+}
+
+/// A paragraph's own stop at the positional tab's place gives way to the positional tab's
+/// alignment and leader, as layout ignores the paragraph's stops for it.
+#[test]
+fn odt_export_positional_tab_replaces_own_stop_at_its_place() {
+    use wordcraft_doc::para::{PTabAlign, PTabBase};
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    let mut d = Document::new();
+    let width = d.last_section.text_width();
+    let block = ptab_para(PTabAlign::Right, PTabBase::Margin, (0.0, 0.0));
+    let mut p = block.as_para().unwrap().clone();
+    p.props.tabs = Some(vec![TabStop { pos: width, align: TabAlign::Left, leader: TabLeader::None }]);
+    d.body = vec![para_block(p)];
+    let back = import("odt", &export("odt", &d).unwrap().unwrap()).unwrap().unwrap();
+    let tabs = first_tabs(&back.body);
+    assert!(tabs.iter().any(|t| (t.pos - width).abs() < 1.0 && t.align == TabAlign::Right && t.leader == TabLeader::Dot), "{tabs:?}");
+    assert!(!tabs.iter().any(|t| (t.pos - width).abs() < 1.0 && t.align == TabAlign::Left), "{tabs:?}");
+}
+
+/// The issue's case: a positional tab in a header gets its stop too.
+#[test]
+fn odt_export_gives_header_positional_tabs_a_stop() {
+    use wordcraft_doc::para::{PTabAlign, PTabBase};
+    let mut d = Document::from_text("Body");
+    d.parts.insert(
+        1,
+        wordcraft_doc::Part {
+            kind: wordcraft_doc::PartKind::Header,
+            blocks: vec![ptab_para(PTabAlign::Right, PTabBase::Margin, (0.0, 0.0))],
+            ..Default::default()
+        },
+    );
+    d.last_section.headers.default = Some(1);
+    let width = d.last_section.text_width();
+    let back = import("odt", &export("odt", &d).unwrap().unwrap()).unwrap().unwrap();
+    let header = back.last_section.headers.default.and_then(|id| back.parts.get(&id)).expect("header survives");
+    let tabs = first_tabs(&header.blocks);
+    assert!(tabs.iter().any(|t| (t.pos - width).abs() < 1.0 && t.align == wordcraft_doc::props::TabAlign::Right), "{tabs:?}");
+}

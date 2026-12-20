@@ -19,7 +19,7 @@ use wordcraft_doc::styles::{StyleKind, StyleSheet};
 use wordcraft_doc::{Block, CharProps, Document, InlineObject, Paragraph, Pos};
 use wordcraft_layout::fields::FieldCtx;
 
-use super::{delete_selection, sel_result};
+use super::sel_result;
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 /// Largest clipboard payload Paste Special accepts, in bytes.
@@ -749,12 +749,24 @@ pub fn insert_as_is_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdErr
 /// The space is added once the control placeholder is gone and the selection deleted, and gets the
 /// revision of the pasted text (also when that is a tracked move), so it is rejected, accepted and
 /// undone with it.
-fn insert_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<(), CmdError> {
+fn insert_fragment(s: &mut Session, frag: Fragment, spaced: bool) -> Result<(), CmdError> {
+    // Repaired once the new content is in, not by the deletion: a copy of a linked text box
+    // pasted over that box takes its place in the chain (#11477).
+    let before = super::anchored_text_boxes_before_delete(s);
+    replace_with_fragment(s, frag, spaced)?;
+    if let Some(before) = before {
+        super::repair_deleted_text_boxes(s, &before);
+    }
+    Ok(())
+}
+
+/// [`insert_fragment`], leaving the chains of the linked text boxes it removes to its caller.
+fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<(), CmdError> {
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
     s.forget_carried();
     super::controls::prepare_edit(s)?;
     let space = spaced && wants_space(s, first_char(&frag));
-    let mut at = delete_selection(s)?;
+    let mut at = super::delete_selection_effect(s)?.at;
     let track = s.doc.settings.track_changes;
     let mut rid = None;
     if track {
