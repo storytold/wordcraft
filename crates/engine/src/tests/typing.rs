@@ -534,7 +534,7 @@ fn autocorrect_as_you_type() {
 /// #11595: an IME commits a Vietnamese word together with its finishing delimiter.
 #[test]
 fn ime_word_boundary_runs_sentence_autocorrect_and_has_its_own_undo() {
-    for ending in [" ", ".", "!"] {
+    for ending in [" ", ".", "!", ". ", "! ", "?! ", "  "] {
         let mut s = s();
         s.set_editing_language(Some("vi-VN"));
         let before = "Xin chào. ";
@@ -549,15 +549,42 @@ fn ime_word_boundary_runs_sentence_autocorrect_and_has_its_own_undo() {
     }
 }
 
+/// Multiple finishing delimiters in an IME commit have the same AutoCorrect effect as
+/// typing the word and delimiters individually, including replacement and ellipsis handling.
+#[test]
+fn ime_finishing_delimiters_match_typed_word_boundaries() {
+    for commit in ["teh! ", "wait... "] {
+        let before = "I said. ";
+        let mut keyboard = s();
+        let mut ime = s();
+        for session in [&mut keyboard, &mut ime] {
+            session.set_editing_language(Some("en-US"));
+            run(session, "text.insert", json!({"text": before}));
+        }
+        typ(&mut keyboard, commit);
+        ime.run_ime("text.insert", &json!({"text": commit})).unwrap();
+        assert_eq!(ime.doc.plain_text(StoryRef::Body), keyboard.doc.plain_text(StoryRef::Body));
+        assert_eq!(ime.sel, keyboard.sel);
+        assert!(ime.ime_edit_outcome().transformed);
+        run(&mut ime, "edit.undo", json!({}));
+        assert_eq!(ime.doc.plain_text(StoryRef::Body), format!("{before}{commit}"));
+        assert_eq!(ime.sel.focus.off, before.len() + commit.len());
+    }
+}
+
 #[test]
 fn ime_word_boundary_respects_preferences_and_literal_insertions() {
     for (before, ime, raw, capitals, commit) in [
         ("Xin chào. ", false, false, true, "đây "), // ordinary bulk insertion
         ("Xin chào. ", true, true, true, "đây "),   // explicit raw insertion
         ("Xin chào. ", true, false, false, "đây "), // sentence capitals off
-        ("Hỏi Dr. ", true, false, true, "đây "),    // abbreviation
-        ("Xin chào ", true, false, true, "đây "),   // mid-sentence
-        ("Xin chào. ", true, false, true, "đây"),   // word still being typed
+        ("Xin chào. ", true, false, false, "đây! "),
+        ("Xin chào. ", true, true, true, "đây! "),
+        ("Xin chào. ", false, false, true, "đây! "),
+        ("Hỏi Dr. ", true, false, true, "đây! "),
+        ("Hỏi Dr. ", true, false, true, "đây "),  // abbreviation
+        ("Xin chào ", true, false, true, "đây "), // mid-sentence
+        ("Xin chào. ", true, false, true, "đây"), // word still being typed
     ] {
         let mut s = s();
         s.set_editing_language(Some("vi-VN"));
