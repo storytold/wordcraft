@@ -916,8 +916,10 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
             .as_deref()
             .and_then(wordcraft_geom::picture::background_size)
             .or_else(|| media.as_ref().and_then(|m| app.session.doc.media.get(m)).and_then(|b| wordcraft_geom::picture::background_size(b)));
-        let page_w = app.session.doc.sections().first().map_or(612.0, |(_, s)| s.page_w.max(1.0));
-        let scale = rect.width() / page_w;
+        let (page_w, page_h) = app.session.doc.sections().first().map_or((612.0, 792.0), |(_, s)| (s.page_w.max(1.0), s.page_h.max(1.0)));
+        // The inset body does not keep the page's aspect ratio: use the smaller factor so the
+        // picture keeps its shape and covers no more of either axis than it does on the page.
+        let scale = (rect.width() / page_w).min(rect.height() / page_h);
         let size = natural.map_or(tex.size_vec2() * 0.75, |(w, h)| vec2(w as f32, h as f32) * 0.75) * scale;
         let cell = Rect::from_center_size(rect.center(), size);
         p.with_clip_rect(rect).image(tex.id(), cell, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
