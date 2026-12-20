@@ -371,6 +371,8 @@ pub struct ShareDialog {
     pub link: String,
     /// Joining replaces the document: the user agreed to lose its unsaved changes.
     pub discard: bool,
+    /// The document the consent was given for; a window switch must not carry it to another.
+    pub document: u64,
     pub error: String,
 }
 
@@ -384,6 +386,7 @@ impl ShareDialog {
         let user = &st["user"];
         ShareDialog {
             join,
+            document: app.session.document_id(),
             transports,
             transport: 0,
             name: user["name"].as_str().unwrap_or("").to_string(),
@@ -509,6 +512,9 @@ fn body(ui: &mut Ui, d: &mut ShareDialog, dirty: bool) -> Action {
 /// Runs the transport's `share` or `join` command; its answer's `collab.join` starts the session
 /// (see `plugin_ui::after_run`).
 fn go(app: &mut WordApp, d: &ShareDialog) -> Result<(), String> {
+    if d.join && d.discard && d.document != app.session.document_id() {
+        return Err(tl!("This document changed since you agreed to discard changes; review Join again.").to_string());
+    }
     let (plugin, _) = d.transports.get(d.transport).cloned().ok_or_else(|| tl!("Choose a connection").to_string())?;
     let command = if d.join { "join" } else { "share" };
     if wordcraft_plugin::get(&plugin).is_some_and(|p| p.manifest.command(command).is_none()) {
