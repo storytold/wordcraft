@@ -12,6 +12,7 @@ use craft::ui::fonts::FaceBytes;
 use craft::ui::primitives::{FaceRun, PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
+use egui::emath::GuiRounding as _;
 use egui::{Color32, Pos2, Rect, Response, Ui, pos2, vec2};
 use wordcraft_layout::DocLayout;
 
@@ -56,14 +57,14 @@ struct TypingFace {
 
 /// The one rule for where the caret is, for the candidate window and the painter alike. `None`
 /// without a caret on a placed page.
-fn place(app: &WordApp, doc: &DocLayout, pages: &[PlacedPage]) -> Option<Placement> {
+fn place(app: &WordApp, doc: &DocLayout, pages: &[PlacedPage], pixels_per_point: f32) -> Option<Placement> {
     if let Some(m) = app.session.math.clone()
         && let Some(bx) = doc.equation_box(&m.at, app.session.page_hint)
         && let Some(pr) = pages.iter().find(|p| p.page == bx.page)
         && let Some(slot) = bx.math.slot(&m.pos.path, m.pos.off)
     {
         let s = pr.scale as f32;
-        let x = (pr.rect.min.x + (bx.x + slot.x) * s).round() + 0.5;
+        let x = (pr.rect.min.x + (bx.x + slot.x) * s).round_to_pixel_center(pixels_per_point);
         let y0 = pr.rect.min.y + (bx.base - slot.y - slot.a) * s;
         let y1 = pr.rect.min.y + (bx.base - slot.y + slot.d) * s;
         return Some(Placement {
@@ -101,9 +102,11 @@ fn place(app: &WordApp, doc: &DocLayout, pages: &[PlacedPage]) -> Option<Placeme
     let y1 = y0 + c.height * scale;
     let bar = if c.width > 0.0 {
         // Turned text (a table cell's text direction): the caret lies across the page.
-        [pos2(x, y0.round() + 0.5), pos2(x + c.width * scale, y0.round() + 0.5)]
+        let y = y0.round_to_pixel_center(pixels_per_point);
+        [pos2(x, y), pos2(x + c.width * scale, y)]
     } else {
-        [pos2(x.round() + 0.5, y0), pos2(x.round() + 0.5, y1)]
+        let x = x.round_to_pixel_center(pixels_per_point);
+        [pos2(x, y0), pos2(x, y1)]
     };
     // Word draws a composition in the font and size of the text it goes into; not in turned text, whose lines aren't
     // horizontal.
@@ -150,7 +153,7 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
     // active window: a window in the background asks for no frames to blink it (#7674).
     let active = focused && ctx.input(|input| input.focused);
     let doc = app.session.layout();
-    let Some(pl) = place(app, &doc, body.pages) else { return };
+    let Some(pl) = place(app, &doc, body.pages, ctx.pixels_per_point()) else { return };
 
     let zoom_key = body.view.zoom.to_bits();
     // The glide runs in content space: where the document's origin lands on screen.
@@ -196,6 +199,7 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
         let text = app.canvas.ime_preedit.clone();
         let cursor = preedit_cursor_chars(&text, app.canvas.ime_preedit_range.as_ref());
         composition = Some(Composition {
+            pixels_per_point: ctx.pixels_per_point(),
             left: pl.left,
             bottom: pl.bottom,
             height: pl.height,
@@ -234,6 +238,7 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
 
 /// An input method's composition drawn from the caret.
 struct Composition {
+    pixels_per_point: f32,
     left: f32,
     bottom: f32,
     height: f32,
@@ -348,7 +353,7 @@ impl Component for CaretMarks {
         let width = layout.size().x;
         let underline: Vec<Pos2> = vec![pos2(c.left, bottom), pos2(c.left + width, bottom)];
         draw.stroke(&PaintShape::Path(underline), StrokeWidth::Thin, color);
-        let x = (c.left + layout.char_x(c.cursor)).round() + 0.5;
+        let x = (c.left + layout.char_x(c.cursor)).round_to_pixel_center(c.pixels_per_point);
         draw.stroke(&PaintShape::Path(vec![pos2(x, top), pos2(x, bottom)]), StrokeWidth::Medium, color);
         self.composition_caret = Some(x);
     }
