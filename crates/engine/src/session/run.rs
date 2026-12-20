@@ -537,6 +537,9 @@ impl Session {
         self.edit_after = edit_after_before;
         if selection_only && pushed && !no_op {
             self.mark_selection_only_step();
+        } else if spec.mutates && !pushed && !selection_only && !no_op {
+            // A content edit joined a step that started selection-only: the group is an edit.
+            self.clear_selection_only_step();
         }
         if spec.mutates
             && !no_op

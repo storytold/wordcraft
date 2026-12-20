@@ -60,9 +60,16 @@ impl Session {
         }
     }
 
+    /// A content edit joined this step, so it is no longer selection-only.
+    pub(super) fn clear_selection_only_step(&mut self) {
+        if let Some(last) = self.history.last_mut() {
+            Arc::make_mut(last).selection_only = false;
+        }
+    }
+
     /// Record the edit range and body-replacement status on the newest undo step so Undo/Redo
     /// can map or clear scoped Find results without relying on the live caret position.
-    fn record_edit_location(&mut self, pushed: bool, replaces_body: bool, before: &Selection, after: &Selection) {
+    pub(super) fn record_edit_location(&mut self, pushed: bool, replaces_body: bool, before: &Selection, after: &Selection) {
         let Some(last) = self.history.last_mut() else { return };
         let u = Arc::make_mut(last);
         if pushed {
@@ -257,7 +264,11 @@ impl Session {
     /// value as it went (a slider in a pane) undoes in one go.
     pub fn merge_undo_since(&mut self, mark: u64) {
         let keep = mark.saturating_sub(self.undo_evicted).saturating_add(1);
+        let truncated = self.history.len() > keep;
         self.history.truncate(usize::try_from(keep).unwrap_or(usize::MAX));
+        if truncated && let Some(last) = self.history.last_mut() {
+            Arc::make_mut(last).selection_only = false;
+        }
     }
 
     /// Takes back every step recorded since `mark` and drops them from redo, so a cancelled gesture leaves no trace.
