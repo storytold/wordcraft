@@ -164,11 +164,19 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(n) = p::str(v, "run") {
         let steps = s.macros.get(n).cloned().ok_or_else(|| CmdError::Params(format!("no macro `{n}`")))?;
+        let total = steps.iter().take(10_000).filter(|(id, _)| id != "tools.macros").count();
+        let mut applied = 0;
         for (id, params) in steps.iter().take(10_000) {
             if id == "tools.macros" {
                 continue;
             }
-            s.run(id, params)?;
+            // A macro is not one transaction: a failing step leaves the steps before it applied.
+            // Say so, with the step reached, so the failure is not mistaken for a no-op and a retry
+            // does not silently repeat the committed prefix.
+            s.run(id, params).map_err(|e| {
+                CmdError::Failed(format!("macro `{n}` stopped at step {} of {total}: {e}; {applied} earlier step(s) stay applied", applied + 1))
+            })?;
+            applied += 1;
         }
         return Ok(json!({"ran": n, "steps": steps.len()}));
     }

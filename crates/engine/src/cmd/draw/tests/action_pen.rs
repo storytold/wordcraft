@@ -913,6 +913,32 @@ fn a_replayed_gesture_fails_after_the_document_changed() {
     assert!(super::ink(&s).is_empty(), "a refused gesture adds no ink");
 }
 
+/// A stale gesture stops the macro after the steps before it ran; the error names the step and
+/// the steps that stay applied, so a retry does not repeat the committed prefix blindly.
+#[test]
+fn a_macro_reports_the_steps_applied_before_a_stale_gesture_stopped_it() {
+    let mut s = session("alpha beta gamma");
+    let r = word_box(&text_map(&mut s), 0, 5);
+    let pts = across(r.x, r.right(), r.y + r.h / 2.0);
+    let (params, name) = recorded_stroke(&mut s, &pts);
+    assert_eq!(name, "delete");
+    s.run(
+        "tools.macros",
+        &json!({"define": {"name": "mixed", "steps": [
+            {"command": "text.insert", "params": {"text": "Z"}},
+            {"command": "draw.actionPenStroke", "params": params},
+            {"command": "text.insert", "params": {"text": "Q"}},
+        ]}}),
+    )
+    .unwrap();
+    let err = s.run("tools.macros", &json!({"run": "mixed"})).unwrap_err();
+    let msg = format!("{err}");
+    assert!(msg.contains("recorded Action Pen stroke"), "{msg}");
+    assert!(msg.contains("macro `mixed` stopped at step 2 of 3"), "{msg}");
+    assert!(msg.contains("1 earlier step(s) stay applied"), "{msg}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Zalpha beta gamma", "the prefix stays applied and the suffix does not run");
+}
+
 /// A recorded gesture does not replay in another document that happens to have the same revision.
 #[test]
 fn a_recorded_gesture_does_not_replay_in_another_document_at_the_same_revision() {
