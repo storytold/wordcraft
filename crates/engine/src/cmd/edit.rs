@@ -126,7 +126,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("edit.find", "Find", "Home › Editing", find)
             .key("Mod+F")
-            .params(r#"{"text": string, "matchCase"?: bool, "wholeWord"?: bool, "matchPrefix"?: bool, "matchSuffix"?: bool, "ignorePunct"?: bool, "ignoreSpace"?: bool, "wildcards"?: bool, "special"?: bool (^p ^t ^# … codes, default true), "regex"?: bool}"#)
+            .params(r#"{"text"?: string (omit to open Navigation), "matchCase"?: bool, "wholeWord"?: bool, "matchPrefix"?: bool, "matchSuffix"?: bool, "ignorePunct"?: bool, "ignoreSpace"?: bool, "wildcards"?: bool, "special"?: bool (^p ^t ^# … codes, default true), "regex"?: bool}"#)
             .pure(),
         CommandSpec::new("edit.advancedFind", "Advanced Find", "Home › Editing › Find", advanced_find)
             .params(r#"{"text"?: string, …options of edit.find, "in"?: "main|selection", "highlight"?: bool}"#)
@@ -822,6 +822,7 @@ fn read_opts(s: &mut Session, v: &Value) {
 }
 
 fn find(s: &mut Session, v: &Value) -> CmdResult {
+    validate_search_params(s, v, false)?;
     read_opts(s, v);
     if p::str(v, "text").is_none() {
         // Word's Ctrl+F: the Navigation pane with its search box ready to type in (#712); the
@@ -912,7 +913,7 @@ fn need_query(s: &Session, v: &Value) -> Result<(), CmdError> {
 /// Replace the selected match and advance through the story without changing Navigation
 /// search scope. An unmatched selection only advances; the count covers the whole story.
 fn replace(s: &mut Session, v: &Value) -> CmdResult {
-    need_query(s, v)?;
+    validate_search_params(s, v, true)?;
     read_opts(s, v);
     let story = s.sel.focus.story;
     let results = search_full(s, story, true)?;
@@ -947,44 +948,46 @@ fn replace_stories(s: &Session) -> Vec<StoryRef> {
     s.doc.shown_stories()
 }
 
-const REPLACE_ALL_STR_PARAMS: &[&str] = &["text", "with"];
-const REPLACE_ALL_BOOL_PARAMS: &[&str] =
+const SEARCH_STR_PARAMS: &[&str] = &["text", "with"];
+const SEARCH_BOOL_PARAMS: &[&str] =
     &["matchCase", "wholeWord", "regex", "wildcards", "special", "matchPrefix", "matchSuffix", "ignorePunct", "ignoreSpace"];
 
-/// Validate `edit.replaceAll` parameter shape and types before mutating retained search state or
-/// the document. `null` values are treated as absent, matching `p::props` and `read_opts`.
-fn validate_replace_all_params(v: &Value) -> Result<&serde_json::Map<String, Value>, CmdError> {
-    let params = v.as_object().ok_or_else(|| CmdError::Params("parameters must be an object".into()))?;
+/// Validate search options before mutating retained search state or the document. `null`
+/// parameters or values count as absent, matching `p::props` and `read_opts`.
+fn validate_search_params(s: &Session, v: &Value, requires_query: bool) -> Result<(), CmdError> {
+    let empty = serde_json::Map::new();
+    let params = if v.is_null() { &empty } else { v.as_object().ok_or_else(|| CmdError::Params("parameters must be an object".into()))? };
     for (key, value) in params {
         if value.is_null() {
             continue;
         }
-        if REPLACE_ALL_STR_PARAMS.contains(&key.as_str()) {
+        if SEARCH_STR_PARAMS.contains(&key.as_str()) {
             if !value.is_string() {
                 return Err(CmdError::Params(format!("`{key}` must be a string")));
             }
-        } else if REPLACE_ALL_BOOL_PARAMS.contains(&key.as_str()) && !value.is_boolean() {
+        } else if SEARCH_BOOL_PARAMS.contains(&key.as_str()) && !value.is_boolean() {
             return Err(CmdError::Params(format!("`{key}` must be a boolean")));
         }
     }
-    Ok(params)
+    // Both replacement commands need a query (given or retained). Keep the established error
+    // for a missing query even when the caller supplied a misspelled field instead.
+    if requires_query {
+        need_query(s, v)?;
+    }
+    if let Some(key) = params.keys().find(|key| {
+        let k = key.as_str();
+        !SEARCH_STR_PARAMS.contains(&k) && !SEARCH_BOOL_PARAMS.contains(&k)
+    }) {
+        return Err(CmdError::Params(format!("unknown parameter `{key}`")));
+    }
+    Ok(())
 }
 
 /// Every match in every story replaced (wherever the caret is), last first so earlier positions
 /// stay valid (one undo step). A `\r` in the replacement (`^p`) splits the paragraph. Locked
 /// content in any story stops it before anything changes.
 fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
-    // A `null` `params` counts as absent, as it does on the control channel and in the MCP entry.
-    let empty = json!({});
-    let v = if v.is_null() { &empty } else { v };
-    let params = validate_replace_all_params(v)?;
-    need_query(s, v)?;
-    if let Some(key) = params.keys().find(|key| {
-        let k = key.as_str();
-        !REPLACE_ALL_STR_PARAMS.contains(&k) && !REPLACE_ALL_BOOL_PARAMS.contains(&k)
-    }) {
-        return Err(CmdError::Params(format!("unknown parameter `{key}`")));
-    }
+    validate_search_params(s, v, true)?;
     read_opts(s, v);
     let mut found = Vec::new();
     // A protected document only lets the editable regions change: matches elsewhere (in a header,
