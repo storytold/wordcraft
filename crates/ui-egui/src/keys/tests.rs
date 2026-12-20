@@ -639,6 +639,37 @@ fn alt_shortcuts_work_without_the_canvas_focused() {
     assert!(h.query_by_role(egui::accesskit::Role::Dialog).is_some(), "Alt+Q opens Search/commands with canvas unfocused");
 }
 
+/// #4827: the actual Alt+= key converts selected LaTeX and toggles the equation in place.
+#[test]
+fn alt_equals_toggles_latex_without_leaving_the_equation() {
+    let mut h = alt_frame_app();
+    let source = r"\frac{a}{b+c}";
+    run(&mut h, "document.setText", json!({"text": source}));
+    run(&mut h, "select.all", json!({}));
+    run(&mut h, "equation.inputFormat", json!({"format": "latex"}));
+    let alt = Modifiers { alt: true, ..Default::default() };
+    let press = |h: &mut H| {
+        mods_frame(h, alt, vec![key_event(Key::Equals, true, alt)]);
+        mods_frame(h, Modifiers::NONE, vec![key_event(Key::Equals, false, Modifiers::NONE)]);
+        crate::test_harness::frames(h, 2);
+    };
+    press(&mut h);
+    let built = run(&mut h, "equation.get", json!({}));
+    assert_eq!(built["latex"], source);
+    assert_eq!(built["linearForm"], false);
+    let editing = h.state().session.math.as_ref().unwrap().session;
+    for linear in [true, false] {
+        press(&mut h);
+        let info = run(&mut h, "equation.get", json!({}));
+        assert_eq!(info["linearForm"], linear);
+        assert_eq!(h.state().session.math.as_ref().unwrap().session, editing);
+        let p = h.state().session.doc.para_at(&wordcraft_doc::Pos::body(0, 0)).unwrap();
+        assert_eq!(p.object_offsets().len(), 1, "the shortcut keeps one equation");
+        assert!(h.state().canvas.focused(&h.ctx), "the editor keeps keyboard focus");
+    }
+    assert_eq!(run(&mut h, "equation.get", json!({}))["latex"], source);
+}
+
 /// Alt held, keypad 0 2 3 3, Alt released: é (й on a Russian system) is typed, the digits
 /// aren't, and keytips stay off (#961). Linux sends each digit's text too; Windows may send the
 /// composed character.

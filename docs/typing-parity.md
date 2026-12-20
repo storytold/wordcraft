@@ -425,6 +425,11 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
   superscript `b^c`, and `a_b_c` and `x^2^3` likewise. `a_b^c` is still one sub-superscript, and
   `(a^b)^c` keeps its brackets. Observed in Word for Windows (build 16.0.20527) on
   #6074 (`equation::tests::typed_stacked_scripts_nest_to_the_right`).
+- In LaTeX input mode, Alt+= converts selected LaTeX text into built-up math. In an open equation
+  or a selection of exactly one equation, it switches between editable LaTeX and built-up math.
+  The equation's document position and selection stay put, and each conversion is undoable.
+  At a body caret outside an equation it inserts a new one. This follows the request in #4827 and
+  #5381 (`equation_shortcut` and `alt_equals_toggles_latex_without_leaving_the_equation`).
 
 ¹ From Word's documented AutoFormat and AutoCorrect options; not yet keystroke-compared with
 Word.

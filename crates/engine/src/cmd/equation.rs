@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("insert.equation", "Equation", "Insert › Symbols", insert)
             .key("Alt+=")
-            .params(r#"{"linear"?: string, "latex"?: string, "builtin"?: "pythagoras|area|quadratic|binomial|expansion|euler|derivative|taylor|gaussian|fourier|trig1|trig2|normal|bayes", "display"?: bool, "edit"?: bool (default true)}"#),
+            .params(r#"{"linear"?: string, "latex"?: string, "builtin"?: "pythagoras|area|quadratic|binomial|expansion|euler|derivative|taylor|gaussian|fourier|trig1|trig2|normal|bayes", "display"?: bool, "edit"?: bool (default true), "toggle"?: bool (Alt+= behavior in LaTeX mode: toggle a focused/selected equation or convert selected source)}"#),
         CommandSpec::new("equation.edit", "Edit Equation", "Equation", edit)
             .pure()
             .when(near_equation)
@@ -279,14 +279,36 @@ fn nodes_from(v: &Value) -> Option<Arg> {
 }
 
 fn insert(s: &mut Session, v: &Value) -> CmdResult {
-    let selected = if s.sel.is_collapsed() { String::new() } else { s.selected_text() };
     let nodes = match nodes_from(v) {
         Some(n) => n,
         None if p::str(v, "id").is_some() || p::str(v, "builtin").is_some() => return Err(CmdError::Params("unknown equation".into())),
         // Selected text becomes the equation (Word converts it).
-        None => parse_linear(selected.trim()),
+        None => {
+            let latex_shortcut = s.math_latex && p::bool(v, "toggle").unwrap_or(false);
+            if latex_shortcut && let Some(at) = s.math.as_ref().map(|m| m.at.clone()).or_else(|| selected_equation(s)) {
+                let Some(InlineObject::Equation { math, .. }) = s.doc.para_at(&at).and_then(|p| p.object_at(at.off)) else {
+                    return Err(CmdError::Failed("no equation there".into()));
+                };
+                let professional = math.linear;
+                return convert_one(s, &at, professional, true);
+            }
+            let selected = if s.sel.is_collapsed() { String::new() } else { s.selected_text() };
+            if latex_shortcut { parse_latex(selected.trim()) } else { parse_linear(selected.trim()) }
+        }
     };
     insert_nodes_as_equation(s, nodes, v)
+}
+
+/// A selection of exactly one equation, independent of its direction. A body caret merely
+/// adjacent to an equation is not a request to convert it by the insertion shortcut.
+fn selected_equation(s: &Session) -> Option<Pos> {
+    let (a, b) = s.sel.ordered();
+    (s.column.is_none()
+        && a.story == b.story
+        && a.path == b.path
+        && b.off.checked_sub(a.off) == Some(OBJ.len_utf8())
+        && matches!(s.doc.para_at(&a)?.object_at(a.off), Some(InlineObject::Equation { .. })))
+    .then_some(a)
 }
 
 /// Clears any editing session, deletes the selection, creates an equation object (display on an
@@ -798,8 +820,14 @@ fn convert(s: &mut Session, v: &Value) -> CmdResult {
         return Ok(json!({"converted": n}));
     }
     let at = equation_at_caret(s).ok_or_else(|| CmdError::Disabled("no equation at the caret".into()))?;
+    convert_one(s, &at, professional, latex)
+}
+
+/// Convert an explicitly identified equation, without changing its document selection or its
+/// editing session. The math caret goes to the end of the new representation.
+fn convert_one(s: &mut Session, at: &Pos, professional: bool, latex: bool) -> CmdResult {
     let mut end = 0;
-    let (_, effect) = with_eq(s, &at, |math, _| {
+    let (_, effect) = with_eq(s, at, |math, _| {
         convert_math(math, professional, latex);
         end = me::units(&math.nodes);
     })?;
