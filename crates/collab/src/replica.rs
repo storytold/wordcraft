@@ -522,6 +522,9 @@ impl Replica {
     /// Shares `doc`: builds the shared document from it (one transaction, origin `seed`).
     /// Returns the update (the whole document).
     pub fn seed(&mut self, doc: &Document, title: &str) -> Result<Vec<u8>, CollabError> {
+        if !crate::schema::nesting_ok(doc) {
+            return Err(CollabError::Other(format!("tables are nested deeper than the protocol's {}-level limit", crate::schema::MAX_DEPTH)));
+        }
         let ydoc = self.doc.clone();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut txn = ydoc.transact_mut_with(SEED);
@@ -555,6 +558,9 @@ impl Replica {
     /// local origin. `join`: the change continues the last undo step (typing). Returns the update
     /// to send, `None` when nothing shared changed.
     pub fn commit(&mut self, cur: &Document, join: bool) -> Result<Option<Vec<u8>>, CollabError> {
+        if !crate::schema::nesting_ok(cur) {
+            return Err(CollabError::Other(format!("tables are nested deeper than the protocol's {}-level limit", crate::schema::MAX_DEPTH)));
+        }
         let Some(base) = self.base.take() else { return Err(CollabError::NotReady) };
         if !join {
             self.tick.fetch_add(1, Ordering::SeqCst);

@@ -122,6 +122,19 @@ fn stories_comments_styles_and_lists_travel() {
 }
 
 #[test]
+fn a_document_nested_past_the_protocol_limit_is_refused() {
+    let mut block = Block::Table(Table::new(1, 1, 100.0));
+    for _ in 0..crate::schema::MAX_DEPTH {
+        let mut outer = Table::new(1, 1, 100.0);
+        outer.rows[0].cells[0].blocks = vec![Arc::new(block)];
+        block = Block::Table(outer);
+    }
+    let mut d = Document::new();
+    d.body = vec![Arc::new(block)];
+    assert!(Replica::new(1).seed(&d, "deep").is_err(), "a table past the 16-level limit is refused, not dropped");
+}
+
+#[test]
 fn an_emptied_numbering_map_clears_stale_definitions() {
     let d = doc_of(&["A list"]);
     let (mut ra, mut a, mut rb, mut b) = pair(&d);

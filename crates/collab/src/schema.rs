@@ -408,6 +408,21 @@ pub(crate) fn write_para<F: XmlFragment>(txn: &mut TransactionMut, f: &F, raw: u
     insert_units(txn, &t, 0, &us, &keys_of(&[p]));
 }
 
+/// Whether every table in `blocks` is within the protocol's nesting limit, so sharing cannot
+/// silently drop one.
+fn blocks_fit(blocks: &Blocks, depth: usize) -> bool {
+    blocks.iter().all(|b| match &**b {
+        Block::Para(_) => true,
+        Block::Table(t) if depth < MAX_DEPTH => t.rows.iter().all(|r| r.cells.iter().all(|c| blocks_fit(&c.blocks, depth + 1))),
+        Block::Table(_) => false,
+    })
+}
+
+/// The whole document is representable by the shared schema.
+pub(crate) fn nesting_ok(doc: &wordcraft_doc::Document) -> bool {
+    blocks_fit(&doc.body, 0) && doc.parts.values().all(|p| blocks_fit(&p.blocks, 0))
+}
+
 /// A new block at raw index `raw` of `f`.
 pub(crate) fn write_block<F: XmlFragment>(txn: &mut TransactionMut, f: &F, raw: u32, b: &Block, depth: usize) {
     match b {
@@ -554,6 +569,20 @@ pub(crate) fn align<T>(old: &[T], new: &[T], same: impl Fn(&T, &T) -> bool, scor
     out
 }
 
+/// For each plan entry, the next old index still present after it: one reverse pass instead of a
+/// suffix scan per insertion (appending 10,000 blocks stays linear).
+fn next_old(plan: &[(Option<usize>, Option<usize>)]) -> Vec<Option<usize>> {
+    let mut out = vec![None; plan.len()];
+    let mut next = None;
+    for (k, (o, _)) in plan.iter().enumerate().rev() {
+        out[k] = next;
+        if let Some(i) = *o {
+            next = Some(i);
+        }
+    }
+    out
+}
+
 fn same_block(a: &Arc<Block>, b: &Arc<Block>) -> bool {
     Arc::ptr_eq(a, b) || **a == **b
 }
@@ -586,6 +615,7 @@ pub(crate) fn update_blocks<F: XmlFragment>(txn: &mut TransactionMut, f: &F, old
         return;
     }
     let plan = align(old, new, same_block, block_score);
+    let next_old = next_old(&plan);
     let mut shift: i64 = 0;
     for (k, step) in plan.iter().enumerate() {
         match *step {
@@ -604,8 +634,7 @@ pub(crate) fn update_blocks<F: XmlFragment>(txn: &mut TransactionMut, f: &F, old
             (None, Some(j)) => {
                 let Some(n) = new.get(j) else { continue };
                 // Before the next old block still there, else at the end.
-                let next_old = plan.iter().skip(k + 1).find_map(|(o, _)| *o);
-                let at = match next_old.and_then(|i| slots.get(i)) {
+                let at = match next_old[k].and_then(|i| slots.get(i)) {
                     Some((raw, _)) => (*raw as i64 + shift).max(0) as u32,
                     None => f.len(txn),
                 };
@@ -714,6 +743,7 @@ fn update_table(txn: &mut TransactionMut, el: &XmlElementRef, old: &Table, new: 
     }
     let row_score = |a: &Row, b: &Row| 1 + a.cells.iter().zip(&b.cells).filter(|(x, y)| x == y).count() as u64;
     let plan = align(&old.rows, &new.rows, |a, b| a == b, row_score);
+    let next_old = next_old(&plan);
     let mut shift: i64 = 0;
     for (k, step) in plan.iter().enumerate() {
         match *step {
@@ -730,8 +760,7 @@ fn update_table(txn: &mut TransactionMut, el: &XmlElementRef, old: &Table, new: 
             }
             (None, Some(j)) => {
                 let Some(n) = new.rows.get(j) else { continue };
-                let next_old = plan.iter().skip(k + 1).find_map(|(o, _)| *o);
-                let at = match next_old.and_then(|i| trs.get(i)) {
+                let at = match next_old[k].and_then(|i| trs.get(i)) {
                     Some((raw, _)) => (*raw as i64 + shift).max(0) as u32,
                     None => el.len(txn),
                 };
@@ -758,6 +787,7 @@ fn update_row(txn: &mut TransactionMut, tr: &XmlElementRef, old: &Row, new: &Row
     }
     let cell_score = |a: &Cell, b: &Cell| 1 + a.blocks.iter().zip(&b.blocks).filter(|(x, y)| same_block(x, y)).count() as u64;
     let plan = align(&old.cells, &new.cells, |a, b| a == b, cell_score);
+    let next_old = next_old(&plan);
     let mut shift: i64 = 0;
     for (k, step) in plan.iter().enumerate() {
         match *step {
@@ -775,8 +805,7 @@ fn update_row(txn: &mut TransactionMut, tr: &XmlElementRef, old: &Row, new: &Row
             }
             (None, Some(j)) => {
                 let Some(n) = new.cells.get(j) else { continue };
-                let next_old = plan.iter().skip(k + 1).find_map(|(o, _)| *o);
-                let at = match next_old.and_then(|i| tcs.get(i)) {
+                let at = match next_old[k].and_then(|i| tcs.get(i)) {
                     Some((raw, _)) => (*raw as i64 + shift).max(0) as u32,
                     None => tr.len(txn),
                 };
