@@ -1204,7 +1204,7 @@ fn handle(s: &mut Session, p: Pushed) -> bool {
                 Ok(diff) if diff.len() > wordcraft_collab::MAX_UPDATE => {
                     log::warn!("collab {room}: the room state is larger than the 16 MiB sync limit");
                     too_large(r);
-                    false
+                    return false;
                 }
                 Ok(diff) => match seal(r, "collab/sync2", &diff) {
                     Ok(u) => {

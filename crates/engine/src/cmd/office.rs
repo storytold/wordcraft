@@ -1151,10 +1151,9 @@ fn search(s: &Session, text: &str, opts: &Value) -> R<Value> {
         while let Some((found, end)) = hay.get(start..).and_then(|rest| {
             rest.char_indices().find_map(|(i, _)| {
                 let mut acc = String::new();
-                let mut end = i;
                 for (j, c) in rest[i..].char_indices() {
                     acc.push_str(&fold(&c.to_string()));
-                    end = i + j + c.len_utf8();
+                    let end = i + j + c.len_utf8();
                     if acc == needle {
                         return Some((i, end));
                     }
