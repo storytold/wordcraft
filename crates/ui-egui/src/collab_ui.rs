@@ -73,6 +73,8 @@ pub struct CollabUi {
     pub recovery_at: f64,
     /// The document chat's panel and button.
     pub chat: crate::chat_ui::ChatUi,
+    /// A Join approved for discarding this document's changes, through an add-in dialog (#8297).
+    pub join_discard: Option<u64>,
 }
 
 /// The session's state in words.
@@ -524,7 +526,9 @@ fn go(app: &mut WordApp, d: &ShareDialog) -> Result<(), String> {
     let was_dirty = app.session.dirty;
     let params = if d.join {
         if d.discard {
-            // The user chose to lose the unsaved changes: joining may replace the document.
+            // The user chose to lose the unsaved changes: joining may replace the document. Keep
+            // the consent for a dialog continuation, which runs collab.join later.
+            app.collab.join_discard = Some(d.document);
             app.session.dirty = false;
         }
         json!({"link": d.link.trim(), "name": d.name.trim(), "color": d.color})
