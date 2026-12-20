@@ -6,6 +6,7 @@
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value as Json;
@@ -19,6 +20,9 @@ pub const FLOOD_RATE: u32 = 1_000;
 pub const FLOOD_SECONDS: u32 = 5;
 /// Messages kept for the app; older ones go first when a host never takes them.
 const MAX_QUEUED: usize = 20_000;
+/// Bytes kept for the app across all queued messages; a single larger message is still kept.
+const MAX_QUEUED_BYTES: usize = 32 << 20;
+static QUEUED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// What a plugin pushed.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,22 +51,41 @@ fn queue() -> &'static Mutex<VecDeque<Pushed>> {
 
 pub(crate) fn push(plugin: &str, incoming: Incoming) {
     let mut q = crate::lock(queue());
-    if q.len() >= MAX_QUEUED {
-        q.pop_front();
+    let mut bytes = QUEUED_BYTES.load(Ordering::Relaxed);
+    let p = Pushed { plugin: plugin.to_string(), incoming };
+    let size = queued_size(&p);
+    while !q.is_empty() && (q.len() >= MAX_QUEUED || bytes.saturating_add(size) > MAX_QUEUED_BYTES) {
+        if let Some(old) = q.pop_front() {
+            bytes = bytes.saturating_sub(queued_size(&old));
+        }
         log::warn!("plugin {plugin}: the app isn't taking pushed messages; the oldest was dropped");
     }
-    q.push_back(Pushed { plugin: plugin.to_string(), incoming });
+    q.push_back(p);
+    QUEUED_BYTES.store(bytes.saturating_add(size), Ordering::Relaxed);
+}
+
+/// A queued message's approximate footprint (JSON values dominate; small markers are tiny).
+fn queued_size(p: &Pushed) -> usize {
+    p.plugin.len()
+        + match &p.incoming {
+            Incoming::Message(v) => serde_json::to_vec(v).map_or(0, |b| b.len()),
+            Incoming::Exited(s) => s.len(),
+            Incoming::Overlong | Incoming::Flood => 0,
+        }
 }
 
 /// Everything pushed since the last call, oldest first.
 pub fn take() -> Vec<Pushed> {
-    crate::lock(queue()).drain(..).collect()
+    let out = crate::lock(queue()).drain(..).collect();
+    QUEUED_BYTES.store(0, Ordering::Relaxed);
+    out
 }
 
 /// Takes only `plugin`'s messages (tests, and hosts that serve one plugin at a time).
 pub fn take_for(plugin: &str) -> Vec<Pushed> {
     let mut q = crate::lock(queue());
     let (mine, rest): (VecDeque<Pushed>, VecDeque<Pushed>) = q.drain(..).partition(|p| p.plugin == plugin);
+    QUEUED_BYTES.store(rest.iter().map(queued_size).sum(), Ordering::Relaxed);
     *q = rest;
     mine.into_iter().collect()
 }
@@ -101,6 +124,17 @@ impl FloodMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_bytes_are_bounded_but_one_large_message_is_kept() {
+        let plugin = "org.test.queue-bytes";
+        let blob = "x".repeat(MAX_QUEUED_BYTES / 2 + 1);
+        push(plugin, Incoming::Message(serde_json::json!({"blob": blob.clone()})));
+        push(plugin, Incoming::Message(serde_json::json!({"blob": blob})));
+        let mine = take_for(plugin);
+        assert_eq!(mine.len(), 1, "the oldest message is evicted once the byte budget is exceeded");
+        assert!(mine.iter().all(|p| p.plugin == plugin));
+    }
 
     #[test]
     fn flooding_is_measured_over_five_seconds() {
