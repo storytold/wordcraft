@@ -309,6 +309,10 @@ fn row_insets(doc: &wordcraft_doc::Document, t: &Table, borders: &wordcraft_layo
 struct RowPart {
     /// Index in the rows measured.
     i: usize,
+    /// A header row's copy repeated above a later part of the table: it starts after rows
+    /// below the headers were drawn. A header row's own continuation (an outer row breaking
+    /// through a nested table's header) comes before any of them.
+    copy: bool,
     top: f32,
     bottom: f32,
     left: f32,
@@ -321,13 +325,16 @@ struct RowPart {
 
 /// The drawn heights of rows `rows` (sorted) of table `tp` in the current layout, each the sum of
 /// its parts on every page and in every column it runs over; `None` when one of them isn't
-/// drawn. A header row repeated on later pages counts once, where the table starts.
+/// drawn. A header row repeated on later pages counts once, where the table starts; its own
+/// parts on later pages, when it breaks, all count.
 fn drawn_row_heights(s: &mut Session, story: wordcraft_doc::StoryRef, tp: &Path, rows: &[usize]) -> Option<Vec<f32>> {
     let l = s.layout();
     let t = s.doc.table(story, tp)?;
     let headers = t.rows.iter().take_while(|r| r.props.header).count();
     let starts_merge = |r: usize, c: usize| t.rows.get(r).and_then(|x| x.cells.get(c)).is_some_and(|x| x.props.vmerge == VMerge::Restart);
     let mut heights = vec![None::<f32>; rows.len()];
+    // Whether a row below the header rows has been drawn yet, in page and drawing order.
+    let mut body_seen = false;
     for page in &l.pages {
         let mut parts: Vec<RowPart> = Vec::new();
         // Every cell box of the table on this page: (row, top, left, right).
@@ -338,6 +345,7 @@ fn drawn_row_heights(s: &mut Session, story: wordcraft_doc::StoryRef, tp: &Path,
                 continue;
             }
             boxes.push((*row, rect.y, rect.x, rect.right()));
+            body_seen |= *row >= headers;
             let Ok(i) = rows.binary_search(row) else { continue };
             // A box starting where a part of its row starts, of a cell not in it yet, is in that
             // part; the row's next part (another column, a header's copy) starts anew.
@@ -353,6 +361,7 @@ fn drawn_row_heights(s: &mut Session, story: wordcraft_doc::StoryRef, tp: &Path,
                 }
                 None => parts.push(RowPart {
                     i,
+                    copy: *row < headers && body_seen,
                     top: rect.y,
                     bottom: rect.bottom(),
                     left: rect.x,
@@ -365,7 +374,7 @@ fn drawn_row_heights(s: &mut Session, story: wordcraft_doc::StoryRef, tp: &Path,
         for p in parts {
             let r = rows[p.i];
             // A header row's copy at the top of a later page or column: the row is measured once.
-            if r < headers && heights[p.i].is_some() {
+            if p.copy {
                 continue;
             }
             // Only merged cells in the row: it ends where the next row starts below it.

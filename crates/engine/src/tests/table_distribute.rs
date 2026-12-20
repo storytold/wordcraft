@@ -584,3 +584,43 @@ fn a_row_split_across_columns_counts_both_parts() {
     assert!(one > 340.0, "the rows' average decides: {one}");
     assert!((one - two).abs() < 0.06, "one column {one}, two columns {two}");
 }
+
+/// An outer one-cell table holding a table whose first row, a header row, has fifty lines: the
+/// outer row breaks across pages through that header row. Its part on the next page is the
+/// row going on, not a repeated copy, so it counts: Distribute Rows in the inner table gives the
+/// same height as when the row isn't a header row.
+#[test]
+fn a_header_row_breaking_across_pages_counts_all_its_parts() {
+    let distributed = |header: bool| {
+        let mut inner = plain_table(&[20.0, 20.0], 2);
+        for row in &mut inner.rows {
+            row.props.height = None;
+            row.props.height_rule = HeightRule::Auto;
+        }
+        inner.rows[0].props.header = header;
+        inner.rows[0].cells[0].blocks = Cell::with_text(&(1..=50).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n")).blocks;
+        let mut outer = plain_table(&[20.0], 1);
+        outer.grid = vec![300.0];
+        crate::cmd::table::sync_cell_widths(&mut outer);
+        outer.rows[0].props.height = None;
+        outer.rows[0].props.height_rule = HeightRule::Auto;
+        outer.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(inner)), para_block(Paragraph::new())];
+        let mut s = session_with(outer);
+        s.sel = Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0, 0, 0, 0]), 0));
+        let inner_path = Path(vec![0, 0, 0, 0]);
+        let pages = s
+            .layout()
+            .pages
+            .iter()
+            .filter(|p| p.items.iter().any(|it| matches!(it, wordcraft_layout::Placed::Cell { table, row: 0, cell: 0, .. } if *table == inner_path)))
+            .count();
+        assert!(pages > 1, "the inner header row breaks across pages: {pages}");
+        run(&mut s, "table.distributeRows");
+        let outer = table(&s);
+        let Some(Block::Table(inner)) = outer.rows[0].cells[0].blocks.first().map(|b| &**b) else { panic!("the inner table") };
+        inner.rows[0].props.height.unwrap()
+    };
+    let (plain, header) = (distributed(false), distributed(true));
+    assert!(plain > 500.0, "fifty lines: {plain}");
+    assert!((plain - header).abs() < 0.06, "not a header row {plain}, a header row {header}");
+}
