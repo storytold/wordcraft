@@ -46,4 +46,9 @@ pub struct Services {
     pub intake: Option<craft::platform::open::FileIntake>,
     /// Desktop (Linux/BSD): publish `text` to the X11/Wayland primary selection (#6473).
     pub set_primary_text: Option<Box<dyn Fn(&str) -> bool>>,
+    /// Desktop (Windows): the connected monitors with the work areas the taskbar leaves free, read
+    /// when the main window first reports where it is, to fit it onto them (#11062). `None` (tests,
+    /// other platforms): the main window is fitted only where the app's window system lists the
+    /// monitors.
+    pub list_monitors: Option<Box<dyn Fn() -> Vec<craft::behavior::Monitor>>>,
 }
