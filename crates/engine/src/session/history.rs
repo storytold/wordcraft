@@ -56,6 +56,7 @@ impl Session {
     /// fails, the document, the selection and the undo history go back to how they were.
     pub fn one_step<T, E>(&mut self, label: &str, f: impl FnOnce(&mut Session) -> Result<T, E>) -> Result<T, E> {
         let before = (self.doc.clone(), self.sel.clone(), self.history.clone(), self.redo.clone(), self.typing_open, self.undo_evicted);
+        let column = self.column.clone();
         let (rev, dirty) = (self.rev, self.dirty);
         self.typing_open = false;
         let r = f(self);
@@ -82,6 +83,7 @@ impl Session {
                 self.doc = doc;
                 self.doc.chat = chat;
                 self.sel = sel;
+                self.column = column;
                 self.history = history;
                 self.redo = redo;
                 self.typing_open = typing;
