@@ -19,13 +19,13 @@ mod tabs_borders;
 mod tools;
 
 pub(super) use format::drop_direct_indents;
-use format::{align, asian_typography, cur, direction, line_spacing, ls, set_align, set_props, tog};
+use format::{align, asian_typography, cancel_line_spacing, cur, direction, line_spacing, ls, set_align, set_props, tog};
 pub use format::{cur as selection_para, fmt, indent, outdent};
 pub use lists::{ListButtons, list_buttons, manage_list, touch_all};
 use lists::{list, restart_numbering};
-pub(crate) use outline::{ensure_heading_style, set_heading};
+pub(crate) use outline::{ensure_builtin_style, ensure_heading_style, set_heading};
 use outline::{move_paras, outline_step, sort};
-use styles::{apply_style, apply_styles, create_style, delete_style, modify_style, set_visibility, style_id, update_to_match};
+use styles::{apply_paragraph_style, apply_style, apply_styles, create_style, delete_style, modify_style, set_visibility, style_id, update_to_match};
 pub use tabs_borders::border_sides;
 use tabs_borders::{borders, tabs};
 use tools::{
@@ -120,7 +120,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(on) = a_auto {
                     p.space_after_auto = Some(on);
                 }
-            })
+            })?;
+            cancel_line_spacing(s, b.is_some(), a.is_some())
         })
         .params(r#"{"before"?: pt, "after"?: pt, "beforeAuto"?: bool, "afterAuto"?: bool (automatic, HTML-style spacing: 14 pt)}"#),
         CommandSpec::new("para.addSpaceBefore", "Add Space Before Paragraph", "Home › Paragraph › Line Spacing", |s, _| {
@@ -131,7 +132,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if rp.before_auto {
                     p.space_before_auto = Some(false);
                 }
-            })
+            })?;
+            cancel_line_spacing(s, true, false)
         })
         .key("Mod+0"),
         CommandSpec::new("para.removeSpaceAfter", "Remove Space After Paragraph", "Home › Paragraph › Line Spacing", |s, _| {
@@ -142,7 +144,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if rp.after_auto {
                     p.space_after_auto = Some(false);
                 }
-            })
+            })?;
+            cancel_line_spacing(s, false, true)
         }),
         // Back to the paragraph style: direct indents, spacing, alignment… go; the style, list
         // membership and drop cap stay. ⌘Q quits on macOS, so Word for Mac uses ⌃Q.
@@ -161,10 +164,10 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .key(super::mac_or("Ctrl+Q", "Mod+Q")),
         CommandSpec::new("para.style", "Apply Style", "Home › Styles", apply_style).params(r#"{"style": string (name or id)}"#),
-        CommandSpec::new("para.normal", "Normal Style", "Home › Styles", |s, _| apply_style(s, &json!({"style": "Normal"}))).key("Mod+Shift+N"),
-        CommandSpec::new("para.heading1", "Heading 1", "Home › Styles", |s, _| apply_style(s, &json!({"style": "Heading1"}))).key("Mod+Alt+1"),
-        CommandSpec::new("para.heading2", "Heading 2", "Home › Styles", |s, _| apply_style(s, &json!({"style": "Heading2"}))).key("Mod+Alt+2"),
-        CommandSpec::new("para.heading3", "Heading 3", "Home › Styles", |s, _| apply_style(s, &json!({"style": "Heading3"}))).key("Mod+Alt+3"),
+        CommandSpec::new("para.normal", "Normal Style", "Home › Styles", |s, _| apply_paragraph_style(s, "Normal")).key("Mod+Shift+N"),
+        CommandSpec::new("para.heading1", "Heading 1", "Home › Styles", |s, _| apply_paragraph_style(s, "Heading1")).key("Mod+Alt+1"),
+        CommandSpec::new("para.heading2", "Heading 2", "Home › Styles", |s, _| apply_paragraph_style(s, "Heading2")).key("Mod+Alt+2"),
+        CommandSpec::new("para.heading3", "Heading 3", "Home › Styles", |s, _| apply_paragraph_style(s, "Heading3")).key("Mod+Alt+3"),
         CommandSpec::new("para.bullets", "Bullets", "Home › Paragraph", |s, v| list(s, v, ListKind::Bullet)).params(r#"{"kind"?: "bullet" | single char, "off"?: bool}"#).key("Mod+Shift+L"),
         CommandSpec::new("para.numbering", "Numbering", "Home › Paragraph", |s, v| list(s, v, ListKind::Numbered))
             .params(r#"{"kind"?: "numbered|numberedParen|outline|upperLetter|lowerLetter|lowerLetterDot|lowerRoman", "off"?: bool}"#),
@@ -196,13 +199,21 @@ pub fn specs() -> Vec<CommandSpec> {
             // Text selected within one paragraph is shaded itself, as in Word, so No Color takes
             // off a shading a file gave the text (#4685); a caret or paragraphs shade paragraphs.
             // `paragraph` (Borders and Shading › Apply to: Paragraph) shades the paragraphs anyway.
-            if p::bool(v, "paragraph") != Some(true) && shades_text(s) {
-                return super::format::apply(s, &|x| x.shading = c);
+            if p::bool(v, "paragraph") != Some(true) {
+                if shades_text(s) {
+                    return super::format::apply(s, &|x| x.shading = c);
+                }
+                // In a table the cells are shaded, to their edges, as in Word: a paragraph's shading stops at the
+                // cell's margins (#7873). No Color also takes off what the paragraphs carry.
+                if shades_cells(s) {
+                    super::table::shade_cells(s, c)?;
+                    return if c.is_none() { fmt(s, &|p| p.shading = None) } else { sel_result(s) };
+                }
             }
             fmt(s, &|p| p.shading = c)
         })
         .params(
-            r#"{"color": "RRGGBB" | null, "paragraph"?: bool} (text selected inside one paragraph is shaded itself, as in Word; `paragraph: true` shades the paragraphs instead, as Borders and Shading › Apply to: Paragraph)"#,
+            r#"{"color": "RRGGBB" | null, "paragraph"?: bool} (text selected inside one paragraph is shaded itself, as in Word; otherwise in a table the selected cells are shaded; `paragraph: true` shades the paragraphs instead, as Borders and Shading › Apply to: Paragraph)"#,
         ),
         CommandSpec::new("para.borders", "Borders", "Home › Paragraph", borders).params(
             r#"{"kind": "bottom|top|left|right|none|all|outside|inside|horizontalLine", "width"?: pt, "color"?: "RRGGBB", "style"?: "single|double|dotted|dashed|thick|triple|dotDash|wave", "sides"?: Sides} where Sides = {"top"|"left"|"bottom"|"right"|"between": {"style"?, "width"?: pt, "color"?: "RRGGBB"} | null}: exactly these sides (others off), instead of `kind` (with whole table cells selected, `kind` borders the cells as a block instead of their paragraphs)"#,
@@ -239,7 +250,7 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .pure(),
         CommandSpec::new("styles.create", "Create a Style", "Home › Styles", create_style).params(r#"{"name": string, "basedOn"?: string, "fromSelection"?: bool}"#),
-        CommandSpec::new("styles.modify", "Modify Style", "Home › Styles", modify_style).params(r#"{"style": string, "chr"?: CharProps, "para"?: ParaProps, "name"?: string, "next"?: string}"#),
+        CommandSpec::new("styles.modify", "Modify Style", "Home › Styles", modify_style).params(r#"{"style": string, "chr"?: CharProps, "para"?: ParaProps (camelCase fields, e.g. "spaceBefore" in points and "pageBreakBefore"), "name"?: string, "next"?: string}"#),
         CommandSpec::new("styles.updateToMatch", "Update Style to Match Selection", "Home › Styles", update_to_match).params(r#"{"style"?: string}"#),
         CommandSpec::new("styles.delete", "Delete Style", "Home › Styles", delete_style).params(r#"{"style": string (name or id; custom styles only)}"#),
         CommandSpec::new("styles.manage", "Manage Styles", "Home › Styles", |s, v| {
@@ -320,4 +331,10 @@ pub fn shades_text(s: &Session) -> bool {
     }
     let last = s.doc.next_para(a.story, &a.path).is_none_or(|q| q.parent() != a.path.parent());
     !(last && a.off == 0 && b.off >= p.len())
+}
+
+/// Whether Shading (`para.shading` without `paragraph: true`) shades table cells: the selection is inside one
+/// table and is not text within one paragraph ([`shades_text`]). What reads the colour in effect asks this too.
+pub fn shades_cells(s: &Session) -> bool {
+    !shades_text(s) && super::table::in_one_table(s)
 }

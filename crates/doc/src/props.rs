@@ -32,8 +32,8 @@ pub use para_props::{
     TextAlignment, TextFrame,
 };
 pub use table_props::{
-    CellPicture, CellProps, HeightRule, PictureRepeat, RowProps, TableFloat, TableLook, TableProps, TextDirection, TextVert, VAlign, VMerge,
-    anchor_ooxml, valign_from_anchor,
+    CellMergeChange, CellPicture, CellProps, HeightRule, MergeMark, PictureRepeat, RowProps, TableFloat, TableLook, TableProps, TextDirection,
+    TextVert, VAlign, VMerge, anchor_ooxml, valign_from_anchor,
 };
 
 #[cfg(test)]
@@ -92,6 +92,14 @@ mod tests {
         for h in Highlight::ALL {
             assert_eq!(Highlight::from_ooxml(h.ooxml()), h);
         }
+    }
+
+    /// The shared model names a heavy dashed underline `dashHeavy`; it must still load, as a plain dash.
+    #[test]
+    fn underline_accepts_dash_heavy() {
+        let u: Underline = serde_json::from_str("\"dashHeavy\"").unwrap();
+        assert_eq!(u, Underline::Dash);
+        assert_eq!(serde_json::from_str::<Underline>("\"dash\"").unwrap(), Underline::Dash);
     }
 
     /// The 16 `w14:ligatures` values of [MS-DOCX], each to its flags and back.

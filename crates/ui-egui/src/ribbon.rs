@@ -21,7 +21,7 @@ mod design;
 mod draw;
 mod galleries;
 mod home;
-mod insert;
+pub(crate) mod insert;
 mod language;
 mod layout;
 mod mailings;
@@ -100,9 +100,13 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
         });
     }
     if app.session.view.read_mode {
+        if !ui.is_sizing_pass() {
+            app.chrome.ribbon_context_menu = false;
+        }
         reading_toolbar(app, ui);
         return no_ribbon();
     }
+    let _anchor_reads = app.session.reuse_text_box_anchors();
     // Editing an equation brings up the Equation tab; leaving it goes back.
     if app.session.math.is_some() {
         if app.equation_prev_tab.is_none() {
@@ -182,10 +186,14 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
     let qat_shown = app.ui.quick_access_toolbar;
     // The collapse state is written through `ui.collapseRibbon`, the one write path, when the strip toggles it.
     let mut collapsed = app.ui.ribbon_collapsed;
+    let context_open = std::cell::Cell::new(false);
     let out = Ribbon::new(tl!("Ribbon").to_string(), &tabs, Bind::given(app.ui.tab.clone()))
         .trailing(&ends)
         .minimised(Bind::bound(&mut collapsed))
-        .context_menu(&mut |ui, request, _| context_menu::rows(ui, request, &qat, qat_shown))
+        .context_menu(&mut |ui, request, _| {
+            context_open.set(true);
+            context_menu::rows(ui, request, &qat, qat_shown);
+        })
         // Large icons 36 points square and every other icon 17 (`RIBBON_LOOK`), and the dialog
         // launcher as a small corner arrow, as the old ribbon drew it.
         .look(RIBBON_LOOK)
@@ -203,6 +211,9 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
                 custom_groups(row, app, &e.groups);
             }
         });
+    if !ui.is_sizing_pass() {
+        app.chrome.ribbon_context_menu = context_open.get();
+    }
     // The framework toggled the minimised state itself this pass (a double click on a tab).
     let framework_toggled = collapsed != app.ui.ribbon_collapsed;
     if framework_toggled {
