@@ -291,6 +291,16 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
     // A save writes the document to disk: do it only after every action succeeded, so a later
     // failure takes back the document and leaves the file as it was (#8297).
     if let Some(at) = save_at {
+        if s.path.is_none() {
+            // A pathless save would ask the interface for Save As; a sync that fails must not
+            // leave that request behind (#8297).
+            restore_settings(&settings_key, settings_had, settings_before.clone());
+            return Err(json!({
+                "code": "GeneralException",
+                "message": "the document wasn't saved: it has no file yet (use Save As first)",
+                "action": at
+            }));
+        }
         match run(s, "file.save", json!({})) {
             Ok(v) if v.get("saved").and_then(Value::as_bool) == Some(false) => {
                 restore_settings(&settings_key, settings_had, settings_before.clone());

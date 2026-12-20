@@ -994,6 +994,11 @@ impl Session {
     /// recovery timer).
     pub fn save_collab_recovery(&self) {
         let Some(dir) = &self.collab.recovery_dir else { return };
+        // An encrypted room's full state is not written in the clear: recovery would make a
+        // readable copy of the document the user protected (#8297).
+        if self.collab.room.as_ref().is_some_and(|r| r.key.is_some()) {
+            return;
+        }
         let Some((room, plugin, state)) = self.collab_recovery() else { return };
         let body = json!({"room": room, "plugin": plugin, "update": wordcraft_collab::b64_encode(&state)});
         if let Err(e) = room_file::write(dir, &recovery_name(&room), &body.to_string()) {
