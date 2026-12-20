@@ -267,6 +267,7 @@ impl Session {
         self.ime_body_epoch = ime_body_epoch;
         self.join_anchor = join_anchor;
         self.touch();
+        crate::collab::after_restore(self);
         self.dirty = dirty || chat_changed;
     }
 

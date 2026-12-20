@@ -733,6 +733,18 @@ fn read_only_room(r: &Room) -> Option<String> {
     r.view_only.then(|| "You can view this document (live session, view only)".into())
 }
 
+/// After a local rollback restored a document that is exactly the shared base, no shared change
+/// is waiting: keep `synced_rev` in step so the next Undo does not commit the restored text as a
+/// new room edit and then undo that instead (#8297).
+pub fn after_restore(s: &mut Session) {
+    let rev = s.rev();
+    if let Some(r) = s.collab.room.as_mut()
+        && r.replica.base().is_some_and(|b| b == &s.doc)
+    {
+        r.synced_rev = rev;
+    }
+}
+
 /// Whether Undo / Redo have something to do in the room. `None`: not in one.
 pub fn room_undo(s: &Session, redo: bool) -> Option<bool> {
     let r = s.collab.room.as_ref()?;
