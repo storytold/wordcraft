@@ -2,9 +2,23 @@ use wordcraft_doc::numbering::NumberingIndex;
 use wordcraft_doc::section::NumFormat;
 
 use super::{
-    Annotation, ClKind, DocPath, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, LinkTag, Outline, OutlineNode, Placed, Point, StoryRef, Target,
-    XyzDestination, krilla, write,
+    Annotation, ClKind, DocPath, Draw, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, LinkRect, LinkTag, Outline, OutlineNode, Placed, Point,
+    StoryRef, Target, XyzDestination, krilla, write,
 };
+
+/// A leading page or column break can be placed separately from the heading.
+pub(super) fn first_heading_line(para: &wordcraft_layout::para::ParaLayout) -> usize {
+    para.lines
+        .iter()
+        .take_while(|line| {
+            matches!(line.end, LineEnd::PageBreak | LineEnd::ColumnBreak)
+                && para
+                    .clusters
+                    .get(line.c0..line.c1)
+                    .is_some_and(|cs| cs.iter().all(|c| matches!(c.kind, ClKind::PageBreak | ClKind::ColumnBreak | ClKind::Marker)))
+        })
+        .count()
+}
 
 impl Exporter<'_> {
     /// Where a bookmark is: (output page, x, y) — the page and line its start lands on, which
@@ -65,6 +79,61 @@ impl Exporter<'_> {
         }
     }
 
+    /// Collect picture links from the same drawing and clips the PDF surface uses.
+    pub(super) fn picture_links(&mut self, draws: &[Draw], page_bounds: kurbo::Rect) {
+        self.picture_link_at.clear();
+        if self.opts.links {
+            self.picture_links_in(draws, kurbo::Affine::IDENTITY, page_bounds);
+        }
+    }
+
+    fn picture_links_in(&mut self, draws: &[Draw], transform: kurbo::Affine, clip: kurbo::Rect) {
+        let affine = |row: [f32; 6]| kurbo::Affine::new(row.map(f64::from));
+        let bounds = |r: &wordcraft_geom::Rect| {
+            let [x0, y0, x1, y1] = [r.x, r.y, r.right(), r.bottom()].map(f64::from);
+            transform.transform_rect_bbox(kurbo::Rect::new(x0, y0, x1, y1))
+        };
+        for draw in draws {
+            match draw {
+                Draw::Image { rect, link: Some(target), .. } => {
+                    let r = bounds(rect).intersect(clip);
+                    let [x0, y0, x1, y1] = [r.x0, r.y0, r.x1, r.y1].map(|v| v as f32);
+                    if self.links.len() < 10_000
+                        && [x0, y0, x1, y1].into_iter().all(super::ok)
+                        && x0 < x1
+                        && y0 < y1
+                        && self.link_target(target).is_some()
+                    {
+                        self.picture_link_at.insert(std::ptr::from_ref(draw).addr(), self.links.len());
+                        self.links.push(LinkRect {
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            quad: None,
+                            target: target.clone(),
+                            merge_horizontal: false,
+                            merge_turned: false,
+                            tag: None,
+                            at: self.at,
+                        });
+                    }
+                }
+                Draw::Clip { rect, items } => {
+                    let clipped = clip.intersect(bounds(rect));
+                    self.picture_links_in(items, transform, clipped);
+                }
+                Draw::Rotated { cx, cy, spin, items } => {
+                    self.picture_links_in(items, transform * affine(spin.matrix(*cx, *cy)), clip);
+                }
+                Draw::Turned { x, y, turn, items } => {
+                    self.picture_links_in(items, transform * affine(Draw::turn_matrix(*turn, *x, *y)), clip);
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn annotations(&self, fit: Fit) -> Vec<(Annotation, LinkTag)> {
         let mut v = Vec::new();
         for link in &self.links {
@@ -75,7 +144,16 @@ impl Exporter<'_> {
                 Some((para, child)) => LinkTag::Group { para, child, at: link.at },
                 None => LinkTag::Standalone(link.at),
             };
-            v.push((Annotation::new_link(LinkAnnotation::new(rect, t), Some(link.target.clone())), tag));
+            let annotation = if let Some(quad) = link.quad {
+                let quad = krilla::geom::Quadrilateral(quad.0.map(|point| {
+                    let (x, y) = fit.point(point.x, point.y);
+                    krilla::geom::Point::from_xy(x, y)
+                }));
+                LinkAnnotation::new_with_quad_points(vec![quad], t)
+            } else {
+                LinkAnnotation::new(rect, t)
+            };
+            v.push((Annotation::new_link(annotation, Some(link.target.clone())), tag));
         }
         v
     }
@@ -91,18 +169,7 @@ impl Exporter<'_> {
                 let Placed::Lines { story: StoryRef::Body, path, para, l0, l1, x, y, .. } = it else { continue };
                 let Some(p) = self.doc.para(StoryRef::Body, path) else { continue };
                 let Some(level) = self.doc.styles.resolve_para(&p.props).outline_level else { continue };
-                // A leading page break can be placed on the previous page without the heading.
-                let first = para
-                    .lines
-                    .iter()
-                    .take_while(|line| {
-                        line.end == LineEnd::PageBreak
-                            && para
-                                .clusters
-                                .get(line.c0..line.c1)
-                                .is_some_and(|cs| cs.iter().all(|c| matches!(c.kind, ClKind::PageBreak | ClKind::Marker)))
-                    })
-                    .count();
+                let first = first_heading_line(para);
                 if !(*l0..*l1).contains(&first) {
                     continue;
                 }

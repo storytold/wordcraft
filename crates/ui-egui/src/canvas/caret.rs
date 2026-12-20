@@ -18,7 +18,7 @@ use wordcraft_layout::DocLayout;
 use super::cursor::{caret_color_at, preedit_cursor_chars};
 use super::story::dims_body;
 use super::{WordApp, preview_sel};
-use crate::caret_glide::{Bar, Look, LookRequest, blink_fading, look};
+use crate::caret_glide::{Bar, Look, LookRequest, animates, blink_fading, look};
 
 /// Where the caret stands on screen in this pass's placement, and what the painters need of it.
 struct Placement {
@@ -212,9 +212,9 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
         }
         if look.moving {
             ctx.request_repaint();
-        } else if shown && blink_fading(since_ms / 1000.0, app.canvas.glide.secs()) {
+        } else if shown && animates(app, motion) && blink_fading(since_ms / 1000.0, app.canvas.glide.secs()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        } else if active {
+        } else if shown {
             ctx.request_repaint_after(std::time::Duration::from_millis(530 - (since_ms as u64 % 530)));
         }
     }

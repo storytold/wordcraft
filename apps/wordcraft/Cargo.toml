@@ -71,6 +71,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # objc2-app-kit, at this version.
 block2 = "0.6"
 objc2 = "0.6"
+winit = { version = "0.30", default-features = false }
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["x11"] }
@@ -85,6 +86,8 @@ winit = { version = "0.30", default-features = false, features = ["x11", "waylan
 # these versions and with this feature.
 x11-dl = "2.21"
 xkbcommon-dl = { version = "0.4.2", features = ["x11"] }
+# Publish document selections to the X11/Wayland PRIMARY selection (#6473).
+arboard = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # The update helper: a copy of this program started with `--finish-update`

@@ -151,15 +151,13 @@ impl WordForm for CaptionForm {
         let caption = Label::from(tl!("Caption:").to_string());
         if let Some(text) = Field::new(caption.clone())
             .show(ui, |ui, _| {
-                ui.horizontal(|ui| {
-                    Text::new(Label::from(self.preview())).show(ui);
-                    TextField::new(caption.clone(), Bind::given(self.text.clone()))
-                        .placeholder(Label::from(tl!("Caption text").to_string()))
-                        .show(ui)
-                        .value()
-                        .cloned()
-                })
-                .inner
+                // The preview gets its own row: a long custom label must not take the field's width.
+                Text::new(Label::from(self.preview())).show(ui);
+                TextField::new(caption.clone(), Bind::given(self.text.clone()))
+                    .placeholder(Label::from(tl!("Caption text").to_string()))
+                    .show(ui)
+                    .value()
+                    .cloned()
             })
             .inner
             .flatten()
@@ -324,6 +322,10 @@ impl WordForm for NumberingForm {
 
     fn commands(&self) -> Vec<(String, Value)> {
         Vec::new()
+    }
+
+    fn prepare(&mut self, app: &WordApp) {
+        self.0.prepare(app);
     }
 
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
