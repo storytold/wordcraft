@@ -170,11 +170,11 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
             if id == "tools.macros" {
                 continue;
             }
-            // A macro is not one transaction: a failing step leaves the steps before it applied.
-            // Say so, with the step reached, so the failure is not mistaken for a no-op and a retry
-            // does not silently repeat the committed prefix.
+            // A macro is not one transaction: the steps before a failure may already have run.
+            // Say so with the step reached, but do not promise they survived: a step that opened a
+            // document has that document closed again when the macro fails elsewhere in it.
             s.run(id, params).map_err(|e| {
-                CmdError::Failed(format!("macro `{n}` stopped at step {} of {total}: {e}; {applied} earlier step(s) stay applied", applied + 1))
+                CmdError::Failed(format!("macro `{n}` stopped at step {} of {total}: {e}; earlier steps may remain applied", applied + 1))
             })?;
             applied += 1;
         }

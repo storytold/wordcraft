@@ -935,8 +935,8 @@ fn a_macro_reports_the_steps_applied_before_a_stale_gesture_stopped_it() {
     let msg = format!("{err}");
     assert!(msg.contains("recorded Action Pen stroke"), "{msg}");
     assert!(msg.contains("macro `mixed` stopped at step 2 of 3"), "{msg}");
-    assert!(msg.contains("1 earlier step(s) stay applied"), "{msg}");
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "Zalpha beta gamma", "the prefix stays applied and the suffix does not run");
+    assert!(msg.contains("earlier steps may remain applied"), "{msg}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Zalpha beta gamma", "the same-document prefix stays applied and the suffix does not run");
 }
 
 /// A recorded gesture does not replay in another document that happens to have the same revision.
