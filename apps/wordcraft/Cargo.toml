@@ -60,6 +60,7 @@ winresource = "0.1"
 # Finder double-click, Open With, Dock drops and `open -a WordCraft letter.docx` arrive as a
 # kAEOpenDocuments Apple event, which winit doesn't handle (#27).
 craft = { workspace = true, features = ["platform-apple-events", "menu"] }
+winit = { version = "0.30", default-features = false }
 # The system font panel (src/font_panel.rs): NSFontPanel and the font manager that drives it.
 # AGENTS.md names that module as the workspace's one `unsafe` exception. Already in the build
 # through eframe, at these versions.
@@ -80,6 +81,8 @@ winit = { version = "0.30", default-features = false, features = ["x11", "waylan
 # these versions and with this feature.
 x11-dl = "2.21"
 xkbcommon-dl = { version = "0.4.2", features = ["x11"] }
+# Publish document selections to the X11/Wayland PRIMARY selection (#6473).
+arboard = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # The update helper: a copy of this program started with `--finish-update`

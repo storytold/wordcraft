@@ -258,3 +258,63 @@ fn a_ref_bookmark_before_the_page_break_is_reused() {
     assert_eq!(refs, ["_Ref000000007"], "no second _Ref bookmark");
     assert_eq!(field_results(&s, "PAGEREF"), ["ii"]);
 }
+
+/// What each generated list and page field stores for [`decimal_only`], with `view` (a view
+/// command) run first: contents entries, their `PAGEREF` results, a page cross-reference and
+/// an index line, both again after Update Field, and a table of figures line.
+fn stored_pages(view: &str) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let mut s = decimal_only();
+    run(&mut s, view, json!({}));
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "references.toc", json!({"levels": 1, "hyperlinks": false, "rightAlign": false}));
+    out.push(styled(&s, "TOC1"));
+
+    let mut s = decimal_only();
+    run(&mut s, view, json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.crossReference", json!({"to": "heading", "target": "Chapter one", "show": "page"}));
+    out.push(field_results(&s, "PAGEREF"));
+
+    let mut s = decimal_only();
+    run(&mut s, view, json!({}));
+    run(&mut s, "select.text", json!({"text": "Chapter one"}));
+    run(&mut s, "references.markEntry", json!({"entry": "Chapter"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "references.index", json!({"columns": 1, "rightAlign": false}));
+    out.push(vec![index_line(&s, "Chapter")]);
+
+    // Built in Print Layout, updated in `view`.
+    let mut s = decimal_only();
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "references.toc", json!({"levels": 1, "hyperlinks": true, "rightAlign": false}));
+    run(&mut s, view, json!({}));
+    run(&mut s, "references.updateFields", json!({"all": true}));
+    out.push(field_results(&s, "PAGEREF"));
+
+    let mut s = decimal_only();
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.crossReference", json!({"to": "heading", "target": "Chapter one", "show": "page"}));
+    run(&mut s, view, json!({}));
+    run(&mut s, "references.updateFields", json!({"all": true}));
+    out.push(field_results(&s, "PAGEREF"));
+
+    let mut s = decimal_only();
+    run(&mut s, view, json!({}));
+    run(&mut s, "select.text", json!({"text": "Chapter one"}));
+    run(&mut s, "references.caption", json!({"label": "Figure", "text": "The kiln"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "references.tableOfFigures", json!({}));
+    out.push(vec![index_line(&s, "Figure 1")]);
+    out
+}
+
+/// Web Layout, Draft and Outline lay the document out as one continuous page; the page numbers
+/// stored in the document are still those of the printed pages (#9871).
+#[test]
+fn stored_page_numbers_are_the_printed_pages_in_every_view() {
+    let printed = stored_pages("view.printLayout");
+    for view in ["view.webLayout", "view.draft", "view.outline", "view.readMode"] {
+        assert_eq!(stored_pages(view), printed, "{view}");
+    }
+}
