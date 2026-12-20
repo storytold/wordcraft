@@ -62,14 +62,15 @@ mod options;
 mod paint;
 mod picture;
 mod tags;
+mod viewer_prefs;
 
 #[cfg(test)]
 use export::Fit;
-pub use export::{export, export_layout};
+pub use export::{export, export_and_layout, export_layout};
 #[cfg(test)]
 use exporter::Exporter;
 #[cfg(test)]
-use glyphs::{baseline, cluster_ends, left_to_right, split_clusters, visual_order};
+use glyphs::{baseline, cluster_ends, left_to_right, split_clusters, split_clusters_with_actual, visual_order};
 pub use metadata::reads_as_date;
 #[cfg(test)]
 use metadata::{civil, parse_iso};
