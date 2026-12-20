@@ -964,13 +964,17 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
     if text.len() > 16 << 20 {
         return Err(invalid("text is limited to 16 MiB"));
     }
+    if text.contains('\n') || text.contains('\r') {
+        // One insert cannot describe the paragraphs it would create: refuse it before anything
+        // changes, and let the add-in insert each paragraph with `insertParagraph` (#8297).
+        return Err(invalid("text with line breaks isn't supported in one insert; insert each paragraph with insertParagraph"));
+    }
     select(s, at, to)?;
-    if at.path != to.path || text.contains('\n') || text.contains('\r') {
-        // A multi-paragraph insert rewrites more topology than one path can describe: reject ids
-        // handed out before it instead of letting a later reference name the wrong paragraph
-        // (#8297).
+    if at.path != to.path {
+        // Replacing across paragraphs can merge their topology: reject ids handed out before it
+        // instead of letting a later reference name the wrong paragraph (#8297).
         note(Edit::Reset);
-        log::debug!("office.sync: a multi-paragraph insert; earlier ids in this sync name nothing");
+        log::debug!("office.sync: a cross-paragraph insert; earlier ids in this sync name nothing");
     } else if to.off > at.off {
         note(Edit::Text(at.path.clone(), at.off, -((to.off - at.off) as isize)));
     }
