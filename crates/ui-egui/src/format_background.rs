@@ -903,9 +903,10 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
             p.image(tex.id(), cell, uv, tint);
         }
     } else if fill_type.eq_ignore_ascii_case("center") {
-        let size = tex.size_vec2();
-        let cell = Rect::from_center_size(rect.center(), vec2(size.x.min(rect.width()), size.y.min(rect.height())));
-        p.image(tex.id(), cell, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
+        // At its natural size (0.75 pt per picture pixel), centred and clipped to the preview:
+        // the applied fill keeps the picture's aspect ratio rather than fitting each side.
+        let cell = Rect::from_center_size(rect.center(), tex.size_vec2() * 0.75);
+        p.with_clip_rect(rect).image(tex.id(), cell, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
     } else {
         p.image(tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
     }

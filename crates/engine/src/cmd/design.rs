@@ -762,6 +762,14 @@ mod tests {
     #[test]
     fn malformed_optional_page_fill_fields_are_refused() {
         let mut s = Session::new(Document::from_text("Intro"));
+        let png = wordcraft_geom::picture::encode_format(
+            &image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 255]))),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        s.doc.media.insert("good.png".into(), std::sync::Arc::new(png));
+        s.run("design.pageFill", &json!({"fill": "pattern", "preset": "ltDnDiag", "fore": "000000", "back": "FFFFFF"})).unwrap();
+        s.run("design.pageFill", &json!({"fill": "picture", "media": "good.png", "type": "center"})).expect("a centered picture is valid");
         s.run("design.pageFill", &json!({"fill": "pattern", "preset": "ltDnDiag", "fore": "000000", "back": "FFFFFF"})).unwrap();
         for bad in [
             json!({"fill": "pattern", "fore": "not-a-colour"}),
@@ -770,8 +778,8 @@ mod tests {
             json!({"fill": "gradient", "start": "nope", "end": "FFFFFF"}),
             json!({"fill": "gradient", "start": "000000", "end": "FFFFFF", "angle": "sideways"}),
             json!({"fill": "gradient", "start": "000000", "end": "FFFFFF", "angle": 1e40}),
-            json!({"fill": "picture", "media": "none.png", "type": "stretch"}),
-            json!({"fill": "picture", "media": "none.png", "tile": "yes"}),
+            json!({"fill": "picture", "media": "good.png", "type": "stretch"}),
+            json!({"fill": "picture", "media": "good.png", "tile": "yes"}),
         ] {
             assert!(s.run("design.pageFill", &bad).is_err(), "refused: {bad}");
         }
