@@ -293,6 +293,7 @@ impl Session {
             c.add_exceptions(&mut self.prefs.autocorrect);
         }
         let Some(u) = self.history.pop().map(Arc::unwrap_or_clone) else { return false };
+        let content_changed = !self.doc.same_content(&u.doc);
         let bounds = self.find.results_selection.clone();
         let cur = Undo {
             label: u.label.clone(),
@@ -315,7 +316,9 @@ impl Session {
         // Undo swaps the whole body back: a composition belongs to the text it showed.
         self.note_body_replaced();
         self.refresh_math_session();
-        self.touch();
+        if content_changed {
+            self.touch();
+        }
         true
     }
 
@@ -330,6 +333,7 @@ impl Session {
     pub fn redo(&mut self) -> bool {
         self.typing_open = false;
         let Some(u) = self.redo.pop().map(Arc::unwrap_or_clone) else { return false };
+        let content_changed = !self.doc.same_content(&u.doc);
         let bounds = self.find.results_selection.clone();
         let cur = Undo {
             label: u.label.clone(),
@@ -351,7 +355,9 @@ impl Session {
         self.history.push(Arc::new(cur));
         self.note_body_replaced();
         self.refresh_math_session();
-        self.touch();
+        if content_changed {
+            self.touch();
+        }
         true
     }
 

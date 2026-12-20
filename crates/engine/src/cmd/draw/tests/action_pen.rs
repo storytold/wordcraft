@@ -498,6 +498,10 @@ fn selection_only_gestures_do_not_mark_the_document_dirty() {
     assert_eq!(s.undo_labels().len(), history + 1, "the selection gesture keeps its undo step");
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!((s.sel.anchor.off, s.sel.focus.off), (0, 0), "undo restores the previous selection");
+    assert!(!s.dirty, "undoing the selection-only gesture marks no unsaved changes");
+    s.run("edit.redo", &json!({})).unwrap();
+    assert!(!s.dirty, "redoing the selection-only gesture marks no unsaved changes");
+    s.run("edit.undo", &json!({})).unwrap();
     // A caret gesture without text is selection-only too.
     s.dirty = false;
     let c = cells(&text_map(&mut s));

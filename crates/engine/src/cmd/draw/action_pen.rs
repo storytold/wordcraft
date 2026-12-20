@@ -538,10 +538,13 @@ fn inside(poly: &[[f32; 2]], x: f32, y: f32) -> bool {
 fn enclosed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
     let mut ranges: Vec<(Pos, Pos)> = Vec::new();
     for row in &text.rows {
-        for (start, end, r) in row.runs() {
+        for (start, end, _) in row.runs() {
+            let cells = row.cells.get(start..end).unwrap_or_default();
+            // The visual box of a mixed-direction word is the union of every glyph's box; the
+            // first and last logical cells can both sit inside the run's middle.
+            let Some(r) = cells.iter().map(|c| c.rect).reduce(|a, b| a.union(&b)) else { continue };
             let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
             let wrapped = inside(p, cx, cy) && inside(p, r.x, cy) && inside(p, r.right(), cy);
-            let cells = row.cells.get(start..end).unwrap_or_default();
             if wrapped {
                 let (Some(first), Some(last)) = (cells.first(), cells.last()) else { continue };
                 ranges.push((first.pos.clone(), Pos { off: last.end, ..first.pos.clone() }));
@@ -568,7 +571,13 @@ fn enclosed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
                 continue;
             }
             let end = Pos { off: c.end, ..c.pos.clone() };
-            if !ranges.iter().any(|(ra, rb)| c.pos >= *ra && end <= *rb) {
+            if ranges.iter().any(|(ra, rb)| c.pos >= *ra && end <= *rb) {
+                continue;
+            }
+            // Punctuation and other characters between enclosed words may be enclosed without
+            // belonging to a word run; one outside the loop still rejects the selection.
+            let (cx, cy) = (c.rect.x + c.rect.w / 2.0, c.rect.y + c.rect.h / 2.0);
+            if !(inside(p, cx, cy) && inside(p, c.rect.x, cy) && inside(p, c.rect.right(), cy)) {
                 return None;
             }
         }
@@ -1077,6 +1086,17 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
         }
         return Ok(out);
     };
+    // A backwards L inside a control that refuses a paragraph break reports the refusal before
+    // leaving an equation session or moving the selection.
+    if let Gesture::NewLine { at } = &gesture
+        && crate::cmd::controls::refuses_paragraph_at(s, at)
+    {
+        let mut out = sel_result(s)?;
+        out["gesture"] = Value::from("newLine");
+        out["at"] = pos_json(at);
+        out["refused"] = Value::from(true);
+        return Ok(out);
+    }
     s.leave_math();
     let name = gesture.name();
     match gesture {
@@ -1125,13 +1145,6 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
         // check box or list takes no paragraph break, and a locked control refuses the edit.
         // `split_para` enforces neither, so check them here before splitting.
         Gesture::NewLine { at } => {
-            if crate::cmd::controls::refuses_paragraph_at(s, &at) {
-                let mut out = sel_result(s)?;
-                out["gesture"] = Value::from("newLine");
-                out["at"] = pos_json(&at);
-                out["refused"] = Value::from(true);
-                return Ok(out);
-            }
             s.sel = Selection::caret(at.clone());
             crate::cmd::controls::prepare_edit(s)?;
             let at = delete_selection(s)?;
@@ -1403,6 +1416,27 @@ mod tests {
         let poly = vec![[90.0, 90.0], [230.0, 90.0], [230.0, 130.0], [90.0, 130.0]];
         let Some((a, b)) = enclosed(&poly, &contiguous) else { panic!("contiguous words still select") };
         assert_eq!((a.off, b.off), (0, 10));
+    }
+
+    #[test]
+    fn a_loop_selects_enclosed_punctuation_between_words() {
+        let text = page(&["hello, world"]);
+        let Some(Gesture::Select { a, b }) = classify(&loop_around(Rect::new(95.0, 95.0, 130.0, 22.0)), &text) else {
+            panic!("the comma is enclosed between the words")
+        };
+        assert_eq!((a.off, b.off), (0, 12), "the whole phrase, comma included");
+    }
+
+    #[test]
+    fn a_loop_uses_the_visual_box_of_a_mixed_direction_word() {
+        let mut text = page(&["abגד"]);
+        // The Hebrew letters are laid out right to left inside the Latin word run.
+        text.rows[0].cells[2].rect.x = 140.0;
+        text.rows[0].cells[3].rect.x = 130.0;
+        // A loop that covers the first and last logical cells' union but not ג (x 140..150)
+        // must not take the whole-word shortcut that would select the omitted glyph too.
+        let g = classify(&loop_around(Rect::new(95.0, 95.0, 45.0, 22.0)), &text);
+        assert_ne!(g.map(|g| g.name()), Some("select"), "the omitted visual extreme keeps the stroke out of a whole-word selection");
     }
 
     #[test]
