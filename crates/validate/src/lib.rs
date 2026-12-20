@@ -337,7 +337,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
 fn part_reached(pkg: &Package, name: &str) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.reachable*2";
+        collections: "field.reachable*1,field.reachable_leading_slash*1";
         scope: "membership of a part in the relationship-reachable set, however its target was spelled";
         loss: "archive entry cap or incomplete relationship discovery";
         fallback: "positive membership only; absence from an incomplete set is not negative membership";
@@ -345,7 +345,7 @@ fn part_reached(pkg: &Package, name: &str) -> bool {
     }
 
     let lower = name.trim_start_matches('/').to_ascii_lowercase();
-    pkg.reachable.contains(&lower) || pkg.reachable.iter().any(|reached| reached.trim_start_matches('/') == lower)
+    pkg.reachable.contains(&lower) || pkg.reachable_leading_slash.contains(&lower)
 }
 
 /// Whether `name` is the resolved main document part.

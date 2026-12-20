@@ -346,6 +346,9 @@ pub(crate) struct Package {
     pub roots_ambiguous: bool,
     /// Lowercased names of parts reachable from the package root.
     pub reachable: HashSet<String>,
+    /// Trimmed (`/`-stripped) forms of entries in `reachable` that start with `/`,
+    /// so leading-slash-insensitive membership checks stay O(1) on misses.
+    pub reachable_leading_slash: HashSet<String>,
     /// Lowercased names of the non-directory entries, for single-lookup existence checks.
     pub entry_names: HashSet<String>,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
@@ -630,6 +633,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
     let reachable = reachability(&rels, main_name);
+    let reachable_leading_slash = reachable.iter().filter(|s| s.starts_with('/')).map(|s| s.trim_start_matches('/').to_string()).collect();
     let entry_names = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
     Some(Package {
         entries,
@@ -641,6 +645,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         glossary,
         roots_ambiguous,
         reachable,
+        reachable_leading_slash,
         entry_names,
         xml_parts,
         entries_truncated,
