@@ -3088,6 +3088,123 @@ fn fld_word_accepted_spellings() {
     assert!(failures.is_empty(), "Word-accepted field spellings falsely fail: {failures:#?}");
 }
 
+/// Regression test for #8926 probe (1): an unclosed canonical `begin` in one paragraph must not
+/// be hidden by a separate `Begin` + `end` pair in another paragraph.
+#[test]
+fn fld_noncanonical_pair_in_other_paragraph_does_not_hide_unclosed_begin() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+        r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+    ));
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    assert_finding(&report, "FLD-UNBALANCED", Some("word/document.xml"));
+}
+
+/// Regression test for #8926 probe (2): a canonical `end` at depth 0 followed later by a
+/// noncanonical `xyz` marker must not be hidden, whether in another paragraph or the same one.
+#[test]
+fn fld_noncanonical_after_extra_end_does_not_hide_extra_end() {
+    for (label, body) in [
+        (
+            "separate paragraphs",
+            concat!(r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#, r#"<w:p><w:r><w:fldChar w:fldCharType="xyz"/></w:r></w:p>"#,),
+        ),
+        ("same paragraph", r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:fldChar w:fldCharType="xyz"/></w:r></w:p>"#),
+    ] {
+        let mut d = Doc::minimal();
+        d.set_document(body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        assert_finding(&report, "FLD-UNBALANCED", Some("word/document.xml"));
+    }
+}
+
+/// Additional scoping invariants for #8926: noncanonical fields stay isolated from neighbouring
+/// canonical imbalances, while multi-paragraph canonical fields and single-field misspelled
+/// separators across paragraphs keep passing.
+#[test]
+fn fld_noncanonical_scoping_keeps_unrelated_imbalances_failing_and_valid_fields_passing() {
+    let fail_cases = [
+        (
+            "Begin+end before unclosed begin",
+            concat!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+            ),
+            "1 unclosed w:fldChar begin(s)",
+        ),
+        (
+            "balanced noncanonical field before stray end",
+            concat!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+            "1 w:fldChar end(s)",
+        ),
+        (
+            "unclosed begin after noncanonical field in same paragraph",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+            "1 unclosed w:fldChar begin(s)",
+        ),
+        (
+            "nested textbox Begin+end does not hide outer unclosed begin",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:txbxContent><w:p><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p></w:txbxContent></w:r></w:p>"#,
+            "1 unclosed w:fldChar begin(s)",
+        ),
+    ];
+    for (label, body, expected_msg) in fail_cases {
+        let mut d = Doc::minimal();
+        d.set_document(body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        let finding = assert_finding(&report, "FLD-UNBALANCED", Some("word/document.xml"));
+        assert!(finding.message.contains(expected_msg), "{label}: unexpected finding message: {}", finding.message);
+    }
+
+    let pass_cases = [
+        (
+            "canonical multi-paragraph field",
+            concat!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+        ),
+        (
+            "multi-paragraph field enclosing Begin+end paragraph",
+            concat!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+        ),
+        (
+            "multi-paragraph field with noncanonical separator",
+            concat!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="sep"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+        ),
+        (
+            "multi-paragraph field with standalone noncanonical middle paragraph",
+            concat!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="sep"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+        ),
+    ];
+    for (label, body) in pass_cases {
+        let mut d = Doc::minimal();
+        d.set_document(body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(!has(&report, "FLD-UNBALANCED"), "{label}: {report:?}");
+    }
+}
+
 #[test]
 fn struct_tc_no_p() {
     let mut d = Doc::minimal();

@@ -886,7 +886,10 @@ struct State {
     frames: Vec<Frame>,
     del_depth: i64,
     wrapper_depth: i64,
-    fld_depth: i64,
+    fld_base: FieldDepth,
+    /// Per-open-`w:p` field depth trackers so a noncanonical marker cannot silently absorb an
+    /// imbalance in another paragraph (#8926).
+    fld_paras: Vec<FieldDepth>,
     fld_extra_end: usize,
     /// A noncanonical spelling makes field balance unreliable for this story (#8850).
     fld_noncanonical: bool,
@@ -1693,6 +1696,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     close_fld_branch(&mut state, f.alt_branch_prev);
                     restore_branch(&mut state, f.alt_branch_prev);
                     if !f.suppressed {
+                        close_para_fld(&mut state, f.is_p);
                         if f.is_del {
                             state.del_depth -= 1;
                         }
@@ -3857,6 +3861,7 @@ fn on_open(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceR
     if id.w() && id.local == "del" {
         state.del_depth += 1;
     }
+    open_para_fld(state, id);
     record_ids(state, id, attrs, res, role, part);
     record_structure(state, id, attrs, res, part, acc, false);
 }
@@ -4298,11 +4303,79 @@ fn hand_out_fld_begins(state: &mut State, open: u32) {
     }
 }
 
+/// Reachable open-field depth bounds for one paragraph (or the document outside paragraphs).
+///
+/// Canonical `begin` shifts `[lo, hi]` up by 1 and canonical `end` shifts it down by 1 (clamped
+/// at 0). A noncanonical (or present non-operative) `w:fldCharType` could act as `begin`,
+/// `separate`, or `end`, widening `[lo, hi]` to `[lo.saturating_sub(1), hi + 1]` within this
+/// scope only. `canon` tracks canonical `begin` minus canonical `end` (clamped at 0) so a
+/// paragraph like `[begin, sep]` can still close with a later paragraph's `end`, while a
+/// self-balanced paragraph like `[Begin, end]` (`lo == 0, canon == 0`) leaves enclosing depth
+/// untouched (#8926). Invariant: `lo <= canon <= hi`.
+#[derive(Default)]
+struct FieldDepth {
+    lo: u64,
+    canon: u64,
+    hi: u64,
+}
+
+/// Push a paragraph-scoped field depth tracker when opening a `w:p`.
+fn open_para_fld(state: &mut State, id: &ElemId) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.fld_paras*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if id.w() && id.local == "p" {
+        state.fld_paras.push(FieldDepth::default());
+    }
+}
+
+/// Fold a closing `w:p`'s field depth back into its enclosing scope (`w:p` or document base).
+fn close_para_fld(state: &mut State, is_p: bool) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.fld_paras*2";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if !is_p {
+        return;
+    }
+    if let Some(p) = state.fld_paras.pop() {
+        let parent = state.fld_paras.last_mut().unwrap_or(&mut state.fld_base);
+        parent.lo = parent.lo.saturating_add(p.lo);
+        parent.canon = parent.canon.saturating_add(p.canon);
+        parent.hi = parent.hi.saturating_add(p.canon);
+    }
+}
+
+/// Lower bound on unclosed canonical `w:fldChar` begins across the document base and open paragraphs.
+fn fld_unclosed_begins(state: &State) -> u64 {
+    observation_contract! {
+        rules: "-";
+        collections: "field.fld_paras*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    state.fld_paras.iter().map(|lvl| lvl.lo).fold(state.fld_base.lo, u64::saturating_add)
+}
+
 /// Examine structural constraints such as fields, moves, deleted text, and custom XML elements.
 fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, part: &str, acc: &mut Acc, empty: bool) {
     observation_contract! {
         rules: "CUSTOMXML-SCHEMA,STRUCT-DELTEXT";
-        collections: "field.frames*1,field.move_from_end*1,field.move_from_names*1,field.move_from_start*2,field.move_start_ids*4,field.move_to_end*1,field.move_to_names*1,field.move_to_start*2,field.withheld*1";
+        collections: "field.fld_paras*3,field.frames*1,field.move_from_end*1,field.move_from_names*1,field.move_from_start*2,field.move_start_ids*4,field.move_to_end*1,field.move_to_names*1,field.move_to_start*2,field.withheld*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -4316,28 +4389,43 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
         "fldChar" => {
             if let Some(attr) = select_fld_char_type(attrs, res) {
                 match crate::xml::attr_value_legacy(attr).as_deref() {
-                    Some("begin") => state.fld_depth += 1,
+                    Some("begin") => {
+                        let cur = state.fld_paras.last_mut().unwrap_or(&mut state.fld_base);
+                        cur.lo = cur.lo.saturating_add(1);
+                        cur.canon = cur.canon.saturating_add(1);
+                        cur.hi = cur.hi.saturating_add(1);
+                    }
                     Some("end") => {
-                        if state.fld_depth == 0 {
-                            if state.fld_state_unknown {
-                            } else if state.fld_unresolved_seen {
-                                state.fld_end_withheld = true;
-                            } else if state.fld_alt_begins > 0 {
-                                state.fld_alt_begins -= 1;
-                                state.fld_end_withheld = true;
-                            } else {
-                                state.fld_extra_end += 1;
-                            }
+                        if let Some(level) = state.fld_paras.iter_mut().rev().chain(std::iter::once(&mut state.fld_base)).find(|lvl| lvl.hi > 0) {
+                            level.lo = level.lo.saturating_sub(1);
+                            level.canon = level.canon.saturating_sub(1);
+                            level.hi -= 1;
+                        } else if state.fld_state_unknown {
+                        } else if state.fld_unresolved_seen {
+                            state.fld_end_withheld = true;
+                        } else if state.fld_alt_begins > 0 {
+                            state.fld_alt_begins -= 1;
+                            state.fld_end_withheld = true;
                         } else {
-                            state.fld_depth -= 1;
+                            state.fld_extra_end += 1;
                         }
                     }
                     Some("separate") => {}
                     // Word accepts noncanonical spellings without requiring a balanced field;
                     // a present w:fldCharType whose value is obscured (general entity) or rejected
-                    // likewise cannot be classified as canonical. Do not guess aliases or let the
-                    // remaining canonical markers cause a Fail.
-                    Some(_) | None => state.fld_noncanonical = true,
+                    // likewise cannot be classified as canonical. Scope the ambiguity to markers
+                    // in this paragraph that can pair with it rather than silencing the whole part (#8926).
+                    Some(_) | None => {
+                        // Port ruling (#12027 rebase onto #12018): upstream's part-wide
+                        // noncanonical flag is set as before, so upstream's suppression
+                        // conditions on the field-balance reports stay operative; the
+                        // paragraph interval widening below additionally scopes the
+                        // per-owner matcher.
+                        state.fld_noncanonical = true;
+                        let cur = state.fld_paras.last_mut().unwrap_or(&mut state.fld_base);
+                        cur.lo = cur.lo.saturating_sub(1);
+                        cur.hi = cur.hi.saturating_add(1);
+                    }
                 }
             }
         }
@@ -4741,8 +4829,9 @@ fn finish_completion(state: &State, part: &str, acc: &mut Acc) {
     if open(FAMILY_COMMENT) {
         report_comment_ranges(acc, part, &state.comment_range_start_ids, &state.comment_range_end_ids, &comment_starts, &comment_ends);
     }
-    if state.fld_depth > 0 && !state.fld_noncanonical && !state.fld_state_unknown && open(FAMILY_FIELD) {
-        acc.add(&crate::FLD_UNBALANCED, Some(part.to_string()), format!("{part} has {} unclosed w:fldChar begin(s)", state.fld_depth));
+    let unclosed = fld_unclosed_begins(state);
+    if unclosed > 0 && !state.fld_noncanonical && !state.fld_state_unknown && open(FAMILY_FIELD) {
+        acc.add(&crate::FLD_UNBALANCED, Some(part.to_string()), format!("{part} has {unclosed} unclosed w:fldChar begin(s)"));
     }
 }
 
@@ -4759,7 +4848,8 @@ fn completion_dependent_pending(state: &State) -> bool {
         package_loss: "independent";
     }
 
-    ((state.fld_depth > 0 || state.fld_end_withheld) && !state.fld_noncanonical)
+    fld_unclosed_begins(state) > 0
+        || state.fld_end_withheld
         || state.move_from_start != state.move_from_end
         || state.move_to_start != state.move_to_end
         || state.move_from_names != state.move_to_names
@@ -4798,7 +4888,7 @@ fn unresolved_pairing_pending(state: &State) -> bool {
     }
 
     let families = state.unresolved_families;
-    (families & FAMILY_FIELD != 0 && !state.fld_noncanonical && (state.fld_depth > 0 || state.fld_end_withheld))
+    (families & FAMILY_FIELD != 0 && (fld_unclosed_begins(state) > 0 || state.fld_end_withheld))
         || (families & FAMILY_MOVE != 0
             && (state.move_from_start != state.move_from_end
                 || state.move_to_start != state.move_to_end
@@ -8674,10 +8764,17 @@ mod tests {
         assert_eq!(canonical.verdict, crate::Verdict::Incomplete, "{canonical:?}");
         assert!(pairing_note(&canonical), "{canonical:?}");
 
-        // A noncanonical marker turns the part's field pairing check off whatever the unresolved element is.
-        let noncanonical = scan(r#"<w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="begin"/>"#);
-        assert!(!pairing_note(&noncanonical), "{noncanonical:?}");
-        assert_eq!(noncanonical.verdict, crate::Verdict::Pass, "{noncanonical:?}");
+        // A noncanonical marker that can close the open begin leaves nothing pending for the
+        // unresolved element.
+        let pairable = scan(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="Begin"/>"#);
+        assert!(!pairing_note(&pairable), "{pairable:?}");
+        assert_eq!(pairable.verdict, crate::Verdict::Pass, "{pairable:?}");
+
+        // A noncanonical marker preceding an unclosed canonical begin cannot close it, so the
+        // open begin still depends on the unresolved element (#8926).
+        let unpairable = scan(r#"<w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="begin"/>"#);
+        assert_eq!(unpairable.verdict, crate::Verdict::Incomplete, "{unpairable:?}");
+        assert!(pairing_note(&unpairable), "{unpairable:?}");
     }
 
     #[test]
@@ -8870,8 +8967,9 @@ mod tests {
             acc.finish()
         };
 
-        // 1. begin + fldChar with entity-tainted (or otherwise rejected) w:fldCharType + no end
-        //    sets fld_noncanonical and suppresses FLD-UNBALANCED.
+        // 1. A fldChar with entity-tainted (or otherwise rejected) w:fldCharType suppresses
+        //    FLD-UNBALANCED for canonical markers that can pair with it, without suppressing an
+        //    earlier depth-0 canonical end that cannot pair with it (#8926).
         let tainted_unclosed =
             scan_fields(r#"<!DOCTYPE w:document [<!ENTITY e "end">]>"#, r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="&e;"/>"#);
         assert!(
@@ -8879,11 +8977,18 @@ mod tests {
             "entity-tainted w:fldCharType must suppress unclosed begin: {tainted_unclosed:?}"
         );
 
-        let tainted_extra_end =
+        let tainted_before_end =
+            scan_fields(r#"<!DOCTYPE w:document [<!ENTITY b "begin">]>"#, r#"<w:fldChar w:fldCharType="&b;"/><w:fldChar w:fldCharType="end"/>"#);
+        assert!(
+            !tainted_before_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "entity-tainted w:fldCharType before end must suppress extra end: {tainted_before_end:?}"
+        );
+
+        let tainted_after_extra_end =
             scan_fields(r#"<!DOCTYPE w:document [<!ENTITY b "begin">]>"#, r#"<w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="&b;"/>"#);
         assert!(
-            !tainted_extra_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
-            "entity-tainted w:fldCharType must suppress extra end: {tainted_extra_end:?}"
+            tainted_after_extra_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 w:fldChar end(s)")),
+            "entity-tainted w:fldCharType after depth-0 end must not suppress extra end: {tainted_after_extra_end:?}"
         );
 
         let rejected_char_ref = scan_fields("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="&#1;"/>"#);
