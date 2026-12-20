@@ -393,8 +393,8 @@ impl Session {
 
     /// Marks a pushed selection-only step, or clears a step a joined content edit turned into
     /// an edit. Kept out of `finish_success` so its cognitive complexity stays bounded.
-    fn note_selection_only_step(&mut self, selection_only: bool, pushed: bool, no_op: bool, mutates: bool) {
-        if selection_only && pushed && !no_op {
+    fn note_selection_only_step(&mut self, selection_only: bool, pushed: bool, no_op: bool, mutates: bool, rerouted: bool) {
+        if selection_only && pushed && !no_op && !rerouted {
             self.mark_selection_only_step();
         } else if mutates && !pushed && !selection_only && !no_op {
             self.clear_selection_only_step();
@@ -481,6 +481,7 @@ impl Session {
         } = context;
         let selection_only = std::mem::take(&mut self.selection_only_edit);
         let mut no_op = false;
+        let mut rerouted = false;
         if spec.mutates {
             // Formatting changed while tracking becomes a formatting revision.
             if let Some((before, ..)) = before_doc {
@@ -509,7 +510,7 @@ impl Session {
                 self.touch();
             }
             // Glued connectors follow the shapes they join.
-            let rerouted = crate::cmd::connectors::reroutes_after(id) && crate::cmd::connectors::reroute(self);
+            rerouted = crate::cmd::connectors::reroutes_after(id) && crate::cmd::connectors::reroute(self);
             if rerouted {
                 self.touch();
             }
@@ -545,7 +546,7 @@ impl Session {
         self.clamp_selection();
         let edit_after = self.edit_after.take().unwrap_or_else(|| self.sel.clone());
         self.edit_after = edit_after_before;
-        self.note_selection_only_step(selection_only, pushed, no_op, mutates);
+        self.note_selection_only_step(selection_only, pushed, no_op, mutates, rerouted);
         if spec.mutates
             && !no_op
             && !selection_only
