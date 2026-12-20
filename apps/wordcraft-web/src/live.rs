@@ -887,6 +887,11 @@ impl Live {
             "modified" => self.set_modified(s, b("modified")),
             "seeded" => {
                 self.seeding = false;
+                if !self.cfg.view
+                    && let Some(r) = s.collab.room.as_mut()
+                {
+                    r.view_only = false;
+                }
                 self.prepare_at = None;
                 self.prepare_attempts = 0;
                 self.set_modified(s, b("modified"));
@@ -931,7 +936,11 @@ impl Live {
         self.attempts = 0;
         if self.seeding && !seed {
             // Our seed isn't wanted: the lease went to someone else, or the room already has a
-            // document. Merging ours in would duplicate the content: join instead.
+            // document. Merging ours in would duplicate the content: join instead. While the
+            // seed was unconfirmed the document stayed read-only, so no local edits are lost.
+            if let Some(r) = s.collab.room.as_mut() {
+                r.view_only = false;
+            }
             log::info!("craft-live: the room is seeded by someone else; joining it");
             self.seeding = false;
             self.leave_engine(s);
@@ -947,6 +956,14 @@ impl Live {
             self.fetch();
         }
         self.welcomed = true;
+        if seeded && self.seeding {
+            self.seeding = false;
+            if !self.cfg.view
+                && let Some(r) = s.collab.room.as_mut()
+            {
+                r.view_only = false;
+            }
+        }
         for f in std::mem::take(&mut self.queue) {
             self.out.push(Action::Send(f));
         }
@@ -1037,6 +1054,11 @@ impl Live {
         s.dirty = false;
         if let Err(e) = self.join_engine(s, "share") {
             return self.fail(s, &e);
+        }
+        // Until the server confirms our seed, keep the document read-only: an unconfirmed
+        // seeder's edits would otherwise be dropped if the confirmation is lost (#8297).
+        if let Some(r) = s.collab.room.as_mut() {
+            r.view_only = true;
         }
         self.seeding = true;
         self.phase = Phase::Live;
