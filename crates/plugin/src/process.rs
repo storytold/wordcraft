@@ -44,14 +44,21 @@ impl RequestError {
 /// Sends lines to a running plugin without waiting for anything (protocol 2: notifications and
 /// answers to the plugin's own requests, interleaved with the app's requests).
 #[derive(Clone)]
-pub struct Notifier(std::sync::mpsc::Sender<Vec<u8>>);
+pub struct Notifier(std::sync::mpsc::SyncSender<Vec<u8>>);
+
+/// Most messages waiting for a plugin that has stopped reading its standard input.
+const MAX_OUTBOUND: usize = 256;
 
 impl Notifier {
     /// Sends one JSON-RPC message.
     pub fn send(&self, msg: &Json) -> Result<(), String> {
         let mut bytes = serde_json::to_vec(msg).map_err(|e| format!("encoding a message: {e}"))?;
         bytes.push(b'\n');
-        self.0.send(bytes).map_err(|_| "the plugin stopped reading".to_string())
+        match self.0.try_send(bytes) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Full(_)) => Err("the plugin stopped reading (outbound queue full)".to_string()),
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err("the plugin stopped reading".to_string()),
+        }
     }
 }
 
@@ -101,14 +108,14 @@ mod native {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel};
     use std::time::Instant;
 
     use serde_json::json;
 
     use crate::push::{self, FloodMeter, Incoming};
 
-    use super::{Duration, HostError, HostHandler, Json, Manifest, Notifier, Path, RequestError};
+    use super::{Duration, HostError, HostHandler, Json, MAX_OUTBOUND, Manifest, Notifier, Path, RequestError};
 
     /// Longest line read from a plugin (a large array result fits).
     const MAX_LINE: u64 = 64 << 20;
@@ -119,7 +126,7 @@ mod native {
         /// The plugin's last lines of standard error, for the message when it exits.
         stderr_tail: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         child: Child,
-        to_plugin: Sender<Vec<u8>>,
+        to_plugin: SyncSender<Vec<u8>>,
         from_plugin: Receiver<Result<Json, String>>,
         next_id: u64,
         /// A request of the app's is waiting for its answer: the plugin's own requests go to it
@@ -150,7 +157,7 @@ mod native {
             };
             let id = m.id.clone();
 
-            let (to_plugin, outbox) = channel::<Vec<u8>>();
+            let (to_plugin, outbox) = std::sync::mpsc::sync_channel::<Vec<u8>>(MAX_OUTBOUND);
             let writer = std::thread::Builder::new().name(format!("plugin-{id}-in")).spawn(move || {
                 let mut stdin = stdin;
                 while let Ok(bytes) = outbox.recv() {
