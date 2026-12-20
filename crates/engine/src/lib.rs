@@ -90,6 +90,21 @@ pub enum CmdError {
     Failed(String),
 }
 
+impl CmdError {
+    /// Prefix the message with `context`, keeping the error kind a Rust caller distinguishes.
+    /// [`CmdError::ClipboardEmpty`] has no message of its own, so with context it becomes a
+    /// [`CmdError::Failed`].
+    pub fn with_context(self, context: &str) -> Self {
+        match self {
+            CmdError::Unknown(m) => CmdError::Unknown(format!("{context}: {m}")),
+            CmdError::Params(m) => CmdError::Params(format!("{context}: {m}")),
+            CmdError::Disabled(m) => CmdError::Disabled(format!("{context}: {m}")),
+            CmdError::ClipboardEmpty => CmdError::Failed(format!("{context}: the clipboard is empty")),
+            CmdError::Failed(m) => CmdError::Failed(format!("{context}: {m}")),
+        }
+    }
+}
+
 impl From<wordcraft_doc::DocError> for CmdError {
     fn from(e: wordcraft_doc::DocError) -> Self {
         CmdError::Failed(e.to_string())

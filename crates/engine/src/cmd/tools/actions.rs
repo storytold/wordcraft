@@ -173,9 +173,8 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
             // A macro is not one transaction: the steps before a failure may already have run.
             // Say so with the step reached, but do not promise they survived: a step that opened a
             // document has that document closed again when the macro fails elsewhere in it.
-            s.run(id, params).map_err(|e| {
-                CmdError::Failed(format!("macro `{n}` stopped at step {} of {total}: {e}; earlier steps may remain applied", applied + 1))
-            })?;
+            s.run(id, params)
+                .map_err(|e| e.with_context(&format!("macro `{n}` stopped at step {} of {total}; earlier steps may remain applied", applied + 1)))?;
             applied += 1;
         }
         return Ok(json!({"ran": n, "steps": steps.len()}));

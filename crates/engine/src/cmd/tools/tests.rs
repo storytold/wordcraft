@@ -1943,6 +1943,21 @@ fn macros_record_and_run() {
     s.run("edit.repeat", &json!({})).unwrap();
 }
 
+/// A failing macro step keeps the failing command's error kind, so a Rust caller can still tell
+/// an unknown command from bad parameters while the message names the step reached.
+#[test]
+fn a_failing_macro_step_keeps_its_error_kind() {
+    let mut s = Session::new(Document::new());
+    s.run("tools.macros", &json!({"define": {"name": "bad", "steps": [{"command": "no.suchCommand", "params": {}}]}})).unwrap();
+    let err = s.run("tools.macros", &json!({"run": "bad"})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Unknown(_)), "{err:?}");
+    assert!(format!("{err}").contains("macro `bad` stopped at step 1 of 1"), "{err}");
+    s.run("tools.macros", &json!({"define": {"name": "params", "steps": [{"command": "text.insert", "params": {}}]}})).unwrap();
+    let err = s.run("tools.macros", &json!({"run": "params"})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(_)), "{err:?}");
+    assert!(format!("{err}").contains("macro `params` stopped at step 1 of 1"), "{err}");
+}
+
 #[test]
 fn autocorrect_on_space() {
     let mut s = Session::new(Document::new());
