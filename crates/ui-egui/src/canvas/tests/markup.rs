@@ -603,6 +603,20 @@ fn saving_writes_a_pending_comment_draft_first() {
     assert!(saved.plain_text(StoryRef::Part(part)).contains("Typed"), "the file has the typed text");
 }
 
+/// The page's Save hook belongs to the document it opened; after a document switch, Save uses the
+/// document's own path instead.
+#[test]
+fn a_host_save_stops_owning_the_document_after_a_switch() {
+    let (mut h, _) = comment_harness();
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = asked.clone();
+    h.state_mut().services.host_document = Some(h.state().session.document_id());
+    h.state_mut().services.host = Some(Box::new(move |r| seen.borrow_mut().push(r)));
+    h.state_mut().session.set_document(wordcraft_doc::Document::new());
+    let _ = h.state_mut().run("file.save", json!({}));
+    assert!(asked.borrow().is_empty(), "Save on the new document is not handed to the old page");
+}
+
 /// Inside craft-live the host saves the document: a comment still being typed is written into it
 /// first, as for any other save.
 #[test]

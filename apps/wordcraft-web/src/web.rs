@@ -146,6 +146,7 @@ pub fn start() {
                         events.set_context(cc.egui_ctx.clone());
                         let ev = events.clone();
                         // Save and Close belong to Nextcloud's file.
+                        app.services.host_document = Some(app.session.document_id());
                         app.services.host = Some(Box::new(move |r| {
                             ev.push(match r {
                                 HostRequest::Save => wordcraft_web::live::Event::Save,

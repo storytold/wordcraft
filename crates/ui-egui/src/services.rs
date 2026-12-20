@@ -35,6 +35,8 @@ pub struct Services {
     /// into Nextcloud, File › Close (Ctrl+W) and the title bar's Close button hand the document
     /// back to Nextcloud; Save As still downloads a copy. `None` everywhere else.
     pub host: Option<Box<dyn Fn(HostRequest)>>,
+    /// The document the host owns (the live room's); the hook is not used after a document switch.
+    pub host_document: Option<u64>,
 }
 
 /// What [`Services::host`] is asked to do.
