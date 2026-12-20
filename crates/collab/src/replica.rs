@@ -1,6 +1,8 @@
 //! The document ↔ Yjs mapping (WordCraft schema 1) and the per-user undo.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -299,8 +301,11 @@ pub struct Replica {
     base: Option<Document>,
     /// The body's top-level elements → `base`'s blocks (unchanged ones are reused).
     body_ids: HashMap<BranchID, Arc<Block>>,
-    /// Updates waiting for earlier ones ([`Replica::apply_update`]).
+    /// Updates waiting for earlier ones ([`Replica::apply_update`]), and their total bytes.
     held: Vec<Vec<u8>>,
+    held_bytes: usize,
+    /// The hashes of remote updates already received: a duplicate delivery adds no room state.
+    seen: HashSet<u64>,
     /// The lowest id of this person's block not made yet (ids an undo gave up aren't made again).
     floor: u32,
     /// An upper bound on the encoded room state: every update's bytes, so the room stays within
@@ -403,7 +408,21 @@ impl Replica {
                 lock(&ch).chat = true;
             }
         });
-        Replica { doc, client_id, undo, tick, changes, outbox, base: None, body_ids: HashMap::new(), held: Vec::new(), floor: 0, state_bytes: 0 }
+        Replica {
+            doc,
+            client_id,
+            undo,
+            tick,
+            changes,
+            outbox,
+            base: None,
+            body_ids: HashMap::new(),
+            held: Vec::new(),
+            held_bytes: 0,
+            seen: HashSet::new(),
+            floor: 0,
+            state_bytes: 0,
+        }
     }
 
     pub fn client_id(&self) -> u64 {
@@ -586,22 +605,38 @@ impl Replica {
             .map_err(|_| CollabError::Corrupt("not an update".into()))?
             .map_err(|e| CollabError::Corrupt(e.to_string()))?;
         foreign_meta(update)?;
+        let mut hasher = DefaultHasher::new();
+        update.hash(&mut hasher);
+        // A re-delivery (or a full state that repeats an earlier one byte-for-byte) adds no room
+        // state; do not count it against the 16 MiB budget.
+        if !self.seen.insert(hasher.finish()) {
+            return Ok(());
+        }
         if self.gap(&u) {
             if self.held.len() >= MAX_HELD {
-                self.held.remove(0);
+                let old = self.held.remove(0);
+                self.held_bytes = self.held_bytes.saturating_sub(old.len());
             }
+            if self.held_bytes.saturating_add(update.len()) > crate::MAX_UPDATE {
+                return Err(CollabError::TooLarge(self.held_bytes.saturating_add(update.len())));
+            }
+            self.held_bytes = self.held_bytes.saturating_add(update.len());
             self.held.push(update.to_vec());
             return Ok(());
         }
-        self.integrate(u, update.len())?;
+        self.account(update.len())?;
+        self.integrate(u)?;
         loop {
             let ready = self.held.iter().position(|h| Update::decode_v1(h).is_ok_and(|u| !self.gap(&u)));
             let Some(i) = ready else { break };
             let h = self.held.remove(i);
-            if let Ok(u) = Update::decode_v1(&h)
-                && let Err(e) = self.integrate(u, h.len())
-            {
-                log::warn!("collab: a held update failed: {e}");
+            self.held_bytes = self.held_bytes.saturating_sub(h.len());
+            if let Ok(u) = Update::decode_v1(&h) {
+                match self.integrate(u) {
+                    Ok(()) => self.account(h.len())?,
+                    Err(e @ CollabError::TooLarge(_)) => return Err(e),
+                    Err(e) => log::warn!("collab: a held update failed: {e}"),
+                }
             }
         }
         Ok(())
@@ -613,22 +648,14 @@ impl Replica {
         u.state_vector_lower().iter().any(|(c, clock)| *clock > have.get(c))
     }
 
-    fn integrate(&mut self, u: Update, bytes: usize) -> Result<(), CollabError> {
+    fn integrate(&mut self, u: Update) -> Result<(), CollabError> {
         let doc = self.doc.clone();
-        let before = doc.transact().state_vector().encode_v1();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut txn = doc.transact_mut_with(REMOTE);
             txn.apply_update(u).map_err(|e| CollabError::Corrupt(e.to_string()))
         }));
         match r {
-            Ok(Ok(())) => {
-                // A duplicate delivery leaves the state vector unchanged: do not count it twice.
-                if doc.transact().state_vector().encode_v1() != before {
-                    self.account(bytes)?;
-                }
-                Ok(())
-            }
-            Ok(Err(e)) => Err(e),
+            Ok(r) => r,
             Err(_) => Err(CollabError::Corrupt("the update couldn't be applied".into())),
         }
     }

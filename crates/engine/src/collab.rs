@@ -279,6 +279,10 @@ pub(crate) fn chat_op(s: &mut Session, op: &wordcraft_collab::chat::ChatOp) -> O
             }
             Ok((removed, chat))
         }
+        Err(CollabError::TooLarge(_)) => {
+            too_large(r);
+            Err(CmdError::Disabled("the live session's 16 MiB room-state limit was reached".into()))
+        }
         Err(CollabError::Other(m)) => Err(CmdError::Params(m)),
         Err(e) => Err(CmdError::Failed(e.to_string())),
     })
@@ -554,7 +558,7 @@ fn leave_room(s: &mut Session, reason: Option<&str>, tell: bool) {
     }
     s.collab.answers.extend(std::mem::take(&mut *r.outbox.borrow_mut()));
     if r.recovery_owned {
-        remove_recovery(s, &r.room);
+        remove_recovery(s, &r.room, r.client_id());
     }
     // The room's document is an ordinary one again: its own undo starts afresh; new ids as
     // usual. Another document that is active now keeps its history; a closed one needs nothing.
@@ -674,6 +678,9 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
             }
             Ok(None) => break,
             Err(e) => {
+                if matches!(e, CollabError::TooLarge(_)) {
+                    too_large(&mut r);
+                }
                 result = Err(e);
                 break;
             }
@@ -1004,11 +1011,14 @@ impl Session {
         let Some(dir) = self.collab.recovery_dir.clone() else { return };
         // An encrypted room's full state is not written in the clear: recovery would make a
         // readable copy of the document the user protected (#8297).
-        if self.collab.room.as_ref().is_some_and(|r| r.key.is_some()) {
+        if self.collab.room.as_ref().is_some_and(|r| r.key.is_some() || r.refused.is_some()) {
+            // An encrypted room is never written in the clear; a refused room's local-only,
+            // size-rejected state must not seed recovery either (#8297).
             return;
         }
         let Some((room, plugin, state)) = self.collab_recovery() else { return };
-        let body = json!({"room": room, "plugin": plugin, "update": wordcraft_collab::b64_encode(&state)});
+        let owner = self.collab.room.as_ref().map(Room::client_id).unwrap_or(0);
+        let body = json!({"room": room, "plugin": plugin, "owner": owner, "update": wordcraft_collab::b64_encode(&state)});
         if let Err(e) = room_file::write(&dir, &recovery_name(&room), &body.to_string()) {
             log::warn!("collab: can't keep the room's state for recovery: {e}");
         } else if let Some(r) = self.collab.room.as_mut().filter(|r| r.room == room) {
@@ -1055,8 +1065,13 @@ fn read_recovery(s: &Session, room: &str) -> Option<Vec<u8>> {
     wordcraft_collab::b64_decode(v.get("update")?.as_str()?).ok()
 }
 
-fn remove_recovery(s: &Session, room: &str) {
-    if let Some(dir) = &s.collab.recovery_dir {
+fn remove_recovery(s: &Session, room: &str, owner: u64) {
+    let Some(dir) = &s.collab.recovery_dir else { return };
+    let Some(text) = room_file::read(dir, &recovery_name(room)) else { return };
+    let Some(v) = serde_json::from_str::<Json>(&text).ok() else { return };
+    // Only the session that wrote (or restored) this exact checkpoint may remove it: another
+    // session with the same room name owns a newer file (#8297).
+    if v.get("owner").and_then(Json::as_u64) == Some(owner) {
         room_file::remove(dir, &recovery_name(room));
     }
 }
