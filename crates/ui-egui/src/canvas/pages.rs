@@ -30,8 +30,9 @@ pub(super) fn view_key(app: &WordApp, dim_body: bool, hidden: Option<&Pos>) -> u
     (v.read_mode, v.read_page_color, app.session.prefs.paper_color).hash(&mut h);
     app.session.prefs.markup.hash(&mut h);
     dim_body.hash(&mut h);
-    app.session.doc.settings.page_color.map(|c| (c.0, c.1, c.2)).hash(&mut h);
-    let _ = write!(HashFmt(&mut h), "{:?}|{:?}", app.session.doc.settings.page_picture, app.session.doc.settings.watermark);
+    let s = &app.session.doc.settings;
+    s.page_color.map(|c| (c.0, c.1, c.2)).hash(&mut h);
+    let _ = write!(HashFmt(&mut h), "{:?}|{:?}|{:?}|{:?}", s.page_picture, s.page_gradient, s.page_pattern, s.watermark);
     app.session.doc.media.len().hash(&mut h);
     // A page drawn without a dragged object must not pass for the page with it: the drag starts
     // and ends change the key once each, so the page is rendered again then and only then.

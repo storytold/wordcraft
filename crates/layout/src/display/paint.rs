@@ -59,8 +59,17 @@ impl Paint {
         let Some(a) = i.checked_sub(1).and_then(|j| stops.get(j)) else { return (first.1, first.2) };
         let b = &stops[i];
         let f = if b.0 > a.0 { (t - a.0) / (b.0 - a.0) } else { 0.0 };
-        let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * f).round().clamp(0.0, 255.0) as u8;
-        (Rgb(mix(a.1.0, b.1.0), mix(a.1.1, b.1.1), mix(a.1.2, b.1.2)), a.2 + (b.2 - a.2) * f)
+        // The raster interpolates premultiplied colour (peniko/vello): a stop's colour counts by
+        // its opacity along the way, so sampling straight RGB and alpha apart gives a lighter mix
+        // than the page draws. Stops of equal opacity come out as the straight blend they did.
+        let (aa, ba) = (a.2.clamp(0.0, 1.0), b.2.clamp(0.0, 1.0));
+        let alpha = (aa + (ba - aa) * f).clamp(0.0, 1.0);
+        let straight = |x: u8, y: u8| {
+            let premul = f32::from(x) * aa + (f32::from(y) * ba - f32::from(x) * aa) * f;
+            let mixed = if alpha > 1e-6 { premul / alpha } else { f32::from(x) + (f32::from(y) - f32::from(x)) * f };
+            mixed.round().clamp(0.0, 255.0) as u8
+        };
+        (Rgb(straight(a.1.0, b.1.0), straight(a.1.1, b.1.1), straight(a.1.2, b.1.2)), alpha)
     }
 }
 
@@ -78,12 +87,9 @@ pub fn paint_for(fill: &wordcraft_doc::fill::Fill, frame: Rect) -> Option<Paint>
     let stops = g.stops.iter().map(|s| (s.pos / 100.0, s.color, 1.0 - s.transparency / 100.0)).collect();
     let (cx, cy) = (frame.x + frame.w / 2.0, frame.y + frame.h / 2.0);
     Some(match g.kind {
-        GradientKind::Linear { angle, scaled } => {
-            let (s, c) = angle.to_radians().sin_cos();
-            // Scaled: the isolines of the square's gradient stretched with the frame.
-            let (dx, dy) = if scaled && frame.w > 0.0 && frame.h > 0.0 { (c / frame.w, s / frame.h) } else { (c, s) };
-            let len = dx.hypot(dy);
-            let (dx, dy) = if len > 0.0 && len.is_finite() { (dx / len, dy / len) } else { (1.0, 0.0) };
+        GradientKind::Linear { .. } => {
+            // The angle as given, or that of the frame squashed to a square when `scaled`.
+            let (dx, dy) = g.kind.linear_direction(frame.w, frame.h).unwrap_or((1.0, 0.0));
             let half = (frame.w * dx.abs() + frame.h * dy.abs()) / 2.0;
             Paint::Linear { p0: (cx - dx * half, cy - dy * half), p1: (cx + dx * half, cy + dy * half), stops }
         }

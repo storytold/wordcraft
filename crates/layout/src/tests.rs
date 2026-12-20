@@ -19069,8 +19069,10 @@ fn shape_fills_paint_their_frame() {
     let down = paint_for(&grad(GradientKind::Linear { angle: 90.0, scaled: false }), frame).unwrap();
     assert_eq!(down.at(60.0, 0.0), (Rgb::BLACK, 1.0));
     assert_eq!(down.at(60.0, 999.0), (Rgb::WHITE, 0.6));
+    // Premultiplied, as the raster interpolates: halfway from opaque black to 60%-opaque white the
+    // premultiplied colour is 76.5 at alpha 0.8, so the straight colour is 96 (not 128).
     let (c, a) = down.at(60.0, 45.0);
-    assert!((c.0 as i32 - 128).abs() <= 1 && (a - 0.8).abs() < 1e-3, "{c:?} {a}");
+    assert!((c.0 as i32 - 96).abs() <= 1 && (a - 0.8).abs() < 1e-3, "{c:?} {a}");
 }
 
 #[test]

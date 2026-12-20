@@ -54,6 +54,25 @@ pub enum GradientKind {
     Path { shape: PathShape, focus: [f32; 4] },
 }
 
+impl GradientKind {
+    /// The unit vector the gradient runs along across a `w`×`h` box: `scaled` takes the angle of
+    /// the box squashed to a square, so the square's isolines stretch with the box, as a shape
+    /// fill's gradient does (#1500); unscaled runs at the angle itself. `None` for a path
+    /// gradient, which has no line, or an angle that is not a number.
+    pub fn linear_direction(&self, w: f32, h: f32) -> Option<(f32, f32)> {
+        let GradientKind::Linear { angle, scaled } = *self else {
+            return None;
+        };
+        if !angle.is_finite() {
+            return None;
+        }
+        let (s, c) = angle.to_radians().sin_cos();
+        let (dx, dy) = if scaled && w > 0.0 && h > 0.0 { (c / w, s / h) } else { (c, s) };
+        let len = dx.hypot(dy);
+        (len > 0.0 && len.is_finite()).then(|| (dx / len, dy / len))
+    }
+}
+
 /// A path gradient's outline (`a:path/@path`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -201,6 +220,24 @@ mod tests {
             assert!(json.contains("\"type\""), "{json}");
             assert_eq!(serde_json::from_str::<Fill>(&json).ok(), Some(f), "{json}");
         }
+    }
+
+    /// A `scaled` linear gradient takes the angle of the box squashed to a square, unscaled runs at
+    /// its own angle: the page's background, a shape's fill and the PDF all take it the same way.
+    #[test]
+    fn linear_direction_scales_only_when_flagged() {
+        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1) < 1e-6;
+        let (w, h) = (200.0f32, 100.0);
+        let half45 = (2.0f32).sqrt() / 2.0;
+        let d = GradientKind::Linear { angle: 45.0, scaled: false };
+        assert!(near(d.linear_direction(w, h).unwrap_or_default(), (half45, half45)), "unscaled keeps 45°");
+        let s = GradientKind::Linear { angle: 45.0, scaled: true };
+        let (dx, dy) = s.linear_direction(w, h).unwrap_or_default();
+        assert!(dx > 0.0 && dy > 0.0 && dx < dy, "a wide box tilts a scaled 45° towards its short side: {dx} {dy}");
+        assert!((dx / dy - h / w).abs() < 1e-4, "the angle of the box squashed to a square: {dx} {dy}");
+        assert!(near(s.linear_direction(0.0, h).unwrap_or_default(), (half45, half45)), "a box with no width is not squashed");
+        assert_eq!(GradientKind::Path { shape: PathShape::Rect, focus: [0.0; 4] }.linear_direction(w, h), None, "a path has no line");
+        assert_eq!(GradientKind::Linear { angle: f32::NAN, scaled: true }.linear_direction(w, h), None, "no angle to run at");
     }
 
     #[test]

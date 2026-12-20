@@ -19,6 +19,7 @@ mod find_refresh;
 mod fit_one_page;
 mod font_sizes;
 mod fonts;
+mod format_background;
 mod format_painter;
 mod home_borders_cells;
 mod ime_noop;

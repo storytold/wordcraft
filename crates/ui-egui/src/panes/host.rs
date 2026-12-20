@@ -28,6 +28,13 @@ pub fn show(app: &mut WordApp, ui: &mut Ui, mut centre: impl FnMut(&mut Ui, &mut
         (env.direction.is_rtl(), env.tokens.size)
     };
     let open = open(app);
+    // A closed Format Background pane throws its unsaved draft away: reopening reads the document's
+    // fill again, so a stale draft can't overwrite a change made elsewhere. The close is counted
+    // by the command that closed the pane, so a close and a reopen queued before this draw — which
+    // leaves the pane open here — still forget the draft.
+    if !open.contains(&Pane::FormatBackground) || app.background.closes != app.session.view.format_background_closes {
+        crate::format_background::forget(app);
+    }
     let requests = {
         let cell = RefCell::new(&mut *app);
         let mut content = Content { app: &cell, rtl, size };

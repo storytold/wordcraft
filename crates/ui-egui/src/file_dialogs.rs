@@ -120,6 +120,8 @@ pub(crate) enum AfterPick {
     OpenDocument { document: u64 },
     /// Insert the picked picture, or replace the pending Change Picture target.
     Picture,
+    /// The Format Background pane's picture fill (a draft until Apply).
+    BackgroundPicture,
     /// Insert the contents of the picked file at the caret.
     #[cfg(not(target_arch = "wasm32"))]
     Object { document: u64 },
@@ -168,10 +170,36 @@ enum FilePick {
 pub(crate) struct PendingDialog {
     pick: FilePick,
     after: AfterPick,
+    /// The Format Background pick this dialog answers, when it is that pick's. The draft is per
+    /// window and reloads for the document it shows, so a picture picked for one document must
+    /// not become another's draft after a switch (the answer is dropped when they differ), and it
+    /// keeps the origin's own picture settings even when the draft has reloaded another's.
+    background: Option<BackgroundPick>,
     /// The folders in force when it opened: an agent's, when its input or request asked
     /// ([`crate::agents`]). Its answer arrives on a later frame and is handled inside them, so a
     /// path an agent typed into the fallback chooser can't reach outside them.
     roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
+}
+
+/// A Format Background picture pick's origin: the document whose pane opened the picker, and the
+/// `(tile, transparency)` its picture draft had at that moment. Captured when the request starts,
+/// because the draft can reload another document's fill while the picker is open.
+#[derive(Clone, Debug)]
+pub(crate) struct BackgroundPick {
+    document: u64,
+    /// The document's fill as it was when the picker opened: an answer whose fill has changed
+    /// under it (a reload, another fill applied) is dropped rather than written into that fill.
+    fill: u64,
+    /// The pane visit the picker was opened on: an answer started before the pane was closed and
+    /// reopened must not land in the new visit's draft, even on the same document.
+    visit: u32,
+    /// The pane's close count when the picker opened: a close ends the pick, whether or not the
+    /// pane has been reopened by the time the answer is polled.
+    closes: u32,
+    /// The draft's picture placement (`v:fill/@type`) from when the picker opened, so an answer
+    /// does not move a centered picture when only its transparency was being edited.
+    fill_type: String,
+    transparency: f32,
 }
 
 /// How asking for a file went.
@@ -255,7 +283,10 @@ impl WordApp {
         } else {
             FilePick::Submitted(self.host.files().pick(request))
         };
-        self.file_dialog = Some(PendingDialog { pick, after, roots: wordcraft_engine::file_access::current() });
+        // The pick's origin is fixed now: the pane's draft may reload another document's fill
+        // before the answer arrives.
+        let background = matches!(after, AfterPick::BackgroundPicture).then(|| self.background_pick());
+        self.file_dialog = Some(PendingDialog { pick, after, background, roots: wordcraft_engine::file_access::current() });
         // A service that answered at once is handled right away.
         self.poll_file_dialog().map_or(Asked::Pending, Asked::Done)
     }
@@ -266,23 +297,43 @@ impl WordApp {
         let FilePick::Submitted(id) = self.file_dialog.as_ref()?.pick else { return None };
         let picked = self.host.files().take_answer(id)?;
         let d = self.file_dialog.take()?;
+        let background = d.background.clone();
         if matches!(d.after, AfterPick::Recipients) {
             self.recipient_list_pending = false;
         }
         let roots = d.roots.clone();
-        wordcraft_engine::file_access::confine(roots.as_ref(), || self.finish_dialog(d, picked))
+        wordcraft_engine::file_access::confine(roots.as_ref(), || {
+            // The window may show another document than the one the Format Background picker was
+            // opened for. Its draft now belongs to that document, so the stale answer is dropped
+            // rather than written into it.
+            let stale = background.as_ref().is_some_and(|pick| {
+                pick.document != self.session.document_id()
+                    || pick.fill != crate::format_background::fill_fingerprint(&self.session.doc)
+                    || pick.visit != self.background.visit
+                    // Close forgets the draft but keeps the visit counter, and a queued reopen
+                    // restores the pane before this answer is polled. The close itself is counted
+                    // by the command that closed the pane, so a pick started before it is stale
+                    // however the pane's draws fell.
+                    || pick.closes != self.session.view.format_background_closes
+                    || !self.session.view.format_background_pane
+            });
+            if stale {
+                return Some(self.finish_pick(d.after, None, background));
+            }
+            self.finish_dialog(d, picked, background)
+        })
     }
 
     /// Finishes what the dialog `d` was for with its answer `picked`.
-    fn finish_dialog(&mut self, d: PendingDialog, picked: Picked) -> Option<Result<Value, String>> {
+    fn finish_dialog(&mut self, d: PendingDialog, picked: Picked, background: Option<BackgroundPick>) -> Option<Result<Value, String>> {
         match picked {
-            Picked::Cancelled => Some(self.finish_pick(d.after, None)),
+            Picked::Cancelled => Some(self.finish_pick(d.after, None, background)),
             Picked::Unavailable(cause) => {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.status(craft::dialogs::ui::UnavailableWords::default().sentence(&cause));
                 #[cfg(target_arch = "wasm32")]
                 self.status(format!("No file dialog can open: {cause}"));
-                Some(self.finish_pick(d.after, None))
+                Some(self.finish_pick(d.after, None, background))
             }
             Picked::Failed(reason) => {
                 // A plain Save As has no prompt to carry the reason to and Backstage hides the
@@ -292,17 +343,17 @@ impl WordApp {
                 } else {
                     self.status(reason);
                 }
-                Some(self.finish_pick(d.after, None))
+                Some(self.finish_pick(d.after, None, background))
             }
             Picked::Paths(paths) => {
                 let paths = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-                Some(self.finish_picks(d.after, paths))
+                Some(self.finish_picks(d.after, paths, background))
             }
-            Picked::Saved { path, .. } => Some(self.finish_picks(d.after, vec![path.to_string_lossy().into_owned()])),
-            Picked::Contents(files) => Some(self.finish_contents(d.after, files)),
+            Picked::Saved { path, .. } => Some(self.finish_picks(d.after, vec![path.to_string_lossy().into_owned()], background)),
+            Picked::Contents(files) => Some(self.finish_contents(d.after, files, background)),
             // The page handed the save over as a download: the save finishes under that name, which
             // the engine answers with `downloaded`, and the document keeps the file it had.
-            Picked::Downloaded(name) => Some(self.finish_pick(d.after, Some(name))),
+            Picked::Downloaded(name) => Some(self.finish_pick(d.after, Some(name), background)),
         }
     }
 
@@ -313,7 +364,7 @@ impl WordApp {
         let d = self.file_dialog.take()?;
         self.forget_file_pick(d.pick);
         let export = if let AfterPick::Export { ext } = &d.after { Some(ext.clone()) } else { None };
-        let _ = self.finish_pick(d.after, None);
+        let _ = self.finish_pick(d.after, None, d.background);
         export
     }
 
@@ -359,24 +410,30 @@ impl WordApp {
 
     /// Do what the dialog was for with the picked paths (none: the user cancelled). Only Add Font
     /// takes more than one; the others use the first.
-    fn finish_picks(&mut self, after: AfterPick, picked: Vec<String>) -> Result<Value, String> {
+    fn finish_picks(&mut self, after: AfterPick, picked: Vec<String>, background: Option<BackgroundPick>) -> Result<Value, String> {
         match after {
             AfterPick::Font if !picked.is_empty() => self.add_fonts(picked.into_iter().map(|p| (p.clone(), json!({"path": p}))).collect()),
-            after => self.finish_pick(after, picked.into_iter().next()),
+            after => self.finish_pick(after, picked.into_iter().next(), background),
         }
     }
 
     /// Do what the dialog was for with files the host handed over as bytes (the browser's picker
     /// reads them: a name and the data, no path). Only Add Font takes more than one.
-    fn finish_contents(&mut self, after: AfterPick, mut files: Vec<(String, Vec<u8>)>) -> Result<Value, String> {
+    fn finish_contents(&mut self, after: AfterPick, mut files: Vec<(String, Vec<u8>)>, background: Option<BackgroundPick>) -> Result<Value, String> {
         use wordcraft_engine::cmd::insert::base64_encode;
         if files.is_empty() {
-            return self.finish_pick(after, None);
+            return self.finish_pick(after, None, background);
         }
         match after {
             AfterPick::Font => {
                 let fonts = files.into_iter().map(|(name, bytes)| (name.clone(), json!({"name": name, "data": base64_encode(&bytes)}))).collect();
                 self.add_fonts(fonts)
+            }
+            // The background picture's size limit must see the raw bytes: its own check runs
+            // before anything is retained, and an accepted one stays raw until Apply encodes it.
+            AfterPick::BackgroundPicture => {
+                let (_, bytes) = files.swap_remove(0);
+                self.background_picture_contents(bytes, background)
             }
             after => {
                 let (name, bytes) = files.swap_remove(0);
@@ -435,7 +492,9 @@ impl WordApp {
     }
 
     /// Do what the dialog was for with the picked path (`None`: the user cancelled).
-    pub(crate) fn finish_pick(&mut self, after: AfterPick, picked: Option<String>) -> Result<Value, String> {
+    /// `background` is the Format Background pick's origin, carried from when the request
+    /// started; `None` for every other dialog, and for a pick made without a picker.
+    pub(crate) fn finish_pick(&mut self, after: AfterPick, picked: Option<String>, background: Option<BackgroundPick>) -> Result<Value, String> {
         match after {
             AfterPick::OpenDocument { document } => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
@@ -449,6 +508,23 @@ impl WordApp {
                     return Ok(json!({"cancelled": true}));
                 };
                 self.insert_or_change_picture(json!({"path": path}))
+            }
+            AfterPick::BackgroundPicture => {
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                // Read the picked file now, while the picker's folders are still in force: the
+                // preview and Apply both use these bytes, so a path an agent chose can't be read
+                // outside its roots on a later frame, and a file swapped after the preview can't
+                // change what Apply embeds.
+                let bytes = match wordcraft_engine::io::read_file_capped(&path, crate::paste_picture::MAX_FILE_BYTES, "image") {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        self.status(e.clone());
+                        return Err(e);
+                    }
+                };
+                // The picture settings from when the picker opened, not the draft's now: the pane
+                // may have reloaded another document's fill while it was open.
+                self.background_picture_contents(bytes, background)
             }
             #[cfg(not(target_arch = "wasm32"))]
             AfterPick::Object { document } => {
@@ -856,6 +932,54 @@ impl WordApp {
         let _ = self.ask_file(req, AfterPick::Picture);
     }
 
+    /// Pick the page background's picture (the Format Background pane's draft takes the picked file).
+    pub(crate) fn pick_background_picture(&mut self) {
+        let req = with_open_filters(PickRequest::open("picture"), "picture");
+        let _ = self.ask_file(req, AfterPick::BackgroundPicture);
+    }
+
+    /// The Format Background pick the pane would start now: its document and the picture settings
+    /// its draft has. A picker's answer carries the one from when it opened instead, since the
+    /// draft can reload another document's fill in between.
+    fn background_pick(&self) -> BackgroundPick {
+        let (fill_type, transparency) = match &self.background.fill {
+            crate::format_background::DraftFill::Picture { fill_type, transparency, .. } => (fill_type.clone(), *transparency),
+            _ => ("frame".to_string(), 0.0),
+        };
+        BackgroundPick {
+            document: self.session.document_id(),
+            fill: crate::format_background::fill_fingerprint(&self.session.doc),
+            visit: self.background.visit,
+            closes: self.session.view.format_background_closes,
+            fill_type,
+            transparency,
+        }
+    }
+
+    /// The background draft's picture from the picked bytes (a path pick read under the picker's
+    /// roots, or the browser's bytes): the bytes are hashed once here, not on every repaint, kept
+    /// raw until Apply encodes them, and refused past the picture size limit. `background` is
+    /// the pick's origin from when the request started.
+    fn background_picture_contents(&mut self, bytes: Vec<u8>, background: Option<BackgroundPick>) -> Result<Value, String> {
+        if bytes.len() as u64 > crate::paste_picture::MAX_FILE_BYTES {
+            self.status(tl!("The picture is larger than 200 MB."));
+            return Err("the picture is larger than 200 MB".to_string());
+        }
+        let pick = background.unwrap_or_else(|| self.background_pick());
+        let doc_id = self.session.document_id();
+        let data_key = crate::format_background::picture_cache_key(Some(&bytes), &None, doc_id, |_| 0);
+        self.background.fill = crate::format_background::DraftFill::Picture {
+            media: None,
+            data: Some(bytes),
+            data_key,
+            fill_type: pick.fill_type.clone(),
+            transparency: pick.transparency,
+        };
+        // The pane reloads a draft whose document or fingerprint does not match the one it draws.
+        self.background.bind_to_document(doc_id, &self.session.doc);
+        Ok(json!({"pending": "formatBackground"}))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pick_object(&mut self) -> Result<Value, String> {
         let req = with_open_filters(PickRequest::open("object"), "document");
@@ -933,5 +1057,202 @@ mod picture_dispatch_tests {
             assert!(crate::paste_picture::names_picture_files(&format!("file:///tmp/scan.{ext}")));
         }
         assert!(!is_picture_name("notes.txt"));
+    }
+
+    /// An app over a file service that holds every pick until the test answers it.
+    fn held_app() -> (WordApp, Arc<ScriptedFiles>) {
+        let files = Arc::new(ScriptedFiles::held());
+        let host = Host::builder(AppInfo { id: "wordcraft-test", name: "WordCraft", version: "0" }).files(files.clone()).build();
+        let session = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
+        (WordApp::new(session, crate::Services::default()).with_host(Arc::new(host)), files)
+    }
+
+    /// The Format Background draft reloads for the document the window shows, so a picture the
+    /// picker was opened for in one document must not land in another's draft after a switch.
+    #[test]
+    fn a_background_picture_picked_for_another_document_is_dropped() {
+        let (mut app, files) = held_app();
+        let picked_for = app.session.document_id();
+        app.pick_background_picture();
+        // The answer is in the service's hands when the window moves to another document (the
+        // backstage switches documents without touching the window's open dialog).
+        let id = files.answer(Picked::Contents(vec![("picked.png".into(), b"not encoded".to_vec())])).expect("the picker is open");
+        app.session.add_document(wordcraft_doc::Document::new());
+        assert_ne!(app.session.document_id(), picked_for, "the window shows another document while the picker is open");
+        assert_eq!(app.file_dialog.as_ref().map(|d| d.id), Some(id), "the background picker is still the window's dialog");
+        let before = app.background.fill.clone();
+        let result = app.poll_file_dialog().expect("the answer is handled");
+        assert!(result.is_ok(), "the stale answer is finished cleanly: {result:?}");
+        assert_eq!(app.background.fill, before, "the stale pick did not become the shown document's draft");
+    }
+
+    /// The same pick on the document it was opened for still lands: the guard only drops a
+    /// result from a document the window no longer shows.
+    #[test]
+    fn a_background_picture_picked_for_the_shown_document_lands_in_the_draft() {
+        let (mut app, files) = held_app();
+        // The pick is made from an open Format Background pane; the closed-pane guard only drops
+        // answers whose pane was closed before they arrived.
+        app.session.view.format_background_pane = true;
+        app.pick_background_picture();
+        let png = crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap();
+        files.answer(Picked::Contents(vec![("picked.png".into(), png)]));
+        app.poll_file_dialog().unwrap().unwrap();
+        assert!(
+            matches!(app.background.fill, crate::format_background::DraftFill::Picture { ref data, .. } if data.is_some()),
+            "the picked picture is the draft"
+        );
+    }
+    /// A pick answered after Close must not populate a pane reopened before the answer is polled.
+    /// The close is counted where it happens, so a close and a reopen queued before one draw (an
+    /// automation can queue both) still end the pick: the visit counter and the open state alone
+    /// would both match again by the time the answer arrives.
+    #[test]
+    fn a_background_picture_picked_before_a_close_is_dropped_even_if_the_pane_reopens() {
+        let (mut app, files) = held_app();
+        app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
+        app.pick_background_picture();
+        let png = crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap();
+        files.answer(Picked::Contents(vec![("picked.png".into(), png)]));
+        // Close, then reopen, both before the answer is polled.
+        app.run("view.formatBackgroundPane", json!({"value": false})).unwrap();
+        app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
+        let before = app.background.fill.clone();
+        let visit = app.background.visit;
+        let result = app.poll_file_dialog().expect("the answer is handled");
+        assert!(result.is_ok(), "a pick from before the close is finished cleanly: {result:?}");
+        assert!(app.session.view.format_background_pane, "the pane is open again when the answer arrives");
+        assert_eq!(app.background.fill, before, "the pick started before the close did not become the reopened pane's draft");
+        assert_eq!(app.background.visit, visit, "reopening has not reinitialized the draft yet");
+    }
+
+    /// The same pick with the pane still closed when the answer arrives is dropped as well.
+    #[test]
+    fn a_background_picture_picked_for_a_closed_pane_is_dropped() {
+        let (mut app, files) = held_app();
+        app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
+        app.pick_background_picture();
+        let png = crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap();
+        files.answer(Picked::Contents(vec![("picked.png".into(), png)]));
+        app.run("view.formatBackgroundPane", json!({"value": false})).unwrap();
+        let before = app.background.fill.clone();
+        let result = app.poll_file_dialog().expect("the answer is handled");
+        assert!(result.is_ok(), "a closed-pane pick is finished cleanly: {result:?}");
+        assert_eq!(app.background.fill, before, "the answer was dropped while the pane was closed");
+    }
+
+    /// The pane's picture draft with these settings.
+    fn picture_fill(fill_type: &str, transparency: f32) -> crate::format_background::DraftFill {
+        crate::format_background::DraftFill::Picture {
+            media: Some("draft.png".into()),
+            data: None,
+            data_key: None,
+            fill_type: fill_type.into(),
+            transparency,
+        }
+    }
+
+    /// A pick keeps its own document's tile and transparency: the draft may have reloaded another
+    /// document's fill while the picker was open, and the window can be back on the origin before
+    /// the pane draws it again, so the answer carries the settings from when the request started.
+    /// Both completion paths — the picked path and the browser's bytes — keep them.
+    #[test]
+    fn a_background_picture_pick_keeps_the_origin_documents_tile_and_transparency() {
+        for bytes in [false, true] {
+            let (mut app, files) = held_app();
+            let origin = app.session.document_id();
+            app.background.fill = picture_fill("tile", 0.4);
+            app.session.view.format_background_pane = true;
+            app.background.bind_to_document(origin, &app.session.doc);
+            app.pick_background_picture();
+            // The window shows another document and the pane reloads its fill: the opposite
+            // settings, which a pick read at the answer would copy.
+            app.session.add_document(wordcraft_doc::Document::from_text("Other"));
+            let other = app.session.document_id();
+            app.background.fill = picture_fill("frame", 0.0);
+            app.background.bind_to_document(other, &app.session.doc);
+            // Back to the origin before the answer arrives, and before the pane draws again.
+            app.show_document(origin).expect("the origin is still open");
+            let picked_path = std::env::temp_dir().join(format!("wordcraft-bg-origin-{}.png", std::process::id()));
+            if bytes {
+                files.answer(Picked::Contents(vec![("picked.png".into(), b"not encoded".to_vec())]));
+            } else {
+                std::fs::write(&picked_path, crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap()).unwrap();
+                files.answer(Picked::Paths(vec![picked_path.to_string_lossy().into_owned()]));
+            }
+            app.poll_file_dialog().expect("the answer is handled").unwrap();
+            if !bytes {
+                let _ = std::fs::remove_file(&picked_path);
+            }
+            let crate::format_background::DraftFill::Picture { fill_type, transparency, .. } = app.background.fill else {
+                panic!("the pick is the draft: {:?}", app.background.fill)
+            };
+            assert_eq!(
+                (fill_type.as_str(), transparency),
+                ("tile", 0.4),
+                "the origin document's settings, not the other document's (bytes: {bytes})"
+            );
+            assert_eq!(app.background.doc, origin, "the draft is bound to the origin document (bytes: {bytes})");
+        }
+    }
+
+    /// A path an agent's picker answered with is read while the picker's folders are in force: a
+    /// file outside the read root is refused and never becomes the draft, a file inside it is read
+    /// into the draft's bytes (so no later frame reads the path unconfined).
+    #[test]
+    fn a_background_picture_path_outside_the_pickers_read_root_is_refused() {
+        use wordcraft_engine::file_access::{AutomationRoots, confine};
+        let dir = std::env::temp_dir().join(format!("wordcraft-bg-roots-{}", std::process::id()));
+        let (allowed, outside_dir) = (dir.join("allowed"), dir.join("outside"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let png = crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap();
+        let inside = allowed.join("inside.png");
+        let outside = outside_dir.join("outside.png");
+        std::fs::write(&inside, &png).unwrap();
+        std::fs::write(&outside, &png).unwrap();
+        let roots = AutomationRoots::new(Some(&allowed), None).unwrap();
+        let (mut app, files) = held_app();
+        app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
+        confine(roots.as_ref(), || app.pick_background_picture());
+        files.answer(Picked::Paths(vec![outside.to_string_lossy().into_owned()]));
+        let before = app.background.fill.clone();
+        let refused = app.poll_file_dialog().expect("the answer is handled");
+        assert!(refused.is_err(), "a path outside the picker's read root is refused: {refused:?}");
+        assert_eq!(app.background.fill, before, "the refused path did not become the draft");
+        confine(roots.as_ref(), || app.pick_background_picture());
+        files.answer(Picked::Paths(vec![inside.to_string_lossy().into_owned()]));
+        app.poll_file_dialog().expect("the answer is handled").expect("a path inside the root is accepted");
+        assert!(
+            matches!(app.background.fill, crate::format_background::DraftFill::Picture { ref data, .. } if data.is_some()),
+            "the accepted picture is kept as the bytes read: {:?}",
+            app.background.fill
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file a path pick previews is the file Apply embeds: the bytes are read once at the pick,
+    /// so a file changed afterwards does not silently replace the picture the person saw.
+    #[test]
+    fn a_background_picture_path_pick_binds_apply_to_the_bytes_it_read() {
+        let dir = std::env::temp_dir().join(format!("wordcraft-bg-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("paper.png");
+        let shown = crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap();
+        let later = crate::paste_picture::png_from_rgba(2, 2, vec![10; 2 * 2 * 4]).unwrap();
+        std::fs::write(&path, &shown).unwrap();
+        let (mut app, files) = held_app();
+        app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
+        app.pick_background_picture();
+        files.answer(Picked::Paths(vec![path.to_string_lossy().into_owned()]));
+        app.poll_file_dialog().expect("the answer is handled").unwrap();
+        std::fs::write(&path, &later).unwrap();
+        let params = app.background.params();
+        let expected = wordcraft_engine::cmd::insert::base64_encode(&shown);
+        assert_eq!(params.get("data").and_then(|d| d.as_str()), Some(expected.as_str()), "Apply uses the bytes the pick read");
+        assert!(params.get("path").is_none(), "no deferred path read: {params}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
