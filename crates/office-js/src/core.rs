@@ -107,11 +107,13 @@ struct Ref {
     nav: Option<Path>,
     /// The sync that was to answer the id failed: the object names nothing (#8297).
     failed: bool,
+    /// A pin (load of the id) is in flight: later actions must wait for it, not queue another.
+    inflight: bool,
 }
 
 impl Ref {
     fn unpinned(&self) -> bool {
-        self.action.is_none() && self.id.is_none() && self.nav.is_some()
+        !self.inflight && self.action.is_none() && self.id.is_none() && self.nav.is_some()
     }
 }
 
@@ -302,14 +304,14 @@ impl Ctx {
     /// `insertText`); the path naming the new object, before and after the sync.
     pub fn call_creating(&mut self, path: &[Json], method: &str, args: Vec<Json>, named: Named) -> Path {
         let i = self.push(json!({"op": "call", "path": path, "method": method, "args": args}));
-        self.refs.push(Ref { named, action: Some(i), id: None, nav: None, failed: false });
+        self.refs.push(Ref { named, action: Some(i), id: None, nav: None, failed: false, inflight: false });
         named.path(json!({"ref": self.refs.len() - 1}))
     }
 
     /// The path naming the object the steps `nav` reach (`getSelection()`, `getNext()`), pinned
     /// by the first action that uses it.
     pub fn navigate(&mut self, nav: Path, named: Named) -> Path {
-        self.refs.push(Ref { named, action: None, id: None, nav: Some(nav), failed: false });
+        self.refs.push(Ref { named, action: None, id: None, nav: Some(nav), failed: false, inflight: false });
         named.path(json!({"ref": self.refs.len() - 1}))
     }
 
@@ -338,6 +340,9 @@ impl Ctx {
         let mut refs = Vec::new();
         for (r, x) in self.refs.iter_mut().enumerate() {
             if let Some(i) = x.action.take() {
+                if x.nav.is_some() {
+                    x.inflight = true;
+                }
                 refs.push((r, i));
             }
         }
@@ -346,7 +351,8 @@ impl Ctx {
         // not waited for: it names nothing, which is what the caller sees.
         let (ready, held) = std::mem::take(&mut self.queue).into_iter().partition(|a| {
             !a.get("path").and_then(Json::as_array).is_some_and(|path| {
-                refs_in(path).any(|r| self.refs.get(r).is_some_and(|x| x.action.is_none() && x.id.is_none() && x.nav.is_none() && !x.failed))
+                refs_in(path)
+                    .any(|r| self.refs.get(r).is_some_and(|x| x.inflight || (x.action.is_none() && x.id.is_none() && x.nav.is_none() && !x.failed)))
             })
         });
         self.queue = held;
@@ -392,6 +398,7 @@ impl Ctx {
                 for (r, _) in &pending.refs {
                     if let Some(x) = self.refs.get_mut(*r) {
                         x.failed = true;
+                        x.inflight = false;
                     }
                 }
                 return Err(e);
@@ -401,6 +408,7 @@ impl Ctx {
             let Some(id) = results.get(i).and_then(|v| v.get("id")).and_then(id_string) else { continue };
             if let Some(x) = self.refs.get_mut(r) {
                 x.id = Some(id.clone());
+                x.inflight = false;
                 let at = x.named.path(json!({"ref": r}));
                 self.cache.entry(key(&at)).or_default().insert("id".into(), json!(id));
             }
@@ -721,6 +729,19 @@ mod tests {
         let (actions, _) = c.take();
         assert_eq!(actions[0]["props"], json!(["id"]));
         assert_eq!(actions[1]["path"][2], json!({"m": "getById", "a": [{"result": 0}]}));
+    }
+
+    #[test]
+    fn actions_wait_for_a_navigation_pin_in_flight() {
+        let mut c = Ctx::new();
+        let first = c.navigate(child(&body(), method("getFirst", vec![])), Named::Paragraph);
+        c.call(&first, "select", vec![]);
+        let (actions, pending) = c.take();
+        assert_eq!(actions.len(), 2);
+        c.call(&first, "select", vec![]);
+        let (second, _) = c.take();
+        assert!(second.iter().all(|a| a.get("op").and_then(Json::as_str) != Some("load")), "a second use does not queue another pin: {second:?}");
+        c.apply(pending, &json!({"results": [{"id": "p:0"}, {"id": "p:1"}]})).unwrap();
     }
 
     #[test]
