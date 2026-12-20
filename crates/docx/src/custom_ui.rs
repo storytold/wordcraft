@@ -27,12 +27,8 @@ pub fn is_ribbon_rel(kind: &str) -> bool {
 
 /// Whether the part is the Office 2010 flavour (preferred when a file holds both).
 pub fn is_v14(bytes: &[u8]) -> bool {
-    // The URI as the file's own bytes: the UTF-8 part, and the preference stays what it was.
-    if bytes.windows(b"2009/07/customui".len()).any(|w| w == b"2009/07/customui") {
-        return true;
-    }
-    // A part the reader has to decode (UTF-16 and the rest): ask the root's namespace, which the
-    // reader resolves whatever encoding the part is written in (#8297).
+    // The root's namespace, whatever encoding the part uses. A namespace-looking string in a
+    // label or comment is not the part's version (#8297).
     const NS: &[(&str, &str)] = &[("v14", NS_CUSTOM_UI14), ("v12", NS_CUSTOM_UI12)];
     Options::canonical(&Canonical::new(NS)).parse(bytes).is_ok_and(|root| root.name == "v14:customUI")
 }
@@ -154,6 +150,9 @@ pub fn parse_buttons(bytes: &[u8]) -> Ribbon {
             groups: Vec::new(),
         };
         for group in els(tab).filter(|g| name(g) == "group").take(MAX_RIBBON_ITEMS) {
+            if !visible(group) {
+                continue;
+            }
             let mut g = RibbonGroup {
                 id: group.attr("id").or(group.attr("idQ")).unwrap_or("").to_string(),
                 label: group.attr("label").unwrap_or("").to_string(),
@@ -172,7 +171,7 @@ pub fn parse_buttons(bytes: &[u8]) -> Ribbon {
 }
 
 fn collect(e: &El, out: &mut Vec<RibbonButton>, depth: usize) {
-    if depth > 8 {
+    if depth > 8 || !visible(e) {
         return;
     }
     for c in els(e) {

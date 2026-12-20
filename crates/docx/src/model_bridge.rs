@@ -437,7 +437,7 @@ pub fn to_shared_model(source: &wordcraft_doc::Document) -> Result<craft_wordmod
     document.missing_pictures = missing_pictures_to_shared(&source.missing_pictures)?;
 
     // The ribbon and the chat, from the model into the parts `craft-docx` carries verbatim.
-    push_modelled_parts(source, &mut document);
+    push_modelled_parts(source, &mut document)?;
 
     // Handle fit_state preservation through custom XML passthrough
     if let Some(fit) = &source.fit_state {
@@ -571,12 +571,12 @@ fn put_manifest_text(doc: &mut wordcraft_doc::Document, key: &str, text: String)
 /// The parts written from the model rather than kept: the document's ribbon and its chat, handed
 /// to `craft-docx` as it carries a kept part (bytes, content type, package relationship), so its
 /// writer writes them with the package.
-fn push_modelled_parts(source: &wordcraft_doc::Document, document: &mut craft_wordmodel::Document) {
+fn push_modelled_parts(source: &wordcraft_doc::Document, document: &mut craft_wordmodel::Document) -> Result<(), DocxError> {
     // The document's ribbon, unless the file kept a richer one of its own (both would clash).
     if let Some(r) = source.ribbon.as_ref().filter(|r| !r.is_empty() && !crate::custom_ui::has_kept_ribbon(source)) {
         let part = crate::custom_ui::PART_CUSTOM_UI14;
         if part_taken(document, part) {
-            log::warn!("docx: {part} is taken by a kept part; the document's ribbon is left out");
+            return Err(DocxError::Xml(format!("{part} is taken by a kept part; the document's ribbon can't be saved")));
         } else {
             keep_modelled_part(document, part, crate::custom_ui::write(r).into_bytes(), "application/xml", crate::custom_ui::REL_CUSTOM_UI14);
         }
@@ -585,11 +585,12 @@ fn push_modelled_parts(source: &wordcraft_doc::Document, document: &mut craft_wo
     if !source.chat.is_empty() {
         let part = wordcraft_doc::chat::PART_NAME;
         if part_taken(document, part) {
-            log::warn!("docx: {part} is taken by a kept part; the chat is left out");
+            return Err(DocxError::Xml(format!("{part} is taken by a kept part; the chat can't be saved")));
         } else {
             keep_modelled_part(document, part, source.chat.to_part_bytes(), wordcraft_doc::chat::CONTENT_TYPE, wordcraft_doc::chat::RELATIONSHIP);
         }
     }
+    Ok(())
 }
 
 /// Whether some kept part already goes by `part` (part names are case-insensitive).
