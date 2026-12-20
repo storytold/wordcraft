@@ -275,6 +275,55 @@ fn reset_shortcuts_remove_direct_formatting_but_keep_styles() {
     assert_eq!(text(&s), "Hello world—");
 }
 
+/// #3581: unsetting a named override inherits the style again, without clearing other
+/// direct paragraph properties or changing a paragraph beyond the selected range.
+#[test]
+fn clear_direct_paragraph_properties_restores_only_the_requested_inheritance() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First\nSecond\nThird"));
+    run(&mut s, "styles.modify", json!({"style": "Normal", "para": {"spaceBefore": 6, "pageBreakBefore": true}}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "para.set", json!({"props": {"spaceBefore": 48, "pageBreakBefore": false, "keepNext": true}}));
+    select(&mut s, (0, 0), (2, 0));
+    let before = s.doc.clone();
+    let selection = s.sel.clone();
+    let depth = s.undo_depth();
+    for bad in [
+        json!({}),
+        json!({"properties": []}),
+        json!({"properties": ["spaceBefore", "unknown"]}),
+        json!({"properties": ["spaceBefore", "fmtChange"]}),
+        json!({"properties": [false]}),
+    ] {
+        assert!(s.run("para.clearDirect", &bad).is_err(), "{bad}");
+        assert_eq!(s.doc, before);
+        assert_eq!(s.sel, selection);
+        assert_eq!(s.undo_depth(), depth);
+    }
+
+    run(&mut s, "para.clearDirect", json!({"properties": ["spaceBefore", "pageBreakBefore"]}));
+    for i in 0..2 {
+        let direct = &s.doc.para_at(&Pos::body(i, 0)).unwrap().props;
+        assert_eq!((direct.space_before, direct.page_break_before, direct.keep_next), (None, None, Some(true)));
+        let resolved = s.doc.styles.resolve_para(direct);
+        assert_eq!(resolved.space_before, 6.0);
+        assert!(resolved.page_break_before);
+    }
+    assert_eq!(s.doc.para_at(&Pos::body(2, 0)), before.para_at(&Pos::body(2, 0)));
+    assert_eq!(s.sel, selection);
+    assert_eq!(s.undo_depth(), depth + 1);
+    let after = s.doc.clone();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc, after);
+
+    let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    for i in 0..2 {
+        let direct = &reopened.para_at(&Pos::body(i, 0)).unwrap().props;
+        assert_eq!((direct.space_before, direct.page_break_before, direct.keep_next), (None, None, Some(true)));
+    }
+}
+
 #[test]
 fn custom_dictionary_words_persist_through_their_file() {
     let _guard = crate::custom_dict::DICT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
