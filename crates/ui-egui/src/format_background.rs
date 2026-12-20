@@ -854,8 +854,12 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
     // every repaint. The media fallback carries the document and the media's byte length,
     // so a key reused by another document can't serve the wrong cached texture.
     let doc_id = app.session.document_id();
-    let key =
-        data_key.clone().or_else(|| media.as_ref().map(|m| format!("media:{doc_id}:{m}:{}", app.session.doc.media.get(m).map_or(0, |b| b.len()))));
+    // The media key alone does not identify its bytes: undo and a later command can bind new
+    // bytes of the same length under one key. The session revision changes with every such
+    // command, so a rebound picture cannot hit the old texture.
+    let key = data_key.clone().or_else(|| {
+        media.as_ref().map(|m| format!("media:{doc_id}:{m}:{}:{}", app.session.doc.media.get(m).map_or(0, |b| b.len()), app.session.rev()))
+    });
     let Some(key) = key else {
         dashed_frame(p, rect, rgba_color(Env::of(ui).tokens.color.line.frame));
         return;
