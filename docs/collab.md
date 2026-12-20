@@ -198,10 +198,11 @@ they stay with their text.
 - **Viewers** (`role: view`) can't edit; anything that changes their document goes back to the
   room's state.
 - **Limits.** An update is at most 16 MiB before base64 (a larger remote one is refused), awareness
-  64 KiB, one room per document. A room's whole state is bounded to 16 MiB: a share that would
-  start larger is refused with an error, and a local edit that would push the room past the limit
-  ends the session with a visible room-state-limit error instead of sending an update no joiner's
-  `sync2` could apply.
+  64 KiB, one room per document. A room's whole state is bounded to 16 MiB, counting document,
+  chat and undo/redo updates: a share that would start larger is refused with an error, and a local
+  edit that would push the room past the limit leaves the session open but read-only, with a
+  visible room-state-limit error. Leave the session to continue editing the document outside the
+  room.
 
 ## In Nextcloud Office (craft-live)
 

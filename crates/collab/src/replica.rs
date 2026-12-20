@@ -558,12 +558,19 @@ impl Replica {
         self.index_body();
         let update = self.take_outbox()?;
         if let Some(u) = &update {
-            self.state_bytes = self.state_bytes.saturating_add(u.len());
-            if self.state_bytes > crate::MAX_UPDATE {
-                return Err(CollabError::TooLarge(self.state_bytes));
-            }
+            self.account(u.len())?;
         }
         Ok(update)
+    }
+
+    /// Counts an update that adds to the room and refuses one that would take it past the 16 MiB
+    /// a joiner's `sync2` can apply.
+    fn account(&mut self, bytes: usize) -> Result<(), CollabError> {
+        self.state_bytes = self.state_bytes.saturating_add(bytes);
+        if self.state_bytes > crate::MAX_UPDATE {
+            return Err(CollabError::TooLarge(self.state_bytes));
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------ remote changes
@@ -579,10 +586,6 @@ impl Replica {
             .map_err(|_| CollabError::Corrupt("not an update".into()))?
             .map_err(|e| CollabError::Corrupt(e.to_string()))?;
         foreign_meta(update)?;
-        self.state_bytes = self.state_bytes.saturating_add(update.len());
-        if self.state_bytes > crate::MAX_UPDATE {
-            return Err(CollabError::TooLarge(self.state_bytes));
-        }
         if self.gap(&u) {
             if self.held.len() >= MAX_HELD {
                 self.held.remove(0);
@@ -590,13 +593,13 @@ impl Replica {
             self.held.push(update.to_vec());
             return Ok(());
         }
-        self.integrate(u)?;
+        self.integrate(u, update.len())?;
         loop {
             let ready = self.held.iter().position(|h| Update::decode_v1(h).is_ok_and(|u| !self.gap(&u)));
             let Some(i) = ready else { break };
             let h = self.held.remove(i);
             if let Ok(u) = Update::decode_v1(&h)
-                && let Err(e) = self.integrate(u)
+                && let Err(e) = self.integrate(u, h.len())
             {
                 log::warn!("collab: a held update failed: {e}");
             }
@@ -610,14 +613,22 @@ impl Replica {
         u.state_vector_lower().iter().any(|(c, clock)| *clock > have.get(c))
     }
 
-    fn integrate(&mut self, u: Update) -> Result<(), CollabError> {
+    fn integrate(&mut self, u: Update, bytes: usize) -> Result<(), CollabError> {
         let doc = self.doc.clone();
+        let before = doc.transact().state_vector().encode_v1();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut txn = doc.transact_mut_with(REMOTE);
             txn.apply_update(u).map_err(|e| CollabError::Corrupt(e.to_string()))
         }));
         match r {
-            Ok(r) => r,
+            Ok(Ok(())) => {
+                // A duplicate delivery leaves the state vector unchanged: do not count it twice.
+                if doc.transact().state_vector().encode_v1() != before {
+                    self.account(bytes)?;
+                }
+                Ok(())
+            }
+            Ok(Err(e)) => Err(e),
             Err(_) => Err(CollabError::Corrupt("the update couldn't be applied".into())),
         }
     }
@@ -736,7 +747,11 @@ impl Replica {
         if r.is_err() {
             return Err(CollabError::Other("undo failed".into()));
         }
-        self.take_outbox()
+        let update = self.take_outbox()?;
+        if let Some(u) = &update {
+            self.account(u.len())?;
+        }
+        Ok(update)
     }
 
     pub fn can_undo(&self) -> bool {
@@ -796,7 +811,11 @@ impl Replica {
         if let Some(b) = self.base.as_mut() {
             b.chat = Arc::new(chat.clone());
         }
-        Ok((self.take_outbox()?, removed, chat))
+        let update = self.take_outbox()?;
+        if let Some(u) = &update {
+            self.account(u.len())?;
+        }
+        Ok((update, removed, chat))
     }
 
     /// The whole document as one update (snapshots, recovery).
