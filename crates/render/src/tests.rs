@@ -1162,7 +1162,8 @@ fn tiled_page_picture_repeats_at_its_natural_size_when_zoomed_out() {
     let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(tile), image::ImageFormat::Png).unwrap();
     let mut d = Document::new();
     d.media.insert("bg.png".into(), Arc::new(png));
-    d.settings.page_picture = Some(wordcraft_doc::PagePicture { media: "bg.png".into(), fill_type: "tile".into(), title: String::new() });
+    d.settings.page_picture =
+        Some(wordcraft_doc::PagePicture { media: "bg.png".into(), fill_type: "tile".into(), title: String::new(), transparency: 0.0 });
     let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
     let img = render_page(&d, &l.pages[0], 0.5, &RenderOptions::default());
     let row = |x: u32| img.pixels[((100 * img.width + x) * 4) as usize];
