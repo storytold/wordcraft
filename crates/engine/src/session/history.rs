@@ -316,10 +316,17 @@ impl Session {
         }
         let Some(u) = self.history.pop().map(Arc::unwrap_or_clone) else { return false };
         let content_changed = !self.doc.same_content(&u.doc);
+        let mut doc = u.doc;
+        if u.selection_only {
+            // A selection-only step must not undo a save's metadata: keep the current stamps
+            // and view zoom while restoring only the text and selection.
+            doc.core = self.doc.core.clone();
+            doc.settings.zoom = self.doc.settings.zoom;
+        }
         let bounds = self.find.results_selection.clone();
         let cur = Undo {
             label: u.label.clone(),
-            doc: std::mem::replace(&mut self.doc, u.doc),
+            doc: std::mem::replace(&mut self.doc, doc),
             sel: std::mem::replace(&mut self.sel, u.sel),
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
@@ -357,10 +364,17 @@ impl Session {
         self.typing_open = false;
         let Some(u) = self.redo.pop().map(Arc::unwrap_or_clone) else { return false };
         let content_changed = !self.doc.same_content(&u.doc);
+        let mut doc = u.doc;
+        if u.selection_only {
+            // A selection-only step must not undo a save's metadata: keep the current stamps
+            // and view zoom while restoring only the text and selection.
+            doc.core = self.doc.core.clone();
+            doc.settings.zoom = self.doc.settings.zoom;
+        }
         let bounds = self.find.results_selection.clone();
         let cur = Undo {
             label: u.label.clone(),
-            doc: std::mem::replace(&mut self.doc, u.doc),
+            doc: std::mem::replace(&mut self.doc, doc),
             sel: std::mem::replace(&mut self.sel, u.sel),
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),

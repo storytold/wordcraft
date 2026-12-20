@@ -541,10 +541,13 @@ fn a_saved_selection_only_step_stays_clean_across_undo_and_redo() {
     assert_eq!(out["gesture"], json!("select"), "{out}");
     s.run("file.saveAs", &json!({"path": path})).unwrap();
     assert!(!s.dirty, "the selection gesture and its save are clean");
+    let stamps = (s.doc.core.modified.clone(), s.doc.core.revision, s.doc.settings.zoom);
     s.run("edit.undo", &json!({})).unwrap();
     assert!(!s.dirty, "undoing the selection-only step after a save stays clean");
+    assert_eq!((s.doc.core.modified.clone(), s.doc.core.revision, s.doc.settings.zoom), stamps, "Undo keeps the save stamps");
     s.run("edit.redo", &json!({})).unwrap();
     assert!(!s.dirty, "redoing the selection-only step after a save stays clean");
+    assert_eq!((s.doc.core.modified.clone(), s.doc.core.revision, s.doc.settings.zoom), stamps, "Redo keeps the save stamps");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
