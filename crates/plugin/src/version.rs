@@ -308,6 +308,11 @@ impl Range {
             }
             r.bounds.extend(desugar(op, &p).ok_or_else(bad)?);
         }
+        // A list of wildcards has no bounds, but is still unrestricted: a pre-release matches it
+        // exactly as it does a single `*`.
+        if r.bounds.is_empty() {
+            r.any = true;
+        }
         Ok(r)
     }
 
@@ -371,6 +376,12 @@ fn bump_minor(p: &Partial, minor: u64) -> Option<Version> {
     Some(Version::new(p.major, minor.checked_add(1)?, 0))
 }
 
+/// A generated upper bound below every pre-release of `v` (`2.0.0` -> `<2.0.0-0`), so a
+/// comparator that names a later pre-release cannot slip past an earlier caret/tilde bound.
+fn upper(v: Version) -> Version {
+    Version { pre: vec![Ident::Num(0)], ..v }
+}
+
 /// Cargo's meaning of one comparator, as primitive bounds.
 fn desugar(op: Option<&str>, p: &Partial) -> Option<Vec<Bound>> {
     let b = |op, v| Bound { op, v };
@@ -378,8 +389,8 @@ fn desugar(op: Option<&str>, p: &Partial) -> Option<Vec<Bound>> {
     Some(match (op, p.minor, p.patch) {
         // `=1.2.3`; `=1.2` and `=1` are `1.2.*` and `1.*`.
         (Some("="), Some(_), Some(_)) => vec![b(Op::Eq, low)],
-        (Some("="), Some(mi), None) => vec![b(Op::Ge, low), b(Op::Lt, bump_minor(p, mi)?)],
-        (Some("="), None, _) => vec![b(Op::Ge, low), b(Op::Lt, bump_major(p)?)],
+        (Some("="), Some(mi), None) => vec![b(Op::Ge, low), b(Op::Lt, upper(bump_minor(p, mi)?))],
+        (Some("="), None, _) => vec![b(Op::Ge, low), b(Op::Lt, upper(bump_major(p)?))],
         // `>1.2` is `>=1.3.0`; `>1` is `>=2.0.0`.
         (Some(">"), Some(_), Some(_)) => vec![b(Op::Gt, low)],
         (Some(">"), Some(mi), None) => vec![b(Op::Ge, bump_minor(p, mi)?)],
@@ -388,22 +399,22 @@ fn desugar(op: Option<&str>, p: &Partial) -> Option<Vec<Bound>> {
         (Some("<"), ..) => vec![b(Op::Lt, low)],
         // `<=1.2` is `<1.3.0`; `<=1` is `<2.0.0`.
         (Some("<="), Some(_), Some(_)) => vec![b(Op::Le, low)],
-        (Some("<="), Some(mi), None) => vec![b(Op::Lt, bump_minor(p, mi)?)],
-        (Some("<="), None, _) => vec![b(Op::Lt, bump_major(p)?)],
+        (Some("<="), Some(mi), None) => vec![b(Op::Lt, upper(bump_minor(p, mi)?))],
+        (Some("<="), None, _) => vec![b(Op::Lt, upper(bump_major(p)?))],
         // `~1.2.3` and `~1.2`: `<1.3.0`; `~1`: `<2.0.0`.
-        (Some("~"), Some(mi), _) => vec![b(Op::Ge, low), b(Op::Lt, bump_minor(p, mi)?)],
-        (Some("~"), None, _) => vec![b(Op::Ge, low), b(Op::Lt, bump_major(p)?)],
+        (Some("~"), Some(mi), _) => vec![b(Op::Ge, low), b(Op::Lt, upper(bump_minor(p, mi)?))],
+        (Some("~"), None, _) => vec![b(Op::Ge, low), b(Op::Lt, upper(bump_major(p)?))],
         // Wildcards without an operator: `1.*`, `1.2.*`.
-        (None, None, _) if p.wild => vec![b(Op::Ge, low), b(Op::Lt, bump_major(p)?)],
-        (None, Some(mi), None) if p.wild => vec![b(Op::Ge, low), b(Op::Lt, bump_minor(p, mi)?)],
+        (None, None, _) if p.wild => vec![b(Op::Ge, low), b(Op::Lt, upper(bump_major(p)?))],
+        (None, Some(mi), None) if p.wild => vec![b(Op::Ge, low), b(Op::Lt, upper(bump_minor(p, mi)?))],
         // Caret (and a bare version): the left-most non-zero part may not change.
         (Some("^") | None, minor, patch) => {
-            let upper = match (p.major, minor, patch) {
+            let upper_bound = match (p.major, minor, patch) {
                 (0, Some(0), Some(pa)) => Version::new(0, 0, pa.checked_add(1)?),
                 (0, Some(mi), _) => Version::new(0, mi.checked_add(1)?, 0),
                 (_, _, _) => bump_major(p)?,
             };
-            vec![b(Op::Ge, low), b(Op::Lt, upper)]
+            vec![b(Op::Ge, low), b(Op::Lt, upper(upper_bound))]
         }
         _ => return None,
     })
