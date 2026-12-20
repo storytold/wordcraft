@@ -384,7 +384,7 @@ pub(crate) struct DeferredOpen {
     dialog: Option<Value>,
     /// The password prompt this open is waiting on, so an encrypt prompt's cancellation in
     /// another window never clears it (#8297).
-    prompt: Option<craft::ui::dialog::DialogId>,
+    pub(crate) prompt: Option<craft::ui::dialog::DialogId>,
 }
 
 fn apply_open_result(app: &mut WordApp, d: DeferredOpen) {

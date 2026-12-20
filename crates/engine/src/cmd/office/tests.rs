@@ -264,15 +264,23 @@ fn the_selection_ranges_and_search() {
     assert_eq!(s.sel.focus.off, "The slow".len(), "select(End) is the selection afterwards: {r:?}");
     let found = r[4]["items"].as_array().unwrap();
     assert_eq!(found.len(), 1);
-    // Typing a paragraph break is insertText("\n").
     let hit = found[0]["id"].clone();
     ok(
         &mut s,
         &a,
         json!([{"op": "set", "path": [{"p": "document"}, {"m": "getRangeById", "a": [hit]}, {"p": "font"}], "prop": "highlightColor", "value": "Yellow"}]),
     );
-    ok(&mut s, &a, json!([{"op": "call", "path": [{"p": "document"}, {"m": "getSelection"}], "method": "insertText", "args": ["\n", "Replace"]}]));
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "The slow\n fox\nA quick reply");
+    // A paragraph break is not one insert: insertParagraph makes each paragraph, and the batch
+    // refuses the line-break text before changing anything (#8297).
+    let before = s.doc.plain_text(StoryRef::Body);
+    let e = sync(
+        &mut s,
+        &a,
+        json!([{"op": "call", "path": [{"p": "document"}, {"m": "getSelection"}], "method": "insertText", "args": ["\n", "Replace"]}]),
+    )
+    .unwrap_err();
+    assert_eq!(e["code"], "InvalidArgument");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), before);
     // The document's properties.
     ok(&mut s, &a, json!([{"op": "set", "path": [{"p": "document"}, {"p": "properties"}], "prop": "title", "value": "Foxes"}]));
     let r = ok(&mut s, &a, json!([{"op": "load", "path": [{"p": "document"}, {"p": "properties"}], "props": ["title", "author"]}]));

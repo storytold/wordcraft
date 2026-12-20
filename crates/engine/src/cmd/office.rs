@@ -1087,7 +1087,10 @@ fn search(s: &Session, text: &str, opts: &Value) -> R<Value> {
     }
     let match_case = opts.get("matchCase").and_then(Value::as_bool).unwrap_or(false);
     let whole = opts.get("matchWholeWord").and_then(Value::as_bool).unwrap_or(false);
-    let fold = |t: &str| if match_case { t.to_string() } else { t.to_lowercase() };
+    // Fold both sides one character at a time: unlike whole-string lowercasing this is
+    // independent of the surrounding text (final sigma), and its byte length may differ from the
+    // original character (#8297).
+    let fold = |t: &str| if match_case { t.to_string() } else { t.chars().flat_map(char::to_lowercase).collect() };
     let needle = fold(text);
     let mut items = Vec::new();
     for path in paths(s) {
@@ -1136,7 +1139,7 @@ fn call(s: &mut Session, addin: &str, obj: &Obj, method: &str, args: &[Value]) -
         (Obj::Document, "save") => {
             let r = run(s, "file.save", json!({}))?;
             if r.get("saved").and_then(Value::as_bool) == Some(false) {
-                return Err(OfficeError("GeneralException", "the document wasn't saved: it has no file yet (use Save As first)"));
+                return Err(OfficeError("GeneralException", "the document wasn't saved: it has no file yet (use Save As first)".to_string()));
             }
             Ok(Value::Null)
         }
