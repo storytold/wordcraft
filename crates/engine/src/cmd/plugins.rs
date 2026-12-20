@@ -479,6 +479,7 @@ fn run_step(s: &mut Session, v: &Value) -> CmdResult {
     // command is).
     let recording = s.recording.take();
     let last = s.last_command.clone();
+    let home = s.document_id();
     let mut failure = None;
     for (id, params) in &reply.commands {
         s.join_next_undo();
@@ -491,6 +492,11 @@ fn run_step(s: &mut Session, v: &Value) -> CmdResult {
     s.recording = recording;
     s.last_command = last;
     if let Some(why) = failure {
+        // A reply may open another document and then fail: return to the starting document
+        // before the caller's rollback, which belongs to that document (#8297).
+        if s.document_id() != home {
+            let _ = s.switch_document(home);
+        }
         return Err(CmdError::Failed(format!("{plugin} › {command} failed, nothing was changed: {why}")));
     }
     let mut out = json!({"ran": reply.commands.len()});
