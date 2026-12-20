@@ -1261,14 +1261,20 @@ fn merging_and_ungrouping_keep_links_on_their_original_members() {
     s.run("arrange.ungroup", &json!({})).unwrap();
     let objects = all_objects(&s);
     assert_eq!(objects.len(), 3);
+    let ungrouped = s.doc.clone();
+    s.run("arrange.group", &json!({})).unwrap();
+    let (_, InlineObject::Group { children: regrouped, .. }) = selected(&s).unwrap() else { panic!() };
+    assert_eq!(regrouped.len(), 3);
     for (shape, target) in
         [(ShapeKind::Rectangle, Some("https://example.org/rectangle")), (ShapeKind::Arrow, Some("#_top")), (ShapeKind::Ellipse, None)]
     {
         let is_shape = |obj: &InlineObject| matches!(obj, InlineObject::Shape { kind, .. } if *kind == shape);
-        let child = children.iter().find(|c| is_shape(&c.obj)).unwrap();
-        assert_eq!(child.link.as_deref(), target);
+        for members in [&children, &regrouped] {
+            let child = members.iter().find(|c| is_shape(&c.obj)).unwrap();
+            assert_eq!(child.link.as_deref(), target);
+        }
         let (pos, _) = objects.iter().find(|(_, obj)| is_shape(obj)).unwrap();
-        let run = s.doc.para_at(pos).unwrap().props_of_char(pos.off);
+        let run = ungrouped.para_at(pos).unwrap().props_of_char(pos.off);
         assert_eq!(run.link.as_deref(), target);
     }
 }

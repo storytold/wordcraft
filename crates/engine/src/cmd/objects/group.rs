@@ -78,7 +78,7 @@ pub(super) fn group(s: &mut Session, _: &Value) -> CmdResult {
     // The members as they show on the page: each one's unturned frame and turn (a group among
     // them gives its members, its turn taken into theirs).
     let mut shown = Vec::new();
-    for (obj, hit) in &found {
+    for (pos, (obj, hit)) in picks.iter().zip(&found) {
         let r = hit.rect;
         match obj {
             InlineObject::Group { .. } => {
@@ -86,7 +86,10 @@ pub(super) fn group(s: &mut Session, _: &Value) -> CmdResult {
                     shown.push((rect, spin, &c.obj, c.link.as_deref()));
                 }
             }
-            _ => shown.push(([r.x, r.y, r.w, r.h], hit.spin, obj, None)),
+            _ => {
+                let link = s.doc.para_at(pos).and_then(|p| p.props_of_char(pos.off).link.as_deref());
+                shown.push(([r.x, r.y, r.w, r.h], hit.spin, obj, link));
+            }
         }
     }
     // The group's box takes in what they cover, turned.
