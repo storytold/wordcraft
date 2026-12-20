@@ -19,6 +19,10 @@ impl WordApp {
         ui.dark_page = self.session.view.dark_mode;
         ui.numerals = self.session.view.numeral;
         ui.nav_pane = self.session.view.nav_pane;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            ui.full_screen = self.screen_mode() == ScreenMode::FullScreenWithMenuBar;
+        }
         ui.styles_pane_dock = self.session.view.styles_pane_dock;
         ui.check_spelling = self.session.view.proofing;
         ui.keyboard = Shortcuts(self.session.keymap().clone());
@@ -81,6 +85,10 @@ impl WordApp {
         self.session.view.dark_mode = self.ui.dark_page;
         self.session.view.numeral = self.ui.numerals;
         self.session.view.nav_pane = self.ui.nav_pane;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.session.view.full_screen = self.ui.full_screen;
+        }
         self.session.view.styles_pane_dock = self.ui.styles_pane_dock;
         self.session.view.proofing = self.ui.check_spelling;
         self.session.prefs.check_spelling = self.ui.check_spelling;

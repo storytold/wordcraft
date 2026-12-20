@@ -14,6 +14,8 @@
 
 > **Comments pane** · 2026-12-18 · Text in a read-only comment card can be copied. Margin balloons retain their existing selection behavior (#11351).
 
+> **Full Screen update** · 2026-12-19 · Gap 27 now includes remembering native View › Full Screen across launches (#10979).
+
 > **View windows update** · 2026-12-11 · Gap 27 now distinguishes monitor-edge wrapping from fitting above the taskbar (#8943).
 
 > **Table typing update** · 2026-12-19 · Newly inserted tables retain explicit font and size settings when typing in any cell (#11536).
@@ -274,6 +276,8 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 > 2026-12-12 · The floating formatting toolbar stays within reach when a size change would open a new sheet beside the selection (#10591).
 
 > 2026-12-17 · [Drop caps](layout-parity.md) now wrap across a paragraph break in the body (#7934).
+
+> 2026-12-19 · Gap 27: ordinary native Full Screen is saved and restored on launch (#10979).
 
 > 2026-12-12 · Font rescans invalidate fallback searches that started against an older catalog (#8934).
 > 2026-12-11 · Gap 4 narrowed. Chart and SmartArt labels now share the body text fallback for missing check boxes (#8506).
