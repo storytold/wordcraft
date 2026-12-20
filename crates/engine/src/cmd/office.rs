@@ -991,7 +991,7 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
     if text.len() > 16 << 20 {
         return Err(invalid("text is limited to 16 MiB"));
     }
-    if text.contains('\n') || text.contains('\r') {
+    if text.contains(['\n', '\r', '\u{2029}']) {
         // One insert cannot describe the paragraphs it would create: refuse it before anything
         // changes, and let the add-in insert each paragraph with `insertParagraph` (#8297).
         return Err(invalid("text with line breaks isn't supported in one insert; insert each paragraph with insertParagraph"));
@@ -1071,11 +1071,10 @@ fn insert_break(s: &mut Session, at: &Pos, kind: &str) -> R<Value> {
 /// Deletes `a..b`; a whole paragraph goes with its mark.
 fn delete(s: &mut Session, a: &Pos, b: &Pos) -> R<()> {
     if a != b {
-        if a.path != b.path {
-            // A cross-paragraph delete can merge paragraphs: earlier ids cannot be reconciled.
+        if a.story == StoryRef::Body && b.story == StoryRef::Body {
+            // A delete may leave markup (Track Changes) or merge paragraphs: reject earlier ids
+            // instead of shifting them to text that still exists or moved (#8297).
             note(Edit::Reset);
-        } else if b.off > a.off {
-            note(Edit::Text(a.path.clone(), a.off, -((b.off - a.off) as isize)));
         }
         on_range(s, a, b, "text.delete", json!({}))?;
     }
@@ -1196,16 +1195,17 @@ fn call(s: &mut Session, addin: &str, obj: &Obj, method: &str, args: &[Value]) -
                 None => String::new(),
             };
             let before = s.sel.clone();
-            let had_line_break = text.contains('\n') || text.contains('\r');
+            let body = before.anchor.story == StoryRef::Body && before.focus.story == StoryRef::Body;
+            let had_break = text.contains(['\n', '\r', '\u{2029}']);
             run(s, "edit.pasteText", json!({"text": text}))?;
-            let (a, b) = (before.anchor.clone().min(before.focus.clone()), before.anchor.max(before.focus));
-            if had_line_break || a.path != b.path {
-                note(Edit::Reset);
-            } else {
-                let removed = b.off.saturating_sub(a.off) as isize;
-                let delta = text.len() as isize - removed;
-                if delta != 0 {
-                    note(Edit::Text(a.path, a.off, delta));
+            if body {
+                let (a, b) = (before.anchor.clone().min(before.focus.clone()), before.anchor.max(before.focus));
+                if had_break || a != b || a.path != b.path {
+                    // A replacement (or a new paragraph) can make an earlier range name different
+                    // text; reject it rather than shifting only its endpoints (#8297).
+                    note(Edit::Reset);
+                } else if !text.is_empty() {
+                    note(Edit::Text(a.path, a.off, text.len() as isize));
                 }
             }
             Ok(Value::Null)
