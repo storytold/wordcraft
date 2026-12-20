@@ -324,13 +324,20 @@ impl Table {
         tail
     }
 
-    /// Insert a grid column at grid index `g` (cells spanning it widen instead).
-    pub fn insert_col(&mut self, g: usize) {
-        if self.grid.len() >= MAX_COLS {
-            return;
+    /// Insert a grid column at grid index `g` (cells spanning it widen instead). Return false
+    /// without changing any row or width if the table is already at its column limit.
+    pub fn insert_col(&mut self, g: usize) -> bool {
+        let cols = self.cols();
+        if cols >= MAX_COLS {
+            return false;
         }
-        let g = g.min(self.grid.len());
+        // A cell can start beyond the explicit grid. Supply the missing widths up to the
+        // insertion point, rather than moving the insertion into a gap before the cell.
+        let g = g.min(cols);
         let w = self.grid.get(g.min(self.grid.len().saturating_sub(1))).copied().unwrap_or(72.0);
+        if g > self.grid.len() {
+            self.grid.resize(g, w);
+        }
         self.grid.insert(g, w);
         'rows: for row in &mut self.rows {
             let mut x = row.first_grid();
@@ -354,22 +361,29 @@ impl Table {
                 x += span;
             }
             let after = row.grid_after();
-            if g > x && g <= x + after {
-                resize_span(&mut row.props.grid_after, &mut row.props.w_after, &self.grid, x, after + 1);
+            if g > x {
+                if g <= x + after {
+                    resize_span(&mut row.props.grid_after, &mut row.props.w_after, &self.grid, x, after + 1);
+                }
+                // A shorter row may end before the insertion point.
                 continue;
             }
             let mut c = Cell::empty();
             c.props.width = Some(w);
             row.cells.insert(at, c);
         }
+        true
     }
 
     /// Delete grid column `g` (spanning cells shrink).
     pub fn delete_col(&mut self, g: usize) {
-        if g >= self.grid.len() || self.grid.len() <= 1 {
+        let cols = self.cols();
+        if g >= cols || cols <= 1 {
             return;
         }
-        self.grid.remove(g);
+        if g < self.grid.len() {
+            self.grid.remove(g);
+        }
         'rows: for row in &mut self.rows {
             let mut x = row.first_grid();
             if g < x {
@@ -799,6 +813,24 @@ mod tests {
     }
 
     #[test]
+    fn column_limit_counts_skipped_columns_before_changing_any_row() {
+        let mut t = Table::new(2, 2, 200.0);
+        t.rows[1].cells.pop();
+        t.rows[1].props.grid_before = (MAX_COLS - 2) as u32;
+        assert!(t.insert_col(0));
+        assert_eq!(t.cols(), MAX_COLS);
+        let full = t.clone();
+        assert!(!t.insert_col(0));
+        assert_eq!(t, full);
+
+        t.rows[1].props.grid_before = 0;
+        t.rows[1].props.grid_after = MAX_COLS as u32;
+        let overfull = t.clone();
+        assert!(!t.insert_col(2));
+        assert_eq!(t, overfull);
+    }
+
+    #[test]
     fn a_merge_after_a_gap_widens_and_narrows_at_its_own_grid_columns() {
         let mut t = Table::new(2, 4, 400.0);
         t.rows[1].props.grid_before = 1;
@@ -871,8 +903,8 @@ mod tests {
         }
     }
 
-    /// #3637: a `.json` file can give a cell any span; inserting a column through it, merging it
-    /// or deleting a column under it doesn't overflow, and the span it gets is in 1..=MAX_COLS.
+    /// #3637: a `.json` file can give a cell any span. Insertion refuses an overfull row without
+    /// mutation, and merging or deleting a column under it leaves a span in 1..=MAX_COLS.
     #[test]
     fn a_huge_span_from_a_file_does_not_overflow() {
         let huge = || {
@@ -880,10 +912,11 @@ mod tests {
             t.rows[0].cells[0].props.span = u32::MAX;
             t
         };
-        // Column 1 is inside the spanning cell, so the cell widens.
         let mut t = huge();
-        t.insert_col(1);
-        assert_eq!(t.rows[0].cells[0].props.span, MAX_COLS as u32);
+        let before = t.clone();
+        assert!(!t.insert_col(1));
+        assert_eq!(t, before);
+        assert_eq!(t.rows[0].cells[0].span(), MAX_COLS);
         let mut t = huge();
         t.merge_right(0, 0, 1);
         assert_eq!(t.rows[0].cells.len(), 1);
