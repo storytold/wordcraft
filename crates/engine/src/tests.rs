@@ -13181,6 +13181,47 @@ fn table_cell_text(t: &wordcraft_doc::Table) -> String {
 }
 
 #[test]
+fn column_edits_follow_the_grid_across_rows_with_skipped_cells() {
+    let mut s = table_from("A\tB\tC\tD\n-\tX\tY\t-");
+    let wordcraft_doc::Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) else { panic!("no table") };
+    let row = &mut t.rows[1];
+    row.cells.remove(0);
+    row.cells.pop();
+    row.props.grid_before = 1;
+    row.props.w_before = t.grid.first().copied();
+    row.props.grid_after = 1;
+    row.props.w_after = t.grid.last().copied();
+    let original = t.clone();
+
+    // B and X share a grid column even though X is the first cell of its row.
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 1, 0], "off": 0}}));
+    run(&mut s, "table.deleteColumn", json!({}));
+    let texts = table_texts(&s);
+    assert_eq!(texts[0], ["A", "C", "D"]);
+    assert_eq!(texts[1], ["Y"]);
+    let reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+    assert_eq!(table_texts(&reopened), texts);
+    let sparse = &reopened.doc.body[0].as_table().unwrap().rows[1];
+    assert_eq!((sparse.first_grid(), sparse.grid_after()), (1, 1));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body[0].as_table(), Some(&original));
+
+    // At either edge, the caret lands in the new cell between the old text and the gap.
+    let edges = [("table.insertColumnLeft", 0, 0, ["", "X", "Y"]), ("table.insertColumnRight", 1, 2, ["X", "Y", ""])];
+    for (command, from, to, expected) in edges {
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 1, from, 0], "off": 0}}));
+        run(&mut s, command, json!({}));
+        assert_eq!(table_texts(&s)[1], expected);
+        assert_eq!(s.sel.focus.path.0, [0, 1, to, 0]);
+        let t = s.doc.body[0].as_table().unwrap();
+        assert_eq!(t.rows[1].props.w_before, t.grid.first().copied());
+        assert_eq!(t.rows[1].props.w_after, t.grid.last().copied());
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body[0].as_table(), Some(&original));
+    }
+}
+
+#[test]
 fn delete_columns_deletes_every_selected_column() {
     // Issue #431: only the selection's focus column went.
     let cell = |r: u32, c: u32, off: usize| json!({"story": "body", "path": [0, r, c, 0], "off": off});

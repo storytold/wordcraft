@@ -29,6 +29,12 @@ pub(in crate::cmd) fn col(s: &mut Session, right: bool) -> CmdResult {
     if before > 0.0 {
         let k = before / total;
         t.grid.iter_mut().for_each(|w| *w *= k);
+        // Gaps have preferred widths just like cells, but no cell for sync_cell_widths to visit.
+        for row in &mut t.rows {
+            for w in row.props.w_before.iter_mut().chain(&mut row.props.w_after) {
+                *w *= k;
+            }
+        }
     }
     // The inserted cells carry the pre-scale column width, and the layout prefers a cell width
     // over the grid: sync them, or the shrink never reaches the layout or the saved `w:tcW`.

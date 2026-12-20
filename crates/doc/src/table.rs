@@ -78,6 +78,16 @@ pub const MAX_COLS: usize = 63;
 /// paragraph and the richest content measured (#3618). The DOCX reader and writer keep 24.
 pub const MAX_TABLE_DEPTH: usize = 18;
 
+/// A merged cell or a gap at either end of a row changed span. Keep its preferred width, if
+/// present, in step with the edited grid. A gap that disappeared loses its width too.
+fn resize_span(span: &mut u32, width: &mut Option<f32>, grid: &[f32], start: usize, count: usize) {
+    let count = count.min(MAX_COLS);
+    *span = count as u32;
+    if width.is_some() {
+        *width = grid.get(start..start + count).filter(|cols| !cols.is_empty()).map(|cols| cols.iter().sum());
+    }
+}
+
 impl Table {
     /// Grid columns `lo..hi` that [`Table::slice`] copies for `rows`/`cols` (widened over merged cells),
     /// and whether any cell touches them (Cut clears the same cells it copies).
@@ -317,42 +327,35 @@ impl Table {
         let g = g.min(self.grid.len());
         let w = self.grid.get(g.min(self.grid.len().saturating_sub(1))).copied().unwrap_or(72.0);
         self.grid.insert(g, w);
-        for r in 0..self.rows.len() {
-            let mut x = 0;
-            let mut idx = None;
-            if let Some(row) = self.rows.get(r) {
-                for (i, c) in row.cells.iter().enumerate() {
-                    if g <= x {
-                        idx = Some((i, false));
-                        break;
-                    }
-                    if g < x + c.span() {
-                        idx = Some((i, true));
-                        break;
-                    }
-                    x += c.span();
-                }
+        'rows: for row in &mut self.rows {
+            let mut x = row.first_grid();
+            // Insert Left of the first cell and Right of the last cell create real cells.
+            // Farther out, extend the skipped columns instead.
+            if g < x {
+                resize_span(&mut row.props.grid_before, &mut row.props.w_before, &self.grid, 0, x + 1);
+                continue;
             }
-            if let Some(row) = self.rows.get_mut(r) {
-                match idx {
-                    Some((i, true)) => {
-                        if let Some(c) = row.cells.get_mut(i) {
-                            // From the clamped span: a `.json` file can carry any `u32` (#3637).
-                            c.props.span = (c.span() + 1).min(MAX_COLS) as u32;
-                        }
-                    }
-                    Some((i, false)) => {
-                        let mut c = Cell::empty();
-                        c.props.width = Some(w);
-                        row.cells.insert(i, c);
-                    }
-                    None => {
-                        let mut c = Cell::empty();
-                        c.props.width = Some(w);
-                        row.cells.push(c);
-                    }
+            let mut at = row.cells.len();
+            for (i, c) in row.cells.iter_mut().enumerate() {
+                if g == x {
+                    at = i;
+                    break;
                 }
+                let span = c.span();
+                if g < x + span {
+                    resize_span(&mut c.props.span, &mut c.props.width, &self.grid, x, span + 1);
+                    continue 'rows;
+                }
+                x += span;
             }
+            let after = row.grid_after();
+            if g > x && g <= x + after {
+                resize_span(&mut row.props.grid_after, &mut row.props.w_after, &self.grid, x, after + 1);
+                continue;
+            }
+            let mut c = Cell::empty();
+            c.props.width = Some(w);
+            row.cells.insert(at, c);
         }
     }
 
@@ -362,22 +365,27 @@ impl Table {
             return;
         }
         self.grid.remove(g);
-        for row in &mut self.rows {
-            let mut x = 0;
-            let mut rm = None;
-            for (i, c) in row.cells.iter_mut().enumerate() {
-                if g < x + c.span() {
-                    if c.span() > 1 {
-                        c.props.span = (c.span() - 1) as u32;
-                    } else {
-                        rm = Some(i);
-                    }
-                    break;
-                }
-                x += c.span();
+        'rows: for row in &mut self.rows {
+            let mut x = row.first_grid();
+            if g < x {
+                resize_span(&mut row.props.grid_before, &mut row.props.w_before, &self.grid, 0, x - 1);
+                continue;
             }
-            if let Some(i) = rm {
-                row.cells.remove(i);
+            for (i, c) in row.cells.iter_mut().enumerate() {
+                let span = c.span();
+                if g < x + span {
+                    if span > 1 {
+                        resize_span(&mut c.props.span, &mut c.props.width, &self.grid, x, span - 1);
+                    } else {
+                        row.cells.remove(i);
+                    }
+                    continue 'rows;
+                }
+                x += span;
+            }
+            let after = row.grid_after();
+            if g < x + after {
+                resize_span(&mut row.props.grid_after, &mut row.props.w_after, &self.grid, x, after - 1);
             }
         }
         self.rows.retain(|r| !r.cells.is_empty());
@@ -729,6 +737,48 @@ mod tests {
         assert_eq!(t.cell_at_grid(1, 0), None);
         assert_eq!(t.cell_at_grid(1, 2), Some(1));
         assert_eq!(t.cols(), 3);
+    }
+
+    #[test]
+    fn editing_skipped_columns_resizes_the_gaps_without_touching_cells() {
+        let mut t = Table::new(2, 4, 400.0);
+        t.grid = vec![30.0, 80.0, 90.0, 200.0];
+        let row = &mut t.rows[1];
+        row.cells = vec![Cell::with_text("X"), Cell::with_text("Y")];
+        row.props.grid_before = 1;
+        row.props.w_before = t.grid.first().copied();
+        row.props.grid_after = 1;
+        row.props.w_after = t.grid.last().copied();
+        let cells = row.cells.clone();
+        t.insert_col(0);
+        t.insert_col(t.grid.len());
+        let row = &t.rows[1];
+        assert_eq!(row.cells, cells);
+        assert_eq!((row.first_grid(), row.grid_after()), (2, 2));
+        assert_eq!(row.props.w_before, Some(t.grid[..2].iter().sum()));
+        assert_eq!(row.props.w_after, Some(t.grid[4..].iter().sum()));
+        for g in [5, 4, 1, 0] {
+            t.delete_col(g);
+        }
+        let row = &t.rows[1];
+        assert_eq!(row.cells, cells);
+        assert_eq!((row.first_grid(), row.grid_after()), (0, 0));
+        assert_eq!((row.props.w_before, row.props.w_after), (None, None));
+        assert_eq!(t.cols(), t.grid.len());
+    }
+
+    #[test]
+    fn a_merge_after_a_gap_widens_and_narrows_at_its_own_grid_columns() {
+        let mut t = Table::new(2, 4, 400.0);
+        t.rows[1].props.grid_before = 1;
+        t.rows[1].cells.remove(0);
+        t.merge_right(1, 0, 1);
+        t.insert_col(2);
+        assert_eq!(spans(&t)[1], [3, 1]);
+        assert_eq!(t.rows[1].cells[0].props.width, Some(t.grid[1..4].iter().sum()));
+        t.delete_col(3);
+        assert_eq!(spans(&t)[1], [2, 1]);
+        assert_eq!(t.rows[1].cells[0].props.width, Some(t.grid[1..3].iter().sum()));
     }
 
     #[test]
