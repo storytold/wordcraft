@@ -353,8 +353,13 @@ fn page_fill(s: &mut Session, v: &Value) -> CmdResult {
             let kind = match v.get("angle") {
                 None => previous.as_ref().map_or(GradientKind::Linear { angle: 90.0, scaled: false }, |g| g.kind),
                 Some(angle) => {
-                    let angle = angle.as_f64().filter(|a| a.is_finite()).ok_or_else(|| CmdError::Params("`angle` must be a finite number".into()))?;
-                    GradientKind::Linear { angle: (angle as f32).rem_euclid(360.0), scaled }
+                    let angle = angle
+                        .as_f64()
+                        .filter(|a| a.is_finite())
+                        .map(|a| a as f32)
+                        .filter(|a| a.is_finite())
+                        .ok_or_else(|| CmdError::Params("`angle` must be a finite number representable as f32".into()))?;
+                    GradientKind::Linear { angle: angle.rem_euclid(360.0), scaled }
                 }
             };
             let (tile, rot_with_shape, flip) = previous.as_ref().map_or((None, false, GradientFlip::None), |g| (g.tile, g.rot_with_shape, g.flip));
@@ -396,9 +401,20 @@ fn page_fill(s: &mut Session, v: &Value) -> CmdResult {
             // The placement as it stands: `type` keeps an existing one (a centered picture stays
             // centered when only the transparency changed); `tile` is the yes/no form, and `frame`
             // the default for a new picture.
-            let fill_type = p::str(v, "type")
-                .map(str::to_owned)
-                .unwrap_or_else(|| if p::bool(v, "tile").unwrap_or(false) { "tile".into() } else { "frame".into() });
+            let tile = match v.get("tile") {
+                None => false,
+                Some(x) => x.as_bool().ok_or_else(|| CmdError::Params("`tile` must be a boolean".into()))?,
+            };
+            let fill_type = match v.get("type") {
+                None => (if tile { "tile" } else { "frame" }).to_string(),
+                Some(x) => {
+                    let kind = x.as_str().ok_or_else(|| CmdError::Params("`type` must be frame, tile or center".into()))?;
+                    if !matches!(kind, "frame" | "tile" | "center") {
+                        return Err(CmdError::Params("`type` must be frame, tile or center".into()));
+                    }
+                    kind.to_string()
+                }
+            };
             s.doc.settings.page_picture = Some(wordcraft_doc::PagePicture { media, fill_type, title: String::new(), transparency });
             s.doc.settings.page_gradient = None;
             s.doc.settings.page_pattern = None;
@@ -753,6 +769,9 @@ mod tests {
             json!({"fill": "pattern", "preset": 7}),
             json!({"fill": "gradient", "start": "nope", "end": "FFFFFF"}),
             json!({"fill": "gradient", "start": "000000", "end": "FFFFFF", "angle": "sideways"}),
+            json!({"fill": "gradient", "start": "000000", "end": "FFFFFF", "angle": 1e40}),
+            json!({"fill": "picture", "media": "none.png", "type": "stretch"}),
+            json!({"fill": "picture", "media": "none.png", "tile": "yes"}),
         ] {
             assert!(s.run("design.pageFill", &bad).is_err(), "refused: {bad}");
         }

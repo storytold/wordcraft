@@ -1225,7 +1225,7 @@ fn in_pattern_tile(t: &wordcraft_doc::PatternTile, x: f32, y: f32) -> bool {
         let len2 = dx * dx + dy * dy;
         // Butt caps, as the PDF strokes: a point past either end is outside the stroke.
         let k = if len2 > 0.0 { ((x - x0) * dx + (y - y0) * dy) / len2 } else { 0.0 };
-        if !(k > 0.0 && k < 1.0) {
+        if !(k >= 0.0 && k <= 1.0) {
             continue;
         }
         let (px, py) = (x0 + dx * k, y0 + dy * k);

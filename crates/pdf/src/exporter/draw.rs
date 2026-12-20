@@ -422,10 +422,10 @@ impl Exporter<'_> {
         let (dx, dy) = g.kind.linear_direction(w, h).unwrap_or((0.0, 1.0));
         let len = w * dx.abs() + h * dy.abs();
         let (cx, cy) = (w / 2.0, h / 2.0);
-        let stops: Vec<krilla::paint::Stop> = g
-            .stops
-            .iter()
-            .filter(|s| s.pos.is_finite())
+        let mut ordered: Vec<&wordcraft_doc::wordart::GradStop> = g.stops.iter().filter(|s| s.pos.is_finite()).collect();
+        ordered.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+        let stops: Vec<krilla::paint::Stop> = ordered
+            .into_iter()
             .map(|s| krilla::paint::Stop {
                 offset: norm(s.pos / 100.0),
                 color: rgb::Color::new(s.color.0, s.color.1, s.color.2).into(),
