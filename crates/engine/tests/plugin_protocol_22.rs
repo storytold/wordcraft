@@ -55,6 +55,10 @@ fn main() {
         }
         return;
     }
+    // An `--ignored` run selects only ignored tests; none of these are.
+    if std::env::args().any(|a| a == "--ignored") {
+        return;
+    }
     // The fixture is made for the run itself; discovery above never needs it.
     load();
     for (name, t) in tests {

@@ -58,6 +58,10 @@ fn main() {
         }
         return;
     }
+    // An `--ignored` run selects only ignored tests; none of these are.
+    if std::env::args().any(|a| a == "--ignored") {
+        return;
+    }
     for (name, t) in tests {
         if want.as_deref().is_some_and(|w| w != name) || skips.iter().any(|s| s == name) {
             continue;
