@@ -1754,6 +1754,56 @@ fn typing_at_either_end_of_a_link_is_not_linked() {
     assert_eq!(links(&s), [("sixte".into(), false), (String::new(), false)]);
 }
 
+/// Plain text pasted inside a hyperlink follows that link in the current paragraph, but a
+/// pasted paragraph break, like Enter, ends the link for the newly inserted text (#4560).
+#[test]
+fn plain_text_paste_does_not_extend_hyperlink_across_paragraphs() {
+    for (command, params) in [
+        ("edit.pasteText", json!({"text": "X\nY\nZ"})),
+        ("edit.pasteSpecial", json!({"as": "text", "text": "X\nY\nZ"})),
+        ("edit.paste", json!({"text": "X\nY\nZ"})),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("site tail\nfollowing"));
+        run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 4)}));
+        run(&mut s, "format.bold", json!({"value": true}));
+        run(&mut s, "insert.link", json!({"url": "https://example.org/"}));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 2)}));
+        let before = s.doc.clone();
+        run(&mut s, command, params);
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "siX\nY\nZte tail\nfollowing", "{command}");
+        assert_eq!(links(&s), [("siX".into(), false), (String::new(), false), ("te".into(), false), (String::new(), false)], "{command}");
+        // Destination character formatting survives the break even though the hyperlink does not.
+        for block in [1, 2] {
+            let p = s.doc.para_at(&Pos::body(block, 0)).unwrap();
+            assert_eq!(p.props_of_char(0).bold, Some(true));
+            assert_ne!(p.props_of_char(0).style.as_deref(), Some("Hyperlink"));
+        }
+        assert_eq!(s.sel.focus, Pos::body(2, 1));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before);
+        assert_eq!(s.sel.focus, Pos::body(0, 2));
+    }
+}
+
+#[test]
+fn plain_text_paste_ends_a_pending_hyperlink_at_a_paragraph_break() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("site"));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "insert.link", json!({"url": "https://example.org/"}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 2)}));
+    // Highlight is a character format that waits at the caret, including the link it is in.
+    run(&mut s, "format.highlight", json!({"color": "yellow"}));
+    assert!(s.caret_props().link.is_some());
+    run(&mut s, "edit.pasteText", json!({"text": "X\nY"}));
+    run(&mut s, "text.insert", json!({"text": "Z", "raw": true}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "siX\nYZte");
+    assert_eq!(links(&s), [("siX".into(), false), ("te".into(), false)]);
+    let p = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    for off in [0, 1] {
+        assert_eq!(p.props_of_char(off).highlight, Some(wordcraft_doc::props::Highlight::Yellow));
+    }
+}
+
 #[test]
 fn a_link_on_a_selection_shows_the_text_to_display() {
     // Ctrl+K on selected text with a new Text to display: the selection is retyped with it and
