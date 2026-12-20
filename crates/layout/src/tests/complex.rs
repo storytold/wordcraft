@@ -24,6 +24,59 @@ fn para_layout(l: &DocLayout, i: u32) -> &ParaLayout {
     panic!("paragraph {i} not laid out");
 }
 
+/// A justified line shares its spare width between syllables, even with just one space (#7869).
+#[test]
+fn aksara_justification_keeps_stacks_whole() {
+    use wordcraft_doc::props::Align;
+    crate::test_fonts();
+    for syllable in ["\u{1B13}\u{1B44}\u{1B13}", "\u{A98F}\u{A9C0}\u{A98F}", "\u{11F12}\u{11F42}\u{11F12}"] {
+        for space in ["", " "] {
+            let pair = syllable.repeat(2);
+            let first = format!("{pair}{space}{pair}");
+            let mut p = wordcraft_doc::Paragraph::with_text(&format!("{first}\n{pair}"), Default::default());
+            // Split the first stack across two drawing runs.
+            p.format(0, syllable.len() / 3, &|c| c.bold = Some(true)).unwrap();
+            p.props.align = Some(Align::Justify);
+            let mut d = Document::new();
+            d.body = vec![wordcraft_doc::para_block(p)];
+            let layout = lay(&d);
+            let pl = para_layout(&layout, 0);
+            let line = &pl.lines[0];
+            assert!((pl.x_of(0, first.len()).unwrap() - line.right).abs() < 0.05, "{first}");
+            let mut gaps = Vec::new();
+            for (k, c) in pl.clusters.iter().enumerate().take(line.c1).skip(line.c0) {
+                let added = line.cl_right(k).unwrap() - line.cl_left(k).unwrap() - c.adv;
+                if added > 0.05 {
+                    assert!(wordcraft_doc::cluster::is_cluster_boundary(&first, c.end), "{first} split at {}", c.end);
+                    gaps.push(added);
+                }
+            }
+            assert!(gaps.len() >= 3, "{first}: {gaps:?}");
+            assert!(gaps.iter().all(|gap| (gap - gaps[0]).abs() < 0.05), "{gaps:?}");
+            assert!(pl.lines[1].xs.last().unwrap() < &line.right);
+        }
+    }
+}
+
+#[test]
+fn aksara_wrap_fills_the_line_past_a_lone_space() {
+    use wordcraft_doc::props::Align;
+    crate::test_fonts();
+    for syllable in ["\u{1B13}\u{1B36}", "\u{A98F}\u{A9B6}", "\u{11F12}\u{11F36}"] {
+        let prefix = format!("{syllable} ");
+        let text = format!("{prefix}{}", syllable.repeat(200));
+        let mut d = Document::from_text(&text);
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.align = Some(Align::Justify)).unwrap();
+        let layout = lay(&d);
+        let pl = para_layout(&layout, 0);
+        assert!(pl.lines.len() > 1);
+        assert!(pl.lines[0].stop > prefix.len(), "{syllable}");
+        for line in pl.lines.iter().skip(1) {
+            assert!((line.start - prefix.len()).is_multiple_of(syllable.len()));
+        }
+    }
+}
+
 /// "မြန်မာစာ": the syllables မြ | န် | မာ | စာ.
 const MYANMAR: &str = "\u{1019}\u{103C}\u{1014}\u{103A}\u{1019}\u{102C}\u{1005}\u{102C}";
 
@@ -250,10 +303,9 @@ fn latin_text_in_a_missing_latin_font_stays_in_its_substitute_beside_thai() {
         return;
     }
     // Word keeps Latin text in the Latin font's substitute; only the Thai (or Myanmar) letters
-    // fall back. A missing Latin family (and the default body font, Aptos, wherever it is
-    // missing) must not move "Hello" into a Thai face.
+    // fall back. A missing Latin family (and the default body font) must not move "Hello" into a Thai face.
     let myanmar = myanmar_face().is_some();
-    for font in [Some("No Such Latin Font 1549"), None] {
+    for font in [Some("No Such Latin Font 1549"), Some("Aptos"), None] {
         let requested = font.unwrap_or(wordcraft_doc::styles::BODY_FONT);
         let latin = wordcraft_fonts::word::resolve(requested, false, false).face;
         for text in ["Hello \u{0E2A}\u{0E27}\u{0E31}\u{0E2A}\u{0E14}\u{0E35}", "Hello \u{1019}\u{103C}\u{1014}\u{103A}\u{1019}\u{102C}"] {
