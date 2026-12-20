@@ -336,6 +336,8 @@ mod office {
         assert_eq!(m.apps, ["wordcraft"]);
         let o = m.office.as_ref().unwrap();
         assert_eq!(o.permissions, Permission::ReadWriteDocument);
+        let cdata = MANIFEST.replace("<Permissions>ReadWriteDocument</Permissions>", "<Permissions><![CDATA[ReadWriteDocument]]></Permissions>");
+        assert_eq!(parse_manifest(&cdata, "wordcraft").unwrap().office.unwrap().permissions, Permission::ReadWriteDocument);
         assert_eq!(o.requirements, [("WordApi".to_string(), "1.3".to_string())]);
         assert_eq!((m.ui().ribbon[0].tab.as_str(), m.ui().ribbon[0].group.as_str()), ("References", "Acme"));
         assert_eq!(m.ui().menus[0].menu, MenuKind::Text);

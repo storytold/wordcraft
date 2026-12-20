@@ -199,6 +199,13 @@ fn parse_xml(text: &str) -> Result<Node, String> {
                     top.text.push_str(&text);
                 }
             }
+            Event::CData(c) => {
+                // CDATA is literal text: no entity expansion, but it is still a node's value.
+                let text = c.decode().map_err(|e| format!("{MANIFEST_FILE}: {e}"))?;
+                if let Some(top) = stack.last_mut() {
+                    top.text.push_str(&text);
+                }
+            }
             Event::GeneralRef(r) => {
                 // `&amp;` and friends, and numeric references. Anything else is refused rather
                 // than silently dropped, which would change the text the manifest means.
