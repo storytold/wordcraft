@@ -331,14 +331,60 @@ pub(crate) struct RelsPart {
     pub inventory_complete: bool,
 }
 
+/// Non-directory entry lookup slot: first matching index preserves existing first-wins
+/// resolution while `unique` records whether only one non-directory entry matches case-insensitively.
+#[derive(Clone, Copy)]
+struct EntrySlot {
+    first: usize,
+    unique: bool,
+}
+
+/// Case-insensitive `.rels` part lookup preserving declaration order for both first-wins
+/// lookups and live completeness checks across every matching record.
+enum RelIndices {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl RelIndices {
+    fn first(&self) -> usize {
+        observation_contract! {
+            rules: "-";
+            collections: "field.first*1";
+            scope: "first declaration index stored in a RelIndices bucket";
+            loss: "none";
+            fallback: "returns 0 only if a Many bucket were ever empty (never constructed)";
+            package_loss: "independent";
+        }
+
+        match self {
+            Self::One(i) => *i,
+            Self::Many(indices) => indices.first().copied().unwrap_or(0),
+        }
+    }
+
+    fn any(&self, mut predicate: impl FnMut(usize) -> bool) -> bool {
+        match self {
+            Self::One(i) => predicate(*i),
+            Self::Many(indices) => indices.iter().copied().any(predicate),
+        }
+    }
+}
+
 /// Everything loaded from a package once.
 pub(crate) struct Package {
     pub entries: Vec<Entry>,
+    /// Case-insensitive index of non-directory entries in `entries`, built once at load time.
+    entry_index: HashMap<String, EntrySlot>,
     /// Decoded, leading-slash-trimmed names with unexamined competing records.
     pub collapsed_names: HashSet<String>,
+    /// Lowercased view of `collapsed_names`, populated only when `collapsed_names` is non-empty.
+    collapsed_names_lower: HashSet<String>,
     pub content_types: ContentTypes,
     pub content_types_present: bool,
     pub rels: Vec<RelsPart>,
+    /// Case-insensitive index of `rels` by part name, built once at load time.
+    rels_index: HashMap<String, RelIndices>,
     pub main: Resolution<String>,
     /// The uniquely selected glossary, from the main document's relationships or content type.
     pub glossary: Resolution<String>,
@@ -346,6 +392,8 @@ pub(crate) struct Package {
     pub roots_ambiguous: bool,
     /// Lowercased names of parts reachable from the package root.
     pub reachable: HashSet<String>,
+    /// Leading-slash-trimmed view of `reachable`, populated only when any entry starts with `/`.
+    pub reachable_trimmed: HashSet<String>,
     /// Lowercased names of the non-directory entries, for single-lookup existence checks.
     pub entry_names: HashSet<String>,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
@@ -360,6 +408,103 @@ pub(crate) struct Package {
     /// The raw central directory held more records than the entry budget (or was unavailable),
     /// so duplicate entry checking stopped early and later archive records were not checked.
     pub directory_truncated: bool,
+}
+
+#[cfg(test)]
+impl Package {
+    /// Rebuild `entry_index` after a test mutates `entries` in place (e.g. `retain`).
+    pub(crate) fn rebuild_entry_index(&mut self) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.entries*1,field.entry_index*1";
+            scope: "test-only refresh after in-place entry mutation";
+            loss: "none beyond the underlying entries vector";
+            fallback: "rebuilds the exact same index as package::load";
+            package_loss: "independent";
+        }
+
+        self.entry_index = build_entry_index(&self.entries);
+    }
+}
+
+fn build_entry_index(entries: &[Entry]) -> HashMap<String, EntrySlot> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashMap*3";
+        scope: "internal once-per-package case-insensitive index of non-directory entries";
+        loss: "raw entries may be an examined prefix";
+        fallback: "callers retain Package completeness flags; missing key is never established absence by itself";
+        package_loss: "independent";
+    }
+
+    let mut index: HashMap<String, EntrySlot> = HashMap::new();
+    for (i, e) in entries.iter().enumerate() {
+        if e.is_dir {
+            continue;
+        }
+        let key = e.name.to_ascii_lowercase();
+        index.entry(key).and_modify(|slot| slot.unique = false).or_insert(EntrySlot { first: i, unique: true });
+    }
+    index
+}
+
+fn build_rels_index(rels: &[RelsPart]) -> HashMap<String, RelIndices> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashMap*3";
+        scope: "internal once-per-package case-insensitive index of parsed relationships parts";
+        loss: "none beyond the underlying rels slice";
+        fallback: "declaration order preserved for first-wins lookups and all matching records checked for completeness";
+        package_loss: "independent";
+    }
+
+    let mut index: HashMap<String, RelIndices> = HashMap::new();
+    for (i, rp) in rels.iter().enumerate() {
+        let key = rp.name.to_ascii_lowercase();
+        match index.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(RelIndices::One(i));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => match slot.get_mut() {
+                RelIndices::One(first) => {
+                    let first = *first;
+                    *slot.get_mut() = RelIndices::Many(vec![first, i]);
+                }
+                RelIndices::Many(indices) => indices.push(i),
+            },
+        }
+    }
+    index
+}
+
+fn build_collapsed_names_lower(collapsed_names: &HashSet<String>) -> HashSet<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*3";
+        scope: "internal once-per-package lowercased view of collapsed_names";
+        loss: "none beyond collapsed_names";
+        fallback: "empty when collapsed_names is empty";
+        package_loss: "independent";
+    }
+
+    if collapsed_names.is_empty() { HashSet::new() } else { collapsed_names.iter().map(|name| name.to_ascii_lowercase()).collect() }
+}
+
+fn build_reachable_trimmed(reachable: &HashSet<String>) -> HashSet<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*3";
+        scope: "internal once-per-package leading-slash-trimmed view of reachable";
+        loss: "none beyond reachable";
+        fallback: "empty unless reachable holds a leading-slash spelling";
+        package_loss: "independent";
+    }
+
+    if reachable.iter().any(|name| name.starts_with('/')) {
+        reachable.iter().map(|name| name.trim_start_matches('/').to_string()).collect()
+    } else {
+        HashSet::new()
+    }
 }
 
 /// Is the input a compound file holding an `EncryptedPackage` stream (a password-protected
@@ -630,17 +775,25 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
     let reachable = reachability(&rels, main_name);
+    let reachable_trimmed = build_reachable_trimmed(&reachable);
+    let entry_index = build_entry_index(&entries);
+    let collapsed_names_lower = build_collapsed_names_lower(&collapsed_names);
+    let rels_index = build_rels_index(&rels);
     let entry_names = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
     Some(Package {
         entries,
+        entry_index,
         collapsed_names,
+        collapsed_names_lower,
         content_types,
         content_types_present,
         rels,
+        rels_index,
         main,
         glossary,
         roots_ambiguous,
         reachable,
+        reachable_trimmed,
         entry_names,
         xml_parts,
         entries_truncated,
@@ -1737,19 +1890,96 @@ fn canonical(entries: &[Entry], name: &str) -> Option<String> {
     entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)).map(|e| e.name.clone())
 }
 
+/// Indexed lookup of the stored case-preserving entry name matching `name` (case-insensitive,
+/// leading slash stripped).
+fn canonical_indexed(pkg: &Package, name: &str) -> Option<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.entries*1,field.entry_index*1,field.first*1";
+        scope: "internal presence-only indexed entry-name lookup matching canonical";
+        loss: "raw entries may be an examined prefix";
+        fallback: "None is no observed candidate, never established package absence";
+        package_loss: "independent";
+    }
+
+    let key = name.trim_start_matches('/').to_ascii_lowercase();
+    let slot = pkg.entry_index.get(&key)?;
+    pkg.entries.get(slot.first).map(|e| e.name.clone())
+}
+
+/// Whether exactly one non-directory entry matches `name` (case-insensitive, leading `/` ignored).
+pub(crate) fn has_unique_entry(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.entry_index*1";
+        scope: "case-insensitive uniqueness check against the package entry index";
+        loss: "raw entries may be an examined prefix; callers check Package completeness flags";
+        fallback: "false when absent or duplicated";
+        package_loss: "independent";
+    }
+
+    let key = name.trim_start_matches('/').to_ascii_lowercase();
+    pkg.entry_index.get(&key).is_some_and(|slot| slot.unique)
+}
+
+/// Whether `name` matches any collapsed duplicate entry name (case-insensitive, leading `/` ignored).
+pub(crate) fn has_collapsed_name(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.collapsed_names_lower*2";
+        scope: "case-insensitive membership check against collapsed duplicate entry names";
+        loss: "central directory truncation or unreadable directory leaves callers to guard completeness";
+        fallback: "false when collapsed_names is empty or name is absent";
+        package_loss: "independent";
+    }
+
+    !pkg.collapsed_names_lower.is_empty() && pkg.collapsed_names_lower.contains(&name.trim_start_matches('/').to_ascii_lowercase())
+}
+
+/// The first parsed relationships part matching `name` (ASCII case-insensitive).
+pub(crate) fn rels_part<'a>(pkg: &'a Package, name: &str) -> Option<&'a RelsPart> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.first*1,field.rels*1,field.rels_index*1";
+        scope: "case-insensitive lookup of the first parsed relationships part matching name";
+        loss: "none beyond the underlying rels slice";
+        fallback: "None means no parsed relationships part with that name was observed";
+        package_loss: "independent";
+    }
+
+    let key = name.to_ascii_lowercase();
+    let slot = pkg.rels_index.get(&key)?;
+    pkg.rels.get(slot.first())
+}
+
+/// Whether any parsed relationships part matching `name` (ASCII case-insensitive) is incomplete.
+fn rels_incomplete_named(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.incomplete*1,field.rels*1,field.rels_index*1";
+        scope: "case-insensitive check across all parsed relationships parts matching name";
+        loss: "none beyond the underlying rels slice";
+        fallback: "reads rp.incomplete live on every matching record";
+        package_loss: "independent";
+    }
+
+    let key = name.to_ascii_lowercase();
+    pkg.rels_index.get(&key).is_some_and(|indices| indices.any(|i| pkg.rels.get(i).is_some_and(|rp| rp.incomplete)))
+}
+
 /// The stored spelling of the part at `name` (case-insensitive, leading `/` ignored).
 /// A missing candidate is Absent only after complete entry-identity discovery; otherwise Unknown.
 pub(crate) fn canonical_entry(pkg: &Package, name: &str) -> Resolution<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*1";
+        collections: "-";
         scope: "package entry identity and stored spelling; named unreadable entries remain present";
         loss: "archive entry cap or unreadable entry with unrecoverable identity; named byte/decode loss preserves presence";
         fallback: "One for observed identity; Absent only after complete entry discovery; otherwise Unknown";
         package_loss: "independent";
     }
 
-    Resolution::discovered(canonical(&pkg.entries, name), !pkg.entries_truncated && !pkg.identity_incomplete)
+    Resolution::discovered(canonical_indexed(pkg, name), !pkg.entries_truncated && !pkg.identity_incomplete)
 }
 
 /// The entry at `name` (case-insensitive, leading `/` ignored), with entry-identity completeness.
@@ -1757,18 +1987,15 @@ pub(crate) fn canonical_entry(pkg: &Package, name: &str) -> Resolution<String> {
 pub(crate) fn entry_by_name<'a>(pkg: &'a Package, name: &str) -> Resolution<&'a Entry> {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*1";
+        collections: "field.entries*1,field.entry_index*1,field.first*1";
         scope: "package entry identity and retained entry reference; named unreadable entries remain present";
         loss: "archive entry cap or unreadable entry with unrecoverable identity; named byte/decode loss preserves presence";
         fallback: "One for observed identity; Absent only after complete entry discovery; otherwise Unknown";
         package_loss: "independent";
     }
 
-    let n = name.trim_start_matches('/');
-    Resolution::discovered(
-        pkg.entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)),
-        !pkg.entries_truncated && !pkg.identity_incomplete,
-    )
+    let key = name.trim_start_matches('/').to_ascii_lowercase();
+    Resolution::discovered(pkg.entry_index.get(&key).and_then(|slot| pkg.entries.get(slot.first)), !pkg.entries_truncated && !pkg.identity_incomplete)
 }
 
 /// Whether the part at `name` is present in the package but its content could not be read. A
@@ -1976,7 +2203,7 @@ fn is_office_document_relationship(kind: &str) -> bool {
 pub(crate) fn relationships_incomplete(pkg: &Package, part: &str) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.incomplete*1,field.rels*1,lookup.content_unavailable*1";
+        collections: "lookup.content_unavailable*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1990,7 +2217,7 @@ pub(crate) fn relationships_incomplete(pkg: &Package, part: &str) -> bool {
         Resolution::Absent => false,
         Resolution::Unknown(_) => true,
         Resolution::Ambiguous(_) => true,
-    }) || pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case(&name) && rp.incomplete)
+    }) || rels_incomplete_named(pkg, &name)
 }
 
 /// The local kind of a relationship in a supported official namespace. A matching suffix alone
@@ -3080,5 +3307,14 @@ mod tests {
         assert_eq!(aligned(&["word/media/a%2Fb%20c.png"], "media/a%2Fb%20c.png", true), "word/media/a%2Fb%20c.png");
         // Ordinary escapes still align.
         assert_eq!(aligned(&["word/media/a/b%20c.png"], "media/a/b%20c.png", true), "word/media/a/b%20c.png");
+    }
+
+    #[test]
+    fn has_collapsed_name_is_ascii_case_insensitive_and_ignores_leading_slash() {
+        let chart_body = b"<?xml version=\"1.0\"?><c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"/>";
+        let raw = build(&[Record::new("word/charts/chart1.xml", 0, chart_body), Record::new("word/charts/chart1.xml", 0, chart_body)]);
+        let pkg = load(&raw, &mut Acc::with_limits(crate::Limits::default())).unwrap();
+        assert!(has_collapsed_name(&pkg, "/WORD/charts/CHART1.xml"));
+        assert!(!has_collapsed_name(&pkg, "word/charts/chart2.xml"));
     }
 }

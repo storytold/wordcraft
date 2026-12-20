@@ -337,7 +337,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
 fn part_reached(pkg: &Package, name: &str) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.reachable*2";
+        collections: "field.reachable*1,field.reachable_trimmed*2";
         scope: "membership of a part in the relationship-reachable set, however its target was spelled";
         loss: "archive entry cap or incomplete relationship discovery";
         fallback: "positive membership only; absence from an incomplete set is not negative membership";
@@ -345,7 +345,7 @@ fn part_reached(pkg: &Package, name: &str) -> bool {
     }
 
     let lower = name.trim_start_matches('/').to_ascii_lowercase();
-    pkg.reachable.contains(&lower) || pkg.reachable.iter().any(|reached| reached.trim_start_matches('/') == lower)
+    if !pkg.reachable_trimmed.is_empty() { pkg.reachable_trimmed.contains(&lower) } else { pkg.reachable.contains(&lower) }
 }
 
 /// Whether `name` is the resolved main document part.
@@ -583,7 +583,7 @@ fn classify_doctype_entry(
 fn has_unique_rels_owner(pkg: &Package, owner: &str) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.collapsed_names*1,field.entries*1,lookup.canonical_entry*1";
+        collections: "lookup.canonical_entry*1";
         scope: "relationships owner part identity; requires complete archive entry-identity and duplicate discovery and an observed entry with no duplicate or case-colliding archive record";
         loss: "archive entry cap, raw central-directory record cap, or unreadable entry with unrecoverable identity";
         fallback: "incomplete discovery or absent, unknown, duplicated, or case-colliding owners return false and never supply observed owner evidence";
@@ -597,19 +597,10 @@ fn has_unique_rels_owner(pkg: &Package, owner: &str) -> bool {
     let Resolution::One(_) = canonical_entry(pkg, owner) else {
         return false;
     };
-    if pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case(owner)) {
+    if package::has_collapsed_name(pkg, owner) {
         return false;
     }
-    let mut matched = 0usize;
-    for entry in &pkg.entries {
-        if !entry.is_dir && entry.name.eq_ignore_ascii_case(owner) {
-            matched += 1;
-            if matched > 1 {
-                return false;
-            }
-        }
-    }
-    matched == 1
+    package::has_unique_entry(pkg, owner)
 }
 
 /// Map a non-relationships part's exact content type to its [`DoctypeRole`].
@@ -1599,7 +1590,7 @@ fn append_content_parts(content_parts: &mut Vec<(String, Vec<RelId>)>, total: &m
 fn retain_skipped_text_xml_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>) {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.rels*1,type.Vec*1";
+        collections: "field.content_types*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1610,7 +1601,7 @@ fn retain_skipped_text_xml_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>
         return;
     }
     let rels_name = rels_part_name(owner);
-    let Some(rp) = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case(&rels_name)) else {
+    let Some(rp) = package::rels_part(pkg, &rels_name) else {
         ids.clear();
         return;
     };
@@ -1628,7 +1619,7 @@ fn retain_skipped_text_xml_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>
 fn retain_native_ink_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>, capped: bool) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.rels*1,type.Vec*1";
+        collections: "field.content_types*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1639,7 +1630,7 @@ fn retain_native_ink_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>, capp
         return false;
     }
     let rels_name = rels_part_name(owner);
-    let Some(rp) = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case(&rels_name)) else {
+    let Some(rp) = package::rels_part(pkg, &rels_name) else {
         ids.clear();
         return false;
     };
@@ -1864,7 +1855,7 @@ fn check_owner_note_pr(
 fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)], acc: &mut Acc) {
     observation_contract! {
         rules: "CONTENTPART-TYPE";
-        collections: "field.content_types*1,field.rels*1,type.HashSet*2,type.Vec*1";
+        collections: "field.content_types*1,type.HashSet*2,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1874,7 +1865,7 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
     acc.ran("CONTENTPART-TYPE");
     for (owner, ids) in content_parts {
         let rels_name = package::rels_part_name(owner);
-        let Some(rp) = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case(&rels_name)) else { continue };
+        let Some(rp) = package::rels_part(pkg, &rels_name) else { continue };
         let by_id = package::relationship_bindings(rp);
         let mut seen: std::collections::HashSet<&RelId> = std::collections::HashSet::new();
         for id in ids {
@@ -2189,7 +2180,7 @@ fn report_duplicate_rel_ids(rp: &RelsPart, acc: &mut Acc) {
 fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletion {
     observation_contract! {
         rules: "REL-REF-MISSING";
-        collections: "access.into_complete_set*1,access.is_complete*1,access.missing*1,access.prefix*1,field.collapsed_names*2,field.parts*1,field.references*2,field.rels*1,type.HashSet*2,type.Observed*1";
+        collections: "access.into_complete_set*1,access.is_complete*1,access.missing*1,access.prefix*1,field.collapsed_names*1,field.parts*1,field.references*2,type.HashSet*2,type.Observed*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2203,10 +2194,11 @@ fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletio
     // Empty reference sets are obligations too: they cannot launder a skipped active part.
     for facts in xml.parts.values() {
         let part = &facts.name;
+        let rels_name = rels_part_name(part);
         // The part's own `.rels` could not be read: which relationships it declares is unknown, so
         // its `r:id`/`r:embed`/`r:link` values are not established as unresolved.
         if pkg.collapsed_names.contains(part)
-            || pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case(&rels_part_name(part)))
+            || package::has_collapsed_name(pkg, &rels_name)
             || package::relationships_incomplete(pkg, part)
             || !facts.references.is_complete()
         {
@@ -2218,7 +2210,7 @@ fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletio
             continue;
         };
         let values = facts.references.prefix();
-        completion.active |= !values.is_empty() || pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case(&rels_part_name(part)));
+        completion.active |= !values.is_empty() || package::rels_part(pkg, &rels_name).is_some();
         let mut reported: HashSet<&str> = HashSet::new();
         for r in values {
             if ids.missing(&r.value) && reported.insert(r.value.as_str()) {
@@ -2240,7 +2232,7 @@ fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletio
 fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &mut Acc) {
     observation_contract! {
         rules: "REL-TYPED";
-        collections: "field.content_types*2,field.incomplete*1,field.rels*1,lookup.content_unavailable*1,type.HashSet*2,type.Vec*1";
+        collections: "field.content_types*2,field.incomplete*1,lookup.content_unavailable*1,type.HashSet*2,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2248,7 +2240,7 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
     }
 
     for (part, values) in refs {
-        let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&rels_part_name(part))) else { continue };
+        let Some(rp) = package::rels_part(pkg, &rels_part_name(part)) else { continue };
         let by_id = package::relationship_bindings(rp);
         // `vml` is part of the key: a VML `r:id` is exempt from the external-target finding, so it
         // must not suppress a non-VML reference to the same relationship ID.
@@ -2314,7 +2306,7 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
 fn part_rel_ids(pkg: &Package, part: &str) -> HashSet<RelId> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*2,type.HashSet*2";
+        collections: "field.rels*1,type.HashSet*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2322,7 +2314,7 @@ fn part_rel_ids(pkg: &Package, part: &str) -> HashSet<RelId> {
     }
 
     let want = rels_part_name(part);
-    match pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want)) {
+    match package::rels_part(pkg, &want) {
         Some(rp) => rp.rels.iter().map(|r| r.id.clone()).collect(),
         None => HashSet::new(),
     }
@@ -2332,7 +2324,7 @@ fn part_rel_ids(pkg: &Package, part: &str) -> HashSet<RelId> {
 fn check_typed_targets(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "REL-TYPED";
-        collections: "field.content_types*2,field.incomplete*1,field.rels*2,lookup.content_unavailable*1";
+        collections: "field.content_types*2,field.incomplete*1,field.rels*1,lookup.content_unavailable*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2352,7 +2344,7 @@ fn check_typed_targets(pkg: &Package, acc: &mut Acc) {
     }
     let Resolution::One(main) = &pkg.main else { return };
     let want = rels_part_name(main);
-    let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want)) else {
+    let Some(rp) = package::rels_part(pkg, &want) else {
         acc.note(format!("the main part {main} has no relationships part; typed targets were not checked"));
         return;
     };
@@ -2951,7 +2943,7 @@ fn report_unreferenced_comments(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
 fn check_header_footer_refs(pkg: &Package, facts: &scan::StoryFacts, acc: &mut Acc) {
     observation_contract! {
         rules: "REF-HEADER";
-        collections: "access.prefix*4,field.content_types*2,field.footer_refs*2,field.header_refs*2,field.incomplete*1,field.rels*1,type.HashSet*2";
+        collections: "access.prefix*4,field.content_types*2,field.footer_refs*2,field.header_refs*2,field.incomplete*1,type.HashSet*2";
         scope: "main-only header/footer reference category, enforced at extraction; first XML declaration binds duplicate relationship IDs";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2965,7 +2957,7 @@ fn check_header_footer_refs(pkg: &Package, facts: &scan::StoryFacts, acc: &mut A
     if package::relationships_incomplete(pkg, main) {
         return;
     }
-    let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want)) else {
+    let Some(rp) = package::rels_part(pkg, &want) else {
         for (id, part) in facts.header_refs.prefix().iter().chain(facts.footer_refs.prefix().iter()) {
             acc.add(&REF_HEADER, Some(part.clone()), format!("the main part {main} has a header/footer reference {id} but no relationships part"));
         }
@@ -3022,7 +3014,7 @@ fn check_header_footer_refs(pkg: &Package, facts: &scan::StoryFacts, acc: &mut A
 fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&'a package::Entry> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*2,lookup.entry_by_name*1";
+        collections: "field.rels*1,lookup.entry_by_name*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -3030,7 +3022,7 @@ fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&
     }
 
     let want = rels_part_name(owner);
-    let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want)) else {
+    let Some(rp) = package::rels_part(pkg, &want) else {
         return Resolution::discovered(None, !discovery_unavailable(pkg, Some(owner)));
     };
     let mut target: Option<&str> = None;
