@@ -158,7 +158,9 @@ fn set_project(s: &mut Session, bytes: Vec<u8>) {
 fn call(s: &mut Session, label: &str, plugin: &str, method: &str, params: Value) -> CmdResult {
     let plugin = plugin.to_string();
     let method = method.to_string();
-    s.one_step(label, |s| {
+    let outer = !s.defer_saves;
+    s.defer_saves = true;
+    let r = s.one_step(label, |s| {
         // The commands its host requests run aren't recorded in a macro or Repeat on their own.
         let recording = s.recording.take();
         let last = s.last_command.clone();
@@ -167,7 +169,18 @@ fn call(s: &mut Session, label: &str, plugin: &str, method: &str, params: Value)
         s.last_command = last;
         // The add-in's own words (a macro's `Run-time error '9': Subscript out of range`).
         r.map_err(CmdError::Failed)
-    })
+    });
+    s.defer_saves = !outer;
+    let deferred = if outer { std::mem::take(&mut s.deferred_save) } else { false };
+    if outer {
+        if r.is_ok() && deferred {
+            // The macro succeeded: the host-requested save runs now, outside the rolled-back step.
+            if let Err(e) = s.run("file.save", json!({})) {
+                s.status = format!("the macro ran, but its save failed: {e}");
+            }
+        }
+    }
+    r
 }
 
 fn macros(s: &mut Session, v: &Value) -> CmdResult {

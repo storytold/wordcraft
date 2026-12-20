@@ -157,6 +157,8 @@ impl Session {
             picture_looks,
             last_command: None,
             recording: None,
+            defer_saves: false,
+            deferred_save: false,
             macros: Default::default(),
             versions,
             building_blocks: Default::default(),

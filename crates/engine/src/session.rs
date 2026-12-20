@@ -201,6 +201,9 @@ pub struct Session {
     pub last_command: Option<(String, Value)>,
     /// Macro being recorded: (name, steps).
     pub recording: Option<(String, Vec<(String, Value)>)>,
+    /// A host save requested inside a macro is staged until the outer command succeeds.
+    pub(crate) defer_saves: bool,
+    pub(crate) deferred_save: bool,
     pub macros: std::collections::BTreeMap<String, Vec<(String, Value)>>,
     /// Saved versions: (label, date, document).
     pub versions: Vec<(String, String, Document)>,

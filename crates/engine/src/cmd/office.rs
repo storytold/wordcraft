@@ -311,19 +311,23 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
                 "action": at
             }));
         }
-        match run(s, "file.save", json!({})) {
-            Ok(v) if v.get("saved").and_then(Value::as_bool) == Some(false) => {
-                restore_settings(&settings_key, settings_had, settings_before.clone());
-                return Err(json!({
-                    "code": "GeneralException",
-                    "message": "the document wasn't saved: it has no file yet (use Save As first)",
-                    "action": at
-                }));
-            }
-            Ok(_) => {}
-            Err(e) => {
-                restore_settings(&settings_key, settings_had, settings_before.clone());
-                return Err(json!({"code": e.0, "message": e.1, "action": at}));
+        if s.defer_saves {
+            s.deferred_save = true;
+        } else {
+            match run(s, "file.save", json!({})) {
+                Ok(v) if v.get("saved").and_then(Value::as_bool) == Some(false) => {
+                    restore_settings(&settings_key, settings_had, settings_before.clone());
+                    return Err(json!({
+                        "code": "GeneralException",
+                        "message": "the document wasn't saved: it has no file yet (use Save As first)",
+                        "action": at
+                    }));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    restore_settings(&settings_key, settings_had, settings_before.clone());
+                    return Err(json!({"code": e.0, "message": e.1, "action": at}));
+                }
             }
         }
     }
