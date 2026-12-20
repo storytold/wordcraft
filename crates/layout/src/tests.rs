@@ -11318,6 +11318,32 @@ fn top_and_bottom_float_pushes_its_own_first_line_down() {
     assert!((c.top - top).abs() < 2.0, "{c:?} vs {top}");
 }
 
+/// #6352: top and bottom effect extents leave the same vertical room for text as equal
+/// distances from text, even when the shape is fixed on the page rather than moving with text.
+#[test]
+fn floating_effect_extents_keep_text_clear_above_and_below() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    let positions = |wrap, mode, top, bottom, effect| {
+        let mut d = Document::from_text(&"Text near a floating object. ".repeat(80));
+        d.settings.compat_mode = Some(mode);
+        let width = d.last_section.text_width();
+        let f =
+            Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Page, y: 170.0, dist_top: top, dist_bottom: bottom, effect, ..Default::default() };
+        d.insert_object(&Pos::body(0, 0), rect_shape(width, 100.0, f), &Default::default()).unwrap();
+        lines_on(&lay(&d), 0)
+    };
+    for wrap in [Wrap::Square, Wrap::TopAndBottom] {
+        for mode in [14, wordcraft_doc::COMPAT_MODE_CURRENT] {
+            let plain = positions(wrap, mode, 0.0, 0.0, [0.0; 4]);
+            let distances = positions(wrap, mode, 17.0, 21.0, [0.0; 4]);
+            let extents = positions(wrap, mode, 0.0, 0.0, [0.0, 17.0, 0.0, 21.0]);
+            assert_ne!(plain, distances, "{wrap:?}, mode {mode}: vertical clearance changes the layout");
+            assert_eq!(extents, distances, "{wrap:?}, mode {mode}: effect extents require the same clearance as distances");
+        }
+    }
+}
+
 /// #7143: a Top-and-Bottom rectangle anchored to one paragraph that ends inside the *next*
 /// paragraph's space before (or reaches into its first line) pushes that paragraph down to the
 /// rectangle's bottom **plus** the space before. A rectangle in the previous paragraph's space
@@ -12445,6 +12471,28 @@ fn wrap_area_uses_each_distance() {
     let (r, tb, ..) = wrap_area(Rect::new(0.0, 0.0, 10.0, 10.0), &hostile, None).unwrap();
     assert!(r.w.is_finite() && r.h.is_finite() && tb, "{r:?}");
     assert!(wrap_area(Rect::new(0.0, 0.0, 10.0, 10.0), &Float { wrap: Wrap::BehindText, ..Default::default() }, None).is_none());
+}
+
+/// #6352: square and top-and-bottom wrap areas include the stored effect extents on each
+/// side, in addition to the distances from text. Tight and Through still follow their contour.
+#[test]
+fn floating_effect_extents_extend_only_rectangular_wrapping() {
+    use wordcraft_doc::para::{Float, Wrap};
+    let rect = Rect::new(30.0, 40.0, 100.0, 50.0);
+    let effect = [7.0, 13.0, 17.0, 19.0];
+    for wrap in [Wrap::Square, Wrap::TopAndBottom, Wrap::Tight, Wrap::Through] {
+        let plain = Float { wrap, dist: 9.0, dist_top: 3.0, dist_bottom: 5.0, ..Default::default() };
+        let base = wrap_area(rect, &plain, None).unwrap().0;
+        let expanded = wrap_area(rect, &Float { effect, ..plain }, None).unwrap().0;
+        if matches!(wrap, Wrap::Square | Wrap::TopAndBottom) {
+            assert!((base.x - expanded.x - effect[0]).abs() < 0.01);
+            assert!((base.y - expanded.y - effect[1]).abs() < 0.01);
+            assert!((expanded.right() - base.right() - effect[2]).abs() < 0.01);
+            assert!((expanded.bottom() - base.bottom() - effect[3]).abs() < 0.01);
+        } else {
+            assert_eq!(expanded, base, "{wrap:?} ignores the effect extent");
+        }
+    }
 }
 
 #[test]
@@ -15626,12 +15674,13 @@ fn tight_wrap_follows_an_ellipse() {
 /// #6316: how many of seven empty paragraphs (the first anchoring a 200pt-tall rectangle at the
 /// column's left with `wrap`) go in the `free` points it leaves on its right (column edge to its
 /// wrap area, 9pt from text included), in compatibility mode `mode`.
-fn empty_lines_beside(wrap: wordcraft_doc::para::Wrap, free: f32, mode: u32) -> usize {
+fn empty_lines_beside(wrap: wordcraft_doc::para::Wrap, free: f32, mode: u32, right_effect: f32) -> usize {
     use wordcraft_doc::para::{Anchor, Float, ShapeKind};
     let w = 468.0 - 9.0 - free;
     let mut d = Document::from_text("");
     d.settings.compat_mode = Some(mode);
-    let float = Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: 9.0, ..Default::default() };
+    let float =
+        Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: 9.0, effect: [0.0, 0.0, right_effect, 0.0], ..Default::default() };
     let shape = InlineObject::Shape {
         kind: ShapeKind::Rectangle,
         w,
@@ -15665,8 +15714,8 @@ fn text_goes_beside_a_float_in_an_18pt_gap() {
     use wordcraft_doc::para::Wrap;
     let current = wordcraft_doc::COMPAT_MODE_CURRENT;
     for wrap in [Wrap::Square, Wrap::Tight, Wrap::Through] {
-        assert_eq!(empty_lines_beside(wrap, 18.1, current), 7, "{wrap:?} 18.1");
-        assert_eq!(empty_lines_beside(wrap, 17.9, current), 0, "{wrap:?} 17.9");
+        assert_eq!(empty_lines_beside(wrap, 18.1, current, 0.0), 7, "{wrap:?} 18.1");
+        assert_eq!(empty_lines_beside(wrap, 17.9, current, 0.0), 0, "{wrap:?} 17.9");
     }
 }
 
@@ -15677,12 +15726,25 @@ fn tight_wrap_needs_only_9pt_beside_it_before_word_2013_layout() {
     crate::test_fonts();
     use wordcraft_doc::para::Wrap;
     for wrap in [Wrap::Tight, Wrap::Through] {
-        assert_eq!(empty_lines_beside(wrap, 9.1, 14), 7, "{wrap:?} 9.1");
-        assert_eq!(empty_lines_beside(wrap, 8.9, 14), 0, "{wrap:?} 8.9");
-        assert_eq!(empty_lines_beside(wrap, 9.1, wordcraft_doc::COMPAT_MODE_CURRENT), 0, "{wrap:?} 9.1 in mode 15");
+        assert_eq!(empty_lines_beside(wrap, 9.1, 14, 0.0), 7, "{wrap:?} 9.1");
+        assert_eq!(empty_lines_beside(wrap, 8.9, 14, 0.0), 0, "{wrap:?} 8.9");
+        assert_eq!(empty_lines_beside(wrap, 9.1, wordcraft_doc::COMPAT_MODE_CURRENT, 0.0), 0, "{wrap:?} 9.1 in mode 15");
     }
-    assert_eq!(empty_lines_beside(Wrap::Square, 17.9, 14), 0);
-    assert_eq!(empty_lines_beside(Wrap::Square, 18.1, 14), 7);
+    assert_eq!(empty_lines_beside(Wrap::Square, 17.9, 14, 0.0), 0);
+    assert_eq!(empty_lines_beside(Wrap::Square, 18.1, 14, 0.0), 7);
+}
+
+/// #6352: an effect extent of 9 pt consumes 9 pt of the available side gap, even if the
+/// drawing has no visible shadow. This is the same gap threshold as an ordinary square wrap.
+#[test]
+fn a_square_wrapped_float_needs_clearance_for_its_effect_extent() {
+    crate::test_fonts();
+    use wordcraft_doc::para::Wrap;
+    for mode in [14, wordcraft_doc::COMPAT_MODE_CURRENT] {
+        assert_eq!(empty_lines_beside(Wrap::Square, 26.9, mode, 0.0), 7);
+        assert_eq!(empty_lines_beside(Wrap::Square, 26.9, mode, 9.0), 0);
+        assert_eq!(empty_lines_beside(Wrap::Square, 27.1, mode, 9.0), 7);
+    }
 }
 
 #[test]
