@@ -94,7 +94,7 @@ impl Peer {
             eprintln!("  deliver {}", msg.to_string().chars().take(160).collect::<String>());
         }
         self.now += 7;
-        self.s.collab_poll_pushed(self.now, vec![Pushed { plugin: IN_MEMORY.into(), incoming: Incoming::Message(msg) }]);
+        self.s.collab_poll_pushed(self.now, vec![Pushed { plugin: IN_MEMORY.into(), incoming: Incoming::Message(msg), generation: 0 }]);
     }
 }
 

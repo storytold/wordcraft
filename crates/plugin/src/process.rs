@@ -107,7 +107,7 @@ mod web {
 mod native {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel};
     use std::time::Instant;
 
@@ -120,9 +120,13 @@ mod native {
     /// Longest line read from a plugin (a large array result fits).
     const MAX_LINE: u64 = 64 << 20;
     const MAX_STDERR_LINE: u64 = 64 << 10;
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
 
     pub struct Connection {
         id: String,
+        /// This connection's identity in push markers; a stale exit marker must not stop a
+        /// replacement connection (#8297).
+        pub generation: u64,
         /// The plugin's last lines of standard error, for the message when it exits.
         stderr_tail: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         child: Child,
@@ -156,6 +160,7 @@ mod native {
                 return Err("the plugin's standard input and output are not available".into());
             };
             let id = m.id.clone();
+            let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
 
             let (to_plugin, outbox) = std::sync::mpsc::sync_channel::<Vec<u8>>(MAX_OUTBOUND);
             let writer = std::thread::Builder::new().name(format!("plugin-{id}-in")).spawn(move || {
@@ -171,6 +176,7 @@ mod native {
             let rid = id.clone();
             let in_request: std::sync::Arc<AtomicBool> = Default::default();
             let busy = in_request.clone();
+            let marker = generation;
             // Protocol 2: standard output is read all the time. Answers to the app's requests go
             // to the request waiting for them; what the plugin says on its own goes to the push
             // queue the app's main loop takes from.
@@ -184,12 +190,12 @@ mod native {
                     line.clear();
                     match out.by_ref().take(MAX_LINE).read_until(b'\n', &mut line) {
                         Ok(0) => {
-                            push::push(&rid, Incoming::Exited("the plugin exited".into()));
+                            push::push_from(&rid, Incoming::Exited("the plugin exited".into()), marker);
                             let _ = inbox.send(Err("the plugin exited".into()));
                             break;
                         }
                         Ok(_) if !line.ends_with(b"\n") && line.len() as u64 >= MAX_LINE => {
-                            push::push(&rid, Incoming::Exited("the plugin sent a message larger than 64 MiB".into()));
+                            push::push_from(&rid, Incoming::Exited("the plugin sent a message larger than 64 MiB".into()), marker);
                             let _ = inbox.send(Err("the plugin sent a message larger than 64 MiB".into()));
                             break;
                         }
@@ -203,7 +209,7 @@ mod native {
                                 if meter.hit(start.elapsed().as_secs()) {
                                     log::warn!("plugin {rid}: more than {} messages a second: stopped", push::FLOOD_RATE);
                                     flooded = true;
-                                    push::push(&rid, Incoming::Flood);
+                                    push::push_from(&rid, Incoming::Flood, marker);
                                     continue;
                                 }
                                 let method = msg.get("method").and_then(Json::as_str);
@@ -213,7 +219,7 @@ mod native {
                                 if pushed {
                                     if line.len() > push::MAX_PUSH_LINE {
                                         log::warn!("plugin {rid}: dropped a message of {} bytes", line.len());
-                                        push::push(&rid, Incoming::Overlong);
+                                        push::push_from(&rid, Incoming::Overlong, marker);
                                         continue;
                                     }
                                     push::push(&rid, Incoming::Message(msg));
@@ -228,7 +234,7 @@ mod native {
                                 if meter.hit(start.elapsed().as_secs()) {
                                     log::warn!("plugin {rid}: more than {} messages a second: stopped", push::FLOOD_RATE);
                                     flooded = true;
-                                    push::push(&rid, Incoming::Flood);
+                                    push::push_from(&rid, Incoming::Flood, marker);
                                     continue;
                                 }
                                 let text = String::from_utf8_lossy(&line);
@@ -239,7 +245,7 @@ mod native {
                             }
                         },
                         Err(e) => {
-                            push::push(&rid, Incoming::Exited(format!("reading from the plugin: {e}")));
+                            push::push_from(&rid, Incoming::Exited(format!("reading from the plugin: {e}")), marker);
                             let _ = inbox.send(Err(format!("reading from the plugin: {e}")));
                             break;
                         }
@@ -280,7 +286,7 @@ mod native {
                 let _ = child.wait();
                 return Err("can't start the plugin's I/O threads".into());
             }
-            Ok(Connection { id, stderr_tail, child, to_plugin, from_plugin, next_id: 1, in_request })
+            Ok(Connection { id, generation, stderr_tail, child, to_plugin, from_plugin, next_id: 1, in_request })
         }
 
         pub fn request(&mut self, method: &str, params: Json, timeout: Duration) -> Result<Json, RequestError> {

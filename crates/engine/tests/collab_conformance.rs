@@ -280,7 +280,7 @@ fn replay(path: &PathBuf) -> Result<(), String> {
                     }
                 }
                 r.now += 10;
-                r.s.collab_poll_pushed(r.now, vec![Pushed { plugin: TRANSPORT.into(), incoming: Incoming::Message(msg) }]);
+                r.s.collab_poll_pushed(r.now, vec![Pushed { plugin: TRANSPORT.into(), incoming: Incoming::Message(msg), generation: 0 }]);
                 r.collect();
             }
             "out" => {

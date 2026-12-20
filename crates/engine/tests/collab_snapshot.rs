@@ -19,7 +19,7 @@ fn shared(name: &str) -> Session {
 
 fn snapshot(s: &mut Session, params: Json) -> Json {
     let req = json!({"jsonrpc": "2.0", "id": "snap", "method": "collab/snapshot", "params": params});
-    s.collab_poll_pushed(10, vec![Pushed { plugin: IN_MEMORY.into(), incoming: Incoming::Message(req) }]);
+    s.collab_poll_pushed(10, vec![Pushed { plugin: IN_MEMORY.into(), incoming: Incoming::Message(req), generation: 0 }]);
     let out = s.collab_take_outgoing();
     out.into_iter().find(|m| m["id"] == "snap").expect("an answer")
 }

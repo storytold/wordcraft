@@ -1153,7 +1153,7 @@ fn send_awareness(s: &mut Session, force: bool) {
 
 /// A transport's process exited, flooded the app or sent an overlong message. Returns whether the
 /// interface should repaint.
-fn handle_transport(s: &mut Session, plugin: &str, incoming: Incoming) -> bool {
+fn handle_transport(s: &mut Session, plugin: &str, incoming: Incoming, generation: u64) -> bool {
     match incoming {
         Incoming::Message(_) => false,
         Incoming::Exited(why) => {
@@ -1166,7 +1166,7 @@ fn handle_transport(s: &mut Session, plugin: &str, incoming: Incoming) -> bool {
                 any = true;
             }
             if let Some(running) = wordcraft_plugin::get(plugin) {
-                running.exited();
+                running.exited(generation);
                 if any {
                     running.count_failure(&why);
                 }
@@ -1175,13 +1175,13 @@ fn handle_transport(s: &mut Session, plugin: &str, incoming: Incoming) -> bool {
         }
         Incoming::Overlong => {
             if let Some(running) = wordcraft_plugin::get(plugin) {
-                running.count_failure("a message larger than 64 MiB was dropped");
+                running.count_failure_from(generation, "a message larger than 64 MiB was dropped");
             }
             false
         }
         Incoming::Flood => {
             if let Some(running) = wordcraft_plugin::get(plugin) {
-                running.fail("stopped: it sent more than 1,000 messages a second");
+                running.fail_from(generation, "stopped: it sent more than 1,000 messages a second");
             }
             if let Some(r) = s.collab.room.as_mut().filter(|r| r.plugin == plugin) {
                 r.state = RoomState::Offline;
@@ -1228,7 +1228,7 @@ fn answer_request(s: &mut Session, plugin: &str, id: Json, method: &str, params:
 fn handle(s: &mut Session, p: Pushed) -> bool {
     let msg = match p.incoming {
         Incoming::Message(m) => m,
-        other => return handle_transport(s, &p.plugin, other),
+        other => return handle_transport(s, &p.plugin, other, p.generation),
     };
     let method = msg.get("method").and_then(Json::as_str).unwrap_or("").to_string();
     let params = msg.get("params").cloned().unwrap_or(Json::Null);

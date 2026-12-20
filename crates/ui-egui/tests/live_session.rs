@@ -50,7 +50,7 @@ fn deliver(s: &mut Session, room: &str, msgs: Vec<Value>, now: u64) {
         .filter(|m| !matches!(m["method"].as_str(), Some("collab/joined" | "collab/leave") | None))
         .map(|mut m| {
             m["params"]["room"] = json!(room);
-            Pushed { plugin: TRANSPORT.into(), incoming: Incoming::Message(m) }
+            Pushed { plugin: TRANSPORT.into(), incoming: Incoming::Message(m), generation: 0 }
         })
         .collect();
     s.collab_poll_pushed(now, pushed);

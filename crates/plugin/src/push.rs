@@ -42,6 +42,8 @@ pub enum Incoming {
 pub struct Pushed {
     pub plugin: String,
     pub incoming: Incoming,
+    /// The connection that produced a connection-level marker (0 for ordinary messages).
+    pub generation: u64,
 }
 
 fn queue() -> &'static Mutex<VecDeque<Pushed>> {
@@ -50,9 +52,14 @@ fn queue() -> &'static Mutex<VecDeque<Pushed>> {
 }
 
 pub(crate) fn push(plugin: &str, incoming: Incoming) {
+    push_from(plugin, incoming, 0);
+}
+
+/// Pushes a connection-level marker tagged with the connection generation that produced it.
+pub(crate) fn push_from(plugin: &str, incoming: Incoming, generation: u64) {
     let mut q = crate::lock(queue());
     let mut bytes = QUEUED_BYTES.load(Ordering::Relaxed);
-    let p = Pushed { plugin: plugin.to_string(), incoming };
+    let p = Pushed { plugin: plugin.to_string(), incoming, generation };
     let size = queued_size(&p);
     while !q.is_empty() && (q.len() >= MAX_QUEUED || bytes.saturating_add(size) > MAX_QUEUED_BYTES) {
         if let Some(old) = q.pop_front() {

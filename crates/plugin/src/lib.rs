@@ -390,6 +390,15 @@ enum State {
     Failed(String),
 }
 
+impl State {
+    fn generation(&self) -> Option<u64> {
+        match self {
+            State::Running(conn) => Some(conn.generation),
+            _ => None,
+        }
+    }
+}
+
 /// A loaded plugin.
 pub struct Plugin {
     pub manifest: Manifest,
@@ -702,13 +711,28 @@ impl Plugin {
         }
     }
 
-    /// The process exited on its own: it's started again on next use.
-    pub fn exited(&self) {
+    /// The process exited on its own: it's started again on next use. A marker from an older
+    /// connection does not stop the replacement (#8297).
+    pub fn exited(&self, generation: u64) {
         let mut guard = lock(&self.state);
-        if matches!(guard.0, State::Running(_)) {
+        if matches!(&guard.0, State::Running(conn) if conn.generation == generation) {
             guard.0 = State::Idle;
+            *lock(&self.notifier) = None;
         }
-        *lock(&self.notifier) = None;
+    }
+
+    /// Records a failure from `generation`, ignoring a stale connection's marker.
+    pub fn count_failure_from(&self, generation: u64, why: &str) {
+        if lock(&self.state).0.generation() == Some(generation) {
+            self.count_failure(why);
+        }
+    }
+
+    /// Stops the plugin for a marker from `generation`, ignoring a stale connection's marker.
+    pub fn fail_from(&self, generation: u64, why: &str) {
+        if lock(&self.state).0.generation() == Some(generation) {
+            self.fail(why);
+        }
     }
 
     /// Stops the plugin and marks it failed (it flooded the app, say) until it is reloaded.
