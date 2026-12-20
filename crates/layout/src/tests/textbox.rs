@@ -574,6 +574,39 @@ fn past_the_work_cap_a_linked_box_doesnt_go_on_from_the_far_side_of_a_floating_o
     );
 }
 
+/// #4400: where a box stops on a row of lines it keeps part of, the next box goes on from the
+/// row's start. A paragraph whose mark is hidden shares its last row with the next paragraph's
+/// first line (#3986), and a floating object centred in the box splits that row: the small first
+/// paragraph's line fits the box, the big second paragraph's lines on the row don't (its first
+/// line stays with the row it shares, the line on the object's far side is where the box stops).
+/// The box leaves the whole row to the next, wider one, whose row breaks elsewhere: it shows the
+/// row from its start, not from the far-side line's byte (which lost the row's near side).
+#[test]
+fn a_linked_box_stopping_on_a_shared_row_beside_a_floating_object_leaves_the_next_the_whole_row() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    crate::test_fonts();
+    let mut small = Paragraph::with_text("a01", Default::default());
+    small.mark = wordcraft_doc::props::CharProps { hidden: Some(true), ..Default::default() };
+    small.touch();
+    let big = wordcraft_doc::props::CharProps { size: Some(28.0), ..Default::default() };
+    let text = "B1 B2 B3 B4 B5 B6 B7 B8 B9";
+    let mut tall = Paragraph::with_text(text, big);
+    let float = Float {
+        wrap: Wrap::Square,
+        h_rel: Anchor::Column,
+        v_rel: Anchor::Paragraph,
+        h_align: Some(wordcraft_doc::para::FloatAlign::Center),
+        dist: 0.0,
+        ..Default::default()
+    };
+    tall.insert_object(text.len(), super::rect_shape(30.0, 120.0, float), &Default::default()).unwrap();
+    let story = vec![para_block(Paragraph::with_text("top", Default::default())), para_block(small), para_block(tall)];
+    let mut d = Document::from_text("one\ntwo");
+    let a = linked_blocks(&mut d, story, (160.0 + 2.0 * BOX_INSET_X, 44.0 + 2.0 * BOX_INSET_Y), (300.0 + 2.0 * BOX_INSET_X, 300.0));
+    let l = lay(&d);
+    assert_each_once(&l, &d, a, &[Path::top(0), Path::top(1), Path::top(2)]);
+}
+
 /// #4400: a linked box goes on where the box before stopped when, at its own width, a floating
 /// object beside the text splits the row the cut is on: the line from the cut starts a row of
 /// its own, and the start of the row's line before it isn't shown again.
