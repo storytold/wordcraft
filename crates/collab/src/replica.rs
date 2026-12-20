@@ -616,6 +616,9 @@ impl Replica {
             if self.held.len() >= MAX_HELD {
                 let old = self.held.remove(0);
                 self.held_bytes = self.held_bytes.saturating_sub(old.len());
+                let mut old_hash = DefaultHasher::new();
+                old.hash(&mut old_hash);
+                self.seen.remove(&old_hash.finish());
             }
             if self.held_bytes.saturating_add(update.len()) > crate::MAX_UPDATE {
                 return Err(CollabError::TooLarge(self.held_bytes.saturating_add(update.len())));

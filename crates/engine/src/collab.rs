@@ -152,6 +152,8 @@ pub struct Room {
     /// This session restored or wrote the room's recovery checkpoint, so leaving may remove it.
     /// A different session with the same room name must not delete another's copy (#8297).
     recovery_owned: bool,
+    /// The owner token stored in the checkpoint this session may remove.
+    recovery_owner: u64,
 }
 
 impl Room {
@@ -407,14 +409,16 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
     let mut replica = Replica::new(client_id);
     let mut joining = mode == "join";
     let mut recovery_owned = false;
+    let mut recovery_owner = 0;
     if mode == "share" {
         // The title: as given, else the file's name; an unsaved document has none.
         let title =
             title.clone().unwrap_or_else(|| s.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
         replica.seed(&s.doc, &title).map_err(|e| CmdError::Failed(e.to_string()))?;
         s.doc.set_id_space(replica.id_space());
-    } else if let Some(state) = read_recovery(s, &room) {
+    } else if let Some((state, owner)) = read_recovery(s, &room) {
         recovery_owned = true;
+        recovery_owner = owner;
         // Our own edits from before a crash: merged with the room's when it answers.
         if replica.apply_update(&state).is_ok()
             && let Ok(Some(r)) = replica.refresh(&s.doc)
@@ -452,6 +456,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         notices: vec![],
         typing: false,
         recovery_owned,
+        recovery_owner,
     };
     // A room's undo is the person's own: the document's history starts here.
     s.reset_history();
@@ -558,7 +563,7 @@ fn leave_room(s: &mut Session, reason: Option<&str>, tell: bool) {
     }
     s.collab.answers.extend(std::mem::take(&mut *r.outbox.borrow_mut()));
     if r.recovery_owned {
-        remove_recovery(s, &r.room, r.client_id());
+        remove_recovery(s, &r.room, r.recovery_owner);
     }
     // The room's document is an ordinary one again: its own undo starts afresh; new ids as
     // usual. Another document that is active now keeps its history; a closed one needs nothing.
@@ -1023,6 +1028,7 @@ impl Session {
             log::warn!("collab: can't keep the room's state for recovery: {e}");
         } else if let Some(r) = self.collab.room.as_mut().filter(|r| r.room == room) {
             r.recovery_owned = true;
+            r.recovery_owner = owner;
         }
     }
 
@@ -1055,14 +1061,15 @@ fn recovery_name(room: &str) -> String {
     format!("room-{:016x}{:08x}.json", h(0xcbf2_9ce4_8422_2325), h(0x6c62_272e_07bb_0142) as u32)
 }
 
-fn read_recovery(s: &Session, room: &str) -> Option<Vec<u8>> {
+fn read_recovery(s: &Session, room: &str) -> Option<(Vec<u8>, u64)> {
     let dir = s.collab.recovery_dir.as_ref()?;
     let text = room_file::read(dir, &recovery_name(room))?;
     let v: Json = serde_json::from_str(&text).ok()?;
     if v.get("room").and_then(Json::as_str) != Some(room) {
         return None;
     }
-    wordcraft_collab::b64_decode(v.get("update")?.as_str()?).ok()
+    let state = wordcraft_collab::b64_decode(v.get("update")?.as_str()?).ok()?;
+    Some((state, v.get("owner").and_then(Json::as_u64).unwrap_or(0)))
 }
 
 fn remove_recovery(s: &Session, room: &str, owner: u64) {
@@ -1359,6 +1366,9 @@ fn snapshot(s: &mut Session, plugin: &str, params: &Json) -> Result<Json, wordcr
     let out = (|| {
         if !r.replica.is_ready() {
             return Err(err("the room's document hasn't arrived yet".into()));
+        }
+        if r.refused.is_some() {
+            return Err(err("the room is read-only after reaching its state limit".into()));
         }
         let update = seal(&r, "collab/snapshot", &r.replica.full_state()).map_err(|e| err(e.to_string()))?;
         let mut out = json!({"update": update});
