@@ -116,8 +116,8 @@ pub(super) fn type_with_overtype_caret(s: &mut Session, text: &str, overtyped: b
 
 /// `text.insert`: type `text` at the selection as the keyboard does (AutoCorrect and
 /// AutoFormat unless `raw`), or, with `paragraphs`, line by line with Enter between. A single
-/// trigger character records the IME outcome, and list, AutoCorrect, dash and double-space
-/// AutoFormat run as a separate undo step when they rewrite the paragraph.
+/// trigger character or a word-ending IME commit runs AutoCorrect, and list, dash and double-space
+/// AutoFormat run on their own keyboard trigger. Rewrites get a separate undo step.
 pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     let text = p::req_str(v, "text")?;
     let raw = p::bool(v, "raw").unwrap_or(false);
@@ -135,7 +135,9 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
         transformed: smart_quote.is_some(),
         selection_changed: false,
     };
-    let trigger = text.chars().count() == 1 && text.chars().all(|c| c == ' ' || ",.;:!?".contains(c));
+    // An input method can deliver the word and its finishing space or punctuation in one commit.
+    // Treat that boundary like the corresponding key without changing scripted bulk insertions.
+    let trigger = text.chars().next_back().is_some_and(|c| c == ' ' || ",.;:!?".contains(c)) && (s.is_ime_command() || text.chars().count() == 1);
     if raw || !trigger {
         s.set_ime_edit_outcome(outcome);
         return sel_result(s);
