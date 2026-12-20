@@ -834,6 +834,9 @@ fn main() -> eframe::Result {
         };
         // The interface language: the saved choice, else the system's.
         let lang = wordcraft_ui_egui::i18n::Lang::from_pref(&settings.lock().get().language);
+        // A startup document can open an add-in before the first frame; its `initialize` carries
+        // `host.language`, so set the language before those files open.
+        wordcraft_plugin::set_host_language(lang.code());
         let (file_service, panels) = FileService::new(Wake::new(wake.clone()));
         let host = Arc::new(
             Host::builder(wordcraft_ui_egui::APP)

@@ -457,6 +457,9 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     // Macros need a macro-enabled format: Notes.docx is saved as Notes.docm (the .docx is left alone).
     let asked = path.clone();
     let path = crate::io::macro_enabled_path(&s.doc, &asked).unwrap_or(path);
+    // The stamp checked above belongs to the file the save was asked for; a redirected
+    // macro-enabled sibling must not be required to match it (#8297).
+    let unchanged = if path == asked { unchanged } else { None };
     let renamed = (path != asked).then(|| asked.to_string_lossy().into_owned());
     // Whoever asked agreed to replace the name they gave, not the macro-enabled one: another
     // file already there under that name is left alone. This comes before the password is
