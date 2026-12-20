@@ -76,14 +76,19 @@
   var real = {};
   var started = false;
   var waiting = [];
+  var failed = null;
   var early = { initialize: undefined, actions: [] };
   function later(get) {
     return function () {
       var args = arguments;
       if (started) return get().apply(null, args);
+      if (failed) return Promise.reject(failed);
       return new Promise(function (resolve, reject) {
-        waiting.push(function () {
-          try { resolve(get().apply(null, args)); } catch (e) { reject(e); }
+        waiting.push({
+          run: function () {
+            try { resolve(get().apply(null, args)); } catch (e) { reject(e); }
+          },
+          reject: reject
         });
       });
     };
@@ -150,9 +155,11 @@
       early.actions.splice(0).forEach(function (a) {
         try { real.Office.actions.associate(a[0], a[1]); } catch (e) { console.error(e); }
       });
-      waiting.splice(0).forEach(function (call) { call(); });
+      waiting.splice(0).forEach(function (call) { call.run(); });
     }).catch(function (e) {
       console.error("WordCraft Office.js failed to start", e);
+      failed = e instanceof Error ? e : new Error(String(e));
+      waiting.splice(0).forEach(function (call) { call.reject(failed); });
     });
   });
 })();
