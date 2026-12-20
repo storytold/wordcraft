@@ -517,6 +517,9 @@ impl Plugin {
                 b.remove(i);
             }
         });
+        // refresh() may have found this plugin blocked while this request held its state lock;
+        // now that the request is done, stop the process the blocked state calls for.
+        self.stop_if_blocked();
         // Failing for good blocks the add-ins that need this one.
         if self.failed() != was_failed {
             refresh();
@@ -602,6 +605,19 @@ impl Plugin {
             return Err(e.message);
         }
         Ok(conn)
+    }
+
+    /// Stops a blocked plugin's process if it is still running (refresh() skips it while a
+    /// request holds the state lock).
+    fn stop_if_blocked(&self) {
+        if !self.is_blocked() {
+            return;
+        }
+        let mut guard = lock(&self.state);
+        *lock(&self.notifier) = None;
+        if let State::Running(conn) = std::mem::replace(&mut guard.0, State::Idle) {
+            conn.shutdown();
+        }
     }
 
     /// Starts the process when it isn't running (protocol 2: a transport runs while it's in a
