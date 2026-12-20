@@ -342,6 +342,7 @@ impl Paragraph {
 
     /// Merge adjacent equal runs and drop empty ones.
     pub fn normalize(&mut self) {
+        crate::work::steps(self.runs.len());
         // Runs must end on character boundaries and cover the text exactly (never expected, but
         // files lie): clamp each end to the text, push it past a split character, pad the tail.
         let n = self.text.len();

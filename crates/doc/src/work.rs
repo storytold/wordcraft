@@ -1,5 +1,5 @@
 //! A step counter for linear-time tests across crates. It records paragraph object-lookup
-//! character walks, block and path walks, and page items inspected by layout's object lookups,
+//! character walks, runs normalized, block and path walks, and page items inspected by layout's object lookups,
 //! including non-objects and misses. Engine tests measure connector rerouting with this counter.
 //! Enabled in this crate's tests and by the test-support feature for callers' tests. In the app
 //! the count is nothing.

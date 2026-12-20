@@ -4,6 +4,107 @@ use wordcraft_layout::display::{DisplayOptions, Draw, page_display};
 
 use crate::Session;
 
+/// With alternating formatting a repeated join normalizes the growing run list on
+/// every step. Count that work and document walks, independent of machine speed.
+#[test]
+fn resolving_eight_times_as_many_paragraph_marks_takes_near_linear_work() {
+    use wordcraft_doc::{CharProps, Paragraph, Revision, RevisionKind, StoryRef, para_block};
+
+    fn resolve(n: usize, command: &str) -> u64 {
+        let accept = command == "review.acceptAll" || command == "review.accept";
+        let named = command == "review.accept";
+        let mut doc = Document::new();
+        let mut change = Revision::new(if accept { RevisionKind::Delete } else { RevisionKind::Insert }, "Author", "");
+        if named {
+            change.move_name = Some("Move1".into());
+            doc.revisions.push(Revision { kind: RevisionKind::Insert, ..change.clone() });
+        }
+        let id = doc.revisions.len() as u32;
+        doc.revisions.push(change);
+        doc.body = (0..n)
+            .map(|i| {
+                let bold = i.is_multiple_of(2);
+                let mut p = Paragraph::with_text(if bold { "A" } else { "é" }, CharProps { bold: Some(bold), ..Default::default() });
+                if i + 1 == n {
+                    p.mark.italic = Some(true);
+                    // Accept just the destination. Its named source spans the other marks.
+                    p.mark.ins = named.then_some(0);
+                } else if accept {
+                    p.mark.del = Some(id);
+                } else {
+                    p.mark.ins = Some(id);
+                }
+                para_block(p)
+            })
+            .collect();
+        let mut s = Session::new(doc);
+        s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+        let work = wordcraft_doc::work::count(|| {
+            s.run(command, &json!({})).unwrap();
+        });
+        let joined = s.doc.body[0].as_para().unwrap();
+        assert_eq!(s.doc.body.len(), 1);
+        assert_eq!(joined.text, "Aé".repeat(n / 2));
+        assert_eq!(joined.runs.len(), n);
+        assert_eq!(joined.mark.italic, Some(true));
+        assert!(joined.mark.ins.is_none() && joined.mark.del.is_none());
+        work
+    }
+
+    for command in ["review.acceptAll", "review.rejectAll", "review.accept"] {
+        let small = resolve(128, command);
+        let large = resolve(1024, command);
+        assert!(large < 16 * small, "{command}: {small} -> {large} steps");
+    }
+}
+
+#[test]
+fn bulk_joins_shift_the_selected_cell_and_keep_section_links_and_control_markers() {
+    use std::sync::Arc;
+
+    use wordcraft_doc::para::InlineObject;
+    use wordcraft_doc::{Block, Paragraph, PartKind, Path, Pos, Revision, RevisionKind, StoryRef, para_block};
+
+    let mut doc = Document::from_text("\nA\nB\n");
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Author", ""));
+    let header = doc.add_part(PartKind::Header, Document::from_text("header").body);
+    for i in 0..3 {
+        doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap().mark.del = Some(0);
+    }
+    let first = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    first.section.get_or_insert_default().headers.default = Some(header);
+    doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.style = Some("Heading1".into());
+
+    let mut table = wordcraft_doc::table::Table::new(1, 1, 100.0);
+    let mut left = Paragraph::with_text("L", Default::default());
+    left.insert_object(0, InlineObject::ControlStart { control: Default::default() }, &Default::default()).unwrap();
+    left.mark.del = Some(0);
+    let mut right = Paragraph::with_text("é", Default::default());
+    right.insert_object(right.len(), InlineObject::ControlEnd, &Default::default()).unwrap();
+    let mut trailing = Paragraph::new();
+    trailing.mark.del = Some(0);
+    table.rows[0].cells[0].blocks = vec![para_block(left), para_block(right), para_block(trailing)];
+    doc.body.insert(3, Arc::new(Block::Table(table)));
+
+    let mut s = Session::new(doc);
+    let cell = |table, para, off| Pos::new(StoryRef::Body, Path(vec![table, 0, 0, para]), off);
+    s.sel = crate::Selection { anchor: cell(3, 2, 0), focus: cell(3, 0, 0) };
+    let before = (s.doc.body.clone(), s.sel.clone());
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let body = s.doc.body[0].as_para().unwrap();
+    assert_eq!(body.text, "AB");
+    assert_eq!(body.props.style.as_deref(), Some("Heading1"));
+    assert_eq!(s.doc.last_section.headers.default, Some(header));
+    let joined = s.doc.para_at(&cell(1, 0, 0)).unwrap();
+    assert_eq!(joined.text, "\u{fffc}Lé\u{fffc}");
+    assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), 1);
+    assert_eq!(s.sel.anchor, cell(1, 0, joined.len()));
+    assert_eq!(s.sel.focus, cell(1, 0, 0));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.body, before.0);
+    assert_eq!(s.sel, before.1);
+}
+
 /// What the first page draws with the session's Track Changes Options.
 fn draws(s: &mut Session) -> (Vec<Draw>, f32) {
     let l = s.layout();
