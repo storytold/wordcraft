@@ -265,6 +265,12 @@ mod install {
         assert!(unpack(b"not a zip", &root).unwrap_err().contains("not a zip"));
         assert!(unpack(&zip(&[("README.md", b"hi", 0o644)]), &root).unwrap_err().contains("plugin.json"));
         assert!(unpack(&zip(&[("plugin.json", &manifest(".."), 0o644)]), &root).is_err(), "an id can't climb out of the folder");
+        let first = manifest("acme.dup");
+        let second = manifest("acme.other");
+        assert!(
+            unpack(&zip(&[("pkg/./plugin.json", &first, 0o644), ("pkg/plugin.json", &second, 0o644)]), &root).unwrap_err().contains("listed twice"),
+            "two entries may not map to one output file"
+        );
         assert!(unpack(&zip(&[("plugin.json", b"{", 0o644)]), &root).is_err());
         // Paths escaping the plugin folder are skipped, not written.
         let m = manifest("acme.safe");
