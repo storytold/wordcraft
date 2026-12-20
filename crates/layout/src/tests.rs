@@ -14221,6 +14221,64 @@ fn autofit_sizes_columns_by_their_content() {
     assert_eq!(n, 1, "the word is broken over {n} lines");
 }
 
+/// #11535: empty unnumbered paragraphs contribute margins, but their indents alone
+/// cannot squeeze adjacent text columns. A labelled empty list item still needs room.
+#[test]
+fn autofit_empty_cell_indents_do_not_squeeze_text_columns() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{NumRef, ParaProps};
+    use wordcraft_doc::styles::{Style, StyleKind};
+
+    let dimensions = |indent: f32, listed: bool, label: &str| {
+        let mut d = Document::from_text("After");
+        let mut t = Table::new(1, 4, 468.0);
+        let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+        Arc::make_mut(&mut d.styles).upsert(Style {
+            id: "CalendarList".into(),
+            name: "Calendar List".into(),
+            kind: StyleKind::Paragraph,
+            para: ParaProps { numbering: Some(NumRef { num, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+        for (i, cell) in t.rows[0].cells.iter_mut().enumerate() {
+            cell.props.width = None;
+            let mut p = Paragraph::with_text(if i == 3 { label } else { "" }, Default::default());
+            if i < 3 {
+                p.props.indent_left = Some(indent);
+                p.props.indent_right = Some(indent / 2.0);
+                if listed {
+                    p.props.style = Some("CalendarList".into());
+                }
+            }
+            cell.blocks = vec![wordcraft_doc::para_block(p)];
+        }
+        let measured = crate::measure_table_columns(&d, &t);
+        d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+        let layout = lay(&d);
+        let widths: Vec<_> = layout.pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Placed::Cell { rect, table, .. } if table == &Path::top(0) => Some(rect.w),
+                _ => None,
+            })
+            .collect();
+        let lines = para_at(&layout, &[0, 0, 3, 0])[0].2;
+        (widths, lines, measured)
+    };
+
+    let label = "A calendar label that should fit on one line";
+    let baseline = dimensions(0.0, false, label);
+    let indented = dimensions(120.0, false, label);
+    assert_eq!(baseline.1, 1, "the label fits on an ordinary table");
+    assert_eq!(indented.0, baseline.0, "empty cells have the same laid-out widths with or without indents");
+    assert_eq!(indented.1, baseline.1, "the label continues to fit");
+    assert_eq!(indented.2, baseline.2, "AutoFit to Contents uses the same content widths");
+    assert_eq!(dimensions(120.0, false, "").0, dimensions(0.0, false, "").0, "an entirely empty table keeps its grid");
+    let listed = dimensions(120.0, true, label);
+    assert!(listed.0[0] > indented.0[0] && listed.2[0].0 > indented.2[0].0, "empty numbered cells still need room for their label and indent");
+}
+
 #[test]
 fn autofit_handles_spanning_cells_long_words_and_empty_tables() {
     crate::test_fonts();
