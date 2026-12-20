@@ -145,7 +145,9 @@ pub fn install_fetched(
 ) -> CmdResult {
     check_conflicts(&fetched.manifest, force)?;
     let dir = fetched.unpack(root).map_err(CmdError::Failed)?;
-    let mut info = load_from(s, &dir)?;
+    let loaded = load_from(s, &dir);
+    wordcraft_plugin::install::settle_update(&dir, loaded.is_ok());
+    let mut info = loaded?;
     let plugin = fetched.manifest.id.clone();
     info["release"] = json!(fetched.release);
     if with_requirements {
@@ -176,8 +178,10 @@ pub fn install_requirements(s: &mut Session, plugin: &str, root: &std::path::Pat
             if seen.contains(&m.id) || installed.len() + failed.len() >= MAX_INSTALLS {
                 continue;
             }
-            seen.push(m.id.clone());
+            // Only an actual install attempt consumes the id: another dependency later in the
+            // queue may name the download source this entry lacks (#8297).
             let Some(github) = m.github.clone() else { continue };
+            seen.push(m.id.clone());
             let outcome = (|| -> Result<Value, String> {
                 let range = Range::parse(&m.version)?;
                 let fetched = fetch(&github, &range)?;
@@ -191,7 +195,9 @@ pub fn install_requirements(s: &mut Session, plugin: &str, root: &std::path::Pat
                 }
                 check_conflicts(got, force).map_err(|e| e.to_string())?;
                 let dir = fetched.unpack(root)?;
-                load_from(s, &dir).map_err(|e| e.to_string())?;
+                let loaded = load_from(s, &dir).map_err(|e| e.to_string());
+                wordcraft_plugin::install::settle_update(&dir, loaded.is_ok());
+                loaded?;
                 Ok(json!({"id": m.id, "name": got.name, "version": got.version, "release": fetched.release}))
             })();
             match outcome {

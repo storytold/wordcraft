@@ -266,6 +266,22 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+/// Settles the copy an update replaced: after a successful load remove it, after a failed one
+/// put it back (#8297). The process's staging name is derived from the loaded folder.
+pub fn settle_update(dir: &Path, loaded: bool) {
+    let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else { return };
+    let old = root.join(format!(".replaced-{}-{}", name.to_string_lossy(), std::process::id()));
+    if !old.exists() {
+        return;
+    }
+    if loaded {
+        let _ = std::fs::remove_dir_all(&old);
+    } else {
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::rename(&old, dir);
+    }
+}
+
 /// Where an installed plugin came from (its `.craft-source.json`), if it was installed.
 pub fn read_source(dir: &Path) -> Option<Json> {
     let f = std::fs::File::open(dir.join(SOURCE_FILE)).ok()?;
