@@ -9,7 +9,7 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
     let a = s.sel.ordered().0;
     // A collapsed caret applies to the paragraph under it, including an empty paragraph where a
     // user may be starting a list. Skip blanks only when the command has a paragraph selection.
-    let skip_blank = s.prefs.skip_blank_list_paragraphs && !s.sel.is_collapsed();
+    let skip_blank = s.prefs.skip_blank_list_paragraphs && (!s.sel.is_collapsed() || s.cell_range().is_some());
     // Toggle: if every selected nonblank paragraph already has this kind of list, remove it.
     let selected = crate::cmd::selected_paths(s);
     let current: Vec<Option<NumRef>> = selected
@@ -61,6 +61,14 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
     };
     let list_paths: Vec<_> =
         selected.iter().filter(|path| !skip_blank || s.doc.para(a.story, path).is_some_and(|para| !para.is_empty())).cloned().collect();
+    if list_paths.is_empty() {
+        for path in &blank_paths {
+            let para = s.doc.para_mut(a.story, path)?;
+            para.props.numbering = Some(NumRef { num: 0, level: 0 });
+            para.touch();
+        }
+        return sel_result(s);
+    }
     let previous_paths = s.doc.para_paths(a.story);
     let previous = previous_paths.binary_search(&a.path).ok().and_then(|index| index.checked_sub(1));
     let prev_num = previous.and_then(|index| {
@@ -72,18 +80,10 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
                 if skip_blank && para.is_empty() {
                     return None;
                 }
-                Some(para.props.numbering.filter(|n| n.num != 0 && same_kind(&NumRef { level: 0, ..*n })))
+                Some(s.doc.styles.resolve_para(&para.props).numbering.filter(|n| n.num != 0 && same_kind(&NumRef { level: 0, ..*n })))
             })
             .flatten()
     });
-    if list_paths.is_empty() {
-        for path in &blank_paths {
-            let para = s.doc.para_mut(a.story, path)?;
-            para.props.numbering = Some(NumRef { num: 0, level: 0 });
-            para.touch();
-        }
-        return sel_result(s);
-    }
     let num = match prev_num {
         Some(n) => n.num,
         None => match kind {
