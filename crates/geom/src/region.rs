@@ -129,12 +129,19 @@ impl Region {
     /// on its own: numbers (`LC_NUMERIC`, else `LANG`), paper (`LC_PAPER`) and measurement
     /// (`LC_MEASUREMENT`). Empty, `C` and `POSIX` values count as unset.
     pub fn from_locale_vars(var: impl Fn(&str) -> Option<String>, platform: impl FnOnce() -> Option<String>) -> Region {
+        Self::from_locale_vars_with_region(var, || Self::from_tag(&platform().unwrap_or_default()))
+    }
+
+    /// Like [`Self::from_locale_vars`], with a platform fallback that also carries the
+    /// system's paper, measurement and decimal settings. Individual locale variables
+    /// can still override the fallback's paper and measurement independently.
+    pub fn from_locale_vars_with_region(var: impl Fn(&str) -> Option<String>, platform: impl FnOnce() -> Region) -> Region {
         let var = |name: &str| var(name).filter(|v| usable_locale(v));
         if let Some(tag) = var("WORDCRAFT_REGION").or_else(|| var("LC_ALL")) {
             return Region::from_tag(&tag);
         }
-        let base = var("LC_NUMERIC").or_else(|| var("LANG")).unwrap_or_else(|| platform().unwrap_or_default());
-        Region::from_tag(&base).with_paper_and_measurement(var("LC_PAPER").as_deref(), var("LC_MEASUREMENT").as_deref())
+        let base = var("LC_NUMERIC").or_else(|| var("LANG")).map_or_else(platform, |tag| Self::from_tag(&tag));
+        base.with_paper_and_measurement(var("LC_PAPER").as_deref(), var("LC_MEASUREMENT").as_deref())
     }
 
     /// Does a new document start on US Letter here (otherwise A4)?

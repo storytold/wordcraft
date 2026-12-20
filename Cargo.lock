@@ -8864,7 +8864,6 @@ dependencies = [
  "craft-zip",
  "image",
  "serde_json",
- "sys-locale",
  "thiserror 2.0.21",
  "wordcraft-doc",
  "wordcraft-engine",

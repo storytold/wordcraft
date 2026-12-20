@@ -67,27 +67,23 @@ fn session(doc: wordcraft_doc::Document) -> Session {
     s
 }
 
-/// The system region: locale variables, else the platform's preferred locale with the decimal
-/// mark its regional format sets (#11602).
+/// The system region: explicit locale variables, else the platform's regional format (#11605).
 fn system_region() -> wordcraft_engine::Region {
-    region_from(|name| std::env::var(name).ok(), sys_locale::get_locale, || craft::i18n::Region::system().decimal)
+    region_from(|name| std::env::var(name).ok(), craft::i18n::Region::system)
 }
 
 /// [`system_region`] from its inputs. The platform is asked only when no locale variable names
-/// the numbers' locale; only then is its decimal mark (a customised Windows or macOS format) the
-/// one lengths use.
-fn region_from(
-    var: impl Fn(&str) -> Option<String>,
-    platform: impl FnOnce() -> Option<String>,
-    system_mark: impl FnOnce() -> Option<char>,
-) -> wordcraft_engine::Region {
-    let mark = std::cell::Cell::new(None);
-    let mut region = wordcraft_engine::Region::from_locale_vars(var, || {
-        mark.set(system_mark());
-        platform()
-    });
-    region.decimal_mark = mark.get();
-    region
+/// the numbers' locale. Take its actual paper, measurement system and decimal mark as the
+/// window does, including customised settings.
+fn region_from(var: impl Fn(&str) -> Option<String>, platform: impl FnOnce() -> craft::i18n::Region) -> wordcraft_engine::Region {
+    wordcraft_engine::Region::from_locale_vars_with_region(var, || {
+        let system = platform();
+        let mut region = wordcraft_engine::Region::from_tag(&system.numbers);
+        region.letter = Some(system.paper == craft::i18n::Paper::Letter);
+        region.inches = Some(system.measurement == craft::i18n::Measurement::Us);
+        region.decimal_mark = system.decimal;
+        region
+    })
 }
 
 /// The body text for `text`: the plain-text export, so list items keep their bullet or number label.

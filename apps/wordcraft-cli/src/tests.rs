@@ -997,31 +997,40 @@ fn invisible_characters_are_escaped_and_json_lines_still_parse_back() {
     assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), value);
 }
 
-/// #11602: the system's decimal mark applies only when no locale variable names the numbers'
-/// locale; a headless session then reports and writes the same mark as the window.
+/// #11602, #11605: the headless fallback uses the actual regional format, including custom
+/// paper, measurement and decimal settings, unless the locale variables override them.
 #[test]
-fn headless_region_takes_the_system_mark_only_from_the_platform() {
+fn headless_region_takes_the_platform_regional_format() {
+    use craft::i18n::{Measurement, Paper, Region};
     let vars = |pairs: &'static [(&'static str, &'static str)]| move |n: &str| pairs.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string());
-    let us = || Some("en-US".to_string());
-    // No locale variable: the platform's locale with its customised mark.
-    let r = region_from(vars(&[]), us, || Some(','));
-    assert_eq!((r.territory.as_str(), r.decimal()), ("US", ','));
-    // A locale variable names the numbers' locale: the system mark is not asked for.
+    let german = || Region { decimal: Some(','), ..Region::from_tag("de-DE") };
+    let r = region_from(vars(&[]), german);
+    assert_eq!((r.territory.as_str(), r.paper().0, r.units(), r.decimal()), ("DE", "A4", wordcraft_geom::Unit::Centimeters, ','));
+    // Platform settings can be customised independently of the territory.
+    let us = || Region { measurement: Measurement::Metric, paper: Paper::A4, decimal: Some(','), ..Region::from_tag("en-US") };
+    let r = region_from(vars(&[]), us);
+    assert_eq!((r.territory.as_str(), r.paper().0, r.units(), r.decimal()), ("US", "A4", wordcraft_geom::Unit::Centimeters, ','));
+    // A locale variable names the numbers' locale: the platform is not asked.
     for named in [&[("LANG", "en_US.UTF-8")][..], &[("LC_NUMERIC", "en_US.UTF-8")], &[("LC_ALL", "en_US.UTF-8")], &[("WORDCRAFT_REGION", "en-US")]] {
-        let r = region_from(vars(named), us, || panic!("the platform isn't asked when {named:?} is set"));
-        assert_eq!((r.decimal_mark, r.decimal()), (None, '.'), "{named:?}");
+        let r = region_from(vars(named), || panic!("the platform isn't asked when {named:?} is set"));
+        assert_eq!((r.paper().0, r.units(), r.decimal_mark, r.decimal()), ("Letter", wordcraft_geom::Unit::Inches, None, '.'), "{named:?}");
     }
     // `C` names no locale, so the platform (and its mark) decides; C numerics give a point.
-    let r = region_from(vars(&[("LC_ALL", "C")]), || Some("de-DE".to_string()), || Some('.'));
+    let r = region_from(vars(&[("LC_ALL", "C")]), || Region { decimal: Some('.'), ..german() });
     assert_eq!((r.territory.as_str(), r.decimal()), ("DE", '.'));
-    // A locale variable that only sets paper still lets the platform decide the numbers.
-    let r = region_from(vars(&[("LC_PAPER", "de_DE.UTF-8")]), us, || Some(','));
-    assert_eq!((r.decimal(), r.uses_letter()), (',', false));
+    // A locale variable that only sets paper or measurement preserves the other platform answers.
+    let r = region_from(vars(&[("LC_PAPER", "en_US.UTF-8")]), german);
+    assert_eq!((r.decimal(), r.uses_letter(), r.units()), (',', true, wordcraft_geom::Unit::Centimeters));
+    let r = region_from(vars(&[("LC_MEASUREMENT", "en_US.UTF-8")]), german);
+    assert_eq!((r.decimal(), r.uses_letter(), r.units()), (',', false, wordcraft_geom::Unit::Inches));
 
-    // Headless `file.options` reports the same mark and lengths as the window would.
+    // Headless `file.options` reports the region and new documents use its paper.
     let mut s = Session::new(wordcraft_doc::Document::new());
-    s.system_region = region_from(vars(&[]), us, || Some(','));
-    let o = s.run("file.options", &serde_json::json!({"units": "centimeters"})).unwrap();
-    assert_eq!(o["region"]["decimal"], ",");
+    s.system_region = region_from(vars(&[]), german);
+    let o = s.run("file.options", &serde_json::json!({})).unwrap();
+    assert_eq!((o["region"]["paper"].as_str(), o["region"]["decimal"].as_str()), (Some("A4"), Some(",")));
     assert_eq!(s.format_length(72.0), "2,54 cm");
+    s.run("file.new", &serde_json::json!({})).unwrap();
+    let page = &s.doc.last_section;
+    assert_eq!(wordcraft_geom::paper_name(page.page_w, page.page_h), Some("A4"));
 }
