@@ -2,6 +2,7 @@ mod comment_anchors;
 mod comment_ids;
 mod content_controls;
 mod date_fields;
+mod equation_shortcut;
 mod macro_packages;
 mod odt_charts;
 mod odt_fields;

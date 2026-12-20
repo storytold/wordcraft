@@ -411,8 +411,16 @@ impl WordApp {
                 self.enter_window(window);
             }
             let id = fired.command.id.as_str();
-            let params = if fired.command.params.is_null() { json!({}) } else { fired.command.params.clone() };
+            let mut params = if fired.command.params.is_null() { json!({}) } else { fired.command.params.clone() };
             let from_key = fired.source == FireSource::Key;
+            // Alt+= (or its customized binding) can convert an existing LaTeX equation. The
+            // ribbon's Insert New Equation and explicit automation calls still insert.
+            if from_key
+                && id == "insert.equation"
+                && let Some(p) = params.as_object_mut()
+            {
+                p.insert("toggle".into(), Value::Bool(true));
+            }
             let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
 
             let (id, params) = if id == "edit.pasteFormat" && from_key { self.paste_format_command(ctx, fired.mods, params) } else { (id, params) };
