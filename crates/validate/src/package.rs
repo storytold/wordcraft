@@ -2843,6 +2843,15 @@ fn valid_extension(raw: &str) -> bool {
     true
 }
 
+/// The `type/subtype` essence of a content type string, with any `;...` parameter suffix and
+/// ASCII whitespace preceding `;` stripped.
+pub(crate) fn media_essence(ct: &str) -> &str {
+    match ct.find(';') {
+        Some(semi) => ct[..semi].trim_end_matches(|c: char| c.is_ascii_whitespace()),
+        None => ct,
+    }
+}
+
 /// Whether a validated `type/subtype` essence denotes XML (`+xml` suffix, `text/xml`, or
 /// `application/xml`), evaluated once at manifest parse time.
 fn is_xml_media_type(ty: &str, subtype: &str) -> bool {
@@ -2857,7 +2866,7 @@ fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
         Some(semi) => (&raw[..semi], Some(&raw[semi..])),
         None => (raw, None),
     };
-    let media = if params_raw.is_some() { media_raw.trim_end_matches(|c: char| c.is_ascii_whitespace()) } else { media_raw };
+    let media = media_essence(raw);
     let (ty, subtype) = media.split_once('/')?;
     if !is_media_token(ty) || !is_media_token(subtype) {
         return None;
