@@ -49,7 +49,7 @@ pub(crate) enum Membership {
 pub(crate) fn owner_scopes(pkg: &Package) -> Vec<OwnerContext> {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.entries*1,type.BTreeSet*1,type.Vec*2";
+        collections: "field.content_types*1,field.entries*1,type.BTreeSet*2,type.Vec*2";
         scope: "explicit nearest-story-root graph; each glossary-typed part is its own root; shared membership retained; Unowned and Unknown distinct";
         loss: "missing/truncated manifest or relationships; unavailable entry identity; graph traversal/fanout budget";
         fallback: "never substitute main for unreached references; incomplete discovery yields Unknown; only named package-registry consumers may admit unowned declarations";
@@ -57,11 +57,13 @@ pub(crate) fn owner_scopes(pkg: &Package) -> Vec<OwnerContext> {
     }
 
     let mut scopes = Vec::new();
+    let mut seen = BTreeSet::new();
     if let Resolution::One(main) = &pkg.main {
+        seen.insert(main.to_ascii_lowercase());
         scopes.push(OwnerContext::Main(main.clone()));
     }
     if let Resolution::One(glossary) = &pkg.glossary
-        && !scopes.iter().any(|o| o.root().is_some_and(|r| r.eq_ignore_ascii_case(glossary)))
+        && seen.insert(glossary.to_ascii_lowercase())
     {
         scopes.push(OwnerContext::Glossary(glossary.clone()));
     }
@@ -72,7 +74,7 @@ pub(crate) fn owner_scopes(pkg: &Package) -> Vec<OwnerContext> {
         .map(|e| e.name.clone())
         .collect();
     for root in roots {
-        if !scopes.iter().any(|o| o.root().is_some_and(|r| r.eq_ignore_ascii_case(&root))) {
+        if seen.insert(root.to_ascii_lowercase()) {
             scopes.push(OwnerContext::Glossary(root));
         }
     }
@@ -310,5 +312,67 @@ mod tests {
         assert!(graph.unknown("word/orphan.xml"));
         assert!(graph.owners("word/orphan.xml").is_empty());
         assert!(PackageRegistryContext::new(&graph).contexts("word/orphan.xml").is_empty());
+    }
+
+    #[test]
+    fn owner_scopes_preserves_ascii_folding_and_order() {
+        let glossary_xml = format!(r#"<w:glossaryDocument {}><w:docParts/></w:glossaryDocument>"#, common::NS);
+        let mut doc = common::Doc::minimal();
+        for name in [
+            "word/g_main/document.xml",
+            "word/g_rel/document.xml",
+            "word/b/document.xml",
+            "word/B/document.xml",
+            "word/a/document.xml",
+            "word/caf\u{00e9}/document.xml",
+            "word/caf\u{00c9}/document.xml",
+            "word/CAF\u{00c9}/document.xml",
+            "word/dir_g/document.xml",
+        ] {
+            doc.add_with_override(name, common::CT_GLOSSARY, glossary_xml.clone());
+        }
+        let mut pkg = package::load(&doc.build(), &mut Acc::default()).unwrap();
+        // Exercise pkg.main and pkg.glossary winning with their own casing over ASCII-case-equal
+        // glossary-typed entries, plus a leading-slash entry that eq_ignore_ascii_case must keep
+        // distinct from its unslashed spelling.
+        pkg.main = Resolution::One("word/G_MAIN/document.xml".to_string());
+        pkg.glossary = Resolution::One("word/G_REL/document.xml".to_string());
+        pkg.entries.push(package::Entry {
+            name: "/word/a/document.xml".to_string(),
+            bytes: None,
+            is_dir: false,
+            decoded: None,
+            decode_error: None,
+            content_unavailable: false,
+        });
+        // Directory entry must be ignored even though its override is GLOSSARY_CONTENT_TYPE.
+        if let Some(entry) = pkg.entries.iter_mut().find(|e| e.name == "word/dir_g/document.xml") {
+            entry.is_dir = true;
+        }
+        assert_eq!(
+            owner_scopes(&pkg),
+            vec![
+                OwnerContext::Main("word/G_MAIN/document.xml".to_string()),
+                OwnerContext::Glossary("word/G_REL/document.xml".to_string()),
+                // Leading slash sorts before 'w' (0x2f < 0x77) and stays distinct from "word/a/document.xml".
+                OwnerContext::Glossary("/word/a/document.xml".to_string()),
+                // Original-case byte order: 'B' (0x42) < 'C' (0x43) < 'a' (0x61) < 'b' (0x62) < 'c' (0x63).
+                OwnerContext::Glossary("word/B/document.xml".to_string()),
+                OwnerContext::Glossary("word/CAF\u{00c9}/document.xml".to_string()),
+                OwnerContext::Glossary("word/a/document.xml".to_string()),
+                // Non-ASCII 'é' (0xc3 0xa9) stays distinct from 'É' (0xc3 0x89).
+                OwnerContext::Glossary("word/caf\u{00e9}/document.xml".to_string()),
+            ]
+        );
+
+        // Main ASCII-case-equal to pkg.glossary suppresses the duplicate glossary scope.
+        pkg.glossary = Resolution::One("WORD/g_main/DOCUMENT.XML".to_string());
+        pkg.entries.clear();
+        assert_eq!(owner_scopes(&pkg), vec![OwnerContext::Main("word/G_MAIN/document.xml".to_string())]);
+
+        // Empty scopes fall back to OwnerContext::Fallback.
+        pkg.main = Resolution::Absent;
+        pkg.glossary = Resolution::Absent;
+        assert_eq!(owner_scopes(&pkg), vec![OwnerContext::Fallback]);
     }
 }
