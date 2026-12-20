@@ -335,6 +335,48 @@ fn edit_header_from_the_body_links_to_previous_sections() {
 }
 
 #[test]
+fn header_footer_navigation_visits_linked_sections_without_switching_kind() {
+    let mut s = two_pages();
+    for text in ["Section two", "Section three"] {
+        s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+        s.run("text.insert", &json!({"text": text})).unwrap();
+    }
+    let first_end = s.doc.sections()[0].0;
+    for (kind, edit) in [(PartKind::Header, "insert.editHeader"), (PartKind::Footer, "insert.editFooter")] {
+        let first = s.doc.add_part(kind, vec![para_block(Paragraph::with_text("Linked", CharProps::default()))]);
+        let last = s.doc.add_part(kind, vec![para_block(Paragraph::with_text("Separate", CharProps::default()))]);
+        if kind == PartKind::Header {
+            s.doc.section_mut(first_end).headers.default = Some(first);
+            s.doc.last_section.headers.default = Some(last);
+        } else {
+            s.doc.section_mut(first_end).footers.default = Some(first);
+            s.doc.last_section.footers.default = Some(last);
+        }
+        s.touch();
+        let saved_caret = s.sel.clone();
+        s.run(edit, &json!({"page": 0})).unwrap();
+        let before = s.doc.clone();
+        for (command, section, story) in [
+            ("hf.next", 1, first),
+            ("hf.next", 2, last),
+            ("hf.next", 2, last),
+            ("hf.previous", 1, first),
+            ("hf.previous", 0, first),
+            ("hf.previous", 0, first),
+        ] {
+            s.run(command, &json!({})).unwrap();
+            assert_eq!(s.sel.focus.story, StoryRef::Part(story));
+            let page = s.page_hint;
+            assert_eq!(s.layout().pages[page].section, section);
+            assert_eq!(s.hf_section, Some(section));
+        }
+        assert_eq!(s.doc, before, "navigation must leave the section links and content intact");
+        s.run("insert.closeHeader", &json!({})).unwrap();
+        assert_eq!(s.sel, saved_caret);
+    }
+}
+
+#[test]
 fn base64_round_trip() {
     let data = b"hello world!?";
     assert_eq!(base64_decode(&base64_encode(data)).unwrap(), data);

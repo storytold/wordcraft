@@ -246,23 +246,34 @@ fn document_entry(doc: &Document, name: &str, gallery: &str) -> Option<usize> {
     g.iter().position(|e| e.name == name && e.gallery == gallery).or_else(|| g.iter().position(|e| e.name == name))
 }
 
+/// Navigate between sections that display the same kind of story. A linked header or
+/// footer may appear in several sections, each with its own page and section identity.
 pub(super) fn hf_nav(s: &mut Session, dir: i32) -> CmdResult {
+    use wordcraft_doc::PartKind;
     let StoryRef::Part(cur) = s.sel.focus.story else { return Err(CmdError::Disabled("edit a header or footer first".into())) };
-    let mut ids: Vec<u32> = Vec::new();
-    for (_, sect) in s.doc.sections() {
-        for id in [sect.headers.default, sect.headers.first, sect.headers.even, sect.footers.default, sect.footers.first, sect.footers.even]
-            .into_iter()
-            .flatten()
-        {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
+    let header = match s.doc.parts.get(&cur).map(|p| p.kind) {
+        Some(PartKind::Header) => true,
+        Some(PartKind::Footer) => false,
+        _ => return Err(CmdError::Disabled("edit a header or footer first".into())),
+    };
+    let section = crate::cmd::page::hf_section_of_focus(s);
+    let layout = s.layout();
+    let shown = |p: &wordcraft_layout::Page| if header { p.header_story } else { p.footer_story };
+    let slot = layout.pages.get(s.page_hint).filter(|p| p.section == section && shown(p) == Some(cur)).map(|p| p.hf_slot);
+    // Stay in the same slot if the adjacent section actually shows it. Otherwise take
+    // the closest displayed page in that section. Skip sections with no existing story;
+    // navigation is a pure command and must not create one.
+    let next = layout
+        .pages
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| if dir > 0 { p.section > section } else { p.section < section })
+        .filter_map(|(page, p)| shown(p).filter(|id| s.doc.parts.contains_key(id)).map(|id| (page, p, id)))
+        .min_by_key(|(page, p, _)| (p.section.abs_diff(section), slot.is_some_and(|slot| p.hf_slot != slot), page.abs_diff(s.page_hint)));
+    if let Some((page, _, id)) = next {
+        s.sel = Selection::caret(s.doc.start_of(StoryRef::Part(id)));
+        s.set_page_hint(page);
     }
-    let i = ids.iter().position(|x| *x == cur).unwrap_or(0) as i32;
-    let n = ids.len().max(1) as i32;
-    let next = ids.get(((i + dir).rem_euclid(n)) as usize).copied().unwrap_or(cur);
-    s.sel = Selection::caret(s.doc.start_of(StoryRef::Part(next)));
     sel_result(s)
 }
 
