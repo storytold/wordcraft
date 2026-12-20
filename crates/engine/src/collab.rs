@@ -1104,13 +1104,11 @@ fn read_recovery(s: &Session, plugin: &str, room: &str) -> Option<(Vec<u8>, u64)
 
 fn remove_recovery(s: &Session, plugin: &str, room: &str, owner: u64) {
     let Some(dir) = &s.collab.recovery_dir else { return };
-    let Some(text) = room_file::read(dir, &recovery_name(plugin, room)) else { return };
-    let Some(v) = serde_json::from_str::<Json>(&text).ok() else { return };
-    // Only the session that wrote (or restored) this exact checkpoint may remove it: another
-    // session with the same room name owns a newer file (#8297).
-    if v.get("owner").and_then(Json::as_u64) == Some(owner) {
-        room_file::remove(dir, &recovery_name(plugin, room));
-    }
+    // The owner comparison and removal happen under the same cross-process lock as the write:
+    // a replacement written after a stale read is not removed (#8297).
+    room_file::remove_if(dir, &recovery_name(plugin, room), |text| {
+        serde_json::from_str::<Json>(text).ok().and_then(|v| v.get("owner").and_then(Json::as_u64)) == Some(owner)
+    });
 }
 
 /// The story as awareness names it.
