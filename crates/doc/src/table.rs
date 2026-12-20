@@ -83,8 +83,13 @@ pub const MAX_TABLE_DEPTH: usize = 18;
 fn resize_span(span: &mut u32, width: &mut Option<f32>, grid: &[f32], start: usize, count: usize) {
     let count = count.min(MAX_COLS);
     *span = count as u32;
-    if width.is_some() {
-        *width = grid.get(start..start + count).filter(|cols| !cols.is_empty()).map(|cols| cols.iter().sum());
+    // A row can extend past the explicit grid. Only a full set of columns can replace its hint.
+    if count == 0 {
+        *width = None;
+    } else if let Some(w) = width
+        && let Some(cols) = grid.get(start..start.saturating_add(count))
+    {
+        *w = cols.iter().sum();
     }
 }
 
@@ -765,6 +770,32 @@ mod tests {
         assert_eq!((row.first_grid(), row.grid_after()), (0, 0));
         assert_eq!((row.props.w_before, row.props.w_after), (None, None));
         assert_eq!(t.cols(), t.grid.len());
+    }
+
+    #[test]
+    fn a_gap_past_the_explicit_grid_keeps_its_preferred_width() {
+        let mut t = Table::new(3, 2, 200.0);
+        let row = &mut t.rows[1];
+        row.cells.pop();
+        row.props.grid_after = 2;
+        let hint = Some(175.0);
+        row.props.w_after = hint;
+        // The last row has a fully covered gap but no preferred width to update.
+        t.rows[2].cells.pop();
+        t.rows[2].props.grid_after = 1;
+        assert!(t.cols() > t.grid.len());
+
+        // One skipped column has no grid width. Inserting another leaves only a partial sum.
+        t.insert_col(2);
+        assert_eq!(t.rows[1].grid_after(), 3);
+        assert_eq!(t.rows[1].props.w_after, hint);
+        assert_eq!(t.rows[2].props.w_after, None);
+        t.delete_col(2);
+        assert_eq!(t.rows[1].props.w_after, hint);
+        // Even with no explicit columns left in the gap, the row still skips a column.
+        t.delete_col(1);
+        assert_eq!(t.rows[1].grid_after(), 1);
+        assert_eq!(t.rows[1].props.w_after, hint);
     }
 
     #[test]
