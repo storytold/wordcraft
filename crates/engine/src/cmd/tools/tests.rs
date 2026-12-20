@@ -1956,6 +1956,21 @@ fn a_failing_macro_step_keeps_its_error_kind() {
     let err = s.run("tools.macros", &json!({"run": "params"})).unwrap_err();
     assert!(matches!(err, crate::CmdError::Params(_)), "{err:?}");
     assert!(format!("{err}").contains("macro `params` stopped at step 1 of 1"), "{err}");
+    s.run("tools.macros", &json!({"define": {"name": "empty", "steps": [{"command": "edit.paste", "params": {}}]}})).unwrap();
+    let err = s.run("tools.macros", &json!({"run": "empty"})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::ClipboardEmpty), "the empty-clipboard kind is preserved: {err:?}");
+}
+
+/// A macro longer than the runner's step limit is refused before any step runs, rather than
+/// running a prefix and reporting success for the full stored length.
+#[test]
+fn a_macro_longer_than_the_step_limit_is_refused() {
+    let mut s = Session::new(Document::new());
+    let steps: Vec<_> = (0..10_001).map(|_| json!({"command": "no.suchCommand", "params": {}})).collect();
+    s.run("tools.macros", &json!({"define": {"name": "long", "steps": steps}})).unwrap();
+    let err = s.run("tools.macros", &json!({"run": "long"})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(_)), "{err:?}");
+    assert!(format!("{err}").contains("10,001 steps"), "{err}");
 }
 
 #[test]

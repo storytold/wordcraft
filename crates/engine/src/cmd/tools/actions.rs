@@ -164,9 +164,13 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(n) = p::str(v, "run") {
         let steps = s.macros.get(n).cloned().ok_or_else(|| CmdError::Params(format!("no macro `{n}`")))?;
-        let total = steps.iter().take(10_000).filter(|(id, _)| id != "tools.macros").count();
+        // Refuse rather than run a prefix and report success for the full stored length.
+        if steps.len() > 10_000 {
+            return Err(CmdError::Params(format!("macro `{n}` has {} steps; at most 10,000 can run", steps.len())));
+        }
+        let total = steps.iter().filter(|(id, _)| id != "tools.macros").count();
         let mut applied = 0;
-        for (id, params) in steps.iter().take(10_000) {
+        for (id, params) in steps.iter() {
             if id == "tools.macros" {
                 continue;
             }
