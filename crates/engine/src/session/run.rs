@@ -479,7 +479,7 @@ impl Session {
             edit_after_before,
             results_selection_before,
         } = context;
-        let selection_only = std::mem::take(&mut self.selection_only_edit);
+        let mut selection_only = std::mem::take(&mut self.selection_only_edit);
         let mut no_op = false;
         let mut rerouted = false;
         if spec.mutates {
@@ -542,6 +542,10 @@ impl Session {
                     self.join_anchor = false;
                 }
             }
+        }
+        if rerouted {
+            // A connector reroute changed the document: report and record it as content.
+            selection_only = false;
         }
         self.clamp_selection();
         let edit_after = self.edit_after.take().unwrap_or_else(|| self.sel.clone());
