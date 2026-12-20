@@ -24,10 +24,11 @@ the two agree, and this page has the detail that one leaves to WordCraft.
 **Share**, at the right end of the tab strip. Not in a session, it opens the Share dialog: start
 a live session from this document or join one, pick the connection (the transport add-in), your
 name and colour, and for a new session whether it's encrypted end to end; joining takes the
-invitation link. The dialog runs the transport's own `share` or `join` command; its answer names
-the room, and WordCraft joins it. With no transport add-in loaded, Share does what it does
-without live sessions: File › Export, a copy to send. Joining replaces the open document with the room's,
-so a document with unsaved changes asks first ("Discard my unsaved changes").
+  invitation link. The dialog runs the transport's own `share` or `join` command; its answer names
+  the room, and WordCraft joins it. An encrypted session keeps no plaintext recovery checkpoint
+  (see **Recovery**). With no transport add-in loaded, Share does what it does
+  without live sessions: File › Export, a copy to send. Joining replaces the open document with the room's,
+  so a document with unsaved changes asks first ("Discard my unsaved changes").
 
 In a session, the button carries a dot for the session's state (green: live; amber: connecting or
 joining; red: offline, editing goes on here) and opens the session popover: the state and room,
@@ -190,9 +191,12 @@ they stay with their text.
 - **Offline.** When the transport reports `offline` or exits, editing goes on; an exited
   transport is started again after 3 s and the room rejoins with `sync1`, which merges both
   sides' edits.
-- **Recovery.** Every 30 s the desktop app writes the room's whole state into
+- **Recovery.** Every 30 s the desktop app writes an unencrypted room's whole state into
   `<settings folder>/live-sessions/room-<hash>.json`; joining that room again (`mode: join`) merges it
-  first, so offline edits made before a crash aren't lost. Leaving deletes the file.
+  first, so offline edits made before a crash aren't lost. An encrypted room deliberately writes no
+  plaintext checkpoint: local edits not yet in the room can be lost if the app crashes, so the
+  recovery procedure is for unencrypted rooms. Leaving deletes the checkpoint this session owns
+  (restored or wrote), not another session's file with the same room name.
 - **Another document**: opening or making another document ends the session (the transport is
   told).
 - **Viewers** (`role: view`) can't edit; anything that changes their document goes back to the

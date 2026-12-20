@@ -149,6 +149,9 @@ pub struct Room {
     notices: Vec<String>,
     /// This person is typing in the chat (awareness `typing: true`).
     typing: bool,
+    /// This session restored or wrote the room's recovery checkpoint, so leaving may remove it.
+    /// A different session with the same room name must not delete another's copy (#8297).
+    recovery_owned: bool,
 }
 
 impl Room {
@@ -399,6 +402,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
     let client_id = wordcraft_collab::new_client_id();
     let mut replica = Replica::new(client_id);
     let mut joining = mode == "join";
+    let mut recovery_owned = false;
     if mode == "share" {
         // The title: as given, else the file's name; an unsaved document has none.
         let title =
@@ -406,6 +410,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         replica.seed(&s.doc, &title).map_err(|e| CmdError::Failed(e.to_string()))?;
         s.doc.set_id_space(replica.id_space());
     } else if let Some(state) = read_recovery(s, &room) {
+        recovery_owned = true;
         // Our own edits from before a crash: merged with the room's when it answers.
         if replica.apply_update(&state).is_ok()
             && let Ok(Some(r)) = replica.refresh(&s.doc)
@@ -442,6 +447,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         in_memory,
         notices: vec![],
         typing: false,
+        recovery_owned,
     };
     // A room's undo is the person's own: the document's history starts here.
     s.reset_history();
@@ -547,7 +553,9 @@ fn leave_room(s: &mut Session, reason: Option<&str>, tell: bool) {
         notify(&r, "collab/leave", json!({"room": r.room, "reason": reason.unwrap_or("left")}));
     }
     s.collab.answers.extend(std::mem::take(&mut *r.outbox.borrow_mut()));
-    remove_recovery(s, &r.room);
+    if r.recovery_owned {
+        remove_recovery(s, &r.room);
+    }
     // The room's document is an ordinary one again: its own undo starts afresh; new ids as
     // usual. Another document that is active now keeps its history; a closed one needs nothing.
     let ordinary = |s: &mut Session| {
@@ -992,8 +1000,8 @@ impl Session {
 
     /// Writes [`Session::collab_recovery`] into the recovery folder (the app does this with its
     /// recovery timer).
-    pub fn save_collab_recovery(&self) {
-        let Some(dir) = &self.collab.recovery_dir else { return };
+    pub fn save_collab_recovery(&mut self) {
+        let Some(dir) = self.collab.recovery_dir.clone() else { return };
         // An encrypted room's full state is not written in the clear: recovery would make a
         // readable copy of the document the user protected (#8297).
         if self.collab.room.as_ref().is_some_and(|r| r.key.is_some()) {
@@ -1001,8 +1009,10 @@ impl Session {
         }
         let Some((room, plugin, state)) = self.collab_recovery() else { return };
         let body = json!({"room": room, "plugin": plugin, "update": wordcraft_collab::b64_encode(&state)});
-        if let Err(e) = room_file::write(dir, &recovery_name(&room), &body.to_string()) {
+        if let Err(e) = room_file::write(&dir, &recovery_name(&room), &body.to_string()) {
             log::warn!("collab: can't keep the room's state for recovery: {e}");
+        } else if let Some(r) = self.collab.room.as_mut().filter(|r| r.room == room) {
+            r.recovery_owned = true;
         }
     }
 
