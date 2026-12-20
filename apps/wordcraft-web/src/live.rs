@@ -564,6 +564,12 @@ impl Live {
                         log::warn!("craft-live: permission denied: {why}");
                         self.denied = Some(why);
                     }
+                    Some(Frame::QueryAwareness) => {
+                        // A peer asked for presence now; answer with our current awareness.
+                        self.deliver(s, std::mem::take(&mut batch));
+                        s.collab_awareness_now();
+                        self.pump(s);
+                    }
                     Some(f) => {
                         if let Some(m) = self.to_engine(f) {
                             batch.push(m);

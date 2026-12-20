@@ -1189,6 +1189,12 @@ fn read_styles<T: ReadTxn>(txn: &T, d: &mut Document) {
 fn read_numbering<T: ReadTxn>(txn: &T, d: &mut Document) {
     let Some(r) = txn.get_map("numbering") else { return };
     if r.len(txn) == 0 {
+        // The shared map exists and is empty: the definitions were all removed (an undone list),
+        // so drop the stale ones instead of leaving references without definitions. The allocator
+        // state lives outside these vectors and is retained.
+        let numbering = Arc::make_mut(&mut d.numbering);
+        numbering.abstracts.clear();
+        numbering.nums.clear();
         return;
     }
     let mut abstracts = Vec::new();

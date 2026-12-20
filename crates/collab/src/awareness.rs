@@ -145,10 +145,12 @@ impl Awareness {
         Ok(changed)
     }
 
-    /// Forgets peers not heard of for [`TIMEOUT_MS`] and those that left. Returns whether any went.
+    /// Forgets peers not heard of for [`TIMEOUT_MS`]. A peer that left keeps its clock (without a
+    /// visible state) until then, so a replayed older update cannot bring it back. Returns whether
+    /// any peer was forgotten.
     pub fn prune(&mut self, now: u64) -> bool {
         let before = self.peers.len();
-        self.peers.retain(|_, p| p.state.is_some() && now.saturating_sub(p.seen) < TIMEOUT_MS);
+        self.peers.retain(|_, p| now.saturating_sub(p.seen) < TIMEOUT_MS);
         self.peers.len() != before
     }
 
@@ -176,11 +178,15 @@ mod tests {
         assert!(b.apply(&up2, 20).expect("apply"));
         assert!(!b.apply(&up, 30).expect("apply"));
         assert_eq!(b.peers[&1].state.as_ref().map(|s| s["user"]["name"].clone()), Some(json!("Ann B")));
-        // Leaving.
+        // Leaving: the visible state goes, the clock stays to reject a replay.
         let bye = a.set_local(None);
         assert!(b.apply(&bye, 40).expect("apply"));
-        b.prune(40);
+        assert!(!b.prune(40), "a departed peer is not forgotten before its timeout");
         assert_eq!(b.present().count(), 0);
+        assert!(!b.apply(&up, 41).expect("apply"), "an older update does not restore a departed peer");
+        let back = a.set_local(Some(json!({"user": {"name": "Ann C"}})));
+        assert!(b.apply(&back, 42).expect("apply"), "a newer update restores it");
+        assert_eq!(b.present().count(), 1);
         // Our own entry is never a peer.
         assert!(!a.apply(&up2, 0).expect("apply"));
     }

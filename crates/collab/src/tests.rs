@@ -122,6 +122,24 @@ fn stories_comments_styles_and_lists_travel() {
 }
 
 #[test]
+fn an_emptied_numbering_map_clears_stale_definitions() {
+    let d = doc_of(&["A list"]);
+    let (mut ra, mut a, mut rb, mut b) = pair(&d);
+    std::sync::Arc::make_mut(&mut a.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    let ua = ra.commit(&a, false).unwrap().unwrap();
+    b = deliver(Some(ua), &mut rb, &b);
+    assert_eq!(b.numbering.nums.len(), 1);
+    let mut cleared = a.clone();
+    let numbering = std::sync::Arc::make_mut(&mut cleared.numbering);
+    numbering.abstracts.clear();
+    numbering.nums.clear();
+    let uc = ra.commit(&cleared, false).unwrap().unwrap();
+    b = deliver(Some(uc), &mut rb, &b);
+    assert!(b.numbering.nums.is_empty(), "a removed definition does not stay in the read model");
+    assert!(b.numbering.abstracts.is_empty());
+}
+
+#[test]
 fn positions_stay_with_their_text() {
     let d = doc_of(&["abc def", "ghi"]);
     let (mut ra, mut a, mut rb, b) = pair(&d);

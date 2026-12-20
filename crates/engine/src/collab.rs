@@ -985,6 +985,12 @@ impl Session {
         send_awareness(self, true);
     }
 
+    /// Sends this person's awareness now, even when it has not changed: a peer asked for it
+    /// (`QueryAwareness`).
+    pub fn collab_awareness_now(&mut self) {
+        send_awareness(self, true);
+    }
+
     /// The people typing in the chat now (none outside a live session).
     pub fn chat_typing_names(&self) -> Vec<String> {
         self.collab.room.as_ref().map(Room::typing).unwrap_or_default()
@@ -1119,7 +1125,7 @@ fn send_awareness(s: &mut Session, force: bool) {
     let same = r.last_awareness.as_ref() == Some(&state);
     let due = now.saturating_sub(r.last_awareness_at) >= awareness::RENEW_MS;
     let allowed = force || now.saturating_sub(r.last_awareness_at) >= AWARENESS_MS || now < r.last_awareness_at;
-    if (same && !due) || !allowed {
+    if !force && ((same && !due) || !allowed) {
         return;
     }
     let update = r.awareness.set_local(Some(state.clone()));
