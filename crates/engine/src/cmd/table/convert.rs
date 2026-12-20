@@ -218,6 +218,11 @@ pub(super) fn formula(s: &mut Session, v: &Value) -> CmdResult {
     let t = s.doc.table(s.sel.focus.story, &tp).ok_or_else(|| CmdError::Failed("no table".into()))?;
     let default_lang = crate::cmd::default_lang(s);
     let instr = auto_formula_instr(t, r, c, raw, default_lang.as_deref());
+    let instr = if v.get("numberFormat").is_some_and(|value| !value.is_null()) {
+        crate::cmd::table_formula::with_numeric_picture(instr, p::req_str(v, "numberFormat")?)?
+    } else {
+        instr
+    };
     let text = crate::cmd::table_formula::evaluate_field_with(t, Some(&s.doc), default_lang.as_deref(), r, c, &instr)?;
     let props = s.typing_props();
     let at = s.sel.focus.clone();
