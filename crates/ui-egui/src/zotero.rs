@@ -14,6 +14,7 @@ use wordcraft_zotero::{Bridge, Call, Command, Host};
 
 // PLAN: assumed `dialogs::host` is visible to `zotero` (dg.A1, dialogs-w13).
 use craft::ui::dialog::{DialogId, PromptChoice, StandardPrompt, dialog_id};
+use craft::ui::runtime::windows::{WindowAction, WindowHost};
 
 use crate::WordApp;
 use crate::dialogs::host::{DialogHooks, Keyed, Settle, open_with};
@@ -46,6 +47,8 @@ pub struct ZoteroLink {
     document: u64,
     /// The window that started the command. Two windows can show the same document.
     window: u64,
+    /// A successful citation is waiting for this frame's window focus changes.
+    return_focus: bool,
     /// How the last command ended.
     pub last: Option<Value>,
     /// Zotero's calls in the command in flight (logged when it ends).
@@ -134,6 +137,7 @@ fn start(app: &mut WordApp, cmd: Command, ctx: Option<egui::Context>) -> Result<
     z.busy = Some(cmd);
     z.document = document;
     z.window = app.windows.shown();
+    z.return_focus = false;
     log::info!("Zotero: {} started", cmd.wire_name());
     app.status(tl!("Waiting for Zotero…"));
     Ok(json!({"started": cmd.wire_name()}))
@@ -221,15 +225,7 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
                 } else {
                     app.status(if o.completed { tl!("Zotero: done") } else { tl!("Zotero: cancelled") });
                     // Zotero can finish its citation dialog without calling Document_activate.
-                    // Raise the original window only if the user hasn't moved to another one.
-                    if o.completed
-                        && cmd == Some(Command::AddEditCitation)
-                        && app.session.document_id() == app.zotero.document
-                        && app.windows.active() == Some(app.zotero.window)
-                        && app.window_has_document(app.zotero.window, app.zotero.document)
-                    {
-                        app.focus_window(app.zotero.window);
-                    }
+                    app.zotero.return_focus = o.completed && cmd == Some(Command::AddEditCitation);
                 }
             }
             Err(e) => {
@@ -239,6 +235,20 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
         }
         // PLAN: assumed `CanvasState::focus_page(&mut self, &Context)` (cv.A10, canvas-w9).
         app.canvas.focus_page(ctx);
+    }
+}
+
+/// Polling can precede a click or focus change in another window. Decide once, after every
+/// window has reported its events, and address the original viewport in this same frame.
+pub(crate) fn after_windows(app: &mut WordApp) {
+    if std::mem::take(&mut app.zotero.return_focus)
+        && app.windows.active() == Some(app.zotero.window)
+        && app.session.document_id() == app.zotero.document
+        && app.window_has_document(app.zotero.window, app.zotero.document)
+        && let Some(viewport) = app.window_viewport(app.zotero.window)
+        && let Some(ctx) = &app.ctx
+    {
+        WindowHost::of(ctx).act(viewport, WindowAction::Focus);
     }
 }
 
@@ -405,7 +415,7 @@ mod tests {
         assert!(finish(&mut app, "ui.zotero.refresh", vec![done.clone()]).is_empty());
 
         // Switch to another view of the same document before handling completion.
-        let (addr, server) = fake_zotero(vec![done]);
+        let (addr, server) = fake_zotero(vec![done.clone()]);
         app.zotero.options.addr = addr;
         app.run(cite, json!({})).unwrap();
         app.focus_window(first);
@@ -413,6 +423,25 @@ mod tests {
         server.join().unwrap();
         assert_eq!(app.windows.active(), Some(first));
         assert_eq!(raised(&mut app), [ViewportId::ROOT]);
+
+        // The OS reports a switch back to the first document in the frame that handles
+        // completion. The active window still points at the new document when poll runs.
+        let original = app.session.document_id();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let root = |focused| egui::ViewportInfo { focused: Some(focused), inner_rect: Some(rect), outer_rect: Some(rect), ..Default::default() };
+        kit.root_info(root(false));
+        app.run("file.new", json!({})).unwrap();
+        for _ in 0..3 {
+            let _ = raised(&mut app);
+        }
+        assert_ne!(app.session.document_id(), original);
+        assert_ne!(app.active_viewport(), ViewportId::ROOT);
+        kit.root_info(root(true));
+        kit.focus(ViewportId::ROOT);
+        assert!(finish(&mut app, cite, vec![done]).is_empty());
+        assert_eq!(app.windows.active(), Some(first));
+        assert_eq!(app.session.document_id(), original);
+        assert!(raised(&mut app).is_empty(), "no delayed request to steal focus back");
     }
 
     #[test]
