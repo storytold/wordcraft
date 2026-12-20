@@ -44,6 +44,8 @@ pub struct ZoteroLink {
     pub busy: Option<Command>,
     /// The document the command in flight started in; its calls are refused once another is open.
     document: u64,
+    /// The window that started the command. Two windows can show the same document.
+    window: u64,
     /// How the last command ended.
     pub last: Option<Value>,
     /// Zotero's calls in the command in flight (logged when it ends).
@@ -131,6 +133,7 @@ fn start(app: &mut WordApp, cmd: Command, ctx: Option<egui::Context>) -> Result<
     z.done = Some(done_rx);
     z.busy = Some(cmd);
     z.document = document;
+    z.window = app.windows.shown();
     log::info!("Zotero: {} started", cmd.wire_name());
     app.status(tl!("Waiting for Zotero…"));
     Ok(json!({"started": cmd.wire_name()}))
@@ -217,6 +220,16 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
                     app.status(format!("{}: {err}", tl!("Zotero")));
                 } else {
                     app.status(if o.completed { tl!("Zotero: done") } else { tl!("Zotero: cancelled") });
+                    // Zotero can finish its citation dialog without calling Document_activate.
+                    // Raise the original window only if the user hasn't moved to another one.
+                    if o.completed
+                        && cmd == Some(Command::AddEditCitation)
+                        && app.session.document_id() == app.zotero.document
+                        && app.windows.active() == Some(app.zotero.window)
+                        && app.window_has_document(app.zotero.window, app.zotero.document)
+                    {
+                        app.focus_window(app.zotero.window);
+                    }
                 }
             }
             Err(e) => {
@@ -352,6 +365,54 @@ mod tests {
         // One undo step.
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(app.session.doc.plain_text(StoryRef::Body), "Cite: ");
+    }
+
+    #[test]
+    fn only_a_successful_citation_raises_its_still_active_window() {
+        use egui::{ViewportCommand, ViewportId};
+
+        let kit = craft_ui_test_kit::windows::Windows::new();
+        let raised = |app: &mut WordApp| {
+            let out = kit.frame(Vec::new(), Vec::new(), |ui| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            });
+            out.commands.into_iter().filter(|(_, cmd)| *cmd == ViewportCommand::Focus).map(|(id, _)| id).collect::<Vec<_>>()
+        };
+        let mut app = WordApp::new(Session::new(Document::from_text("Cite: ")), Services::default());
+        let first = app.windows.shown();
+        app.new_window();
+        for _ in 0..3 {
+            let _ = raised(&mut app);
+        }
+        let second = app.active_viewport();
+        assert_ne!(second, ViewportId::ROOT);
+
+        let finish = |app: &mut WordApp, command: &str, calls: Vec<Value>| {
+            let (addr, server) = fake_zotero(calls);
+            app.zotero.options.addr = addr;
+            app.run(command, json!({})).unwrap();
+            pump(app, &kit.ctx, |a| a.zotero.busy.is_none());
+            server.join().unwrap();
+            raised(app)
+        };
+        let cite = "ui.zotero.addEditCitation";
+        let done = json!(["Document_complete", [1]]);
+        assert_eq!(finish(&mut app, cite, vec![done.clone()]), [second]);
+        assert!(finish(&mut app, cite, vec![]).is_empty(), "cancelled");
+        let bad = json!(["Field_setText", [1, 999, "text", false]]);
+        assert!(finish(&mut app, cite, vec![bad, done.clone()]).is_empty(), "bridge error");
+        assert!(finish(&mut app, "ui.zotero.refresh", vec![done.clone()]).is_empty());
+
+        // Switch to another view of the same document before handling completion.
+        let (addr, server) = fake_zotero(vec![done]);
+        app.zotero.options.addr = addr;
+        app.run(cite, json!({})).unwrap();
+        app.focus_window(first);
+        pump(&mut app, &kit.ctx, |a| a.zotero.busy.is_none());
+        server.join().unwrap();
+        assert_eq!(app.windows.active(), Some(first));
+        assert_eq!(raised(&mut app), [ViewportId::ROOT]);
     }
 
     #[test]
