@@ -391,6 +391,16 @@ impl Session {
         result
     }
 
+    /// Marks a pushed selection-only step, or clears a step a joined content edit turned into
+    /// an edit. Kept out of `finish_success` so its cognitive complexity stays bounded.
+    fn note_selection_only_step(&mut self, selection_only: bool, pushed: bool, no_op: bool, mutates: bool) {
+        if selection_only && pushed && !no_op {
+            self.mark_selection_only_step();
+        } else if mutates && !pushed && !selection_only && !no_op {
+            self.clear_selection_only_step();
+        }
+    }
+
     /// Macro recording and Repeat: notes the command for both, with no password.
     fn note_for_macro_and_repeat(&mut self, id: &str, mutates: bool, params: &Value) {
         // Macro recording and Repeat.
@@ -535,12 +545,7 @@ impl Session {
         self.clamp_selection();
         let edit_after = self.edit_after.take().unwrap_or_else(|| self.sel.clone());
         self.edit_after = edit_after_before;
-        if selection_only && pushed && !no_op {
-            self.mark_selection_only_step();
-        } else if spec.mutates && !pushed && !selection_only && !no_op {
-            // A content edit joined a step that started selection-only: the group is an edit.
-            self.clear_selection_only_step();
-        }
+        self.note_selection_only_step(selection_only, pushed, no_op, mutates);
         if spec.mutates
             && !no_op
             && !selection_only
