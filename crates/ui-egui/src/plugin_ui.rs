@@ -382,6 +382,9 @@ pub(crate) struct DeferredOpen {
     plugin: String,
     read_only: bool,
     dialog: Option<Value>,
+    /// The password prompt this open is waiting on, so an encrypt prompt's cancellation in
+    /// another window never clears it (#8297).
+    prompt: Option<craft::ui::dialog::DialogId>,
 }
 
 fn apply_open_result(app: &mut WordApp, d: DeferredOpen) {
@@ -455,7 +458,7 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
                 if let Some(label) = o.label {
                     params["label"] = json!(label);
                 }
-                let deferred = DeferredOpen { path: o.path.clone(), plugin: plugin.to_string(), read_only: o.read_only, dialog };
+                let mut deferred = DeferredOpen { path: o.path.clone(), plugin: plugin.to_string(), read_only: o.read_only, dialog, prompt: None };
                 match app.run("file.open", params) {
                     Err(e) => {
                         app.status(e);
@@ -465,6 +468,8 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
                         // The open has not happened yet (a password prompt, say): show the
                         // dialog and notice only when it succeeds, and drop them if cancelled.
                         if deferred.dialog.is_some() || deferred.read_only {
+                            deferred.prompt =
+                                app.dialog_host.open_dialogs().into_iter().rev().find(|d| d.key.as_deref() == Some("password")).map(|d| d.id);
                             app.plugin_open = Some(deferred);
                         }
                         return;

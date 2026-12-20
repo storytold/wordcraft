@@ -124,7 +124,7 @@ fn settings_payload_ids_are_not_reconciled_with_later_edits() {
 
 #[test]
 fn collection_and_search_item_ids_are_reconciled_after_later_inserts() {
-    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000011", "ReadWriteDocument");
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000013", "ReadWriteDocument");
     let mut s = session("Alpha\nBeta");
     let r = ok(
         &mut s,
@@ -157,7 +157,7 @@ fn collection_and_search_item_ids_are_reconciled_after_later_inserts() {
 
 #[test]
 fn deleted_object_ids_are_rejected_in_the_reply_and_by_later_actions() {
-    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000012", "ReadWriteDocument");
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000014", "ReadWriteDocument");
     let mut s = session("Alpha\nBeta");
     let r = ok(
         &mut s,
@@ -168,7 +168,7 @@ fn deleted_object_ids_are_rejected_in_the_reply_and_by_later_actions() {
         ]),
     );
     assert_eq!(r[0]["text"], "Alpha");
-    assert_eq!(r[0]["id"], "deleted:p:0", "the deleted paragraph's reply id names nothing, not Beta");
+    assert!(r[0]["id"].as_str().unwrap().starts_with("deleted:"), "the deleted paragraph's reply id names nothing, not Beta");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Beta");
     // A later action in the same batch that refers to a result deleted before it fails rather
     // than naming the paragraph that moved up into the deleted one's place.

@@ -82,6 +82,9 @@ enum Edit {
     RemovePara(Path),
     /// `delta` bytes of text came in (or went, negative) at `off` in the paragraph at `path`.
     Text(Path, usize, isize),
+    /// A multi-paragraph insert changed more of the topology than one path describes: ids given
+    /// out before it cannot be reconciled safely.
+    Reset,
 }
 
 thread_local! {
@@ -104,6 +107,7 @@ fn shift_path(path: &mut Path, edit: &Edit) -> bool {
     let (at, delta) = match edit {
         Edit::InsertPara(at) => (at, 1i64),
         Edit::RemovePara(at) => (at, -1i64),
+        Edit::Reset => return false,
         Edit::Text(..) => return true,
     };
     let n = at.0.len();
@@ -161,25 +165,25 @@ fn current_id(id: &str, since: usize) -> Option<String> {
 }
 
 /// An id for an object a later action deleted: it names nothing (it has no `p:`/`r:` prefix for
-/// `parse_id` to read), while staying distinct so two deleted collection items never share one
-/// cached entry (#8297).
-fn deleted_id(id: &str) -> String {
-    format!("deleted:{id}")
+/// `parse_id` to read), while the observation tag keeps two deleted collection items from ever
+/// sharing one cached entry (#8297).
+fn deleted_id(id: &str, tag: &str) -> String {
+    format!("deleted:{tag}:{id}")
 }
 
 /// Rewrites the ids in one reply result in place: its own `id` and any collection/search item
 /// ids, which the Office.js client caches as objects of their own (#8297).
-fn reconcile_ids(v: &mut Value, since: usize) {
+fn reconcile_ids(v: &mut Value, since: usize, tag: &str) {
     let Some(obj) = v.as_object_mut() else { return };
     if let Some(id) = obj.get("id").and_then(Value::as_str).map(str::to_string) {
-        let current = current_id(&id, since).unwrap_or_else(|| deleted_id(&id));
+        let current = current_id(&id, since).unwrap_or_else(|| deleted_id(&id, tag));
         if current != id {
             obj.insert("id".into(), json!(current));
         }
     }
     if let Some(items) = obj.get_mut("items").and_then(Value::as_array_mut) {
-        for item in items {
-            reconcile_ids(item, since);
+        for (i, item) in items.iter_mut().enumerate() {
+            reconcile_ids(item, since, &format!("{tag}.{i}"));
         }
     }
 }
@@ -230,6 +234,16 @@ fn sync(s: &mut Session, v: &Value) -> CmdResult {
 pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, actions: &[Action]) -> std::result::Result<Vec<Value>, Value> {
     let mut results: Vec<Value> = Vec::with_capacity(actions.len());
     let mut user_sel = s.sel.clone();
+    // The settings store is outside `one_step`'s undo snapshot: restore this add-in's entry if
+    // the batch fails, so a failed sync changes nothing (#8297).
+    let settings_key = (s.document_id(), addin.to_string());
+    let (settings_had, settings_before) = match settings_store().lock() {
+        Ok(g) => (g.contains_key(&settings_key), g.get(&settings_key).cloned()),
+        Err(p) => {
+            let g = p.into_inner();
+            (g.contains_key(&settings_key), g.get(&settings_key).cloned())
+        }
+    };
     EDITS.with(|e| *e.borrow_mut() = (0, Vec::new()));
     for (i, a) in actions.iter().enumerate() {
         EDITS.with(|e| e.borrow_mut().0 = i);
@@ -252,6 +266,16 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
                 s.sel = user_sel;
                 s.sel.anchor = s.doc.clamp(&s.sel.anchor);
                 s.sel.focus = s.doc.clamp(&s.sel.focus);
+                if let Ok(mut g) = settings_store().lock() {
+                    match settings_before.clone() {
+                        Some(v) if settings_had => {
+                            g.insert(settings_key.clone(), v);
+                        }
+                        _ => {
+                            g.remove(&settings_key);
+                        }
+                    }
+                }
                 return Err(json!({"code": code, "message": message, "action": i}));
             }
         }
@@ -264,7 +288,7 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
         if is_settings_load(&actions[i]) {
             continue;
         }
-        reconcile_ids(v, i);
+        reconcile_ids(v, i, &i.to_string());
     }
     Ok(results)
 }
@@ -283,7 +307,7 @@ fn with_results(a: &Action, results: &[Value]) -> Action {
                                 .get(i as usize)
                                 .and_then(|r| r.get("id"))
                                 .and_then(Value::as_str)
-                                .map(|id| json!(current_id(id, i as usize).unwrap_or_else(|| deleted_id(id))))
+                                .map(|id| json!(current_id(id, i as usize).unwrap_or_else(|| deleted_id(id, &format!("result-{i}")))))
                                 .unwrap_or(json!("")),
                             None => v.clone(),
                         })
@@ -330,6 +354,8 @@ fn run_action(s: &mut Session, addin: &str, perm: Permission, a: &Action) -> R<(
                 // Office's weakest permission still reads the selection's text (`Restricted`).
                 (Obj::Document, "getSelectedData") if perm == Permission::Restricted => {}
                 (Obj::Document, "getSelectedData") => need_read(perm)?,
+                // Searching returns document text and positions: it is a read, not a write.
+                (Obj::Body, "search") => need_read(perm)?,
                 // Saving touches the file, not the document: an add-in with any document access
                 // may, and one with none may not.
                 (Obj::Document, "save") => {
@@ -940,8 +966,11 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
     }
     select(s, at, to)?;
     if at.path != to.path || text.contains('\n') || text.contains('\r') {
-        // Paragraphs come and go: ids from before this edit may move in ways not tracked.
-        log::debug!("office.sync: a multi-paragraph insert; earlier ids in this sync may be stale");
+        // A multi-paragraph insert rewrites more topology than one path can describe: reject ids
+        // handed out before it instead of letting a later reference name the wrong paragraph
+        // (#8297).
+        note(Edit::Reset);
+        log::debug!("office.sync: a multi-paragraph insert; earlier ids in this sync name nothing");
     } else if to.off > at.off {
         note(Edit::Text(at.path.clone(), at.off, -((to.off - at.off) as isize)));
     }
@@ -1059,16 +1088,29 @@ fn search(s: &Session, text: &str, opts: &Value) -> R<Value> {
     let mut items = Vec::new();
     for path in paths(s) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
-        // Lower-casing can change byte lengths: search char by char positions of the original.
+        // Case folding can change byte lengths: fold character by character and take the end
+        // offset from the original character that completed the match (#8297).
         let hay = &p.text;
         let mut start = 0;
-        while let Some(found) = hay.get(start..).and_then(|rest| {
-            rest.char_indices()
-                .map(|(i, _)| i)
-                .find(|&i| rest.get(i..).is_some_and(|r| r.len() >= needle.len() && fold(r.get(..needle.len()).unwrap_or("")) == needle))
+        while let Some((found, end)) = hay.get(start..).and_then(|rest| {
+            rest.char_indices().find_map(|(i, _)| {
+                let mut acc = String::new();
+                let mut end = i;
+                for (j, c) in rest[i..].char_indices() {
+                    acc.push_str(&fold(&c.to_string()));
+                    end = i + j + c.len_utf8();
+                    if acc == needle {
+                        return Some((i, end));
+                    }
+                    if acc.len() >= needle.len() || !needle.starts_with(&acc) {
+                        break;
+                    }
+                }
+                None
+            })
         }) {
             let from = start + found;
-            let to = from + needle.len();
+            let to = start + end;
             let boundary = |i: usize| hay.get(..i).and_then(|h| h.chars().last()).is_none_or(|c| !c.is_alphanumeric());
             let after = hay.get(to..).and_then(|h| h.chars().next()).is_none_or(|c| !c.is_alphanumeric());
             if hay.is_char_boundary(to) && (!whole || (boundary(from) && after)) {
@@ -1087,7 +1129,13 @@ fn search(s: &Session, text: &str, opts: &Value) -> R<Value> {
 fn call(s: &mut Session, addin: &str, obj: &Obj, method: &str, args: &[Value]) -> R<Value> {
     let text_arg = || args.first().and_then(Value::as_str).map(str::to_string).ok_or_else(|| invalid(format!("{method} needs text")));
     match (obj, method) {
-        (Obj::Document, "save") => run(s, "file.save", json!({})).map(|_| Value::Null),
+        (Obj::Document, "save") => {
+            let r = run(s, "file.save", json!({}))?;
+            if r.get("saved").and_then(Value::as_bool) == Some(false) {
+                return Err(OfficeError("GeneralException", "the document wasn't saved: it has no file yet (use Save As first)"));
+            }
+            Ok(Value::Null)
+        }
         (Obj::Document, "getSelectedData") => Ok(json!(s.selected_text())),
         (Obj::Document, "setSelectedData") => {
             let text = match args.first() {
