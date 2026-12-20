@@ -737,11 +737,18 @@ fn gradient_mesh(rect: Rect, stops: &[GradStop], (dx, dy): (f32, f32)) -> Option
     // past them either.
     let colour_between = |left: GradStop, right: GradStop, at: f32| {
         let f = if right.pos > left.pos { ((at - left.pos) / (right.pos - left.pos)).clamp(0.0, 1.0) } else { 1.0 };
-        let lerp = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * f).round().clamp(0.0, 255.0) as u8;
-        let alpha = (1.0 - (left.transparency + (right.transparency - left.transparency) * f).clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
-        let mix = |over: u8, under: u8| (f32::from(over) * alpha + f32::from(under) * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
-        let (r, g, b) = (lerp(left.color.0, right.color.0), lerp(left.color.1, right.color.1), lerp(left.color.2, right.color.2));
-        Color32::from_rgb(mix(r, 255), mix(g, 255), mix(b, 255))
+        let (a0, a1) = (
+            (1.0 - left.transparency.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0),
+            (1.0 - right.transparency.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0),
+        );
+        let alpha = a0 + (a1 - a0) * f;
+        // Premultiplied, as the page's raster interpolates the stops: interpolate colour×alpha
+        // and alpha, then composite over the white page.
+        let over = |x: u8, y: u8| {
+            let premul = f32::from(x) * a0 + (f32::from(y) * a1 - f32::from(x) * a0) * f;
+            (premul + (1.0 - alpha) * 255.0).round().clamp(0.0, 255.0) as u8
+        };
+        Color32::from_rgb(over(left.color.0, right.color.0), over(left.color.1, right.color.1), over(left.color.2, right.color.2))
     };
     let mut mesh = egui::Mesh::default();
     // Uniform samples plus each stop's exact position: a narrow opaque band between two uniform
@@ -903,9 +910,16 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
             p.image(tex.id(), cell, uv, tint);
         }
     } else if fill_type.eq_ignore_ascii_case("center") {
-        // At its natural size (0.75 pt per picture pixel), centred and clipped to the preview:
-        // the applied fill keeps the picture's aspect ratio rather than fitting each side.
-        let cell = Rect::from_center_size(rect.center(), tex.size_vec2() * 0.75);
+        // Its natural size in document points (0.75 pt per picture pixel), centred and scaled
+        // into the preview, then clipped where the page itself would clip it.
+        let natural = data
+            .as_deref()
+            .and_then(wordcraft_geom::picture::background_size)
+            .or_else(|| media.as_ref().and_then(|m| app.session.doc.media.get(m)).and_then(|b| wordcraft_geom::picture::background_size(b)));
+        let page_w = app.session.doc.sections().first().map_or(612.0, |(_, s)| s.page_w.max(1.0));
+        let scale = rect.width() / page_w;
+        let size = natural.map_or(tex.size_vec2() * 0.75, |(w, h)| vec2(w as f32, h as f32) * 0.75) * scale;
+        let cell = Rect::from_center_size(rect.center(), size);
         p.with_clip_rect(rect).image(tex.id(), cell, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
     } else {
         p.image(tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
