@@ -264,8 +264,9 @@ impl Session {
     /// value as it went (a slider in a pane) undoes in one go.
     pub fn merge_undo_since(&mut self, mark: u64) {
         let keep = mark.saturating_sub(self.undo_evicted).saturating_add(1);
+        let keep = usize::try_from(keep).unwrap_or(usize::MAX);
         let truncated = self.history.len() > keep;
-        self.history.truncate(usize::try_from(keep).unwrap_or(usize::MAX));
+        self.history.truncate(keep);
         if truncated && let Some(last) = self.history.last_mut() {
             Arc::make_mut(last).selection_only = false;
         }
