@@ -482,6 +482,7 @@ impl Session {
         let mut selection_only = std::mem::take(&mut self.selection_only_edit);
         let mut no_op = false;
         let mut rerouted = false;
+        let mut content_changed = false;
         if spec.mutates {
             // Formatting changed while tracking becomes a formatting revision.
             if let Some((before, ..)) = before_doc {
@@ -489,6 +490,9 @@ impl Session {
             }
             self.doc.ensure_nonempty();
             self.doc.prune_text_boxes();
+            // Cleanup (pruning unreferenced text boxes, adding the nonempty paragraph) is a
+            // content change even when the gesture itself only moved the selection.
+            content_changed = before_doc.as_ref().is_some_and(|(doc, ..)| !self.doc.same_content(doc));
             // Whether the command left the document, the selection and the formatting
             // waiting at the caret as they were. A command that replaces the document —
             // a mail merge, a comparison — is not an edit of this one, whatever the new
@@ -505,7 +509,7 @@ impl Session {
                 _ => false,
             };
             let changed = !unchanged(self);
-            if changed && !selection_only {
+            if changed && (!selection_only || content_changed) {
                 // The layout the connectors are rerouted against is the new one.
                 self.touch();
             }
@@ -543,8 +547,9 @@ impl Session {
                 }
             }
         }
-        if rerouted {
-            // A connector reroute changed the document: report and record it as content.
+        if rerouted || content_changed {
+            // A connector reroute or content cleanup changed the document: report and record it
+            // as content, not a selection-only gesture.
             selection_only = false;
         }
         self.clamp_selection();
