@@ -1556,6 +1556,24 @@ fn odt_export_gives_positional_tabs_a_stop_where_they_land() {
     assert!(centre.iter().any(|t| (t.pos - mid).abs() < 1.0 && t.align == TabAlign::Center && t.leader == TabLeader::Dot), "{centre:?}");
 }
 
+/// A paragraph's own stop at the positional tab's place gives way to the positional tab's
+/// alignment and leader, as layout ignores the paragraph's stops for it.
+#[test]
+fn odt_export_positional_tab_replaces_own_stop_at_its_place() {
+    use wordcraft_doc::para::{PTabAlign, PTabBase};
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    let mut d = Document::new();
+    let width = d.last_section.text_width();
+    let block = ptab_para(PTabAlign::Right, PTabBase::Margin, (0.0, 0.0));
+    let mut p = block.as_para().unwrap().clone();
+    p.props.tabs = Some(vec![TabStop { pos: width, align: TabAlign::Left, leader: TabLeader::None }]);
+    d.body = vec![para_block(p)];
+    let back = import("odt", &export("odt", &d).unwrap().unwrap()).unwrap().unwrap();
+    let tabs = first_tabs(&back.body);
+    assert!(tabs.iter().any(|t| (t.pos - width).abs() < 1.0 && t.align == TabAlign::Right && t.leader == TabLeader::Dot), "{tabs:?}");
+    assert!(!tabs.iter().any(|t| (t.pos - width).abs() < 1.0 && t.align == TabAlign::Left), "{tabs:?}");
+}
+
 /// The issue's case: a positional tab in a header gets its stop too.
 #[test]
 fn odt_export_gives_header_positional_tabs_a_stop() {

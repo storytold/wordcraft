@@ -135,7 +135,7 @@ fn with_ptab_stops(doc: &Document) -> std::borrow::Cow<'_, Document> {
 }
 
 /// Adds to paragraph `b`, in a text column `width` points wide, a stop for each of its positional
-/// tabs that no stop of its own is at already.
+/// tabs, replacing any stop of its own at the same place.
 fn add_ptab_stops(b: &mut Arc<Block>, styles: &StyleSheet, width: f32) {
     let Block::Para(p) = Arc::make_mut(b) else { return };
     let rp = styles.resolve_para(&p.props);
@@ -151,9 +151,10 @@ fn add_ptab_stops(b: &mut Arc<Block>, styles: &StyleSheet, width: f32) {
         .collect();
     let tabs = p.props.tabs.get_or_insert_with(Vec::new);
     for stop in stops {
-        if !tabs.iter().any(|t| (t.pos - stop.pos).abs() < 0.5) {
-            tabs.push(stop);
-        }
+        // Layout ignores the paragraph's own stops for a positional tab, so a stop of its own at
+        // the same place gives way to the positional tab's alignment and leader.
+        tabs.retain(|t| (t.pos - stop.pos).abs() >= 0.5);
+        tabs.push(stop);
     }
     tabs.sort_by(|a, b| a.pos.total_cmp(&b.pos));
 }
