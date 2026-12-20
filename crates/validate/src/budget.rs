@@ -283,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn charge_at_encounter_ordering_makes_withholding_neutral() {
+    fn finding_slot_is_spent_only_when_charge_finding_is_called() {
         // The meter has no notion of admission or withholding: a finding slot is spent exactly
         // when `charge_finding` is called on the encounter, and never otherwise. A caller that
         // follows the adoption requirement (charge the potential finding at encounter, whether
