@@ -330,7 +330,7 @@ impl WordApp {
         // Only the engine's no-content result can fall back. Protection and insertion failures
         // still report their own error, and the empty paste did not create an undo step.
         if bitmap_if_empty
-            && matches!(&r, Err(wordcraft_engine::CmdError::ClipboardEmpty))
+            && matches!(&r, Err(wordcraft_engine::CmdError::ClipboardEmpty(_)))
             && let Some(clip) = system_clipboard::handle(self)
             && let Some(png) = paste_picture::bitmap_png(&clip).inspect_err(|e| self.status(e.clone()))?
         {

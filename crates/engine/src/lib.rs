@@ -84,22 +84,21 @@ pub enum CmdError {
     Params(String),
     #[error("not available: {0}")]
     Disabled(String),
-    #[error("the clipboard is empty")]
-    ClipboardEmpty,
+    #[error("{0}")]
+    ClipboardEmpty(String),
     #[error("{0}")]
     Failed(String),
 }
 
 impl CmdError {
     /// Prefix the message with `context`, keeping the error kind a Rust caller distinguishes.
-    /// [`CmdError::ClipboardEmpty`] carries no message, so it stays kind-only rather than
-    /// becoming a [`CmdError::Failed`]: callers pick the empty-clipboard recovery from the kind.
+    /// [`CmdError::ClipboardEmpty`] keeps its kind while carrying the context in its message.
     pub fn with_context(self, context: &str) -> Self {
         match self {
             CmdError::Unknown(m) => CmdError::Unknown(format!("{context}: {m}")),
             CmdError::Params(m) => CmdError::Params(format!("{context}: {m}")),
             CmdError::Disabled(m) => CmdError::Disabled(format!("{context}: {m}")),
-            CmdError::ClipboardEmpty => CmdError::ClipboardEmpty,
+            CmdError::ClipboardEmpty(m) => CmdError::ClipboardEmpty(format!("{context}: {m}")),
             CmdError::Failed(m) => CmdError::Failed(format!("{context}: {m}")),
         }
     }
