@@ -208,6 +208,20 @@ pub(crate) fn forget_document(id: u64) {
     }
 }
 
+/// Puts one add-in's settings back as they were before a failed sync.
+fn restore_settings(key: &(u64, String), had: bool, before: Option<Value>) {
+    if let Ok(mut g) = settings_store().lock() {
+        match before {
+            Some(v) if had => {
+                g.insert(key.clone(), v);
+            }
+            _ => {
+                g.remove(key);
+            }
+        }
+    }
+}
+
 fn sync(s: &mut Session, v: &Value) -> CmdResult {
     let addin = p::req_str(v, "addin")?.to_string();
     let plugin = wordcraft_plugin::get(&addin).ok_or_else(|| CmdError::Params(format!("no add-in `{addin}` is loaded")))?;
@@ -269,16 +283,7 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
                 s.sel = user_sel;
                 s.sel.anchor = s.doc.clamp(&s.sel.anchor);
                 s.sel.focus = s.doc.clamp(&s.sel.focus);
-                if let Ok(mut g) = settings_store().lock() {
-                    match settings_before.clone() {
-                        Some(v) if settings_had => {
-                            g.insert(settings_key.clone(), v);
-                        }
-                        _ => {
-                            g.remove(&settings_key);
-                        }
-                    }
-                }
+                restore_settings(&settings_key, settings_had, settings_before.clone());
                 return Err(json!({"code": code, "message": message, "action": i}));
             }
         }
@@ -288,6 +293,7 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
     if let Some(at) = save_at {
         match run(s, "file.save", json!({})) {
             Ok(v) if v.get("saved").and_then(Value::as_bool) == Some(false) => {
+                restore_settings(&settings_key, settings_had, settings_before.clone());
                 return Err(json!({
                     "code": "GeneralException",
                     "message": "the document wasn't saved: it has no file yet (use Save As first)",
@@ -295,7 +301,10 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
                 }));
             }
             Ok(_) => {}
-            Err(e) => return Err(json!({"code": e.0, "message": e.1, "action": at})),
+            Err(e) => {
+                restore_settings(&settings_key, settings_had, settings_before.clone());
+                return Err(json!({"code": e.0, "message": e.1, "action": at}));
+            }
         }
     }
     // Later actions may have shifted—or deleted—the objects earlier actions created. Return ids
@@ -1062,6 +1071,12 @@ fn insert_break(s: &mut Session, at: &Pos, kind: &str) -> R<Value> {
 /// Deletes `a..b`; a whole paragraph goes with its mark.
 fn delete(s: &mut Session, a: &Pos, b: &Pos) -> R<()> {
     if a != b {
+        if a.path != b.path {
+            // A cross-paragraph delete can merge paragraphs: earlier ids cannot be reconciled.
+            note(Edit::Reset);
+        } else if b.off > a.off {
+            note(Edit::Text(a.path.clone(), a.off, -((b.off - a.off) as isize)));
+        }
         on_range(s, a, b, "text.delete", json!({}))?;
     }
     Ok(())
@@ -1180,7 +1195,19 @@ fn call(s: &mut Session, addin: &str, obj: &Obj, method: &str, args: &[Value]) -
                 Some(v) => v.to_string(),
                 None => String::new(),
             };
+            let before = s.sel.clone();
+            let had_line_break = text.contains('\n') || text.contains('\r');
             run(s, "edit.pasteText", json!({"text": text}))?;
+            let (a, b) = (before.anchor.clone().min(before.focus.clone()), before.anchor.max(before.focus));
+            if had_line_break || a.path != b.path {
+                note(Edit::Reset);
+            } else {
+                let removed = b.off.saturating_sub(a.off) as isize;
+                let delta = text.len() as isize - removed;
+                if delta != 0 {
+                    note(Edit::Text(a.path, a.off, delta));
+                }
+            }
             Ok(Value::Null)
         }
         (Obj::Body, "insertText") => {
