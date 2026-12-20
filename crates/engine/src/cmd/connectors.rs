@@ -332,7 +332,6 @@ mod tests {
 
     /// Drawing commands must not search every page again for each glued connector.
     #[test]
-    #[cfg_attr(coverage, ignore = "coverage instrumentation skews the measured time")]
     fn rerouting_many_pages_does_not_rescan_all_objects_per_connector() {
         use wordcraft_doc::{Document, Paragraph, para_block};
         fn glued_pages(n: u32) -> Session {
@@ -363,34 +362,33 @@ mod tests {
             assert_eq!(s.layout().pages.len(), n as usize);
             s
         }
-        // Use the running thread's CPU time on Linux; scheduler pauses are not reroute work.
-        fn cpu_cost(mut f: impl FnMut()) -> f64 {
-            let ran = || std::fs::read_to_string("/proc/thread-self/schedstat").ok()?.split_whitespace().next()?.parse::<u64>().ok();
-            let (wall, before) = (std::time::Instant::now(), ran());
-            f();
-            match (before, ran()) {
-                (Some(a), Some(b)) if b > a => (b - a) as f64 * 1e-9,
-                _ => wall.elapsed().as_secs_f64(),
-            }
-        }
-        const SMALL: u32 = 500;
+        const SMALL: u32 = 32;
         const SCALE: u32 = 8;
-        let (mut small_min, mut big_min) = (f64::INFINITY, f64::INFINITY);
-        let mut last_big = None;
-        for _ in 0..3 {
-            let mut small = glued_pages(SMALL);
-            small_min = small_min.min(cpu_cost(|| assert!(reroute(&mut small))));
-            let mut big = glued_pages(SMALL * SCALE);
-            big_min = big_min.min(cpu_cost(|| assert!(reroute(&mut big))));
-            last_big = Some(big);
-        }
-        let ratio = big_min / small_min.max(1e-9);
-        eprintln!("{SMALL} vs {} pages reroute: {small_min:.4}s vs {big_min:.4}s (ratio {ratio:.2}x)", SMALL * SCALE);
-        assert!(ratio < SCALE as f64 * 3.0, "reroute scaled superlinearly: {small_min:.4}s -> {big_min:.4}s ({ratio:.2}x for {SCALE}x pages)");
-        let mut big = last_big.unwrap();
+        let mut small = glued_pages(SMALL);
+        let mut big = glued_pages(SMALL * SCALE);
+        let layout = big.layout();
+        let small_steps = wordcraft_doc::work::count(|| assert!(reroute(&mut small)));
+        let big_steps = wordcraft_doc::work::count(|| assert!(reroute(&mut big)));
+        // One layout walk to build the index plus bounded work per connector: roughly 8x the
+        // steps for 8x the pages. Allow room for fixed differences in the first and last pages.
+        let budget = small_steps * 12;
+        assert!(small_steps > 0 && big_steps > small_steps, "reroute steps: {small_steps} -> {big_steps}");
+        assert!(big_steps <= budget, "reroute repeated lookup work: {small_steps} -> {big_steps} steps for {SCALE}x pages");
+
+        // The previous lookup starts at the caret's page for every connector. Run just that
+        // part of the old route to verify it would exceed the same budget on this fixture.
+        let connector_off = 2 * wordcraft_doc::para::OBJ.len_utf8();
+        let scan_steps = wordcraft_doc::work::count(|| {
+            for page in 0..layout.pages.len() {
+                let hit = layout.object(&Pos::body(page, connector_off), 0).unwrap();
+                assert_eq!(hit.page, page);
+            }
+        });
+        assert!(scan_steps > budget, "per-connector scans took only {scan_steps} steps for a budget of {budget}");
+
         for path in big.doc.para_paths(StoryRef::Body) {
             let para = big.doc.para(StoryRef::Body, &path).unwrap();
-            let InlineObject::Shape { w, h, float, .. } = para.object_at(6).unwrap() else { panic!("connector") };
+            let InlineObject::Shape { w, h, float, .. } = para.object_at(connector_off).unwrap() else { panic!("connector") };
             assert_eq!((*w, *h, float.x, float.y), (160.0, 0.0, 140.0, 210.0));
         }
         big.touch();

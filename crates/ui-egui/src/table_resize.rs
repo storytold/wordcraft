@@ -229,11 +229,13 @@ fn key_of(edge: Edge) -> PartKey {
     }
 }
 
-/// The cursor over a border.
-fn resize_cursor(edge: Edge) -> CursorIcon {
-    match edge {
+/// The cursor over a border of `target`: the handle's diagonal runs out from its corner, a right-to-left table's
+/// bottom-left one.
+fn resize_cursor(target: &ResizeTarget) -> CursorIcon {
+    match target.edge {
         Edge::Column(_) => CursorIcon::ResizeColumn,
         Edge::Row(_) => CursorIcon::ResizeVertical,
+        Edge::Corner if target.rtl => CursorIcon::ResizeNeSw,
         Edge::Corner => CursorIcon::ResizeNwSe,
     }
 }
@@ -389,12 +391,12 @@ impl Component for TableBorders<'_> {
         let priority = HitPriority::new(HitLevel::Handle, 1);
         if let Some(grab) = cx.press_slot::<Grab>() {
             let Some(d) = &self.app.canvas.table_resize else { return };
-            let (key, edge) = (key_of(d.target.edge), d.target.edge);
+            let key = key_of(d.target.edge);
             cx.part(key.at(grab.index), rect)
                 .sense(Sense::DRAG)
                 .priority(priority)
-                .cursor(resize_cursor(edge))
-                .drag_cursor(resize_cursor(edge))
+                .cursor(resize_cursor(&d.target))
+                .drag_cursor(resize_cursor(&d.target))
                 .pointer_only("the table.resizeDrag command sets the same borders");
             self.declared.push((key, grab.index, d.page, None));
             return;
@@ -409,12 +411,12 @@ impl Component for TableBorders<'_> {
                 let at = index;
                 index += 1;
                 let Some(shape) = screen_area(placed, &area) else { continue };
-                let (key, edge) = (key_of(target.edge), target.edge);
+                let key = key_of(target.edge);
                 cx.part(key.at(at), shape)
                     .sense(Sense::DRAG)
                     .priority(priority)
-                    .cursor(resize_cursor(edge))
-                    .drag_cursor(resize_cursor(edge))
+                    .cursor(resize_cursor(&target))
+                    .drag_cursor(resize_cursor(&target))
                     .pointer_only("the table.resizeDrag command sets the same borders");
                 self.declared.push((key, at, placed.page, Some(target)));
             }
@@ -449,8 +451,8 @@ impl Component for TableBorders<'_> {
         if let Some(d) = &self.app.canvas.table_resize {
             let tg = &d.target;
             let plan = d.plan(self.mods);
-            let (left, top) = (tg.left(), tg.top());
-            let right = plan.widths.as_ref().map_or(tg.right(), |w| left + w.iter().sum::<f32>());
+            let top = tg.top();
+            let (left, right) = tg.planned_edges(&plan);
             let bottom =
                 top + tg.rows.iter().map(|r| plan.heights.iter().find(|(i, _)| *i == r.row).map_or(r.bottom - r.top, |(_, h)| *h)).sum::<f32>();
             let line = |a: Option<Pos2>, b: Option<Pos2>| {

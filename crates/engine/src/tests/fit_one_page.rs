@@ -6,7 +6,7 @@ use wordcraft_doc::props::CharProps;
 use crate::Session;
 
 /// The bundled face the fixtures are set in. Their page counts are exact to a line, so they must
-/// not depend on the face the host substitutes for the default Aptos: at 11 pt, Arial and
+/// not depend on the face the host substitutes for a missing font: at 11 pt, Arial and
 /// Liberation Sans fit 28 of these lines on a page and DejaVu Sans, the only candidate on a bare
 /// FreeBSD system, fits 27. Inter is the bundled face whose metrics give each 0.5 pt step its own
 /// page boundary at this page size.

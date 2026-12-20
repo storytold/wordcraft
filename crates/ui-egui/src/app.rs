@@ -27,6 +27,8 @@ mod prefs;
 
 #[cfg(test)]
 pub(crate) use commands::works_without_document;
+#[cfg(test)]
+pub(crate) use control::bind_agent_roots;
 
 /// WordCraft's own sizes over the size set. The display role is the File pages' titles (Info, Open, Print,
 /// Options…), production's 26 pt semibold over its 15 pt section headings; the suite's display size (38 pt) is a
@@ -62,6 +64,8 @@ impl WordApp {
             recipient_list_pending,
             ribbon_dropped,
             nav_search_focus,
+            nav_query,
+            nav_results_gen,
             escape_free,
             status_counts,
             missing_fonts,
@@ -72,6 +76,7 @@ impl WordApp {
             outline_prev_tab,
             read_aloud_at,
             file_dialog,
+            open_with,
             info_editing,
             shown_document,
             backstage_state,
@@ -88,6 +93,7 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            shared_selection,
             tab,
             backstage,
             backstage_page,
@@ -101,6 +107,7 @@ impl WordApp {
             host: std::sync::Arc::new(craft::host::Host::builder(super::APP).i18n(i18n::catalogs()).lang(craft::i18n::Lang::EN).build()),
             settings: None,
             settings_notices: Default::default(),
+            recent_details: Default::default(),
             command_catalog: None,
             command_catalog_mac: cfg!(target_os = "macos"),
             command_catalog_lang: "",
@@ -111,7 +118,9 @@ impl WordApp {
             search_cache: None,
             fonts_frames: 0,
             clipboard_published: false,
+            primary_published: 0,
             printing: Default::default(),
+            pending_print_properties: None,
             print_feedback_seen: None,
             print_gen: 0,
             updates_rt: updates_ui::Runtime::default(),
@@ -119,6 +128,9 @@ impl WordApp {
             font_notices: false,
             packs_rt: Default::default(),
             control: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: None,
+            pass_roots: None,
             capture_token: 0,
             native_scale: 1.0,
             software_drawing: false,
@@ -138,6 +150,7 @@ impl WordApp {
             autosave_choice: None,
             read_from: None,
             saves_in_flight: Vec::new(),
+            file_panel_queue: None,
             fallback_chooser: false,
             font_generation: wordcraft_fonts::FontDb::global().generation(),
             #[cfg(test)]
@@ -148,6 +161,7 @@ impl WordApp {
             windows: windows::Windows::new(shown_document),
             closing: None,
             print_document: None,
+            chooser_parents: Vec::new(),
             canvas,
             restrict,
             spelling_review,
@@ -158,6 +172,8 @@ impl WordApp {
             recipient_list_pending,
             ribbon_dropped,
             nav_search_focus,
+            nav_query,
+            nav_results_gen,
             escape_free,
             status_counts,
             missing_fonts,
@@ -168,6 +184,7 @@ impl WordApp {
             outline_prev_tab,
             read_aloud_at,
             file_dialog,
+            open_with,
             info_editing,
             shown_document,
             backstage_state,
@@ -184,6 +201,7 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            shared_selection,
         }
     }
 
@@ -264,7 +282,10 @@ impl WordApp {
     /// (a late paste, the control channel) is in `logic`.
     pub fn frame_input(&mut self, out: FrameOutput) -> FrameInput {
         if let Some(ctx) = self.ctx.clone() {
-            self.run_fired(&ctx, &out);
+            // The commands the last pass's keys fired act for whoever pressed them: an agent's
+            // run inside its folders, as that pass did.
+            let roots = self.pass_roots.take();
+            wordcraft_engine::file_access::confine(roots.as_ref(), || self.run_fired(&ctx, &out));
             self.canvas.take_focus_after_pass(&ctx);
             self.native_scale = theme::usable_scale(ctx.native_pixels_per_point().unwrap_or(1.0));
             if let Some(native) = ctx.native_pixels_per_point()
@@ -330,8 +351,16 @@ impl WordApp {
         self.print_feedback();
     }
 
-    /// Per-frame logic before layout: background work, the control channel, file results.
+    /// Per-frame logic before layout: background work, the control channel, file results. A frame
+    /// that plays input an agent sent runs inside the agent's folders ([`crate::agents`]).
     pub fn logic(&mut self, ctx: &egui::Context) {
+        let roots = self.frame_roots(ctx);
+        self.pass_roots = roots.clone();
+        wordcraft_engine::file_access::confine(roots.as_ref(), || self.frame_logic(ctx));
+    }
+
+    /// [`WordApp::logic`] inside the frame's roots, if any.
+    fn frame_logic(&mut self, ctx: &egui::Context) {
         let lang = i18n::Lang::from_pref(&self.ui.language);
         if self.ctx.is_none() {
             theme::set_dark_text_curve(ctx);
@@ -377,6 +406,8 @@ impl WordApp {
             self.chrome.search = false;
         }
         self.pump_close_prompt();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_agents(ctx);
         self.control_logic(ctx);
         self.watch_fonts(ctx);
         // A script, an agent or a later result may have made another document the active one.
@@ -405,6 +436,9 @@ impl WordApp {
     /// Read Aloud, its file dialog, AutoSave of its document. Runs in [`WordApp::logic`] for the
     /// active window and, with native windows, as each window draws.
     pub(crate) fn window_work(&mut self, ctx: &egui::Context) {
+        if crate::keys::mod_shift_v_key_pressed(ctx) {
+            self.canvas.mod_shift_v_pressed = true;
+        }
         crate::windows::arrange::poll(self, ctx);
         if self.windows.native() {
             let doc = self.session.document_id();
@@ -416,6 +450,7 @@ impl WordApp {
         read_aloud::poll(self, ctx);
         self.clear_stale_change_picture();
         let _ = self.poll_file_dialog();
+        self.poll_open_with();
         self.autosave_tick(monotonic_ms());
         if self.autosaves() && self.session.dirty {
             ctx.request_repaint_after(std::time::Duration::from_millis(1000));
@@ -424,12 +459,28 @@ impl WordApp {
 
     /// Lay out the windows: on the desktop each open document's in its own native window
     /// ([`windows`]), on the web the one window.
+    /// A frame that plays input an agent sent runs inside the agent's folders ([`crate::agents`]).
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let roots = self.frame_roots(ui.ctx()).or_else(|| self.pass_roots.clone());
+        self.pass_roots = roots.clone();
+        wordcraft_engine::file_access::confine(roots.as_ref(), || self.frame_ui(ui));
+    }
+
+    /// [`WordApp::ui`] inside the frame's roots, if any.
+    fn frame_ui(&mut self, ui: &mut egui::Ui) {
         if self.windows.native() {
             self.windows_ui(ui);
         } else {
             self.window_ui(ui);
         }
+    }
+
+    /// Whether a popup or modal takes keys over the drawn window. A document window's own layer
+    /// takes keys as a focus scope, so it alone must not count: Escape would never leave Focus in
+    /// any window but the root's.
+    fn overlay_over_window(&self, ctx: &egui::Context) -> bool {
+        use craft::ui::runtime::overlay::{OpenFilter, any_open, top};
+        any_open(ctx, OpenFilter::Keys) && top(ctx) != Some(self.windows.shown_layer())
     }
 
     /// Lay out the drawn window. A command that brings another window's state in (New, Open,
@@ -443,7 +494,7 @@ impl WordApp {
         self.escape_free = self.dialog_host.is_empty()
             && !self.ui.backstage
             && !self.keytips_active
-            && !craft::ui::runtime::overlay::any_open(&ctx, craft::ui::runtime::overlay::OpenFilter::Keys)
+            && !self.overlay_over_window(&ctx)
             && !crate::chrome::search::is_open(self);
         // A failed Recent open, or a failed Save As, is news only until File closes (#2938).
         if !self.ui.backstage {
@@ -459,6 +510,8 @@ impl WordApp {
             crate::keys::window_cancel(self, &ctx);
         }
         if !moved(self) {
+            // Publish settled non-empty selections to the primary selection (#6473).
+            crate::system_clipboard::share_selection(self, &ctx);
             self.frame_ms = monotonic_ms() - t0;
             // Typing and formatting land here, after `logic` has reported.
             self.report_dirty();
