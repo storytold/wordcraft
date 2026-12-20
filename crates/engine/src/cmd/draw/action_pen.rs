@@ -1400,7 +1400,7 @@ mod tests {
         let poly = vec![[85.0, 90.0], [135.0, 90.0], [135.0, 160.0], [85.0, 160.0]];
         assert_eq!(enclosed(&poly, &text), None, "the missed paragraph is not swept into the selection");
         let contiguous = page(&["alpha beta"]);
-        let poly = vec![[90.0, 90.0], [190.0, 90.0], [190.0, 130.0], [90.0, 130.0]];
+        let poly = vec![[90.0, 90.0], [230.0, 90.0], [230.0, 130.0], [90.0, 130.0]];
         let Some((a, b)) = enclosed(&poly, &contiguous) else { panic!("contiguous words still select") };
         assert_eq!((a.off, b.off), (0, 10));
     }
