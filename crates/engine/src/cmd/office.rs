@@ -1023,7 +1023,13 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
         note(Edit::Reset);
         log::debug!("office.sync: a cross-paragraph insert; earlier ids in this sync name nothing");
     } else if to.off > at.off {
-        note(Edit::Text(at.path.clone(), at.off, -((to.off - at.off) as isize)));
+        if s.doc.settings.track_changes {
+            // Removed bytes may remain as deletion markup; shifting ids by the selection would
+            // name text that is still there (#8297).
+            note(Edit::Reset);
+        } else {
+            note(Edit::Text(at.path.clone(), at.off, -((to.off - at.off) as isize)));
+        }
     }
     if text.is_empty() {
         if at != to {
@@ -1084,6 +1090,9 @@ fn insert_break(s: &mut Session, at: &Pos, kind: &str) -> R<Value> {
     run(s, "layout.break", json!({"kind": kind}))?;
     if matches!(kind, "page" | "textWrapping") && s.sel.focus.path == at.path {
         note(Edit::Text(at.path.clone(), at.off, (s.sel.focus.off as isize - at.off as isize).max(0)));
+    } else if kind.starts_with("nextPage") || matches!(kind, "continuous" | "evenPage" | "oddPage") {
+        // A section break changes the section topology; earlier ids in this sync name nothing.
+        note(Edit::Reset);
     }
     Ok(Value::Null)
 }
@@ -1104,7 +1113,11 @@ fn delete(s: &mut Session, a: &Pos, b: &Pos) -> R<()> {
 fn delete_paragraph(s: &mut Session, path: &Path) -> R<()> {
     let len = para_len(s, path);
     if s.doc.next_para(StoryRef::Body, path).is_some() || s.doc.prev_para(StoryRef::Body, path).is_some() {
-        note(Edit::RemovePara(path.clone()));
+        if s.doc.settings.track_changes {
+            note(Edit::Reset);
+        } else {
+            note(Edit::RemovePara(path.clone()));
+        }
     }
     if let Some(next) = s.doc.next_para(StoryRef::Body, path) {
         let (a, b) = (Pos::new(StoryRef::Body, path.clone(), 0), Pos::new(StoryRef::Body, next, 0));
