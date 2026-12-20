@@ -6864,6 +6864,92 @@ fn web_view_is_one_page() {
     assert!(l.pages[0].h > 800.0);
 }
 
+/// #11537: a continuous view uses the same wrap area for a drawing and for the text,
+/// including the following paragraphs until the picture ends.
+#[test]
+fn web_and_draft_wrap_text_around_floating_pictures() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    crate::test_fonts();
+    let text = format!("Anchor text.\n{}", "The following paragraph flows beside the picture. ".repeat(24));
+    for view in [ViewMode::Web, ViewMode::Draft] {
+        for wrap in [Wrap::Square, Wrap::BehindText, Wrap::InFrontOfText] {
+            let mut d = Document::from_text(&text);
+            let float = Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: 9.0, ..Default::default() };
+            d.insert_object(
+                &Pos::body(0, 0),
+                InlineObject::Image {
+                    media: "synthetic".into(),
+                    w: 144.0,
+                    h: 100.0,
+                    alt: String::new(),
+                    float,
+                    crop: [0.0; 4],
+                    ole: None,
+                    fx: Default::default(),
+                },
+                &Default::default(),
+            )
+            .unwrap();
+            let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions { view, web_width: 540.0, ..Default::default() });
+            let page = &l.pages[0];
+            assert_eq!(l.pages.len(), 1);
+            let r = page
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Placed::Image { rect, .. } => Some(*rect),
+                    _ => None,
+                })
+                .unwrap();
+            let mut beside = [false; 2];
+            let mut below = false;
+            for item in &page.items {
+                let Placed::Lines { story: StoryRef::Body, path, para, l0, l1, x, y, .. } = item else { continue };
+                let base = para.lines[*l0].top;
+                for line in &para.lines[*l0..*l1] {
+                    let top = *y + line.top - base;
+                    if top < r.bottom() - 0.5 && top + line.height > r.y + 0.5 {
+                        beside[path.0[0] as usize] = true;
+                        if wrap == Wrap::Square {
+                            assert!(*x + line.left >= r.right() - 0.5, "{view:?}: text runs beneath the picture");
+                        } else {
+                            assert!(line.left < 1.0, "{view:?}: non-wrapping picture takes room");
+                        }
+                    } else if top > r.bottom() + 1.0 {
+                        below = true;
+                        assert!(line.left < 1.0, "{view:?}: text below the picture uses full width");
+                    }
+                }
+            }
+            assert_eq!(beside, [true, true], "{view:?}: both paragraphs have text alongside the picture");
+            assert!(below, "{view:?}: the fixture has text below the picture");
+        }
+    }
+}
+
+#[test]
+fn web_and_draft_wrapping_float_above_anchor_stays_clear_and_fits_the_page() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    crate::test_fonts();
+    let mut d = Document::from_text("Earlier paragraph\nAnchor");
+    let float = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Page, y: 0.0, dist: 9.0, ..Default::default() };
+    d.insert_object(&Pos::body(1, 0), rect_shape(144.0, 180.0, float), &Default::default()).unwrap();
+    for view in [ViewMode::Web, ViewMode::Draft] {
+        let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions { view, web_width: 540.0, ..Default::default() });
+        let page = &l.pages[0];
+        let r = shapes(&page.items)[0];
+        let earlier = page.items.iter().find(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if path.0 == [0])).unwrap();
+        assert!(r.y >= earlier.vertical_span().1 - 0.5, "{view:?}: float is drawn over already-laid-out text");
+        assert!(page.h >= r.bottom(), "{view:?}: the continuous page includes the bottom of the picture");
+        let Placed::Lines { para, x, .. } =
+            page.items.iter().find(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if path.0 == [1])).unwrap()
+        else {
+            panic!()
+        };
+        assert!(*x + para.lines[0].left >= r.right() - 0.5, "{view:?}: anchor text wraps beside the picture");
+    }
+}
+
 #[test]
 fn hostile_props_do_not_panic() {
     crate::test_fonts();

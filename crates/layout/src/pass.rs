@@ -556,13 +556,20 @@ fn finish_pages(pb: PageBuilder, doc: &Document, sections: &[(usize, &SectionPro
     pages
 }
 
-/// The web page is one long page as high as its text.
-fn fit_web_page(pages: &mut [Page]) {
+/// The web page is one long page as high as its text and wrapping drawings.
+fn fit_web_page(pages: &mut [Page], view: ViewMode) {
+    use wordcraft_doc::para::Wrap;
     let Some(p) = pages.first_mut() else { return };
     let bottom = p
         .items
         .iter()
-        .filter_map(|it| if let Placed::Lines { y, para, l0, l1, .. } = it { item_bottom(*y, para, *l0, *l1) } else { None })
+        .filter_map(|it| match it {
+            Placed::Lines { y, para, l0, l1, .. } => item_bottom(*y, para, *l0, *l1),
+            Placed::Object {
+                rect, spin, story: StoryRef::Body, path, wrap: Wrap::Square | Wrap::Tight | Wrap::Through | Wrap::TopAndBottom, ..
+            } if matches!(view, ViewMode::Web | ViewMode::Draft) && path.0.len() == 1 => Some(spin.bounds(*rect).bottom()),
+            _ => None,
+        })
         .fold(0.0f32, f32::max);
     p.h = bottom + 36.0;
 }
@@ -719,7 +726,7 @@ pub(crate) fn layout_pass(
     place_endnotes(&mut ctx, &mut pb, rest, block);
     let mut pages = finish_pages(pb, doc, sections, mode.web);
     if mode.web {
-        fit_web_page(&mut pages);
+        fit_web_page(&mut pages, opts.view);
     }
     ctx.grid = para::Grid::default();
     if !mode.reflow
