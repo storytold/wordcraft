@@ -15,8 +15,7 @@ const PLUGIN: &str = "org.craft.collab.loopback";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if std::env::args().any(|a| a == "--list") {
-        println!("loopback_end_to_end: test");
+    if !selected("loopback_end_to_end") {
         return;
     }
     if let Some(i) = args.iter().position(|a| a == "--peer") {
@@ -60,6 +59,34 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(ra.success() && rb.success(), "the peers failed: share {ra}, join {rb}");
     println!("test loopback_end_to_end ... ok");
+}
+
+/// Libtest-compatible selection for this harness-free binary: `--list [--ignored]`,
+/// `--skip <name>`, and a positional test name (#8297).
+fn selected(test: &str) -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--list") {
+        if !args.iter().any(|a| a == "--ignored") {
+            println!("{test}: test");
+        }
+        return false;
+    }
+    let mut skip = false;
+    let mut want: Option<&str> = None;
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        if skip {
+            if a == test {
+                return false;
+            }
+            skip = false;
+        } else if a == "--skip" {
+            skip = true;
+        } else if !a.starts_with('-') {
+            want = Some(a);
+        }
+    }
+    want.is_none_or(|w| w == test)
 }
 
 fn text(s: &Session) -> String {

@@ -146,7 +146,9 @@ fn cmd_layers() -> Result<(), String> {
 
 /// `cargo xtask office-js`: the Office.js library task panes load (see `apps/wordcraft/src/office_web.rs`).
 fn cmd_office_js() -> Result<(), String> {
-    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| root().join("target"));
+    // Cargo resolves `build.target-dir` (and the workspace default) itself; asking it keeps the
+    // build output and the wasm-bindgen input on the same path when CARGO_TARGET_DIR is unset.
+    let target = metadata()?.get("target_directory").and_then(serde_json::Value::as_str).map(PathBuf::from).unwrap_or_else(|| root().join("target"));
     let mut build = cargo();
     build.args(["build", "--release", "-p", "wordcraft-office-js", "--target", "wasm32-unknown-unknown"]);
     run(build, "cargo build --release -p wordcraft-office-js --target wasm32-unknown-unknown")?;

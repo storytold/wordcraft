@@ -24,8 +24,7 @@ use wordcraft_plugin::push::{self, Incoming};
 const PLUGIN: &str = "org.wordcraft.test-relay";
 
 fn main() {
-    if std::env::args().any(|a| a == "--list") {
-        println!("two_sessions_edit_through_the_transport: test");
+    if !selected("two_sessions_edit_through_the_transport") {
         return;
     }
     if std::env::args().any(|a| a == "--serve-transport") {
@@ -45,6 +44,34 @@ fn main() {
     two_sessions_edit_through_the_transport();
     println!("test two_sessions_edit_through_the_transport ... ok");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Libtest-compatible selection for this harness-free binary: `--list [--ignored]`,
+/// `--skip <name>`, and a positional test name (#8297).
+fn selected(test: &str) -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--list") {
+        if !args.iter().any(|a| a == "--ignored") {
+            println!("{test}: test");
+        }
+        return false;
+    }
+    let mut skip = false;
+    let mut want: Option<&str> = None;
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        if skip {
+            if a == test {
+                return false;
+            }
+            skip = false;
+        } else if a == "--skip" {
+            skip = true;
+        } else if !a.starts_with('-') {
+            want = Some(a);
+        }
+    }
+    want.is_none_or(|w| w == test)
 }
 
 // ---------------------------------------------------------------- the transport

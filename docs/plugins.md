@@ -74,6 +74,7 @@ editing preferences in `ui.json`). **Unload** removes it until the next start. T
 | `plugins.run` | `{plugin, command, params?}` | Runs an add-in command (one undoable step) |
 
 ```sh
+mkdir -p ~/addins/example
 wordcraft-example-plugin --manifest > ~/addins/example/plugin.json
 wordcraft-cli --plugin ~/addins/example run --cmd 'text.insert={"text":"quiet words"}' --cmd select.all \
   --cmd 'plugins.run={"plugin":"org.wordcraft.example","command":"upperCase"}' --save loud.docx
@@ -461,7 +462,7 @@ what's covered and what isn't: [officejs.md](officejs.md).
 
 | Object | Properties | Methods |
 |---|---|---|
-| `document` | `name` (r) | `body`, `paragraphs`, `properties`, `getSelection()`, `save()` |
+| `document` | | `body`, `properties`, `getSelection()`, `save()` |
 | `DocumentProperties` | `title`, `subject`, `author`, `keywords`, `comments` | |
 | `Body` | `text` (r), `style` | `paragraphs`, `font`, `getRange(Whole/Start/End)`, `insertText(text, Start/End/Replace)`, `insertParagraph(text, Start/End)`, `insertBreak(type, Start/End)`, `clear()`, `search(text, {matchCase, matchWholeWord})` |
 | `ParagraphCollection` | `items` | `getFirst()`, `getLast()` |
