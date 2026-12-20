@@ -1022,7 +1022,14 @@ impl Session {
             return;
         }
         let Some((room, plugin, state)) = self.collab_recovery() else { return };
-        let owner = self.collab.room.as_ref().map(Room::client_id).unwrap_or(0);
+        // A fresh generation per write: a restored checkpoint's generation is retained on
+        // restoration, so an older session cannot delete a newer checkpoint (#8297).
+        let mut bytes = [0u8; 8];
+        let owner = if wordcraft_collab::random_bytes(&mut bytes).is_ok() {
+            u64::from_le_bytes(bytes)
+        } else {
+            self.collab.room.as_ref().map(Room::client_id).unwrap_or(0)
+        };
         let body = json!({"room": room, "plugin": plugin, "owner": owner, "update": wordcraft_collab::b64_encode(&state)});
         if let Err(e) = room_file::write(&dir, &recovery_name(&room), &body.to_string()) {
             log::warn!("collab: can't keep the room's state for recovery: {e}");
