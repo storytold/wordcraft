@@ -470,7 +470,13 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
                         if deferred.dialog.is_some() || deferred.read_only {
                             deferred.prompt =
                                 app.dialog_host.open_dialogs().into_iter().rev().find(|d| d.key.as_deref() == Some("password")).map(|d| d.id);
-                            app.plugin_open = Some(deferred);
+                            // The first open still waiting owns the slot: do not replace it with
+                            // a second window's pending open (#8297).
+                            if app.plugin_open.is_none() {
+                                app.plugin_open = Some(deferred);
+                            } else {
+                                log::info!("add-in {plugin}: another add-in's open still waits for its document");
+                            }
                         }
                         return;
                     }

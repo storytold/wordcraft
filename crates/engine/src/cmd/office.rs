@@ -236,6 +236,9 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
     let mut user_sel = s.sel.clone();
     // The settings store is outside `one_step`'s undo snapshot: restore this add-in's entry if
     // the batch fails, so a failed sync changes nothing (#8297).
+    let save_at = actions.iter().position(
+        |a| matches!(a, Action::Call { path, method, .. } if method == "save" && matches!(path.first(), Some(Step::Prop { p }) if p == "document")),
+    );
     let settings_key = (s.document_id(), addin.to_string());
     let (settings_had, settings_before) = match settings_store().lock() {
         Ok(g) => (g.contains_key(&settings_key), g.get(&settings_key).cloned()),
@@ -278,6 +281,21 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
                 }
                 return Err(json!({"code": code, "message": message, "action": i}));
             }
+        }
+    }
+    // A save writes the document to disk: do it only after every action succeeded, so a later
+    // failure takes back the document and leaves the file as it was (#8297).
+    if let Some(at) = save_at {
+        match run(s, "file.save", json!({})) {
+            Ok(v) if v.get("saved").and_then(Value::as_bool) == Some(false) => {
+                return Err(json!({
+                    "code": "GeneralException",
+                    "message": "the document wasn't saved: it has no file yet (use Save As first)",
+                    "action": at
+                }));
+            }
+            Ok(_) => {}
+            Err(e) => return Err(json!({"code": e.0, "message": e.1, "action": at})),
         }
     }
     // Later actions may have shifted—or deleted—the objects earlier actions created. Return ids
@@ -1090,7 +1108,14 @@ fn search(s: &Session, text: &str, opts: &Value) -> R<Value> {
     // Fold both sides one character at a time: unlike whole-string lowercasing this is
     // independent of the surrounding text (final sigma), and its byte length may differ from the
     // original character (#8297).
-    let fold = |t: &str| if match_case { t.to_string() } else { t.chars().flat_map(char::to_lowercase).collect() };
+    let fold = |t: &str| {
+        if match_case {
+            t.to_string()
+        } else {
+            // Final sigma and medial sigma are one letter here: normalize both sides the same way.
+            t.chars().flat_map(char::to_lowercase).map(|c| if c == 'ς' { 'σ' } else { c }).collect()
+        }
+    };
     let needle = fold(text);
     let mut items = Vec::new();
     for path in paths(s) {
@@ -1136,13 +1161,9 @@ fn search(s: &Session, text: &str, opts: &Value) -> R<Value> {
 fn call(s: &mut Session, addin: &str, obj: &Obj, method: &str, args: &[Value]) -> R<Value> {
     let text_arg = || args.first().and_then(Value::as_str).map(str::to_string).ok_or_else(|| invalid(format!("{method} needs text")));
     match (obj, method) {
-        (Obj::Document, "save") => {
-            let r = run(s, "file.save", json!({}))?;
-            if r.get("saved").and_then(Value::as_bool) == Some(false) {
-                return Err(OfficeError("GeneralException", "the document wasn't saved: it has no file yet (use Save As first)".to_string()));
-            }
-            Ok(Value::Null)
-        }
+        // The file write is deferred until the whole sync has succeeded: `call` runs inside the
+        // batch, and a later failure must not leave the rejected edits on disk (#8297).
+        (Obj::Document, "save") => Ok(Value::Null),
         (Obj::Document, "getSelectedData") => Ok(json!(s.selected_text())),
         (Obj::Document, "setSelectedData") => {
             let text = match args.first() {
