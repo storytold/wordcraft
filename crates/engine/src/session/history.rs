@@ -35,14 +35,19 @@ impl Session {
     /// Record `doc`/`sel` as their own undo step after the fact and close the typing group, so
     /// Undo right after an automatic change (AutoFormat, AutoCorrect) reverts only that change.
     pub fn push_undo(&mut self, label: &str, doc: Document, sel: Selection) {
-        self.history.push(Arc::new(Undo {
+        self.push_undo_state(Undo {
             label: label.to_string(),
             doc,
             sel,
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
             column: None,
-        }));
+        });
+    }
+
+    /// Records a complete pre-command snapshot (document, selection, pending formatting, column).
+    fn push_undo_state(&mut self, undo: Undo) {
+        self.history.push(Arc::new(undo));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
             self.undo_evicted += 1;
@@ -57,6 +62,9 @@ impl Session {
     pub fn one_step<T, E>(&mut self, label: &str, f: impl FnOnce(&mut Session) -> Result<T, E>) -> Result<T, E> {
         let before = (self.doc.clone(), self.sel.clone(), self.history.clone(), self.redo.clone(), self.typing_open, self.undo_evicted);
         let column = self.column.clone();
+        let pending = self.pending.clone();
+        let pending_at = self.pending_at.clone();
+        let document_before = self.document_id;
         let (rev, dirty) = (self.rev, self.dirty);
         self.typing_open = false;
         let r = f(self);
@@ -64,15 +72,20 @@ impl Session {
         match &r {
             Ok(_) => {
                 let changed = self.rev != rev;
-                self.history = history;
-                self.undo_evicted = evicted;
-                self.typing_open = false;
-                if changed {
-                    self.redo.clear();
-                    self.push_undo(label, doc, sel);
+                if self.document_id != document_before {
+                    // The closure switched documents: the new document keeps its own history;
+                    // never install the previous document's snapshot in it (#8297).
                 } else {
-                    self.redo = redo;
-                    self.typing_open = typing;
+                    self.history = history;
+                    self.undo_evicted = evicted;
+                    self.typing_open = false;
+                    if changed {
+                        self.redo.clear();
+                        self.push_undo_state(Undo { label: label.to_string(), doc, sel, pending, pending_at, column });
+                    } else {
+                        self.redo = redo;
+                        self.typing_open = typing;
+                    }
                 }
             }
             Err(_) => {
