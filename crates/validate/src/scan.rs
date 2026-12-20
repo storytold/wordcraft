@@ -1564,13 +1564,15 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             out.malformed = Some("the part has no document element".to_string());
         }
     }
-    // Pairing reports split into two classes. PREFIX-ESTABLISHED reports are true of the scanned
-    // prefix alone (monotone), so they are emitted on every scan. COMPLETION-DEPENDENT reports need
-    // the whole part; emitting them from a truncated state would invent findings the rest of the
-    // part might contradict. They are emitted only on a complete scan. A budget/cap stop already
-    // marked INCOMPLETE at its own site; on the malformed path, a discarded completion-dependent set
-    // that would have reported something marks the run INCOMPLETE below (the malformed part itself
-    // is Warning-only by calibration).
+    // Pairing reports split into three classes. PREFIX-ESTABLISHED reports are true of the scanned
+    // prefix alone (monotone), so they are emitted on every scan. Extra `w:fldChar` `end` reports
+    // need the whole syntax scan (`out.syntax_complete`), because a later noncanonical
+    // `w:fldCharType` suppresses them for the whole part (#8850, #8911). COMPLETION-DEPENDENT
+    // reports need the whole unskipped, uncapped part; emitting them from a truncated state would
+    // invent findings the rest of the part might contradict. A budget/cap stop already marked
+    // INCOMPLETE at its own site; on the malformed path, a withheld check that would have reported
+    // something marks the run INCOMPLETE below (the malformed part itself is Warning-only by
+    // calibration).
     let skipped_content = state.alt_noted;
     let scan_complete = out.malformed.is_none()
         && !budget_stopped
@@ -1597,6 +1599,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     }
     note_withheld(&state, part, acc);
     finish_prefix(&state, part, acc);
+    finish_extra_field_end(&state, part, out.syntax_complete, acc);
     note_scan_incomplete(part, &state, &out, scan_complete, skipped_content, acc);
     out.note_loss = note_loss(&state, role);
     out.facts = state.facts;
@@ -1698,7 +1701,7 @@ fn mark_alt_selection_unresolved_for_entity(state: &mut State) {
 fn note_scan_incomplete(part: &str, state: &State, out: &PartScan, scan_complete: bool, skipped_content: bool, acc: &mut Acc) {
     if scan_complete {
         finish_completion(state, part, acc);
-    } else if out.malformed.is_some() && completion_dependent_pending(state) {
+    } else if out.malformed.is_some() && (completion_dependent_pending(state) || extra_field_end_pending(state)) {
         // No INCOMPLETE is marked by a malformed part itself, but here a completion-dependent
         // pairing check could not run and would have reported something: the run could not examine
         // everything a finding depends on. Name the part and the check that could not complete.
@@ -4285,7 +4288,7 @@ fn report_unpaired(acc: &mut Acc, part: &str, tag: &str, set: &BTreeSet<DecimalI
         collections: "access.missing*1,type.BTreeSet*1,type.CompleteSet*1";
         scope: "intentional per-part pairing; counterpart CompleteSet constructed only behind completed uncapped scanner barrier";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate and extra-field-end findings survive";
+        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate findings survive";
         package_loss: "independent";
     }
 
@@ -4301,7 +4304,7 @@ fn report_name_pairs(acc: &mut Acc, part: &str, tag: &str, names: &BTreeSet<Stri
         collections: "access.missing*1,type.BTreeSet*1,type.CompleteSet*1";
         scope: "intentional per-part pairing; counterpart CompleteSet constructed only behind completed uncapped scanner barrier";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate and extra-field-end findings survive";
+        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate findings survive";
         package_loss: "independent";
     }
 
@@ -4346,7 +4349,7 @@ fn report_comment_ranges(
         collections: "access.missing*2,type.BTreeSet*2,type.CompleteSet*2";
         scope: "intentional per-part pairing; counterpart CompleteSet constructed only behind completed uncapped scanner barrier";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate and extra-field-end findings survive";
+        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate findings survive";
         package_loss: "independent";
     }
 
@@ -4372,7 +4375,7 @@ fn report_bookmarks(
         collections: "access.missing*2,type.BTreeSet*2,type.CompleteSet*2";
         scope: "intentional per-part pairing; counterpart CompleteSet constructed only behind completed uncapped scanner barrier";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate and extra-field-end findings survive";
+        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate findings survive";
         package_loss: "independent";
     }
 
@@ -4391,7 +4394,7 @@ fn completed_pairs<K: Eq + std::hash::Hash>(values: &BTreeSet<K>) -> Option<Comp
         collections: "access.into_complete_set*1,type.BTreeSet*1,type.CompleteSet*1,type.HashSet*1,type.Observed*1";
         scope: "intentional per-part pairing; counterpart CompleteSet constructed only behind completed uncapped scanner barrier";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate and extra-field-end findings survive";
+        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate findings survive";
         package_loss: "independent";
     }
 
@@ -4402,15 +4405,16 @@ fn completed_pairs<K: Eq + std::hash::Hash>(values: &BTreeSet<K>) -> Option<Comp
 /// are monotone (a longer scan cannot make them false) and are emitted on every scan, complete or
 /// not. The rules in this class are:
 ///
-/// - `FLD-UNBALANCED` for a `w:fldChar` `end` seen at field depth 0 — field nesting is ordered, so
-///   the prefix proves the end is unbalanced unless a noncanonical field spelling makes the
-///   story's field balance unreliable.
 /// - `STRUCT-MOVE-UNPAIRED` for a duplicate move range-start id — once an id has appeared twice in
 ///   the prefix, the duplicate exists regardless of the rest.
 /// - `PARAID-DUP` for a repeated `w14:paraId` value in the part — same reasoning.
+///
+/// Extra `w:fldChar` `end` markers are NOT in this class: because any later noncanonical
+/// `w:fldCharType` suppresses them for the whole part (#8850), reporting them from a truncated
+/// prefix would not be monotone (#8911). They are emitted by [`finish_extra_field_end`].
 fn finish_prefix(state: &State, part: &str, acc: &mut Acc) {
     observation_contract! {
-        rules: "FLD-UNBALANCED,PARAID-DUP";
+        rules: "PARAID-DUP";
         collections: "field.move_start_ids*1,field.para_ids*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
@@ -4430,7 +4434,30 @@ fn finish_prefix(state: &State, part: &str, acc: &mut Acc) {
             );
         }
     }
-    if state.fld_extra_end > 0 && !state.fld_noncanonical {
+}
+
+/// Whether [`finish_extra_field_end`] would emit `FLD-UNBALANCED` once the syntax scan completes.
+fn extra_field_end_pending(state: &State) -> bool {
+    state.fld_extra_end > 0 && !state.fld_noncanonical
+}
+
+/// Report extra `w:fldChar` `end` markers at field depth 0 only after the part's XML syntax scan
+/// has completed (`syntax_complete`). Because a later noncanonical `w:fldCharType` spelling in the
+/// same part suppresses the report (#8850), emitting it on a truncated scan violates prefix
+/// monotonicity (#8911). It is gated on `syntax_complete` rather than `scan_complete` so parts
+/// with `mc:AlternateContent` blocks or capped unrelated fact/reference tables keep the same
+/// full-part behaviour as before.
+fn finish_extra_field_end(state: &State, part: &str, syntax_complete: bool, acc: &mut Acc) {
+    observation_contract! {
+        rules: "FLD-UNBALANCED";
+        collections: "-";
+        scope: "source-local full syntax scan; suppressed by any noncanonical w:fldCharType in the part";
+        loss: "malformed XML; XML event/depth/declaration budget; unexpanded entity replacement";
+        fallback: "suppress extra-field-end on incomplete syntax scan; mark the part incomplete via budget, entity, or malformed pairing note";
+        package_loss: "independent";
+    }
+
+    if syntax_complete && extra_field_end_pending(state) {
         acc.add(&crate::FLD_UNBALANCED, Some(part.to_string()), format!("{part} has {} w:fldChar end(s) with no open begin", state.fld_extra_end));
     }
 }
@@ -4444,7 +4471,7 @@ fn finish_completion(state: &State, part: &str, acc: &mut Acc) {
         collections: "field.bookmark_ends*2,field.bookmark_starts*2,field.comment_range_end_ids*2,field.comment_range_start_ids*2,field.move_from_end*2,field.move_from_names*2,field.move_from_start*2,field.move_to_end*2,field.move_to_names*2,field.move_to_start*2";
         scope: "intentional per-part pairing; counterpart CompleteSet constructed only behind completed uncapped scanner barrier";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate and extra-field-end findings survive";
+        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate findings survive";
         package_loss: "independent";
     }
 
@@ -6940,7 +6967,7 @@ mod tests {
     }
 
     #[test]
-    fn unchecked_entity_replacement_suppresses_later_extra_field_end_but_keeps_earlier() {
+    fn unchecked_entity_replacement_withholds_extra_field_end() {
         // Entity supplies begin, visible markup supplies end -> no FLD-UNBALANCED, verdict Incomplete.
         let mut acc = Acc::with_limits(crate::Limits::default());
         let balanced_via_entity = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY b "<w:fldChar w:fldCharType='begin'/>">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>&b;<w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#;
@@ -6949,13 +6976,20 @@ mod tests {
         assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
         assert!(!report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "{report:?}");
 
-        // Extra end BEFORE unchecked replacement stays proven (1 extra end, not 2).
+        // Extra end BEFORE unchecked replacement is also withheld once #8850 makes a later
+        // noncanonical w:fldCharType suppress extra ends for the whole part (#8911): the unexpanded
+        // entity could hold such a marker.
         let mut acc2 = Acc::with_limits(crate::Limits::default());
-        let earlier_and_later = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY b "<w:fldChar w:fldCharType='begin'/>">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/>&b;<w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#;
+        let earlier_and_later = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY nc "<w:fldChar w:fldCharType='Begin'/>">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/>&nc;<w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#;
         let _ = scan_part("word/document.xml", earlier_and_later, PartRole::Main, &mut acc2);
         let report2 = acc2.finish();
-        let f = report2.findings.iter().find(|f| f.rule == "FLD-UNBALANCED").expect("earlier extra end survives");
-        assert!(f.message.contains("1 w:fldChar end(s)"), "unexpected count: {f:?}");
+        assert_eq!(report2.verdict, crate::Verdict::Incomplete, "{report2:?}");
+        assert!(!report2.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "{report2:?}");
+        assert!(
+            report2.coverage_notes.iter().any(|n| n.contains("replacement text")),
+            "expected unchecked entity coverage note: {:?}",
+            report2.coverage_notes
+        );
     }
 
     #[test]

@@ -9171,11 +9171,16 @@ mod budget_tests {
     }
 
     /// §3 canary (a): a budget stop must not hide a defect the scanned prefix already establishes.
-    /// An extra `fldChar end` at depth 0 is unbalanced whatever follows, so the run FAILs (not merely
-    /// INCOMPLETE) even though the event budget stopped the scan.
+    /// A duplicate move range-start id cannot be undone by anything later in the part, so the
+    /// finding survives even though the event budget stopped the scan. (An extra `w:fldChar end`
+    /// is no longer in this class after #8850 because a later noncanonical `w:fldCharType`
+    /// suppresses it for the whole part; see #8911 and the tests below.)
     #[test]
-    fn budget_stopped_scan_still_reports_a_prefix_established_field_imbalance() {
-        let body = format!(r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>{}"#, "<w:r><w:t>x</w:t></w:r>".repeat(80));
+    fn budget_stopped_scan_still_reports_a_prefix_established_duplicate() {
+        let body = format!(
+            r#"<w:p><w:moveFromRangeStart w:id="1" w:author="a" w:date="2020-01-01T00:00:00Z" w:name="m1"/><w:moveFromRangeStart w:id="1" w:author="a" w:date="2020-01-01T00:00:00Z" w:name="m2"/></w:p>{}"#,
+            "<w:r><w:t>x</w:t></w:r>".repeat(80)
+        );
         let doc = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{}"><w:body>{body}</w:body></w:document>"#, NS_W).into_bytes();
         let zip = tiny_zip(&[
             ("[Content_Types].xml", content_types()),
@@ -9194,11 +9199,135 @@ mod budget_tests {
             stopped.coverage_notes
         );
         assert!(
-            stopped.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/document.xml")),
-            "a prefix-established imbalance must survive the budget stop: {:?}",
+            stopped.findings.iter().any(|f| {
+                f.rule == "STRUCT-MOVE-UNPAIRED" && f.part.as_deref() == Some("word/document.xml") && f.message.contains("appears more than once")
+            }),
+            "a prefix-established duplicate must survive the budget stop: {:?}",
             stopped.findings
         );
-        assert_eq!(stopped.verdict, Verdict::Fail, "an established Error outranks the stop's INCOMPLETE: {:?}", stopped.findings);
+        assert_eq!(stopped.verdict, Verdict::Incomplete, "a Warning leaves the stop's INCOMPLETE verdict intact: {:?}", stopped.findings);
+    }
+
+    /// Regression test for #8911: an extra `w:fldChar end` followed later by a noncanonical
+    /// `w:fldCharType` marker (beyond the event budget) must not fail with `FLD-UNBALANCED` on a
+    /// truncated scan when the full scan of the same part passes. Also checks the control part
+    /// without a later noncanonical marker: identical prefix stays `Incomplete`, full scan fails.
+    #[test]
+    fn budget_stopped_scan_does_not_report_extra_field_end_suppressed_by_later_noncanonical() {
+        let make_zip = |tail: &str| {
+            let body = format!(r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>{}{tail}"#, "<w:r><w:t>x</w:t></w:r>".repeat(80));
+            let doc = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{}"><w:body>{body}</w:body></w:document>"#, NS_W).into_bytes();
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ])
+        };
+
+        let with_later_noncanonical = make_zip(r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/></w:r></w:p>"#);
+        let stopped = validate_bytes_limited(&with_later_noncanonical, Limits { events: 25, ..Limits::default() });
+        assert!(
+            stopped.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("XML events")),
+            "the event budget must be shown to have stopped the scan: {:?}",
+            stopped.coverage_notes
+        );
+        let full = validate_bytes(&with_later_noncanonical);
+        assert_eq!(full.verdict, Verdict::Pass, "full scan with later noncanonical marker must pass: {full:?}");
+        assert!(!full.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "full scan findings: {:?}", full.findings);
+        assert!(
+            !stopped.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "truncated scan must not report FLD-UNBALANCED when full scan passes: {stopped:?}"
+        );
+        assert_eq!(stopped.verdict, Verdict::Incomplete, "truncated scan must be Incomplete: {stopped:?}");
+
+        let without_noncanonical = make_zip("");
+        let control_stopped = validate_bytes_limited(&without_noncanonical, Limits { events: 25, ..Limits::default() });
+        assert!(
+            control_stopped.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("XML events")),
+            "the event budget must be shown to have stopped the control scan: {:?}",
+            control_stopped.coverage_notes
+        );
+        assert!(
+            !control_stopped.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "control truncated scan has the same prefix and cannot know whether a noncanonical marker follows: {control_stopped:?}"
+        );
+        assert_eq!(control_stopped.verdict, Verdict::Incomplete, "control truncated scan must be Incomplete: {control_stopped:?}");
+        let control_full = validate_bytes(&without_noncanonical);
+        assert!(
+            control_full.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/document.xml")),
+            "control full scan must still report FLD-UNBALANCED: {control_full:?}"
+        );
+        assert_eq!(control_full.verdict, Verdict::Fail, "control full scan must still Fail: {control_full:?}");
+    }
+
+    /// Depth-budget exhaustion, malformed XML, and unexpanded entity replacement also leave the
+    /// syntax scan incomplete, so an extra `w:fldChar end` seen beforehand must stay `Incomplete`
+    /// rather than failing with `FLD-UNBALANCED`.
+    #[test]
+    fn incomplete_syntax_scans_withhold_extra_field_end() {
+        // Depth budget stop before a later noncanonical marker.
+        let nested =
+            "<w:sdt><w:sdtContent>".repeat(4) + r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/></w:r></w:p>"# + &"</w:sdtContent></w:sdt>".repeat(4);
+        let depth_doc = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>{nested}</w:body></w:document>"#
+        )
+        .into_bytes();
+        let depth_zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", depth_doc),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let depth_stopped = validate_bytes_limited(&depth_zip, Limits { depth: 6, ..Limits::default() });
+        assert!(
+            depth_stopped.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("nests deeper")),
+            "depth ceiling must stop the scan: {:?}",
+            depth_stopped.coverage_notes
+        );
+        assert!(!depth_stopped.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "depth-stopped findings: {depth_stopped:?}");
+        assert_eq!(depth_stopped.verdict, Verdict::Incomplete, "depth-stopped verdict: {depth_stopped:?}");
+        assert_eq!(validate_bytes(&depth_zip).verdict, Verdict::Pass);
+
+        // Malformed unreferenced part: malformed is Warning-only, so Incomplete is decisive.
+        let malformed_doc =
+            format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#)
+                .into_bytes();
+        let malformed_zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/unused.xml", malformed_doc),
+        ]);
+        let malformed_report = validate_bytes(&malformed_zip);
+        assert_eq!(malformed_report.verdict, Verdict::Incomplete, "malformed report: {malformed_report:?}");
+        assert!(!malformed_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "malformed findings: {malformed_report:?}");
+        assert!(
+            malformed_report.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("pairing")),
+            "malformed note: {:?}",
+            malformed_report.coverage_notes
+        );
+
+        // Unexpanded entity replacement after an extra end (entity could hold a noncanonical marker);
+        // XML-DOCTYPE still grades Fail on the main part, so check FLD-UNBALANCED and the note.
+        let entity_doc = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY tail '<w:fldChar w:fldCharType="Begin"/>'>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/>&tail;</w:r></w:p></w:body></w:document>"#
+        )
+        .into_bytes();
+        let entity_zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", entity_doc),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let entity_report = validate_bytes(&entity_zip);
+        assert!(
+            entity_report.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("replacement text")),
+            "entity note: {:?}",
+            entity_report.coverage_notes
+        );
+        assert!(!entity_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "entity findings: {entity_report:?}");
     }
 
     #[test]
