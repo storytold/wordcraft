@@ -244,7 +244,8 @@ fn three_sessions_converge() {
     let steps = env_num("WORDCRAFT_COLLAB_STEPS", 70) as usize;
     for seed in seeds() {
         if let Err(e) = run(seed + 1_000, 3, steps) {
-            panic!("seed {} (WORDCRAFT_COLLAB_SEED={}): {e}", seed + 1_000, seed + 1_000);
+            // Print the base seed: seeds() adds this test's 1,000 again on the rerun.
+            panic!("seed {} (WORDCRAFT_COLLAB_SEED={}): {e}", seed + 1_000, seed);
         }
     }
 }
