@@ -91,6 +91,8 @@ impl Preview {
 pub(crate) struct Turning {
     /// The object turned.
     pos: Pos,
+    /// The page to hide the stationary object on while turning (`None` for a drawing canvas member).
+    hidden_page: Option<usize>,
     preview: Preview,
     /// The turn so far beyond the object's own angle, degrees.
     delta: f32,
@@ -268,7 +270,8 @@ fn show_turning(app: &mut WordApp, _ui: &mut Ui, layout: &DocLayout, body: &Page
     let deg = wordcraft_geom::normalize_degrees((c[1].y - c[0].y).atan2(c[1].x - c[0].x).to_degrees() as f32);
     let delta = wordcraft_geom::normalize_degrees(deg - o.spin.deg);
     if app.canvas.turning.as_ref().is_none_or(|t| t.pos != o.pos()) {
-        app.canvas.turning = preview(app, layout, o, pp.scale as f32, body).map(|preview| Turning { pos: o.pos(), preview, delta });
+        let hidden_page = o.member.is_none().then_some(o.page);
+        app.canvas.turning = preview(app, layout, o, pp.scale as f32, body).map(|preview| Turning { pos: o.pos(), hidden_page, preview, delta });
     }
     if let Some(t) = app.canvas.turning.as_mut() {
         t.delta = delta;
@@ -794,6 +797,15 @@ pub(crate) fn dragged_off_page(drag: Option<&ObjectGesture>) -> Option<(usize, P
     let d = drag.filter(|d| d.moved)?;
     let object = d.object.as_ref().filter(|o| o.member.is_none())?;
     Some((object.page, object.pos()))
+}
+
+/// The object a live turn has taken off its page (which page, and where it is in the document):
+/// the page is rendered again without it while the rotated preview follows the handle, so the
+/// stationary copy is not left behind underneath. Not for a member of a drawing canvas: its
+/// position is the canvas's, and the canvas stays.
+pub(crate) fn turned_off_page(turning: Option<&Turning>) -> Option<(usize, Pos)> {
+    let t = turning?;
+    Some((t.hidden_page?, t.pos.clone()))
 }
 
 /// Where an In Line with Text object dragged to `at` (screen) lands: the nearest position of its
