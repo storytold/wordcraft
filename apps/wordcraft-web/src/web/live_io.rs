@@ -187,6 +187,10 @@ async fn http(method: &str, url: &str, token: &str, headers: &[(&str, &str)], bo
     let window = web_sys::window().ok_or("no window")?;
     let init = web_sys::RequestInit::new();
     init.set_method(method);
+    // One deadline covers both the request and reading its body; a stalled server cannot leave a
+    // save or seed-preparation wait forever (#8297).
+    let signal = web_sys::AbortSignal::timeout_with_u32(60_000);
+    init.set_signal(Some(&signal));
     let h = web_sys::Headers::new().map_err(js)?;
     h.set("Authorization", &format!("Bearer {token}")).map_err(js)?;
     for (k, v) in headers {
