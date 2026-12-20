@@ -370,6 +370,26 @@ fn a_cross_out_over_hidden_text_stays_ink() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "AXYB");
 }
 
+/// A hidden character inside a bidi boundary has no visible span: its zero-width marker must
+/// not be given a box stretching over the Hebrew run, or a cross-out there deletes it.
+#[test]
+fn a_cross_out_over_a_hebrew_run_keeps_a_hidden_marker_before_it() {
+    let mut s = one_paragraph("aXגד");
+    s.sel = crate::Selection { anchor: Pos::body(0, 1), focus: Pos::body(0, 2) };
+    s.run("format.hidden", &json!({"value": true})).unwrap();
+    let map = text_map(&mut s);
+    let row = map.rows.first().expect("the line");
+    let hebrew: Vec<_> = row.cells.iter().filter(|c| c.ch == 'ג' || c.ch == 'ד').collect();
+    assert_eq!(hebrew.len(), 2, "the two Hebrew characters are mapped");
+    assert!(row.cells.iter().any(|c| c.ch == 'X' && c.rect.w == 0.0), "hidden X is a zero-width marker");
+    let left = hebrew.iter().map(|c| c.rect.x).fold(f32::INFINITY, f32::min);
+    let right = hebrew.iter().map(|c| c.rect.right()).fold(f32::NEG_INFINITY, f32::max);
+    let y = hebrew[0].rect.y + hebrew[0].rect.h / 2.0;
+    let pts = across(left, right, y);
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "aX", "only the Hebrew run goes; hidden X survives: {out}");
+}
+
 /// A cross-out confined to an RTL run uses glyph extents, not logical carets, so it does not
 /// reach the Latin character whose caret sits at the direction boundary.
 #[test]
@@ -402,6 +422,137 @@ fn a_long_ink_stroke_keeps_its_last_point() {
     assert!(*w > 200.0 && *h > 70.0, "the stored stroke reaches its endpoint: {w}x{h}");
 }
 
+/// Malformed raw entries between two valid points do not hide the second point from ink
+/// storage: the fallback stores the validated points even when no resampling is needed.
+#[test]
+fn ink_fallback_stores_the_validated_points() {
+    let mut s = Session::new(Document::new());
+    let mut raw: Vec<serde_json::Value> = Vec::new();
+    raw.push(json!([100.0, 400.0]));
+    for i in 0..5000 {
+        raw.push(if i % 2 == 0 { serde_json::Value::Null } else { json!(["x", 1]) });
+    }
+    raw.push(json!([400.0, 500.0]));
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": raw})).unwrap();
+    assert_eq!(out["gesture"], json!("ink"), "{out}");
+    let objs = super::ink(&s);
+    let [InlineObject::Shape { w, h, .. }] = objs.as_slice() else { panic!("one ink stroke: {objs:?}") };
+    assert!(*w > 200.0 && *h > 70.0, "the stored stroke holds both validated endpoints: {w}x{h}");
+}
+
+/// A release endpoint appended past the classifier's sampling cap still classifies the stroke:
+/// resampling keeps the final point as well as the first.
+#[test]
+fn a_release_endpoint_survives_classifier_resampling() {
+    let mut s = session("alpha beta gamma");
+    let c = cells(&text_map(&mut s));
+    let y = c[0].y + c[0].h / 2.0;
+    let (x0, x1) = (c[0].x - 2.0, c[4].right() + 2.0);
+    let mut pts: Vec<[f32; 2]> = Vec::with_capacity(2049);
+    for i in 0..2048 {
+        let t = (i % 40) as f32 / 40.0;
+        pts.push([x0 + (x1 - x0) * t, y]);
+    }
+    pts.push([c[9].right() + 2.0, y]);
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("delete"), "{out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), " gamma", "both alpha and beta go; the release endpoint reached beta: {out}");
+}
+
+/// An upright caret (apex above both tips) is not the insertion caret and must stay ink rather
+/// than falling through to a cross-out that deletes the words under its arms.
+#[test]
+fn an_upright_caret_stays_ink_instead_of_deleting() {
+    let mut s = session("alpha beta");
+    let c = cells(&text_map(&mut s));
+    let gap_x = (c[4].right() + c[6].x) / 2.0;
+    let mut pts: Vec<[f32; 2]> = Vec::new();
+    let (tip_y, apex_y) = (c[0].bottom() + 8.0, c[0].y - 3.0);
+    for i in 0..=10 {
+        let t = i as f32 / 10.0;
+        pts.push([gap_x - 9.0 + 9.0 * t, tip_y + (apex_y - tip_y) * t]);
+    }
+    for i in 1..=10 {
+        let t = i as f32 / 10.0;
+        pts.push([gap_x + 9.0 * t, apex_y + (tip_y - apex_y) * t]);
+    }
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("ink"), "an upright caret is not a cross-out: {out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "alpha beta", "nothing is deleted");
+}
+
+/// Selection-only gestures keep their undo step without marking the document dirty; caret
+/// gestures with typed text and edits still mark it.
+#[test]
+fn selection_only_gestures_do_not_mark_the_document_dirty() {
+    let mut s = session("alpha beta");
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    s.dirty = false;
+    let map = text_map(&mut s);
+    let pts = around(word_box(&map, 6, 10));
+    let history = s.undo_labels().len();
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("select"), "{out}");
+    assert_eq!((s.sel.anchor.off.min(s.sel.focus.off), s.sel.anchor.off.max(s.sel.focus.off)), (6, 10), "beta selected");
+    assert!(!s.dirty, "a selection-only gesture marks no unsaved changes");
+    assert_eq!(s.undo_labels().len(), history + 1, "the selection gesture keeps its undo step");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!((s.sel.anchor.off, s.sel.focus.off), (0, 0), "undo restores the previous selection");
+    // A caret gesture without text is selection-only too.
+    s.dirty = false;
+    let c = cells(&text_map(&mut s));
+    let gap_x = (c[4].right() + c[6].x) / 2.0;
+    let y = c[0].bottom() + 8.0;
+    let caret: Vec<[f32; 2]> = (0..=10)
+        .map(|i| {
+            let t = i as f32 / 10.0;
+            [gap_x - 9.0 + 9.0 * t, c[0].y - 3.0 + (y - c[0].y + 3.0) * t]
+        })
+        .chain((1..=10).map(|i| {
+            let t = i as f32 / 10.0;
+            [gap_x + 9.0 * t, y - (y - c[0].y + 3.0) * t]
+        }))
+        .collect();
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": caret})).unwrap();
+    assert_eq!(out["gesture"], json!("insert"), "{out}");
+    assert!(!s.dirty, "placing the caret marks no unsaved changes");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!((s.sel.anchor.off, s.sel.focus.off), (0, 0), "undo restores the caret");
+}
+
+/// A gesture in another paragraph ends an active equation editing session, so the words typed
+/// after it land at the gesture's caret instead of jumping back into the equation's paragraph.
+#[test]
+fn a_gesture_in_another_paragraph_ends_equation_editing() {
+    let mut s = Session::new(Document::new());
+    s.run("document.setText", &json!({"text": "alpha\nbeta gamma"})).unwrap();
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    s.run("insert.equation", &json!({})).unwrap();
+    assert!(s.math.is_some(), "editing the equation");
+    let map = text_map(&mut s);
+    let row = map.rows.iter().find(|r| r.cells.iter().any(|c| c.ch == 'b')).expect("the beta gamma row");
+    let cells: Vec<_> = row.cells.iter().map(|c| c.rect).collect();
+    let bi = row.cells.iter().position(|c| c.ch == 'b').expect("beta starts the row");
+    let gi = row.cells.iter().position(|c| c.ch == 'g').expect("gamma follows beta");
+    let gap_x = (cells[bi + 3].right() + cells[gi].x) / 2.0;
+    let y = cells[0].bottom() + 8.0;
+    let pts: Vec<[f32; 2]> = (0..=10)
+        .map(|i| {
+            let t = i as f32 / 10.0;
+            [gap_x - 9.0 + 9.0 * t, cells[0].y - 3.0 + (y - cells[0].y + 3.0) * t]
+        })
+        .chain((1..=10).map(|i| {
+            let t = i as f32 / 10.0;
+            [gap_x + 9.0 * t, y - (y - cells[0].y + 3.0) * t]
+        }))
+        .collect();
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("insert"), "{out}");
+    assert!(s.math.is_none(), "the equation editing session ended");
+    s.run("text.insert", &json!({"text": "new "})).unwrap();
+    assert!(s.doc.plain_text(StoryRef::Body).contains("beta new gamma"), "text lands at the gesture caret: {}", s.doc.plain_text(StoryRef::Body));
+}
+
 /// An Action Pen stroke is not queued for Repeat/F4 or recorded into a macro, and a macro never
 /// replays a raw stroke: its page points belong to the layout it was drawn on.
 #[test]
@@ -423,11 +574,17 @@ fn an_action_pen_stroke_is_not_repeated_or_replayed_by_macros() {
     let c = cells(&text_map(&mut t));
     let y = c[0].y + c[0].h / 2.0;
     let pts = across(c[0].x - 2.0, c[4].right() + 2.0, y);
-    t.run("tools.macros", &json!({"define": {"name": "raw", "steps": [{"command": "draw.actionPenStroke", "params": {"page": 0, "points": pts}}]}}))
-        .unwrap();
-    t.run("tools.macros", &json!({"run": "raw"})).unwrap();
-    assert_eq!(t.doc.plain_text(StoryRef::Body), "alpha beta gamma", "a macro does not replay a raw stroke");
-    assert!(super::ink(&t).is_empty(), "and the skipped stroke leaves no ink");
+    t.run(
+        "tools.macros",
+        &json!({"define": {"name": "raw", "steps": [
+            {"command": "draw.actionPenStroke", "params": {"page": 0, "points": pts}},
+            {"command": "text.insert", "params": {"text": "later"}}
+        ]}}),
+    )
+    .unwrap();
+    assert!(t.run("tools.macros", &json!({"run": "raw"})).is_err(), "playback reports the unreplayable stroke instead of skipping it");
+    assert_eq!(t.doc.plain_text(StoryRef::Body), "alpha beta gamma", "neither the stroke nor a later step ran");
+    assert!(super::ink(&t).is_empty(), "and the refused stroke leaves no ink");
 }
 
 /// A backwards L over a content control follows Enter's rules: a one-line text control takes
@@ -444,8 +601,11 @@ fn a_backwards_l_respects_content_controls_like_enter() {
     let x = (e.rect.right() + next.rect.x) / 2.0;
     let mut pts = down(x, e.rect.y - 6.0, e.rect.bottom() + 10.0);
     pts.extend(across(x, x - 26.0, e.rect.bottom() + 10.0).into_iter().skip(1));
+    let sel_before = s.sel.clone();
     let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
     assert_eq!(out["gesture"], json!("newLine"), "{out}");
+    assert_eq!(out["refused"], json!(true), "the refused break is reported: {out}");
+    assert_eq!(s.sel, sel_before, "a refused paragraph break leaves the selection alone");
     assert_eq!(s.doc.body.len(), 1, "a one-line text control takes no paragraph break");
     assert_eq!(s.doc.plain_text(StoryRef::Body).replace(wordcraft_doc::para::OBJ, ""), "alpha beta gamma");
     assert!(super::ink(&s).is_empty());

@@ -227,14 +227,14 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("draw.pen", "Pen", "Draw › Pens", |s, v| pen(s, v, InkTool::Pen)).params(PEN_PARAMS).pure(),
         CommandSpec::new("draw.pencil", "Pencil", "Draw › Pens", |s, v| pen(s, v, InkTool::Pencil)).params(PEN_PARAMS).pure(),
         CommandSpec::new("draw.highlighter", "Highlighter", "Draw › Pens", |s, v| pen(s, v, InkTool::Highlighter)).params(PEN_PARAMS).pure(),
-        CommandSpec::new("draw.actionPen", "Action Pen", "Draw › Pens", |s, v| {
+        CommandSpec::new("draw.actionPen", "Gesture Pen", "Draw › Pens", |s, v| {
             let on = p::bool(v, "value").unwrap_or(s.view.draw.mode != DrawMode::ActionPen);
             s.view.draw.mode = if on { DrawMode::ActionPen } else { DrawMode::Select };
             Ok(json!({"value": on, "mode": s.view.draw.mode}))
         })
-        .params(r#"{"value"?: bool}  (no value: toggle the Action Pen; on, a stroke is read as a gesture)"#)
+        .params(r#"{"value"?: bool}  (no value: toggle the Gesture Pen; on, a stroke is read as a gesture)"#)
         .pure(),
-        CommandSpec::new("draw.actionPenStroke", "Action Pen Stroke", "Draw › Pens", action_pen::perform).params(
+        CommandSpec::new("draw.actionPenStroke", "Gesture Pen Stroke", "Draw › Pens", action_pen::perform).params(
             r#"{"page": n, "points": [[x, y], …], "text"?: string}  (a gesture edits the text; an unrecognised or too-small stroke stays ink; text: typed in after a caret gesture)"#,
         ),
         CommandSpec::new("draw.addPen", "Add Pen", "Draw › Pens", add_pen)

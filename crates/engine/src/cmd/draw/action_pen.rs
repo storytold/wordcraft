@@ -328,13 +328,17 @@ fn clean(points: &[[f32; 2]], w: f32, h: f32) -> Vec<[f32; 2]> {
         }
     }
     if v.len() > MAX_GESTURE_POINTS {
-        let step = v.len() as f32 / MAX_GESTURE_POINTS as f32;
+        // Even sampling leaves room for the final sample, so a release endpoint appended after
+        // the drag samples still classifies the whole stroke.
+        let last = v.len() - 1;
+        let step = last as f32 / (MAX_GESTURE_POINTS - 1) as f32;
         let mut out = Vec::with_capacity(MAX_GESTURE_POINTS);
-        let mut i = 0.0f32;
-        while out.len() < MAX_GESTURE_POINTS {
-            let Some(p) = v.get((i as usize).min(v.len().saturating_sub(1))) else { break };
+        for k in 0..MAX_GESTURE_POINTS - 1 {
+            let Some(p) = v.get(((k as f32 * step).round() as usize).min(last)) else { break };
             out.push(*p);
-            i += step.max(1.0);
+        }
+        if let Some(p) = v.last() {
+            out.push(*p);
         }
         v = out;
     }
@@ -532,16 +536,7 @@ fn inside(poly: &[[f32; 2]], x: f32, y: f32) -> bool {
 /// characters its box covers selected instead. Returns the first and last position, in document
 /// order.
 fn enclosed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
-    let mut lo: Option<Pos> = None;
-    let mut hi: Option<Pos> = None;
-    let mut add = |a: Pos, b: Pos| {
-        if lo.as_ref().is_none_or(|l| a < *l) {
-            lo = Some(a);
-        }
-        if hi.as_ref().is_none_or(|h| b > *h) {
-            hi = Some(b);
-        }
-    };
+    let mut ranges: Vec<(Pos, Pos)> = Vec::new();
     for row in &text.rows {
         for (start, end, r) in row.runs() {
             let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
@@ -549,22 +544,36 @@ fn enclosed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
             let cells = row.cells.get(start..end).unwrap_or_default();
             if wrapped {
                 let (Some(first), Some(last)) = (cells.first(), cells.last()) else { continue };
-                add(first.pos.clone(), Pos { off: last.end, ..first.pos.clone() });
+                ranges.push((first.pos.clone(), Pos { off: last.end, ..first.pos.clone() }));
                 continue;
             }
             for c in cells {
                 let (cx, cy) = (c.rect.x + c.rect.w / 2.0, c.rect.y + c.rect.h / 2.0);
                 if inside(p, cx, cy) && inside(p, c.rect.x, cy) && inside(p, c.rect.right(), cy) {
-                    add(c.pos.clone(), Pos { off: c.end, ..c.pos.clone() });
+                    ranges.push((c.pos.clone(), Pos { off: c.end, ..c.pos.clone() }));
                 }
             }
         }
     }
-    let (a, b) = {
-        drop(add);
-        (lo?, hi?)
-    };
-    (a < b).then_some((a, b))
+    let a = ranges.iter().map(|(a, _)| a).min()?.clone();
+    let b = ranges.iter().map(|(_, b)| b).max()?.clone();
+    if a >= b {
+        return None;
+    }
+    // One logical selection: every mapped non-whitespace character between the first and the
+    // last enclosed ones must itself be enclosed; spaces between adjacent words may be skipped.
+    for row in &text.rows {
+        for c in &row.cells {
+            if c.ch.is_whitespace() || c.pos < a || c.pos >= b {
+                continue;
+            }
+            let end = Pos { off: c.end, ..c.pos.clone() };
+            if !ranges.iter().any(|(ra, rb)| c.pos >= *ra && end <= *rb) {
+                return None;
+            }
+        }
+    }
+    Some((a, b))
 }
 
 /// The vertex of a caret (`^`) drawn between words, if the stroke is one.
@@ -594,6 +603,32 @@ fn caret_vertex(p: &[[f32; 2]]) -> Option<[f32; 2]> {
         return None;
     }
     (path_len(p) <= 1.35 * (la + lb)).then_some(*v)
+}
+
+/// An upright caret (vertex above both tips): the insertion caret opens upward, so this shape
+/// is not a gesture; keeping it ink stops its arms from falling through to a cross-out.
+fn upright_caret(p: &[[f32; 2]]) -> bool {
+    let [_, _, w, h] = bbox(p);
+    let size = w.max(h);
+    if w < MIN_GESTURE || h < 0.25 * size {
+        return false;
+    }
+    let s = simplify(p, (0.08 * size).max(0.5));
+    let [a, v, b] = s.as_slice() else { return false };
+    let (la, lb) = (dist(*a, *v), dist(*b, *v));
+    if la < MIN_GESTURE || lb < MIN_GESTURE {
+        return false;
+    }
+    let ratio = la / lb;
+    if !(0.5..=2.0).contains(&ratio) {
+        return false;
+    }
+    if v[1] > a[1] - 0.35 * la.min(lb) || v[1] > b[1] - 0.35 * la.min(lb) {
+        return false;
+    }
+    let (u, t) = ([a[0] - v[0], a[1] - v[1]], [b[0] - v[0], b[1] - v[1]]);
+    let cos = (u[0] * t[0] + u[1] * t[1]) / (la * lb);
+    (-0.5..=0.94).contains(&cos) && path_len(p) <= 1.35 * (la + lb)
 }
 
 /// A backwards L (down, then left): the point at the top of its vertical arm, where the text
@@ -811,6 +846,10 @@ pub fn classify(points: &[[f32; 2]], text: &PageText) -> Option<Gesture> {
     {
         return Some(Gesture::Insert { at });
     }
+    // An upright caret is not the insertion caret: keep it ink, never a cross-out.
+    if upright_caret(&p) {
+        return None;
+    }
     // A backwards L moves the text after its top to a new line.
     if let Some(top) = backwards_l(&p)
         && let Some(at) = text.hit(top[0], top[1]).map(|at| text.snap_gap(&at))
@@ -892,7 +931,7 @@ fn page_text_in(s: &Session, layout: &DocLayout, page: usize, band: Option<(f32,
                 lo = lo.min(a.min(b));
                 hi = hi.max(a.max(b));
             }
-            let (left, right) = if lo <= hi { (lo, hi) } else { (x.min(*nx), x.max(*nx)) };
+            let (left, right) = if lo <= hi { (lo, hi) } else { (*x, *x) };
             let rect = Rect::new(line.x + left, line.top, (right - left).max(0.0), (line.bottom - line.top).max(1.0));
             row.cells.push(CharBox {
                 pos: Pos { story: line.story, path: line.path.clone(), off: *off },
@@ -1024,13 +1063,12 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
     let text = text_for_stroke(s, &layout, page, &pts);
     let Some(gesture) = classify(&pts, &text) else {
         // Unrecognised (or too small): it stays ink. One undo step with the rest of the stroke.
-        // The command accepts more points than an ink stroke stores, so resample a long stroke
-        // down to the ink limit with its endpoint kept; a stroke within the limit passes as is.
+        // Store the validated points; a long stroke is resampled down to the ink limit with its
+        // endpoint kept, while a short one passes as validated (malformed raw entries dropped).
         let mut ink = v.clone();
-        if pts.len() > MAX_POINTS
-            && let Some(o) = ink.as_object_mut()
-        {
-            let stored: Vec<Value> = sample(&pts, MAX_POINTS).into_iter().map(|[x, y]| json!([x, y])).collect();
+        if let Some(o) = ink.as_object_mut() {
+            let stored_pts = if pts.len() > MAX_POINTS { sample(&pts, MAX_POINTS) } else { pts.clone() };
+            let stored: Vec<Value> = stored_pts.into_iter().map(|[x, y]| json!([x, y])).collect();
             o.insert("points".into(), Value::Array(stored));
         }
         let mut out = super::stroke_ink_only(s, &ink)?;
@@ -1039,10 +1077,12 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
         }
         return Ok(out);
     };
+    s.leave_math();
     let name = gesture.name();
     match gesture {
         Gesture::Select { a, b } => {
             s.sel = Selection { anchor: a.clone(), focus: b.clone() };
+            s.selection_only_edit = true;
             let mut out = sel_result(s)?;
             out["gesture"] = Value::from("select");
             Ok(out)
@@ -1072,6 +1112,8 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
             s.sel = Selection::caret(at.clone());
             if let Some(t) = p::str(v, "text").filter(|t| !t.is_empty()) {
                 type_text(s, t)?;
+            } else {
+                s.selection_only_edit = true;
             }
             let mut out = sel_result(s)?;
             out["gesture"] = Value::from("insert");
@@ -1083,13 +1125,14 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
         // check box or list takes no paragraph break, and a locked control refuses the edit.
         // `split_para` enforces neither, so check them here before splitting.
         Gesture::NewLine { at } => {
-            s.sel = Selection::caret(at.clone());
-            if crate::cmd::controls::refuses_paragraph(s) {
+            if crate::cmd::controls::refuses_paragraph_at(s, &at) {
                 let mut out = sel_result(s)?;
                 out["gesture"] = Value::from("newLine");
                 out["at"] = pos_json(&at);
+                out["refused"] = Value::from(true);
                 return Ok(out);
             }
+            s.sel = Selection::caret(at.clone());
             crate::cmd::controls::prepare_edit(s)?;
             let at = delete_selection(s)?;
             let new = split_para(s, &at)?;
@@ -1323,5 +1366,51 @@ mod tests {
         let text = page(&["alpha beta"]);
         let stroke = vec![[105.0, 106.0], [135.0, 135.0], [165.0, 106.0]];
         assert_eq!(classify(&stroke, &text).map(|g| g.name()), None, "the ambiguous stroke stays ink");
+    }
+
+    #[test]
+    fn an_upright_caret_is_ink_not_a_cross_out() {
+        let text = page(&["alpha beta"]);
+        let upright: Vec<[f32; 2]> = (0..=10)
+            .map(|i| {
+                let t = i as f32 / 10.0;
+                [139.0 + 16.0 * t, 117.0 - 14.0 * t]
+            })
+            .chain((1..=10).map(|i| {
+                let t = i as f32 / 10.0;
+                [155.0 + 16.0 * t, 103.0 + 14.0 * t]
+            }))
+            .collect();
+        assert_eq!(classify(&upright, &text).map(|g| g.name()), None, "an upright caret stays ink: {upright:?}");
+    }
+
+    #[test]
+    fn a_loop_that_misses_a_paragraph_does_not_select_across_it() {
+        let mut text = page(&["aa", "bb", "cc"]);
+        for (i, row) in text.rows.iter_mut().enumerate() {
+            let path = Path::top(i);
+            row.path = path.clone();
+            for c in &mut row.cells {
+                c.pos.path = path.clone();
+            }
+        }
+        for c in &mut text.rows[1].cells {
+            c.rect.x += 200.0;
+        }
+        let poly = vec![[85.0, 90.0], [135.0, 90.0], [135.0, 160.0], [85.0, 160.0]];
+        assert_eq!(enclosed(&poly, &text), None, "the missed paragraph is not swept into the selection");
+        let contiguous = page(&["alpha beta"]);
+        let poly = vec![[90.0, 90.0], [190.0, 90.0], [190.0, 130.0], [90.0, 130.0]];
+        let Some((a, b)) = enclosed(&poly, &contiguous) else { panic!("contiguous words still select") };
+        assert_eq!((a.off, b.off), (0, 10));
+    }
+
+    #[test]
+    fn clean_resampling_keeps_the_final_point() {
+        let n = MAX_GESTURE_POINTS + 5;
+        let pts: Vec<[f32; 2]> = (0..n).map(|i| [i as f32 * 0.1, 100.0]).collect();
+        let cleaned = clean(&pts, 1000.0, 1000.0);
+        assert_eq!(cleaned.len(), MAX_GESTURE_POINTS);
+        assert_eq!(cleaned.last(), Some(&[(n - 1) as f32 * 0.1, 100.0]), "the release endpoint survives resampling");
     }
 }

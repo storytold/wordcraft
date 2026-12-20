@@ -354,7 +354,12 @@ pub fn prepare_edit(s: &mut Session) -> Result<Option<CharProps>, CmdError> {
 
 /// Enter in a one-line plain text control does nothing.
 pub fn refuses_paragraph(s: &Session) -> bool {
-    s.doc.control_at(&s.sel.focus).is_some_and(|r| {
+    refuses_paragraph_at(s, &s.sel.focus)
+}
+
+/// Whether a paragraph break at `at` is refused by the control there.
+pub fn refuses_paragraph_at(s: &Session, at: &Pos) -> bool {
+    s.doc.control_at(at).is_some_and(|r| {
         matches!(r.control.kind, ControlKind::Text { multi_line: false } | ControlKind::CheckBox { .. } | ControlKind::DropDown { .. })
     })
 }

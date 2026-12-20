@@ -174,13 +174,13 @@ fn the_action_pen_tile_turns_the_action_pen_on() {
     a.run("ui.tab", json!({ "tab": "Draw" })).unwrap();
     let mut h = harness(a);
     h.run_steps(6);
-    h.get_by_role_and_label(Role::Button, "Action Pen").click();
+    h.get_by_role_and_label(Role::Button, "Gesture Pen").click();
     h.run_steps(4);
-    assert_eq!(h.state().session.view.draw.mode, DrawMode::ActionPen, "the tile put the Action Pen down");
+    assert_eq!(h.state().session.view.draw.mode, DrawMode::ActionPen, "the tile put the Gesture Pen down");
     // The tile is a toggle: a second press puts it away again.
-    h.get_by_role_and_label(Role::Button, "Action Pen").click();
+    h.get_by_role_and_label(Role::Button, "Gesture Pen").click();
     h.run_steps(4);
-    assert_eq!(h.state().session.view.draw.mode, DrawMode::Select, "the tile took the Action Pen up");
+    assert_eq!(h.state().session.view.draw.mode, DrawMode::Select, "the tile took the Gesture Pen up");
 }
 
 /// A size picked on Insert › Table's grid, with the pointer or the keys, hands the keyboard to the new table, so

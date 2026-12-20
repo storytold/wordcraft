@@ -32,18 +32,27 @@ struct ElsewhereContext {
 }
 
 impl Session {
-    fn leave_math_for_command(&mut self, id: &str) {
+    /// Leave an active equation editing session, putting the selection after the equation.
+    /// Shared by the command that moves out of an equation and gesture commands that write a
+    /// selection of their own.
+    pub(crate) fn leave_math(&mut self) {
         self.math_left = false;
-        if self.math.is_some()
-            && (id.starts_with("text.")
-                || id.starts_with("caret.")
-                || id.starts_with("select.")
-                || (id.starts_with("edit.paste") && id != "edit.pasteFormat"))
-            && let Some(m) = self.math.take()
-        {
+        if let Some(m) = self.math.take() {
             let off = m.at.off + wordcraft_doc::para::OBJ.len_utf8();
             self.sel = Selection::caret(Pos { off, ..m.at });
             self.math_left = true;
+        }
+    }
+
+    fn leave_math_for_command(&mut self, id: &str) {
+        if id.starts_with("text.")
+            || id.starts_with("caret.")
+            || id.starts_with("select.")
+            || (id.starts_with("edit.paste") && id != "edit.pasteFormat")
+        {
+            self.leave_math();
+        } else {
+            self.math_left = false;
         }
     }
 
@@ -116,6 +125,7 @@ impl Session {
     fn run_command(&mut self, id: &str, params: &Value) -> Result<Value, CmdError> {
         // The document the command starts in, and the first id a document it opens can have.
         let home = self.document_id;
+        self.selection_only_edit = false;
         let mark = document_id_mark();
         // Every dispatch starts from an unclassified outcome. Early returns (unknown, disabled,
         // protected) leave it at the default.
@@ -295,6 +305,7 @@ impl Session {
                 sel_before: &sel_before,
             }),
             Err(e) => {
+                self.selection_only_edit = false;
                 self.ime_edit_outcome = ImeEditOutcome::default();
                 self.pending_ime_application_change = pending_application_change_before;
                 self.autocap = None;
@@ -380,6 +391,7 @@ impl Session {
             rev_before,
             sel_before,
         } = context;
+        let selection_only = std::mem::take(&mut self.selection_only_edit);
         let mut no_op = false;
         if spec.mutates {
             // Formatting changed while tracking becomes a formatting revision.
@@ -401,7 +413,7 @@ impl Session {
                 _ => false,
             };
             let changed = !unchanged(self);
-            if changed {
+            if changed && !selection_only {
                 // The layout the connectors are rerouted against is the new one.
                 self.touch();
             }
@@ -449,7 +461,7 @@ impl Session {
         // A command that changed nothing is not an edit (#23), so it is not an IME
         // state change either: otherwise Backspace at the document start would still
         // signal an application change and move the settled IME revision.
-        if !ime_outcome.classified && mutates && !no_op {
+        if !ime_outcome.classified && mutates && !no_op && !selection_only {
             ime_outcome.state_changed = true;
         }
         ime_outcome.selection_changed = self.current_ime_caret_state() != ime_caret_before;
@@ -459,7 +471,11 @@ impl Session {
             self.ime_state_seen = Some(caret);
             self.reset_ime_state_revision();
         }
-        if !self.ime_origin && !no_op && (ime_outcome.content_changed || ime_outcome.state_changed || (!ime_outcome.classified && mutates)) {
+        if !self.ime_origin
+            && !no_op
+            && !selection_only
+            && (ime_outcome.content_changed || ime_outcome.state_changed || (!ime_outcome.classified && mutates))
+        {
             self.pending_ime_application_change = true;
         }
         if sel_before.focus.story == StoryRef::Body && self.in_header_footer() {
@@ -474,7 +490,7 @@ impl Session {
         if !spec.mutates && self.sel != *sel_before {
             self.typing_open = false;
         }
-        if spec.mutates && !no_op && !matches!(id, "edit.undo" | "edit.redo") {
+        if spec.mutates && !no_op && !selection_only && !matches!(id, "edit.undo" | "edit.redo") {
             self.note_edit();
         }
         // Outline view: collapsed headings follow edits; the caret stays where it shows.
