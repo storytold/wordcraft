@@ -406,6 +406,14 @@ fn page_fill(s: &mut Session, v: &Value) -> CmdResult {
                 Some(x) => x.as_bool().ok_or_else(|| CmdError::Params("`tile` must be a boolean".into()))?,
             };
             let fill_type = match v.get("type") {
+                // No placement fields at all keeps an existing picture's placement; `tile` alone
+                // is the yes/no form, and a new picture defaults to `frame`.
+                None if v.get("tile").is_none() => s
+                    .doc
+                    .settings
+                    .page_picture
+                    .as_ref()
+                    .map_or_else(|| "frame".to_string(), |p| if p.fill_type.is_empty() { "frame".to_string() } else { p.fill_type.clone() }),
                 None => (if tile { "tile" } else { "frame" }).to_string(),
                 Some(x) => {
                     let kind = x.as_str().ok_or_else(|| CmdError::Params("`type` must be frame, tile or center".into()))?;
