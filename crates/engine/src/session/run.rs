@@ -488,7 +488,7 @@ impl Session {
         } = context;
         let mut selection_only = std::mem::take(&mut self.selection_only_edit);
         let refused = std::mem::take(&mut self.gesture_refused);
-        let mut no_op = false;
+        let mut no_op = refused;
         let mut rerouted = false;
         let mut content_changed = false;
         if spec.mutates && !refused {
@@ -554,9 +554,6 @@ impl Session {
                     self.join_anchor = false;
                 }
             }
-        }
-        if refused {
-            no_op = true;
         }
         if rerouted || content_changed {
             // A connector reroute or content cleanup changed the document: report and record it
