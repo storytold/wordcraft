@@ -7825,6 +7825,27 @@ fn inspect_reports_structure() {
     assert_eq!(f["styleName"], "Title");
 }
 
+#[test]
+fn inspect_marks_truncated_blocks_above_cap() {
+    use wordcraft_doc::{CharProps, Document, Paragraph, para_block};
+    let make = |n: usize| {
+        let mut doc = Document::new();
+        doc.body = (0..n).map(|i| para_block(Paragraph::with_text(&format!("p{i}"), CharProps::default()))).collect();
+        Session::new(doc)
+    };
+    let mut exact = make(2000);
+    let r = run(&mut exact, "document.inspect", json!({}));
+    assert_eq!(r["blocks"].as_array().unwrap().len(), 2000);
+    assert!(r.get("blocksTruncated").is_none(), "{r}");
+    assert!(r.get("totalBlocks").is_none(), "{r}");
+
+    let mut over = make(2001);
+    let r = run(&mut over, "document.inspect", json!({}));
+    assert_eq!(r["blocks"].as_array().unwrap().len(), 2000);
+    assert_eq!(r["blocksTruncated"], true);
+    assert_eq!(r["totalBlocks"], 2001);
+}
+
 /// #9928: the inspector's text leaves a paragraph's objects out, and positions count them. Each
 /// object's offset says where the text between them is.
 #[test]

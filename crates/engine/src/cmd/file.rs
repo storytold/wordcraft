@@ -904,11 +904,15 @@ fn inspect_languages(doc: &wordcraft_doc::Document, p: &wordcraft_doc::Paragraph
     }
 }
 
+/// Most body blocks `document.inspect` includes.
+const MAX_INSPECT_BLOCKS: usize = 2000;
+
 /// Structure for agents: blocks with text and formatting summary, selection, stats.
 fn inspect(s: &mut Session, v: &Value) -> CmdResult {
     let with_text = p::bool(v, "text").unwrap_or(true);
+    let total_blocks = s.doc.body.len();
     let mut blocks = Vec::new();
-    for (i, b) in s.doc.body.iter().enumerate().take(2000) {
+    for (i, b) in s.doc.body.iter().enumerate().take(MAX_INSPECT_BLOCKS) {
         match &**b {
             Block::Para(p) => {
                 let style = p.props.style.clone().unwrap_or_else(|| "Normal".into());
@@ -995,7 +999,7 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
             o
         })
         .collect();
-    Ok(json!({
+    let mut out = json!({
         "blocks": blocks,
         "parts": parts,
         "selection": {"anchor": pos_json(&s.sel.anchor), "focus": pos_json(&s.sel.focus), "text": s.selected_text()},
@@ -1008,7 +1012,12 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
         "properties": s.doc.core,
         "canUndo": s.can_undo(),
         "canRedo": s.can_redo(),
-    }))
+    });
+    if total_blocks > MAX_INSPECT_BLOCKS {
+        out["blocksTruncated"] = json!(true);
+        out["totalBlocks"] = json!(total_blocks);
+    }
+    Ok(out)
 }
 
 fn paragraph(s: &mut Session, v: &Value) -> CmdResult {
