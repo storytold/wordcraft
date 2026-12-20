@@ -7,7 +7,9 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
     let kind = p::str(v, "kind").and_then(ListKind::parse).unwrap_or(default);
     let off = p::bool(v, "off").unwrap_or(false);
     let a = s.sel.ordered().0;
-    let skip_blank = s.prefs.skip_blank_list_paragraphs;
+    // A collapsed caret applies to the paragraph under it, including an empty paragraph where a
+    // user may be starting a list. Skip blanks only when the command has a paragraph selection.
+    let skip_blank = s.prefs.skip_blank_list_paragraphs && !s.sel.is_collapsed();
     // Toggle: if every selected nonblank paragraph already has this kind of list, remove it.
     let selected = crate::cmd::selected_paths(s);
     let current: Vec<Option<NumRef>> = selected
@@ -59,16 +61,21 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
     };
     let list_paths: Vec<_> =
         selected.iter().filter(|path| !skip_blank || s.doc.para(a.story, path).is_some_and(|para| !para.is_empty())).cloned().collect();
-    let mut previous = s.doc.prev_para(a.story, &a.path);
-    let prev_num = loop {
-        let Some(path) = previous else { break None };
-        let Some(para) = s.doc.para(a.story, &path) else { break None };
-        if skip_blank && para.is_empty() {
-            previous = s.doc.prev_para(a.story, &path);
-            continue;
-        }
-        break para.props.numbering.filter(|n| n.num != 0 && same_kind(&NumRef { level: 0, ..*n }));
-    };
+    let previous_paths = s.doc.para_paths(a.story);
+    let previous = previous_paths.binary_search(&a.path).ok().and_then(|index| index.checked_sub(1));
+    let prev_num = previous.and_then(|index| {
+        previous_paths[..=index]
+            .iter()
+            .rev()
+            .find_map(|path| {
+                let para = s.doc.para(a.story, path)?;
+                if skip_blank && para.is_empty() {
+                    return None;
+                }
+                Some(para.props.numbering.filter(|n| n.num != 0 && same_kind(&NumRef { level: 0, ..*n })))
+            })
+            .flatten()
+    });
     if list_paths.is_empty() {
         for path in &blank_paths {
             let para = s.doc.para_mut(a.story, path)?;
