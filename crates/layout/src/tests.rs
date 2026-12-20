@@ -17336,6 +17336,82 @@ fn a_hidden_cell_mark_after_a_closing_break_leaves_a_split_rows_centred_cell_in_
     assert!((plain - hidden).abs() < 0.01, "the hidden mark's line doesn't move the centred cell: {hidden} vs {plain}");
 }
 
+#[test]
+fn turned_cells_honour_hide_mark_for_closing_break_and_empty_last_paragraph() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{HeightRule, TextDirection, VAlign};
+
+    let br = wordcraft_doc::para::LINE_BREAK.to_string();
+    let placed_x = |dir: TextDirection, valign: VAlign, hide: bool, text: &str, after: f32, empty_tail: bool| -> f32 {
+        let mut d = Document::new();
+        let mut t = Table::new(1, 1, 120.0);
+        t.props.style = None;
+        t.props.cell_margins = Some([0.0; 4]);
+        t.rows[0].props.height = Some(80.0);
+        t.rows[0].props.height_rule = HeightRule::Exact;
+        let cell = &mut t.rows[0].cells[0];
+        cell.props.text_direction = dir;
+        cell.props.valign = Some(valign);
+        cell.props.hide_mark = hide;
+        let mut p = Paragraph::with_text(text, Default::default());
+        p.props.space_after = Some(after);
+        cell.blocks = vec![wordcraft_doc::para_block(p)];
+        if empty_tail {
+            cell.blocks.push(wordcraft_doc::para_block(Paragraph::with_text("", Default::default())));
+        }
+        d.body = vec![Arc::new(Block::Table(t))];
+        let l = lay(&d);
+        l.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Lines { path, x, .. } if path.0 == [0, 0, 0, 0] => Some(*x),
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    for dir in [TextDirection::Up, TextDirection::Down] {
+        for valign in [VAlign::Center, VAlign::Bottom] {
+            let base = placed_x(dir, valign, false, "Tx", 0.0, false);
+            let hidden_br = placed_x(dir, valign, true, &format!("Tx{br}"), 12.0, false);
+            let hidden_empty = placed_x(dir, valign, true, "Tx", 0.0, true);
+            let shown_br = placed_x(dir, valign, false, &format!("Tx{br}"), 12.0, false);
+            assert!((hidden_br - base).abs() < 0.01, "{dir:?} {valign:?}: {hidden_br} vs {base}");
+            assert!((hidden_empty - base).abs() < 0.01, "{dir:?} {valign:?}: {hidden_empty} vs {base}");
+            assert!((shown_br - base).abs() > 10.0, "{dir:?} {valign:?}: without hideMark the break+after stays: {shown_br} vs {base}");
+        }
+    }
+
+    // At-least-height probe: "Hello world" wraps into 2 lines (~26pt <= 30pt) at 40pt, while
+    // adding the hidden mark's line (~39pt > 30pt) would fail the probe and grow the row to the
+    // unwrapped length (~55pt). With hide_mark, the row stays at 40pt.
+    let at_least_row_height = |hide: bool| -> f32 {
+        let mut d = Document::new();
+        d.last_section.margin_top = 0.0;
+        let mut t = Table::new(2, 1, 30.0);
+        t.props.style = None;
+        t.props.cell_margins = Some([0.0; 4]);
+        t.rows[0].props.height = Some(40.0);
+        t.rows[0].props.height_rule = HeightRule::AtLeast;
+        t.rows[0].cells[0].props.text_direction = TextDirection::Up;
+        t.rows[0].cells[0].props.hide_mark = hide;
+        let mut p = Paragraph::with_text(&format!("Hello world{br}"), Default::default());
+        p.props.space_before = Some(0.0);
+        p.props.space_after = Some(0.0);
+        p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(12.0));
+        t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+        t.rows[1].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("R2", Default::default()))];
+        d.body = vec![Arc::new(Block::Table(t))];
+        let l = lay(&d);
+        l.caret(&Pos { story: StoryRef::Body, path: Path(vec![0, 1, 0, 0]), off: 0 }).unwrap().top
+    };
+    let hidden_h = at_least_row_height(true);
+    let shown_h = at_least_row_height(false);
+    assert!((hidden_h - 40.0).abs() < 0.5, "hideMark lets the wrapped line fit at 40pt: {hidden_h}");
+    assert!(shown_h > 45.0, "without hideMark the mark line overflows 20pt and grows the row: {shown_h}");
+}
+
 /// A text frame in a header, footer or cell (NIH's footers put the page number in one, centred,
 /// with the footer text wrapping around it) is placed apart: it takes no room in the flow, sits
 /// where its alignment says, and the text beside it keeps clear of it. WordCraft laid it out as
@@ -24461,6 +24537,40 @@ fn a_kept_caption_ignores_space_before_when_table_breaks_before() {
     assert!(layout.pages[1].items.iter().any(|it| matches!(it, Placed::Cell { row: 0, .. })));
 }
 
+/// A kept caption also stays on its page when a page-break-before table's first row is taller
+/// than the room left under the caption, since the table is guaranteed to start on the next page (#11452).
+#[test]
+fn a_kept_caption_stays_when_page_break_before_table_row_does_not_fit() {
+    use wordcraft_doc::props::{HeightRule, LineSpacing};
+
+    let mut doc = Document::from_text("First\nSecond\nThird\nFourth\nFifth\nCaption");
+    // Six 18 pt lines and 4 pt after the caption leave ~34 pt on the page, less than the 60 pt row.
+    doc.last_section.page_h = doc.last_section.margin_top + 146.0 + doc.last_section.margin_bottom;
+    doc.format_paragraphs(&Pos::body(0, 0), &Pos::body(5, 0), &|p| {
+        p.line_spacing = Some(LineSpacing::Exactly(18.0));
+        p.space_before = Some(0.0);
+        p.space_after = Some(0.0);
+    })
+    .unwrap();
+    doc.format_paragraphs(&Pos::body(5, 0), &Pos::body(5, 0), &|p| {
+        p.keep_next = Some(true);
+        p.space_after = Some(4.0);
+    })
+    .unwrap();
+    let mut table = Table::new(1, 1, 468.0);
+    table.rows[0].props.height_rule = HeightRule::Exact;
+    table.rows[0].props.height = Some(60.0);
+    let mut first = Paragraph::with_text("Cell", Default::default());
+    first.props.page_break_before = Some(true);
+    table.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(first)];
+    doc.insert_block(StoryRef::Body, &Path::top(6), Block::Table(table)).unwrap();
+
+    let layout = lay(&doc);
+    assert_eq!(layout.pages.len(), 2, "caption stays on page 0 and table moves to page 1");
+    assert!(layout.pages[0].items.iter().any(|it| matches!(it, Placed::Lines { path, .. } if *path == Path::top(5))));
+    assert!(layout.pages[1].items.iter().any(|it| matches!(it, Placed::Cell { row: 0, .. })));
+}
+
 /// Before Word 2013 layout (compatibility mode 15, measured in Word for Mac in modes 12 and 14) a
 /// row split across pages divides its cells' text at any line, the repeated header row may stay
 /// alone at the foot of a page, and a caption kept with the table keeps with the header row only.
@@ -25022,6 +25132,39 @@ fn a_body_text_frame_respects_its_anchors() {
     let at = l.caret(&Pos { story: StoryRef::Body, path: Path::top(6), off: 0 }).unwrap();
     assert!((at.x - 72.0).abs() < 0.5, "margin-anchored frame x: {}", at.x);
     assert!(at.top > 180.0, "margin-anchored frame should remain in body flow: {}", at.top);
+}
+
+/// Read view reflows the text onto pages as narrow as the window, where a page-anchored frame's
+/// print-page position means nothing: it stays in the text flow, as in the continuous views,
+/// instead of landing past the page's edge or over its text (#8533).
+#[test]
+fn a_page_anchored_frame_stays_in_the_flow_in_read_view() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let mut d = Document::from_text("Body line\nBody line\nBody line");
+    let mut framed = wordcraft_doc::Paragraph::with_text("Framed line", Default::default());
+    framed.props.frame = Some(TextFrame {
+        w: Some(150.0),
+        x: 340.0,
+        y: 180.0,
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "notBeside".into(),
+        ..Default::default()
+    });
+    d.insert_block(StoryRef::Body, &Path::top(3), (*wordcraft_doc::para_block(framed)).clone()).unwrap();
+    let start = Pos { story: StoryRef::Body, path: Path::top(3), off: 0 };
+    let end = Pos { off: "Framed line".len(), ..start.clone() };
+    let opts = LayoutOptions { view: ViewMode::Read, web_width: 230.0, read_height: 390.0, ..Default::default() };
+    let read = layout(&d, &mut LayoutCache::new(), &opts);
+    let (a, b) = (read.caret(&start).unwrap(), read.caret(&end).unwrap());
+    let page = &read.pages[a.page];
+    assert!(a.x >= 0.0 && b.x <= page.w, "frame inside the {} pt page: {} to {}", page.w, a.x, b.x);
+    let above = read.caret(&Pos { story: StoryRef::Body, path: Path::top(2), off: 0 }).unwrap();
+    assert!(a.page > above.page || a.top >= above.top + above.height - 0.5, "frame below the text before it: {} vs {}", a.top, above.top);
+    // Print Layout still puts it where its frame says, past the reading page's width.
+    let print = lay(&d).caret(&start).unwrap();
+    assert!(print.x > page.w && (print.top - a.top).abs() > 1.0, "print frame at its page position: {} {}", print.x, print.top);
 }
 
 /// A page-anchored body frame with no vertical offset or alignment (`<w:framePr w:wrap="around"/>`,

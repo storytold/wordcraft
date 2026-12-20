@@ -2080,6 +2080,36 @@ fn ime_literal_commit_after_autoformat_is_input_method() {
     assert_eq!(ime.change_cause, ImeChangeCause::InputMethod, "the literal commit is not the earlier AutoFormat");
 }
 
+/// A Vietnamese IME may commit a whole word and the space that finished it (#11595).
+/// The application must report the sentence capital as its own rewrite.
+#[test]
+fn ime_word_with_finishing_space_capitalizes_and_reports_application_change() {
+    use egui::ImeChangeCause;
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    app.session.set_editing_language(Some("vi-VN"));
+    app.run("text.insert", json!({"text": "Xin chào. "})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    for _ in 0..8 {
+        h.app_frame();
+    }
+    h.event(egui::Event::Ime(egui::ImeEvent::Preedit { text: "đây".into(), active_range_chars: None }));
+    h.app_frame();
+    h.event(egui::Event::Ime(egui::ImeEvent::Commit("đây ".into())));
+    h.app_frame();
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Xin chào. Đây ");
+    let ime = h.output().platform_output.ime.clone().expect("an IME context");
+    assert_eq!(ime.change_cause, ImeChangeCause::Other, "AutoCorrect changes the committed text");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Xin chào. đây ");
+}
+
 /// A real allocator exhaustion (not a hand-built stamp) keeps the engine revision absent;
 /// an equation commit and a wide body deletion still happen but can never certify a receipt.
 #[test]
@@ -2796,35 +2826,59 @@ fn page_pictures_fill_the_place_the_view_last_rested_at() {
 }
 
 #[test]
-fn page_pictures_take_subpixel_text_only_at_the_screens_own_scale() {
+fn page_pictures_take_subpixel_text_only_at_the_settled_pixel_size() {
     use super::source::WordPages;
     use craft::ui::primitives::textures::{ThumbRequest, ThumbSource};
     use wordcraft_render::LcdOrder;
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     let layout = a.session.layout();
-    let longest = layout.pages[0].w.max(layout.pages[0].h);
+    let (pw, ph) = (layout.pages[0].w, layout.pages[0].h);
+    let longest = pw.max(ph);
     let view_scale = 96.0 / 72.0 * 1.1;
     let request = |ppp: f32| ThumbRequest::for_cell(longest * view_scale, ppp);
     let pages = |a: &mut WordApp, scale: Option<f32>| WordPages::new(a, &layout, false, None, scale, None);
-    // Greyscale until chosen (tests never ask the system), at the screen's own scale.
+    let place = Rect::from_min_size(egui::pos2(321.4615, 178.0), egui::vec2(pw * view_scale, ph * view_scale));
+    a.canvas.settled_pages = vec![(0, place)];
+    // Greyscale until chosen (tests never ask the system), at the screen's own pixel size.
     let grey = pages(&mut a, Some(view_scale));
     let plan = grey.plan(0, &request(2.0)).unwrap();
     assert_eq!((plan.scale, plan.options.lcd), (view_scale * 2.0, None));
+    assert!(plan.pixels.is_some());
     assert!(plan.options.baseline_snap);
     let grey_revision = grey.revision(&0, &request(2.0));
     a.canvas.page_keys = grey.into_keys();
-    // The user's choice, a command: subpixel text on the picture that is the screen's own...
+    // #9441: before the page has a settled place, its raster must be greyscale even at the
+    // screen's own zoom, because the picture can still be resampled by the page view.
+    a.canvas.settled_pages.clear();
     a.run("view.textSmoothing", json!({"value": "subpixel"})).unwrap();
+    let fresh = pages(&mut a, Some(view_scale));
+    for ppp in [1.0, 2.0] {
+        let plan = fresh.plan(0, &request(ppp)).unwrap();
+        assert_eq!((plan.scale, plan.pixels, plan.options.lcd), (view_scale * ppp, None, None));
+    }
+    let fresh_revision = fresh.revision(&0, &request(2.0));
+    a.canvas.page_keys = fresh.into_keys();
+    // Once the exact pixel size is known, render a new LCD image at either display density.
+    a.canvas.settled_pages = vec![(0, place)];
     let sub = pages(&mut a, Some(view_scale));
-    assert_eq!(sub.plan(0, &request(2.0)).unwrap().options.lcd, Some(LcdOrder::Rgb));
-    assert_eq!(sub.plan(0, &request(1.0)).unwrap().options.lcd, Some(LcdOrder::Rgb));
+    for ppp in [1.0, 2.0] {
+        let plan = sub.plan(0, &request(ppp)).unwrap();
+        assert!(plan.pixels.is_some());
+        assert_eq!(plan.options.lcd, Some(LcdOrder::Rgb));
+    }
     assert_ne!(sub.revision(&0, &request(2.0)), grey_revision, "a page drawn the other way is another picture");
     let sub_revision = sub.revision(&0, &request(2.0));
+    assert_ne!(sub_revision, fresh_revision, "settling replaces the greyscale stand-in");
     // ...and not on one that will be scaled: a request the view's zoom doesn't account for, a part shown reduced.
     let other = ThumbRequest::for_cell(longest * view_scale * 1.3, 2.0);
     let plan = sub.plan(0, &other).unwrap();
     assert_eq!((plan.scale, plan.options.lcd), (other.side as f32 / longest, None));
     a.canvas.page_keys = sub.into_keys();
+    // A zoom change leaves a placement from the previous scale until the next settle.
+    let resized = pages(&mut a, Some(view_scale * 1.3));
+    let plan = resized.plan(0, &other).unwrap();
+    assert_eq!((plan.pixels, plan.options.lcd), (None, None));
+    a.canvas.page_keys = resized.into_keys();
     // Read Mode's columns size their pages themselves: as asked for, greyscale.
     let reading = pages(&mut a, None);
     let plan = reading.plan(0, &request(2.0)).unwrap();

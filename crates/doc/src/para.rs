@@ -117,6 +117,13 @@ impl Paragraph {
     /// ([`crate::symbol_fonts`]). For copying as text and plain-text export; the stored text is
     /// unchanged.
     pub fn shown_text(&self) -> String {
+        self.symbol_mapped_text(false)
+    }
+    /// Symbol-font text as displayed, with tracked deletions omitted.
+    pub(crate) fn shown_final_text(&self) -> String {
+        self.symbol_mapped_text(true)
+    }
+    fn symbol_mapped_text(&self, omit_deleted: bool) -> String {
         let mut out = String::with_capacity(self.text.len());
         let mut k = 0;
         let mut runs = self.run_ranges().peekable();
@@ -124,15 +131,17 @@ impl Paragraph {
             while runs.peek().is_some_and(|(r, _)| r.end <= i) {
                 runs.next();
             }
+            let props = runs.peek().filter(|(r, _)| r.contains(&i)).map(|(_, props)| *props);
+            let keep = !omit_deleted || props.is_none_or(|props| props.del.is_none());
             if c == OBJ {
-                if let Some(o) = self.objects.get(k) {
+                if keep && let Some(o) = self.objects.get(k) {
                     out.push_str(o.plain_text());
                 }
                 k += 1;
-                continue;
+            } else if keep {
+                let font = props.and_then(CharProps::shown_font);
+                out.push(font.and_then(|f| crate::symbol_fonts::symbol_char(f, c)).unwrap_or(c));
             }
-            let font = runs.peek().filter(|(r, _)| r.contains(&i)).and_then(|(_, p)| p.shown_font());
-            out.push(font.and_then(|f| crate::symbol_fonts::symbol_char(f, c)).unwrap_or(c));
         }
         out
     }

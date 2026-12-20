@@ -8859,6 +8859,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
+ "craft",
  "craft-image-codecs",
  "craft-zip",
  "image",

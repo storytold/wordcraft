@@ -131,6 +131,20 @@ fn valign_offset(valign: VAlign, span: f32, align_h: f32) -> f32 {
     }
 }
 
+/// The across-cell reach of a turned cell's laid-out box, cutting at the hidden end-of-cell mark
+/// when `w:hideMark` is set (matching the horizontal cell path).
+fn turned_across(cell: &wordcraft_doc::table::Cell, layout: &BoxLayout) -> f32 {
+    let mut height = layout.height;
+    if cell.props.hide_mark {
+        if cell.blocks.last().and_then(|b| b.as_para()).is_some_and(|p| p.text.is_empty()) {
+            height = layout.last_top;
+        } else if let Some(top) = layout.mark_top {
+            height = top;
+        }
+    }
+    height.max(layout.floats_bottom)
+}
+
 /// Rotate and position `items` inside a turned cell whose lines span `len` vertically and
 /// `across` horizontally.
 fn place_turned(items: &mut [Placed], frame: TurnedFrame, len: f32, across: f32) {
@@ -909,7 +923,7 @@ impl TableLayout {
                         let text = self.cell_text.iter().find(|(r, _)| *r == tn.region).map(|(_, c)| c);
                         let now = (std::mem::replace(&mut ctx.counters, tn.snap.0.clone()), std::mem::replace(&mut ctx.eq_count, tn.snap.1));
                         let mut b = layout_box(ctx, BoxInput::cell(StoryRef::Body, &cell.blocks, &cpath, new_len, text, 1));
-                        let across = b.height.max(b.floats_bottom);
+                        let across = turned_across(cell, &b);
                         (ctx.counters, ctx.eq_count) = now;
                         place_turned(&mut b.items, tn.frame, new_len, across);
                         items.extend(b.items);
@@ -1066,7 +1080,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 let wrapped = preferred.filter(|_| !ctx.boxes.inside() && at_least).filter(|h| {
                     let probe = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, *h, text, depth));
                     (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
-                    probe.height.max(probe.floats_bottom) <= cw + 0.01
+                    turned_across(cell, &probe) <= cw + 0.01
                 });
                 let len = match (row.props.height, row.props.height_rule, wrapped) {
                     (Some(h), HeightRule::Exact, _) if h > 0.0 => (h + row_bottom - insets).clamp(4.0, TURNED_LIMIT),
@@ -1078,7 +1092,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     }
                 };
                 let prev_nums = ctx.num_log.replace(Vec::new());
-                let BoxLayout { items, height, floats_bottom, .. } = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
+                let layout = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
                 let nums = ctx.num_log.take().unwrap_or_default();
                 ctx.num_log = prev_nums.map(|mut prev| {
                     for &num in &nums {
@@ -1088,7 +1102,8 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     }
                     prev
                 });
-                let across = height.max(floats_bottom);
+                let across = turned_across(cell, &layout);
+                let items = layout.items;
                 let snap = (snap.0.subset(&ctx.numbering, &nums), snap.1);
                 turned = Some(Turned { turn, len, across, snap, region, ci, top: margins[0] + band_t });
                 (items, len)
@@ -1405,7 +1420,8 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     // Same list numbers as the first layout: lay it out from the same counters.
                     let now = (std::mem::replace(&mut ctx.counters, tn.snap.0), std::mem::replace(&mut ctx.eq_count, tn.snap.1));
                     let b = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
-                    (cell_items, across) = (b.items, b.height.max(b.floats_bottom));
+                    across = turned_across(cell, &b);
+                    cell_items = b.items;
                     (ctx.counters, ctx.eq_count) = now;
                     save
                 } else {
