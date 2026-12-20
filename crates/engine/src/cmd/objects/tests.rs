@@ -1261,11 +1261,9 @@ fn merging_and_ungrouping_keep_links_on_their_original_members() {
     s.run("arrange.ungroup", &json!({})).unwrap();
     let objects = all_objects(&s);
     assert_eq!(objects.len(), 3);
-    for (shape, target) in [
-        (ShapeKind::Rectangle, Some("https://example.org/rectangle")),
-        (ShapeKind::Arrow, Some("#_top")),
-        (ShapeKind::Ellipse, None),
-    ] {
+    for (shape, target) in
+        [(ShapeKind::Rectangle, Some("https://example.org/rectangle")), (ShapeKind::Arrow, Some("#_top")), (ShapeKind::Ellipse, None)]
+    {
         let is_shape = |obj: &InlineObject| matches!(obj, InlineObject::Shape { kind, .. } if *kind == shape);
         let child = children.iter().find(|c| is_shape(&c.obj)).unwrap();
         assert_eq!(child.link.as_deref(), target);
