@@ -443,7 +443,7 @@ fn record_macro(s: &mut Session, v: &Value) -> CmdResult {
         s.recording = Some((String::new(), Vec::new()));
         return Ok(json!({"recording": true}));
     }
-    let Some((_, steps)) = s.recording.take() else { return Ok(json!({"recording": false})) };
+    let Some((_, steps)) = s.recording.clone() else { return Ok(json!({"recording": false})) };
     let steps: Vec<Value> = steps
         .into_iter()
         .filter(|(id, _)| !id.starts_with("developer.") && !id.starts_with("tools."))
@@ -462,6 +462,9 @@ fn record_macro(s: &mut Session, v: &Value) -> CmdResult {
         .map(|t| format!("{}\r\n\r\n", t.trim_end()))
         .unwrap_or_default();
     call(s, "Record Macro", &plugin, "macros/saveModule", json!({"name": module, "source": format!("{before}{source}")}))?;
+    // The steps stay recorded until the add-in has accepted the whole macro; a failure above
+    // leaves them for a retry (#8297).
+    s.recording = None;
     Ok(json!({"recording": false, "module": module, "source": source, "steps": steps.len()}))
 }
 
