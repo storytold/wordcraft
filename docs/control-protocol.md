@@ -285,10 +285,14 @@ changes (`unsaved changes: pass save or force`); `{"save": true}` writes it firs
 file yet is an error, never a prompt) and then closes it; the bare form `{"method": "file.close", "params": {"force": true}}` (a method name that is a
 command id) is guarded the same way, and only a boolean `true` counts as `force`. A document
 without unsaved changes closes at once (#1268). Closing closes the document and its window, and
-the window focused before it becomes the active one. The last window stays open with no page,
-and `file.new` or `file.open` goes on from there (#1712); closing it doesn't quit the app. With
-`doc` naming a document in the background, `file.close` closes that document and its window under
-the same rule (unsaved changes need `{"force": true}`), and the active window stays active.
+the window focused before it becomes the active one. After the last document closes, the window
+stays open with no page (#1712). On macOS it shows File › Home if the Start screen is enabled.
+A second `file.close` on macOS dismisses the empty window when no dialog is open and returns
+`{"closed": true}` without quitting. With no window left, `file.close` returns `{"closed": false}`.
+Both `file.new` and `file.open` remain available.
+
+With `doc` naming a document in the background, `file.close` closes that document and its window
+under the same rule (unsaved changes need `{"force": true}`), and the active window stays active.
 
 When another window shows the same document, `file.close` closes only the window it is sent to:
 the document and its unsaved work stay open, so nothing is lost and the command is **not**

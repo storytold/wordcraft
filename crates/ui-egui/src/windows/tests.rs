@@ -1736,6 +1736,95 @@ fn macos_can_close_home_and_use_new_open_and_quit_without_a_window() {
 }
 
 #[test]
+fn macos_reopening_home_preserves_only_the_queued_root_close() {
+    let mut rig = Rig::windowless_on(Os::Mac);
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    a.ui.start_screen = true;
+    assert!(a.start_screen());
+    rig.frames(&mut a, 2);
+    // Reopening in the same pass never removes the child, so the runtime queues nothing.
+    a.run("file.close", json!({})).unwrap();
+    a.run("ui.backstage", json!({"page": "home", "value": true})).unwrap();
+    rig.frame(&mut a);
+    assert!(!rig.sent(ViewportId::ROOT, &ViewportCommand::Close));
+    assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Close);
+
+    a.run("file.close", json!({})).unwrap();
+    rig.frame(&mut a);
+    assert!(rig.sent(ViewportId::ROOT, &ViewportCommand::Close));
+    a.run("ui.backstage", json!({"page": "home", "value": true})).unwrap();
+    // On macOS both Hold and a platform Quit can send CancelClose. Check the decision itself.
+    assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Hold);
+    assert!(a.ui.backstage && !a.quit_requested);
+    assert_eq!(a.window_count(), 1);
+    assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Close, "a subsequent system quit must go through");
+}
+
+#[test]
+fn macos_about_only_borrows_the_dismissed_window() {
+    let mut rig = Rig::windowless_on(Os::Mac);
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    a.ui.start_screen = true;
+    assert!(a.start_screen());
+    rig.frames(&mut a, 2);
+    a.run("file.close", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 0);
+
+    a.run("ui.dialog", json!({"name": "about"})).unwrap();
+    rig.frames(&mut a, 2);
+    assert_ne!(a.active_viewport(), ViewportId::ROOT);
+    assert!(!a.dialog_host.is_empty());
+    assert!(!a.can_close_empty_window());
+    a.run("ui.closeDialog", json!({})).unwrap();
+    // The last modal can defer the automatic close until its viewport leaves the stack.
+    let mut cancelled = false;
+    for _ in 0..4 {
+        rig.frame(&mut a);
+        cancelled |= rig.sent(ViewportId::ROOT, &ViewportCommand::CancelClose);
+    }
+    assert!(cancelled, "dismissing About holds the automatic root close");
+    assert_eq!(a.window_count(), 0);
+    assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Close, "the next Quit still works");
+}
+
+#[test]
+fn macos_windowless_open_reports_failures_and_stays_hidden_on_cancel() {
+    let mut rig = Rig::windowless_on(Os::Mac);
+    let files = Arc::new(ScriptedFiles::held());
+    let host = Arc::new(craft::host::Host::builder(crate::APP).files(files.clone()).build());
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default()).with_host(host);
+    rig.frames(&mut a, 2);
+    a.run("file.close", json!({})).unwrap();
+    a.run("file.close", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 0);
+    a.run("file.open", json!({})).unwrap();
+    assert!(files.answer(Picked::Cancelled).is_some());
+    rig.frames(&mut a, 2);
+    assert!(a.dialog_host.is_empty() && a.window_count() == 0);
+
+    let missing = std::env::temp_dir().join(format!("missing-{}.docx", std::process::id()));
+    for (answer, cause) in [
+        (Picked::Paths(vec![missing]), "missing-"),
+        (Picked::Failed("Picker failed".into()), "Picker failed"),
+        (Picked::Unavailable("No picker".into()), "No picker"),
+    ] {
+        a.run("file.open", json!({})).unwrap();
+        assert!(files.answer(answer).is_some());
+        rig.frames(&mut a, 2);
+        let alert = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("alert")).expect("a visible Open error");
+        assert!(alert.fields.unwrap()["message"].as_str().unwrap().contains(cause));
+        assert_ne!(a.active_viewport(), ViewportId::ROOT);
+        assert!(!a.has_document());
+        a.run("ui.closeDialog", json!({})).unwrap();
+        rig.frames(&mut a, 2);
+        assert_eq!(a.window_count(), 0);
+        assert!(!a.quit_requested);
+    }
+}
+
+#[test]
 fn macos_last_document_close_respects_the_start_screen_preference() {
     let mut rig = Rig::windowless_on(Os::Mac);
     let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());

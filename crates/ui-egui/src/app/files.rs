@@ -288,8 +288,9 @@ impl WordApp {
         }
     }
 
-    /// Whether the window may close now, for the platform's close request: `Hold` while a close
-    /// operation runs or only one window of several closes, else as [`Self::close_requested`].
+    /// Hold while a close operation runs or only one window of several closes. On macOS also
+    /// hold the automatic root close once after the last empty window disappears, unless the
+    /// user requested Quit. Otherwise follow [`Self::close_requested`].
     pub fn close_decision(&mut self) -> CloseDecision {
         // Only consume the automatic close after dismissing Home. A later OS quit
         // must still work, even if the app has no visible window.

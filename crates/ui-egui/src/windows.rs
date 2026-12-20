@@ -16,9 +16,9 @@
 //! active that no window shows (New, Open) gets a new window, focused and cascaded from the last
 //! one; a document a window shows brings that window to the front; a window whose document closed
 //! closes, and the window focused before it comes forward. Opening a file replaces a blank
-//! document nobody used in its own window, and the last window stays open with no document (the
-//! empty window the Start screen also leaves). The web app has one window and switches documents
-//! in it ([`crate::documents`]).
+//! document nobody used in its own window. File › Close leaves an empty window after the last
+//! document. On macOS it shows Home when the Start screen is enabled. Closing that empty
+//! window keeps the app running. The web app switches documents in one window ([`crate::documents`]).
 //!
 //! View › New Window opens another window on a document. Each window on it has its own view of
 //! it (selection, zoom, view mode, panes: [`WindowView`]); the session holds the drawn window's,
@@ -103,8 +103,17 @@ impl Window {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LastWindow {
     Visible,
-    AwaitingRootClose,
+    /// Dismissed, but the first frame without a child has not run yet.
+    Dismissed,
     Hidden,
+    /// An app dialog temporarily needs a host. Dismiss it again when the dialog closes.
+    DialogOnly,
+}
+
+impl LastWindow {
+    fn visible(self) -> bool {
+        matches!(self, Self::Visible | Self::DialogOnly)
+    }
 }
 
 /// The app's windows. See the module documentation.
@@ -130,6 +139,8 @@ pub struct Windows {
     /// Documents whose window could not open: they get no new window, or every frame would retry.
     failed_open: Vec<u64>,
     last_window: LastWindow,
+    /// The framework already queued a close. Showing Home before delivery must not lose it.
+    pending_root_close: bool,
 }
 
 impl Windows {
@@ -147,6 +158,7 @@ impl Windows {
             main_window: None,
             failed_open: Vec::new(),
             last_window: LastWindow::Visible,
+            pending_root_close: false,
         }
     }
 
@@ -173,7 +185,7 @@ impl Windows {
 
     /// The key of the window that has focus (the one focused last), if any.
     pub(crate) fn active(&self) -> Option<u64> {
-        if self.last_window != LastWindow::Visible {
+        if !self.last_window.visible() {
             return None;
         }
         self.list.active().map(WindowId::get)
@@ -229,7 +241,7 @@ impl Windows {
     /// The viewport window `id` draws in, while its OS window is open: the root's for the root
     /// entry, else the one the window host names for the window's container.
     fn viewport_of(&self, ctx: &egui::Context, id: WindowId) -> Option<ViewportId> {
-        if self.last_window != LastWindow::Visible {
+        if !self.last_window.visible() {
             return None;
         }
         if id == self.root && !windowless_root(ctx) {
@@ -244,11 +256,7 @@ impl Windows {
     }
 
     pub(crate) fn hold_last_window_close(&mut self) -> bool {
-        if self.last_window != LastWindow::AwaitingRootClose {
-            return false;
-        }
-        self.last_window = LastWindow::Hidden;
-        true
+        std::mem::take(&mut self.pending_root_close)
     }
 
     pub(crate) fn show_empty_window(&mut self) {
@@ -259,7 +267,7 @@ impl Windows {
 impl WordApp {
     /// How many windows are open.
     pub fn window_count(&self) -> usize {
-        if self.windows.last_window != LastWindow::Visible {
+        if !self.windows.last_window.visible() {
             0
         } else if self.windows.native {
             self.windows.list.len()
@@ -313,6 +321,7 @@ impl WordApp {
     /// Whether File › Close can dismiss the sole empty window and keep the app running.
     pub fn can_close_empty_window(&self) -> bool {
         !self.has_document()
+            && self.dialog_host.is_empty()
             && self.window_count() == 1
             && self.keeps_app_open()
             && self.ctx.as_ref().is_some_and(|ctx| WindowHost::of(ctx).opens_windows())
@@ -322,7 +331,7 @@ impl WordApp {
         if !self.can_close_empty_window() {
             return false;
         }
-        self.windows.last_window = LastWindow::AwaitingRootClose;
+        self.windows.last_window = LastWindow::Dismissed;
         self.session.windows.current = None;
         self.session.windows.others.clear();
         if let Some(ctx) = &self.ctx {
@@ -661,10 +670,22 @@ impl WordApp {
     /// every other one in its [`DocumentWindow`].
     pub(crate) fn windows_ui(&mut self, ui: &mut egui::Ui) {
         if self.windows.last_window != LastWindow::Visible {
-            if !self.has_document() && self.dialog_host.is_empty() {
+            if self.has_document() {
+                self.windows.show_empty_window();
+            } else if !self.dialog_host.is_empty() {
+                self.windows.last_window = LastWindow::DialogOnly;
+            } else {
+                // Only a frame that actually stops drawing the child triggers a root close.
+                if self.windows.last_window != LastWindow::Hidden {
+                    self.windows.pending_root_close = true;
+                    self.windows.last_window = LastWindow::Hidden;
+                    // A closing modal can defer that request until its viewport is gone.
+                    ui.ctx().request_repaint_of(ViewportId::ROOT);
+                    self.session.windows.current = None;
+                    self.session.windows.others.clear();
+                }
                 return;
             }
-            self.windows.show_empty_window();
         }
         let ctx = ui.ctx().clone();
         self.prune_windows();
@@ -752,7 +773,7 @@ impl WordApp {
     fn after_windows(&mut self) {
         self.prune_windows();
         self.settle_windows();
-        if self.windows.last_window == LastWindow::Visible
+        if self.windows.last_window.visible()
             && let Some(active) = self.windows.list.active().map(WindowId::get)
         {
             self.enter_window(active);
