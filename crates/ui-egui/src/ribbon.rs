@@ -125,8 +125,11 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
     names.extend(user_tabs.iter().filter(|e| !e.hidden).map(|e| (e.name.clone(), e.custom)));
     // Add-in tabs, then the document's own (its macro buttons run their macros), as the old ribbon showed them.
     for tab in crate::plugin_ui::extra_tabs().into_iter().chain(crate::dialogs_developer::book_tabs(app)) {
+        // A hidden user tab stays hidden when an add-in contributes a group with the same name.
+        let hidden = user_tabs.iter().any(|e| e.hidden && e.name.eq_ignore_ascii_case(&tab));
         if tab != "File"
             && !wordcraft_engine::ribbon::CONTEXTUAL_TABS.contains(&tab.as_str())
+            && !hidden
             && !names.iter().any(|(n, _)| n.eq_ignore_ascii_case(&tab))
         {
             names.push((tab, true));
@@ -298,9 +301,9 @@ fn is_builtin_tab(tab: &str) -> bool {
 
 /// Draws the add-in groups declared for `tab`, as the old ribbon did: large buttons, small ones stacked.
 fn addin_groups(row: &mut RibbonRow<'_>, tab: &str) {
-    for (name, buttons) in crate::plugin_ui::groups(tab) {
+    for (index, (name, buttons)) in crate::plugin_ui::groups(tab).into_iter().enumerate() {
         let icon = buttons.first().map_or_else(|| crate::icons::spec("addins"), |b| crate::icons::spec_owned(&b.icon));
-        let group = RibbonGroup::new(("addin", tab, name.as_str()), name.clone(), icon);
+        let group = RibbonGroup::new(("addin", tab, index, name.as_str()), name.clone(), icon);
         row.group(group, |ui| {
             for b in &buttons {
                 let button = Button::command(CommandRef::with_params("plugins.run", b.run_params()))

@@ -64,13 +64,23 @@ pub fn mentions(text: &str, name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    text.match_indices('@').any(|(i, _)| at_word(text, i) && text.get(i + 1..).is_some_and(|rest| starts_with_ignore_case(rest, name)))
+    text.match_indices('@').any(|(i, _)| at_word(text, i) && text.get(i + 1..).is_some_and(|rest| prefix_len_ignore_case(rest, name).is_some()))
 }
 
-/// Whether `s` starts with `prefix`, letter for letter, any case: matched on the original bytes
-/// so the byte range a match covers is the original text's (#8297).
-fn starts_with_ignore_case(s: &str, prefix: &str) -> bool {
-    s.chars().zip(prefix.chars()).all(|(a, b)| a.to_lowercase().eq(b.to_lowercase())) && s.chars().count() >= prefix.chars().count()
+/// The source byte length of `prefix` at the start of `s`, compared letter for letter in any
+/// case. The returned range is in `s`'s bytes, which can be longer than the prefix (`K` is three
+/// bytes and lowercases to `k`), so callers slice the original text by it (#8297).
+fn prefix_len_ignore_case(s: &str, prefix: &str) -> Option<usize> {
+    let mut end = 0;
+    let mut chars = s.char_indices();
+    for pc in prefix.chars() {
+        let (i, sc) = chars.next()?;
+        if !sc.to_lowercase().eq(pc.to_lowercase()) {
+            return None;
+        }
+        end = i + sc.len_utf8();
+    }
+    Some(end)
 }
 
 /// Counts unread messages and mentions (call every frame), and ends "typing…" after a pause.
@@ -229,12 +239,7 @@ pub fn pieces<'a>(line: &'a str, names: &[String]) -> Vec<Piece<'a>> {
             // Matched on the original bytes: lowercasing can move character boundaries, and a
             // name's length in the lowercased text is not where the original text is sliced (#8297).
             let after = rest.get(1..).unwrap_or("");
-            let best = names
-                .iter()
-                .filter(|n| !n.is_empty())
-                .filter(|n| after.get(..n.len()).is_some_and(|head| starts_with_ignore_case(head, n)))
-                .map(|n| n.len())
-                .max();
+            let best = names.iter().filter(|n| !n.is_empty()).filter_map(|n| prefix_len_ignore_case(after, n)).max();
             if let Some(n) = best {
                 take = Some((1 + n, false));
             }
@@ -638,6 +643,10 @@ mod tests {
         assert!(mentions("hey @ANN LEE look", "Ann Lee"));
         assert!(!mentions("hey Ann Lee", "Ann Lee"));
         assert!(!mentions("@", ""));
+        // `K` lowercases to `k` but is three source bytes; the mention is still one piece.
+        let k = vec!["K".to_string()];
+        assert!(mentions("@K", "K"));
+        assert_eq!(pieces("@K", &k), vec![Piece::Mention("@K")]);
     }
 
     #[test]
