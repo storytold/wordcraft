@@ -1238,7 +1238,9 @@ fn select_both(s: &mut Session) {
 }
 
 #[test]
-fn merging_a_group_keeps_the_link_on_its_original_member() {
+fn merging_and_ungrouping_keep_links_on_their_original_members() {
+    use wordcraft_doc::para::ShapeKind;
+
     let mut s = rectangle_and_arrow(0.0);
     select_both(&mut s);
     s.run("arrange.group", &json!({})).unwrap();
@@ -1246,6 +1248,7 @@ fn merging_a_group_keeps_the_link_on_its_original_member() {
     edit_obj(&mut s, &pos, |obj| {
         let InlineObject::Group { children, .. } = obj else { panic!() };
         children[0].link = Some("https://example.org/rectangle".into());
+        children[1].link = Some("#_top".into());
     })
     .unwrap();
     s.run("select.collapse", &json!({"end": true})).unwrap();
@@ -1255,10 +1258,21 @@ fn merging_a_group_keeps_the_link_on_its_original_member() {
     s.run("arrange.group", &json!({})).unwrap();
     let (_, InlineObject::Group { children, .. }) = selected(&s).unwrap() else { panic!() };
     assert_eq!(children.len(), 3);
-    let linked: Vec<_> = children.iter().filter(|c| c.link.is_some()).collect();
-    assert_eq!(linked.len(), 1);
-    assert_eq!(linked[0].link.as_deref(), Some("https://example.org/rectangle"));
-    assert!(matches!(linked[0].obj, InlineObject::Shape { kind: wordcraft_doc::para::ShapeKind::Rectangle, .. }));
+    s.run("arrange.ungroup", &json!({})).unwrap();
+    let objects = all_objects(&s);
+    assert_eq!(objects.len(), 3);
+    for (shape, target) in [
+        (ShapeKind::Rectangle, Some("https://example.org/rectangle")),
+        (ShapeKind::Arrow, Some("#_top")),
+        (ShapeKind::Ellipse, None),
+    ] {
+        let is_shape = |obj: &InlineObject| matches!(obj, InlineObject::Shape { kind, .. } if *kind == shape);
+        let child = children.iter().find(|c| is_shape(&c.obj)).unwrap();
+        assert_eq!(child.link.as_deref(), target);
+        let (pos, _) = objects.iter().find(|(_, obj)| is_shape(obj)).unwrap();
+        let run = s.doc.para_at(pos).unwrap().props_of_char(pos.off);
+        assert_eq!(run.link.as_deref(), target);
+    }
 }
 
 /// #441: grouping keeps a turned member's orientation, through save and reopen too.

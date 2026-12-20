@@ -208,10 +208,10 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
         })
     }; // Each member where the group shows it: the group's turn moves its centre about the group's
     // centre and adds to its own turn.
-    let members: Vec<InlineObject> = shown_members(&obj, [0.0, 0.0, w, h])
+    let members: Vec<_> = shown_members(&obj, [0.0, 0.0, w, h])
         .into_iter()
-        .map(|([x, y, cw, ch], spin, c)| {
-            let mut c = c.obj.clone();
+        .map(|([x, y, cw, ch], spin, member)| {
+            let mut c = member.obj.clone();
             let (mw, mh) = (cw.max(min_size(&c)), ch.max(min_size(&c)));
             c.set_size(mw, mh);
             // Grown to its smallest size about its centre, so it stays centred where it was.
@@ -223,7 +223,7 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
                 f.set_spin(spin);
                 (f.rel_w, f.rel_h) = (part(group_share.0, mw, true), part(group_share.1, mh, false));
             }
-            c
+            (c, member.link.clone())
         })
         .collect();
     if members.is_empty() {
@@ -233,9 +233,9 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
     s.doc.delete_range(&pos, &Pos { off: pos.off + len, ..pos.clone() })?;
     let mut at = s.doc.clamp(&pos);
     let mut placed = Vec::new();
-    for m in members {
+    for (m, link) in members {
         placed.push(at.clone());
-        at = s.doc.insert_object(&at, m, &wordcraft_doc::CharProps::default())?;
+        at = s.doc.insert_object(&at, m, &wordcraft_doc::CharProps { link, ..Default::default() })?;
     }
     let first = placed.first().cloned().unwrap_or(pos);
     s.sel = Selection { anchor: first.clone(), focus: Pos { off: first.off + len, ..first } };
