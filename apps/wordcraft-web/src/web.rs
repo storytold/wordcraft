@@ -53,9 +53,10 @@ pub fn start() {
         // sets both flags.
         let unsent = Rc::new(Cell::new(false));
         let in_room = Rc::new(Cell::new(false));
+        let refused = Rc::new(Cell::new(false));
         let guarded: Box<dyn Fn() -> bool> = if live.is_some() {
-            let (unsent, in_room, dirty) = (unsent.clone(), in_room.clone(), dirty.clone());
-            Box::new(move || unsent.get() || (dirty.get() && !in_room.get()))
+            let (unsent, in_room, refused, dirty) = (unsent.clone(), in_room.clone(), refused.clone(), dirty.clone());
+            Box::new(move || unsent.get() || (dirty.get() && (!in_room.get() || refused.get())))
         } else {
             let dirty = dirty.clone();
             Box::new(move || dirty.get())
@@ -153,7 +154,7 @@ pub fn start() {
                                 HostRequest::Close => wordcraft_web::live::Event::Close,
                             })
                         }));
-                        LiveShell { io: live_io::LiveIo::new(events), live: None, config, started: false, unsent, in_room }
+                        LiveShell { io: live_io::LiveIo::new(events), live: None, config, started: false, unsent, in_room, refused }
                     });
                     // Pasted pictures wait apart from dropped files; the app inserts one only when the page is the edit target (#1349).
                     app.autosave = false;
@@ -239,6 +240,8 @@ struct LiveShell {
     unsent: Rc<Cell<bool>>,
     /// The document is in a live room: its unsaved changes are the room's, not the guard's.
     in_room: Rc<Cell<bool>>,
+    /// The room refused the local edit: the dirty document holds work nobody else has.
+    refused: Rc<Cell<bool>>,
 }
 
 impl LiveShell {
@@ -246,6 +249,7 @@ impl LiveShell {
     fn step(&mut self, app: &mut WordApp, events: Vec<wordcraft_web::live::Event>) {
         self.run(app, events);
         self.in_room.set(app.session.active_room().is_some());
+        self.refused.set(app.session.active_room().is_some_and(|r| r.refused.is_some()));
     }
 
     fn run(&mut self, app: &mut WordApp, events: Vec<wordcraft_web::live::Event>) {

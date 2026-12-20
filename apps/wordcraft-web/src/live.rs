@@ -600,7 +600,7 @@ impl Live {
             Event::Save => self.save_now(),
             // Leaving the room drops edits that haven't reached it: the first Close says so and
             // keeps the room, a second one is the person's say-so to discard them.
-            Event::Close if self.has_unsent() && !self.close_warned => {
+            Event::Close if (self.has_unsent() || (s.dirty && s.active_room().is_some_and(|r| r.refused.is_some()))) && !self.close_warned => {
                 self.close_warned = true;
                 self.out.push(Action::Status(
                     tl!("Your latest changes haven't reached the others yet. Wait for the connection, or close again to discard them.").to_string(),
