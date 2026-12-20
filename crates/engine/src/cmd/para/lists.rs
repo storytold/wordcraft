@@ -7,10 +7,15 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
     let kind = p::str(v, "kind").and_then(ListKind::parse).unwrap_or(default);
     let off = p::bool(v, "off").unwrap_or(false);
     let a = s.sel.ordered().0;
-    // Toggle: if every selected paragraph already has this kind of list, remove it.
-    let current: Vec<Option<NumRef>> = crate::cmd::selected_paths(s)
+    let skip_blank = s.prefs.skip_blank_list_paragraphs;
+    // Toggle: if every selected nonblank paragraph already has this kind of list, remove it.
+    let selected = crate::cmd::selected_paths(s);
+    let current: Vec<Option<NumRef>> = selected
         .iter()
-        .map(|p| s.doc.para(a.story, p).and_then(|x| s.doc.styles.resolve_para(&x.props).numbering).filter(|n| n.num != 0))
+        .filter_map(|path| {
+            let para = s.doc.para(a.story, path)?;
+            (!skip_blank || !para.is_empty()).then(|| s.doc.styles.resolve_para(&para.props).numbering.filter(|n| n.num != 0))
+        })
         .collect();
     let same_kind = |n: &NumRef| {
         let want = wordcraft_doc::numbering::levels_for(kind);
@@ -47,11 +52,31 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
         });
     }
     // Continue the list of the previous paragraph if it has the same kind; else a new list.
-    let prev_num = s
-        .doc
-        .prev_para(a.story, &a.path)
-        .and_then(|q| s.doc.para(a.story, &q).and_then(|x| x.props.numbering))
-        .filter(|n| n.num != 0 && same_kind(&NumRef { level: 0, ..*n }));
+    let blank_paths: Vec<_> = if skip_blank {
+        selected.iter().filter(|path| s.doc.para(a.story, path).is_some_and(|para| para.is_empty())).cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let list_paths: Vec<_> =
+        selected.iter().filter(|path| !skip_blank || s.doc.para(a.story, path).is_some_and(|para| !para.is_empty())).cloned().collect();
+    let mut previous = s.doc.prev_para(a.story, &a.path);
+    let prev_num = loop {
+        let Some(path) = previous else { break None };
+        let Some(para) = s.doc.para(a.story, &path) else { break None };
+        if skip_blank && para.is_empty() {
+            previous = s.doc.prev_para(a.story, &path);
+            continue;
+        }
+        break para.props.numbering.filter(|n| n.num != 0 && same_kind(&NumRef { level: 0, ..*n }));
+    };
+    if list_paths.is_empty() {
+        for path in &blank_paths {
+            let para = s.doc.para_mut(a.story, path)?;
+            para.props.numbering = Some(NumRef { num: 0, level: 0 });
+            para.touch();
+        }
+        return sel_result(s);
+    }
     let num = match prev_num {
         Some(n) => n.num,
         None => match kind {
@@ -62,17 +87,25 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
             _ => Arc::make_mut(&mut s.doc.numbering).try_add_list(kind)?,
         },
     };
-    fmt(s, &|p| {
-        let level = p.numbering.filter(|n| n.num != 0).map(|n| n.level).unwrap_or(0);
-        p.numbering = Some(NumRef { num, level });
-        p.indent_left = None;
-        p.indent_first = None;
-        p.indent_left_chars = None;
-        p.indent_first_chars = None;
-        if p.style.is_none() || p.style.as_deref() == Some("Normal") {
-            p.style = Some("ListParagraph".into());
+    for path in &blank_paths {
+        let para = s.doc.para_mut(a.story, path)?;
+        para.props.numbering = Some(NumRef { num: 0, level: 0 });
+        para.touch();
+    }
+    for path in &list_paths {
+        let para = s.doc.para_mut(a.story, path)?;
+        let level = para.props.numbering.filter(|n| n.num != 0).map(|n| n.level).unwrap_or(0);
+        para.props.numbering = Some(NumRef { num, level });
+        para.props.indent_left = None;
+        para.props.indent_first = None;
+        para.props.indent_left_chars = None;
+        para.props.indent_first_chars = None;
+        if para.props.style.is_none() || para.props.style.as_deref() == Some("Normal") {
+            para.props.style = Some("ListParagraph".into());
         }
-    })
+        para.touch();
+    }
+    sel_result(s)
 }
 
 pub(super) fn restart_numbering(s: &mut Session, _: &Value) -> CmdResult {
