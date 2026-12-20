@@ -1237,6 +1237,30 @@ fn select_both(s: &mut Session) {
     s.run("select.addObject", &json!({"index": 1})).unwrap();
 }
 
+#[test]
+fn merging_a_group_keeps_the_link_on_its_original_member() {
+    let mut s = rectangle_and_arrow(0.0);
+    select_both(&mut s);
+    s.run("arrange.group", &json!({})).unwrap();
+    let (pos, _) = selected(&s).unwrap();
+    edit_obj(&mut s, &pos, |obj| {
+        let InlineObject::Group { children, .. } = obj else { panic!() };
+        children[0].link = Some("https://example.org/rectangle".into());
+    })
+    .unwrap();
+    s.run("select.collapse", &json!({"end": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse"})).unwrap();
+    s.run("arrange.bounds", &json!({"x": 400, "y": 100})).unwrap();
+    select_both(&mut s);
+    s.run("arrange.group", &json!({})).unwrap();
+    let (_, InlineObject::Group { children, .. }) = selected(&s).unwrap() else { panic!() };
+    assert_eq!(children.len(), 3);
+    let linked: Vec<_> = children.iter().filter(|c| c.link.is_some()).collect();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].link.as_deref(), Some("https://example.org/rectangle"));
+    assert!(matches!(linked[0].obj, InlineObject::Shape { kind: wordcraft_doc::para::ShapeKind::Rectangle, .. }));
+}
+
 /// #441: grouping keeps a turned member's orientation, through save and reopen too.
 #[test]
 fn group_keeps_a_rotated_members_orientation() {

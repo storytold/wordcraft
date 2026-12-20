@@ -1359,7 +1359,7 @@ fn shapes_textboxes_equations_dropcaps_round_trip() {
 }
 
 /// A group of a picture, a shape and a text box (`wpg:wgp`) comes back as it was saved: its
-/// size, placement and members' space, and each member's offset, size and content.
+/// size, placement and members' space, and each member's offset, size, content and hyperlink.
 #[test]
 fn groups_round_trip() {
     use wordcraft_doc::para::GroupChild;
@@ -1422,9 +1422,9 @@ fn groups_round_trip() {
         ch_w: 200.0,
         ch_h: 100.0,
         children: vec![
-            GroupChild { x: 0.0, y: 0.0, obj: pic },
-            GroupChild { x: 150.0, y: 10.0, obj: oval.clone() },
-            GroupChild { x: 50.0, y: 60.0, obj: tb },
+            GroupChild { x: 0.0, y: 0.0, obj: pic, link: Some("https://example.org/picture".into()) },
+            GroupChild { x: 150.0, y: 10.0, obj: oval.clone(), link: Some("https://example.org/oval".into()) },
+            GroupChild::new(50.0, 60.0, tb),
         ],
         canvas: None,
     };
@@ -1432,7 +1432,7 @@ fn groups_round_trip() {
     let end = p.len();
     p.insert_object(end, group, &CharProps::default()).unwrap();
     d.body = vec![para_block(p)];
-    let r = unstacked(rt(&d));
+    let mut r = unstacked(rt(&d));
     let got = paras(&r);
     let InlineObject::Group { w, h, float: f, ch_w, ch_h, children, .. } = &got[0].objects[0] else { panic!("{:?}", got[0].objects) };
     assert_eq!((*w, *h, *ch_w, *ch_h), (240.0, 120.0, 200.0, 100.0));
@@ -1453,6 +1453,18 @@ fn groups_round_trip() {
         }
         o => panic!("{o:?}"),
     }
+    // After an edit, each target still belongs to its own member, not to a slot in the group.
+    let Block::Para(p) = Arc::make_mut(&mut r.body[0]) else { panic!() };
+    let InlineObject::Group { children, .. } = &mut p.objects[0] else { panic!() };
+    children.swap(0, 1);
+    p.touch();
+    let saved = rt(&r);
+    let InlineObject::Group { children, .. } = &paras(&saved)[0].objects[0] else { panic!() };
+    assert_eq!(children[0].obj, oval);
+    assert_eq!(children[0].link.as_deref(), Some("https://example.org/oval"));
+    assert!(matches!(children[1].obj, InlineObject::Image { .. }));
+    assert_eq!(children[1].link.as_deref(), Some("https://example.org/picture"));
+    assert_eq!(children[2].link, None);
 }
 
 /// A Drawing Canvas (`wpc:wpc`, #344) with a picture and a shape comes back as a canvas: its
@@ -1496,7 +1508,7 @@ fn drawing_canvas_round_trips() {
         float: Float::default(),
         ch_w: 432.0,
         ch_h: 216.0,
-        children: vec![GroupChild { x: 12.0, y: 18.0, obj: pic }, GroupChild { x: 300.0, y: 100.0, obj: star.clone() }],
+        children: vec![GroupChild::new(12.0, 18.0, pic), GroupChild::new(300.0, 100.0, star.clone())],
         canvas: Some(style.clone()),
     };
     let mut p = Paragraph::with_text("drawn ", CharProps::default());
@@ -1542,7 +1554,7 @@ fn rotated_drawing_canvas_round_trips() {
         float,
         ch_w: 200.0,
         ch_h: 100.0,
-        children: vec![GroupChild { x: 10.0, y: 20.0, obj: member.clone() }],
+        children: vec![GroupChild::new(10.0, 20.0, member.clone())],
         canvas: Some(CanvasStyle { fill: Some(Fill::solid(Rgb(0xF0, 0xF4, 0xFF))), stroke: None, stroke_width: 0.0 }),
     };
     let square = Float { wrap: Wrap::Square, ..Default::default() };
@@ -2355,7 +2367,7 @@ fn rotation_and_flips_round_trip() {
         float: Float { rot: 45.0, ..square },
         ch_w: 120.0,
         ch_h: 60.0,
-        children: vec![wordcraft_doc::para::GroupChild { x: 0.0, y: 0.0, obj: shape(ShapeKind::Ellipse, Float { rot: 10.0, ..Default::default() }) }],
+        children: vec![wordcraft_doc::para::GroupChild::new(0.0, 0.0, shape(ShapeKind::Ellipse, Float { rot: 10.0, ..Default::default() }))],
         canvas: None,
     };
     let mut p = Paragraph::with_text("turned ", CharProps::default());
@@ -2408,10 +2420,7 @@ fn rotated_group_and_shadow_rotation_round_trip() {
         float: Float { wrap: Wrap::Square, rot: 135.0, flip_h: true, ..Default::default() },
         ch_w: 120.0,
         ch_h: 40.0,
-        children: vec![
-            wordcraft_doc::para::GroupChild { x: 0.0, y: 0.0, obj: member(true) },
-            wordcraft_doc::para::GroupChild { x: 60.0, y: 0.0, obj: member(false) },
-        ],
+        children: vec![wordcraft_doc::para::GroupChild::new(0.0, 0.0, member(true)), wordcraft_doc::para::GroupChild::new(60.0, 0.0, member(false))],
         canvas: None,
     };
     let mut p = Paragraph::with_text("g", CharProps::default());
@@ -2852,7 +2861,7 @@ fn alt_text_title_and_decorative_round_trip_for_every_object() {
         float: Float { alt: AltText { text: "Two circles".into(), ..Default::default() }, ..Default::default() },
         ch_w: 120.0,
         ch_h: 60.0,
-        children: vec![wordcraft_doc::para::GroupChild { x: 0.0, y: 0.0, obj: shape(AltText { text: "Left circle".into(), ..Default::default() }) }],
+        children: vec![wordcraft_doc::para::GroupChild::new(0.0, 0.0, shape(AltText { text: "Left circle".into(), ..Default::default() }))],
         canvas: None,
     };
     let mut p = Paragraph::with_text("objects ", CharProps::default());

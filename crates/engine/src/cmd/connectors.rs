@@ -437,8 +437,9 @@ mod tests {
             float: Float { rot: 25.0, flip_h: true, ..Default::default() },
             canvas: None,
             children: vec![
-                GroupChild { x: 100.0, y: 200.0, obj: shape(ShapeKind::Rectangle, ShapeExtra { id: 7, ..Default::default() }, Float::default()) },
+                GroupChild::new(100.0, 200.0, shape(ShapeKind::Rectangle, ShapeExtra { id: 7, ..Default::default() }, Float::default())),
                 GroupChild {
+                    link: None,
                     x: 10.0,
                     y: 30.0,
                     obj: shape(

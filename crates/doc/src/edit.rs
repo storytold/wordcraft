@@ -703,8 +703,12 @@ fn object_cost(o: &InlineObject) -> usize {
                 float(f).saturating_add(warp)
             }
             InlineObject::Group { float: f, children, .. } => {
-                todo.extend(children.iter().map(|c| &c.obj));
-                children.len().saturating_mul(std::mem::size_of::<crate::para::GroupChild>()).saturating_add(float(f))
+                let mut bytes = children.len().saturating_mul(std::mem::size_of::<crate::para::GroupChild>());
+                for child in children {
+                    todo.push(&child.obj);
+                    bytes = bytes.saturating_add(child.link.as_ref().map_or(0, String::len));
+                }
+                bytes.saturating_add(float(f))
             }
             InlineObject::Field { instr, result, form, .. } => instr.len().saturating_add(result.len()).saturating_add(form.len()),
             InlineObject::FieldStart { instr, .. } => instr.len(),

@@ -581,7 +581,7 @@ fn test_group(children: Vec<InlineObject>) -> InlineObject {
         float: Default::default(),
         ch_w: 100.0,
         ch_h: 100.0,
-        children: children.into_iter().map(|obj| para::GroupChild { x: 0.0, y: 0.0, obj }).collect(),
+        children: children.into_iter().map(|obj| para::GroupChild::new(0.0, 0.0, obj)).collect(),
         canvas: None,
     }
 }
@@ -1256,7 +1256,7 @@ fn group_of(children: Vec<InlineObject>) -> InlineObject {
         float: Default::default(),
         ch_w: 100.0,
         ch_h: 100.0,
-        children: children.into_iter().map(|obj| para::GroupChild { x: 0.0, y: 0.0, obj }).collect(),
+        children: children.into_iter().map(|obj| para::GroupChild::new(0.0, 0.0, obj)).collect(),
         canvas: None,
     }
 }

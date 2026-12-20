@@ -77,17 +77,21 @@ pub(super) fn group(s: &mut Session, _: &Value) -> CmdResult {
     }
     // The members as they show on the page: each one's unturned frame and turn (a group among
     // them gives its members, its turn taken into theirs).
-    let mut shown: Vec<([f32; 4], Spin, &InlineObject)> = Vec::new();
+    let mut shown = Vec::new();
     for (obj, hit) in &found {
         let r = hit.rect;
         match obj {
-            InlineObject::Group { .. } => shown.extend(shown_members(obj, [r.x, r.y, r.w, r.h])),
-            _ => shown.push(([r.x, r.y, r.w, r.h], hit.spin, obj)),
+            InlineObject::Group { .. } => {
+                for (rect, spin, c) in shown_members(obj, [r.x, r.y, r.w, r.h]) {
+                    shown.push((rect, spin, &c.obj, c.link.as_deref()));
+                }
+            }
+            _ => shown.push(([r.x, r.y, r.w, r.h], hit.spin, obj, None)),
         }
     }
     // The group's box takes in what they cover, turned.
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for ([x, y, w, h], spin, _) in &shown {
+    for ([x, y, w, h], spin, ..) in &shown {
         let b = spin.bounds(wordcraft_geom::Rect::new(*x, *y, *w, *h));
         (x0, y0) = (x0.min(b.x), y0.min(b.y));
         (x1, y1) = (x1.max(b.right()), y1.max(b.bottom()));
@@ -104,7 +108,7 @@ pub(super) fn group(s: &mut Session, _: &Value) -> CmdResult {
     // Each member keeps its turn: the group itself starts unturned.
     let children: Vec<GroupChild> = shown
         .into_iter()
-        .map(|([x, y, cw, ch], spin, obj)| {
+        .map(|([x, y, cw, ch], spin, obj, link)| {
             let mut obj = obj.clone();
             obj.set_size(cw, ch);
             if let Some(f) = obj.float_mut() {
@@ -113,7 +117,7 @@ pub(super) fn group(s: &mut Session, _: &Value) -> CmdResult {
                 *f = Float { alt, ..Float::default() };
                 f.set_spin(spin);
             }
-            GroupChild { x: x - x0, y: y - y0, obj }
+            GroupChild { x: x - x0, y: y - y0, obj, link: link.map(str::to_owned) }
         })
         .collect();
     // The group takes the first member's placement, not its size as a share of the page or a
@@ -207,7 +211,7 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
     let members: Vec<InlineObject> = shown_members(&obj, [0.0, 0.0, w, h])
         .into_iter()
         .map(|([x, y, cw, ch], spin, c)| {
-            let mut c = c.clone();
+            let mut c = c.obj.clone();
             let (mw, mh) = (cw.max(min_size(&c)), ch.max(min_size(&c)));
             c.set_size(mw, mh);
             // Grown to its smallest size about its centre, so it stays centred where it was.

@@ -1839,8 +1839,8 @@ fn typing_after_a_click_in_a_grouped_text_box_edits_its_text() {
             ch_w: 200.0,
             ch_h: 100.0,
             children: vec![
-                wordcraft_doc::para::GroupChild { x: 0.0, y: 0.0, obj: shape(ShapeKind::Rectangle, 30.0, None) },
-                wordcraft_doc::para::GroupChild { x: 0.0, y: 40.0, obj: shape(ShapeKind::TextBox, 60.0, Some(id)) },
+                wordcraft_doc::para::GroupChild::new(0.0, 0.0, shape(ShapeKind::Rectangle, 30.0, None)),
+                wordcraft_doc::para::GroupChild::new(0.0, 40.0, shape(ShapeKind::TextBox, 60.0, Some(id))),
             ],
             canvas: None,
         };
