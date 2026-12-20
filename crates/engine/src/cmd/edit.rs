@@ -605,6 +605,13 @@ enum SearchMode<'a> {
     ReplaceAll { editable: Option<&'a [(Pos, Pos)]>, limit: usize },
 }
 
+/// Matches advance in document order. Once a region ends too early, it cannot contain
+/// any later match. Of the remaining regions, the first starts earliest, even with nesting.
+fn in_editable_region(ranges: &mut std::iter::Peekable<std::slice::Iter<'_, (Pos, Pos)>>, a: &Pos, b: &Pos) -> bool {
+    while ranges.next_if(|(_, end)| end < b).is_some() {}
+    ranges.peek().is_some_and(|(start, _)| start <= a)
+}
+
 /// Replace All curls a typed quote by the previous replacement when two matches touch.
 /// Single Replace uses the text as it is, since it changes only the selected match (#7307).
 fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<Vec<Found>, CmdError> {
@@ -732,13 +739,8 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                 let (Some(a), Some(b)) = (pos_of(m.start(), false), pos_of(m.end(), true)) else { continue };
                 // A protected match neither uses a replacement slot nor changes the text
                 // that determines the curl of the next quote.
-                if let Some(ranges) = &mut regions {
-                    // Matches advance in document order. Once a region ends too early, it
-                    // cannot contain any later match, even when regions nest or overlap.
-                    while ranges.next_if(|(_, end)| end < &b).is_some() {}
-                    if ranges.peek().is_none_or(|(start, _)| start > &a) {
-                        continue;
-                    }
+                if regions.as_mut().is_some_and(|ranges| !in_editable_region(ranges, &a, &b)) {
+                    continue;
                 }
                 let found = hay.get(m.range()).unwrap_or("");
                 // A quote curls by the character in front of the match as it will read.
