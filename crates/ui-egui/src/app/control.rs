@@ -45,6 +45,13 @@ impl WordApp {
                 };
                 let document = self.capture_document();
                 channel.settle(req, reply, document, f64::from(ctx.global_style().animation_time) * 1000.0);
+                // Closing Home can end the agent session mid-batch. Drop its queue after the
+                // close reply, leaving an explicit launch-time control channel alone.
+                #[cfg(not(target_arch = "wasm32"))]
+                if !self.windows.has_regular_window() && self.agent_roots().is_some() {
+                    self.sync_agents(ctx);
+                    return;
+                }
             }
         }
         // The library does not wake the window for a queued capture or an access-tree wait; both

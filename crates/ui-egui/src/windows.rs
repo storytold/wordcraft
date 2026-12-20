@@ -139,7 +139,7 @@ pub struct Windows {
     /// Documents whose window could not open: they get no new window, or every frame would retry.
     failed_open: Vec<u64>,
     last_window: LastWindow,
-    /// The framework already queued a close. Showing Home before delivery must not lose it.
+    /// The last child disappeared. The root close may be queued or still blocked by a modal.
     pending_root_close: bool,
 }
 
@@ -253,6 +253,12 @@ impl Windows {
     /// [`Windows::viewport_of`] for the window with the app's key `key`.
     fn viewport(&self, ctx: &egui::Context, key: u64) -> Option<ViewportId> {
         self.viewport_of(ctx, self.id_of(key)?)
+    }
+
+    /// A temporary host for About or an error alert doesn't reopen the dismissed window for agents.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_regular_window(&self) -> bool {
+        self.last_window == LastWindow::Visible
     }
 
     pub(crate) fn hold_last_window_close(&mut self) -> bool {
@@ -750,6 +756,9 @@ impl WordApp {
             let out = window
                 .show(ui, |ui, cx| {
                     drawn = true;
+                    // Logic has already handled a queued close. Drawing a child cancels any
+                    // close still deferred by a modal, so the next system Quit must go through.
+                    self.windows.pending_root_close = false;
                     self.draw_window(ui, cx, id)
                 })
                 .output;

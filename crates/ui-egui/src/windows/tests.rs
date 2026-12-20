@@ -1760,6 +1760,53 @@ fn macos_reopening_home_preserves_only_the_queued_root_close() {
     assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Close, "a subsequent system quit must go through");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn macos_dismissing_home_stops_queued_agent_commands_but_not_launch_control() {
+    for agent in [true, false] {
+        let mut rig = Rig::windowless_on(Os::Mac);
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        a.ui.start_screen = true;
+        assert!(a.start_screen());
+        rig.frames(&mut a, 2);
+        if agent {
+            a = a.with_agents(crate::agents::Agents::confined_for_test());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        a = a.with_control(craft::automation::control::ControlChannel::new(rx));
+        let (close, closed) = ControlRequest::new("file.close", json!({}));
+        let (new, _created) = ControlRequest::new("file.new", json!({}));
+        tx.send(close).unwrap();
+        tx.send(new).unwrap();
+        a.control_logic(&rig.ctx());
+        assert_eq!(closed.try_recv().unwrap()["ok"], true);
+        assert_eq!(a.has_document(), !agent, "only explicit launch control can create a document after dismissing Home");
+    }
+}
+
+#[test]
+fn macos_reopening_home_cancels_a_modal_deferred_close_before_quit() {
+    let mut rig = Rig::windowless_on(Os::Mac);
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    a.ui.start_screen = true;
+    assert!(a.start_screen());
+    rig.frames(&mut a, 2);
+    a.run("file.close", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+
+    a.run("ui.dialog", json!({"name": "about"})).unwrap();
+    rig.frames(&mut a, 2);
+    a.run("ui.closeDialog", json!({})).unwrap();
+    rig.frame(&mut a);
+    assert_eq!(a.window_count(), 0);
+    assert!(!rig.sent(ViewportId::ROOT, &ViewportCommand::Close), "the modal still blocks the automatic close");
+
+    a.run("ui.backstage", json!({"page": "home", "value": true})).unwrap();
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 1);
+    assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Close, "the first system Quit must go through");
+}
+
 #[test]
 fn macos_about_only_borrows_the_dismissed_window() {
     let mut rig = Rig::windowless_on(Os::Mac);

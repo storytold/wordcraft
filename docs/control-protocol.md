@@ -63,7 +63,14 @@ tests you run yourself. `wordcraft-cli mcp` doesn't use it.
 While File › Options › Agents › *Let AI agents use this window* is on (saved as
 `integrations.connectAgents`, off by default), the window serves this channel for agents without
 `--control`, and stops when it goes off, with no restart. With the suite's `AI-MCP` flag, ArtCraft
-Launcher › Settings › AI agents › *Let AI agents use Craft apps* decides instead. Agents reach it
+Launcher › Settings › AI agents › *Let AI agents use Craft apps* decides instead.
+
+On macOS, dismissing the last window stops the agent link and discards queued requests under
+either setting. A temporary dialog such as About leaves it stopped. Opening Home or an editor
+window starts the link again if access is still enabled. An explicit `--control` server continues
+until WordCraft quits.
+
+Agents reach the link
 through `wordcraft-cli mcp` given the agent folders as both roots ([MCP server](mcp.md#in-the-open-window));
 nothing else needs setting up. File › Options › Agents shows where it stands; its Control Port is 0 (any free port)
 unless set there. Allow Agent Control off refuses it, as it refuses `--control`. A settings file
