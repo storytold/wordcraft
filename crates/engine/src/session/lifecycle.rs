@@ -171,6 +171,7 @@ impl Session {
             math,
             math_left: false,
             selection_only_edit: false,
+            gesture_refused: false,
             math_latex: false,
             math_normal_text: false,
             also_selected,

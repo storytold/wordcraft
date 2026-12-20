@@ -131,6 +131,7 @@ impl Session {
         // The document the command starts in, and the first id a document it opens can have.
         let home = self.document_id;
         self.selection_only_edit = false;
+        self.gesture_refused = false;
         let mark = document_id_mark();
         // Every dispatch starts from an unclassified outcome. Early returns (unknown, disabled,
         // protected) leave it at the default.
@@ -308,26 +309,32 @@ impl Session {
         if let Err(e) = self.settle_template(id, template_before, result.is_ok()) {
             result = Err(e);
         }
+        let preserve_pending_move = self.selection_only_edit || self.gesture_refused;
         match &result {
-            Ok(_) => self.finish_success(SuccessContext {
-                id,
-                spec,
-                before_doc: &before_doc,
-                pending_before: &pending_before,
-                math_bold_before,
-                document_id_before,
-                replaces_document,
-                dirty_before,
-                rev_restore,
-                pushed,
-                step_depth,
-                mutates,
-                ime_caret_before,
-                rev_before,
-                sel_before: &sel_before,
-                edit_after_before,
-                results_selection_before,
-            }),
+            Ok(_) => {
+                self.finish_success(SuccessContext {
+                    id,
+                    spec,
+                    before_doc: &before_doc,
+                    pending_before: &pending_before,
+                    math_bold_before,
+                    document_id_before,
+                    replaces_document,
+                    dirty_before,
+                    rev_restore,
+                    pushed,
+                    step_depth,
+                    mutates,
+                    ime_caret_before,
+                    rev_before,
+                    sel_before: &sel_before,
+                    edit_after_before,
+                    results_selection_before,
+                });
+                if preserve_pending_move {
+                    self.pending_move = move_before;
+                }
+            }
             Err(e) => {
                 self.selection_only_edit = false;
                 self.edit_after = edit_after_before;
@@ -480,10 +487,11 @@ impl Session {
             results_selection_before,
         } = context;
         let mut selection_only = std::mem::take(&mut self.selection_only_edit);
+        let refused = std::mem::take(&mut self.gesture_refused);
         let mut no_op = false;
         let mut rerouted = false;
         let mut content_changed = false;
-        if spec.mutates {
+        if spec.mutates && !refused {
             // Formatting changed while tracking becomes a formatting revision.
             if let Some((before, ..)) = before_doc {
                 crate::cmd::fmt_revisions::record(self, id, before);
@@ -546,6 +554,9 @@ impl Session {
                     self.join_anchor = false;
                 }
             }
+        }
+        if refused {
+            no_op = true;
         }
         if rerouted || content_changed {
             // A connector reroute or content cleanup changed the document: report and record it
