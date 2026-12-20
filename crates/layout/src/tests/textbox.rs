@@ -491,6 +491,89 @@ fn linked_boxes_taking_turns_between_two_widths_lay_the_story_out_once_for_each(
     assert_each_once(&l, &d, ids[0], &paths);
 }
 
+/// #4400: the rest of a table a linked box cut is that table's alone: a later table's text
+/// turned to run up, below it, shows once in the next box, not again with the table's rest.
+#[test]
+fn turned_text_of_a_later_table_shows_once_in_the_box_going_on_with_a_cut_table() {
+    crate::test_fonts();
+    let mut first = wordcraft_doc::Table::new(1, 2, 105.0);
+    for (c, text) in ["alpha beta gamma delta epsilon zeta eta theta", "lambda mu nu xi omicron pi"].into_iter().enumerate() {
+        first.rows[0].cells[c].blocks = vec![para_block(Paragraph::with_text(text, Default::default()))];
+    }
+    let mut later = wordcraft_doc::Table::new(1, 2, 105.0);
+    later.rows[0].cells[0].props.text_direction = wordcraft_doc::props::TextDirection::Up;
+    later.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("up", Default::default()))];
+    later.rows[0].cells[1].blocks = vec![para_block(Paragraph::with_text("side", Default::default()))];
+    let story = vec![Arc::new(Block::Table(first)), para_block(Paragraph::with_text("between", Default::default())), Arc::new(Block::Table(later))];
+    let mut d = Document::from_text("one\ntwo");
+    let a = linked_blocks(&mut d, story, (120.0, 40.0), (300.0, 300.0));
+    let l = lay(&d);
+    assert_each_once(&l, &d, a, &[Path(vec![0, 0, 0, 0]), Path(vec![0, 0, 1, 0]), Path::top(1), Path(vec![2, 0, 0, 0]), Path(vec![2, 0, 1, 0])]);
+}
+
+/// The chain of three linked boxes for a paragraph beside a floating object 40 pt from the left
+/// (a 30 pt Square rectangle): the first `w` wide and a row deep, the second `mid` (its line
+/// length as wide as the text left of the object, so it breaks its line where that does) and a
+/// line deep, `vert` its text direction, the last `w` wide and 200 pt deep. The layout, the
+/// story, and its paragraph.
+fn beside_a_float(w: f32, mid: (f32, f32, TextVert)) -> (DocLayout, Document, u32) {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    let text = (1..=40).map(|k| format!("w{k:02}")).collect::<Vec<_>>().join(" ");
+    let mut p = Paragraph::with_text(&text, Default::default());
+    let float = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 40.0, y: 0.0, dist: 0.0, ..Default::default() };
+    p.insert_object(text.len(), super::rect_shape(30.0, 120.0, float), &Default::default()).unwrap();
+    let mut d = Document::from_text("one\ntwo\nthree");
+    let a = story_box(&mut d, 0, vec![para_block(p)], (w, 22.0), TextBody::default(), Default::default());
+    let b = text_box(&mut d, 1, "", mid.0, mid.1, TextBody { vert: mid.2, ..Default::default() });
+    let c = text_box(&mut d, 2, "", w, 200.0, TextBody::default());
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    d.parts.get_mut(&b).unwrap().body.next = Some(c);
+    (lay(&d), d, a)
+}
+
+/// #4400: a box doesn't go on with an earlier layout at its width whose line at the cut is on
+/// the far side of a floating object: that row's near side, before the cut, would show again.
+/// The first box shows a row of a paragraph split by the object; the second, narrower, one line
+/// of the next row's near side; the third, as wide as the first, goes on after it.
+#[test]
+fn a_linked_box_doesnt_go_on_from_the_far_side_of_a_floating_object_in_an_earlier_layout() {
+    crate::test_fonts();
+    let w = 300.0 + 2.0 * BOX_INSET_X;
+    let narrow = 40.0 + 2.0 * BOX_INSET_X;
+    let (l, d, a) = beside_a_float(w, (narrow, 22.0, TextVert::Horz));
+    assert_each_once(&l, &d, a, &[Path::top(0)]);
+}
+
+/// #4400: the same past the work cap, the second box turned so it is laid out on its own: the
+/// third box takes neither the first box's layout nor any other whose line at the cut is on the
+/// far side of the object.
+#[test]
+fn past_the_work_cap_a_linked_box_doesnt_go_on_from_the_far_side_of_a_floating_object() {
+    crate::test_fonts();
+    let w = 300.0 + 2.0 * BOX_INSET_X;
+    crate::textbox::FLOW_WORK_CAP.with(|cap| cap.set(1));
+    let (l, d, a) = beside_a_float(w, (22.0, 40.0 + 2.0 * BOX_INSET_Y, TextVert::Vert));
+    crate::textbox::FLOW_WORK_CAP.with(|cap| cap.set(crate::textbox::MAX_FLOW_WORK));
+    // Past the cap the last box goes on with the second's short lines and shows what fits of
+    // them: each word once, from the start, but not all of them.
+    let mut ranges: Vec<(usize, usize)> = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Part(s), para, l0, l1, .. } if *s == a && l1 > l0 => {
+                Some((para.lines.get(*l0)?.start, para.lines.get(*l1 - 1)?.stop))
+            }
+            _ => None,
+        })
+        .collect();
+    ranges.sort_unstable();
+    let shown: Vec<&str> = ranges.iter().filter_map(|&(x, y)| d.para(StoryRef::Part(a), &Path::top(0))?.text.get(x..y)).collect();
+    assert!(
+        ranges.len() == 3 && ranges.first().is_some_and(|r| r.0 == 0) && ranges.windows(2).all(|w| w[0].1 == w[1].0),
+        "each word once past the cap: {shown:?}"
+    );
+}
+
 /// #4400: a linked box goes on where the box before stopped when, at its own width, a floating
 /// object beside the text splits the row the cut is on: the line from the cut starts a row of
 /// its own, and the start of the row's line before it isn't shown again.

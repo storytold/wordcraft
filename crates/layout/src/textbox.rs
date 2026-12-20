@@ -437,9 +437,10 @@ struct Cut {
 /// [`wordcraft_doc::MAX_LINKED_BOXES`]) keeps its exact width; past it, a box whose length isn't
 /// among those laid out takes the nearest narrower one laid out in its text direction, so its
 /// lines still fit across it (they stop short of its far edge), else the narrowest, whose lines
-/// are longer than the box. That layout is taken only when a line of it starts at the cut;
-/// else the box goes on with the layout the box before took its text from, at that box's line
-/// length, so it never shows again what the box before showed. Only a huge story gets there.
+/// are longer than the box. That layout is taken only when a line of it starts at the cut and
+/// begins its row; else the box goes on with the layout the box before took its text from, at
+/// that box's line length, when that one's does, else it is laid out: it never shows again what
+/// the box before showed. Only a huge story gets there.
 pub(crate) const MAX_FLOW_WORK: usize = 1_000_000;
 
 /// Bytes of story text that cost one unit of [`MAX_FLOW_WORK`]: about a line's worth.
@@ -538,9 +539,9 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
         let (len, across) = frame(&body, w, h);
         let key = flow_key(len, body.vert);
         // Past the work cap the box takes the nearest layout in its direction (the widest line
-        // length that fits it, else the narrowest) when a line of it starts right at the cut;
-        // else the layout the box before took its text from, whose line does, at that box's
-        // length: a box never shows again what the box before showed. The first box in a
+        // length that fits it, else the narrowest) when a line of it starts right at the cut,
+        // beginning its row; else the layout the box before took its text from, whose line
+        // does, at that box's length: a box never shows again what the box before showed. The first box in a
         // direction is laid out (one more layout for each of the few directions at most).
         let near = || {
             layouts
@@ -550,9 +551,11 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
                 .min_by_key(|(_, ((k, _), _))| (*k > key.0, k.abs_diff(key.0)))
                 .map(|(i, _)| i)
         };
+        // Neither has a line beginning its row at the cut (the box before's always has, unless
+        // a box cut a row beside a floating object): it is laid out, as below the cap.
         let at_cut = |i: usize| match &cut {
-            Some(c) if !layouts.get(i).is_some_and(|(_, items)| starts_line(items, c)) => prev.unwrap_or(i),
-            _ => i,
+            Some(c) => [Some(i), prev].into_iter().flatten().find(|&j| layouts.get(j).is_some_and(|(_, items)| starts_line(items, c))),
+            None => Some(i),
         };
         // A layout at this length already laid out with a line starting at the cut is the one a
         // new layout from the cut would give: the box goes on with it, rather than laying the
@@ -562,7 +565,7 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
                 Some(i) != spliced && layouts.get(i).is_some_and(|(k, items)| *k == key && cut.as_ref().is_none_or(|c| starts_line(items, c)))
             })
         });
-        let kept = same.or_else(|| if work >= flow_work_cap() { near().map(at_cut) } else { None });
+        let kept = same.or_else(|| if work >= flow_work_cap() { near().and_then(at_cut) } else { None });
         let at = match kept {
             Some(i) => i,
             None => {
@@ -650,13 +653,23 @@ fn split_at(doc: &wordcraft_doc::Document, head: u32, cut: &Cut) -> Option<(usiz
 
 /// Whether a line of `items` starts right at `cut`: a box going on from there with them shows
 /// nothing the box before showed.
+/// The line must begin its row too: a box shows the rows from the one its text starts on
+/// ([`from_y`]), so a line on the far side of a floating object would bring the row's near side,
+/// text before the cut, along.
 fn starts_line(items: &[Placed], cut: &Cut) -> bool {
     items.iter().any(|it| match it {
         Placed::Lines { path, para, l0, l1, .. } if *path == cut.path => {
-            para.lines.get(*l0..*l1).is_some_and(|ls| ls.iter().any(|l| l.start == cut.byte))
+            (*l0..*l1).any(|k| para.lines.get(k).is_some_and(|l| l.start == cut.byte) && begins_row(para, k))
         }
         _ => false,
     })
+}
+
+/// Whether line `k` of `para` begins its row: no line of the paragraph before it is on the row
+/// (beside a floating object, on its near side).
+fn begins_row(para: &crate::ParaLayout, k: usize) -> bool {
+    let Some(l) = para.lines.get(k) else { return false };
+    k.checked_sub(1).and_then(|j| para.lines.get(j)).is_none_or(|p| p.top < l.top - 0.5)
 }
 
 /// Where `cut` is in a layout: the top of the line holding its byte.
@@ -729,8 +742,11 @@ fn fit_flow(items: Vec<Placed>, across: f32) -> (Vec<Placed>, Option<Cut>) {
         let end = fit.fit(para, (*l0, *l1), *y);
         let (Some(first), Some(l)) = (para.lines.get(*l0), para.lines.get(end).filter(|_| end < *l1)) else { continue };
         let ly = y + l.top - first.top;
+        // The text left over starts the line's row: a line kept on its near side, beside a
+        // floating object, is left out with it ([`lines_above`]), so it goes on from there.
+        let start = (*l0..end).rev().take_while(|&j| para.lines.get(j).is_some_and(|p| p.top >= l.top - 0.5)).last().and_then(|j| para.lines.get(j));
         if cut.as_ref().is_none_or(|(cy, _)| ly < *cy) {
-            cut = Some((ly, Cut { path: path.clone(), byte: l.start }));
+            cut = Some((ly, Cut { path: path.clone(), byte: start.unwrap_or(l).start }));
         }
     }
     let kept = fit_box(items, across);
@@ -807,12 +823,13 @@ fn splice_table(from: &[Placed], own: &[Placed], cut: &Cut) -> Option<Vec<Placed
     let top = cut_y(from, cut)?;
     let (end, own_end) = (table_bottom(from, block)?, table_bottom(own, block)?);
     let rest = (end - top).max(0.0);
-    // The table's rest: its lines above its bottom, its borders down to it.
+    // The table's rest: its lines (`lines_above` keeps turned ones whole, wherever they are: a
+    // later table's turned text is in `own` below), its borders down to its bottom.
     let mut items: Vec<Placed> = lines_above(from_y(from.to_vec(), top), rest)
         .into_iter()
         .filter(|it| match it {
             Placed::Rule { .. } => top_of(it) <= rest + 0.5,
-            Placed::Lines { .. } => true,
+            Placed::Lines { path, .. } => path.0.first() == Some(&block),
             _ => top_of(it) < rest - 0.5,
         })
         .collect();
