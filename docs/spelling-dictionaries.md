@@ -42,6 +42,10 @@ built in; every other language is a pack.
   alone: clicking it gets the list, then the pack if there is one (if not, the bar goes). With
   downloading on, WordCraft fetches a missing or out-of-date list by itself once. Choosing a
   language with nothing selected counts too.
+- Choose **Don't ask again** to hide offers for that pack in all documents. If WordCraft
+  hasn't fetched the pack list yet, the choice applies to the language shown in the offer.
+  To bring back saved offers and any offers closed with ✕ in the current document, choose
+  **Reset dismissed pack offers** under **File › Options › Language › Your languages**.
 - Installing needs **downloading** on: the same single setting as WordCraft's font downloads
   (the font store). Clicking Add a language…, Install or Refresh turns it on; nothing is
   downloaded before. Each pack is checked against the sha256 in WordCraft's pinned list before it
