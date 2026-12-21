@@ -717,7 +717,7 @@ impl Live {
                 "collab/awareness" => bytes("update").map(Frame::Awareness),
                 "collab/leave" => {
                     // The engine left on its own (another document replaced this one).
-                    if matches!(self.phase, Phase::Live | Phase::Waiting) {
+                    if matches!(self.phase, Phase::Live | Phase::Waiting | Phase::Fetching) {
                         self.send_now(&Frame::Control(json!({"type": "bye"})));
                         self.disconnect(1000, "left");
                         self.phase = Phase::Closed;
