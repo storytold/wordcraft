@@ -184,8 +184,9 @@ to the optional ones it found.
 
 `context.selection.text` and `context.paragraph.text` (the paragraph the caret is in) are cut at
 100,000 characters (`truncated`). The add-in answers with engine commands to run: the same
-commands the CLI, MCP and control channel use (see `wordcraft-cli commands`), except `plugins.*`
-and undo history (`edit.undo`, `edit.redo`, `edit.repeat`, macros). `text.insert` replaces the
+commands the CLI, MCP and control channel use (see `wordcraft-cli commands`), except `plugins.*`,
+file writes (`file.save`, `file.saveAs`, `file.saveTemplate`) and undo history (`edit.undo`,
+`edit.redo`, `edit.repeat`, macros). `text.insert` replaces the
 selection; `"raw": true` types the text without AutoCorrect. WordCraft runs the commands in
 order, as **one undoable step**: if any fails, the document goes back to how it was and the error
 is shown. Repeat and a recorded macro repeat the add-in command, not its parts. `message` is shown

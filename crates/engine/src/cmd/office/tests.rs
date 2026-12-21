@@ -45,7 +45,10 @@ impl Drop for Addin {
 }
 
 fn sync(s: &mut Session, a: &Addin, actions: Value) -> Result<Vec<Value>, Value> {
-    match s.run("office.sync", &json!({"addin": a.0, "actions": actions})) {
+    s.set_office_caller(Some(&a.0));
+    let r = s.run("office.sync", &json!({"addin": a.0, "actions": actions}));
+    s.set_office_caller(None);
+    match r {
         Ok(r) => Ok(r["results"].as_array().cloned().unwrap()),
         Err(e) => {
             let text = e.to_string();

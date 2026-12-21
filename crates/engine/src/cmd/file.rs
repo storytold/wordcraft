@@ -472,6 +472,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
             path.display()
         )));
     }
+    let password_before = s.password.clone();
     if let Some(pw) = v.get("password").filter(|pw| !pw.is_null()) {
         let Some(pw) = pw.as_str().filter(|pw| !pw.is_empty()) else {
             return Err(CmdError::Params("`password` must be a non-empty string (file.encrypt removes a password)".into()));
@@ -515,6 +516,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     // while the document was being prepared.
     if renamed.is_some() && (as_copy || s.path.as_deref() != Some(path.as_path())) && crate::io::is_regular_file(&path).is_some() {
         (s.doc.settings.zoom, s.doc.core.last_modified_by, s.doc.core.created, s.doc.core.modified, s.doc.core.revision) = before_stamp;
+        s.password = password_before;
         return Err(CmdError::Failed(format!(
             "this document has macros, so it is saved as {}, and a file with that name already exists: choose another name",
             path.display()

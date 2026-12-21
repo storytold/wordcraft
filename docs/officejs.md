@@ -94,8 +94,9 @@ The library queues the page's actions and sends each `context.sync()` as one JSO
 failing action's `code`, `message` and index. A timeout has an unknown outcome: the host may still
 run a queued mutation after the page's timer fires, so callers must not retry a timed-out mutation
 as if it had not run. Word's API has no ids; WordCraft
-hands out opaque ones (`p:<path>`, `r:<path>:<from>-<path>:<to>`) so an object keeps naming the
-same thing across syncs. The wire format and the id rules are in [plugins.md](plugins.md#office-add-ins)
+hands out opaque ones (`p:<path>`, `r:<path>:<from>-<path>:<to>`). A response reconciles the ids
+for that batch; a structural edit or replacement can invalidate an id cached from an earlier sync,
+so retained proxies must not be assumed stable across structural changes. The wire format and the id rules are in [plugins.md](plugins.md#office-add-ins)
 and `crates/office-js/src/lib.rs`.
 
 Besides syncs, the page and WordCraft exchange:
