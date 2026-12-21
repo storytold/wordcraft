@@ -200,7 +200,8 @@ pub(super) fn upright_east_asian(items: Vec<Draw>) -> Vec<Draw> {
     let mut next_first = None;
     for (idx, item) in items.iter().enumerate().rev() {
         next_glyphs[idx] = next_first;
-        if let Draw::Glyphs { glyphs, .. } = item
+        if let Draw::Glyphs { glyphs, ranges, .. } = item
+            && !ranges.is_empty()
             && let Some(&(_, gx, base)) = glyphs.first()
         {
             next_first = Some((gx, base));
