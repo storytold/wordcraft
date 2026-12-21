@@ -128,7 +128,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
         // A hidden user tab stays hidden when an add-in contributes a group with the same name.
         let hidden = user_tabs.iter().any(|e| e.hidden && e.name.eq_ignore_ascii_case(&tab));
         if tab != "File"
-            && !wordcraft_engine::ribbon::CONTEXTUAL_TABS.contains(&tab.as_str())
+            && !wordcraft_engine::ribbon::CONTEXTUAL_TABS.iter().any(|c| c.eq_ignore_ascii_case(&tab))
             && !hidden
             && !names.iter().any(|(n, _)| n.eq_ignore_ascii_case(&tab))
         {

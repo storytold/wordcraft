@@ -71,29 +71,30 @@ fn selected(test: &str) -> bool {
         }
         return false;
     }
-    let mut skip = false;
-    let mut operand = false;
-    let mut exact = false;
-    let mut want: Option<&str> = None;
+    let exact = args.iter().any(|a| a == "--exact");
+    if args.iter().any(|a| a == "--ignored") && !args.iter().any(|a| a == "--include-ignored") {
+        return false;
+    }
+    let mut wants = Vec::new();
+    let mut skips = Vec::new();
+    let mut option: Option<String> = None;
     for a in &args {
-        if skip {
-            if a == test {
-                return false;
+        if let Some(opt) = option.take() {
+            if opt == "--skip" {
+                skips.push(a.clone());
             }
-            skip = false;
-        } else if operand {
-            operand = false;
         } else if a == "--skip" {
-            skip = true;
-        } else if a == "--exact" {
-            exact = true;
-        } else if matches!(a.as_str(), "--test-threads" | "--format" | "--color" | "--logfile") {
-            operand = true;
+            option = Some(a.clone());
+        } else if matches!(a.as_str(), "--test-threads" | "--format" | "--color" | "--logfile" | "--exact" | "--ignored" | "--include-ignored") {
+            if !matches!(a.as_str(), "--exact" | "--ignored" | "--include-ignored") {
+                option = Some(a.clone());
+            }
         } else if !a.starts_with('-') {
-            want = Some(a);
+            wants.push(a.clone());
         }
     }
-    want.is_none_or(|w| if exact { w == test } else { test.contains(w) })
+    let hit = |w: &str| if exact { w == test } else { test.contains(w) };
+    !skips.iter().any(|s| hit(s)) && (wants.is_empty() || wants.iter().any(|w| hit(w)))
 }
 
 fn text(s: &Session) -> String {

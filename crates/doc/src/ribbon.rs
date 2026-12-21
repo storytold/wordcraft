@@ -67,7 +67,8 @@ pub struct RibbonButton {
 
 impl Ribbon {
     pub fn is_empty(&self) -> bool {
-        self.tabs.iter().all(|t| t.groups.iter().all(|g| g.buttons.is_empty()))
+        self.tabs.is_empty()
+            || self.tabs.iter().all(|t| t.id.is_empty() && t.builtin.is_none() && t.label.is_empty() && t.groups.iter().all(|g| g.buttons.is_empty()))
     }
 
     /// Every control id in use (tabs, groups, buttons).
