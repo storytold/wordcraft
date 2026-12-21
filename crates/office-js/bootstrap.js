@@ -134,7 +134,16 @@
   });
   // The library hands over its objects here, once each.
   hidden("__craftOfficeAdopt", function (name, value) {
-    if (Object.prototype.hasOwnProperty.call(standIn, name) && !real[name]) real[name] = value;
+    if (Object.prototype.hasOwnProperty.call(standIn, name) && !real[name]) {
+      // Keep the stand-in's identity: page code may have captured `Office` or `Word` before the
+      // library started. Its prototype forwards the adopted API members to the real object.
+      if (standIn[name] && value && typeof standIn[name] === "object" && typeof value === "object") {
+        Object.setPrototypeOf(standIn[name], value);
+        real[name] = standIn[name];
+      } else {
+        real[name] = value;
+      }
+    }
   });
 
   // ---------------------------------------------------------------- the channel and the start
