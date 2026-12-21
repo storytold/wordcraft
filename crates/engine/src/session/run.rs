@@ -80,6 +80,7 @@ impl Session {
     /// commands that change it are refused.
     pub fn run(&mut self, id: &str, params: &Value) -> Result<Value, CmdError> {
         let dirty_before = self.dirty;
+        let chat_before = self.doc.chat.clone();
         if self.collab.room.is_some() {
             if self.depth == 0
                 && let Some(r) = crate::collab::intercept(self, id, params)
@@ -134,9 +135,7 @@ impl Session {
             if result.is_ok()
                 && let Some(e) = self.collab.flush_error.take()
             {
-                if let Some(d) = dirty_before {
-                    self.dirty = d;
-                }
+                self.dirty = dirty_before || self.doc.chat != chat_before;
                 return Err(CmdError::Failed(e));
             }
         }

@@ -344,16 +344,38 @@ impl Ctx {
         // Decide readiness from the raw references, keeping a map from queue index to emitted
         // action index so load/listing/reference metadata stays with its action (#8297).
         let queue = std::mem::take(&mut self.queue);
+        // A held creator makes its consumers wait too; repeat until no new action is held.
+        let mut held_old = std::collections::HashSet::new();
+        loop {
+            let mut added = false;
+            for (old, a) in queue.iter().enumerate() {
+                if held_old.contains(&old) {
+                    continue;
+                }
+                let waiting = a.get("path").and_then(Json::as_array).is_some_and(|path| {
+                    refs_in(path).any(|r| {
+                        self.refs.get(r).is_some_and(|x| {
+                            x.inflight
+                                || (x.action.is_none() && x.id.is_none() && x.nav.is_none() && !x.failed)
+                                || x.action.is_some_and(|ai| held_old.contains(&ai))
+                        })
+                    })
+                });
+                if waiting {
+                    held_old.insert(old);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
         let mut ready = Vec::new();
         let mut held = Vec::new();
         let mut map = HashMap::new();
         let mut held_map = HashMap::new();
         for (old, a) in queue.into_iter().enumerate() {
-            let waiting = a.get("path").and_then(Json::as_array).is_some_and(|path| {
-                refs_in(path)
-                    .any(|r| self.refs.get(r).is_some_and(|x| x.inflight || (x.action.is_none() && x.id.is_none() && x.nav.is_none() && !x.failed)))
-            });
-            if waiting {
+            if held_old.contains(&old) {
                 held_map.insert(old, held.len());
                 held.push(a);
             } else {
@@ -416,6 +438,10 @@ impl Ctx {
         for (r, _) in pending.refs {
             if let Some(x) = self.refs.get_mut(r) {
                 x.inflight = false;
+                if x.nav.is_none() {
+                    // A creation whose batch never reached the host names nothing.
+                    x.failed = true;
+                }
             }
         }
     }
