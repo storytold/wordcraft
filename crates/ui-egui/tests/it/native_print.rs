@@ -120,7 +120,7 @@ fn control_print_discovery_reports_metadata_without_host_side_effects() {
     assert!(commands.iter().any(|command| command["id"] == "file.print"), "engine print commands remain visible");
     let settings = commands.iter().find(|command| command["id"] == "ui.printSettings").unwrap();
     assert_eq!(settings["enabled"], true, "settings/status inspection is available");
-    for field in ["printer", "copies", "duplex", "grayscale", "refresh", "status", "detail"] {
+    for field in ["printer", "copies", "duplex", "grayscale", "color", "refresh", "status", "detail"] {
         assert!(settings["params"].as_str().unwrap().contains(field), "documented setting: {field}");
     }
     for id in ["ui.printSubmit", "ui.print"] {
@@ -173,7 +173,7 @@ fn native_print_uses_selected_settings_and_reports_spool_errors() {
 }
 
 /// At 800 by 700 the print page keeps its settings inside the page, beside the preview and not over it;
-/// Refresh and Grayscale take a click, and Grayscale updates the settings and readiness.
+/// Refresh takes a click, and the colour choice asks for black and white and for colour.
 #[test]
 fn print_settings_are_visible_in_a_narrow_window() {
     use egui_kittest::kittest::{By, Queryable};
@@ -207,10 +207,36 @@ fn print_settings_are_visible_in_a_narrow_window() {
     harness.get_by_label("Refresh").click();
     harness.run_steps(3);
     assert!(fake.discoveries.load(Ordering::SeqCst) > discoveries, "Refresh takes a click");
-    harness.get_by_label("Grayscale").click();
-    harness.run_steps(2);
-    assert!(harness.state().printing.settings.grayscale);
+    for (entry, asked) in [("Black and white", print::OutputColor::Monochrome), ("Color", print::OutputColor::Color)] {
+        harness.get(By::new().role(egui::accesskit::Role::ComboBox).label("Color")).click();
+        harness.run_steps(3);
+        harness.get(By::new().role(egui::accesskit::Role::ListBoxOption).label(entry)).click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().printing.settings.output_color(), Some(asked), "{entry}");
+    }
     assert!(harness.state().printing.ready());
+}
+
+/// The job asks the printer for what was chosen: nothing by default, colour outright, or black and white. Choosing colour
+/// takes an earlier grayscale back.
+#[test]
+fn native_print_asks_the_printer_for_color_only_when_chosen() {
+    let fake = Fake::accepting();
+    let mut app = app_over(&fake);
+    app.run("text.insert", json!({"text": "A document to print"})).unwrap();
+    app.printing.printers.push(Printer::new("Chosen queue"));
+    app.run("ui.printSettings", json!({"printer":"Chosen queue"})).unwrap();
+    for (choice, asked) in [
+        (json!({}), None),
+        (json!({"grayscale":true}), Some(print::OutputColor::Monochrome)),
+        (json!({"color":true}), Some(print::OutputColor::Color)),
+        (json!({"color":false}), None),
+    ] {
+        app.run("ui.printSettings", choice.clone()).unwrap();
+        app.run("ui.print", json!({})).unwrap();
+        assert_eq!(fake.sent.lock().unwrap().last().unwrap().1.output_color(), asked, "{choice}");
+        app.poll_printing(&egui::Context::default());
+    }
 }
 
 /// Every invalid settings payload is rejected and leaves the previous settings unchanged.
@@ -228,6 +254,7 @@ fn invalid_print_settings_are_rejected_without_partial_changes() {
         json!({"copies":"3"}),
         json!({"duplex":"maybe"}),
         json!({"grayscale":"yes"}),
+        json!({"color":"yes"}),
         json!({"refresh":"yes"}),
         json!({"copies":3,"duplex":"invalid"}),
         json!([]),
