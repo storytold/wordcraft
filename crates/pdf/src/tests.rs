@@ -5654,6 +5654,31 @@ fn form_fields_are_fillable() {
     assert!(fields(PdfOptions { form_fields: true, paper: Some((842.0, 1191.0)), ..Default::default() }).is_empty());
 }
 
+/// Form fields are added after the title is set to show in the viewer's title bar, and keep it.
+#[test]
+fn form_fields_keep_the_title_in_the_title_bar() {
+    use wordcraft_doc::Pos;
+    let mut d = Document::from_text("Tick: x");
+    d.core.title = "Annual report".into();
+    let check = InlineObject::Field {
+        instr: "FORMCHECKBOX".into(),
+        result: String::new(),
+        locked: false,
+        dirty: false,
+        code: false,
+        form: r#"<w:ffData><w:name w:val="Box"/><w:checkBox><w:sizeAuto/></w:checkBox></w:ffData>"#.into(),
+    };
+    d.insert_object(&Pos::body(0, 6), check, &Default::default()).unwrap();
+    for compress in [false, true] {
+        let bytes = export(&d, &PdfOptions { form_fields: true, compress, ..Default::default() }).unwrap();
+        let view = viewer_view(&bytes);
+        assert_eq!(view.display_doc_title, Some(true), "compress={compress}");
+        assert!(view.title.is_some_and(|t| !t.is_empty()), "compress={compress}: the Info title is kept");
+        let pdf = lopdf::Document::load_mem(&bytes).unwrap();
+        assert!(pdf.catalog().unwrap().has(b"AcroForm"), "compress={compress}");
+    }
+}
+
 /// A field value its own appearance can't draw as the page does (wrapping onto another line, or
 /// in letters the standard fonts lack) gets a see-through widget over all its lines, drawing
 /// nothing, so the text drawn below stays in view; a short Latin value gets the opaque one.
