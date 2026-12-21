@@ -554,7 +554,9 @@ fn controls(
         };
         let id = command_id(c.attr("id").unwrap_or("command"), office);
         let text = label(&res.get(c.child("Label")));
-        let tip = c.child("Supertip").map(|s| res.get(s.child("Description"))).unwrap_or_default();
+        // A manifest can point many buttons at one large string: cap the expanded tooltip so
+        // the command and button copies stay bounded (the manifest itself is capped at 1 MiB).
+        let tip: String = c.child("Supertip").map(|s| res.get(s.child("Description"))).unwrap_or_default().chars().take(2000).collect();
         office.insert(id.clone(), what);
         commands.push(CommandDecl { id: id.clone(), label: text.clone(), description: tip.clone(), params: String::new() });
         out.push(ButtonDecl {
