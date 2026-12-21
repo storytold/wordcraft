@@ -276,6 +276,9 @@ pub(crate) fn chat_op(s: &mut Session, op: &wordcraft_collab::chat::ChatOp) -> O
     if let Some(why) = &r.refused {
         return Some(Err(CmdError::Disabled(why.clone())));
     }
+    if r.view_only || r.joining {
+        return Some(Err(CmdError::Disabled("this live session is read-only; chat messages can't be changed".into())));
+    }
     Some(match r.replica.chat(op) {
         Ok((update, removed, chat)) => {
             if let Some(u) = update {
