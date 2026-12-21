@@ -2,13 +2,13 @@
 //! encoding the bytes look like (GBK/GB18030, Big5, Shift_JIS, EUC-KR, Windows code pages…;
 //! #778), Windows-1252 when nothing fits better.
 //! Export writes UTF-8 with CRLF line ends; list paragraphs get their label and a tab, table
-//! cells are separated by tabs.
+//! cells are separated by tabs; footnotes and endnotes follow the text as `[mark] note`.
 
 use wordcraft_doc::{Document, Paragraph, para_block};
 
 pub use wordcraft_doc::encoding::cp1252;
 
-use crate::model::{FBlock, ListCounter, from_doc};
+use crate::model::{FBlock, FlowOpts, Fmt, Inline, ListCounter, from_doc_with, part_flow};
 
 #[cfg(test)]
 mod legacy_oracle_tests;
@@ -17,16 +17,15 @@ const UTF32_LE_BOM: &[u8] = &[0xFF, 0xFE, 0x00, 0x00];
 const UTF32_BE_BOM: &[u8] = &[0x00, 0x00, 0xFE, 0xFF];
 
 fn utf32(b: &[u8], le: bool) -> String {
-    let units: Vec<char> = b
-        .as_chunks::<4>()
-        .0
+    let (units, tail) = b.as_chunks::<4>();
+    units
         .iter()
         .map(|c| {
             let u = if le { u32::from_le_bytes(*c) } else { u32::from_be_bytes(*c) };
             char::from_u32(u).unwrap_or('\u{FFFD}')
         })
-        .collect();
-    units.into_iter().collect()
+        .chain((!tail.is_empty()).then_some(char::REPLACEMENT_CHARACTER))
+        .collect()
 }
 
 fn decode_utf32_bom(b: &[u8]) -> Option<String> {
@@ -93,8 +92,10 @@ pub fn import_on(bytes: &[u8], page: &wordcraft_doc::SectionProps) -> Document {
     doc
 }
 
-fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter, depth: usize) {
-    for b in blocks {
+/// `starts` (body level only) says which of `blocks` begin a paragraph of the document rather
+/// than continue one after a page break inside it.
+fn blocks_text(blocks: &[FBlock], starts: &[bool], out: &mut Vec<String>, lists: &mut ListCounter, depth: usize) {
+    for (i, b) in blocks.iter().enumerate() {
         match b {
             FBlock::Para(p) => {
                 let mut line = String::new();
@@ -108,7 +109,20 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
                 }
                 let text = p.shown_text();
                 if depth == 0 {
-                    line.push_str(&text.replace('\n', "\r\n").replace(['\u{000C}', '\u{000E}'], ""));
+                    // A column break stays the U+000E `import` reads as one (#9695).
+                    line.push_str(&text.replace('\n', "\r\n").replace('\u{000C}', ""));
+                    // A page break is the form feed `import` reads as one. One inside a paragraph
+                    // stays inside its line, so the paragraph it split comes back whole; one
+                    // between paragraphs starts the next line, keeping them apart.
+                    if p.page_break {
+                        line.insert(0, '\u{000C}');
+                        if !starts.get(i).copied().unwrap_or(true)
+                            && let Some(prev) = out.last_mut()
+                        {
+                            prev.push_str(&line);
+                            continue;
+                        }
+                    }
                 } else {
                     line.push_str(&text.replace('\u{000C}', ""));
                 }
@@ -124,7 +138,7 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
                             cells.push(String::new());
                         } else {
                             let mut parts = Vec::new();
-                            blocks_text(&c.blocks, &mut parts, &mut ListCounter::default(), depth + 1);
+                            blocks_text(&c.blocks, &[], &mut parts, &mut ListCounter::default(), depth + 1);
                             parts.retain(|part| !part.is_empty());
                             // Flatten structural separators while preserving spaces typed in the cell.
                             cells.push(
@@ -146,23 +160,97 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
     }
 }
 
-/// UTF-8 text, CRLF line ends.
+/// A note's text on one line: its paragraphs and cells apart by a space.
+fn note_text(blocks: &[FBlock]) -> String {
+    let mut lines = Vec::new();
+    blocks_text(blocks, &[], &mut lines, &mut ListCounter::default(), 1);
+    let text = lines.join(" ").replace('\u{000E}', " ");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Puts the mark of each note reference in the text as `[mark]` and adds its `[mark] note` line to
+/// `notes`. Footnotes and endnotes share one numbering, so no two automatic marks are the same; a
+/// custom mark takes a number too, as in the layout.
+fn mark_notes(blocks: &mut [FBlock], notes: &mut Vec<String>) {
+    for b in blocks {
+        match b {
+            FBlock::Para(p) => {
+                for i in &mut p.inlines {
+                    if let Inline::Note { custom, blocks, .. } = i {
+                        // A reference whose note isn't in the document (a copied fragment has only
+                        // the body) has no text to show: it leaves no mark and no note.
+                        let mark = if blocks.is_empty() {
+                            String::new()
+                        } else {
+                            let mark = if custom.is_empty() { format!("[{}]", notes.len() + 1) } else { format!("[{custom}]") };
+                            notes.push(format!("{mark} {}", note_text(blocks)));
+                            mark
+                        };
+                        *i = Inline::Text(mark, Fmt::default());
+                    }
+                }
+            }
+            FBlock::Table(t) => {
+                for c in t.rows.iter_mut().flatten().filter(|c| !c.covered) {
+                    mark_notes(&mut c.blocks, notes);
+                }
+            }
+        }
+    }
+}
+
+/// UTF-8 text, CRLF line ends; a page break is a form feed and a column break U+000E. The notes
+/// follow the text after an empty line.
 pub fn export(doc: &Document) -> Vec<u8> {
     let Ok(shared) = wordcraft_docx::to_shared_model(doc) else {
         return Vec::new();
     };
-    let flow = from_doc(&shared);
+    let opts = FlowOpts { notes: true, ..Default::default() };
+    let mut flow = from_doc_with(&shared, opts);
+    // The flow splits a paragraph at each page break inside it, the same as two paragraphs with a
+    // break starting the second: which flow paragraphs start one of the document's tells them apart.
+    let starts: Vec<bool> = shared
+        .body
+        .iter()
+        .flat_map(|b| {
+            let pieces = match &**b {
+                craft_wordmodel::Block::Para(_) => part_flow(&shared, &vec![b.clone()], opts).len().max(1),
+                craft_wordmodel::Block::Table(_) => 1,
+            };
+            std::iter::once(true).chain(std::iter::repeat_n(false, pieces - 1))
+        })
+        .collect();
+    let starts = if starts.len() == flow.blocks.len() { starts } else { Vec::new() };
+    let mut notes = Vec::new();
+    mark_notes(&mut flow.blocks, &mut notes);
     let mut lines = Vec::new();
-    blocks_text(&flow.blocks, &mut lines, &mut ListCounter::default(), 0);
+    blocks_text(&flow.blocks, &starts, &mut lines, &mut ListCounter::default(), 0);
+    if !notes.is_empty() {
+        lines.push(String::new());
+        lines.extend(notes);
+    }
     lines.join("\r\n").into_bytes()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Cell, Fmt, Para};
+    use crate::model::{Cell, Para};
     use wordcraft_doc::para::{COLUMN_BREAK, LINE_BREAK, PAGE_BREAK};
     use wordcraft_doc::{Block, CharProps, Paragraph, SectionProps, Table, para_block};
+
+    #[test]
+    fn utf32_marks_one_incomplete_trailing_unit() {
+        for (bom, label, scalar) in [(UTF32_LE_BOM, "utf-32le", 0x1f30d_u32.to_le_bytes()), (UTF32_BE_BOM, "utf-32be", 0x1f30d_u32.to_be_bytes())] {
+            let bytes = [bom, &scalar].concat();
+            assert_eq!(decode(&bytes), "🌍");
+            for len in 1..=3 {
+                let truncated = [bytes.as_slice(), &scalar[..len]].concat();
+                assert_eq!(decode(&truncated), "🌍�");
+                assert_eq!(decode_as(&truncated[4..], label).as_deref(), Some("🌍�"));
+            }
+        }
+    }
 
     #[test]
     fn test_utf32_bom_decode_and_sniffing() {
@@ -208,6 +296,26 @@ mod tests {
         assert_eq!(reopened.body[0].as_para().map(|p| p.text.as_str()), Some(first.as_str()));
         assert_eq!(reopened.body[1].as_para().map(|p| p.text.as_str()), Some("C"));
         Ok(())
+    }
+
+    /// #9695: a page break was saved as a paragraph end and a column break was dropped, so a
+    /// .txt opened and saved lost both breaks.
+    #[test]
+    fn page_and_column_breaks_survive_a_plain_text_save_and_reopen() {
+        let doc = import(b"A\x0CB\nC\x0ED\nE");
+        let reopened = import(&export(&doc));
+        let texts = |d: &Document| d.body.iter().filter_map(|b| b.as_para().map(|p| p.text.clone())).collect::<Vec<_>>();
+        assert_eq!(texts(&reopened), texts(&doc));
+    }
+
+    /// A form feed starting a line is a page break between two paragraphs: saved, it stays on
+    /// its own line rather than joining the paragraph before it.
+    #[test]
+    fn a_page_break_between_paragraphs_keeps_them_apart_on_save() {
+        let doc = import(b"A\n\x0CB");
+        let reopened = import(&export(&doc));
+        let texts = |d: &Document| d.body.iter().filter_map(|b| b.as_para().map(|p| p.text.clone())).collect::<Vec<_>>();
+        assert_eq!(texts(&reopened), texts(&doc));
     }
 
     #[test]
@@ -271,7 +379,7 @@ mod tests {
 
         let mut out = Vec::new();
         let blocks = vec![FBlock::Table(t)];
-        blocks_text(&blocks, &mut out, &mut ListCounter::default(), 0);
+        blocks_text(&blocks, &[], &mut out, &mut ListCounter::default(), 0);
 
         assert_eq!(out.len(), 2);
         // The second field pads the two-column span of the first cell.

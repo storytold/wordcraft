@@ -104,6 +104,25 @@ fn partial_selection_keeps_paragraph_application_without_a_character_link() {
     assert_eq!(para_style(&s, 0).as_deref(), Some("Heading1"));
 }
 
+/// A run's style must be a character style (ECMA-376 §17.3.2.29): Apply Character Style gives a
+/// linked paragraph style's character half, and refuses a style that has none.
+#[test]
+fn character_style_command_applies_only_character_styles() {
+    let mut s = sample();
+    select(&mut s, Pos::body(0, 5), Pos::body(0, 11));
+    run(&mut s, "format.charStyle", json!({"style": "Sample Linked"}));
+    assert_eq!(s.doc.para_at(&Pos::body(0, 5)).unwrap().props_of_char(5).style.as_deref(), Some(CHARACTER));
+
+    for style in ["Quote", "Table Grid", "Normal"] {
+        let mut s = sample();
+        select(&mut s, Pos::body(0, 5), Pos::body(0, 11));
+        let before = s.doc.clone();
+        let error = s.run("format.charStyle", &json!({"style": style})).unwrap_err().to_string();
+        assert!(error.contains("not a character style"), "{style}: {error}");
+        assert_eq!(s.doc, before, "{style}");
+    }
+}
+
 #[test]
 fn partial_selection_cannot_apply_a_locked_linked_character_style() {
     let mut s = sample();
