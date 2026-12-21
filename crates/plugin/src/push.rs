@@ -59,16 +59,21 @@ pub(crate) fn push(plugin: &str, incoming: Incoming) {
 pub(crate) fn push_from(plugin: &str, incoming: Incoming, generation: u64) {
     let mut q = crate::lock(queue());
     let mut bytes = QUEUED_BYTES.load(Ordering::Relaxed);
-    let p = Pushed { plugin: plugin.to_string(), incoming, generation };
+    enqueue(&mut q, &mut bytes, Pushed { plugin: plugin.to_string(), incoming, generation });
+    QUEUED_BYTES.store(bytes, Ordering::Relaxed);
+}
+
+/// Adds one message to a queue under the count and byte budgets.
+fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, p: Pushed) {
     let size = queued_size(&p);
     while !q.is_empty() && (q.len() >= MAX_QUEUED || bytes.saturating_add(size) > MAX_QUEUED_BYTES) {
         if let Some(old) = q.pop_front() {
-            bytes = bytes.saturating_sub(queued_size(&old));
+            *bytes = bytes.saturating_sub(queued_size(&old));
         }
-        log::warn!("plugin {plugin}: the app isn't taking pushed messages; the oldest was dropped");
+        log::warn!("plugin {}: the app isn't taking pushed messages; the oldest was dropped", p.plugin);
     }
     q.push_back(p);
-    QUEUED_BYTES.store(bytes.saturating_add(size), Ordering::Relaxed);
+    *bytes = bytes.saturating_add(size);
 }
 
 /// A queued message's approximate footprint (JSON values dominate; small markers are tiny).
@@ -137,11 +142,16 @@ mod tests {
     fn queued_bytes_are_bounded_but_one_large_message_is_kept() {
         let plugin = "org.test.queue-bytes";
         let blob = "x".repeat(MAX_QUEUED_BYTES / 2 + 1);
-        push(plugin, Incoming::Message(serde_json::json!({"blob": blob.clone()})));
-        push(plugin, Incoming::Message(serde_json::json!({"blob": blob})));
-        let mine = take_for(plugin);
-        assert_eq!(mine.len(), 1, "the oldest message is evicted once the byte budget is exceeded");
-        assert!(mine.iter().all(|p| p.plugin == plugin));
+        let mut q = VecDeque::new();
+        let mut bytes = 0;
+        enqueue(
+            &mut q,
+            &mut bytes,
+            Pushed { plugin: plugin.into(), incoming: Incoming::Message(serde_json::json!({"blob": blob.clone()})), generation: 0 },
+        );
+        enqueue(&mut q, &mut bytes, Pushed { plugin: plugin.into(), incoming: Incoming::Message(serde_json::json!({"blob": blob})), generation: 0 });
+        assert_eq!(q.len(), 1, "the oldest message is evicted once the byte budget is exceeded");
+        assert!(q.iter().all(|p| p.plugin == plugin));
     }
 
     #[test]
