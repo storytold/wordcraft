@@ -1231,9 +1231,21 @@ fn take_plugins(args: Vec<OsString>) -> Result<(Vec<OsString>, Vec<PathBuf>), St
     while let Some(a) = it.next() {
         if a == "--plugin" {
             dirs.push(it.next().filter(|d| !d.to_string_lossy().starts_with("--")).ok_or("--plugin needs a folder")?.into());
-        } else if let Some(d) = a.to_str().and_then(|a| a.strip_prefix("--plugin=")) {
-            dirs.push(d.into());
         } else {
+            // The option prefix is ASCII; the folder after it need not be UTF-8.
+            #[cfg(unix)]
+            if let Some(d) = {
+                use std::os::unix::ffi::OsStrExt;
+                a.as_os_str().as_bytes().strip_prefix(b"--plugin=")
+            } {
+                use std::os::unix::ffi::OsStrExt;
+                dirs.push(PathBuf::from(std::ffi::OsStr::from_bytes(d)));
+                continue;
+            }
+            if let Some(d) = a.to_str().and_then(|a| a.strip_prefix("--plugin=")) {
+                dirs.push(d.into());
+                continue;
+            }
             left.push(a);
         }
     }

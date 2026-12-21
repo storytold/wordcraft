@@ -406,6 +406,7 @@ impl WordApp {
             // Share: a live session's dialog or the Share dialog when a transport is loaded; otherwise the toolbar
             // opens File › Export, as the old ribbon's Share did.
             if id == "ui.backstage"
+                && params.get("share").and_then(Value::as_bool) == Some(true)
                 && params.get("page").and_then(Value::as_str) == Some("export")
                 && (self.session.active_room().is_some() || !wordcraft_plugin::transports().is_empty())
             {
