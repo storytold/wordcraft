@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::Value as Json;
-use wordcraft_doc::chat::{Author, Chat, FULL, MAX_MESSAGES, MAX_MS, Message, valid_id, valid_text};
+use wordcraft_doc::chat::{Author, Chat, FULL, MAX_MESSAGES, MAX_MS, MAX_PART_BYTES, Message, valid_id, valid_text};
 use yrs::any::Number;
 use yrs::{Any, Array, Map, MapPrelim, MapRef, Out, ReadTxn, TransactionMut, WriteTxn};
 
@@ -130,6 +130,16 @@ pub fn send(txn: &mut TransactionMut, m: &Message) -> Result<(), String> {
         && !all.iter().any(|(_, x)| &x.id == r)
     {
         return Err(format!("No message {r} to reply to"));
+    }
+    // The file format refuses an oversized chat part; refuse the same write here, before it is
+    // sent, so a later DOCX save cannot silently drop the whole chat.
+    let size = {
+        let mut candidate = read(txn);
+        candidate.messages.push(m.clone());
+        candidate.to_part_bytes().len()
+    };
+    if size > MAX_PART_BYTES {
+        return Err(format!("The chat is too large: its serialized part would be {size} bytes (limit {MAX_PART_BYTES})"));
     }
     push(txn, m);
     Ok(())
