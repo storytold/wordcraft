@@ -309,9 +309,8 @@ fn row_insets(doc: &wordcraft_doc::Document, t: &Table, borders: &wordcraft_layo
 struct RowPart {
     /// Index in the rows measured.
     i: usize,
-    /// A header row's copy repeated above a later part of the table: it starts after rows
-    /// below the headers were drawn. A header row's own continuation (an outer row breaking
-    /// through a nested table's header) comes before any of them.
+    /// A header row's copy repeated above a later part of the table: it holds lines the row was
+    /// drawn with before. What a header row's own continuation holds comes after those.
     copy: bool,
     top: f32,
     bottom: f32,
@@ -333,19 +332,30 @@ fn drawn_row_heights(s: &mut Session, story: wordcraft_doc::StoryRef, tp: &Path,
     let headers = t.rows.iter().take_while(|r| r.props.header).count();
     let starts_merge = |r: usize, c: usize| t.rows.get(r).and_then(|x| x.cells.get(c)).is_some_and(|x| x.props.vmerge == VMerge::Restart);
     let mut heights = vec![None::<f32>; rows.len()];
-    // Whether a row below the header rows has been drawn yet, in page and drawing order.
-    let mut body_seen = false;
+    // The first line of each piece of a header row's paragraphs drawn so far, in page and drawing
+    // order, and whether the piece of the row drawn last was drawn before: a cell's text comes
+    // before its box. (The rows below can't tell: before Word 2013 layout a header row can stay
+    // alone on a page and repeat on the next, above the first of them.)
+    let mut drawn = std::collections::HashSet::new();
+    let mut again = vec![false; headers];
     for page in &l.pages {
         let mut parts: Vec<RowPart> = Vec::new();
         // Every cell box of the table on this page: (row, top, left, right).
         let mut boxes: Vec<(usize, f32, f32, f32)> = Vec::new();
         for it in &page.items {
+            if let wordcraft_layout::Placed::Lines { story: st, path, l0, .. } = it
+                && *st == story
+                && path.0.starts_with(&tp.0)
+                && let Some(flag) = path.0.get(tp.0.len()).and_then(|r| again.get_mut(*r as usize))
+            {
+                *flag = !drawn.insert((path, *l0));
+            }
             let wordcraft_layout::Placed::Cell { rect, table, row, cell, story: st, .. } = it else { continue };
             if *st != story || table != tp {
                 continue;
             }
             boxes.push((*row, rect.y, rect.x, rect.right()));
-            body_seen |= *row >= headers;
+            let copy = again.get(*row).is_some_and(|&a| a);
             let Ok(i) = rows.binary_search(row) else { continue };
             // A box starting where a part of its row starts, of a cell not in it yet, is in that
             // part; the row's next part (another column, a header's copy) starts anew.
@@ -357,11 +367,12 @@ fn drawn_row_heights(s: &mut Session, story: wordcraft_doc::StoryRef, tp: &Path,
                     p.left = p.left.min(rect.x);
                     p.right = p.right.max(rect.right());
                     p.cells.push(*cell);
+                    p.copy |= copy;
                     p.all_merges &= merge;
                 }
                 None => parts.push(RowPart {
                     i,
-                    copy: *row < headers && body_seen,
+                    copy,
                     top: rect.y,
                     bottom: rect.bottom(),
                     left: rect.x,

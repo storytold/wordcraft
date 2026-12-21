@@ -624,3 +624,29 @@ fn a_header_row_breaking_across_pages_counts_all_its_parts() {
     assert!(plain > 500.0, "fifty lines: {plain}");
     assert!((plain - header).abs() < 0.06, "not a header row {plain}, a header row {header}");
 }
+
+/// Before Word 2013 layout a header row can stay alone at the foot of a page and repeat at the top
+/// of the next, above the first row below it: that copy isn't counted either. The rows get the
+/// height they get when the first isn't a header row.
+#[test]
+fn a_header_row_alone_on_a_page_before_its_repeat_counts_once() {
+    let distributed = |header: bool, columns: u32| {
+        let mut t = plain_table(&[600.0, 60.0, 60.0], 2);
+        t.rows[0].props.header = header;
+        let mut d = Document::new();
+        d.settings.compat_mode = Some(14);
+        d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+        d.last_section.columns.count = columns;
+        let mut s = Session::new(d);
+        s.sel = Selection::caret(cell_pos(0, 0));
+        let copies =
+            s.layout().pages.iter().flat_map(|p| &p.items).filter(|it| matches!(it, wordcraft_layout::Placed::Cell { row: 0, cell: 0, .. })).count();
+        assert_eq!(copies, if header { 3 } else { 1 }, "the header row alone, then above each of the two rows");
+        run(&mut s, "table.distributeRows");
+        table(&s).rows[0].props.height.unwrap()
+    };
+    for columns in [1, 2] {
+        let (plain, header) = (distributed(false, columns), distributed(true, columns));
+        assert!((plain - header).abs() < 0.06, "{columns} column(s): not a header row {plain}, a header row {header}");
+    }
+}
