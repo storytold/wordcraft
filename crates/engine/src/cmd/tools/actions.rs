@@ -249,6 +249,78 @@ fn document_entry(doc: &Document, name: &str, gallery: &str) -> Option<usize> {
 /// Why Link to Previous is off in the first section.
 pub(super) const FIRST_SECTION: &str = "the first section has no previous section";
 
+fn slice_head_story(
+    doc: &wordcraft_doc::Document,
+    head: u32,
+    start: Option<&(wordcraft_doc::Path, usize)>,
+    end: Option<&(wordcraft_doc::Path, usize)>,
+) -> wordcraft_doc::Blocks {
+    use wordcraft_doc::{Paragraph, Pos, StoryRef};
+
+    let story = StoryRef::Part(head);
+    let a = match start {
+        Some((path, off)) => Pos { story, path: path.clone(), off: *off },
+        None => doc.start_of(story),
+    };
+    let b = match end {
+        Some((path, off)) if *off == 0 && *path != a.path => {
+            let paths = doc.para_paths(story);
+            match paths.iter().position(|p| p == path).and_then(|idx| idx.checked_sub(1)).and_then(|i| paths.get(i)) {
+                Some(prev) => Pos { story, path: prev.clone(), off: doc.para(story, prev).map_or(0, Paragraph::len) },
+                None => return Vec::new(),
+            }
+        }
+        Some((path, off)) => Pos { story, path: path.clone(), off: *off },
+        None => doc.end_of(story),
+    };
+    if a >= b {
+        return Vec::new();
+    }
+    doc.copy_range(&a, &b).blocks.into_iter().map(std::sync::Arc::new).collect()
+}
+
+fn external_chain_slices(
+    doc: &wordcraft_doc::Document,
+    layout: &wordcraft_layout::DocLayout,
+    source_blocks: &wordcraft_doc::Blocks,
+) -> std::collections::BTreeMap<u32, wordcraft_doc::Blocks> {
+    use wordcraft_doc::PartKind;
+
+    let mut out = std::collections::BTreeMap::new();
+    if !doc.parts.values().any(|p| p.kind == PartKind::TextBox && p.body.next.is_some()) {
+        return out;
+    }
+    let local_boxes = doc.collect_anchored_text_boxes(source_blocks);
+    if local_boxes.is_empty() {
+        return out;
+    }
+    for chain in doc.text_box_chains() {
+        if chain.first().is_none_or(|head| local_boxes.contains(head)) {
+            continue;
+        }
+        for (i, &id) in chain.iter().enumerate() {
+            if !local_boxes.contains(&id) {
+                continue;
+            }
+            match layout.chain_slices.get(&id) {
+                Some(None) => {
+                    out.insert(id, Vec::new());
+                }
+                Some(Some(slice)) => {
+                    let mut tail = i;
+                    while chain.get(tail + 1).is_some_and(|next_id| local_boxes.contains(next_id)) {
+                        tail += 1;
+                    }
+                    let end = (i..=tail).rev().find_map(|k| layout.chain_slices.get(&chain[k]).and_then(|s| s.as_ref())).and_then(|s| s.end.as_ref());
+                    out.insert(id, slice_head_story(doc, slice.head, slice.start.as_ref(), end));
+                }
+                None => {}
+            }
+        }
+    }
+    out
+}
+
 /// Link to Previous for the slot (default, first page, even page) the caret's page uses: linking
 /// takes the section's own part away and the caret goes to the one the page shows now; unlinking
 /// gives the section a copy of what the page shows (empty when it shows none) with the caret in it.
@@ -256,32 +328,12 @@ pub(super) fn link_to_previous(s: &mut Session, v: &Value) -> CmdResult {
     use wordcraft_doc::{Paragraph, PartKind};
     use wordcraft_layout::HfSlot;
 
-    crate::cmd::page::layout_for_hf(s);
     let footer = p::bool(v, "footer").unwrap_or_else(|| crate::cmd::page::hf_part(s).is_some_and(|(_, header)| !header));
-    let sec_idx = crate::cmd::page::hf_section_of_focus(s);
-    if sec_idx == 0 {
+    let target = crate::cmd::page::hf_link_target(s, footer);
+    if target.sec_idx == 0 {
         return Err(CmdError::Disabled(FIRST_SECTION.into()));
     }
-    let page = {
-        let layout = s.layout();
-        if crate::cmd::page::hf_part(s).is_some() {
-            let hinted = layout.pages.get(s.page_hint).is_some_and(|p| p.section == sec_idx).then_some(s.page_hint);
-            hinted
-                .or_else(|| crate::cmd::page::hf_page(s).filter(|&pg| layout.pages.get(pg).is_some_and(|p| p.section == sec_idx)))
-                .or_else(|| layout.pages.iter().position(|p| p.section == sec_idx))
-        } else {
-            let focus = s.sel.focus.clone();
-            layout.page_of(&focus)
-        }
-    };
-    let block = s.doc.sections().get(sec_idx).map(|(end, _)| *end).unwrap_or(0);
-    let (slot, shown) = page
-        .and_then(|pg| s.cached_layout()?.pages.get(pg).map(|x| (x.hf_slot, if footer { x.footer_story } else { x.header_story })))
-        .unwrap_or_else(|| {
-            let sections = s.doc.sections();
-            let inherited = sections.iter().take(sec_idx + 1).rev().find_map(|(_, sp)| if footer { sp.footers.default } else { sp.headers.default });
-            (HfSlot::Default, inherited)
-        });
+    let crate::cmd::page::HfLinkTarget { block, page, slot, shown, own, own_fallback, .. } = target;
 
     fn own_slot(sect: &mut wordcraft_doc::section::SectionProps, footer: bool, slot: HfSlot) -> &mut Option<u32> {
         let set = if footer { &mut sect.footers } else { &mut sect.headers };
@@ -292,13 +344,6 @@ pub(super) fn link_to_previous(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
 
-    let own = *own_slot(s.doc.section_mut(block), footer, slot);
-    let own_fallback = own.is_none()
-        && shown.is_some_and(|id| {
-            let sect = s.doc.section_mut(block);
-            let set = if footer { &sect.footers } else { &sect.headers };
-            [set.default, set.first, set.even].contains(&Some(id))
-        });
     let link = p::bool(v, "value").unwrap_or(own.is_some());
     if link && own_fallback {
         return Err(CmdError::Disabled("the page shows this section's own default header/footer".into()));
@@ -322,14 +367,21 @@ pub(super) fn link_to_previous(s: &mut Session, v: &Value) -> CmdResult {
             [sp.headers.default, sp.headers.first, sp.headers.even, sp.footers.default, sp.footers.first, sp.footers.even].contains(&Some(old_id))
         });
         if !still_used {
+            let before = s.doc.parts.values().any(|p| p.kind == PartKind::TextBox && p.body.next.is_some()).then(|| s.doc.shown_text_boxes());
             s.doc.parts.remove(&old_id);
+            if let Some(before) = before {
+                crate::cmd::repair_deleted_text_boxes(s, &before);
+            }
             s.doc.prune_text_boxes();
         }
     } else if !link && own.is_none() {
         let kind = if footer { PartKind::Footer } else { PartKind::Header };
         let style = if footer { "Footer" } else { "Header" };
         let (blocks, tb_remap) = match shown.and_then(|id| s.doc.parts.get(&id).map(|part| part.blocks.clone())) {
-            Some(source_blocks) => s.doc.clone_story_blocks(source_blocks)?,
+            Some(source_blocks) => {
+                let slices = s.cached_layout().map(|layout| external_chain_slices(&s.doc, layout, &source_blocks)).unwrap_or_default();
+                s.doc.clone_story_blocks_with(source_blocks, &slices)?
+            }
             None => (vec![super::para_block(Paragraph::new().styled(style))], Default::default()),
         };
         let id = s.doc.try_add_part(kind, blocks)?;
@@ -371,10 +423,11 @@ pub(super) fn hf_nav(s: &mut Session, dir: i32) -> CmdResult {
         }
         targets.push((pg.section, pg.hf_slot, page_idx, story_id));
     }
+    let hinted_pg = layout.pages.get(s.page_hint);
     let cur_pg = cur_page.and_then(|p| layout.pages.get(p));
-    let idx = targets
-        .iter()
-        .position(|&(sec, _, pg, id)| sec == active_sec && pg == s.page_hint && id == cur_id)
+    let idx = hinted_pg
+        .filter(|pg| pg.section == active_sec && (if header { pg.header_story } else { pg.footer_story }) == Some(cur_id))
+        .and_then(|pg| targets.iter().position(|&(sec, slot, _, _)| sec == pg.section && slot == pg.hf_slot))
         .or_else(|| targets.iter().position(|&(sec, _, _, id)| sec == active_sec && id == cur_id))
         .or_else(|| cur_pg.and_then(|pg| targets.iter().position(|&(sec, slot, _, _)| sec == pg.section && slot == pg.hf_slot)))
         .or_else(|| targets.iter().position(|&(_, _, _, id)| id == cur_id));

@@ -738,7 +738,7 @@ pub(crate) fn layout_pass(
         boxes::join_shading(&mut p.footer, &mut Vec::new());
     }
     evict_unused(ctx.cache);
-    let mut lay = DocLayout { index: index_lines(&pages), pages, ms: 0.0, text_boxes: 0 };
+    let mut lay = DocLayout { index: index_lines(&pages), pages, ms: 0.0, text_boxes: 0, chain_slices: std::mem::take(&mut ctx.chains.slices) };
     if opts.comment_balloons && !mode.web {
         balloons::add(&mut ctx, &mut lay);
     }

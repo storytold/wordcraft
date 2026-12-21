@@ -128,9 +128,8 @@ pub(super) fn edit_hf(s: &mut Session, v: &Value, header: bool) -> CmdResult {
             let focus = s.sel.focus.clone();
             page = s.layout().page_of(&focus);
         } else if crate::cmd::page::hf_part(s).is_some() {
-            // From inside a header or footer, stay on the same page and use its active slot.
-            crate::cmd::page::layout_for_hf(s);
-            page = crate::cmd::page::hf_page(s);
+            // From inside a header or footer, stay in the active section and use its page slot.
+            page = crate::cmd::page::hf_active_page(s);
         }
     }
     let shown = match page {

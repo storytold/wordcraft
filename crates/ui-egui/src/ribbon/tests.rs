@@ -3161,3 +3161,34 @@ fn header_footer_even_own_default_unlinked_and_next_refreshes_ribbon() {
         "linked section 3 shows Link to Previous pressed after hf.next"
     );
 }
+
+#[test]
+fn link_to_previous_toggle_and_click_target_active_section_from_hidden_first_header() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("s0")), crate::Services::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("layout.break", json!({"kind": "nextPage"})).unwrap();
+    app.run("text.insert", json!({"text": "s1"})).unwrap();
+
+    app.run("caret.docStart", json!({})).unwrap();
+    app.run("layout.differentFirstPage", json!({"value": true})).unwrap();
+    app.run("insert.editHeader", json!({"page": 0})).unwrap();
+    app.run("text.insert", json!({"text": "S0 First"})).unwrap();
+    app.run("insert.closeHeader", json!({})).unwrap();
+
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("layout.differentFirstPage", json!({"value": true})).unwrap();
+    app.run("insert.editHeader", json!({"page": 1})).unwrap();
+    app.run("layout.differentFirstPage", json!({"value": false})).unwrap();
+
+    let mut h = app_harness(app, vec2(1440.0, 900.0));
+    assert_eq!(h.state().ui.tab, "Header & Footer");
+    assert_eq!(
+        h.get_by_label(crate::tl!("Link to Previous")).accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "active Default slot of section 1 is linked"
+    );
+    h.get_by_label(crate::tl!("Link to Previous")).click();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.state().session.doc.sections()[1].1.headers.default.is_some(), "click unlinks section 1's active Default slot");
+    assert_eq!(h.state().session.doc.sections()[1].1.headers.first, None);
+}

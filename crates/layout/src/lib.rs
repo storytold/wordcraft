@@ -335,6 +335,16 @@ pub struct Page {
     pub sect_frames: Vec<(usize, Arc<SectionProps>)>,
 }
 
+/// The slice of a linked text box chain's head story displayed by one box in the chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainSlice {
+    pub head: u32,
+    /// Where this box's displayed slice starts (`None`: start of `head`).
+    pub start: Option<(Path, usize)>,
+    /// Where the following box starts (`None`: end of `head`).
+    pub end: Option<(Path, usize)>,
+}
+
 /// The whole layout.
 #[derive(Clone, Debug, Default)]
 pub struct DocLayout {
@@ -345,6 +355,9 @@ pub struct DocLayout {
     pub ms: f64,
     /// Text box stories laid out (each time a box's text was).
     pub text_boxes: usize,
+    /// Displayed slice in the chain head's story per laid-out linked text box (`None` when the
+    /// box displayed no text).
+    pub chain_slices: HashMap<u32, Option<ChainSlice>>,
 }
 
 /// Lay out the whole document.

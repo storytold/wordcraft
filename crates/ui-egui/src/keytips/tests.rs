@@ -1023,4 +1023,8 @@ fn alt_j_h_opens_the_header_footer_tab() {
         after_second.iter().any(|t| t == "H") && after_second.iter().any(|t| t == "C"),
         "command keytips paint on Header & Footer: {after_second:?}"
     );
+    assert!(
+        controls("Header & Footer").iter().any(|ctrl| ctrl.command == CommandRef::new("layout.linkToPrevious") && !ctrl.tip.is_empty()),
+        "Link to Previous keytip uses matching parameterless CommandRef::new"
+    );
 }

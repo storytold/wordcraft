@@ -366,12 +366,79 @@ pub fn section_index_of_focus(s: &Session) -> usize {
     }
 }
 
+/// Active section page while editing a header or footer: prefers `s.page_hint` when it belongs
+/// to `hf_section_of_focus(s)`, else `hf_page(s)` in that section, else the section's first page.
+pub(crate) fn hf_active_page(s: &mut Session) -> Option<usize> {
+    hf_part(s)?;
+    let sec_idx = hf_section_of_focus(s);
+    let _ = s.layout();
+    let in_sec = |pg: usize| s.cached_layout().is_some_and(|l| l.pages.get(pg).is_some_and(|p| p.section == sec_idx));
+    if in_sec(s.page_hint) {
+        return Some(s.page_hint);
+    }
+    hf_page(s).filter(|&pg| in_sec(pg)).or_else(|| s.cached_layout()?.pages.iter().position(|p| p.section == sec_idx))
+}
+
+/// Target section, slot, and ownership resolved identically for `layout.linkToPrevious` and the
+/// ribbon toggle state.
+pub struct HfLinkTarget {
+    pub sec_idx: usize,
+    pub block: usize,
+    pub page: Option<usize>,
+    pub slot: wordcraft_layout::HfSlot,
+    pub shown: Option<u32>,
+    pub own: Option<u32>,
+    pub own_fallback: bool,
+}
+
+impl HfLinkTarget {
+    /// Whether the active slot inherits an earlier section's header or footer.
+    pub fn linked(&self) -> bool {
+        self.sec_idx > 0 && self.own.is_none() && !self.own_fallback
+    }
+}
+
+pub fn hf_link_target(s: &mut Session, footer: bool) -> HfLinkTarget {
+    use wordcraft_layout::HfSlot;
+
+    layout_for_hf(s);
+    let sec_idx = hf_section_of_focus(s);
+    let page = if hf_part(s).is_some() {
+        hf_active_page(s)
+    } else {
+        let focus = s.sel.focus.clone();
+        s.layout().page_of(&focus).filter(|&pg| s.cached_layout().is_some_and(|l| l.pages.get(pg).is_some_and(|p| p.section == sec_idx)))
+    };
+    let block = s.doc.sections().get(sec_idx).map(|(end, _)| *end).unwrap_or(0);
+    let (slot, shown) = page
+        .and_then(|pg| s.cached_layout()?.pages.get(pg).map(|x| (x.hf_slot, if footer { x.footer_story } else { x.header_story })))
+        .unwrap_or_else(|| {
+            let sections = s.doc.sections();
+            let inherited = sections.iter().take(sec_idx + 1).rev().find_map(|(_, sp)| if footer { sp.footers.default } else { sp.headers.default });
+            (HfSlot::Default, inherited)
+        });
+    let set = s.doc.sections().get(sec_idx).map(|(_, sp)| if footer { sp.footers } else { sp.headers }).unwrap_or_default();
+    let own = match slot {
+        HfSlot::First => set.first,
+        HfSlot::Even => set.even,
+        HfSlot::Default => set.default,
+    };
+    let own_fallback = own.is_none() && shown.is_some_and(|id| [set.default, set.first, set.even].contains(&Some(id)));
+    HfLinkTarget { sec_idx, block, page, slot, shown, own, own_fallback }
+}
+
 /// The caret's section, for the header and footer commands. In a header or footer it is the
 /// section of the caret's page when that page shows it: a section linked to the previous one
 /// shows that section's header, so the header alone names the earlier section (#3639).
 pub fn hf_section_of_focus(s: &mut Session) -> usize {
     let Some((id, _)) = hf_part(s) else { return section_index_of_focus(s) };
     let layout = s.layout();
+    let sections = s.doc.sections();
+    if let Some(sec) = s.hf_section.map(|sec| sec.min(sections.len().saturating_sub(1)))
+        && section_uses_hf_part(&sections, sec, id)
+    {
+        return sec;
+    }
     match layout.pages.get(s.page_hint) {
         Some(pg) if pg.header_story == Some(id) || pg.footer_story == Some(id) => pg.section,
         _ => section_of_part(s, id),

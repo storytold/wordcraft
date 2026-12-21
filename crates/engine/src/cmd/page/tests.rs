@@ -1160,14 +1160,18 @@ fn hf_previous_resolves_active_section_and_unlink_keeps_external_chain_head_text
     s.run("hf.previous", &json!({})).unwrap();
     assert_eq!(hf_part(&s), Some((z, true)), "hf.previous resolves active section 1 before hf_page");
 
-    // 2) Unlinking a header containing a follower text box linked from an external body text box
-    // materializes the head's displayed text into the copied box.
+    // 2) Unlinking a header containing a follower text box in a multi-box external chain
+    // copies only that follower's displayed slice (not the external head or middle member text).
     s.run("insert.closeHeader", &json!({})).unwrap();
-    s.run("caret.docStart", &json!({})).unwrap();
-    let body_box = s.run("insert.textBox", &json!({"text": "Overflow text"})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+    let body_box = s.run("insert.textBox", &json!({"width": 144.0, "height": 18.0})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("text.insert", &json!({"text": "Alpha\nBravo\nCharlie"})).unwrap();
+    s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+    let mid_box = s.run("insert.textBox", &json!({"width": 144.0, "height": 18.0})).unwrap()["story"].as_u64().unwrap() as u32;
     s.run("insert.editHeader", &json!({"page": 0})).unwrap();
-    let hdr_box = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
-    s.doc.parts.get_mut(&body_box).unwrap().body.next = Some(hdr_box);
+    let hdr_box = s.run("insert.textBox", &json!({"width": 144.0, "height": 72.0})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.doc.parts.get_mut(&body_box).unwrap().body.next = Some(mid_box);
+    s.doc.parts.get_mut(&mid_box).unwrap().body.next = Some(hdr_box);
     s.touch();
     s.run("insert.closeHeader", &json!({})).unwrap();
 
@@ -1183,7 +1187,43 @@ fn hf_previous_resolves_active_section_and_unlink_keeps_external_chain_head_text
         })
         .expect("copied header has a text box");
     assert_ne!(copied_box, hdr_box);
-    assert_eq!(s.doc.plain_text(StoryRef::Part(copied_box)), "Overflow text");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(copied_box)), "Charlie");
+}
+
+#[test]
+fn unlink_middle_header_text_box_keeps_only_its_displayed_slice() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("s0"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "s1"})).unwrap();
+
+    s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+    let head_box = s.run("insert.textBox", &json!({"width": 144.0, "height": 18.0})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("text.insert", &json!({"text": "HeadOnly\nMiddleHdr\nTailBody"})).unwrap();
+    s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+    let tail_box = s.run("insert.textBox", &json!({"width": 144.0, "height": 72.0})).unwrap()["story"].as_u64().unwrap() as u32;
+
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    let mid_hdr_box = s.run("insert.textBox", &json!({"width": 144.0, "height": 18.0})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.doc.parts.get_mut(&head_box).unwrap().body.next = Some(mid_hdr_box);
+    s.doc.parts.get_mut(&mid_hdr_box).unwrap().body.next = Some(tail_box);
+    s.touch();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    s.run("insert.editHeader", &json!({"page": 1})).unwrap();
+    s.run("layout.linkToPrevious", &json!({"value": false})).unwrap();
+    let own_s1 = s.doc.sections()[1].1.headers.default.unwrap();
+    let copied_mid = s.doc.parts[&own_s1]
+        .blocks
+        .iter()
+        .find_map(|b| match &**b {
+            wordcraft_doc::Block::Para(p) => p.objects.iter().find_map(|o| o.text_boxes().into_iter().next()),
+            _ => None,
+        })
+        .expect("copied header has middle text box");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(copied_mid)).trim_end(), "MiddleHdr");
+    assert_eq!(s.doc.parts[&copied_mid].body.next, None, "must not clone external body tail");
+    assert_eq!(s.doc.parts[&mid_hdr_box].body.next, Some(tail_box), "original chain remains intact");
 }
 
 #[test]
@@ -1211,4 +1251,103 @@ fn link_to_previous_uses_active_section_when_inherited_variant_is_hidden() {
     let s1 = &s.doc.sections()[1].1;
     assert!(s1.headers.default.is_some(), "should unlink active Default slot of section 1");
     assert_eq!(s1.headers.first, None, "must not unlink hidden First slot of section 1");
+}
+
+#[test]
+fn edit_footer_from_hidden_inherited_first_header_opens_active_section_footer() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("s0"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "s1"})).unwrap();
+
+    // Section 0 has First header & First footer (F0).
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    s.run("text.insert", &json!({"text": "H0"})).unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    s.run("insert.editFooter", &json!({"page": 0})).unwrap();
+    s.run("text.insert", &json!({"text": "F0"})).unwrap();
+    let f0 = s.doc.sections()[0].1.footers.first.unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    // Section 1 has own Default footer F1, enables Different First Page, enters inherited H0,
+    // then turns Different First Page back off (leaving caret in hidden H0 on page 1, hf_section=1).
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.footer", &json!({"text": "F1"})).unwrap();
+    let f1 = s.doc.sections()[1].1.footers.default.unwrap();
+    assert_ne!(f1, f0);
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+    s.run("insert.editHeader", &json!({"page": 1})).unwrap();
+    s.run("layout.differentFirstPage", &json!({"value": false})).unwrap();
+
+    s.run("insert.editFooter", &json!({})).unwrap();
+    assert_eq!(hf_part(&s), Some((f1, false)), "Edit Footer must stay in section 1 and open F1, not F0");
+    assert_eq!(section_index_of_focus(&s), 1);
+}
+
+#[test]
+fn hf_previous_from_even_fallback_page_moves_to_default() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("p1"));
+    for p in ["p2", "p3", "p4"] {
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("insert.pageBreak", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": p})).unwrap();
+    }
+    s.run("layout.differentOddEven", &json!({"value": true})).unwrap();
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    s.run("text.insert", &json!({"text": "X"})).unwrap();
+    let x = s.doc.sections()[0].1.headers.default.unwrap();
+
+    // Edit page 4 (index 3, even fallback showing Default story X).
+    s.run("insert.editHeader", &json!({"page": 3})).unwrap();
+    assert_eq!(s.page_hint, 3);
+    assert_eq!(hf_part(&s), Some((x, true)));
+
+    s.run("hf.previous", &json!({})).unwrap();
+    assert_eq!(s.page_hint, 0, "hf.previous from even fallback page 3 must step back to Default page 0");
+}
+
+#[test]
+fn relink_header_feeding_body_text_box_preserves_overflow() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("s0"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "s1"})).unwrap();
+    let body_box = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.header", &json!({"text": ""})).unwrap();
+    let hdr_box = s.run("insert.textBox", &json!({"text": "Preserved from header"})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.doc.parts.get_mut(&hdr_box).unwrap().body.next = Some(body_box);
+    s.touch();
+
+    s.run("layout.linkToPrevious", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Part(body_box)), "Preserved from header");
+    assert!(s.doc.parts.contains_key(&body_box));
+}
+
+#[test]
+fn link_to_previous_from_continuous_break_body_uses_own_section_slot() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("s0"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "continuous"})).unwrap();
+    s.run("text.insert", &json!({"text": "s1"})).unwrap();
+
+    // Section 0 has First header; section 1 has Different First Page OFF and shares page 0.
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    s.run("text.insert", &json!({"text": "S0 First"})).unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    s.run("caret.docEnd", &json!({})).unwrap();
+    assert_eq!(section_index_of_focus(&s), 1);
+    s.run("layout.linkToPrevious", &json!({"value": false})).unwrap();
+    let s1 = &s.doc.sections()[1].1;
+    assert!(s1.headers.default.is_some(), "body caret in continuous section 1 should unlink Default slot");
+    assert_eq!(s1.headers.first, None, "must not populate unused First slot of continuous section 1");
 }

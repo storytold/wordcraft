@@ -28,6 +28,9 @@ pub(crate) struct Chains {
     chains: Vec<Vec<u32>>,
     /// Each chain's text split over its boxes: per box, items in its unturned frame.
     flows: HashMap<usize, Vec<Vec<Placed>>>,
+    /// Start/end cut inside the chain head's story for each laid-out chain member (`None` when
+    /// earlier boxes already displayed the entire story).
+    pub(crate) slices: HashMap<u32, Option<crate::ChainSlice>>,
     /// Linked boxes sized as a share of the page or a margin that the pass before drew on an even
     /// page ([`chain_pages`]): their text is split at the size they have there.
     pages: Arc<ChainPages>,
@@ -491,6 +494,7 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
     let mut start: Option<Option<Cut>> = Some(None);
     for id in chain {
         let Some(cut) = start.take() else {
+            ctx.chains.slices.insert(*id, None);
             out.push(Vec::new());
             continue;
         };
@@ -521,12 +525,21 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
             Some(cut) => match cut_y(&items, cut) {
                 Some(top) => from_y(items, top),
                 None => {
+                    ctx.chains.slices.insert(*id, None);
                     out.push(Vec::new());
                     continue;
                 }
             },
         };
         let (kept, next) = fit_flow(items, across);
+        ctx.chains.slices.insert(
+            *id,
+            Some(crate::ChainSlice {
+                head,
+                start: cut.as_ref().map(|c| (c.path.clone(), c.byte)),
+                end: next.as_ref().map(|c| (c.path.clone(), c.byte)),
+            }),
+        );
         start = next.map(Some);
         out.push(kept);
     }
