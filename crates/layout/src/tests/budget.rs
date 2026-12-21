@@ -573,8 +573,9 @@ fn a_header_row_holding_a_canvas_repeats_within_the_budget() {
     let mut p = Paragraph::with_text("", Default::default());
     p.insert_object(0, canvas, &Default::default()).unwrap();
     t.rows[0].cells[0].blocks = vec![para_block(p)];
+    // Each fills a page under the header.
     for row in t.rows.iter_mut().skip(1) {
-        row.props.height = Some(600.0);
+        row.props.height = Some(580.0);
         row.props.height_rule = HeightRule::Exact;
     }
     fn count(it: &Placed) -> usize {

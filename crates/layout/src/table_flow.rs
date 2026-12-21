@@ -75,12 +75,12 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
 /// header rows and the room its first row can start in (whole, or the part that splits off). A paragraph kept
 /// with the table goes over with it when that much is not left, as in Word.
 /// Before Word 2013 layout (compatibility mode 15) the header rows may stay alone at the foot of a
-/// page, so the paragraph keeps with them only.
+/// page, each by itself, so the paragraph keeps with the first of them only.
 pub(crate) fn table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32) -> f32 {
     let headers = t.rows.iter().take_while(|r| r.props.header).count();
     let legacy_headers_only = headers > 0 && ctx.doc.settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT;
     let prefix = if legacy_headers_only {
-        headers
+        1
     } else if let Some(row) = t.rows.get(headers) {
         let extra = if can_split_body_row(row) { table::merge_rows_after(t, headers) } else { 0 };
         headers + 1 + extra
@@ -116,12 +116,15 @@ fn start_need_from_layout(
         return 0.0;
     }
     // The kept paragraph precedes the table, so the table isn't at the top of the page (#8395).
-    let head = table_space(t.props.space_before) + tl.rows.iter().take(headers).map(|r| r.height).sum::<f32>();
+    let space = table_space(t.props.space_before);
+    // A row placed whole has room for the border below it, as `place_table` places it.
     if legacy_headers_only {
-        // With the border below the last of them, as `place_table` places them.
-        return head + tl.rows.get(headers - 1).map_or(0.0, |r| r.edge);
+        return space + tl.rows.first().map_or(0.0, |r| r.height + r.edge);
     }
-    let (Some(row), Some(laid)) = (t.rows.get(headers), tl.rows.get(headers)) else { return head };
+    let head = space + tl.rows.iter().take(headers).map(|r| r.height).sum::<f32>();
+    let (Some(row), Some(laid)) = (t.rows.get(headers), tl.rows.get(headers)) else {
+        return head + headers.checked_sub(1).and_then(|last| tl.rows.get(last)).map_or(0.0, |r| r.edge);
+    };
     // ponytail: bisection assumes starting a row gets no harder with more room.
     // Narrowed to well inside the placement checks' 0.01 pt slack, so the need never runs past
     // what placing the row takes (#8449); the cap stops it where f32 can't halve the range further.
@@ -273,10 +276,30 @@ fn can_split_body_row(row: &wordcraft_doc::Row) -> bool {
     !row.props.cant_split && !is_exact_height(row)
 }
 
+/// Whether `row` is one of the rows a page never breaks because they are marked as header rows,
+/// below the header rows its table starts with: only before Word 2013 layout (compatibility mode
+/// 15). Word measured: in mode 15 such a row is like any other.
+fn is_legacy_header(doc: &wordcraft_doc::Document, row: &wordcraft_doc::Row) -> bool {
+    row.props.header && doc.settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT
+}
+
+/// Whether a row below its table's header rows can start in `room`: whole, or its first part.
 fn row_can_start(
     doc: &wordcraft_doc::Document,
     row: &wordcraft_doc::Row,
     laid: &table::RowLayout,
+    room: f32,
+    page_height: f32,
+    fit_merge_content: bool,
+) -> bool {
+    let splits = can_split_body_row(row) && !is_legacy_header(doc, row);
+    row_or_part_fits(doc, (row, laid, splits), room, page_height, fit_merge_content)
+}
+
+/// [`row_can_start`], given whether the row may split.
+fn row_or_part_fits(
+    doc: &wordcraft_doc::Document,
+    (row, laid, splits): (&wordcraft_doc::Row, &table::RowLayout, bool),
     room: f32,
     page_height: f32,
     fit_merge_content: bool,
@@ -288,13 +311,63 @@ fn row_can_start(
     if laid.height + laid.edge <= room + 0.01 {
         return true;
     }
-    if row.props.header || !can_split_body_row(row) {
+    if !splits {
         return false;
     }
     if row.props.height_rule == HeightRule::AtLeast && row.props.height.is_some_and(|h| h > room + 0.01 && h <= page_height + 0.01) {
         return false;
     }
     split_keeping_nested(doc, laid, room).is_some()
+}
+
+/// Whether `laid`, a body row or what is left of one, goes on in the `room` under the header rows
+/// repeated on a page. Where it can't, Word 2013 layout leaves the header rows off that page
+/// (measured in mode 15): a row that never splits has to fit whole, also when only its end is
+/// left, an at-least row needs its height, and widow control doesn't leave one line there.
+fn goes_on_under_headers(doc: &wordcraft_doc::Document, row: &wordcraft_doc::Row, laid: &table::RowLayout, room: f32) -> bool {
+    if laid.height + laid.edge <= room + 0.01 {
+        return true;
+    }
+    if !can_split_body_row(row) || short_of_least(row, room) {
+        return false;
+    }
+    let lone_line = |it: &Placed| {
+        matches!(it, Placed::Lines { para, l0, l1, .. }
+            if para.rp.widow_control && *l0 > 0 && l1.saturating_sub(*l0) == 1 && *l1 < para.lines.len())
+    };
+    split_keeping_nested(doc, laid, room).is_some_and(|(part, _)| !part.items.iter().any(lone_line))
+}
+
+/// Whether `laid` would lose text placed under repeated header rows with `room` left below them
+/// and `paper` down to the edge of the page. Before Word 2013 layout Word repeats the header rows
+/// whatever is left under them, and what doesn't fit runs off the page. The header rows are left
+/// off there instead, so that all the text can be read.
+fn hides_text_under_headers(doc: &wordcraft_doc::Document, row: &wordcraft_doc::Row, laid: &table::RowLayout, room: f32, paper: f32) -> bool {
+    if laid.height + laid.edge <= room + 0.01 || (!is_exact_height(row) && split_on_fresh_page(doc, laid, room).is_some()) {
+        return false;
+    }
+    // An exact height hides what is below it on any page.
+    let lowest = content_bottom(laid);
+    (if is_exact_height(row) { lowest.min(laid.height) } else { lowest }) > paper + 0.01
+}
+
+/// Where the lowest text or picture of a row ends.
+fn content_bottom(laid: &table::RowLayout) -> f32 {
+    let ends = |it: &Placed| match it {
+        Placed::Lines { .. } | Placed::Image { .. } | Placed::Shape { .. } | Placed::Graphic { .. } => Some(it.vertical_span().1),
+        _ => None,
+    };
+    laid.items.iter().filter_map(ends).fold(0.0, f32::max)
+}
+
+fn short_of_least(row: &wordcraft_doc::Row, room: f32) -> bool {
+    row.props.height_rule == HeightRule::AtLeast && row.props.height.is_some_and(|h| h > room + 0.01)
+}
+
+/// Split a row on a page with nothing above it, or only repeated header rows. A nested row that
+/// stays whole and is taller than the room splits there rather than overflowing.
+fn split_on_fresh_page(doc: &wordcraft_doc::Document, row: &table::RowLayout, room: f32) -> Option<(table::RowLayout, table::RowLayout)> {
+    table::split_row(row, nested_keep_cut(doc, row, room)).or_else(|| table::split_row(row, room))
 }
 
 pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc::Table, block: usize, body_top: f32) {
@@ -367,6 +440,19 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             (y + row.height, top.min(y + a), bottom.max(y + b))
         });
     let doc = ctx.doc;
+    let headers_fit_page = repeated_height <= pb.uncapped_bottom() - pb.top + 0.01;
+    let modern = doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT;
+    // On a page the rows went on to without the header rows, because they couldn't go on under
+    // them there (Word 2013 layout, measured in mode 15). A "can't split" row that doesn't fit the
+    // rest of that page splits there, and what follows the page starts a new one.
+    let without_headers = std::cell::Cell::new(false);
+    let splits = |ri: usize| {
+        ri >= header_rows.len()
+            && t.rows.get(ri).is_some_and(|r| !is_legacy_header(doc, r) && (can_split_body_row(r) || (without_headers.get() && !is_exact_height(r))))
+    };
+    let can_start = |ri: usize, laid: &table::RowLayout, room: f32, page_height: f32, fit_merge_content: bool| {
+        t.rows.get(ri).is_some_and(|r| row_or_part_fits(doc, (r, laid, splits(ri)), room, page_height, fit_merge_content))
+    };
     let kept_next_cannot_start = |ri: usize, room: f32, page_height: f32, fit_merge_content: bool| {
         if ri.checked_sub(1).and_then(|prev| kept.get(prev)).is_some_and(|&(end, _)| end >= ri) {
             return false;
@@ -375,8 +461,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             if end == ri {
                 return false;
             }
-            let (Some(next), Some(laid)) = (t.rows.get(end), tl.rows.get(end)) else { return false };
-            height <= page_height + 0.01 && !row_can_start(doc, next, laid, room - height, page_height, fit_merge_content)
+            let Some(laid) = tl.rows.get(end) else { return false };
+            height <= page_height + 0.01 && !can_start(end, laid, room - height, page_height, fit_merge_content)
         })
     };
     let first_painted_row = |row: &table::RowLayout, headers: f32| {
@@ -396,35 +482,41 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let start = fit_inline_fragment(ctx, pb, (&tl, block), (remaining + headers).max(first), (first, leading), (top, Some(x)), false)?;
             let room = pb.bottom.min(start.bottom) - start.top - headers;
             // A band that reaches the page bottom still has to hold the painted content.
-            (header_bottom <= headers + room + 0.01 && row_can_start(ctx.doc, t.rows.get(ri)?, row, room, pb.bottom - pb.top - headers, true))
-                .then_some(start)
+            (header_bottom <= headers + room + 0.01 && can_start(ri, row, room, pb.bottom - pb.top - headers, true)).then_some(start)
         };
-    let advance_fragment = |ctx: &mut Ctx, pb: &mut PageBuilder, (ri, row): (usize, &table::RowLayout), remaining: f32, headers: f32| {
-        // A drawing can leave too little room even after a column advance. Allow the remaining
-        // columns and a new page before leaving the oversized-row behavior to the row placer.
-        let mut advances_left = pb.cols.len().max(1);
-        loop {
-            pb.advance(block, body_top);
-            let top = pb.y;
-            let ((first, leading), header_bottom) = first_painted_row(row, headers);
-            let (x, bottom) =
-                if inline { inline_fragment(ctx, pb, (&tl, block), (remaining + headers).max(first), (first, leading), false) } else { None }
-                    .unwrap_or_else(|| (pb.col_x() + tl.x, f32::INFINITY));
-            let room = pb.bottom.min(bottom) - pb.y - headers;
-            // At an unobstructed region's top, retain the ordinary oversized-row fallback.
-            // If a drawing shortened or moved the band, check the content and repeated headers.
-            let unobstructed_top = bottom >= pb.bottom && pb.y <= top;
-            let fits_band = || {
-                header_bottom <= headers + room + 0.01
-                    && t.rows.get(ri).is_some_and(|r| row_can_start(ctx.doc, r, row, room, pb.bottom - top - headers, true))
-                    && !kept_next_cannot_start(ri, room, pb.bottom - top - headers, true)
-            };
-            if advances_left == 0 || unobstructed_top || fits_band() {
-                return (x, bottom);
+    // `new_page`: the next column can't take the rows, so they skip the other columns.
+    let advance_fragment =
+        |ctx: &mut Ctx, pb: &mut PageBuilder, (ri, row): (usize, &table::RowLayout), remaining: f32, headers: f32, new_page: bool| {
+            // A drawing can leave too little room even after a column advance. Allow the remaining
+            // columns and a new page before leaving the oversized-row behavior to the row placer.
+            let mut advances_left = pb.cols.len().max(1);
+            let mut new_page = new_page && pb.balance.is_none() && !pb.web;
+            loop {
+                if std::mem::take(&mut new_page) {
+                    pb.new_page(block, body_top);
+                } else {
+                    pb.advance(block, body_top);
+                }
+                let top = pb.y;
+                let ((first, leading), header_bottom) = first_painted_row(row, headers);
+                let (x, bottom) =
+                    if inline { inline_fragment(ctx, pb, (&tl, block), (remaining + headers).max(first), (first, leading), false) } else { None }
+                        .unwrap_or_else(|| (pb.col_x() + tl.x, f32::INFINITY));
+                let room = pb.bottom.min(bottom) - pb.y - headers;
+                // At an unobstructed region's top, retain the ordinary oversized-row fallback.
+                // If a drawing shortened or moved the band, check the content and repeated headers.
+                let unobstructed_top = bottom >= pb.bottom && pb.y <= top;
+                let fits_band = || {
+                    header_bottom <= headers + room + 0.01
+                        && can_start(ri, row, room, pb.bottom - top - headers, true)
+                        && !kept_next_cannot_start(ri, room, pb.bottom - top - headers, true)
+                };
+                if advances_left == 0 || unobstructed_top || fits_band() {
+                    return (x, bottom);
+                }
+                advances_left -= 1;
             }
-            advances_left -= 1;
-        }
-    };
+        };
     // The preceding fragment of a merge closes at its last row. Reset this when a gap
     // in the same column starts the next fragment, just as on a page or column break.
     let last_region = std::cell::Cell::new(None);
@@ -507,20 +599,21 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // Measured in Word: an at-least row's minimum height is reserved, not split. Where less room
     // than that is left on a page that already holds something, the row starts the next page
     // whole; a row taller than a page then splits from the top of that page.
-    let short_of_min = |ri: usize, room: f32| {
-        t.rows.get(ri).is_some_and(|r| r.props.height_rule == HeightRule::AtLeast && r.props.height.is_some_and(|h| h > room + 0.01))
-    };
+    let short_of_min = |ri: usize, room: f32| t.rows.get(ri).is_some_and(|r| short_of_least(r, room));
     let align_merge = |ctx: &mut Ctx, ri, room: f32| tl.align_row_in(ctx, t, &[block as u32], ri, room.max(0.0));
     // Like Word, repeated header rows don't stay alone at the bottom of a page: when the first row
     // after them can't start under them there, or starts there but moves on with the rows it is
     // kept with (#6870), the table starts on the next page. Before Word 2013 layout
     // (compatibility mode 15) they do (measured in modes 12 and 14).
     let first = header_rows.len();
-    if !header_rows.is_empty()
-        && ctx.doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT
-        && (!pb.at_top() || fragment_bottom < pb.bottom)
-        && let Some(row) = tl.rows.get(first)
-    {
+    // Whether the first body row can start under the header rows in a column `room` high, or the
+    // header rows alone fit there. If not, the table starts on a new page, not in the next column.
+    let starts_in = |room: f32| match (tl.rows.get(first), tl.rows.get(first.wrapping_sub(1))) {
+        (Some(row), _) => t.rows.get(first).is_some_and(|r| goes_on_under_headers(doc, r, row, room - repeated_height)),
+        (None, last) => repeated_height + last.map_or(0.0, |r| r.edge) <= room + 0.01,
+    };
+    let table_moves = !header_rows.is_empty() && modern && (!pb.at_top() || fragment_bottom < pb.bottom);
+    if table_moves && let Some(row) = tl.rows.get(first) {
         let room = pb.bottom.min(fragment_bottom) - pb.y - repeated_height;
         let splittable = t.rows.get(first).is_some_and(can_split_body_row);
         // The body row's merge can need more room than its row box. Use the same
@@ -544,8 +637,23 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 pb.y = start.top;
                 fragment_bottom = start.bottom;
             } else {
-                (x, fragment_bottom) = advance_fragment(ctx, pb, (first, row), height, repeated_height);
+                let new_page = !starts_in(pb.next_room(body_top));
+                (x, fragment_bottom) = advance_fragment(ctx, pb, (first, row), height, repeated_height, new_page);
             }
+        }
+    } else if table_moves
+        && let Some(last) = tl.rows.last()
+        && repeated_height + last.edge > pb.bottom.min(fragment_bottom) - pb.y + 0.01
+    {
+        // A table of nothing but header rows: they go on together.
+        let above = repeated_height - last.height;
+        let resumed = resume_here(ctx, pb, (fragment_bottom, x), (first - 1, last), last.height + last.edge, above);
+        if let Some(start) = resumed {
+            pb.y = start.top;
+            fragment_bottom = start.bottom;
+        } else {
+            let new_page = !starts_in(pb.next_room(body_top));
+            (x, fragment_bottom) = advance_fragment(ctx, pb, (first - 1, last), last.height + last.edge, above, new_page);
         }
     }
     // For the move-on rule, the table's own header rows at the top of a page leave it empty.
@@ -554,7 +662,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // the last of its rows placed there (#8529), or to the page's bottom where a row splits. The
     // rows placed are those that fit whole and stay with the rows they are kept with, up to a row
     // that can't start in the room left: that row moves on whole.
-    let merge_room = |doc: &wordcraft_doc::Document, ri: usize, room: f32, page_height: f32, (web, obstructed): (bool, bool)| {
+    let merge_room = |ri: usize, room: f32, page_height: f32, (web, obstructed): (bool, bool)| {
         let mut used = 0.0f32;
         for (rj, r) in tl.rows.iter().enumerate().skip(ri) {
             if used + r.height + r.edge <= room + 0.01 {
@@ -571,18 +679,14 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 used += r.height;
                 continue;
             }
-            let starts = t.rows.get(rj).is_some_and(|next| row_can_start(doc, next, r, room - used, page_height, obstructed));
+            let starts = can_start(rj, r, room - used, page_height, obstructed);
             return if !starts && used > 0.0 { used } else { room };
         }
         room
     };
     for (ri, row) in tl.rows.iter().enumerate() {
         // Word never splits a row of an exact height: it moves on whole.
-        let splittable = ri >= header_rows.len() && t.rows.get(ri).is_some_and(can_split_body_row);
-        // A Can't Split row (not an exact one) that is taller than a page splits where the page
-        // ends, as in Word (measured with synthetic documents): it moves to a new page first
-        // when it fits there, and only on a page it still doesn't fit does it break.
-        let splits_when_too_tall = ri >= header_rows.len() && t.rows.get(ri).is_some_and(|r| r.props.cant_split && !is_exact_height(r));
+        let exact = t.rows.get(ri).is_some_and(is_exact_height);
         let mut rest: Option<table::RowLayout> = None;
         // The row adjusted for where it lands, when a merge starting in it runs past the
         // end of that page (its text is drawn with this row, so it can't be aligned below it).
@@ -591,13 +695,13 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         // On a new page holding only the repeated header rows.
         let mut fresh = false;
         // Nothing but this table's header rows above it on a page it started at the top of.
-        let under_top_headers = ri == first && table_at_top;
+        let under_top_headers = ri == first && table_at_top && !header_rows.is_empty();
         // Each pass places the part of the row that fits, then breaks the page.
         for _ in 0..1000 {
             let bottom = pb.bottom.min(fragment_bottom);
             let obstructed = bottom < pb.bottom;
             if rest.is_none() && has_merge {
-                let room = merge_room(ctx.doc, ri, (bottom - pb.y).max(0.0), pb.bottom - body_top - repeated_height, (pb.web, obstructed));
+                let room = merge_room(ri, (bottom - pb.y).max(0.0), pb.bottom - body_top - repeated_height, (pb.web, obstructed));
                 aligned = align_merge(ctx, ri, room);
             }
             let cur = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
@@ -606,9 +710,11 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let defer_merge = obstructed && pb.y + merged_content_bottom(cur, false) > bottom + 0.01;
             // A fitting kept row follows the next row when that row cannot start below it.
             // Move only the prefix's start; an oversized follower cannot separate its kept rows.
+            // In Word 2013 layout it stays under the header rows the table starts a page with
+            // (measured in mode 15).
             let defer_kept = pb.y + cur.height <= bottom + 0.01
                 && !pb.web
-                && (obstructed || (!pb.at_top() && !fresh))
+                && (obstructed || (!pb.at_top() && !fresh && !(modern && under_top_headers)))
                 && rest.is_none()
                 && kept_next_cannot_start(ri, bottom - pb.y, pb.bottom - body_top - repeated_height, obstructed);
             // A row another row follows needs room for the border below it too (measured in Word).
@@ -619,16 +725,29 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             // is above it on this page (moving on would gain nothing).
             let room = bottom - pb.y;
             // Its first part on a page that already holds something leaves no cell empty
-            // (#4272): moving on can give the cell room there.
-            let first_part = rest.is_none() && (obstructed || (!pb.at_top() && !fresh && !under_top_headers));
+            // (#4272): moving on can give the cell room there. Under the header rows the table
+            // starts a page with, it can where the next page doesn't repeat them: where they are
+            // taller than a page, and in Word 2013 layout where the row can't start under them.
+            let first_part = rest.is_none() && (obstructed || (!pb.at_top() && !fresh && (modern || !under_top_headers || !headers_fit_page)));
             let moves_on = first_part && short_of_min(ri, room);
+            // A row that doesn't split, but isn't of an exact height either, moves to a new page
+            // first, and only where it doesn't fit that page does it break, at the page's end (as
+            // in Word 2013 layout, measured with synthetic documents). That is a "can't split" row
+            // or one of the header rows. Before Word 2013 layout Word lets such a row run off the
+            // page. In a table with header rows it does so here too while all its text stays on
+            // the paper. A row whose last lines couldn't be read breaks.
             // A row that fits the room but for the border below it is still placed whole.
-            let too_tall_to_keep = splits_when_too_tall && !first_part && cur.height > room + 0.01;
+            let splittable = splits(ri);
+            let runs_off = !modern && !header_rows.is_empty() && !splittable && rest.is_none() && {
+                let paper = pb.sect.page_h - body_top;
+                let above = if ri < header_rows.len() || !headers_fit_page { 0.0 } else { repeated_height };
+                content_bottom(cur) <= paper - above + 0.01
+            };
+            let too_tall_to_keep = !splittable && !exact && !first_part && !runs_off && cur.height > room + 0.01;
             let split = match ((splittable || too_tall_to_keep) && !(moves_on || defer_kept || defer_merge), first_part) {
                 (false, _) => None,
                 (true, true) => split_keeping_nested(ctx.doc, cur, room),
-                // On a fresh page, a nested row taller than the room splits rather than overflowing.
-                (true, false) => table::split_row(cur, nested_keep_cut(ctx.doc, cur, room)).or_else(|| table::split_row(cur, room)),
+                (true, false) => split_on_fresh_page(ctx.doc, cur, room),
             };
             match split {
                 Some((a, b)) => {
@@ -657,10 +776,45 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 continue;
             }
             close_merges(pb);
-            // Size and position the next fragment with its repeated headers, before drawing them.
-            let repeat = ri >= header_rows.len() && ctx.header_repeats.saturating_add(header_cost) <= header_cap;
+            // The header rows repeat on the next page, unless what goes on there can't do so under
+            // them (see `goes_on_under_headers`). Before Word 2013 layout they repeat when they fit
+            // a page, but not above a row that is marked as a header row too.
+            let wanted = !header_rows.is_empty()
+                && ri >= header_rows.len()
+                && ctx.header_repeats.saturating_add(header_cost) <= header_cap
+                && !(rest.is_none() && t.rows.get(ri).is_some_and(|r| is_legacy_header(doc, r)));
+            let repeats_in = |room: f32, paper: f32| {
+                let under = room - repeated_height;
+                wanted
+                    && t.rows.get(ri).is_some_and(|r| {
+                        if modern {
+                            goes_on_under_headers(doc, r, next, under)
+                        } else {
+                            under >= -0.01 && !hides_text_under_headers(doc, r, next, under, paper - repeated_height)
+                        }
+                    })
+            };
+            let next_room = pb.next_room(body_top);
+            let mut repeat = repeats_in(next_room, pb.sect.page_h - body_top);
             let headers = if repeat { repeated_height } else { 0.0 };
-            (x, fragment_bottom) = advance_fragment(ctx, pb, (ri, next), height, headers);
+            // In columns, Word 2013 layout goes to a new page rather than to the next column where
+            // header rows break, where they don't repeat, and after such a page. Before it, only
+            // where a row that never splits doesn't fit the next column.
+            let new_page = pb.col + 1 < pb.cols.len()
+                && !header_rows.is_empty()
+                && if modern {
+                    ri < header_rows.len() || without_headers.get() || (wanted && !repeat)
+                } else {
+                    !splits(ri) && rest.is_none() && row.height > next_room - headers + 0.01
+                };
+            // Size and position the next fragment with its repeated headers, before drawing them.
+            (x, fragment_bottom) = advance_fragment(ctx, pb, (ri, next), height, headers, new_page);
+            // The page can have less room than looked for (notes carried on to it).
+            let room = pb.uncapped_bottom() - pb.y;
+            if repeat && fragment_bottom >= pb.bottom && (room - next_room).abs() > 0.01 {
+                repeat = repeats_in(room, pb.sect.page_h - pb.y);
+            }
+            without_headers.set(modern && wanted && !repeat);
             if repeat {
                 ctx.header_repeats = ctx.header_repeats.saturating_add(header_cost);
                 for h in header_rows.iter().filter_map(|hr| tl.rows.get(*hr)) {
@@ -673,6 +827,13 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         place(pb, last, (x, fragment_bottom), true);
         table_notes(ctx, pb, &last.items);
         remaining -= f64::from(row.height);
+    }
+    // Word measured (mode 15): after a page that the header rows were left off, what follows the
+    // table starts a new page, however little of that one is used.
+    if without_headers.get() && !pb.web && pb.balance.is_none() {
+        pb.col = pb.cols.len().saturating_sub(1);
+        pb.y = pb.y.max(pb.bottom);
+        return;
     }
     // Its own space below (ODT).
     pb.y += table_space(t.props.space_after);

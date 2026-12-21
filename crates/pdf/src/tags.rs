@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use super::{ArtifactType, DocPath, Document, Draw, GraphicKind, Node, NonZeroU32, StoryRef, TableHeaderScope, Tag, TagGroup, TagKind, TagTree};
 
@@ -131,8 +131,18 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
 struct Parts {
     /// The first body row of each part of each table.
     starts: HashMap<(StoryRef, DocPath), VecDeque<usize>>,
-    /// Tables met so far: one met again is a later part, whose header rows are repeated.
-    seen: HashSet<(StoryRef, DocPath)>,
+    /// Tables met so far, each with the last row of its part met last.
+    seen: HashMap<(StoryRef, DocPath), usize>,
+}
+
+impl Parts {
+    /// Notes this part of a table. Whether the header rows in it are drawn again: the part before
+    /// it went past them. If not, they go on here from that part (a header row taller than a page
+    /// breaks like any row).
+    fn repeats_headers(&mut self, key: &(StoryRef, DocPath), rows: &[RowNode], header_rows: usize) -> bool {
+        let last = rows.last().map_or(0, |r| r.index);
+        self.seen.insert(key.clone(), last).is_some_and(|before| before >= header_rows)
+    }
 }
 
 /// `copy`: inside a repeated header row, drawn whole again on a later page, so not a part.
@@ -147,15 +157,16 @@ fn part_starts(doc: &Document, nodes: &[StructNode], copy: bool, parts: &mut Par
             StructNode::Table(t) => t,
         };
         let key = (t.story, t.path.clone());
-        let later = !parts.seen.insert(key.clone());
-        // A part starts at its first body row: header rows repeat at the top of each page.
         let header_rows = doc.table(t.story, &t.path).map_or(0, |dt| dt.rows.iter().take_while(|r| r.props.header).count());
+        let repeated = parts.repeats_headers(&key, &t.rows, header_rows);
+        // A part starts at its first body row where header rows repeat at the top of the page.
         if !copy {
-            let first = t.rows.iter().map(|r| r.index).find(|&i| i >= header_rows).or_else(|| t.rows.first().map(|r| r.index)).unwrap_or(0);
+            let first =
+                t.rows.iter().map(|r| r.index).find(|&i| !repeated || i >= header_rows).or_else(|| t.rows.first().map(|r| r.index)).unwrap_or(0);
             parts.starts.entry(key).or_default().push_back(first);
         }
         for r in &t.rows {
-            let copy = copy || (later && r.index < header_rows);
+            let copy = copy || (repeated && r.index < header_rows);
             for c in &r.cells {
                 part_starts(doc, &c.children, copy, parts);
             }
@@ -234,7 +245,7 @@ fn into_tag_group(doc: &Document, node: StructNode, copy: bool, parts: &mut Part
             // where the table's next part starts, but still reaches this part's last row, which the
             // next part holds too when that row breaks across the page.
             let key = (t.story, t.path.clone());
-            let later = !parts.seen.insert(key.clone());
+            let repeated = parts.repeats_headers(&key, &t.rows, header_rows);
             let next = if copy { None } else { parts.starts.get_mut(&key).and_then(VecDeque::pop_front) };
             let until = next.map(|first| t.rows.last().map_or(first, |r| first.max(r.index.saturating_add(1))));
             let mut covered = HashMap::new();
@@ -244,7 +255,7 @@ fn into_tag_group(doc: &Document, node: StructNode, copy: bool, parts: &mut Part
                 .map(|r| {
                     let is_header = r.index < header_rows;
                     let room = until.map_or(u32::MAX, |u| u32::try_from(u.saturating_sub(r.index).max(1)).unwrap_or(u32::MAX));
-                    let cx = RowContext { doc, table: doc_table, index: r.index, is_header, room, copy: copy || (later && is_header) };
+                    let cx = RowContext { doc, table: doc_table, index: r.index, is_header, room, copy: copy || (repeated && is_header) };
                     let cell_nodes = build_row_cells(&cx, r, parts, &mut covered);
                     Node::Group(TagGroup::with_children(Tag::TR, cell_nodes))
                 })

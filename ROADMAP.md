@@ -152,6 +152,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 
 ## Progress log
 
+- 2026-12-21: Layout: a table's header row taller than a page breaks where the page ends, and header rows repeat only where the rows go on under them, as in Word. Text of such tables no longer runs off the page.
 - 2026-12-20: AutoFit tables no longer squeeze neighbouring text columns because of paragraph indents in empty unnumbered cells (part of #11535).
 - 2026-12-20: Newly opened document windows inherit the most recently active window’s maximized state along with its cascade placement (#11593).
 
@@ -1058,6 +1059,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 
 ## Revision history
 
+> 2026-12-21 · Progress log: header rows taller than a page; readiness estimates unchanged.
 > 2026-12-20 · Empty cell AutoFit width measurement (part of #11535); readiness estimates unchanged.
 > 2026-12-20 · New document windows retain the predecessor’s maximized state (#11593); readiness estimates unchanged.
 

@@ -33,6 +33,7 @@ mod picture_glue_touching;
 mod styleref;
 mod table_contact;
 mod table_first_line;
+mod tall_header_rows;
 mod textbox;
 mod times_twin_fallback;
 mod tracked_effects;
@@ -8630,8 +8631,9 @@ fn repeated_header_is_followed_by_the_next_row_even_when_it_overflows() {
     crate::test_fonts();
     // A one-column table at the top of a letter page (body 648 pt), then an empty paragraph. Returns
     // the table rows on each page, in order.
-    let rows_per_page = |t: Table| -> Vec<Vec<usize>> {
+    let in_mode = |t: Table, mode: u32| -> Vec<Vec<usize>> {
         let mut d = Document::new();
+        d.settings.compat_mode = Some(mode);
         d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
         let l = lay(&d);
         l.pages
@@ -8639,6 +8641,7 @@ fn repeated_header_is_followed_by_the_next_row_even_when_it_overflows() {
             .map(|p| p.items.iter().filter_map(|i| if let Placed::Cell { row, cell: 0, .. } = i { Some(*row) } else { None }).collect())
             .collect()
     };
+    let rows_per_page = |t: Table| in_mode(t, 15);
     // A header row of `header` points and body rows of `rows` points (at least), one line of text each.
     let table = |header: f32, rows: &[f32]| {
         let mut t = Table::new(rows.len() + 1, 1, 468.0);
@@ -8651,13 +8654,17 @@ fn repeated_header_is_followed_by_the_next_row_even_when_it_overflows() {
     };
     // Header and row fit together: one row per page, under the header.
     assert_eq!(rows_per_page(table(100.0, &[400.0; 3])), vec![vec![0, 1], vec![0, 2], vec![0, 3]]);
-    // A 300 pt header and 400 pt rows never fit together. As in Word, the first row moves to a new
-    // page, goes under the repeated header and runs into the bottom margin; so does every later row.
-    assert_eq!(rows_per_page(table(300.0, &[400.0; 4])), vec![vec![0], vec![0, 1], vec![0, 2], vec![0, 3], vec![0, 4], vec![]]);
-    // A header that almost fills the page still repeats, with one row under it on each page.
-    assert_eq!(rows_per_page(table(640.0, &[100.0; 3])), vec![vec![0], vec![0, 1], vec![0, 2], vec![0, 3], vec![]]);
-    // A 20-row table under a 640 pt header: one page per row, never a runaway.
-    assert_eq!(rows_per_page(table(640.0, &[12.0; 19])).len(), 21);
+    // A 300 pt header and 400 pt rows never fit together. Measured in Word: before Word 2013 layout
+    // (mode 14) each row goes under the repeated header and runs into the bottom margin. From it
+    // (mode 15) the header doesn't repeat.
+    assert_eq!(in_mode(table(300.0, &[400.0; 4]), 14), vec![vec![0], vec![0, 1], vec![0, 2], vec![0, 3], vec![0, 4], vec![]]);
+    assert_eq!(rows_per_page(table(300.0, &[400.0; 4])), vec![vec![0], vec![1], vec![2], vec![3], vec![4], vec![]]);
+    // The same with a header that almost fills the page.
+    assert_eq!(in_mode(table(640.0, &[100.0; 3]), 14), vec![vec![0], vec![0, 1], vec![0, 2], vec![0, 3], vec![]]);
+    assert_eq!(rows_per_page(table(640.0, &[100.0; 3])), vec![vec![0], vec![1, 2, 3], vec![]]);
+    // A 20-row table under a 640 pt header: one page per row at most, never a runaway.
+    assert_eq!(in_mode(table(640.0, &[12.0; 19]), 14).len(), 21);
+    assert_eq!(rows_per_page(table(640.0, &[12.0; 19])).len(), 3);
     // A row of text that is taller than the room under the header still splits across pages.
     let mut t = table(100.0, &[12.0]);
     let long = "Row text that keeps going and going so the cell grows taller than a page. ".repeat(120);
@@ -14692,8 +14699,8 @@ fn an_at_least_row_taller_than_a_page_splits_from_the_top_of_the_next_page() {
 #[test]
 fn an_at_least_row_at_the_top_of_a_page_splits_instead_of_moving_on() {
     use wordcraft_doc::props::HeightRule;
-    // At the top of a page (or under the header rows repeated there) moving on gains nothing: a
-    // row taller than the room splits, and pagination ends.
+    // At the top of a page moving on gains nothing: a row taller than the room splits, and
+    // pagination ends.
     let (l, pages) = at_least_rows(648.0, 1, |t| {
         t.rows[0].props.height = Some(700.0);
         t.rows[0].props.height_rule = HeightRule::AtLeast;
@@ -14723,7 +14730,8 @@ fn an_at_least_row_at_the_top_of_a_page_splits_instead_of_moving_on() {
     };
     data_lines(&l, 0);
     // A 100 pt header row, then a row at least 600 pt with 80 lines: under the header only 548 pt
-    // are left on each page, so the row splits there instead of running past the bottom margin.
+    // are left on each page. As in Word (mode 15) the row goes on without the header where that
+    // is less than its minimum, and splits there instead of running past the bottom margin.
     let (l, pages) = at_least_rows(648.0, 2, |t| {
         t.rows[0].props.header = true;
         t.rows[0].props.height = Some(100.0);
@@ -14733,7 +14741,7 @@ fn an_at_least_row_at_the_top_of_a_page_splits_instead_of_moving_on() {
         t.rows[1].cells[0].blocks = lines_in_cell(80, "Line");
     });
     assert!(
-        pages.len() >= 3 && pages.iter().all(|p| p == &vec![0, 1]),
+        pages.len() >= 3 && pages[..2] == [vec![0], vec![1]] && pages[2..].iter().all(|p| p.ends_with(&[1])),
         "{pages:?}; repeated100pt header plus minimum600pt row{}",
         pagination_fixture_diagnostics("at_least_row/repeated_header", None, &l)
     );

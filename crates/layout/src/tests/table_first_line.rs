@@ -221,7 +221,8 @@ fn a_nested_paragraph_below_other_content_moves_on_then_splits() {
 }
 
 /// Under a repeated header row the paragraph that starts the page splits at its lines too. The
-/// lines per page are Word's; Word leaves the header off some of the pages, which is not covered.
+/// lines per page are Word's, and it leaves the header off the pages where they don't go on under it
+/// (`tall_header_rows`).
 #[test]
 fn under_a_repeated_header_row_the_paragraph_starting_the_page_splits_where_its_lines_fall() {
     let mut c = Case::new((3, 300.0));
