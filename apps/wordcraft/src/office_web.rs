@@ -149,6 +149,8 @@ impl Host {
                 let nav_allowed = view.allowed.clone();
                 let trusted_page = view.page.clone();
                 let scripts = view.scripts.clone();
+                let nav_inbox = inbox.clone();
+                let nav_key = key.clone();
                 let mut builder = WebViewBuilder::new()
                     .with_url(view.url.clone())
                     .with_bounds(bounds)
@@ -161,8 +163,12 @@ impl Host {
                     // As in Office: the pane stays on the add-in's origin and its `<AppDomains>`
                     // (the page there gets the document); any other link opens in the browser.
                     .with_navigation_handler(move |url| {
-                        // A reply queued for the previous page must not run in the new one.
+                        // A reply queued for the previous page must not run in the new one,
+                        // and function commands wait for the replacement page's own `ready`.
                         scripts.borrow_mut().clear();
+                        if let Ok(mut q) = nav_inbox.lock() {
+                            q.push((nav_key.clone(), "{\"event\":\"navigated\"}".to_string()));
+                        }
                         if url == "about:blank" || office_pane::origin_allowed(&url, &nav_allowed.borrow()) {
                             return true;
                         }
