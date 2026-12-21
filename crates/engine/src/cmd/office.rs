@@ -231,8 +231,9 @@ pub(crate) fn settings_for_documents(ids: &[u64]) -> Vec<((u64, String), serde_j
 }
 
 /// Puts back only the entries a [`settings_for_documents`] snapshot holds.
-pub(crate) fn restore_settings_snapshot(snapshot: Vec<((u64, String), serde_json::Value)>) {
+pub(crate) fn restore_settings_snapshot(snapshot: Vec<((u64, String), serde_json::Value)>, documents: &[u64]) {
     if let Ok(mut store) = settings_store().lock() {
+        store.retain(|(d, _), _| !documents.contains(d));
         store.extend(snapshot);
     }
 }
@@ -334,9 +335,10 @@ pub(crate) fn run_actions(
                 if !keep_selection {
                     let edits = EDITS.with(|e| e.borrow().1.clone());
                     let collapsed = user_sel.anchor == user_sel.focus;
+                    let anchor_start = user_sel.anchor <= user_sel.focus;
                     for edit in &edits[reconciled..] {
-                        shift_pos(&mut user_sel.anchor, &edit.1, collapsed);
-                        shift_pos(&mut user_sel.focus, &edit.1, true);
+                        shift_pos(&mut user_sel.anchor, &edit.1, collapsed || anchor_start);
+                        shift_pos(&mut user_sel.focus, &edit.1, collapsed || !anchor_start);
                     }
                     reconciled = edits.len();
                 }

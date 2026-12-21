@@ -114,7 +114,7 @@ impl Session {
                 }
             }
             Err(_) => {
-                crate::cmd::office::restore_settings_snapshot(settings_before);
+                crate::cmd::office::restore_settings_snapshot(settings_before, &settings_docs);
                 // The chat isn't rolled back (its changes may have been shared already), so a
                 // message the command kept is the document's unsaved change too (#8297).
                 let chat = self.doc.chat.clone();
