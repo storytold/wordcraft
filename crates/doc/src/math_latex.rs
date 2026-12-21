@@ -98,6 +98,14 @@ fn tokenize(s: &str) -> Vec<Tok> {
 /// Parse LaTeX math into nodes. Never fails.
 pub fn parse_latex(s: &str) -> Arg {
     let mut p = Lp { t: tokenize(s), i: 0, depth: 0 };
+    let out = parse_rest(&mut p);
+    if out.iter().any(|n| matches!(n, MNode::Run(r) if !r.nor && r.text.contains('#'))) {
+        return vec![MNode::EqArr { rows: vec![out] }];
+    }
+    out
+}
+
+fn parse_rest(p: &mut Lp) -> Arg {
     let mut out = Vec::new();
     while p.i < p.t.len() {
         out.extend(p.seq(false));
@@ -110,15 +118,108 @@ pub fn parse_latex(s: &str) -> Arg {
         }
         p.i += 1;
     }
-    let out = merge_runs(out);
-    if out.iter().any(|n| matches!(n, MNode::Run(r) if !r.nor && r.text.contains('#'))) {
-        return vec![MNode::EqArr { rows: vec![out] }];
+    merge_runs(out)
+}
+
+/// A postfix LaTeX operator typed directly after an already-built node.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Postfix {
+    Sup(Arg),
+    Sub(Arg),
+    Limits(crate::math::LimLoc),
+}
+
+/// Whether unescaped `{` and `}` tokens in `s` are balanced (never closing an unopened group
+/// and leaving no group open). Escaped `\{` and `\}` are commands, not group braces.
+pub(crate) fn has_balanced_braces(s: &str) -> bool {
+    let mut depth: usize = 0;
+    for tok in tokenize(s) {
+        match tok {
+            Tok::Open => depth = depth.saturating_add(1),
+            Tok::Close => {
+                let Some(d) = depth.checked_sub(1) else { return false };
+                depth = d;
+            }
+            _ => {}
+        }
     }
-    out
+    depth == 0
+}
+
+/// Parse LaTeX math typed right after an already-built node: leading postfix operators (`^`,
+/// `_`, `\limits`, `\nolimits`) are returned separately so the caller can style newly typed
+/// arguments before attaching them to the preceding node without re-parsing it.
+pub(crate) fn parse_latex_after(s: &str) -> (Vec<Postfix>, Arg) {
+    let mut p = Lp { t: tokenize(s), i: 0, depth: 0 };
+    let mut ops = Vec::new();
+    while let Some(tok) = p.peek().cloned() {
+        match tok {
+            Tok::Sup => {
+                p.i += 1;
+                ops.push(Postfix::Sup(merge_runs(p.arg())));
+            }
+            Tok::Sub => {
+                p.i += 1;
+                ops.push(Postfix::Sub(merge_runs(p.arg())));
+            }
+            Tok::Cmd(ref c) if c == "limits" => {
+                p.i += 1;
+                ops.push(Postfix::Limits(crate::math::LimLoc::UndOvr));
+            }
+            Tok::Cmd(ref c) if c == "nolimits" => {
+                p.i += 1;
+                ops.push(Postfix::Limits(crate::math::LimLoc::SubSup));
+            }
+            Tok::Cmd(ref c) if c == "displaystyle" || c == "textstyle" => {
+                p.i += 1;
+            }
+            _ => break,
+        }
+    }
+    (ops, parse_rest(&mut p))
+}
+
+/// Attach leading postfix operators to `prev`, then append `rest` (folding `rest` into an
+/// empty n-ary operator's operand just as [`parse_latex`] does).
+pub(crate) fn apply_postfix(prev: MNode, ops: Vec<Postfix>, rest: Arg) -> Arg {
+    let mut out = vec![prev];
+    for op in ops {
+        match op {
+            Postfix::Sup(s) | Postfix::Sub(s) if out.last().is_some_and(too_deep) => {
+                out.extend(s);
+            }
+            Postfix::Sup(s) => {
+                let base = out.pop();
+                out.push(script(base, true, s));
+            }
+            Postfix::Sub(s) => {
+                let base = out.pop();
+                out.push(script(base, false, s));
+            }
+            Postfix::Limits(loc) => {
+                if let Some(MNode::Nary { lim_loc, e, .. }) = out.last_mut()
+                    && e.is_empty()
+                {
+                    *lim_loc = Some(loc);
+                }
+            }
+        }
+    }
+    let take_operand = matches!(out.last(), Some(MNode::Nary { e, .. }) if e.is_empty());
+    if take_operand {
+        out.extend(split_nary_stops(rest));
+        return merge_runs(nary_operands(out, 0));
+    }
+    out.extend(rest);
+    merge_runs(out)
 }
 
 fn run(t: &str) -> MNode {
     MNode::Run(MRun::new(t))
+}
+
+fn nary(chr: char) -> MNode {
+    MNode::Nary { chr, lim_loc: None, grow: false, sub_hide: true, sup_hide: true, sub: Vec::new(), sup: Vec::new(), e: Vec::new() }
 }
 
 struct Lp {
@@ -309,6 +410,7 @@ impl Lp {
                 }
                 g
             }
+            Tok::Ch(c) if is_nary_char(c) => vec![nary(c)],
             Tok::Ch(c) => vec![run(&c.to_string())],
             Tok::Close | Tok::Amp | Tok::Row | Tok::Sup | Tok::Sub => Vec::new(),
             Tok::Cmd(c) => self.command(&c),
@@ -518,9 +620,10 @@ impl Lp {
             " " => vec![run(" ")],
             "qquad" => vec![run("\u{2003}\u{2003}")],
             "{" | "}" | "%" | "$" | "#" | "&" | "_" => {
-                // Escaped characters (a literal `#` must not number the equation).
+                // Escaped characters (`#` must not number the equation; `_`, `{` and `}` must not
+                // rebuild as subscripts or groups).
                 let mut r = MRun::new(c);
-                r.lit = c == "#";
+                r.lit = matches!(c, "#" | "_" | "{" | "}");
                 vec![MNode::Run(r)]
             }
             "|" => vec![run("‖")],
@@ -542,16 +645,7 @@ impl Lp {
                 self.apply(named)
             }
             name => match symbol(name) {
-                Some(ch) if is_nary_char(ch) => vec![MNode::Nary {
-                    chr: ch,
-                    lim_loc: None,
-                    grow: false,
-                    sub_hide: true,
-                    sup_hide: true,
-                    sub: Vec::new(),
-                    sup: Vec::new(),
-                    e: Vec::new(),
-                }],
+                Some(ch) if is_nary_char(ch) => vec![nary(ch)],
                 Some(ch) => vec![run(&ch.to_string())],
                 None => vec![run(&format!("\\{name}"))],
             },
@@ -696,6 +790,34 @@ fn script(base: Option<MNode>, sup: bool, s: Arg) -> MNode {
     }
 }
 
+fn is_nary_stop(c: char) -> bool {
+    matches!(math_class(c), crate::math::MClass::Rel | crate::math::MClass::Bin | crate::math::MClass::Punct) || c == '&'
+}
+
+/// Split plain math runs at their first operator boundary so [`nary_operands`] stops at `+`,
+/// `=`, `,` or `&` even after `rest` has been merged by [`parse_rest`] or bold restyling.
+fn split_nary_stops(a: Arg) -> Arg {
+    let mut out = Vec::with_capacity(a.len());
+    for n in a {
+        match n {
+            MNode::Run(mut r) if !r.nor && !r.lit => {
+                if let Some((byte, _)) = r.text.char_indices().find(|&(b, c)| b > 0 && is_nary_stop(c)) {
+                    let tail = r.text.split_off(byte);
+                    let mut rest_run = r.clone();
+                    rest_run.text = tail;
+                    rest_run.brk = None;
+                    out.push(MNode::Run(r));
+                    out.push(MNode::Run(rest_run));
+                } else {
+                    out.push(MNode::Run(r));
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Big operators without an operand take the atoms after them up to a relation or binary operator.
 /// `depth` is how deep the operators already sit; past [`WRAP_DEPTH`] they stay without operand
 /// (`\sum\sum\sum…` must not nest once per operator).
@@ -708,9 +830,7 @@ fn nary_operands(a: Arg, depth: usize) -> Arg {
                 let mut body = Vec::new();
                 while let Some(next) = it.peek() {
                     let stop = match next {
-                        MNode::Run(r) => r.text.chars().next().is_some_and(|c| {
-                            matches!(math_class(c), crate::math::MClass::Rel | crate::math::MClass::Bin | crate::math::MClass::Punct) || c == '&'
-                        }),
+                        MNode::Run(r) => r.text.chars().next().is_some_and(is_nary_stop),
                         _ => false,
                     };
                     if stop {

@@ -1247,3 +1247,301 @@ fn undo_keeps_waiting_bold_in_its_own_equation() {
     let runs = runs_bold(&s.doc, &b);
     assert!(runs.iter().any(|r| r.0.contains('y')) && runs.iter().all(|r| !r.1), "{runs:?}");
 }
+
+fn contains_broken_paren_sup(nodes: &[MNode]) -> bool {
+    for n in nodes {
+        if let MNode::Script { sup, .. } = n
+            && matches!(sup.as_slice(), [MNode::Run(r)] if r.text == "(")
+        {
+            return true;
+        }
+        for i in 0..me::child_count(n) {
+            if let Some(ch) = me::child(n, i)
+                && contains_broken_paren_sup(ch)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_node(nodes: &[MNode], pred: &impl Fn(&MNode) -> bool) -> bool {
+    for n in nodes {
+        if pred(n) {
+            return true;
+        }
+        for i in 0..me::child_count(n) {
+            if let Some(ch) = me::child(n, i)
+                && contains_node(ch, pred)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// #2819: in LaTeX input mode, multi-character exponents, fractions, integrals and postfix
+/// scripts survive Space, Enter and arrow-key navigation (and DOCX save/reopen).
+#[test]
+fn latex_mode_exponents_and_structures_survive_arrows_enter_and_following_text() {
+    use wordcraft_doc::math::ScriptKind;
+
+    let setup_latex = || {
+        let mut s = session();
+        s.run("insert.equation", &json!({})).unwrap();
+        s.run("equation.inputFormat", &json!({"format": "latex"})).unwrap();
+        s
+    };
+
+    // `x^{10} y ` + Left + Right keeps superscript `10` intact with zero spurious edits.
+    let mut s = setup_latex();
+    s.run("equation.type", &json!({"text": "x^{10} y "})).unwrap();
+    let at = s.math.as_ref().unwrap().at.clone();
+    let before = nodes_of(&s, &at).unwrap();
+    let depth = s.undo_depth();
+    s.run("equation.move", &json!({"dir": "left"})).unwrap();
+    s.run("equation.move", &json!({"dir": "right"})).unwrap();
+    let after = nodes_of(&s, &at).unwrap();
+    assert_eq!(after, before);
+    assert_eq!(s.undo_depth(), depth);
+    assert!(matches!(after.first(), Some(MNode::Script { kind: ScriptKind::Sup, sup, .. }) if to_linear(sup) == "10"), "{after:#?}");
+    assert_eq!(s.run("equation.get", &json!({})).unwrap()["latex"], "{x}^{10}y");
+
+    // `e^{-x} dx ` + Left + Right + Enter keeps superscript `-x` intact.
+    let mut s = setup_latex();
+    s.run("equation.type", &json!({"text": "e^{-x} dx "})).unwrap();
+    let at = s.math.as_ref().unwrap().at.clone();
+    let before = nodes_of(&s, &at).unwrap();
+    s.run("equation.move", &json!({"dir": "left"})).unwrap();
+    s.run("equation.move", &json!({"dir": "right"})).unwrap();
+    s.run("equation.enter", &json!({})).unwrap();
+    let after = nodes_of(&s, &at).unwrap();
+    assert_eq!(after, before);
+    assert!(!contains_broken_paren_sup(&after), "{after:#?}");
+    assert!(matches!(after.first(), Some(MNode::Script { kind: ScriptKind::Sup, sup, .. }) if to_linear(sup) == "-x"), "{after:#?}");
+    let reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+    let round_tripped = nodes_of(&reopened, &at).unwrap();
+    assert!(matches!(round_tripped.first(), Some(MNode::Script { kind: ScriptKind::Sup, sup, .. }) if to_linear(sup) == "-x"), "{round_tripped:#?}");
+
+    // `\frac{a}{b} x ` + Left + Right keeps the fraction.
+    let mut s = setup_latex();
+    s.run("equation.type", &json!({"text": r"\frac{a}{b} x "})).unwrap();
+    let at = s.math.as_ref().unwrap().at.clone();
+    s.run("equation.move", &json!({"dir": "left"})).unwrap();
+    s.run("equation.move", &json!({"dir": "right"})).unwrap();
+    let nodes = nodes_of(&s, &at).unwrap();
+    assert!(matches!(nodes.first(), Some(MNode::Frac { .. })), "{nodes:#?}");
+    assert_eq!(s.run("equation.get", &json!({})).unwrap()["latex"], r"\frac{a}{b}x");
+
+    // `\int` + Space + `_{0}^{1}` + Space + `e^{-x} dx` + Left + Right + Enter keeps Nary and operand.
+    let mut s = setup_latex();
+    for chunk in [r"\int", " ", "_{0}^{1}", " ", "e^{-x} dx "] {
+        s.run("equation.type", &json!({"text": chunk})).unwrap();
+    }
+    let at = s.math.as_ref().unwrap().at.clone();
+    s.run("equation.move", &json!({"dir": "left"})).unwrap();
+    s.run("equation.move", &json!({"dir": "right"})).unwrap();
+    s.run("equation.enter", &json!({})).unwrap();
+    let nodes = nodes_of(&s, &at).unwrap();
+    let Some(MNode::Nary { chr, sub, sup, e, .. }) = nodes.first() else { panic!("{nodes:#?}") };
+    assert_eq!(*chr, '∫');
+    assert_eq!(to_linear(sub), "0");
+    assert_eq!(to_linear(sup), "1");
+    assert!(contains_node(e, &|n| matches!(n, MNode::Script { kind: ScriptKind::Sup, sup, .. } if to_linear(sup) == "-x")), "{e:#?}");
+    let reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+    let round_tripped = nodes_of(&reopened, &at).unwrap();
+    assert!(matches!(round_tripped.first(), Some(MNode::Nary { chr: '∫', .. })), "{round_tripped:#?}");
+
+    // `x_{i}` + Space + `^{2}` + Space merges into SubSup without re-parsing the base/sub.
+    let mut s = setup_latex();
+    for chunk in ["x_{i}", " ", "^{2}", " "] {
+        s.run("equation.type", &json!({"text": chunk})).unwrap();
+    }
+    let at = s.math.as_ref().unwrap().at.clone();
+    let nodes = nodes_of(&s, &at).unwrap();
+    assert!(
+        matches!(nodes.first(), Some(MNode::Script { kind: ScriptKind::SubSup, base, sub, sup, .. }) if to_linear(base) == "x" && to_linear(sub) == "i" && to_linear(sup) == "2"),
+        "{nodes:#?}"
+    );
+
+    // Escaped braces and postfix empty-n-ary operand boundaries.
+    check_latex_escaped_braces_and_nary_stop(setup_latex);
+}
+
+fn check_latex_escaped_braces_and_nary_stop(setup_latex: impl Fn() -> Session) {
+    // Escaped braces `\{x\} ` stay literal across Left and Right.
+    let mut s = setup_latex();
+    s.run("equation.type", &json!({"text": r"\{x\} "})).unwrap();
+    let at = s.math.as_ref().unwrap().at.clone();
+    let before = nodes_of(&s, &at).unwrap();
+    s.run("equation.move", &json!({"dir": "left"})).unwrap();
+    s.run("equation.move", &json!({"dir": "right"})).unwrap();
+    let after = nodes_of(&s, &at).unwrap();
+    assert_eq!(after, before);
+    assert_eq!(to_linear(&after), "{x}");
+    assert_eq!(s.run("equation.get", &json!({})).unwrap()["latex"], r"\{x\}");
+    assert!(matches!(after.first(), Some(MNode::Run(r)) if r.text == "{" && r.lit), "{after:#?}");
+    assert!(matches!(after.last(), Some(MNode::Run(r)) if r.text == "}" && r.lit), "{after:#?}");
+
+    // Postfix limits and operand after an already-built empty Nary stop at `+`.
+    let mut s = setup_latex();
+    for chunk in [r"\int", " ", " "] {
+        s.run("equation.type", &json!({"text": chunk})).unwrap();
+    }
+    s.run("equation.move", &json!({"dir": "right"})).unwrap();
+    s.run("equation.type", &json!({"text": "_{0}^{1}x+y "})).unwrap();
+    let at = s.math.as_ref().unwrap().at.clone();
+    let nodes = nodes_of(&s, &at).unwrap();
+    assert!(
+        matches!(nodes.first(), Some(MNode::Nary { chr: '∫', sub, sup, e, .. }) if to_linear(sub) == "0" && to_linear(sup) == "1" && to_linear(e) == "x"),
+        "{nodes:#?}"
+    );
+    assert!(matches!(nodes.get(1), Some(MNode::Run(r)) if r.text == "+y"), "{nodes:#?}");
+    assert_eq!(s.run("equation.get", &json!({})).unwrap()["latex"], r"\int_{0}^{1} {x}+y");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod latex_props {
+    use proptest::collection::vec;
+    use proptest::prelude::{ProptestConfig, prop_assert, prop_assert_eq};
+    use proptest::proptest;
+    use proptest::sample::select;
+    use serde_json::json;
+    use wordcraft_doc::Document;
+    use wordcraft_doc::math::{MNode, ScriptKind};
+
+    use super::{contains_broken_paren_sup, contains_node, nodes_of, session};
+    use crate::Session;
+
+    const CHUNKS: &[&str] = &["x^{10} ", "e^{-x} ", r"\frac{a}{b} ", r"\sqrt{x+1} ", r"\left(a+b\right) ", "y "];
+    const DIRS: &[&str] = &["left", "right", "up", "down", "home", "end"];
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Type(&'static str),
+        Integral,
+        Move(&'static str),
+        Enter,
+    }
+
+    fn arb_step() -> proptest::strategy::BoxedStrategy<Step> {
+        use proptest::strategy::Strategy;
+        proptest::prop_oneof![
+            4 => select(CHUNKS).prop_map(Step::Type),
+            1 => proptest::prelude::Just(Step::Integral),
+            3 => select(DIRS).prop_map(Step::Move),
+            1 => proptest::prelude::Just(Step::Enter),
+        ]
+        .boxed()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
+        #[test]
+        fn latex_mode_random_edit_and_navigation_sequences_preserve_built_structures(steps in vec(arb_step(), 1..=6)) {
+            let mut s = session();
+            s.run("insert.equation", &json!({})).unwrap();
+            s.run("equation.inputFormat", &json!({"format": "latex"})).unwrap();
+            let at = s.math.as_ref().unwrap().at.clone();
+
+            let mut saw_frac = false;
+            let mut saw_rad = false;
+            let mut saw_nary = false;
+
+            for step in steps {
+                if s.math.is_none() {
+                    s.sel = crate::Selection::caret(at.clone());
+                    s.run("equation.edit", &json!({})).unwrap();
+                }
+                match step {
+                    Step::Type(chunk) => {
+                        s.run("equation.type", &json!({"text": chunk})).unwrap();
+                        let now = nodes_of(&s, &at).unwrap();
+                        prop_assert!(!contains_broken_paren_sup(&now), "chunk={:?} nodes={:#?}", chunk, now);
+                        if chunk == r"\frac{a}{b} " {
+                            saw_frac = true;
+                        } else if chunk == r"\sqrt{x+1} " {
+                            saw_rad = true;
+                        } else if chunk == "x^{10} " {
+                            prop_assert!(
+                                contains_node(&now, &|n| matches!(n, MNode::Script { kind: ScriptKind::Sup, sup, .. } if wordcraft_doc::math::to_linear(sup) == "10")),
+                                "{:#?}",
+                                now
+                            );
+                        } else if chunk == "e^{-x} " {
+                            prop_assert!(
+                                contains_node(&now, &|n| matches!(n, MNode::Script { kind: ScriptKind::Sup, sup, .. } if wordcraft_doc::math::to_linear(sup) == "-x")),
+                                "{:#?}",
+                                now
+                            );
+                        }
+                    }
+                    Step::Integral => {
+                        for part in [r"\int", " ", "_{0}^{1}", " ", "t "] {
+                            s.run("equation.type", &json!({"text": part})).unwrap();
+                        }
+                        saw_nary = true;
+                    }
+                    Step::Move(dir) => {
+                        let before = nodes_of(&s, &at).unwrap();
+                        let depth_before = s.undo_depth();
+                        s.run("equation.move", &json!({"dir": dir})).unwrap();
+                        prop_assert_eq!(nodes_of(&s, &at).unwrap(), before);
+                        prop_assert_eq!(s.undo_depth(), depth_before);
+                    }
+                    Step::Enter => {
+                        let before = nodes_of(&s, &at).unwrap();
+                        s.run("equation.enter", &json!({})).unwrap();
+                        prop_assert_eq!(nodes_of(&s, &at).unwrap(), before);
+                    }
+                }
+            }
+
+            // Every chunk ended with a space so the equation is already built; navigation must add no undo steps or mutations.
+            let stable = nodes_of(&s, &at).unwrap();
+            let depth = s.undo_depth();
+            for dir in ["home", "right", "left", "end", "home"] {
+                if s.math.is_none() {
+                    s.sel = crate::Selection::caret(at.clone());
+                    s.run("equation.edit", &json!({})).unwrap();
+                }
+                s.run("equation.move", &json!({"dir": dir})).unwrap();
+            }
+            prop_assert_eq!(&nodes_of(&s, &at).unwrap(), &stable);
+            prop_assert_eq!(s.undo_depth(), depth);
+            prop_assert!(!contains_broken_paren_sup(&stable), "{:#?}", stable);
+
+            if saw_frac {
+                prop_assert!(contains_node(&stable, &|n| matches!(n, MNode::Frac { .. })), "{:#?}", stable);
+            }
+            if saw_rad {
+                prop_assert!(contains_node(&stable, &|n| matches!(n, MNode::Rad { .. })), "{:#?}", stable);
+            }
+            if saw_nary {
+                prop_assert!(contains_node(&stable, &|n| matches!(n, MNode::Nary { chr: '∫', .. })), "{:#?}", stable);
+            }
+
+            let native = serde_json::to_vec(&s.doc).unwrap();
+            let back_native: Document = serde_json::from_slice(&native).unwrap();
+            prop_assert_eq!(&back_native, &s.doc);
+            let docx = wordcraft_docx::write(&s.doc).unwrap();
+            let back_docx = Session::new(wordcraft_docx::read(&docx).unwrap());
+            if !stable.is_empty() {
+                let docx_nodes = nodes_of(&back_docx, &at).unwrap();
+                prop_assert!(!contains_broken_paren_sup(&docx_nodes), "{:#?}", docx_nodes);
+                if saw_frac {
+                    prop_assert!(contains_node(&docx_nodes, &|n| matches!(n, MNode::Frac { .. })), "{:#?}", docx_nodes);
+                }
+                if saw_rad {
+                    prop_assert!(contains_node(&docx_nodes, &|n| matches!(n, MNode::Rad { .. })), "{:#?}", docx_nodes);
+                }
+                if saw_nary {
+                    prop_assert!(contains_node(&docx_nodes, &|n| matches!(n, MNode::Nary { chr: '∫', .. })), "{:#?}", docx_nodes);
+                }
+            }
+        }
+    }
+}
