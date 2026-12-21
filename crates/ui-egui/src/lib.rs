@@ -424,6 +424,7 @@ pub struct WordApp {
     pub(crate) host: std::sync::Arc<craft::host::Host>,
     /// The saved preferences' store, shared with the host.
     pub(crate) settings: Option<craft::settings::SharedSettings<prefs::Prefs>>,
+    saved_recent_paths: std::cell::RefCell<prefs::SavedRecentPaths>,
     /// What the settings store reported at load and at each save, for the status line and the notices.
     pub(crate) settings_notices: craft::ui::notices::SettingsNoticeState,
     /// The app's commands as the keymap knows them, and the registry they were built from

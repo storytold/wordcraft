@@ -24,12 +24,13 @@ impl WordApp {
         ui.keyboard = Shortcuts(self.session.keymap().clone());
         ui.ribbon = self.session.ribbon.clone();
         ui.ink_pens = self.session.view.draw.pens.clone();
-        ui.recent = ui.recent.iter().map(|p| crate::prefs::contract_recent_path(p)).collect();
+        ui.recent = self.saved_recent_paths.borrow_mut().for_save(&ui.recent);
         ui
     }
 
     /// Restore preferences saved by [`WordApp::prefs`].
     pub fn apply_prefs(&mut self, ui: Prefs) {
+        *self.saved_recent_paths.get_mut() = Default::default();
         self.ui = ui;
         self.ui.backstage = false;
         // Word opens on Home every launch, so the tab the settings hold is not restored. Going File
