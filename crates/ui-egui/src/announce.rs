@@ -33,6 +33,7 @@ pub(crate) fn after_shortcut(app: &mut WordApp, id: &str, ctx: &egui::Context) {
     let Some(text) = describe(app, id) else { return };
     let serial = app.announcement.as_ref().map_or(0, |a| a.serial.wrapping_add(1));
     app.announcement = Some(Announcement { text, serial, at: Some(ctx.input(|i| i.time) * 1000.0) });
+    ctx.request_repaint();
 }
 
 /// The words for what command `id` did: the command's name and whether its formatting is now on,
@@ -218,16 +219,18 @@ mod tests {
         assert_eq!(press(&mut h, Modifiers::COMMAND, Key::E).map(|(t, _)| t).as_deref(), Some("Center Off"));
     }
 
-    /// The shortcut runs after the announcement's place in the frame, so the announcement goes in
-    /// the next frame's tree: a key asks egui for that frame itself.
+    /// A formatting shortcut on the focused page runs in the same frame (`editor_steps`), so a
+    /// layout-updating edit's discarded pass exposes the announcement right away (and stays in the
+    /// next frame too); `after_shortcut` also requests a repaint so non-reflowing shortcuts expose
+    /// in the next frame.
     #[test]
     fn the_announcement_is_in_the_frame_after_the_key() {
         let mut h = harness("Lanterns glow");
         // The key down alone, in one frame (`key_press_modifiers` gives each event a frame).
         h.input_mut().events.push(egui::Event::Key { key: Key::B, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND });
         crate::test_harness::frame(&mut h);
-        assert_eq!(heard(&h), None, "the key's own frame built its tree before the shortcut ran");
-        assert!(h.ctx.has_requested_repaint(), "the key asked for another frame");
+        assert_eq!(heard(&h).map(|(t, _)| t).as_deref(), Some("Bold On"));
+        assert!(h.ctx.has_requested_repaint(), "the announcement schedules its follow-up frame");
         crate::test_harness::frame(&mut h);
         assert_eq!(heard(&h).map(|(t, _)| t).as_deref(), Some("Bold On"));
     }
