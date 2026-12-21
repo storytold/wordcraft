@@ -274,6 +274,7 @@ impl Session {
             // (`collab::after_command`).
             collab: _,
             depth: _,
+            office_caller: _,
             review_target: _,
             user_dict_path: _,
             default_user_dict_path: _,

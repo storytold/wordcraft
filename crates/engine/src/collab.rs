@@ -604,7 +604,7 @@ fn leave_room(s: &mut Session, reason: Option<&str>, tell: bool) {
     }
     s.collab.answers.extend(std::mem::take(&mut *r.outbox.borrow_mut()));
     if r.recovery_owned {
-        remove_recovery(s, &r.plugin, &r.room, r.recovery_owner);
+        remove_recovery(s, &r.plugin, &r.room, r.recovery_owner, r.client_id());
     }
     // The room's document is an ordinary one again: its own undo starts afresh; new ids as
     // usual. Another document that is active now keeps its history; a closed one needs nothing.
@@ -1145,6 +1145,7 @@ impl Session {
         } else if let Some(r) = self.collab.room.as_mut().filter(|r| r.room == room) {
             r.recovery_owned = true;
             r.recovery_owner = owner;
+            let _ = room_file::renew_lease(&dir, &recovery_name(&plugin, &room), r.client_id(), 120_000);
             if merged {
                 sync1(r);
             }
@@ -1197,11 +1198,16 @@ fn read_recovery(s: &Session, plugin: &str, room: &str) -> Option<(Vec<u8>, u64)
     Some((state, v.get("owner").and_then(Json::as_u64).unwrap_or(0)))
 }
 
-fn remove_recovery(s: &Session, plugin: &str, room: &str, owner: u64) {
+fn remove_recovery(s: &Session, plugin: &str, room: &str, owner: u64, lease: u64) {
     let Some(dir) = &s.collab.recovery_dir else { return };
+    let name = recovery_name(plugin, room);
+    // Another session's lease means it may still restore this checkpoint: keep it.
+    if !room_file::drop_lease(dir, &name, lease) {
+        return;
+    }
     // The owner comparison and removal happen under the same cross-process lock as the write:
     // a replacement written after a stale read is not removed (#8297).
-    room_file::remove_if(dir, &recovery_name(plugin, room), |text| {
+    room_file::remove_if(dir, &name, |text| {
         serde_json::from_str::<Json>(text).ok().and_then(|v| v.get("owner").and_then(Json::as_u64)) == Some(owner)
     });
 }

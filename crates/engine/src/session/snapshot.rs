@@ -220,6 +220,7 @@ impl Session {
             // A live session is where the document is shared, not part of it.
             collab: _,
             depth: _,
+            office_caller: _,
             #[cfg(not(target_arch = "wasm32"))]
                 recovery: _,
             #[cfg(not(target_arch = "wasm32"))]

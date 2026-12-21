@@ -100,6 +100,57 @@ fn private(dir: &Path) {
     let _ = dir;
 }
 
+/// A session's lease on a checkpoint: it expires unless renewed, and keeps the checkpoint alive
+/// while another session may still need it.
+fn lease_path(dir: &Path, name: &str, owner: u64) -> PathBuf {
+    dir.join(format!(".{name}.lease-{owner}"))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Renews `owner`'s lease until `ttl_ms` from now and drops expired leases.
+pub fn renew_lease(dir: &Path, name: &str, owner: u64, ttl_ms: u64) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    private(dir);
+    let until = now_ms().saturating_add(ttl_ms);
+    std::fs::write(lease_path(dir, name, owner), until.to_string()).map_err(|e| e.to_string())?;
+    let prefix = format!(".{name}.lease-");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with(&prefix) {
+                let expired = std::fs::read_to_string(e.path()).ok().and_then(|t| t.trim().parse::<u64>().ok()).is_none_or(|u| u <= now_ms());
+                if expired {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drops `owner`'s lease. True when no other live lease remains (the checkpoint can be removed).
+pub fn drop_lease(dir: &Path, name: &str, owner: u64) -> bool {
+    let _ = std::fs::remove_file(lease_path(dir, name, owner));
+    let prefix = format!(".{name}.lease-");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with(&prefix) {
+                match std::fs::read_to_string(e.path()).ok().and_then(|t| t.trim().parse::<u64>().ok()) {
+                    Some(until) if until > now_ms() => return false,
+                    _ => {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Reads `name` in `dir` (at most 64 MiB), if it's there.
 pub fn read(dir: &Path, name: &str) -> Option<String> {
     let path = dir.join(name);
@@ -144,5 +195,35 @@ mod tests {
         remove_if(&dir, "room.json", |t| t.contains("second"));
         assert!(read(&dir, "room.json").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::{drop_lease, renew_lease};
+
+    fn dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("wc-lease-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn leases_keep_a_checkpoint_alive_until_the_last_session_leaves() {
+        let d = dir("alive");
+        renew_lease(&d, "room.json", 1, 60_000).unwrap();
+        renew_lease(&d, "room.json", 2, 60_000).unwrap();
+        assert!(!drop_lease(&d, "room.json", 1));
+        assert!(drop_lease(&d, "room.json", 2));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn expired_leases_do_not_block_cleanup() {
+        let d = dir("expired");
+        renew_lease(&d, "room.json", 7, 0).unwrap();
+        assert!(drop_lease(&d, "room.json", 8));
+        let _ = std::fs::remove_dir_all(d);
     }
 }
