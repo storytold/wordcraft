@@ -122,10 +122,16 @@ pub(super) fn header_footer(s: &mut Session, v: &Value, header: bool) -> CmdResu
 /// Edit the header or footer shown on `page`, or at the caret's current body position.
 pub(super) fn edit_hf(s: &mut Session, v: &Value, header: bool) -> CmdResult {
     let mut page = p::u64(v, "page").map(|page| usize::try_from(page).unwrap_or(usize::MAX));
-    if page.is_none() && s.sel.focus.story == StoryRef::Body {
-        // The caret's page: with Different First Page on, page 1 edits its own header (#2826).
-        let focus = s.sel.focus.clone();
-        page = s.layout().page_of(&focus);
+    if page.is_none() {
+        if s.sel.focus.story == StoryRef::Body {
+            // The caret's page: with Different First Page on, page 1 edits its own header (#2826).
+            let focus = s.sel.focus.clone();
+            page = s.layout().page_of(&focus);
+        } else if crate::cmd::page::hf_part(s).is_some() {
+            // From inside a header or footer, stay on the same page and use its active slot.
+            crate::cmd::page::layout_for_hf(s);
+            page = crate::cmd::page::hf_page(s);
+        }
     }
     let shown = match page {
         Some(page) => shown_hf(s, page, header)?,

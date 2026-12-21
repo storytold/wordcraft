@@ -1104,3 +1104,28 @@ fn hf_previous_from_hidden_header_and_close_from_anchored_text_box() {
     assert_eq!(hf_part(&s), Some((h1, true)), "hf.previous moves from hidden H2 to visible H1");
     assert_eq!(hf_page(&s), Some(0));
 }
+
+#[test]
+fn edit_header_from_first_page_footer_stays_on_first_page_slot() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("page one"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.pageBreak", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "page two"})).unwrap();
+    s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+
+    // Set up both default header and first-page footer.
+    s.run("insert.editHeader", &json!({"page": 1})).unwrap();
+    let default_h = s.doc.sections()[0].1.headers.default.unwrap();
+    s.run("text.insert", &json!({"text": "Default"})).unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    s.run("insert.editFooter", &json!({"page": 0})).unwrap();
+    s.layout();
+    assert_eq!(hf_page(&s), Some(0));
+    s.run("insert.editHeader", &json!({})).unwrap();
+    s.layout();
+    let (h_after, true) = hf_part(&s).unwrap() else { panic!("expected header") };
+    assert_ne!(h_after, default_h, "Edit Header from page 0 footer opens page 0's first-page header");
+    assert_eq!(s.doc.sections()[0].1.headers.first, Some(h_after));
+    assert_eq!(hf_page(&s), Some(0));
+}

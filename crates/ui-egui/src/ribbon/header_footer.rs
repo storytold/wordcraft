@@ -19,8 +19,9 @@ use crate::undo_marks::apply_edits;
 /// The columns of the Position group: a label and its distance field.
 const POSITION_GRID: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
 
-/// Whether the caret's page shows the previous section's header (footer): the section has none
-/// of its own in the slot the page uses.
+/// Whether the caret's page shows an earlier section's header (footer): the section has none
+/// of its own in the slot the page uses, and the shown story is not one of this section's own
+/// parts (e.g. an even page falling back to this section's own default header/footer).
 fn hf_linked(app: &mut WordApp, footer: bool) -> bool {
     use wordcraft_layout::HfSlot;
     let layout = app.session.layout();
@@ -33,12 +34,16 @@ fn hf_linked(app: &mut WordApp, footer: bool) -> bool {
     }
     let Some((_, sp)) = s.doc.sections().get(pg.section).copied() else { return false };
     let set = if footer { sp.footers } else { sp.headers };
-    match pg.hf_slot {
+    let own = match pg.hf_slot {
         HfSlot::Default => set.default,
         HfSlot::First => set.first,
         HfSlot::Even => set.even,
+    };
+    if own.is_some() {
+        return false;
     }
-    .is_none()
+    let shown = if footer { pg.footer_story } else { pg.header_story };
+    !shown.is_some_and(|id| [set.default, set.first, set.even].contains(&Some(id)))
 }
 
 /// The Header & Footer contextual tab, shown while the caret is in a header or footer (or a text
@@ -122,7 +127,7 @@ pub(super) fn header_footer(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 .icon(IconId::new("chevronDown"))
                 .tooltip(tl!("Next Section").to_string())
                 .show(ui);
-            ToggleButton::command(CommandRef::new("layout.linkToPrevious"))
+            ToggleButton::command(CommandRef::with_params("layout.linkToPrevious", json!({ "value": !linked })))
                 .label(tl!("Link to Previous").to_string())
                 .icon(IconId::new("wordcraft.link"))
                 .selected(linked)

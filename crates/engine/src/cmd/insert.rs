@@ -86,6 +86,7 @@ pub fn specs() -> Vec<CommandSpec> {
             // Back where the caret was in the body, as Word does, not on page 1.
             let back = s.hf_return.take().filter(|_| crate::cmd::page::hf_part(s).is_some());
             s.hf_section = None;
+            s.math = None;
             if !new_empty_headers(s).is_empty() {
                 // Its own undo step; a protected document keeps it, and the caret still leaves.
                 let _ = s.run("insert.removeEmptyHeaders", &json!({}));

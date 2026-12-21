@@ -560,10 +560,21 @@ pub(crate) fn show(ui: &mut Ui, app: &mut WordApp, ribbon: &RibbonOutput<String>
         enabled = false;
     }
 
-    // A tab the ribbon shows has an element id this pass; one in the overflow menu has none and gets no badge.
+    // A tab the ribbon shows has an element id this pass; one in the overflow menu has none and
+    // gets no badge. Header & Footer's presence comes straight from `ribbon.tab_ids` (already
+    // computed inside the ribbon's text-box anchor cache scope) so idle frames with a caret in
+    // a body text box never rescan the whole document.
     // PLAN: assumed `RibbonOutput::tab_ids: Vec<(T, egui::Id)>` (ribbon-w3, S-L361).
-    let tabs: Vec<(Label, &str, egui::Id)> = badge_tabs(app)
-        .into_iter()
+    let tabs: Vec<(Label, &str, egui::Id)> = TAB_LETTERS
+        .iter()
+        .filter(|(_, l)| !l.is_empty())
+        .map(|(t, _)| *t)
+        .chain(if crate::ribbon::in_table_public(app) { ["Table Design", "Table Layout"].iter().copied() } else { [].iter().copied() })
+        .chain(if ribbon.tab_ids.iter().any(|(name, _)| name == "Header & Footer") {
+            ["Header & Footer"].iter().copied()
+        } else {
+            [].iter().copied()
+        })
         .filter_map(|t| ribbon.tab_ids.iter().find(|(name, _)| name == t).map(|(_, id)| (Label::from(t), tab_letter(t), *id)))
         .collect();
 

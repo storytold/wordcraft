@@ -3086,3 +3086,78 @@ fn header_footer_tab_buttons_work() {
     assert_eq!(h.state().ui.tab, "Home");
     assert!(h.query_by_label(crate::tl!("Edit Header")).is_none());
 }
+
+/// Leaving an equation inside a header and the header itself in one pass restores the tab from
+/// before entering the header, not Home.
+#[test]
+fn header_footer_and_equation_exit_restores_tab_before_header() {
+    let mut app = WordApp::new(Session::new(wordcraft_engine::sample::sample_document()), crate::Services::default());
+    app.run("ui.tab", json!({"tab": "Insert"})).unwrap();
+    let mut h = app_harness(app, vec2(1440.0, 900.0));
+    h.state_mut().run("insert.editFooter", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(h.state().ui.tab, "Header & Footer");
+
+    h.state_mut().run("insert.equation", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(h.state().ui.tab, "Equation");
+
+    h.state_mut().run("insert.closeHeader", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(h.state().ui.tab, "Insert");
+    assert!(h.state().hf_prev_tab.is_none());
+    assert!(h.state().equation_prev_tab.is_none());
+}
+
+/// On an even page falling back to the section's own default header, Link to Previous is not
+/// shown pressed, and navigating with Next across linked sections refreshes the ribbon.
+#[test]
+fn header_footer_even_own_default_unlinked_and_next_refreshes_ribbon() {
+    use egui::accesskit::Toggled;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("s1")), crate::Services::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("insert.pageBreak", json!({})).unwrap();
+    app.run("text.insert", json!({"text": "p2"})).unwrap();
+    app.run("layout.break", json!({"kind": "nextPage"})).unwrap();
+    app.run("text.insert", json!({"text": "s2"})).unwrap();
+    app.run("insert.pageBreak", json!({})).unwrap();
+    app.run("text.insert", json!({"text": "p4"})).unwrap();
+    app.run("layout.differentOddEven", json!({"value": true})).unwrap();
+
+    // Section 1 has H1 (default), section 2 has its own H2 (default, even = None) and section 3
+    // is linked to section 2.
+    app.run("caret.docStart", json!({})).unwrap();
+    app.run("insert.header", json!({"text": "H1"})).unwrap();
+    app.run("insert.closeHeader", json!({})).unwrap();
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("layout.break", json!({"kind": "nextPage"})).unwrap();
+    app.run("text.insert", json!({"text": "s3"})).unwrap();
+    // Put caret on section 2 and give it its own default header.
+    let s2_page = app.session.layout().pages.iter().position(|p| p.section == 1 && !p.number.is_multiple_of(2)).unwrap();
+    let even_s2_page = app.session.layout().pages.iter().position(|p| p.section == 1 && p.number.is_multiple_of(2)).unwrap();
+    app.run("insert.editHeader", json!({"page": s2_page})).unwrap();
+    app.run("insert.header", json!({"text": "H2"})).unwrap();
+    app.run("insert.closeHeader", json!({})).unwrap();
+
+    // Edit section 2's even page (which falls back to section 2's own default H2).
+    app.run("insert.editHeader", json!({"page": even_s2_page})).unwrap();
+    let mut h = app_harness(app, vec2(1440.0, 900.0));
+    assert_eq!(h.state().ui.tab, "Header & Footer");
+    assert_eq!(
+        h.get_by_label(crate::tl!("Link to Previous")).accesskit_node().toggled(),
+        Some(Toggled::False),
+        "even page showing section 2's own default header must not show Link to Previous pressed"
+    );
+
+    // Next moves to section 3 (linked to section 2, sharing H2); ribbon_slot_version must refresh.
+    let ver_before = h.state().ribbon_slot_version();
+    h.state_mut().run("hf.next", json!({})).unwrap();
+    assert_ne!(h.state().ribbon_slot_version(), ver_before);
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(
+        h.get_by_label(crate::tl!("Link to Previous")).accesskit_node().toggled(),
+        Some(Toggled::True),
+        "linked section 3 shows Link to Previous pressed after hf.next"
+    );
+}

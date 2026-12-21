@@ -156,7 +156,11 @@ impl RibbonLayout {
             return;
         }
         let mut tabs: Vec<TabEntry> = Vec::new();
-        for t in std::mem::take(&mut self.tabs) {
+        for mut t in std::mem::take(&mut self.tabs) {
+            if t.custom && same(&t.name, "Header & Footer") {
+                let base = format!("{} (Custom)", t.name);
+                t.name = unique(&base, |cand| reserved(cand) || tabs.iter().any(|x| same(&x.name, cand)));
+            }
             let ok = if t.custom { !reserved(&t.name) } else { built_in(&t.name) };
             if ok && !tabs.iter().any(|x| same(&x.name, &t.name)) {
                 tabs.push(t);
@@ -513,5 +517,18 @@ mod tests {
         for v in [json!(null), json!(5), json!("x"), json!({"tabs": {"a": 1}, "qat": "file.save"})] {
             assert_eq!(serde_json::from_value::<RibbonLayout>(v).unwrap(), RibbonLayout::default());
         }
+    }
+
+    #[test]
+    fn saved_custom_header_footer_tab_is_renamed_not_dropped() {
+        let saved = json!({
+            "tabs": [
+                {"name": "Header & Footer", "custom": true, "groups": [{"name": "G", "commands": ["format.bold"]}]}
+            ]
+        });
+        let loaded: RibbonLayout = serde_json::from_value(saved).unwrap();
+        let kept = loaded.tabs().iter().find(|t| t.custom).cloned().expect("legacy custom tab kept");
+        assert_eq!(kept.name, "Header & Footer (Custom)");
+        assert_eq!(kept.groups[0].commands, ["format.bold"]);
     }
 }

@@ -393,6 +393,10 @@ impl WordApp {
             self.session.rev().hash(&mut h);
             self.session.sel.anchor.hash(&mut h);
             self.session.sel.focus.hash(&mut h);
+            if self.ui.tab == "Header & Footer" {
+                self.session.page_hint.hash(&mut h);
+                wordcraft_engine::cmd::page::section_index_of_focus(&self.session).hash(&mut h);
+            }
         }
         self.session.pending.is_some().hash(&mut h);
         if let Some(p) = &self.session.pending {

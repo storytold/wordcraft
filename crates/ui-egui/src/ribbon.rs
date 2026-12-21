@@ -98,16 +98,19 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
     }
     let _anchor_reads = app.session.reuse_text_box_anchors();
     // Editing a header or footer brings up the Header & Footer tab; leaving it goes back to the
-    // tab that was showing. A tab the user picked meanwhile stays.
+    // tab that was showing. A tab the user picked meanwhile stays; leaving an equation inside a
+    // header or footer at the same time restores the tab from before the header.
     if in_header_footer(&app.session) {
         if app.hf_prev_tab.is_none() {
             app.hf_prev_tab = Some(app.ui.tab.clone());
             app.ui.tab = "Header & Footer".into();
         }
-    } else if let Some(prev) = app.hf_prev_tab.take()
-        && app.ui.tab == "Header & Footer"
-    {
-        app.ui.tab = prev;
+    } else if let Some(prev) = app.hf_prev_tab.take() {
+        if app.ui.tab == "Header & Footer" {
+            app.ui.tab = prev;
+        } else if app.ui.tab == "Equation" && app.equation_prev_tab.as_deref() == Some("Header & Footer") {
+            app.equation_prev_tab = Some(prev);
+        }
     }
     // Editing an equation brings up the Equation tab; leaving it goes back.
     if app.session.math.is_some() {

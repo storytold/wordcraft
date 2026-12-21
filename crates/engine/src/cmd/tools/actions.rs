@@ -285,7 +285,16 @@ pub(super) fn link_to_previous(s: &mut Session, v: &Value) -> CmdResult {
     }
 
     let own = *own_slot(s.doc.section_mut(block), footer, slot);
+    let own_fallback = own.is_none()
+        && shown.is_some_and(|id| {
+            let sect = s.doc.section_mut(block);
+            let set = if footer { &sect.footers } else { &sect.headers };
+            [set.default, set.first, set.even].contains(&Some(id))
+        });
     let link = p::bool(v, "value").unwrap_or(own.is_some());
+    if link && own_fallback {
+        return Err(CmdError::Disabled("the page shows this section's own default header/footer".into()));
+    }
     if link && let Some(old_id) = own {
         let editing_old = crate::cmd::page::hf_part(s).is_some_and(|(id, h)| id == old_id && h == !footer);
         *own_slot(s.doc.section_mut(block), footer, slot) = None;
