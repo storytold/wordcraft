@@ -62,10 +62,11 @@ mod options;
 mod paint;
 mod picture;
 mod tags;
+mod viewer_prefs;
 
 #[cfg(test)]
 use export::Fit;
-pub use export::{export, export_layout};
+pub use export::{export, export_and_layout, export_layout};
 #[cfg(test)]
 use exporter::Exporter;
 #[cfg(test)]

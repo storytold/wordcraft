@@ -22,7 +22,7 @@ mod state;
 use comments::comments;
 pub(crate) use comments::{
     after_comment_command, bind_balloon_comment_draft, commit_comment, commit_open_comment_edit, commit_reply, flush_comment_drafts,
-    flush_parked_comment_drafts, flush_reply_draft, has_comment_drafts, reconcile_active_comment_draft, reconcile_comment_draft,
+    flush_parked_comment_drafts, flush_resolved_reply_draft, has_comment_drafts, reconcile_active_comment_draft, reconcile_comment_draft,
     resolved_comment_draft, set_comment_draft, state_has_drafts,
 };
 use host::Content;
@@ -30,7 +30,7 @@ use host::Content;
 pub(crate) use host::apply;
 pub(crate) use host::dock_command;
 pub use host::show;
-pub(crate) use inspector::describe_props;
+pub(crate) use inspector::describe_format_change;
 use inspector::inspector;
 use nav::nav;
 pub(crate) use nav::results_match;
