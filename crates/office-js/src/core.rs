@@ -222,7 +222,9 @@ impl Ctx {
     fn push(&mut self, mut action: Json) -> usize {
         if let Some(path) = action.get("path").and_then(Json::as_array).cloned() {
             self.pin(&path);
-            action["path"] = Json::Array(self.wire(&path));
+            // Wired when the batch is taken: a navigation pin may still be in flight now, and an
+            // action that used `""` would name nothing (#8297).
+            action["path"] = Json::Array(path);
         }
         self.queue.push(action);
         self.queue.len() - 1
@@ -337,6 +339,27 @@ impl Ctx {
 
     /// The queued actions, taken for one sync, and what waits for its answer.
     pub fn take(&mut self) -> (Vec<Json>, Pending) {
+        // First decide what is ready, using the raw references, then wire only those actions.
+        // An action naming a creation whose id is not back yet waits for it; an action naming a
+        // navigation pin in flight waits too (#8297).
+        let (mut ready, held): (Vec<Json>, Vec<Json>) = std::mem::take(&mut self.queue).into_iter().partition(|a| {
+            !a.get("path").and_then(Json::as_array).is_some_and(|path| {
+                refs_in(path)
+                    .any(|r| self.refs.get(r).is_some_and(|x| x.inflight || (x.action.is_none() && x.id.is_none() && x.nav.is_none() && !x.failed)))
+            })
+        });
+        for a in &mut ready {
+            let path = match &*a {
+                Json::Object(o) => match o.get("path") {
+                    Some(Json::Array(v)) => Some(v.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(path) = path {
+                a["path"] = Json::Array(self.wire(&path));
+            }
+        }
         let mut refs = Vec::new();
         for (r, x) in self.refs.iter_mut().enumerate() {
             if let Some(i) = x.action.take() {
@@ -346,15 +369,6 @@ impl Ctx {
                 refs.push((r, i));
             }
         }
-        // An action naming a creation whose id is not back yet waits for it: sending it now would
-        // encode `getById("")`, which the host cannot resolve (#8297). A creation that failed is
-        // not waited for: it names nothing, which is what the caller sees.
-        let (ready, held) = std::mem::take(&mut self.queue).into_iter().partition(|a| {
-            !a.get("path").and_then(Json::as_array).is_some_and(|path| {
-                refs_in(path)
-                    .any(|r| self.refs.get(r).is_some_and(|x| x.inflight || (x.action.is_none() && x.id.is_none() && x.nav.is_none() && !x.failed)))
-            })
-        });
         self.queue = held;
         let pending = Pending { loads: std::mem::take(&mut self.loads), refs, listings: std::mem::take(&mut self.listings) };
         (ready, pending)
@@ -749,8 +763,12 @@ mod tests {
         assert_eq!(actions.len(), 2);
         c.call(&first, "select", vec![]);
         let (second, _) = c.take();
-        assert!(second.iter().all(|a| a.get("op").and_then(Json::as_str) != Some("load")), "a second use does not queue another pin: {second:?}");
+        assert!(second.is_empty(), "the second action waits while the first pin is in flight: {second:?}");
         c.apply(pending, &json!({"results": [{"id": "p:0"}, {"id": "p:1"}]})).unwrap();
+        let (third, _) = c.take();
+        let path = third.first().and_then(|a| a.get("path")).map(ToString::to_string).unwrap_or_default();
+        assert!(path.contains("\"p:"), "the released action uses the pinned id: {path}");
+        assert!(!path.contains("\"\""), "the released action has no empty id: {path}");
     }
 
     #[test]
