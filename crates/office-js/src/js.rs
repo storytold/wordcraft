@@ -564,6 +564,12 @@ impl Default for RequestContext {
 async fn sync(ctx: Rc<RefCell<Ctx>>) -> Result<(), JsValue> {
     let (actions, pending) = ctx.borrow_mut().take();
     if actions.is_empty() {
+        if ctx.borrow().has_queued() {
+            return Err(js_error(&OfficeError::new(
+                "InvalidOperation",
+                "some queued actions are still waiting for an earlier load; sync again after it resolves",
+            )));
+        }
         return Ok(());
     }
     let answer = match send(actions).await {
