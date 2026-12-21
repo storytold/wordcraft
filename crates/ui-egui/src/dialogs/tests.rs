@@ -2652,9 +2652,7 @@ fn colour_fields_say_their_label_and_colour_in_the_interface_language() {
     }
 }
 
-/// Compare's Browse… asks for a "compare" pick, so its remembered folder is its own and the
-/// macOS host doesn't confuse it with File › Open's "document" pick (which the framework shows
-/// as a free-standing panel).
+/// Compare remembers its own folder without changing the folder used by File › Open.
 #[test]
 fn compare_browse_asks_for_a_compare_pick() {
     use egui_kittest::kittest::Queryable;
