@@ -899,7 +899,7 @@ impl Document {
         if p.off == para.len() && off >= w && is_end(off - w) {
             // Step back over the trailing ends that close block-level controls.
             let block_ends: BTreeSet<usize> =
-                self.control_ranges(p.story).into_iter().filter(|r| r.end.path == p.path && r.control.block).map(|r| r.end.off).collect();
+                self.control_ranges(p.story).into_iter().filter(|r| r.end.path == p.path && r.control.block && !r.synthetic).map(|r| r.end.off).collect();
             while off >= w && is_end(off - w) && block_ends.contains(&(off - w)) {
                 off -= w;
             }

@@ -364,6 +364,12 @@ impl StyleSheet {
     fn copied_defaults_for(&self, style: &str) -> ParaProps {
         let style = if self.get(style).is_some() { style } else { "Normal" };
         let mut out = ParaProps::default();
+        // Also check the style itself (not just its chain) for copied_default_para:
+        // the chain walk is limited to 32 styles, so a long chain (S0 → … → S34)
+        // would exclude the root S0 that holds the copied defaults (#10123 review).
+        if let Some(s) = self.get(style) {
+            if let Some(d) = &s.copied_default_para { out.overlay(d); }
+        }
         for s in self.chain(style) {
             if let Some(d) = &s.copied_default_para { out.overlay(d); }
         }
