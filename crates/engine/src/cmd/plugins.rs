@@ -409,7 +409,18 @@ fn context(s: &Session) -> Value {
 fn refused(id: &str) -> bool {
     id.starts_with("plugins.")
         || id.starts_with("office.")
-        || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo" | "edit.repeat" | "tools.macros" | "tools.recordMacro" | "file.saveTemplate")
+        || matches!(
+            id,
+            "edit.undo"
+                | "edit.undoTo"
+                | "edit.redo"
+                | "edit.repeat"
+                | "tools.macros"
+                | "tools.recordMacro"
+                | "file.save"
+                | "file.saveAs"
+                | "file.saveTemplate"
+        )
         || matches!(
             id,
             "developer.macros"
