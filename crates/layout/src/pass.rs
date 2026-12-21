@@ -265,6 +265,7 @@ fn new_page_builder<'p>(
         settle,
         column_lines: None,
         frame_column: None,
+        frame_run: None,
     }
 }
 

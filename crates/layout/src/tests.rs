@@ -17701,6 +17701,40 @@ fn a_page_anchored_frame_in_a_cell_stays_in_the_cell() {
     assert_eq!(l.pages.len(), 1, "no page for the frame's offset");
 }
 
+/// Adjacent paragraphs with identical frame properties are one frame (ECMA-376 §17.3.1.11): a
+/// form's signature block (a name, an empty paragraph, a rule, framed alike at one page position)
+/// stacks in it, each below the one before, as in Word. WordCraft placed each at the frame's
+/// position, drawing them over one another (#9320). A paragraph with another frame keeps its own.
+#[test]
+fn paragraphs_with_the_same_frame_stack_in_it() {
+    use wordcraft_doc::props::TextFrame;
+    let frame = TextFrame {
+        w: Some(400.0),
+        h: Some(29.3),
+        h_exact: true,
+        x: 70.0,
+        y: 270.0,
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "auto".into(),
+        ..Default::default()
+    };
+    let framed = |text: &str, frame: &TextFrame| {
+        let mut p = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        p.props.frame = Some(frame.clone());
+        wordcraft_doc::para_block(p)
+    };
+    let beside = TextFrame { x: 300.0, ..frame.clone() };
+    let mut d = Document::from_text("Body");
+    d.body.extend([framed("Name", &frame), framed("", &frame), framed("Rule", &frame), framed("Beside", &beside)]);
+    let l = lay(&d);
+    let top = |i: u32| l.caret(&Pos::body(i as usize, 0)).unwrap().top;
+    let (name, empty, rule, other) = (top(1), top(2), top(3), top(4));
+    assert!(name < empty && empty < rule, "stacked in order: {name}, {empty}, {rule}");
+    assert!(rule - name > 2.0 * (empty - name) - 0.5, "each a line below the one before: {name}, {empty}, {rule}");
+    assert!((other - name).abs() < 0.5, "another frame keeps its own position: {other} vs {name}");
+}
+
 /// Word has no frames inside a text box: a paragraph there whose style carries a frame (a
 /// letterhead's "Weld" and "Governor" styles, framed at the page's left) runs in the box's text
 /// like any other. WordCraft placed each one apart at the frame's offset, so two of them in a row

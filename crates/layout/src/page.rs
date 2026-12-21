@@ -13,6 +13,21 @@ pub(crate) struct FrameColumn {
     pub(crate) w: Option<f32>,
 }
 
+/// The page-anchored body frame the last paragraph went in: a paragraph right after it with the
+/// same frame goes in it too, below that one's text ([`crate::flow`]).
+#[derive(Clone, Debug)]
+pub(crate) struct FrameRun {
+    pub(crate) frame: wordcraft_doc::props::TextFrame,
+    /// The top-level block of the paragraph last placed in it, and the page it went on.
+    pub(crate) block: usize,
+    pub(crate) page: usize,
+    /// The frame's left edge and width, and where the next paragraph's text starts: below the
+    /// last one's lines and space after.
+    pub(crate) x: f32,
+    pub(crate) w: f32,
+    pub(crate) next_y: f32,
+}
+
 #[derive(Clone)]
 pub(crate) struct PageBuilder<'a> {
     pub(crate) pages: Vec<Page>,
@@ -122,6 +137,8 @@ pub(crate) struct PageBuilder<'a> {
     pub(crate) column_lines: Option<ColumnLines>,
     /// Set while a framed paragraph is placed in the flow: it takes the column's place across.
     pub(crate) frame_column: Option<FrameColumn>,
+    /// The page-anchored body frame the last placed paragraph went in.
+    pub(crate) frame_run: Option<FrameRun>,
 }
 
 /// Where the lines between a section's columns go on a page: the page, the top of the section's

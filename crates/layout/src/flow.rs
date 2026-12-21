@@ -6,7 +6,7 @@ use super::floats::{
     drawing_wrap, drawn_size, fitting, float_rect, floating, late_floats, left_out_objects, place_late, place_objects, rel_exclusions, wrap_area,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
-use super::page::{FrameColumn, PageBuilder, PageFrame, item_bottom};
+use super::page::{FrameColumn, FrameRun, PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
 use super::table_flow::table_start_need;
 use super::{
@@ -105,7 +105,9 @@ fn unjoin(ctx: &mut Ctx, p: &Paragraph) {
 /// A body frame anchored to the page, placed at its page position. One with no vertical offset or
 /// alignment (`<w:framePr w:wrap="around"/>` reads as page anchors at 0) stays where its
 /// paragraph is, in the text flow, as Word lays it out (#10287). There it still takes the place
-/// across its frame gives it ([`flow_frame_column`]).
+/// across its frame gives it ([`flow_frame_column`]). A paragraph right after one with the same
+/// frame properties goes in that one's frame, below its text: adjacent paragraphs with identical
+/// frame properties are one frame (ECMA-376 Part 1, §17.3.1.11 `framePr`).
 fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize, body_top: f32) -> bool {
     // Read view's pages are reflowed columns as wide as the window, where a position on the
     // printed page means nothing: the frame stays in the text flow there, as in the continuous
@@ -118,6 +120,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         return false;
     }
     let float = frame_float(&fr);
+    let run = pb.frame_run.take().filter(|r| r.block + 1 == block && r.page == pb.pages.len() && r.frame == fr);
     if fr.y.abs() < 0.01 && float.v_align.is_none() {
         let Some(column) = flow_frame_column(ctx, pb, &fr, &float) else { return false };
         pb.frame_column = Some(column);
@@ -125,7 +128,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         pb.frame_column = None;
         return true;
     }
-    let initial_width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
+    let initial_width = run.as_ref().map_or_else(|| fr.w.unwrap_or_else(|| pb.col_w()), |r| r.w).clamp(1.0, 1584.0);
     let label = ctx.next_label(p);
     let page = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
     let height = |text: f32| fr.h.map_or(text, |h| if fr.h_exact { h } else { h.max(text) });
@@ -133,18 +136,24 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     let eq_start = ctx.eq_count;
     let mut pl = ctx.para_labelled(p, initial_width, None, &[], 0.0, label.clone());
     // With no explicit width, fit the text before positioning an aligned frame on the page.
-    let width = fr.w.map_or_else(|| natural_width(&pl).clamp(1.0, 1584.0), |_| initial_width);
+    let width = if run.is_some() { initial_width } else { fr.w.map_or_else(|| natural_width(&pl).clamp(1.0, 1584.0), |_| initial_width) };
     if (width - initial_width).abs() > 0.01 {
         pl = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &[], 0.0, label.clone()));
     }
-    let mut rect = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height), &float);
+    // In the frame of the paragraph before: at its left edge, below its text and the space
+    // between the two.
+    let mut rect = match &run {
+        Some(r) => Rect { x: r.x, y: r.next_y + ctx.resolve_spaced(&p.props).space_before, w: width, h: pl.height },
+        None => float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height), &float),
+    };
     let plain_top = pl.lines.first().map_or(0.0, |l| l.top);
     // Its floating objects, placed from the frame: its own text goes around them as their
     // wrapping says, as the body text after it does.
     // A frame placed from its height (aligned to the bottom or the middle) moves when its text
     // does, and its floats with it: laid out again until it stays put (a few times at most).
     let mut own = frame_float_areas(ctx, p, page, rect, width);
-    let mut settled = own.is_empty();
+    // One placed below another's text doesn't move with its own height.
+    let mut settled = own.is_empty() || run.is_some();
     for _ in 0..MAX_FRAME_RELAYOUTS {
         if settled {
             break;
@@ -195,16 +204,20 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     // As the flow adds a piece: behind the text at the front, the rest after it, its floating
     // objects raised over the text of the page laid out later.
     let mut items = Vec::new();
-    push_para(&mut items, (StoryRef::Body, &path), &pl, (0, pl.lines.len()), origin, width, Edges::own(&pl, 0, pl.lines.len()));
+    let bottom = push_para(&mut items, (StoryRef::Body, &path), &pl, (0, pl.lines.len()), origin, width, Edges::own(&pl, 0, pl.lines.len()));
     let raised = items.len()..items.len() + front.len();
     items.extend(front);
     add_items(pb, behind, items, raised);
     // The body text after the frame wraps around it as its wrap mode says, and around its
-    // floating objects as theirs say.
-    if let Some(area) = wrap_area(rect, &float, None) {
+    // floating objects as theirs say. An exactly sized frame takes its height whatever its
+    // paragraphs hold: the first one's area is all of it.
+    let exact_rest = run.is_some() && fr.h_exact && fr.h.is_some();
+    if !exact_rest && let Some(area) = wrap_area(rect, &float, None) {
         pb.framed.push(area.0);
         pb.excl.push(area);
     }
+    let next_y = bottom + ctx.resolve_spaced(&p.props).space_after;
+    pb.frame_run = Some(FrameRun { frame: fr, block, page: pb.pages.len(), x: rect.x, w: width, next_y });
     // They obstruct the page's top as the frame does: a page they reach into is not fresh.
     pb.framed.extend(own.iter().map(|a| a.0));
     pb.excl.extend(own);
