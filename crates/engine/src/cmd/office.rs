@@ -574,7 +574,13 @@ fn body_range(s: &Session) -> (Pos, Pos) {
 
 /// The paragraphs a range touches.
 fn paths_in(s: &Session, a: &Pos, b: &Pos) -> Vec<Path> {
-    paths(s).into_iter().filter(|p| *p >= a.path && *p <= b.path).take(MAX_ITEMS).collect()
+    paths_in_all(s, a, b).into_iter().take(MAX_ITEMS).collect()
+}
+
+/// Every paragraph path the range touches, for scalar navigation (`getLast`, `count`) before a
+/// returned item array is limited.
+fn paths_in_all(s: &Session, a: &Pos, b: &Pos) -> Vec<Path> {
+    paths(s).into_iter().filter(|p| *p >= a.path && *p <= b.path).collect()
 }
 
 /// `Whole`, `Start`, `End` or `Content` of a range.
@@ -631,7 +637,7 @@ fn resolve(s: &Session, path: &[Step]) -> R<Obj> {
             }
             (Obj::Paragraphs(within), Step::Method { m, a }) => {
                 let list = match within {
-                    Some((x, y)) => paths_in(s, x, y),
+                    Some((x, y)) => paths_in_all(s, x, y),
                     None => paths(s),
                 };
                 let pick = match m.as_str() {
