@@ -159,6 +159,10 @@ fn host_during_event(plugin: &str, name: &str, event: DocumentEvent, method: &st
     }
 }
 
+/// Most event workers alive at once across all plugins; beyond it an event is dropped with a log.
+const MAX_EVENT_WORKERS: usize = 64;
+static EVENT_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Sends `event` with `params` to every plugin that declared it, each on a thread of its own, and
 /// returns at once with how many plugins it went to.
 pub fn send_event(event: DocumentEvent, params: Json) -> usize {
@@ -171,7 +175,19 @@ pub fn send_event(event: DocumentEvent, params: Json) -> usize {
         let params = params.clone();
         let flight = Flight::start();
         let id = plugin.manifest.id.clone();
+        if EVENT_WORKERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= MAX_EVENT_WORKERS {
+            EVENT_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            log::warn!("add-in {id}: dropped {}: too many event workers are running", event.method());
+            continue;
+        }
         let spawned = std::thread::Builder::new().name(format!("plugin-{id}-event")).spawn(move || {
+            struct Done;
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    EVENT_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let _done = Done;
             let _flight = flight;
             let (pid, name) = (plugin.manifest.id.clone(), plugin.manifest.name.clone());
             let r = plugin.request_event(event.method(), params, event.timeout(), &mut |m, p| host_during_event(&pid, &name, event, m, p));
@@ -192,6 +208,7 @@ pub fn send_event(event: DocumentEvent, params: Json) -> usize {
             Ok(_) => sent += 1,
             Err(e) => {
                 // The closure (and the flight it holds) is dropped with the error.
+                EVENT_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 log::warn!("add-in {id}: can't send {}: {e}", event.method());
             }
         }
