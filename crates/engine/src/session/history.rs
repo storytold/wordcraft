@@ -63,7 +63,7 @@ impl Session {
         let before = (self.doc.clone(), self.sel.clone(), self.history.clone(), self.redo.clone(), self.typing_open, self.undo_evicted);
         // A grouped command may switch documents and edit one of them before failing: roll back
         // the parked documents too, not only the document that was active at entry.
-        let others_before = self.others.clone();
+        let others_before: Vec<_> = self.others.iter().map(|d| d.doc.clone()).collect();
         let column = self.column.clone();
         let pending = self.pending.clone();
         let pending_at = self.pending_at.clone();
@@ -104,7 +104,9 @@ impl Session {
                 let chat_changed = doc.chat != chat;
                 self.doc = doc;
                 self.doc.chat = chat;
-                self.others = others_before;
+                for (d, doc) in self.others.iter_mut().zip(others_before) {
+                    d.doc = doc;
+                }
                 self.sel = sel;
                 self.column = column;
                 self.history = history;

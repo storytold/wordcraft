@@ -414,10 +414,12 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
 
     let client_id = wordcraft_collab::new_client_id();
     let mut replica = Replica::new(client_id);
-    let mut joining = mode == "join";
+    // `join` with `path` merges that file into the room (the file opened above stays), so it is
+    // not a read-only join that replaces the document.
+    let mut joining = mode == "join" && path.is_none();
     let mut recovery_owned = false;
     let mut recovery_owner = 0;
-    if mode == "share" {
+    if mode == "share" || (mode == "join" && path.is_some()) {
         // The title: as given, else the file's name; an unsaved document has none.
         let title =
             title.clone().unwrap_or_else(|| s.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
