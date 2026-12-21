@@ -396,7 +396,10 @@ fn desugar(op: Option<&str>, p: &Partial) -> Option<Vec<Bound>> {
         (Some(">"), Some(mi), None) => vec![b(Op::Ge, bump_minor(p, mi)?)],
         (Some(">"), None, _) => vec![b(Op::Ge, bump_major(p)?)],
         (Some(">="), ..) => vec![b(Op::Ge, low)],
-        (Some("<"), ..) => vec![b(Op::Lt, low)],
+        (Some("<"), Some(_), Some(_)) => vec![b(Op::Lt, low)],
+        // A partial `<1.2` / `<1` excludes the named release's pre-releases, so its upper
+        // bound is `1.2.0-0` / `1.0.0-0` rather than the bare release.
+        (Some("<"), _, _) => vec![b(Op::Lt, upper(low))],
         // `<=1.2` is `<1.3.0`; `<=1` is `<2.0.0`.
         (Some("<="), Some(_), Some(_)) => vec![b(Op::Le, low)],
         (Some("<="), Some(mi), None) => vec![b(Op::Lt, upper(bump_minor(p, mi)?))],

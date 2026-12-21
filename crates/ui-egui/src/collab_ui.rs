@@ -172,6 +172,12 @@ pub fn share_button(app: &mut WordApp, ui: &Ui, r: Rect, resp: Response) -> Opti
 
 /// Circles for the people in the session, overlapping slightly: at most four, then "+N". Hovering
 /// one names them; clicking one goes to their caret or selection.
+/// Text colour with readable contrast on `bg` (black on light colours, white on dark ones).
+fn readable_on(bg: Color32) -> Color32 {
+    let l = 0.2126 * bg.r() as f32 + 0.7152 * bg.g() as f32 + 0.0722 * bg.b() as f32;
+    if l > 140.0 { Color32::BLACK } else { Color32::WHITE }
+}
+
 fn people(app: &mut WordApp, ui: &mut Ui, control_h: f32) {
     let t = Tokens::get(ui.ctx());
     let Some(room) = app.session.active_room() else { return };
@@ -203,7 +209,13 @@ fn people(app: &mut WordApp, ui: &mut Ui, control_h: f32) {
         ui.painter().circle_filled(c, d / 2.0, t.title_bar);
         ui.painter().circle_filled(c, d / 2.0 - 1.5, color(&user.color));
         let initials = user.initials();
-        ui.painter().text(c, Align2::CENTER_CENTER, initials, semibold(if user.initials().chars().count() > 1 { 9.0 } else { 10.5 }), Color32::WHITE);
+        ui.painter().text(
+            c,
+            Align2::CENTER_CENTER,
+            initials,
+            semibold(if user.initials().chars().count() > 1 { 9.0 } else { 10.5 }),
+            readable_on(color(&user.color)),
+        );
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &user.name));
         let tip = if peer.is_some() { user.name.clone() } else { crate::i18n::fmt(tl!("{name} (you)"), &[("name", &user.name)]) };
         if resp.on_hover_text(tip).clicked()
@@ -257,7 +269,7 @@ fn session_popover(ui: &mut Ui, app: &mut WordApp) {
         let row = ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 8.5, color(&user.color));
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, user.initials(), semibold(8.5), Color32::WHITE);
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, user.initials(), semibold(8.5), readable_on(color(&user.color)));
             let name = if peer.is_some() { user.name.clone() } else { crate::i18n::fmt(tl!("{name} (you)"), &[("name", &user.name)]) };
             ui.label(RichText::new(name).font(regular(12.0)).color(t.text));
         });
