@@ -67,6 +67,34 @@ fn clicking_a_recent_row_opens_its_document_from_home_and_open() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// #7338: the browser gives Browse the bytes and a display name. Opening a document and later
+/// commands must never turn that name into a path for Recent.
+#[test]
+fn browser_recent_never_records_a_picked_name_as_a_path() {
+    let files = Arc::new(ScriptedFiles::answering([Picked::Contents(vec![("Notes.txt".into(), b"Summer plans".to_vec())])]).in_browser());
+    let mut h = file_page(app_with_files(&files), "open");
+    h.get_by_label("Browse…").click();
+    h.run_steps(6);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Summer plans");
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    assert!(h.state().ui.recent.is_empty(), "{:?}", h.state().ui.recent);
+}
+
+/// Older preferences may already contain names. Neither page should offer them or promise
+/// that more files will appear. Browse and the template gallery remain available.
+#[test]
+fn browser_recent_hides_old_names_on_home_and_open() {
+    for page in ["home", "open"] {
+        let files = Arc::new(ScriptedFiles::new().in_browser());
+        let mut app = app_with_files(&files);
+        app.ui.recent = vec!["Unreachable.docx".into()];
+        let h = file_page(app, page);
+        assert!(recent_row(&h, "Unreachable.docx").is_none(), "{page}");
+        assert!(h.query_by_label("Recent").is_none(), "{page}");
+        h.get_by_label(if page == "open" { "Browse…" } else { "More templates →" });
+    }
+}
+
 /// #2938: opening a deleted file from Recent keeps File open and the page shows the error instead
 /// of closing it on a greyed-out window.
 #[test]
@@ -295,6 +323,22 @@ fn recovery_page_keeps_dismissed_copies_and_confirms_discard() {
     settle_recovery(&mut h);
     assert!(h.state().session.recovery_documents().is_empty());
     assert!(h.query_by_label("No recovery copies.").is_some());
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn reclaiming_save_backups_is_confirmed_first() {
+    let (app, root) = recovery_app();
+    let mut h = recovery_harness(app);
+    settle_recovery(&mut h);
+    h.state_mut().run("ui.recoveryReclaim", json!({})).unwrap();
+    h.run_steps(4);
+    assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("reclaimBackups")), "reclaiming is confirmed first");
+    h.state_mut().run("ui.recoveryReclaim", json!({"answer": "cancel"})).unwrap();
+    h.run_steps(4);
+    assert!(h.state().dialog_host.open_dialogs().iter().all(|d| d.key.as_deref() != Some("reclaimBackups")));
     drop(h);
     let _ = std::fs::remove_dir_all(root);
 }
@@ -909,20 +953,49 @@ fn print_preview_fills_the_page_beside_the_settings() {
     assert!((370.0..=420.0).contains(&column.width()), "the settings column is production's 380 pt: {column:?}");
 }
 
-/// #6639: when the whole side menu fits, About sits in its footer, below the last page row.
+/// #6639: when the whole side menu fits, footer actions sit below the last page row.
 #[test]
-fn about_stays_at_the_bottom_of_a_side_menu_that_fits() {
+fn footer_actions_stay_at_the_bottom_of_a_side_menu_that_fits() {
     let h = file_page(new_app(), "home");
     let about = h.get_by_label("About").rect();
     let options = h.get_by_label("Options").rect();
     assert!(about.min.y >= options.max.y, "About is below Options: {about:?} {options:?}");
     assert!(about.max.y <= 900.0, "About is inside the window: {about:?}");
-    // The menu is as tall as the window, so its footer is at the window's foot, not under Options.
-    assert!(about.max.y > 820.0, "About is at the foot of the window: {about:?}");
     let discord = h.get_by_label("Discord community").rect();
     assert!(discord.max.y <= about.min.y + 1.0, "the community link is above About: {discord:?} {about:?}");
     assert!((about.min.x - options.min.x).abs() < 1.0 && about.width() > 80.0, "About spans the menu: {about:?}");
     assert!((about.min.x - options.min.x).abs() < 1.0, "in the same column: {about:?} {options:?}");
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        let exit = h.get_by_label("Exit").rect();
+        assert!(exit.min.y >= about.max.y, "Exit follows About: {about:?} {exit:?}");
+        assert!(exit.max.y <= 900.0 && exit.max.y > 820.0, "Exit is at the foot of the window: {exit:?}");
+        assert!((exit.min.x - about.min.x).abs() < 1.0, "Exit spans the menu: {about:?} {exit:?}");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    assert!(about.max.y > 820.0, "About remains at the foot of the window: {about:?}");
+}
+
+/// The Windows/Linux File Exit row is a direct app quit on both the empty Start screen and a
+/// populated File page. It is an action, not another Backstage destination.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn exit_quits_from_the_empty_start_screen_and_populated_file_page() {
+    assert!(super::PAGES.iter().all(|(id, _, _)| *id != "exit"), "Exit is not a navigable page");
+
+    let mut empty = new_app();
+    empty.start_screen();
+    let mut cases = vec![(harness(empty, egui::vec2(1440.0, 900.0)), false)];
+    cases.push((file_page(new_app(), "home"), true));
+
+    for (mut h, has_document) in cases {
+        assert_eq!(h.state().has_document(), has_document);
+        assert!(h.state().ui.backstage && h.state().ui.backstage_page == "home");
+        h.get_by_label("Exit").click();
+        h.run_steps(4);
+        assert!(h.state().quit_requested, "Exit dispatches ui.quit with has_document={has_document}");
+        assert_eq!(h.state().ui.backstage_page, "home", "Exit did not navigate to a fake page");
+    }
 }
 
 /// The side menu is production's rail: 200 pt wide (five rail columns, `LeastWidth::SideMenu`), its page rows about
@@ -958,7 +1031,7 @@ fn export_refusal_shows_on_the_export_page() {
     h.run_steps(4);
     assert!(h.state().ui.backstage, "still on the Export page");
     assert!(err.contains("letter.xml already exists"), "{err}");
-    h.get_by_label(err.as_str());
+    assert!(page_text_exists(&h, err.as_str()), "the page says it");
     assert_eq!(std::fs::read_to_string(dir.join("letter.xml")).unwrap(), "taken", "nothing replaced");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -979,9 +1052,60 @@ fn export_refusal_shows_on_the_print_page() {
     h.run_steps(4);
     assert!(h.state().ui.backstage, "still on the Print page");
     assert!(err.contains("letter.xml already exists"), "{err}");
-    h.get_by_label(err.as_str());
+    assert!(page_text_exists(&h, err.as_str()), "the page says it");
     assert_eq!(std::fs::read_to_string(dir.join("letter.xml")).unwrap(), "taken", "nothing replaced");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The page's own text with this label, apart from the live region that repeats it.
+fn page_text_exists(h: &egui_kittest::Harness<'_, WordApp>, label: &str) -> bool {
+    use egui_kittest::kittest::NodeT;
+    h.query_all_by_label(label).any(|n| n.accesskit_node().data().live().is_none())
+}
+
+/// Whether a polite live region in the tree says exactly this.
+fn is_announced(h: &egui_kittest::Harness<'_, WordApp>, text: &str) -> bool {
+    use egui_kittest::kittest::NodeT;
+    h.query_all_by(|n| n.data().live() == Some(egui::accesskit::Live::Polite)).any(|n| n.accesskit_node().value().as_deref() == Some(text))
+}
+
+/// #10291: the exported format can be selected by keyboard and a browser write failure is
+/// exposed in the File page's tree while that page hides the status bar, and announced to
+/// screen readers since focus stays on the format button.
+#[test]
+fn web_export_reports_delivery_failure_on_the_file_page() {
+    for page in ["export", "print"] {
+        let files = Arc::new(ScriptedFiles::held().in_browser());
+        let mut h = file_page(app_with_files(&files), page);
+        let activate = |h: &mut egui_kittest::Harness<'_, WordApp>| {
+            h.get_by_label("PDF document (*.pdf)").focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(4);
+        };
+        activate(&mut h);
+        assert_eq!(files.requests().len(), 1, "a save was requested on {page}");
+        assert!(h.state().export_error.is_empty());
+        assert!(h.state().status.as_ref().is_none_or(|status| !status.text.starts_with("Exported")), "the save is still pending");
+        activate(&mut h);
+        assert_eq!(files.requests().len(), 1, "a second click does not overwrite the pending request");
+        let busy = h.state().export_error.clone();
+        assert!(!busy.is_empty());
+        assert!(page_text_exists(&h, &busy), "{page}: the page says it");
+        assert!(is_announced(&h, &busy), "{page}: the refusal is announced to screen readers");
+        files.answer(Picked::Failed("host refused".into()));
+        h.run_steps(4);
+        let error = h.state().export_error.clone();
+        assert!(error.contains("host refused"), "{page}: {error}");
+        assert!(page_text_exists(&h, &error), "{page}: the page says it");
+        assert!(is_announced(&h, &error), "{page}: the delivery failure is announced to screen readers");
+
+        activate(&mut h);
+        assert_eq!(files.requests().len(), 2, "retry on {page}");
+        files.answer(Picked::Cancelled);
+        h.run_steps(4);
+        assert!(!page_text_exists(&h, &error), "cancellation clears the previous export error");
+    }
 }
 
 /// A cancelled export dialog drops an earlier refusal: it is not news any more.
@@ -1118,6 +1242,26 @@ fn deleting_from_recent_after_moving_down_removes_the_focused_row() {
     h.run_steps(4);
     assert_eq!(h.state().ui.recent, ["reports/first.docx"]);
     assert!(h.state().ui.backstage, "moving the lead must not open a file");
+}
+
+/// #10815: Home and Open show the same empty Recent list. Both should use the
+/// document message already translated in the Swedish WordCraft catalog.
+#[test]
+fn swedish_recent_message_on_home_and_open() {
+    use crate::i18n;
+    let Some(lang) = i18n::Lang::from_code("sv") else {
+        return; // A build without the Swedish catalog.
+    };
+    let source = "Documents you open will show up here.";
+    let translated = i18n::tr(lang, source);
+    assert_ne!(translated, source);
+    for page in ["home", "open"] {
+        let mut a = new_app();
+        a.ui.language = "sv".into();
+        let h = file_page(a, page);
+        assert!(page_text_exists(&h, translated), "{page} should show {translated:?}");
+        assert!(h.query_by_label("Files you open show here.").is_none());
+    }
 }
 
 /// File › Open presents the recent list without thumbnail letterboxing (#7372).

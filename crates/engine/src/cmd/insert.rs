@@ -5,7 +5,7 @@ use wordcraft_doc::para::{Float, InlineObject, ShapeKind, Wrap};
 use wordcraft_doc::props::{Align, Border, Borders, CharProps, Rgb, TabAlign, TabStop, TextColor};
 use wordcraft_doc::{Block, Paragraph, PartKind, Path, Pos, StoryRef, Table, para_block};
 
-use super::{delete_selection, sel_result, split_para, type_text, type_text_with_lang};
+use super::{canvas::check_member_replacement, delete_selection, sel_result, text::page_break, type_text, type_text_with_lang};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 mod header_footer;
@@ -31,15 +31,13 @@ pub(crate) use objects::{image_ext, picture};
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("insert.pageBreak", "Page Break", "Insert › Pages", |s, _| {
-            type_text(s, "\u{000C}")?;
-            sel_result(s)
+            check_member_replacement(s)?;
+            page_break(s)
         }),
         CommandSpec::new("insert.blankPage", "Blank Page", "Insert › Pages", |s, _| {
-            type_text(s, "\u{000C}")?;
-            let at = s.sel.focus.clone();
-            let at = split_para(s, &at)?;
-            s.doc.insert_text(&at, "\u{000C}", &CharProps::default())?;
-            s.sel = Selection::caret(at);
+            check_member_replacement(s)?;
+            page_break(s)?;
+            page_break(s)?;
             sel_result(s)
         }),
         CommandSpec::new("insert.coverPage", "Cover Page", "Insert › Pages", cover_page).params(r#"{"title"?: string, "subtitle"?: string, "author"?: string}"#),
@@ -147,6 +145,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let doc = crate::io::open_path(std::path::Path::new(path)).map_err(CmdError::Failed)?;
             // The file's pictures, lists and styles come along (its own keys and ids mean nothing here).
             let mut frag = s.doc.adopt(doc);
+            // Its radio form ids are numbered per file too: give each form an id unused here, so a
+            // group of the same name stays a group of its own (#11442). No open document has id 0.
+            frag.record_radio_origin(0);
+            s.remap_pasted_radio_forms(&mut frag)?;
             super::paste::unlink_sections(&mut frag.blocks);
             let at = delete_selection(s)?;
             let end = s.doc.insert_fragment(&at, &frag)?;
