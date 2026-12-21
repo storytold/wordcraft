@@ -1141,9 +1141,9 @@ fn unbalanced(nodes: &[MNode], depth: usize) -> bool {
     })
 }
 
-/// Characters that make typed LaTeX text build up into structures or symbols.
+/// Characters that make typed LaTeX text build up into structures, symbols, or normalized spacing.
 fn latex_builds(s: &str) -> bool {
-    s.chars().any(|c| matches!(c, '\\' | '^' | '_' | '{' | '}' | '~') || crate::math::is_nary_char(c))
+    s.chars().any(|c| matches!(c, '\\' | '^' | '_' | '{' | '}' | '~' | ' ' | '\t' | '\n' | '\r') || crate::math::is_nary_char(c))
 }
 
 /// A plain math run that LaTeX build-up may rewrite. Already-built structures stay as nodes:
@@ -1274,6 +1274,9 @@ fn build_up_latex(root: &mut Arg, pos: &MathPos) -> Option<MathPos> {
         if let MNode::Run(r) = n {
             text.push_str(&r.text);
         }
+    }
+    if text.chars().nth(crate::math_latex::MAX_LATEX_CHARS).is_some() {
+        return None;
     }
     if !latex_builds(&text) || !crate::math_latex::has_balanced_braces(&text) {
         return None;
@@ -1884,6 +1887,51 @@ mod tests {
         let original = eq.clone();
         assert_eq!(build_up(&mut eq, &MathPos::new(vec![], 6), true), None);
         assert_eq!(eq, original);
+    }
+
+    #[test]
+    fn build_up_latex_guards_max_chars_without_truncating() {
+        use crate::math_latex::MAX_LATEX_CHARS;
+
+        for suffix in ["{tail", "x^{10}"] {
+            let text = format!("{}{suffix}", "a".repeat(MAX_LATEX_CHARS));
+            let mut eq = vec![MNode::Run(MRun::new(text))];
+            let original = eq.clone();
+            let end = MathPos::new(vec![], units(&eq));
+            assert_eq!(build_up(&mut eq, &end, true), None, "suffix={suffix}");
+            assert_eq!(eq, original, "suffix={suffix}");
+        }
+
+        let prefix_len = MAX_LATEX_CHARS - 6;
+        let text = format!("{}x^{{10}}", "a".repeat(prefix_len));
+        assert_eq!(text.chars().count(), MAX_LATEX_CHARS);
+        let mut eq = vec![MNode::Run(MRun::new(text))];
+        let end = MathPos::new(vec![], units(&eq));
+        assert!(build_up(&mut eq, &end, true).is_some());
+        assert_eq!(eq.len(), 2);
+        assert!(matches!(eq.first(), Some(MNode::Run(r)) if r.text.len() == prefix_len && r.text.bytes().all(|b| b == b'a')));
+        assert!(
+            matches!(eq.get(1), Some(MNode::Script { kind: ScriptKind::Sup, base, sup, .. }) if to_linear(base) == "x" && to_linear(sup) == "10")
+        );
+    }
+
+    #[test]
+    fn build_up_latex_normalizes_whitespace_and_keeps_control_space() {
+        let mut eq = vec![MNode::Run(MRun::new("x y"))];
+        let end = MathPos::new(vec![], units(&eq));
+        assert!(build_up(&mut eq, &end, true).is_some());
+        assert_eq!(eq, vec![MNode::Run(MRun::new("xy"))]);
+
+        let mut eq = vec![MNode::Run(MRun::new(r"a\ b"))];
+        let end = MathPos::new(vec![], units(&eq));
+        let p = build_up(&mut eq, &end, true).expect("control space should build up");
+        assert_eq!(
+            eq,
+            vec![MNode::Run(MRun::new("a")), MNode::Run(MRun { text: " ".into(), lit: true, ..Default::default() }), MNode::Run(MRun::new("b"))]
+        );
+        let built = eq.clone();
+        assert_eq!(build_up(&mut eq, &p, true), None);
+        assert_eq!(eq, built);
     }
 
     #[test]

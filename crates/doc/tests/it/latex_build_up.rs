@@ -16,7 +16,7 @@ use wordcraft_doc::props::Rgb;
 const NARY_STOP_OPS: &[char] = &['+', '-', '=', '<', '>', ',', ';', '&'];
 
 fn has_latex_trigger(s: &str) -> bool {
-    s.chars().any(|c| matches!(c, '\\' | '^' | '_') || is_nary_char(c))
+    s.chars().any(|c| matches!(c, '\\' | '^' | '_' | ' ' | '\t' | '\n' | '\r') || is_nary_char(c))
 }
 
 fn arb_nary_char() -> BoxedStrategy<char> {
@@ -648,9 +648,40 @@ proptest! {
                     prop_assert!(false, "expected Script wrapping prev, got {:?}", eq);
                     return Ok(());
                 };
-                prop_assert_eq!(base.as_slice(), std::slice::from_ref(&prev));
+                let mut expected_prev = prev.clone();
+                if let MNode::Nary { lim_loc, .. } = &mut expected_prev {
+                    match kind {
+                        PostfixKind::Limits => *lim_loc = Some(LimLoc::UndOvr),
+                        PostfixKind::Nolimits => *lim_loc = Some(LimLoc::SubSup),
+                        _ => {}
+                    }
+                }
+                prop_assert_eq!(base.as_slice(), std::slice::from_ref(&expected_prev));
                 assert_runs_bold(sub, want_bold, "wrapped sub")?;
                 assert_runs_bold(sup, want_bold, "wrapped sup")?;
+            }
+        }
+
+        // Standalone `\limits` and `\nolimits` update limit placement on both empty and filled n-aries.
+        if let MNode::Nary { chr, grow, sub_hide, sup_hide, sub, sup, e, .. } = &prev {
+            for (cmd, expected_loc) in [(r"\limits", LimLoc::UndOvr), (r"\nolimits", LimLoc::SubSup)] {
+                let mut lim_eq = vec![prev.clone()];
+                let caret = insert_text(&mut lim_eq, &MathPos::new(Vec::new(), 1), cmd, TypeStyle::default());
+                let lim_res = build_up(&mut lim_eq, &caret, true);
+                prop_assert!(lim_res.is_some(), "expected standalone {} build-up for {:?}", cmd, prev);
+                prop_assert_eq!(lim_eq.len(), 1, "unexpected extra nodes for {}: {:?}", cmd, lim_eq);
+                let Some(MNode::Nary { chr: c2, lim_loc, grow: g2, sub_hide: sh2, sup_hide: sph2, sub: s2, sup: sp2, e: e2 }) = lim_eq.first() else {
+                    prop_assert!(false, "expected Nary after {}, got {:?}", cmd, lim_eq);
+                    return Ok(());
+                };
+                prop_assert_eq!(c2, chr);
+                prop_assert_eq!(*lim_loc, Some(expected_loc));
+                prop_assert_eq!(g2, grow);
+                prop_assert_eq!(sh2, sub_hide);
+                prop_assert_eq!(sph2, sup_hide);
+                prop_assert_eq!(s2, sub);
+                prop_assert_eq!(sp2, sup);
+                prop_assert_eq!(e2, e);
             }
         }
 
