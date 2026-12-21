@@ -475,7 +475,7 @@ fn classify_doctype_entry(
     observation_contract! {
         rules: "-";
         collections: "field.content_types*2,type.HashMap*1,type.HashSet*2";
-        scope: "form-dependent part-role classification for XML-DOCTYPE matrix lookup; preserves base precedence when an entry matches multiple roles: internal forms check diagram definition paths and canonical footnotes relationships first, external forms check XHTML altChunk relationship and content-type evidence first, and otherwise adverse roles take precedence over non-adverse roles for that form using resolved main-document ownership, part content types, customXml targets, or uniquely resolved relationships owners";
+        scope: "form-dependent part-role classification for XML-DOCTYPE matrix lookup; preserves base precedence when an entry matches multiple roles: a part established as a package relationships part (canonical _rels name, or _rels/.rels) is graded by its relationships role regardless of how its declared content type is spelled, so the XHTML altChunk exception applies only to parts not established as relationships parts; internal forms check diagram definition paths and canonical footnotes relationships first, external forms check XHTML altChunk relationship and content-type evidence first for non-relationships parts, and otherwise adverse roles take precedence over non-adverse roles for that form using resolved main-document ownership, part content types, customXml targets, or uniquely resolved relationships owners";
         loss: "incomplete archive discovery or non-unique relationships owner withholds observed owner roles";
         fallback: "unclassified parts, Other declaration forms, and non-unique relationships owners return None and route through XML_DOCTYPE_UNMEASURED";
         package_loss: "independent";
@@ -506,7 +506,13 @@ fn classify_doctype_entry(
             return if has_unique_rels_owner(pkg, owner) { Some(DoctypeRole::FootnotesRels) } else { None };
         }
     }
+    // A relationships part is graded by its relationships role regardless of how its
+    // declared content type is spelled: the XHTML altChunk exception applies only to
+    // parts not established as relationships parts, so it must not pre-empt the
+    // relationships-owner resolution below for a canonical rels part (or _rels/.rels).
+    let is_rels_part = rels_owner.is_some() || entry_name.eq_ignore_ascii_case("_rels/.rels");
     if matches!(form, DoctypeForm::ExternalOnly(_))
+        && !is_rels_part
         && entry_essence == Some("application/xhtml+xml")
         && alt_chunk_targets.get_or_insert_with(|| relationship_targets(pkg, "aFChunk")).contains(lower.as_str())
     {
@@ -11274,6 +11280,58 @@ mod budget_tests {
                     Some(DoctypeRole::XhtmlAltChunk)
                 ),
                 "xhtml internal {ct} must classify as XhtmlAltChunk"
+            );
+        }
+    }
+
+    /// #11414 fix round (CodeRabbit on PR #11657): a canonical relationships part whose
+    /// declared content type is spelled as XHTML (exact or parameter-bearing) must be
+    /// graded by its relationships role, not by the XHTML altChunk exception, even when
+    /// an aFChunk relationship targets the rels part itself. Scope decision: precedence
+    /// for relationships parts is GENERAL, not parameter-only -- a part established as a
+    /// package relationships part by its canonical _rels name is a relationships part
+    /// however its (erroneous) declared content type is spelled, and the loader reads it
+    /// as relationships; letting the exact-XHTML spelling keep the tolerated altChunk
+    /// grade would leave the same identity-over-declaration defect in place for the
+    /// exact spelling. This therefore also changes the exact-XHTML base case for a
+    /// rels part from Warning to the relationships-role Error.
+    #[test]
+    fn rels_part_with_xhtml_content_type_keeps_relationships_doctype_role() {
+        let pub_dtd = r#"<!DOCTYPE Relationships PUBLIC "-//TEST//DTD RELS//EN" "urn:test">"#;
+        let run_rels = |ct: &str| {
+            let types = format!(
+                r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/_rels/document.xml.rels" ContentType="{ct}"/></Types>"#,
+                package::MAIN_CONTENT_TYPE
+            );
+            let rels_body = format!(
+                r#"<?xml version="1.0"?>{pub_dtd}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rChunk" Type="{NS_R}/aFChunk" Target="_rels/document.xml.rels"/></Relationships>"#
+            );
+            tiny_zip(&[
+                ("[Content_Types].xml", types.into_bytes()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", rels_body.into_bytes()),
+            ])
+        };
+        // Normal relationships content type: control, Error on base and head alike.
+        // Exact XHTML and parameter-bearing XHTML: both must give the same
+        // relationships-role Error, never the tolerated altChunk Warning.
+        for ct in [
+            "application/vnd.openxmlformats-package.relationships+xml",
+            "application/xhtml+xml",
+            "application/xhtml+xml; charset=utf-8",
+            "APPLICATION/XHTML+XML; Charset=UTF-8",
+        ] {
+            let report = validate_bytes(&run_rels(ct));
+            let dt = report
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/_rels/document.xml.rels"))
+                .unwrap_or_else(|| panic!("rels {ct} missing XML-DOCTYPE: {report:?}"));
+            assert_eq!(
+                (dt.severity, dt.evidence),
+                (Severity::Error, Evidence::ByConstruction),
+                "rels part declared as {ct} must keep its relationships-role grade: {report:?}"
             );
         }
     }
