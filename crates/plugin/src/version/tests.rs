@@ -183,3 +183,13 @@ fn ranges_describe_themselves() {
     assert!(!Range::parse("^1").unwrap().allows_prereleases());
     assert!(Range::parse(">=1.0.0-rc.1").unwrap().allows_prereleases());
 }
+
+#[test]
+fn comparator_local_prerelease_restrictions_follow_cargo() {
+    let exact = Range::parse("=1.2, >=1.2.1-alpha").unwrap();
+    assert!(!exact.matches(&v("1.2.1-alpha")), "partial exact still excludes pre-releases");
+    let caret = Range::parse("^1.2, >=1.2.0-alpha").unwrap();
+    assert!(caret.matches(&v("1.2.0-alpha")), "partial caret admits a named pre-release");
+    let tilde = Range::parse("~1.2, >=1.2.0-alpha").unwrap();
+    assert!(tilde.matches(&v("1.2.0-alpha")), "partial tilde admits a named pre-release");
+}
