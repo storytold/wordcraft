@@ -501,11 +501,16 @@ fn form(ui: &mut Ui, d: &mut PluginDialog) -> bool {
                     // indenting for code, scrolling past its height; bounded like the add-in's value.
                     let label = ui.label(&f.label);
                     let rows = f.rows.unwrap_or(wordcraft_plugin::dialog::DEFAULT_ROWS);
+                    let edit_id = ui.make_persistent_id(("plugin-field", i));
+                    // Tab indents here (the field keeps focus), so Ctrl+Tab is the way out for a
+                    // keyboard user. Consume it before the editor sees it, or the tab is inserted
+                    // as well as the focus moving.
+                    let ctrl_tab = ui.memory(|m| m.has_focus(edit_id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab));
                     let mut edit = egui::TextEdit::multiline(text)
                         .desired_width(520.0)
                         .desired_rows(usize::from(rows))
                         .char_limit(wordcraft_plugin::dialog::MAX_MULTILINE_VALUE)
-                        .id_salt(("plugin-field", i));
+                        .id(edit_id);
                     if f.code {
                         edit = edit.code_editor();
                     }
@@ -517,9 +522,7 @@ fn form(ui: &mut Ui, d: &mut PluginDialog) -> bool {
                         .show(ui, |ui| ui.add(edit).labelled_by(label.id))
                         .inner;
                     in_multiline |= r.has_focus();
-                    // Tab indents here (the field keeps focus), so Ctrl+Tab is the way out for a
-                    // keyboard user: it moves on instead of cancelling the dialog.
-                    if r.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Tab)) {
+                    if ctrl_tab {
                         r.surrender_focus();
                         focus_next = Some(i + 1);
                     }
