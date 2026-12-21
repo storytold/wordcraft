@@ -103,10 +103,13 @@ fn note(edit: Edit) {
 }
 
 /// Moves a saved position through `edit`.
-fn shift_pos(pos: &mut Pos, edit: &Edit) {
+fn shift_pos(pos: &mut Pos, edit: &Edit, at_end: bool) {
+    if pos.story != StoryRef::Body {
+        return;
+    }
     if let Edit::Text(path, off, delta) = edit
         && path == &pos.path
-        && pos.off >= *off
+        && (pos.off > *off || (at_end && pos.off == *off))
     {
         pos.off = (pos.off as isize + delta).max(0) as usize;
     }
@@ -304,9 +307,10 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
                 // Shift the saved user selection through this action's edits before restoring it.
                 if !keep_selection {
                     let edits = EDITS.with(|e| e.borrow().1.clone());
+                    let collapsed = user_sel.anchor == user_sel.focus;
                     for edit in &edits[reconciled..] {
-                        shift_pos(&mut user_sel.anchor, &edit.1);
-                        shift_pos(&mut user_sel.focus, &edit.1);
+                        shift_pos(&mut user_sel.anchor, &edit.1, collapsed);
+                        shift_pos(&mut user_sel.focus, &edit.1, true);
                     }
                     reconciled = edits.len();
                 }
@@ -318,6 +322,7 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
                     s.sel.anchor = s.doc.clamp(&s.sel.anchor);
                     s.sel.focus = s.doc.clamp(&s.sel.focus);
                 }
+                reconciled = EDITS.with(|e| e.borrow().1.len());
                 results.push(v);
             }
             Err(OfficeError(code, message)) => {
@@ -1078,7 +1083,7 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
     } else {
         // The paste path skips a field end before inserting: record the edit where the text
         // actually starts, not before the marker bytes.
-        let insert_at = s.doc.past_field_ends(&at);
+        let insert_at = if at == to { s.doc.past_field_ends(&at) } else { at.clone() };
         run(s, "edit.pasteText", json!({"text": text}))?;
         if !text.contains('\n') && !text.contains('\r') && s.sel.focus.path == insert_at.path {
             note(Edit::Text(insert_at.path.clone(), insert_at.off, (s.sel.focus.off as isize - insert_at.off as isize).max(0)));

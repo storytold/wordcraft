@@ -94,7 +94,7 @@ pub fn track(app: &mut WordApp) {
     let open = app.session.view.chat_pane;
     let st = &mut app.collab.chat;
     let (seen_doc, seen_last, seen_cleared) = st.seen.clone();
-    if seen_doc != doc || seen_cleared != cleared || seen_last.is_none() {
+    if seen_doc != doc || seen_cleared != cleared {
         // Another document, or the chat was cleared: start counting from here.
         st.seen = (doc, last, cleared);
         st.unread = 0;

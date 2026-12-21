@@ -131,11 +131,6 @@ impl Awareness {
             if id == self.client_id {
                 continue;
             }
-            // A client we never saw with no state is not a peer: storing it would let one
-            // packet's null entries grow the map without bound.
-            if state.is_none() && !self.peers.contains_key(&id) {
-                continue;
-            }
             if !self.peers.contains_key(&id) && self.peers.len() >= MAX_PEERS {
                 return Err(CollabError::Corrupt("awareness: too many clients".into()));
             }

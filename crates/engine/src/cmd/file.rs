@@ -514,6 +514,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     // Check the redirected destination once more at commit time: a file may have appeared there
     // while the document was being prepared.
     if renamed.is_some() && (as_copy || s.path.as_deref() != Some(path.as_path())) && crate::io::is_regular_file(&path).is_some() {
+        (s.doc.settings.zoom, s.doc.core.last_modified_by, s.doc.core.created, s.doc.core.modified, s.doc.core.revision) = before_stamp;
         return Err(CmdError::Failed(format!(
             "this document has macros, so it is saved as {}, and a file with that name already exists: choose another name",
             path.display()
