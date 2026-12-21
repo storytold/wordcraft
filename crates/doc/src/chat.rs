@@ -264,9 +264,16 @@ impl Chat {
     /// `chat.delete`: the author only; the entry stays without its text.
     pub fn delete(&mut self, id: &str, author: &str) -> Result<(), String> {
         let i = self.check_own(id, author)?;
+        let before = self.messages.get(i).map(|m| (m.text.clone(), m.edited));
         if let Some(m) = self.messages.get_mut(i) {
             m.text = None;
             m.deleted = true;
+        }
+        if self.to_part_bytes().len() > MAX_PART_BYTES {
+            if let (Some(before), Some(m)) = (before, self.messages.get_mut(i)) {
+                (m.text, m.edited) = before;
+            }
+            return Err(format!("the chat part is larger than {} MiB", MAX_PART_BYTES >> 20));
         }
         Ok(())
     }

@@ -650,7 +650,13 @@ impl Replica {
             if let Ok(u) = Update::decode_v1(&h) {
                 match self.integrate(u) {
                     Ok(()) if charged => self.account(h.len())?,
-                    Ok(()) => self.state_bytes = self.full_state().len(),
+                    Ok(()) => {
+                        let size = self.full_state().len();
+                        if size > crate::MAX_UPDATE {
+                            return Err(CollabError::TooLarge(size));
+                        }
+                        self.state_bytes = size;
+                    }
                     Err(e @ CollabError::TooLarge(_)) => return Err(e),
                     Err(e) => log::warn!("collab: a held update failed: {e}"),
                 }
