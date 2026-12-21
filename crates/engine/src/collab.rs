@@ -1205,7 +1205,12 @@ fn read_recovery(s: &Session, plugin: &str, room: &str) -> Option<(Vec<u8>, u64)
         return None;
     }
     let state = wordcraft_collab::b64_decode(v.get("update")?.as_str()?).ok()?;
-    Some((state, v.get("owner").and_then(Json::as_u64).unwrap_or(0)))
+    let owner = v.get("owner").and_then(Json::as_u64).unwrap_or(0);
+    // Restoring a checkpoint is a live claim on it: renew a lease so a departing writer does
+    // not delete the file before this session finishes restoring.
+    let name = recovery_name(plugin, room);
+    let _ = room_file::renew_lease(dir, &name, owner ^ 0x9e37_79b9_7f4a_7c15, 120_000);
+    Some((state, owner))
 }
 
 fn remove_recovery(s: &Session, plugin: &str, room: &str, owner: u64, lease: u64) {
