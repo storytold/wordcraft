@@ -478,7 +478,11 @@ pub(crate) fn adopt_fragment_styles(
             s.doc.styles.get(id).is_none()
                 && source_styles.get(id).is_some_and(|st| st.para_change.is_some() || st.chr_change.is_some())
         });
-        let carry = (has_tracked_style || frag_has_revisions) && revisions_differ(s, source_revisions);
+        // #10131 review: even when the revision records match, a cross-document paste
+        // must carry revisions so tracked moves are separated from the destination's
+        // existing moves with the same metadata (#10131 review, finding paste.rs:481).
+        let cross_doc = frag.source != Some(s.document_id());
+        let carry = (has_tracked_style || frag_has_revisions || cross_doc) && revisions_differ(s, source_revisions);
         if carry {
             // #10131 review: import only the revision records the pasted content actually
             // references (fragment indices + the tracked changes of the styles being imported)

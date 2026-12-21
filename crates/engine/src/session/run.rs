@@ -176,7 +176,11 @@ impl Session {
         let blocks_before = guard.then(|| self.building_blocks.clone());
         let forced_tracking = spec.mutates && self.doc.settings.protection.as_deref() == Some("trackedChanges") && !self.doc.settings.track_changes;
         self.doc.settings.track_changes |= forced_tracking;
-        self.note_for_macro_and_repeat(id, spec.mutates, params);
+        // #10131 review: macro recording and Repeat note the command only after it
+        // succeeds (moved from before the handler): a refused section edit must not
+        // replace the previous Repeat action or abort a macro playback (#10131
+        // review, findings run.rs:111 + run.rs:329). The call happens after `result`
+        // is known (see below).
         // Capture the math state and caret before `leave_math_for_command` runs, so a failed
         // command that leaves an equation puts both (and `math_left`) back as they were.
         let math_before = self.math.clone();
@@ -322,6 +326,14 @@ impl Session {
         // template is input-driven, so it runs under the same panic guard as the command.
         if let Err(e) = self.settle_template(id, template_before, result.is_ok()) {
             result = Err(e);
+        }
+        // #10131 review: record the command for macro and Repeat only after it
+        // succeeded. A refused section edit must not replace the previous Repeat
+        // action or abort a macro playback (#10131 review, findings run.rs:111 +
+        // run.rs:329). `nav.select` is pure but selects a section; it is also
+        // recorded here, after success.
+        if result.is_ok() {
+            self.note_for_macro_and_repeat(id, spec.mutates, params);
         }
         // #10131 review: nav.select is pure but selects a section; record it only after it
         // succeeded so a failed call (an invalid path) does not abort the macro playback, and
