@@ -298,6 +298,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// Sets the add-in whose task pane is calling `office.sync` (settings privacy).
+    pub fn set_office_caller(&mut self, id: Option<&str>) {
+        self.office_caller = id.map(str::to_string);
+    }
+
     /// File name of the persisted custom dictionary inside the settings folder.
     pub const USER_DICT_FILE: &str = "custom-dictionary.txt";
 
