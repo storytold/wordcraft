@@ -894,10 +894,17 @@ fn hhea_line(ascender: i16, descender: i16, line_gap: i16) -> (f64, f64) {
 /// spacing, 11 and 20 pt): Times lines lie exactly as far apart as Times New Roman's (hhea 1825 /
 /// -443, gap 87 per 2048), Courier's as Courier New's (1705 / -615, no gap). On Windows, Word
 /// draws a "Times" document in Times New Roman anyway.
+///
+/// Apple's Helvetica (hhea 1577 / -471 per 2048, no gap, one em) borrows no Windows font's line:
+/// Word for Mac makes it 1.2 em, its own ascent and descent with a gap of 0.2 em above the ascent.
+/// Measured in Word for Mac's PDFs of public documents (the neurotic_docx_bench fixtures, #9320):
+/// lines 1.2 em apart at 9, 10, 11 and 12 pt, and a first line's baseline 0.97 em below the top
+/// margin at 9, 12 and 14 pt.
 fn borrowed_line(family: &str, upem: f64) -> Option<(f64, f64)> {
     let (a, d) = match family.trim().to_ascii_lowercase().as_str() {
         "times" => hhea_line(1825, -443, 87),
         "courier" => hhea_line(1705, -615, 0),
+        "helvetica" => (1577.0 + 0.2 * 2048.0, 471.0),
         _ => return None,
     };
     Some((a * upem / 2048.0, d * upem / 2048.0))
@@ -906,8 +913,8 @@ fn borrowed_line(family: &str, upem: f64) -> Option<(f64, f64)> {
 /// Line metrics for a face in font units: (ascent, descent), both positive, the way word
 /// processors measure single line spacing: the hhea values with the line gap above the ascent
 /// (Word puts the first baseline that far below the line top), falling back to OS/2
-/// usWinAscent/usWinDescent; Times and Courier borrow their Windows counterparts' (see
-/// [`borrowed_line`]).
+/// usWinAscent/usWinDescent; Times and Courier borrow their Windows counterparts', and Helvetica
+/// takes 1.2 em (see [`borrowed_line`]).
 pub fn line_metrics(face: &crate::FontFace) -> (f64, f64) {
     static CACHE: OnceLock<Mutex<HashMap<u32, (f64, f64)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -954,8 +961,11 @@ mod tests {
         assert_eq!(borrowed_line("Times", 2048.0), Some((1912.0, 443.0)));
         assert_eq!(borrowed_line(" times ", 1000.0), Some((1912.0 / 2.048, 443.0 / 2.048)));
         assert_eq!(borrowed_line("Courier", 2048.0), Some((1705.0, 615.0)));
-        // Only those two: the Windows fonts themselves, and other Mac fonts, keep their own.
-        for family in ["Times New Roman", "Courier New", "Helvetica", "Hoefler Text", "Palatino", ""] {
+        // Helvetica's line is taller than its one em, the extra above the ascent.
+        let (a, d) = borrowed_line("Helvetica", 2048.0).unwrap();
+        assert!(a + d > 2048.0 && d == 471.0);
+        // Only those: the Windows fonts themselves, and other Mac fonts, keep their own.
+        for family in ["Times New Roman", "Courier New", "Arial", "Helvetica Neue", "Hoefler Text", "Palatino", ""] {
             assert_eq!(borrowed_line(family, 2048.0), None, "{family}");
         }
     }
