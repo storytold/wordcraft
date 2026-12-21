@@ -17,6 +17,14 @@ fn open(dir: &std::path::Path) -> craft::settings::SharedSettings<Prefs> {
     craft::settings::SharedSettings::new(store)
 }
 
+/// A store on `dir` that saves as soon as it is handed a change, so that a frame's save step
+/// ([`WordApp::save_prefs_step`]) writes at once, as the running app does once its short wait has passed.
+fn open_now(dir: &std::path::Path) -> craft::settings::SharedSettings<Prefs> {
+    let options = craft::settings::OpenOptions::new(craft::settings::Location::Dir(dir.to_path_buf())).debounce(std::time::Duration::ZERO);
+    let (store, _) = craft::settings::SettingsStore::<Prefs>::open_with(options);
+    craft::settings::SharedSettings::new(store)
+}
+
 /// An old `ui.json` is imported once: good values are kept, junk reads as the default and is
 /// reported with its path, unknown keys are dropped, and old shapes migrate.
 #[test]
@@ -220,6 +228,26 @@ fn recent_list_edits_are_final_and_persist() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two WordCraft processes on one profile, both started before either picked a colour: the later one's
+/// save merges the earlier one's pick into the file, and its next save keeps it there, so both picks stay
+/// in Recent Colors; the later process shows the earlier one's pick too.
+#[test]
+fn recent_colours_picked_in_two_processes_are_both_kept() {
+    let dir = store_dir("recent-colours-two-processes");
+    let ctx = crate::test_harness::context();
+    let (mut first, mut second) = (app().with_settings(open_now(&dir)), app().with_settings(open_now(&dir)));
+    crate::colors::push_recent(&mut first.ui.recent_colors, "1F4E79");
+    first.save_prefs_step(&ctx);
+    crate::colors::push_recent(&mut second.ui.recent_colors, "C00000");
+    // The later process's save merges the earlier one's pick; its next frame saves again.
+    second.save_prefs_step(&ctx);
+    second.save_prefs_step(&ctx);
+    let kept = app().with_settings(open(&dir)).ui.recent_colors;
+    assert!(["1F4E79", "C00000"].iter().all(|c| kept.iter().any(|k| k == c)), "both picks stay in the file: {kept:?}");
+    assert!(second.ui.recent_colors.iter().any(|c| c == "1F4E79"), "the later process shows the earlier one's pick: {:?}", second.ui.recent_colors);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Pinned colours and Recent Colors are kept in the profile, not in a document: Pin is saved at
 /// once, and a fresh app on the same profile (a restart) shows the pinned colour first with its
 /// exact value, and so does a new document.
@@ -261,4 +289,44 @@ fn pin_color_refuses_junk_and_a_pin_past_the_limit() {
     assert_eq!(r["changed"], json!(true));
     assert_eq!(a.ui.recent_colors.first().map(String::as_str), Some("000011"), "the unpinned colour is the newest pick");
     assert!(!a.ui.pinned_colors.iter().any(|c| c == "000011"));
+}
+
+/// The pins of two WordCraft processes on one profile are both kept: the later process's Pin merges the
+/// earlier one's pin into the file, its next save keeps it there, and it shows both pins.
+#[test]
+fn pins_made_in_two_processes_are_both_kept() {
+    let dir = store_dir("pinned-colours-two-processes");
+    let ctx = crate::test_harness::context();
+    let (mut first, mut second) = (app().with_settings(open_now(&dir)), app().with_settings(open_now(&dir)));
+    first.run("ui.pinColor", json!({"color": "1F4E79"})).unwrap();
+    second.run("ui.pinColor", json!({"color": "C00000"})).unwrap();
+    second.save_prefs_step(&ctx);
+    let (navy, red) = (wordcraft_doc::Rgb(0x1F, 0x4E, 0x79), wordcraft_doc::Rgb(0xC0, 0, 0));
+    let kept = crate::colors::Palette::of(&app().with_settings(open(&dir)));
+    assert!(kept.pinned == 2 && [navy, red].iter().all(|c| kept.recent.contains(c)), "both pins stay in the file: {kept:?}");
+    let shown = crate::colors::Palette::of(&second);
+    assert!(shown.pinned == 2 && shown.recent.contains(&navy), "the later process shows the earlier one's pin: {shown:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An Unpin in one WordCraft process stays done after another process on the same profile saves: the
+/// colour stays unpinned and in Recent Colors, in the file and in the later process, which pinned a colour
+/// of its own meanwhile. Unpin moves the colour from the pins to the recent colours, so both must be kept.
+#[test]
+fn an_unpin_made_in_another_process_stays_done() {
+    let dir = store_dir("unpin-two-processes");
+    let ctx = crate::test_harness::context();
+    let mut first = app().with_settings(open_now(&dir));
+    first.run("ui.pinColor", json!({"color": "1F4E79"})).unwrap();
+    let mut second = app().with_settings(open_now(&dir));
+    first.run("ui.pinColor", json!({"color": "1F4E79", "value": false})).unwrap();
+    second.run("ui.pinColor", json!({"color": "C00000"})).unwrap();
+    second.save_prefs_step(&ctx);
+    let navy = wordcraft_doc::Rgb(0x1F, 0x4E, 0x79);
+    let (kept, shown) = (crate::colors::Palette::of(&app().with_settings(open(&dir))), crate::colors::Palette::of(&second));
+    for (whose, row) in [("the file", kept), ("the later process", shown)] {
+        let at = row.recent.iter().position(|c| *c == navy);
+        assert!(at.is_some_and(|at| at >= row.pinned), "{whose} keeps the colour unpinned, in Recent Colors: {row:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

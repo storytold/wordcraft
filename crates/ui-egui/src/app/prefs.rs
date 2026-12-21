@@ -1,4 +1,4 @@
-use craft::settings::{LoadReport, SaveStatus, SharedSettings};
+use craft::settings::{LoadReport, SaveStatus, SettingsStore, SharedSettings};
 use craft::ui::notices::{SaveResult, SettingsLoad};
 use craft::ui::shell::ScreenMode;
 
@@ -119,7 +119,9 @@ impl WordApp {
         let result = {
             let mut store = settings.lock();
             store.set(current);
-            store.tick(craft::ui::runtime::motion::now())
+            let result = store.tick(craft::ui::runtime::motion::now());
+            self.take_merged_recent_and_pinned_colors(&mut store);
+            result
         };
         if let Some(at) = result.next_deadline {
             ctx.request_repaint_after(at.saturating_duration_since(craft::ui::runtime::motion::now()));
@@ -139,7 +141,9 @@ impl WordApp {
         let current = self.prefs();
         let mut store = settings.lock();
         store.set(current);
-        match store.flush() {
+        let flushed = store.flush();
+        self.take_merged_recent_and_pinned_colors(&mut store);
+        match flushed {
             Ok(()) => Some(Ok(())),
             Err(e) => {
                 drop(store);
@@ -147,6 +151,19 @@ impl WordApp {
                 self.status(crate::i18n::fmt(tl!("Could not save the preferences: {error}"), &[("error", e.as_str())]));
                 Some(Err(e))
             }
+        }
+    }
+
+    /// Takes the recent colours and the pinned colours, the two lists the Recent Colors row is made of
+    /// ([`crate::colors::recent_row`]), from `store` after a save that merged another WordCraft process's
+    /// changes ([`SettingsStore::take_merged_change`]): otherwise this process's next save would write its own
+    /// lists back over the merged ones. Both, since Unpin moves a colour from the pins to the recent colours.
+    /// Every other setting stays as this process has it.
+    fn take_merged_recent_and_pinned_colors(&mut self, store: &mut SettingsStore<Prefs>) {
+        if store.take_merged_change() {
+            let merged = store.get();
+            self.ui.recent_colors = merged.recent_colors.clone();
+            self.ui.pinned_colors = merged.pinned_colors.clone();
         }
     }
 
