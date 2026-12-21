@@ -215,6 +215,11 @@ impl WordApp {
         if let Some(error) = self.document_required_error(id) {
             return Err(error);
         }
+        if flushes_comment_drafts(id, &params)
+            && let Err(e) = panes::flush_comment_drafts(self)
+        {
+            return Err(e.to_string());
+        }
         if let Some(r) = self.host_command(id, &params) {
             return r;
         }

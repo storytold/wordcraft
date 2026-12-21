@@ -981,6 +981,9 @@ async fn a_sync_the_host_never_answers_times_out() {
     Reflect::set(&js_sys::global(), &"__craftOffice".into(), &host).unwrap();
     Reflect::set(&js_sys::global(), &"__craftOfficeTimeoutMs".into(), &JsValue::from_f64(10.0)).unwrap();
     install();
+    let ready = call_js(&global("Office"), "onReady", &[]).dyn_into::<Promise>().unwrap();
+    let ready_err = JsFuture::from(ready).await.expect_err("the settings load also times out");
+    assert_eq!(Reflect::get(&ready_err, &"code".into()).unwrap().as_string().as_deref(), Some("Timeout"));
     let error = word_run(|ctx| async move {
         let b = body(&ctx);
         call_js(&b, "load", &[s("text")]);
