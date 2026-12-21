@@ -482,6 +482,9 @@ fn record_macro(s: &mut Session, v: &Value) -> CmdResult {
     let (plugin, _) = macro_plugin(v)?;
     let code = call(s, "Record Macro", &plugin, "macros/record", json!({"steps": steps}))?;
     let source = code.get("source").and_then(Value::as_str).unwrap_or("").to_string();
+    if source.trim().is_empty() || !source.contains("Sub ") || !source.contains("End Sub") {
+        return Err(CmdError::Failed("the add-in didn't produce a valid VBA module; the recording is kept".into()));
+    }
     let module = p::str(v, "module").unwrap_or("Module1").to_string();
     let existing = call(s, "Record Macro", &plugin, "macros/modules", json!({}))?;
     let before = existing

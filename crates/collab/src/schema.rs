@@ -211,7 +211,7 @@ pub(crate) fn read_para<T: ReadTxn>(txn: &T, el: &XmlElementRef) -> Paragraph {
         for d in t.diff(txn, YChange::identity) {
             let Diff { insert, attributes, .. } = d;
             let o = attrs_object(attributes.as_deref());
-            let key = o.to_string();
+            let key = serde_json::to_string(&o).unwrap_or_default();
             let props = match cache.get(&key) {
                 Some(p) => p.clone(),
                 None => {
