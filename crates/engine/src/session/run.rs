@@ -81,6 +81,9 @@ impl Session {
     pub fn run(&mut self, id: &str, params: &Value) -> Result<Value, CmdError> {
         let dirty_before = self.dirty;
         let chat_before = self.doc.chat.clone();
+        if self.depth > 0 && self.collab.room.is_some() && matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
+            return Err(CmdError::Disabled(format!("{id}: Undo and Redo can't run inside another command in a live session")));
+        }
         if self.collab.room.is_some() {
             if self.depth == 0
                 && let Some(r) = crate::collab::intercept(self, id, params)

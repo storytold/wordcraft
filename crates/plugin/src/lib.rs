@@ -721,6 +721,11 @@ impl Plugin {
         }
     }
 
+    /// Whether `generation` is the currently running connection.
+    pub fn is_current(&self, generation: u64) -> bool {
+        lock(&self.state).0.generation() == Some(generation)
+    }
+
     /// Records a failure from `generation`, ignoring a stale connection's marker.
     pub fn count_failure_from(&self, generation: u64, why: &str) {
         if lock(&self.state).0.generation() == Some(generation) {

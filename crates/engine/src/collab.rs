@@ -807,8 +807,19 @@ fn flush(s: &mut Session, r: &mut Room, join: bool) {
         return;
     }
     match r.replica.commit(&s.doc, join) {
-        Ok(Some(update)) => send_update(r, &update),
-        Ok(None) => {}
+        Ok(Some(update)) => {
+            if r.message.as_deref().is_some_and(|m| m.starts_with("this change can't be shared:")) {
+                r.message = None;
+            }
+            s.collab.flush_error = None;
+            send_update(r, &update);
+        }
+        Ok(None) => {
+            if r.message.as_deref().is_some_and(|m| m.starts_with("this change can't be shared:")) {
+                r.message = None;
+            }
+            s.collab.flush_error = None;
+        }
         Err(CollabError::TooLarge(_)) => {
             log::warn!("collab {}: the room state reached 16 MiB", r.room);
             too_large(r);
@@ -1195,6 +1206,11 @@ fn send_awareness(s: &mut Session, force: bool) {
 /// A transport's process exited, flooded the app or sent an overlong message. Returns whether the
 /// interface should repaint.
 fn handle_transport(s: &mut Session, plugin: &str, incoming: Incoming, generation: u64) -> bool {
+    if let Some(running) = wordcraft_plugin::get(plugin)
+        && !running.is_current(generation)
+    {
+        return false;
+    }
     match incoming {
         Incoming::Message(_) => false,
         Incoming::Exited(why) => {
