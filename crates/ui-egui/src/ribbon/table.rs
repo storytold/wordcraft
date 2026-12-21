@@ -311,6 +311,7 @@ pub(super) fn table_layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 .label(tl!("Distribute Columns").to_string())
                 .icon(IconId::new("distributeCols"))
                 .show(ui);
+            Button::command(CommandRef::new("table.columnWidths")).label(tl!("Column Widths…").to_string()).icon(IconId::new("colWidth")).show(ui);
         });
     });
     row.group(RibbonGroup::new("alignment", tl!("Alignment").to_string(), IconId::new("cellAlign").into()), |ui| {

@@ -1,21 +1,125 @@
 use craft::theme::variant::Tone;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
-use craft::ui::contract::{Bind, Entry, FieldLayout, Props as _, Show as _, ShowContainer as _, SideLabel};
+use craft::ui::contract::{Bind, Entry, FieldLayout, Politeness, Props as _, Show as _, ShowContainer as _, SideLabel};
 use craft::ui::display::Text;
 use craft::ui::form::Field;
 use craft::ui::layout_components::Stack;
-use craft::ui::notices::Notice;
+use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::FormCx;
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::{Label, LengthUnits};
+use craft::ui::runtime::env::{Env, Label, LengthUnits};
 use craft::ui::sections::Section;
 use craft::ui::text::{NamedOr, NumberName, TextField};
 use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{WordApp, count_field, named_field, number_or_zero, points};
+use super::{WordApp, count_field, length_field, named_field, number_or_zero, points};
 use crate::dialogs::host::{Asks, WordForm, labelled};
+
+/// One complete table grid, as drawn in the caret's table. The other column in an edited
+/// pair gives or takes the difference, so the overall width stays the same.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ColumnWidthsForm {
+    pub widths: Vec<f32>,
+    pub story: wordcraft_doc::StoryRef,
+    pub table: wordcraft_doc::Path,
+    #[serde(skip)]
+    initial_widths: Option<Vec<f32>>,
+    #[serde(skip)]
+    unit: wordcraft_geom::Unit,
+    #[serde(skip)]
+    adjustment: Option<(usize, f32)>,
+}
+
+impl ColumnWidthsForm {
+    pub fn read(app: &mut WordApp) -> Option<Self> {
+        let value = match app.session.run("table.columnWidthsState", &json!({})) {
+            Ok(value) => value,
+            Err(error) => {
+                app.status(error.to_string());
+                return None;
+            }
+        };
+        let mut form: Self = serde_json::from_value(value).ok()?;
+        form.initial_widths = Some(form.widths.clone());
+        Some(form)
+    }
+
+    fn adjacent(&self, column: usize) -> Option<usize> {
+        if self.widths.len() <= 1 {
+            None
+        } else if column + 1 < self.widths.len() {
+            Some(column + 1)
+        } else {
+            column.checked_sub(1)
+        }
+    }
+
+    fn total(&self) -> f32 {
+        self.widths.iter().sum()
+    }
+}
+
+impl WordForm for ColumnWidthsForm {
+    fn key(&self) -> &'static str {
+        "columnWidths"
+    }
+
+    fn title(&self) -> Label {
+        Label::from(tl!("Column Widths"))
+    }
+
+    fn prepare(&mut self, app: &WordApp) {
+        self.unit = app.session.units();
+    }
+
+    fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
+        use wordcraft_engine::cmd::table_resize::{MAX_LEN, MIN_COL};
+
+        if self.widths.is_empty() || self.widths.len() > wordcraft_doc::table::MAX_COLS || self.widths.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+            Notice::new(Tone::Bad, tl!("The table's column widths are invalid.")).show(ui);
+            return false;
+        }
+        Text::new(tl!("Changing one column adjusts its neighbour to keep the total width.")).show(ui);
+        let lengths = crate::options::lengths(self.unit);
+        for column in 0..self.widths.len() {
+            let label = crate::i18n::fmt(tl!("Column {number}:"), &[("number", &(column + 1).to_string())]);
+            let Some(adjacent) = self.adjacent(column) else {
+                length_field(ui, &label, &mut self.widths[column], lengths, f64::from(MIN_COL)..=f64::from(MAX_LEN), false);
+                continue;
+            };
+            let total = f64::from(self.widths[column]) + f64::from(self.widths[adjacent]);
+            let min = f64::from(MIN_COL).max(total - f64::from(MAX_LEN));
+            let max = f64::from(MAX_LEN).min(total - f64::from(MIN_COL));
+            if min > max {
+                length_field(ui, &label, &mut self.widths[column], lengths, f64::from(MIN_COL)..=f64::from(MAX_LEN), false);
+            } else if length_field(ui, &label, &mut self.widths[column], lengths, min..=max, true) {
+                self.widths[adjacent] = (total - f64::from(self.widths[column])) as f32;
+                self.adjustment = Some((adjacent, self.widths[adjacent]));
+                ui.ctx().request_repaint();
+            }
+        }
+        let env = Env::of(ui);
+        let total = crate::options::length(self.total(), self.unit, env.format());
+        Text::new(crate::i18n::fmt(tl!("Total width: {width}"), &[("width", &total)])).show(ui);
+        if let Some((column, width)) = self.adjustment {
+            let width = crate::options::length(width, self.unit, env.format());
+            let message = crate::i18n::fmt(tl!("Column {number} adjusted to {width}"), &[("number", &(column + 1).to_string()), ("width", &width)]);
+            Notice::new(Tone::Neutral, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+        }
+        true
+    }
+
+    fn commands(&self) -> Vec<(String, Value)> {
+        if self.initial_widths.as_ref() == Some(&self.widths) {
+            Vec::new()
+        } else {
+            vec![("table.columnWidths".into(), json!({"widths": self.widths, "story": self.story, "table": self.table}))]
+        }
+    }
+}
 
 /// The field's one name: a width that shares the text width out.
 #[derive(Clone, Copy, Debug, PartialEq)]
