@@ -608,6 +608,7 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
     if plan.widths.is_none() && plan.heights.is_empty() && plan.cells.is_empty() {
         return sel_result(s);
     }
+    let base = s.doc.table(target.story, &target.table).map_or(0.0, |t| s.doc.styles.table_indent(&t.props));
     let t = s.doc.table_mut(target.story, &target.table)?;
     // A floating table placed at an offset keeps its start edge where it is when only its width
     // changes; the offset places its left edge, so a right-to-left table's has to move.
@@ -623,7 +624,7 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
             }
         }
     }
-    let moved = plan.indent_by.is_some_and(|d| move_start_edge(t, d, true));
+    let moved = plan.indent_by.is_some_and(|d| move_start_edge(t, base, d, true));
     if !plan.cells.is_empty() {
         regrid(t, &target.start_cols(), &plan.cells)?;
     }
@@ -635,7 +636,8 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
         && let Some(got) = drawn_start_in(&s.layout(), page, &target)
         && (got - d).abs() > 0.05
     {
-        move_start_edge(s.doc.table_mut(target.story, &target.table)?, d - got, false);
+        let base = s.doc.table(target.story, &target.table).map_or(0.0, |t| s.doc.styles.table_indent(&t.props));
+        move_start_edge(s.doc.table_mut(target.story, &target.table)?, base, d - got, false);
         touch(s, &target)?;
     }
     if keep_start {
@@ -679,12 +681,13 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
     sel_result(s)
 }
 
-/// Moves `t`'s start edge (left, or a right-to-left table's right) in by `by` points: its indent,
-/// or a floating table's offset; whether it did. With `first_narrows` its first column narrows
+/// Moves `t`'s start edge (left, or a right-to-left table's right) in by `by` points: its indent
+/// (from `base`, the indent it is drawn at, which may come from its style), or a floating table's
+/// offset; whether it did. With `first_narrows` its first column narrows
 /// by as much, so its other borders stay put; without, the whole table moves. A centred or
 /// end-aligned table keeps its alignment, as in Word: the first column's new width is all that
 /// changes.
-fn move_start_edge(t: &mut Table, by: f32, first_narrows: bool) -> bool {
+fn move_start_edge(t: &mut Table, base: f32, by: f32, first_narrows: bool) -> bool {
     let rtl = t.props.bidi_visual;
     match t.props.float.as_mut() {
         Some(f) => {
@@ -701,7 +704,7 @@ fn move_start_edge(t: &mut Table, by: f32, first_narrows: bool) -> bool {
         }
         None if matches!(t.props.align, Some(Align::Center | Align::Right)) => false,
         None => {
-            t.props.indent = Some((t.props.indent.unwrap_or(0.0) + by).clamp(-MAX_LEN, MAX_LEN));
+            t.props.indent = Some((base + by).clamp(-MAX_LEN, MAX_LEN));
             true
         }
     }
@@ -789,7 +792,8 @@ pub(crate) fn keep_start_edge(s: &mut Session, page: usize, target: &ResizeTarge
         && grew.abs() > 0.05
     {
         // The right edge moved out by `grew`: move the table back in by as much.
-        move_start_edge(s.doc.table_mut(target.story, &target.table)?, grew, false);
+        let base = s.doc.table(target.story, &target.table).map_or(0.0, |t| s.doc.styles.table_indent(&t.props));
+        move_start_edge(s.doc.table_mut(target.story, &target.table)?, base, grew, false);
         touch(s, target)?;
     }
     Ok(())

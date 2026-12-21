@@ -457,7 +457,8 @@ pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
         return first_row_left_border(t, &borders, last) / 2.0 - start;
     }
     if ctx.doc.settings.effective_compat_mode() < 15 {
-        first_cell_left_margin_in(t, default_margins(t, style.as_ref())) - t.props.indent.unwrap_or(0.0)
+        // The indent the table is placed by: its own, else its style's (`start_offset` in `table_frame`).
+        first_cell_left_margin_in(t, default_margins(t, style.as_ref())) - ctx.doc.styles.table_indent(&t.props)
     } else {
         -first_row_left_border(t, &table_borders(t, style.as_ref()), 0) / 2.0
     }
@@ -743,7 +744,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     // Word 2013 and later (compatibility mode 15) put the table's border at the margin (plus its
     // indent); earlier modes line the first cell's text up with it instead, outside cells.
     let margins_def = default_margins(t, style);
-    let indent = t.props.indent.unwrap_or(0.0);
+    let indent = ctx.doc.styles.table_indent(&t.props);
     let tborders = table_borders(t, style);
     // A right-to-left table (`w:bidiVisual`) mirrors: its first column stands at the right, its
     // start alignment and indent are measured from the right margin, and each cell's start
