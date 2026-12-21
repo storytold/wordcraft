@@ -192,7 +192,16 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             r["pastedAs"] = json!(fmt);
             return Ok(r);
         }
-        "formatted" => s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?,
+        "formatted" => {
+            let mut frag = s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?;
+            // Restore definition adoption for formatted Paste Special (#10122 review):
+            // import the clipboard's captured styles and numbering so custom styles are
+            // defined and list IDs refer to the right lists.
+            let styles = s.clipboard_styles.clone().unwrap_or_else(|| s.doc.styles.clone());
+            let numbering = s.clipboard_numbering.clone().unwrap_or_else(|| s.doc.numbering.clone());
+            adopt_fragment_styles(s, &mut frag, &styles, &numbering);
+            frag
+        }
         "html" => {
             // Without an HTML flavour `src` is the text itself, which says nothing about its line feeds.
             let text = p::str(v, "html").and(p::str(v, "text"));
@@ -1020,10 +1029,17 @@ fn insert_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
     // Cut from this document, a text box comes back linked as it was (#10051); a copy stands alone.
     let (end, structural_breaks, structural) = if frag.source == Some(s.document_id()) {
-        // Cut from this document, a text box comes back linked as it was (#10051); a copy stands alone.
-        let end = s.doc.insert_fragment_linked(&at, &frag)?;
-        (end, None, false)
+        // Same-document paste: use linked insertion (keeps text box links) and get
+        // structural metadata so the caller knows whether this was a structural heading
+        // paste (#10122 review).
+        s.doc.insert_fragment_linked_with_breaks(&at, &frag)?
     } else {
+        // Cross-document paste: normalize foreign section references (header/footer IDs)
+        // before structural insertion so the pasted section doesn't display the
+        // destination's unrelated headers/footers (#10122 review).
+        if frag.includes_paragraph_boundary {
+            unlink_sections(&mut frag.blocks);
+        }
         s.doc.insert_fragment_with_breaks(&at, &frag)?
     };
     // A structural heading paste inserts whole paragraphs around the destination; the first

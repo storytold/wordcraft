@@ -2336,6 +2336,34 @@ impl Document {
         self.insert_fragment_inner(pos, frag, true, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
     }
 
+    /// Like [`insert_fragment_linked`] but also reports structural-insertion metadata
+    /// (#10122 review): whether the fragment took the structural-heading path and the
+    /// block range whose paragraph marks were newly inserted under Track Changes.
+    pub fn insert_fragment_linked_with_breaks(&mut self, pos: &Pos, frag: &Fragment) -> Result<(Pos, Option<(usize, usize)>, bool)> {
+        let structural =
+            frag.includes_paragraph_boundary && structural_heading(self, &fitted_fragment_blocks(frag, pos), frag.trailing_endpoint_is_placeholder);
+        let target_len = self.para(pos.story, &pos.path).map_or(0, Paragraph::len);
+        let at_start = pos.off == 0;
+        let at_end = pos.off >= target_len;
+        let ends_with_table = fragment_ends_with_table_at(frag, pos);
+        let creates_tail = ends_with_table && !at_start && at_end && self.para(pos.story, &pos.path.with_last(pos.path.last() + 1)).is_none();
+        let end = self.insert_fragment_linked(pos, frag)?;
+        let breaks = if structural && self.settings.track_changes && pos.story == end.story && pos.path.parent() == end.path.parent() {
+            let from = if at_start || !at_end { pos.path.last() } else { pos.path.last() + 1 };
+            let to = if ends_with_table {
+                end.path.last() + usize::from(creates_tail)
+            } else if at_start || at_end {
+                end.path.last() + 1
+            } else {
+                end.path.last()
+            };
+            (from <= to).then_some((from, to))
+        } else {
+            None
+        };
+        Ok((end, breaks, structural))
+    }
+
     /// Insert a fragment and report structural-insertion metadata: the block range whose
     /// paragraph marks are newly inserted (under Track Changes) and whether the fragment took
     /// the structural-heading path at all. The structural flag is returned even when Track
@@ -2375,6 +2403,7 @@ impl Document {
         Ok((end, breaks, structural))
     }
 
+    #[cfg(test)]
     fn insert_fragment_with<F>(&mut self, pos: &Pos, frag: &Fragment, add_part: &mut F) -> Result<Pos>
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
