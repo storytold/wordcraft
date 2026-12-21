@@ -221,7 +221,7 @@ pub fn install_requirements(s: &mut Session, plugin: &str, root: &std::path::Pat
             && let Some(p) = wordcraft_plugin::get(&pid)
         {
             for r in &p.manifest.requires.addins {
-                if wordcraft_plugin::get(&r.id).is_some() && !walked.contains(&r.id) {
+                if !r.optional && wordcraft_plugin::get(&r.id).is_some() && !walked.contains(&r.id) {
                     queue.push_back((r.id.clone(), depth + 1));
                 }
             }
