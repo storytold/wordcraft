@@ -496,8 +496,12 @@ impl Ctx {
                 // nothing waits for them (#8297).
                 for (r, _) in &pending.refs {
                     if let Some(x) = self.refs.get_mut(*r) {
-                        x.failed = true;
                         x.inflight = false;
+                        // A rejected navigation pin is retryable; only non-navigation creations
+                        // become terminal failures.
+                        if x.nav.is_none() {
+                            x.failed = true;
+                        }
                     }
                 }
                 return Err(e);
