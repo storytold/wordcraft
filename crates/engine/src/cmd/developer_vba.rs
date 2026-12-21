@@ -175,7 +175,7 @@ fn call(s: &mut Session, label: &str, plugin: &str, method: &str, params: Value)
     if outer {
         if r.is_ok() && deferred {
             // The macro succeeded: the host-requested save runs now, outside the rolled-back step.
-            if let Err(e) = s.run("file.save", json!({})) {
+            if let Err(e) = s.run("file.save", &json!({})) {
                 s.status = format!("the macro ran, but its save failed: {e}");
             }
         }

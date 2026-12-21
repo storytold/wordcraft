@@ -71,7 +71,12 @@ impl Session {
         let (doc, sel, history, redo, typing, evicted) = before;
         match &r {
             Ok(_) => {
-                let changed = self.rev != rev;
+                // A chat message advances the revision but is not part of the undo stack: an
+                // undo step records the document before the command, and Undo preserves the
+                // current chat. Compare the undoable state without the chat.
+                let mut current = self.doc.clone();
+                current.chat = doc.chat.clone();
+                let changed = self.rev != rev && current != doc;
                 if self.document_id != document_before {
                     // The closure switched documents: the new document keeps its own history;
                     // never install the previous document's snapshot in it (#8297).
