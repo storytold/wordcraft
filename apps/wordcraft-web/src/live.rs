@@ -885,7 +885,10 @@ impl Live {
                 self.engine_status(s, "online");
                 self.saved(false);
             }
-            "modified" => self.set_modified(s, b("modified")),
+            "modified" => match v.get("modified").and_then(Json::as_bool) {
+                Some(modified) => self.set_modified(s, modified),
+                None => log::warn!("craft-live: ignored a non-Boolean `modified`"),
+            },
             "seeded" => {
                 self.seeding = false;
                 if !self.cfg.view

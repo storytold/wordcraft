@@ -299,7 +299,9 @@ fn known_names(app: &WordApp) -> Vec<String> {
 fn circle(ui: &mut Ui, initials: &str, c: Color32, d: f32) {
     let (r, _) = ui.allocate_exact_size(vec2(d, d), Sense::hover());
     ui.painter().circle_filled(r.center(), d / 2.0, c);
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, initials, semibold(if initials.chars().count() > 1 { 8.5 } else { 10.0 }), Color32::WHITE);
+    let l = 0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32;
+    let ink = if l > 140.0 { Color32::BLACK } else { Color32::WHITE };
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, initials, semibold(if initials.chars().count() > 1 { 8.5 } else { 10.0 }), ink);
 }
 
 /// The text of a message, links and mentions included.

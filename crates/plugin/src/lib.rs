@@ -770,8 +770,21 @@ impl Plugin {
 
     /// Stops the plugin for a marker from `generation`, ignoring a stale connection's marker.
     pub fn fail_from(&self, generation: u64, why: &str) {
-        if lock(&self.state).0.generation() == Some(generation) {
-            self.fail(why);
+        let was_failed = self.failed();
+        {
+            let mut guard = lock(&self.state);
+            if guard.0.generation() != Some(generation) {
+                return;
+            }
+            if let State::Running(conn) = std::mem::replace(&mut guard.0, State::Failed(why.to_string())) {
+                conn.shutdown();
+            }
+            self.mark_failed();
+            *lock(&self.notifier) = None;
+        }
+        log::warn!("plugin {}: {why}", self.manifest.id);
+        if !was_failed {
+            refresh();
         }
     }
 
