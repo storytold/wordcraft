@@ -1,4 +1,4 @@
-use crate::prefs::{Prefs, import_legacy_window, legacy_ui_json};
+use crate::prefs::{Prefs, SavedDocumentView, SavedFileRevision, import_legacy_window, legacy_ui_json};
 use crate::{MAX_FONT_NAME_BYTES, MAX_RECENT_FONTS, Services, StatusCount, WordApp, push_recent_font};
 use serde_json::json;
 
@@ -15,6 +15,39 @@ fn store_dir(name: &str) -> std::path::PathBuf {
 fn open(dir: &std::path::Path) -> craft::settings::SharedSettings<Prefs> {
     let (store, _) = craft::settings::SettingsStore::<Prefs>::open_at(dir);
     craft::settings::SharedSettings::new(store)
+}
+
+/// Older settings keep loading, while local-view records follow the existing Recent-file lifecycle.
+#[test]
+fn saved_document_views_are_optional_and_removed_with_their_recent_entry() {
+    let old: Prefs = serde_json::from_str(r#"{"recent": ["/tmp/notes.docx"]}"#).unwrap();
+    assert_eq!(old.recent, ["/tmp/notes.docx"]);
+    assert!(old.document_views.is_empty(), "an older preferences file has no saved-view records");
+
+    let view = SavedDocumentView {
+        path: "/tmp/notes.docx".into(),
+        revision: SavedFileRevision { length: 12, before_epoch: false, seconds: 1, nanoseconds: 2 },
+        caret: wordcraft_doc::Pos::body(0, 0),
+        offset: [0.0, 320.0],
+        zoom: 1.0,
+        fit: "none".into(),
+        viewport: [800.0, 600.0],
+    };
+    let mut a = app();
+    a.apply_prefs(Prefs { recent: vec![view.path.clone()], document_views: vec![view.clone()], ..Prefs::default() });
+    assert_eq!(a.ui.document_views.len(), 1);
+    a.run("ui.recentRemove", json!({"path": "/tmp/notes.docx"})).unwrap();
+    assert!(a.ui.document_views.is_empty(), "removing the Recent entry removes its private view record");
+
+    if let Some(home) = super::home_dir() {
+        let path = home.join("wordcraft-view-recent-test.docx").to_string_lossy().into_owned();
+        let contracted = super::contract_recent_path(&path);
+        let mut saved = a.ui.clone();
+        saved.recent = vec![contracted.clone()];
+        saved.document_views = vec![SavedDocumentView { path: contracted.clone(), ..view }];
+        a.apply_prefs(saved);
+        assert_eq!(a.ui.document_views[0].path, path, "a home-relative record remains keyed to its expanded Recent path");
+    }
 }
 
 /// An old `ui.json` is imported once: good values are kept, junk reads as the default and is

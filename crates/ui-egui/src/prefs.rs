@@ -11,6 +11,41 @@ use serde_json::{Map, Value};
 use crate::scroll::ScrollSpeed;
 use crate::{DEFAULT_TAB, DisplayServer, MAX_RECENT, MAX_RECENT_FONTS, StatusCount, dialogs_insert, i18n, panes, print_page, theme};
 
+/// A clean local file's last shown caret and page-view offset, keyed by an existing Recent entry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedDocumentView {
+    pub(crate) path: String,
+    pub(crate) revision: SavedFileRevision,
+    pub(crate) caret: wordcraft_doc::Pos,
+    pub(crate) offset: [f64; 2],
+    pub(crate) zoom: f64,
+    pub(crate) fit: String,
+    pub(crate) viewport: [f32; 2],
+}
+
+/// A serializable size/mtime snapshot matching the engine's `FileStamp` without file-content reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedFileRevision {
+    length: u64,
+    before_epoch: bool,
+    seconds: u64,
+    nanoseconds: u32,
+}
+
+impl SavedFileRevision {
+    pub(crate) fn from_stamp(stamp: wordcraft_engine::io::FileStamp) -> Option<Self> {
+        let (length, modified) = stamp.metadata_parts();
+        let modified = modified?;
+        let (before_epoch, since_epoch) = match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => (false, duration),
+            Err(error) => (true, error.duration()),
+        };
+        Some(Self { length, before_epoch, seconds: since_epoch.as_secs(), nanoseconds: since_epoch.subsec_nanos() })
+    }
+}
+
 /// The user's custom shortcuts. A wrapper because `craft::keymap::Overrides` has no `PartialEq`, which
 /// [`Settings`] needs to see whether a save is due.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -41,6 +76,9 @@ pub struct Prefs {
     /// Ribbon › Quick Access Toolbar) brings it back. Kept between runs.
     pub quick_access_toolbar: bool,
     pub recent: Vec<String>,
+    /// Last clean local-file caret and viewport, only for paths still in `recent`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) document_views: Vec<SavedDocumentView>,
     /// Symbols inserted from the Symbol dialog, most recent first (#321).
     pub recent_symbols: Vec<dialogs_insert::RecentSymbol>,
     /// Saved choices in Insert > Date & Time: format picture.
@@ -206,6 +244,7 @@ impl Default for Prefs {
             ribbon_collapsed: false,
             quick_access_toolbar: true,
             recent: Vec::new(),
+            document_views: Vec::new(),
             recent_symbols: Vec::new(),
             date_time_format: String::new(),
             date_time_language: String::new(),
@@ -277,6 +316,7 @@ impl Settings for Prefs {
         match path {
             [] | ["editing" | "keyboard" | "ribbon" | "panePlaces"] | ["editing", "markup" | "marks" | "autocorrect"] => MergeRule::ByKey,
             ["recent"] => MergeRule::Recent { cap: MAX_RECENT, key: text_key },
+            ["documentViews"] => MergeRule::Recent { cap: MAX_RECENT, key: document_view_key },
             ["recentSymbols"] => MergeRule::Recent { cap: dialogs_insert::RECENT_SYMBOLS, key: text_key },
             ["recentColors"] => MergeRule::Recent { cap: crate::colors::RECENT_MAX, key: text_key },
             ["fontPicker", "recent"] => MergeRule::Recent { cap: MAX_RECENT_FONTS, key: font_key },
@@ -299,6 +339,11 @@ fn whole_entry(v: &toml_edit::Value) -> Option<String> {
 /// A recent-list entry by its text (a path, a colour) or, for a table, its whole text.
 fn text_key(v: &toml_edit::Value) -> Option<String> {
     Some(v.as_str().map_or_else(|| v.to_string().trim().to_string(), str::to_string))
+}
+
+/// A saved local view is identified by the same contracted path as its Recent-file entry.
+fn document_view_key(v: &toml_edit::Value) -> Option<String> {
+    v.as_inline_table().and_then(|t| t.get("path")).and_then(toml_edit::Value::as_str).map(str::to_string)
 }
 
 /// A recent font by its name, ignoring case as the list does.

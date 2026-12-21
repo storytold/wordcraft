@@ -1825,6 +1825,111 @@ fn docx_on_disk(dir: &std::path::Path, text: &str) -> std::path::PathBuf {
     path
 }
 
+/// A clean local file keeps its own view while another document is opened, then restores it if
+/// the file is closed and reopened in the same app run. Unsaved movement must leave the last clean
+/// on-disk position available.
+#[test]
+fn a_local_document_view_survives_switch_close_and_reopen_without_replacing_another_file() {
+    let dir = scratch("local-document-view");
+    let first_path = dir.join("first.docx");
+    let second_path = dir.join("second.docx");
+    let write_pages = |path: &std::path::Path, title: &str| {
+        let mut session = Session::new(wordcraft_doc::Document::new());
+        for page in 0..12 {
+            if page > 0 {
+                session.run("layout.break", &json!({"kind": "page"})).unwrap();
+            }
+            session.run("text.insert", &json!({"text": format!("{title} page {page}")})).unwrap();
+        }
+        session.run("file.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    };
+    write_pages(&first_path, "First");
+    write_pages(&second_path, "Second");
+
+    let files = Arc::new(ScriptedFiles::new());
+    let mut h = harness(app_with_files(files.clone()));
+    h.state_mut().run("file.open", json!({"path": first_path.to_string_lossy()})).unwrap();
+    h.run_steps(5);
+    let first = h.state().session.document_id();
+    h.state_mut().canvas.view.go_to(8);
+    h.state_mut().session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 3));
+    h.run_steps(4);
+    let first_view = h
+        .state()
+        .ui
+        .document_views
+        .iter()
+        .find(|view| view.path == first_path.to_string_lossy())
+        .expect("the clean focused local file has a saved view")
+        .clone();
+    assert!(first_view.offset[1] > 0.0, "the saved viewport is below the first page");
+
+    h.state_mut().session.view.mode = wordcraft_layout::ViewMode::Draft;
+    h.state_mut().canvas.view.go_to(1);
+    h.run_steps(2);
+    assert_eq!(
+        h.state().ui.document_views.iter().find(|view| view.path == first_view.path),
+        Some(&first_view),
+        "a non-Print view does not replace the saved Print Layout location"
+    );
+    h.state_mut().session.view.mode = wordcraft_layout::ViewMode::Print;
+
+    h.state_mut().run("text.insert", json!({"text": " unsaved edit"})).unwrap();
+    h.state_mut().canvas.view.go_to(3);
+    h.run_steps(2);
+    assert_eq!(
+        h.state().ui.document_views.iter().find(|view| view.path == first_view.path),
+        Some(&first_view),
+        "an unsaved edit does not replace the last valid on-disk location"
+    );
+
+    h.state_mut().run("file.open", json!({"path": second_path.to_string_lossy()})).unwrap();
+    h.run_steps(5);
+    assert!(h.state().ui.document_views.iter().any(|view| view.path == first_view.path), "opening a second file retains the first file's location");
+    assert!(h.state().ui.document_views.iter().any(|view| view.path == second_path.to_string_lossy()), "the second clean file gets its own entry");
+    let saved_preferences = h.state().prefs();
+    assert!(saved_preferences.document_views.iter().any(|view| view.path == first_view.path), "saving B keeps A in the preferences snapshot");
+    assert!(
+        saved_preferences.document_views.iter().any(|view| view.path == second_path.to_string_lossy()),
+        "saving B includes B in the preferences snapshot"
+    );
+
+    h.state_mut().run("file.closeDocument", json!({"id": first, "force": true})).unwrap();
+    h.state_mut().session.view.mode = wordcraft_layout::ViewMode::Draft;
+    h.state_mut().run("file.open", json!({"path": first_path.to_string_lossy()})).unwrap();
+    assert!(h.state().canvas.pending_saved_view.is_none(), "a non-Print reopen does not schedule a saved Print Layout viewport");
+    let draft = h.state().session.document_id();
+    h.state_mut().run("file.closeDocument", json!({"id": draft, "force": true})).unwrap();
+    h.state_mut().session.view.mode = wordcraft_layout::ViewMode::Print;
+    h.state_mut().run("file.open", json!({"path": first_path.to_string_lossy()})).unwrap();
+    assert!(h.state().canvas.pending_saved_view.is_some(), "a same-run reopen finds the live per-file record");
+    h.run_steps(4);
+    assert_eq!(h.state().session.sel.focus, wordcraft_doc::Pos::body(0, 3), "the saved nondefault caret returns");
+    assert!(h.state().canvas.view.offset.1 > 0.0, "the matching view geometry restores the saved viewport");
+
+    script_pick(&files, None);
+    h.state_mut().run("file.open", json!({})).unwrap();
+    assert!(h.state().canvas.pending_saved_view.is_none(), "cancelling Open creates no pending restore");
+
+    let restored = h.state().session.document_id();
+    h.state_mut().run("file.closeDocument", json!({"id": restored, "force": true})).unwrap();
+    h.state_mut().run("file.open", json!({"path": first_path.to_string_lossy()})).unwrap();
+    assert!(h.state().canvas.pending_saved_view.is_some());
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    h.run_steps(4);
+    assert_eq!(
+        h.state().session.sel.focus,
+        h.state().session.doc.end_of(wordcraft_doc::StoryRef::Body),
+        "a user navigation before the first page pass wins over the pending restore"
+    );
+
+    let navigated = h.state().session.document_id();
+    h.state_mut().run("file.closeDocument", json!({"id": navigated, "force": true})).unwrap();
+    write_pages(&first_path, "Replaced file with a different on-disk revision");
+    h.state_mut().run("file.open", json!({"path": first_path.to_string_lossy()})).unwrap();
+    assert!(h.state().canvas.pending_saved_view.is_none(), "a replaced on-disk file uses the normal open position");
+}
+
 /// Mod+N (and the File › New tiles) open a new document beside unsaved work, asking nothing:
 /// nothing is replaced.
 #[test]

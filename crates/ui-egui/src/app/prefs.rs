@@ -25,7 +25,75 @@ impl WordApp {
         ui.ribbon = self.session.ribbon.clone();
         ui.ink_pens = self.session.view.draw.pens.clone();
         ui.recent = ui.recent.iter().map(|p| crate::prefs::contract_recent_path(p)).collect();
+        ui.document_views.retain(|saved| ui.recent.contains(&crate::prefs::contract_recent_path(&saved.path)));
+        ui.document_views.truncate(crate::MAX_RECENT);
+        for saved in &mut ui.document_views {
+            saved.path = crate::prefs::contract_recent_path(&saved.path);
+        }
         ui
+    }
+
+    /// Keep a live view for each recent local file so switching documents or closing one cannot
+    /// replace another file's saved location before the debounced settings store writes it.
+    pub(crate) fn capture_document_view(&mut self) {
+        let Some(mut view) = self.saved_document_view() else { return };
+        view.path = crate::prefs::expand_recent_path(&view.path);
+        if self.ui.document_views.iter().any(|saved| saved == &view) {
+            return;
+        }
+        self.ui.document_views.retain(|saved| saved.path != view.path);
+        self.ui.document_views.insert(0, view);
+        let recent = self.ui.recent.iter().map(|path| crate::prefs::expand_recent_path(path)).collect::<std::collections::HashSet<_>>();
+        self.ui.document_views.retain(|saved| recent.contains(&saved.path));
+        self.ui.document_views.truncate(crate::MAX_RECENT);
+    }
+
+    /// The last place in a clean, reopened local file is safe to retain: edited positions must not
+    /// be replayed into an older disk revision after the app restarts.
+    fn saved_document_view(&self) -> Option<crate::prefs::SavedDocumentView> {
+        if self.browser_saves()
+            || self.session.dirty
+            || self.session.view.read_mode
+            || self.session.view.mode != wordcraft_layout::ViewMode::Print
+            || !self.session.sel.is_collapsed()
+            || !matches!(self.session.sel.focus.story, wordcraft_doc::StoryRef::Body)
+            || self.canvas.pending_saved_view.is_some()
+            || !self.canvas.page_has_keys
+            || self.canvas.shown.canvas.is_none()
+        {
+            return None;
+        }
+        let path = self.session.path.as_ref()?.to_string_lossy().to_string();
+        let contracted = crate::prefs::contract_recent_path(&path);
+        if !self.ui.recent.iter().any(|recent| crate::prefs::contract_recent_path(recent) == contracted) {
+            return None;
+        }
+        let revision = crate::prefs::SavedFileRevision::from_stamp(self.session.disk_stamp?)?;
+        let caret = self.session.sel.focus.clone();
+        if self.session.doc.clamp(&caret) != caret {
+            return None;
+        }
+        let offset = self.canvas.view.offset;
+        let zoom = self.canvas.view.zoom;
+        let viewport = self.canvas.viewport_size;
+        if !offset.0.is_finite()
+            || !offset.1.is_finite()
+            || offset.0.abs() > 10_000_000.0
+            || offset.1.abs() > 10_000_000.0
+            || !zoom.is_finite()
+            || !viewport.iter().all(|n| n.is_finite() && *n > 0.0)
+        {
+            return None;
+        }
+        Some(crate::prefs::SavedDocumentView {
+            path: contracted,
+            revision,
+            caret,
+            offset: [offset.0, offset.1],
+            zoom,
+            fit: self.session.view.fit.clone(),
+            viewport,
+        })
     }
 
     /// Restore preferences saved by [`WordApp::prefs`].
@@ -39,6 +107,26 @@ impl WordApp {
         self.ui.font_picker.recent = recent_fonts;
         let mut seen_recent = std::collections::HashSet::with_capacity(self.ui.recent.len());
         self.ui.recent = self.ui.recent.iter().map(|p| crate::prefs::expand_recent_path(p)).filter(|p| seen_recent.insert(p.clone())).collect();
+        let recent = self.ui.recent.iter().cloned().collect::<std::collections::HashSet<_>>();
+        let mut seen_views = std::collections::HashSet::new();
+        self.ui.document_views = self
+            .ui
+            .document_views
+            .drain(..)
+            .map(|mut saved| {
+                saved.path = crate::prefs::expand_recent_path(&saved.path);
+                saved
+            })
+            .filter(|saved| {
+                recent.contains(&saved.path)
+                    && seen_views.insert(saved.path.clone())
+                    && saved.offset.iter().all(|n| n.is_finite() && n.abs() <= 10_000_000.0)
+                    && saved.zoom.is_finite()
+                    && saved.zoom > 0.0
+                    && saved.viewport.iter().all(|n| n.is_finite() && *n > 0.0)
+            })
+            .take(crate::MAX_RECENT)
+            .collect();
         // Settings from before the theme setting: their dark-mode switch picks Dark or Light.
         if let Some(dark) = self.ui.legacy_dark.take() {
             self.ui.theme = if dark { theme::Appearance::Dark } else { theme::Appearance::Light };
