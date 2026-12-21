@@ -55,8 +55,8 @@ use resolution::Resolution;
 mod media_boundary;
 mod media_workspace;
 // Shared MCE projector (#8848) lands before existing checks migrate (#8869, #8984).
-// This allow is removed when the first check consumes the module.
-#[allow(dead_code)]
+// Gated to tests until the first live check consumes the module.
+#[cfg(test)]
 mod mce;
 #[cfg(test)]
 mod mce_tests;

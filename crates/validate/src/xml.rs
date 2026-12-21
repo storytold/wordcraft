@@ -8,13 +8,12 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 #[cfg(test)]
-use std::{collections::hash_map::DefaultHasher, hash::Hasher};
 use std::{
     collections::{
         HashMap,
-        hash_map::{Entry, RandomState},
+        hash_map::{DefaultHasher, Entry, RandomState},
     },
-    hash::BuildHasher,
+    hash::{BuildHasher, Hasher},
 };
 
 use quick_xml::{
@@ -279,18 +278,58 @@ pub(crate) fn resolve_element<'r, 'n>(res: &'r NamespaceResolver, name: QName<'n
     }
 }
 
+/// Built-in XML namespace URI (`xml` prefix).
+#[cfg(test)]
+const NS_XML: &[u8] = b"http://www.w3.org/XML/1998/namespace";
+
+/// Built-in XMLNS namespace URI (`xmlns` prefix).
+#[cfg(test)]
+const NS_XMLNS: &[u8] = b"http://www.w3.org/2000/xmlns/";
+
 /// Canonical URI ID reserved for the built-in `xml` namespace
 /// (`http://www.w3.org/XML/1998/namespace`).
+#[cfg(test)]
 const URI_ID_XML: u64 = 0;
 
 /// Canonical URI ID reserved for the built-in `xmlns` namespace
 /// (`http://www.w3.org/2000/xmlns/`).
+#[cfg(test)]
 const URI_ID_XMLNS: u64 = 1;
 
-/// First canonical URI ID assigned to user-declared `xmlns:prefix` bindings.
+/// First canonical URI ID assigned to user-declared namespace bindings.
+#[cfg(test)]
 const FIRST_DYNAMIC_URI_ID: u64 = 2;
 
+/// Canonical namespace URI identity paired with its active intern-table slot index (when
+/// dynamically interned). Built-in `xml` and `xmlns` namespaces have `slot: None`.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UriHandle {
+    pub(crate) id: u64,
+    slot: Option<usize>,
+}
+
+/// Namespace resolution of an element name or prefix against the active scope in [`XmlReader`],
+/// carrying a binding-time canonical URI handle for bound namespaces.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolvedUri {
+    /// Unprefixed element with no active default namespace (or explicitly unbound `xmlns=""`).
+    Unbound,
+    /// Namespace bound cleanly to a canonical URI handle assigned at binding time. Equal
+    /// normalized URI bytes share the same ID across default, named, descendant, and alias
+    /// bindings within their active scopes.
+    Bound(UriHandle),
+    /// Active namespace declaration failed value normalization or was duplicated on the tag,
+    /// leaving its real namespace URI unknowable.
+    Obscured,
+    /// Prefixed name whose prefix is not bound in the current scope (undeclared or
+    /// explicitly unbound).
+    Undeclared,
+}
+
 /// Namespace resolution of an attribute name against the active scope in [`XmlReader`].
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttributeNamespace {
     /// Unprefixed attribute (in no namespace).
@@ -308,10 +347,11 @@ pub(crate) enum AttributeNamespace {
     Undeclared,
 }
 
-/// Active state of a named `xmlns:prefix` binding at a given scope level.
+/// Active state of a default or named namespace binding at a given scope level.
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PrefixBindingState {
-    Bound(u64),
+    Bound(u64, usize),
     Obscured,
     Unbound,
 }
@@ -410,9 +450,6 @@ impl BuildHasher for CountingBuildHasher {
     }
 }
 
-#[cfg(not(test))]
-type TableBuildHasher = RandomState;
-
 #[cfg(test)]
 type TableBuildHasher = CountingBuildHasher;
 
@@ -436,11 +473,13 @@ pub(crate) struct AttrNamespaceWork {
 ///
 /// The common non-colliding case stores a single index inline; genuine 64-bit hash
 /// collisions chain into `Many` so full byte equality always separates distinct keys.
+#[cfg(test)]
 enum SlotBucket {
     One(usize),
     Many(Vec<usize>),
 }
 
+#[cfg(test)]
 impl SlotBucket {
     fn as_slice(&self) -> &[usize] {
         match self {
@@ -488,35 +527,40 @@ impl SlotBucket {
     }
 }
 
+#[cfg(test)]
 struct UriSlot {
     uri: Box<[u8]>,
     hash: u64,
     id: u64,
     refcount: usize,
+    uri_tag: u8,
 }
 
+#[cfg(test)]
 struct PrefixSlot {
     prefix: Box<[u8]>,
     hash: u64,
     bindings: Vec<(u16, PrefixBindingState)>,
 }
 
+#[cfg(test)]
 struct ScopedPrefixPush {
     level: u16,
     prefix_slot: usize,
     uri_slot: Option<usize>,
 }
 
-/// Binding-time canonical URI interner and scoped prefix table for named `xmlns:prefix`
+/// Binding-time canonical URI interner and scoped default/prefix table for namespace
 /// declarations.
 ///
 /// Each normalized URI value and declared prefix is hashed once with a keyed 64-bit hash at
 /// binding time, and the precomputed hash is cached in its slot. The bucket maps key solely
 /// on fixed-size `u64` hashes, so map growth, rebuild-after-deletion, and scope-pop eviction
 /// never re-hash or read stored URI or prefix bytes; stored bytes are compared only on
-/// candidate bucket matches (aliases and genuine hash collisions). Attribute resolution
-/// hashes the attribute's prefix once and returns a canonical `u64` URI ID in O(1) without
-/// scanning, hashing, or comparing URI bytes.
+/// candidate bucket matches (aliases and genuine hash collisions). Element and attribute
+/// resolution returns a canonical `u64` URI ID (and slot handle for cached classification)
+/// in O(1) without scanning, hashing, or comparing URI bytes.
+#[cfg(test)]
 struct AttributeNamespaceTable {
     prefix_hasher: TableBuildHasher,
     prefix_buckets: HashMap<u64, SlotBucket, TableBuildHasher>,
@@ -526,22 +570,19 @@ struct AttributeNamespaceTable {
     uri_buckets: HashMap<u64, SlotBucket, TableBuildHasher>,
     uri_slots: Vec<Option<UriSlot>>,
     free_uri_slots: Vec<usize>,
+    default_bindings: Vec<(u16, PrefixBindingState, Option<usize>)>,
     scope_pushes: Vec<ScopedPrefixPush>,
     next_uri_id: u64,
-    #[cfg(test)]
     attr_resolve_calls: AtomicUsize,
 }
 
+#[cfg(test)]
 impl AttributeNamespaceTable {
     fn new() -> Self {
-        #[cfg(not(test))]
-        let (prefix_hasher, uri_hasher) = (RandomState::new(), RandomState::new());
-        #[cfg(test)]
         let (prefix_hasher, uri_hasher) = (CountingBuildHasher::new(), CountingBuildHasher::new());
         Self::with_hashers(prefix_hasher, uri_hasher)
     }
 
-    #[cfg(test)]
     fn with_forced_hash_collisions() -> Self {
         Self::with_hashers(CountingBuildHasher::with_forced_hash(0x5eed_cafe_1234_5678), CountingBuildHasher::with_forced_hash(0x5eed_cafe_1234_5678))
     }
@@ -549,10 +590,10 @@ impl AttributeNamespaceTable {
     fn with_hashers(prefix_hasher: TableBuildHasher, uri_hasher: TableBuildHasher) -> Self {
         observation_contract! {
             rules: "-";
-            collections: "type.HashMap*2,type.Vec*5";
+            collections: "type.HashMap*2,type.Vec*6";
             scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap";
             loss: "reader failure, namespace binding error, or declaration/depth limit";
-            fallback: "return read error or mark failed named prefix as obscured until its scope pops";
+            fallback: "return read error or mark failed namespace binding as obscured until its scope pops";
             package_loss: "independent";
         }
 
@@ -565,9 +606,9 @@ impl AttributeNamespaceTable {
             uri_hasher,
             uri_slots: Vec::new(),
             free_uri_slots: Vec::new(),
+            default_bindings: Vec::new(),
             scope_pushes: Vec::new(),
             next_uri_id: FIRST_DYNAMIC_URI_ID,
-            #[cfg(test)]
             attr_resolve_calls: AtomicUsize::new(0),
         }
     }
@@ -577,7 +618,6 @@ impl AttributeNamespaceTable {
     }
 
     fn uri_eq(&self, a: &[u8], b: &[u8]) -> bool {
-        #[cfg(test)]
         self.uri_hasher.counters.record_eq(a, b);
         a == b
     }
@@ -587,7 +627,6 @@ impl AttributeNamespaceTable {
     }
 
     fn prefix_eq(&self, a: &[u8], b: &[u8]) -> bool {
-        #[cfg(test)]
         self.prefix_hasher.counters.record_eq(a, b);
         a == b
     }
@@ -598,7 +637,7 @@ impl AttributeNamespaceTable {
             collections: "field.free_uri_slots*1,field.uri_buckets*2,field.uri_slots*5";
             scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap";
             loss: "reader failure, namespace binding error, or declaration/depth limit";
-            fallback: "return read error or mark failed named prefix as obscured until its scope pops";
+            fallback: "return read error or mark failed namespace binding as obscured until its scope pops";
             package_loss: "independent";
         }
 
@@ -625,7 +664,7 @@ impl AttributeNamespaceTable {
                 self.uri_slots.len() - 1
             }
         };
-        self.uri_slots[slot_idx] = Some(UriSlot { uri: Box::from(value), hash, id, refcount: 1 });
+        self.uri_slots[slot_idx] = Some(UriSlot { uri: Box::from(value), hash, id, refcount: 1, uri_tag: 0 });
         match self.uri_buckets.entry(hash) {
             Entry::Occupied(mut occ) => occ.get_mut().push(slot_idx),
             Entry::Vacant(vac) => {
@@ -633,6 +672,52 @@ impl AttributeNamespaceTable {
             }
         }
         (slot_idx, id)
+    }
+
+    fn release_uri_slot(&mut self, slot_idx: usize) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.free_uri_slots*1,field.uri_buckets*1,field.uri_slots*2";
+            scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap";
+            loss: "reader failure, namespace binding error, or declaration/depth limit";
+            fallback: "return read error or mark failed namespace binding as obscured until its scope pops";
+            package_loss: "independent";
+        }
+
+        if let Some(slot) = self.uri_slots.get_mut(slot_idx).and_then(Option::as_mut) {
+            slot.refcount -= 1;
+            if slot.refcount == 0
+                && let Some(removed) = self.uri_slots[slot_idx].take()
+            {
+                if let Entry::Occupied(mut occ) = self.uri_buckets.entry(removed.hash)
+                    && occ.get_mut().remove(slot_idx)
+                {
+                    occ.remove();
+                }
+                self.free_uri_slots.push(slot_idx);
+            }
+        }
+    }
+
+    fn bind_default(&mut self, level: u16, value: &[u8], obscured: bool) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.default_bindings*1";
+            scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap";
+            loss: "reader failure, namespace binding error, or declaration/depth limit";
+            fallback: "return read error or mark failed default namespace as obscured until its scope pops";
+            package_loss: "independent";
+        }
+
+        let (state, uri_slot) = if obscured {
+            (PrefixBindingState::Obscured, None)
+        } else if value.is_empty() {
+            (PrefixBindingState::Unbound, None)
+        } else {
+            let (slot_idx, id) = self.intern_uri(value);
+            (PrefixBindingState::Bound(id, slot_idx), Some(slot_idx))
+        };
+        self.default_bindings.push((level, state, uri_slot));
     }
 
     fn bind_named(&mut self, level: u16, prefix: &[u8], value: &[u8], obscured: bool) {
@@ -657,7 +742,7 @@ impl AttributeNamespaceTable {
             (PrefixBindingState::Unbound, None)
         } else {
             let (slot_idx, id) = self.intern_uri(value);
-            (PrefixBindingState::Bound(id), Some(slot_idx))
+            (PrefixBindingState::Bound(id, slot_idx), Some(slot_idx))
         };
         let prefix_hash = self.hash_prefix(prefix);
         let existing_prefix_slot =
@@ -694,10 +779,10 @@ impl AttributeNamespaceTable {
     fn truncate_to_level(&mut self, level: u16) {
         observation_contract! {
             rules: "-";
-            collections: "field.bindings*2,field.free_prefix_slots*1,field.free_uri_slots*1,field.prefix_buckets*1,field.prefix_slots*2,field.scope_pushes*2,field.uri_buckets*1,field.uri_slots*2";
+            collections: "field.bindings*2,field.default_bindings*2,field.free_prefix_slots*1,field.prefix_buckets*1,field.prefix_slots*2,field.scope_pushes*2";
             scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap";
             loss: "reader failure, namespace binding error, or declaration/depth limit";
-            fallback: "return read error or mark failed named prefix as obscured until its scope pops";
+            fallback: "return read error or mark failed namespace binding as obscured until its scope pops";
             package_loss: "independent";
         }
 
@@ -718,35 +803,40 @@ impl AttributeNamespaceTable {
                     self.free_prefix_slots.push(push.prefix_slot);
                 }
             }
-            if let Some(slot_idx) = push.uri_slot
-                && let Some(slot) = self.uri_slots.get_mut(slot_idx).and_then(Option::as_mut)
-            {
-                slot.refcount -= 1;
-                if slot.refcount == 0
-                    && let Some(removed) = self.uri_slots[slot_idx].take()
-                {
-                    if let Entry::Occupied(mut occ) = self.uri_buckets.entry(removed.hash)
-                        && occ.get_mut().remove(slot_idx)
-                    {
-                        occ.remove();
-                    }
-                    self.free_uri_slots.push(slot_idx);
-                }
+            if let Some(slot_idx) = push.uri_slot {
+                self.release_uri_slot(slot_idx);
+            }
+        }
+        while self.default_bindings.last().is_some_and(|entry| entry.0 > level) {
+            let Some((_, _, uri_slot)) = self.default_bindings.pop() else {
+                break;
+            };
+            if let Some(slot_idx) = uri_slot {
+                self.release_uri_slot(slot_idx);
             }
         }
     }
 
-    fn resolve_attribute<'n>(&self, name: QName<'n>) -> (AttributeNamespace, LocalName<'n>) {
+    fn lookup_prefix_state(&self, prefix_bytes: &[u8]) -> Option<PrefixBindingState> {
         observation_contract! {
             rules: "-";
             collections: "field.bindings*1,field.prefix_buckets*1,field.prefix_slots*1";
-            scope: "one attribute name resolved against the active canonical URI and failed-normalization bindings";
+            scope: "one prefix lookup against the active canonical URI and failed-normalization bindings";
             loss: "a namespace declaration that failed normalization";
-            fallback: "report the attribute's namespace as Obscured rather than Undeclared";
+            fallback: "report the prefix's namespace as Obscured rather than Undeclared";
             package_loss: "independent";
         }
 
-        #[cfg(test)]
+        let prefix_hash = self.hash_prefix(prefix_bytes);
+        self.prefix_buckets.get(&prefix_hash).and_then(|bucket| {
+            bucket.as_slice().iter().copied().find_map(|slot_idx| {
+                let slot = self.prefix_slots.get(slot_idx)?.as_ref()?;
+                self.prefix_eq(&slot.prefix, prefix_bytes).then(|| slot.bindings.last().map(|&(_, state)| state)).flatten()
+            })
+        })
+    }
+
+    fn resolve_attribute<'n>(&self, name: QName<'n>) -> (AttributeNamespace, LocalName<'n>) {
         self.attr_resolve_calls.fetch_add(1, Ordering::Relaxed);
         let (local, prefix) = name.decompose();
         let Some(prefix) = prefix else {
@@ -759,35 +849,162 @@ impl AttributeNamespaceTable {
         if prefix_bytes == b"xmlns" {
             return (AttributeNamespace::Bound(URI_ID_XMLNS), local);
         }
-        let prefix_hash = self.hash_prefix(prefix_bytes);
-        let state = self.prefix_buckets.get(&prefix_hash).and_then(|bucket| {
-            bucket.as_slice().iter().copied().find_map(|slot_idx| {
-                let slot = self.prefix_slots.get(slot_idx)?.as_ref()?;
-                self.prefix_eq(&slot.prefix, prefix_bytes).then(|| slot.bindings.last().copied()).flatten()
-            })
-        });
-        let ns = match state {
-            Some((_, PrefixBindingState::Bound(id))) => AttributeNamespace::Bound(id),
-            Some((_, PrefixBindingState::Obscured)) => AttributeNamespace::Obscured,
-            Some((_, PrefixBindingState::Unbound)) | None => AttributeNamespace::Undeclared,
+        let ns = match self.lookup_prefix_state(prefix_bytes) {
+            Some(PrefixBindingState::Bound(id, _)) => AttributeNamespace::Bound(id),
+            Some(PrefixBindingState::Obscured) => AttributeNamespace::Obscured,
+            Some(PrefixBindingState::Unbound) | None => AttributeNamespace::Undeclared,
         };
         (ns, local)
     }
+
+    fn resolve_element_id<'n>(&self, name: QName<'n>) -> (ResolvedUri, LocalName<'n>) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.default_bindings*1";
+            scope: "one element name resolved against the active canonical URI and failed-normalization bindings";
+            loss: "a namespace declaration that failed normalization";
+            fallback: "report the element's namespace as Obscured rather than Unbound or Bound";
+            package_loss: "independent";
+        }
+
+        let (local, prefix) = name.decompose();
+        let Some(prefix) = prefix else {
+            let ns = match self.default_bindings.last().copied() {
+                Some((_, PrefixBindingState::Bound(id, slot), _)) => ResolvedUri::Bound(UriHandle { id, slot: Some(slot) }),
+                Some((_, PrefixBindingState::Obscured, _)) => ResolvedUri::Obscured,
+                Some((_, PrefixBindingState::Unbound, _)) | None => ResolvedUri::Unbound,
+            };
+            return (ns, local);
+        };
+        let prefix_bytes = prefix.into_inner();
+        if prefix_bytes == b"xml" {
+            return (ResolvedUri::Bound(UriHandle { id: URI_ID_XML, slot: None }), local);
+        }
+        if prefix_bytes == b"xmlns" {
+            return (ResolvedUri::Bound(UriHandle { id: URI_ID_XMLNS, slot: None }), local);
+        }
+        let ns = match self.lookup_prefix_state(prefix_bytes) {
+            Some(PrefixBindingState::Bound(id, slot)) => ResolvedUri::Bound(UriHandle { id, slot: Some(slot) }),
+            Some(PrefixBindingState::Obscured) => ResolvedUri::Obscured,
+            Some(PrefixBindingState::Unbound) | None => ResolvedUri::Undeclared,
+        };
+        (ns, local)
+    }
+
+    fn resolve_prefix_id(&self, prefix_bytes: &[u8]) -> Option<UriHandle> {
+        if prefix_bytes == b"xml" {
+            return Some(UriHandle { id: URI_ID_XML, slot: None });
+        }
+        if prefix_bytes == b"xmlns" {
+            return None;
+        }
+        match self.lookup_prefix_state(prefix_bytes) {
+            Some(PrefixBindingState::Bound(id, slot)) => Some(UriHandle { id, slot: Some(slot) }),
+            Some(PrefixBindingState::Obscured | PrefixBindingState::Unbound) | None => None,
+        }
+    }
+
+    fn lookup_uri_id(&self, value: &[u8]) -> Option<u64> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.uri_buckets*1,field.uri_slots*1";
+            scope: "one URI lookup against currently active interned namespace URIs";
+            loss: "URI not currently bound in active scope";
+            fallback: "return None so caller falls back to static classification and unresolved scope";
+            package_loss: "independent";
+        }
+
+        if value == NS_XML {
+            return Some(URI_ID_XML);
+        }
+        if value == NS_XMLNS {
+            return Some(URI_ID_XMLNS);
+        }
+        let hash = self.hash_uri(value);
+        self.uri_buckets.get(&hash).and_then(|bucket| {
+            bucket
+                .as_slice()
+                .iter()
+                .copied()
+                .find_map(|slot_idx| self.uri_slots.get(slot_idx)?.as_ref().filter(|slot| self.uri_eq(&slot.uri, value)).map(|slot| slot.id))
+        })
+    }
+
+    fn uri_tag(&self, slot_idx: usize, id: u64) -> u8 {
+        observation_contract! {
+            rules: "-";
+            collections: "field.uri_slots*1";
+            scope: "one active interned URI slot looked up by binding-time slot index and canonical ID";
+            loss: "slot cleared or ID mismatch";
+            fallback: "return 0 (unclassified) so caller classifies from stored URI bytes";
+            package_loss: "independent";
+        }
+
+        self.uri_slots.get(slot_idx).and_then(Option::as_ref).filter(|slot| slot.id == id).map_or(0, |slot| slot.uri_tag)
+    }
+
+    fn uri_bytes(&self, slot_idx: usize, id: u64) -> Option<&[u8]> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.uri_slots*1";
+            scope: "one active interned URI slot looked up by binding-time slot index and canonical ID";
+            loss: "slot cleared or ID mismatch";
+            fallback: "return None so caller treats the handle as a built-in namespace";
+            package_loss: "independent";
+        }
+
+        self.uri_slots.get(slot_idx).and_then(Option::as_ref).filter(|slot| slot.id == id).map(|slot| slot.uri.as_ref())
+    }
+
+    fn set_uri_tag(&mut self, slot_idx: usize, id: u64, tag: u8) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.uri_slots*1";
+            scope: "one active interned URI slot updated with cached classification bitflags";
+            loss: "slot cleared or ID mismatch";
+            fallback: "no-op when the slot is no longer active";
+            package_loss: "independent";
+        }
+
+        if let Some(slot) = self.uri_slots.get_mut(slot_idx).and_then(Option::as_mut)
+            && slot.id == id
+        {
+            slot.uri_tag = tag;
+        }
+    }
+
+    fn retained_uri_bytes(&self) -> usize {
+        observation_contract! {
+            rules: "-";
+            collections: "field.uri_slots*1";
+            scope: "total URI bytes retained across currently active interned namespace slots";
+            loss: "none";
+            fallback: "report exact sum of active interned URI slot lengths";
+            package_loss: "independent";
+        }
+
+        let mut total = 0usize;
+        for slot in self.uri_slots.iter().flatten() {
+            total += slot.uri.len();
+        }
+        total
+    }
 }
 
-/// Expand and bind `element`'s XML namespace declarations into `resolver` and `attr_namespaces`
-/// at a new nesting level.
+/// Expand and bind `element`'s XML namespace declarations into `resolver` (and, when active in
+/// tests / projector mode, `attr_namespaces`) at a new nesting level.
 fn push_namespace_bindings(
     resolver: &mut NamespaceResolver,
-    attr_namespaces: &mut AttributeNamespaceTable,
+    #[cfg(test)] attr_namespaces: &mut AttributeNamespaceTable,
+    #[cfg(test)] isolate_empty_prefix: bool,
     element: &BytesStart<'_>,
 ) -> quick_xml::Result<()> {
     observation_contract! {
         rules: "-";
-        collections: "type.HashSet*1";
+        collections: "type.HashSet*1,type.Vec*2";
         scope: "namespace declarations on one element, capped by max_declarations_per_element";
-        loss: "declaration cap exceeded, malformed or duplicate namespace binding, or nesting overflow";
-        fallback: "poison duplicate or unreadable bindings as unknown/obscured and return cap or nesting errors";
+        loss: "declaration cap exceeded, attribute syntax error, duplicate or unnormalizable namespace binding, reserved-prefix/URI error, or nesting overflow";
+        fallback: "stop scanning on attribute syntax error (callers check syntax separately for diagnostics), poison duplicate or unnormalizable parsed bindings as unknown/obscured, and return cap, reserved-namespace, or nesting errors";
         package_loss: "independent";
     }
     let level = resolver.level().checked_add(1).ok_or_else(|| std::io::Error::other("XML namespace nesting overflow"))?;
@@ -795,8 +1012,9 @@ fn push_namespace_bindings(
     let cap = resolver.max_declarations_per_element();
     let mut count = 0;
     let mut seen = HashSet::new();
-    // Match quick-xml's resolver traversal. The callers check the original attributes
-    // for syntax separately, which preserves the diagnostics on a malformed event.
+    // Match quick-xml's resolver traversal: break on the first attribute syntax error so
+    // callers checking the original attributes preserve main's diagnostics; declarations
+    // after the syntax error are not scanned or poisoned.
     for attr in element.attributes().with_checks(false) {
         let Ok(attr) = attr else { break };
         let Some(prefix) = attr.key.as_namespace_binding() else { continue };
@@ -821,9 +1039,25 @@ fn push_namespace_bindings(
             (None, PrefixDeclaration::Default) => UNRESOLVED_DEFAULT,
             (None, PrefixDeclaration::Named(_)) => b"",
         };
+        #[cfg(test)]
+        if isolate_empty_prefix && matches!(prefix, PrefixDeclaration::Named(b"")) {
+            // `quick-xml`'s `NamespaceResolver` stores `Named(b"")` with prefix length 0,
+            // colliding with the default namespace. Projector mode keeps empty named bindings
+            // separate from the default stack while preserving reserved-URI errors.
+            if value == NS_XML {
+                return Err(NamespaceError::InvalidPrefixForXml(Vec::new()).into());
+            }
+            if value == NS_XMLNS {
+                return Err(NamespaceError::InvalidPrefixForXmlns(Vec::new()).into());
+            }
+            attr_namespaces.bind_named(level, b"", value, operative.is_none());
+            continue;
+        }
         resolver.add(prefix, Namespace(value))?;
-        if let PrefixDeclaration::Named(name) = prefix {
-            attr_namespaces.bind_named(level, name, value, operative.is_none());
+        #[cfg(test)]
+        match prefix {
+            PrefixDeclaration::Default => attr_namespaces.bind_default(level, value, operative.is_none()),
+            PrefixDeclaration::Named(name) => attr_namespaces.bind_named(level, name, value, operative.is_none()),
         }
     }
     Ok(())
@@ -833,12 +1067,18 @@ fn push_namespace_bindings(
 pub(crate) struct XmlReader<'a> {
     reader: Reader<&'a [u8]>,
     resolver: NamespaceResolver,
+    #[cfg(test)]
     attr_namespaces: AttributeNamespaceTable,
     pending_pop: bool,
     /// Whether [`Self::resolver`] is proven to be synchronized with the underlying cursor:
     /// `true` while every read has succeeded through the synchronized `read_event*` methods
     /// with no raw cursor advances or manual resolver/pending-pop mutations.
+    #[cfg(test)]
     synchronized: bool,
+    /// When enabled (projector mode), keep empty named prefix bindings (`xmlns:=...`)
+    /// separate from the default namespace in [`Self::resolver`].
+    #[cfg(test)]
+    isolate_empty_prefix: bool,
     #[cfg(test)]
     raw_resolver_accesses: AtomicUsize,
 }
@@ -848,9 +1088,13 @@ impl<'a> XmlReader<'a> {
         Self {
             reader: Reader::from_reader(text.as_bytes()),
             resolver: NamespaceResolver::default(),
+            #[cfg(test)]
             attr_namespaces: AttributeNamespaceTable::new(),
             pending_pop: false,
+            #[cfg(test)]
             synchronized: true,
+            #[cfg(test)]
+            isolate_empty_prefix: false,
             #[cfg(test)]
             raw_resolver_accesses: AtomicUsize::new(0),
         }
@@ -864,6 +1108,7 @@ impl<'a> XmlReader<'a> {
             attr_namespaces: AttributeNamespaceTable::with_forced_hash_collisions(),
             pending_pop: false,
             synchronized: true,
+            isolate_empty_prefix: false,
             raw_resolver_accesses: AtomicUsize::new(0),
         }
     }
@@ -876,8 +1121,16 @@ impl<'a> XmlReader<'a> {
 
     /// Whether [`Self::resolver`] is proven to match the underlying XML cursor (no raw reads,
     /// manual resolver mutations, or failed reads have occurred).
+    #[cfg(test)]
     pub(crate) fn is_synchronized(&self) -> bool {
         self.synchronized
+    }
+
+    /// Enable projector-mode isolation of empty named prefix declarations (`xmlns:=...`)
+    /// from the default namespace stack.
+    #[cfg(test)]
+    pub(crate) fn set_isolate_empty_prefix(&mut self, isolate: bool) {
+        self.isolate_empty_prefix = isolate;
     }
 
     #[cfg(test)]
@@ -896,25 +1149,80 @@ impl<'a> XmlReader<'a> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn retained_uri_bytes(&self) -> usize {
+        self.attr_namespaces.retained_uri_bytes()
+    }
+
     /// Resolve an attribute name against the active namespace scope, returning a binding-time
     /// canonical URI ID for bound prefixes and distinguishing failed value normalization
     /// ([`AttributeNamespace::Obscured`]) from undeclared or explicitly unbound prefixes
     /// ([`AttributeNamespace::Undeclared`]).
+    #[cfg(test)]
     pub(crate) fn resolve_attribute<'n>(&self, name: QName<'n>) -> (AttributeNamespace, LocalName<'n>) {
         self.attr_namespaces.resolve_attribute(name)
     }
 
+    /// Resolve an element name against the active namespace scope, returning a binding-time
+    /// canonical URI handle for bound default and prefixed namespaces.
+    #[cfg(test)]
+    pub(crate) fn resolve_element_id<'n>(&self, name: QName<'n>) -> (ResolvedUri, LocalName<'n>) {
+        self.attr_namespaces.resolve_element_id(name)
+    }
+
+    /// Resolve a namespace prefix against the active scope, returning its canonical URI handle.
+    #[cfg(test)]
+    pub(crate) fn resolve_prefix_id(&self, prefix: &[u8]) -> Option<UriHandle> {
+        self.attr_namespaces.resolve_prefix_id(prefix)
+    }
+
+    /// Look up the canonical URI ID of an already active interned URI byte slice (or built-in
+    /// `xml` / `xmlns` URI).
+    #[cfg(test)]
+    pub(crate) fn lookup_uri_id(&self, uri: &[u8]) -> Option<u64> {
+        self.attr_namespaces.lookup_uri_id(uri)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uri_tag(&self, handle: UriHandle) -> u8 {
+        match handle.slot {
+            Some(slot_idx) => self.attr_namespaces.uri_tag(slot_idx, handle.id),
+            None => 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uri_bytes(&self, handle: UriHandle) -> Option<&[u8]> {
+        handle.slot.and_then(|slot_idx| self.attr_namespaces.uri_bytes(slot_idx, handle.id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_uri_tag(&mut self, handle: UriHandle, tag: u8) {
+        if let Some(slot_idx) = handle.slot {
+            self.attr_namespaces.set_uri_tag(slot_idx, handle.id, tag);
+        }
+    }
+
     /// Current nesting depth of the namespace resolver stack.
+    #[cfg(test)]
     pub(crate) fn resolver_level(&self) -> u16 {
         self.resolver.level()
     }
 
     fn push_resolver_scope_inner(&mut self, element: &BytesStart<'_>) -> quick_xml::Result<()> {
-        push_namespace_bindings(&mut self.resolver, &mut self.attr_namespaces, element)
+        push_namespace_bindings(
+            &mut self.resolver,
+            #[cfg(test)]
+            &mut self.attr_namespaces,
+            #[cfg(test)]
+            self.isolate_empty_prefix,
+            element,
+        )
     }
 
     fn pop_resolver_scope_inner(&mut self) {
         self.resolver.pop();
+        #[cfg(test)]
         self.attr_namespaces.truncate_to_level(self.resolver.level());
     }
 
@@ -929,6 +1237,7 @@ impl<'a> XmlReader<'a> {
 
     /// Push `element`'s namespace declarations onto [`Self::resolver`] without cloning
     /// inherited bindings. Marks the reader unsynchronized (ineligible for adoption).
+    #[cfg(test)]
     pub(crate) fn push_resolver_scope(&mut self, element: &BytesStart<'_>) -> quick_xml::Result<()> {
         self.synchronized = false;
         self.push_resolver_scope_inner(element)
@@ -936,6 +1245,7 @@ impl<'a> XmlReader<'a> {
 
     /// Pop one namespace scope level from [`Self::resolver`]. Marks the reader unsynchronized
     /// (ineligible for adoption).
+    #[cfg(test)]
     pub(crate) fn pop_resolver_scope(&mut self) {
         self.synchronized = false;
         self.pop_resolver_scope_inner();
@@ -943,6 +1253,7 @@ impl<'a> XmlReader<'a> {
 
     /// Pop namespace scope levels until [`Self::resolver_level`] is at most `level`. Marks the
     /// reader unsynchronized (ineligible for adoption).
+    #[cfg(test)]
     pub(crate) fn pop_resolver_to(&mut self, level: u16) {
         self.synchronized = false;
         while self.resolver.level() > level {
@@ -953,6 +1264,7 @@ impl<'a> XmlReader<'a> {
 
     /// Set whether the next [`Self::apply_event`] / [`Self::read_event`] pops the top scope.
     /// Marks the reader unsynchronized (ineligible for adoption).
+    #[cfg(test)]
     pub(crate) fn set_pending_pop(&mut self, pending: bool) {
         self.synchronized = false;
         self.pending_pop = pending;
@@ -961,6 +1273,7 @@ impl<'a> XmlReader<'a> {
     /// Read the next zero-copy XML event from the underlying reader without updating
     /// [`Self::resolver`]. Call [`Self::apply_event`] when advancing the active namespace
     /// scope to this event. Marks the reader unsynchronized (ineligible for adoption).
+    #[cfg(test)]
     pub(crate) fn read_raw_event(&mut self) -> quick_xml::Result<Event<'a>> {
         self.synchronized = false;
         self.reader.read_event()
@@ -968,6 +1281,7 @@ impl<'a> XmlReader<'a> {
 
     /// Apply namespace scope transitions for a previously read event. Marks the reader
     /// unsynchronized (ineligible for adoption) because the caller supplies `event` directly.
+    #[cfg(test)]
     pub(crate) fn apply_event(&mut self, event: &Event<'_>) -> quick_xml::Result<()> {
         self.synchronized = false;
         self.flush_pending_pop();
@@ -980,6 +1294,7 @@ impl<'a> XmlReader<'a> {
 
     /// Read the next XML event directly borrowing from the input slice (zero-copy),
     /// maintaining in-scope namespace declarations in [`Self::resolver`].
+    #[cfg(test)]
     pub(crate) fn read_event(&mut self) -> quick_xml::Result<Event<'a>> {
         self.flush_pending_pop();
         let event = match self.reader.read_event() {
@@ -1013,14 +1328,20 @@ impl<'a> XmlReader<'a> {
         let event = match self.reader.read_event_into(buf) {
             Ok(event) => event,
             Err(err) => {
-                self.synchronized = false;
+                #[cfg(test)]
+                {
+                    self.synchronized = false;
+                }
                 return Err(err);
             }
         };
         if let Event::Start(e) | Event::Empty(e) = &event
             && let Err(err) = self.push_resolver_scope_inner(e)
         {
-            self.synchronized = false;
+            #[cfg(test)]
+            {
+                self.synchronized = false;
+            }
             return Err(err);
         }
         self.pending_pop = matches!(event, Event::Empty(_) | Event::End(_));

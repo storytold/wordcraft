@@ -38,20 +38,78 @@ use std::{
 };
 
 use quick_xml::{
-    XmlVersion,
     events::{BytesStart, Event, attributes::AttrError},
-    name::{Namespace, NamespaceResolver, QName, ResolveResult},
+    name::{Namespace, NamespaceResolver, ResolveResult},
 };
 
 #[cfg(test)]
 use crate::xml::AttrNamespaceWork;
 use crate::{
     Limits, NS_MC,
-    xml::{AttributeNamespace, XmlReader, resolve_element},
+    xml::{AttrValue, AttributeNamespace, ResolvedUri, UriHandle, XmlReader, attr_value},
 };
 
 /// Maximum active `mc:Ignorable` strip URIs or `mc:ProcessContent` rules tracked at once.
 const MAX_SCOPE_ENTRIES: usize = 4_096;
+
+/// Cached per-interned-URI classification bitflags stored in `UriSlot::uri_tag`.
+const URI_CLASS_INIT: u8 = 1 << 0;
+const URI_CLASS_MC: u8 = 1 << 1;
+const URI_CLASS_IGNORABLE_KEEP: u8 = 1 << 2;
+const URI_CLASS_REQUIRES_SUPPORTED: u8 = 1 << 3;
+
+/// Actual URI classification and `mc:ProcessContent` rule-probe work observed during tests.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScopeMatchWork {
+    pub(crate) scope_uri_classify_calls: usize,
+    pub(crate) scope_uri_eq_bytes: usize,
+    pub(crate) process_content_rule_probes: usize,
+}
+
+#[cfg(test)]
+impl ScopeMatchWork {
+    const fn new() -> Self {
+        Self { scope_uri_classify_calls: 0, scope_uri_eq_bytes: 0, process_content_rule_probes: 0 }
+    }
+}
+
+fn eq_uri_bytes(a: &[u8], b: &[u8], #[cfg(test)] work: &mut ScopeMatchWork) -> bool {
+    #[cfg(test)]
+    if a.len() == b.len() {
+        work.scope_uri_eq_bytes += a.len();
+    }
+    a == b
+}
+
+fn classify_uri_handle_on(reader: &mut XmlReader<'_>, handle: UriHandle, #[cfg(test)] work: &mut ScopeMatchWork) -> u8 {
+    let cached = reader.uri_tag(handle);
+    if cached != 0 {
+        return cached;
+    }
+    let tag = {
+        let Some(uri) = reader.uri_bytes(handle) else {
+            return URI_CLASS_INIT;
+        };
+        #[cfg(test)]
+        {
+            work.scope_uri_classify_calls += 1;
+        }
+        let mut flags = URI_CLASS_INIT;
+        if eq_uri_bytes(NS_MC.as_bytes(), uri, work) {
+            flags |= URI_CLASS_MC;
+        }
+        if IGNORABLE_KEPT.iter().any(|entry| eq_uri_bytes(entry.as_bytes(), uri, work)) {
+            flags |= URI_CLASS_IGNORABLE_KEEP;
+        }
+        if REQUIRES_SUPPORTED.iter().any(|entry| eq_uri_bytes(entry.as_bytes(), uri, work)) {
+            flags |= URI_CLASS_REQUIRES_SUPPORTED;
+        }
+        flags
+    };
+    reader.set_uri_tag(handle, tag);
+    tag
+}
 
 /// Classification of a resolved namespace URI for `mc:Choice/@Requires`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -354,8 +412,8 @@ enum AltState {
 #[derive(Clone, Copy)]
 struct ScopeSnapshot {
     ignorable_len: usize,
-    process_content_uri_len: usize,
-    process_content_len: usize,
+    process_content_log_len: usize,
+    process_content_rule_count: usize,
     unresolved_ignorable_depth: usize,
     unresolved_process_content_depth: usize,
 }
@@ -365,14 +423,9 @@ struct Frame {
     scope: ScopeSnapshot,
 }
 
-enum ProcessContentTarget {
-    Wildcard,
-    Local(Vec<u8>),
-}
-
-struct ProcessContentRule {
-    uri_index: usize,
-    target: ProcessContentTarget,
+enum ProcessContentEntry {
+    Wildcard(u64),
+    Local(u64, Box<[u8]>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -453,15 +506,20 @@ pub(crate) struct MceProjector<'a> {
     skip_depth: usize,
     frames: Vec<Frame>,
     alt_stack: Vec<AltState>,
-    ignorable_strip_uris: Vec<Vec<u8>>,
-    process_content_uris: Vec<Vec<u8>>,
-    process_content_rules: Vec<ProcessContentRule>,
+    ignorable_strip_set: HashSet<u64>,
+    ignorable_strip_log: Vec<u64>,
+    process_content_wildcards: HashSet<u64>,
+    process_content_locals: HashMap<u64, HashSet<Box<[u8]>>>,
+    process_content_log: Vec<ProcessContentEntry>,
+    process_content_rule_count: usize,
     unresolved_ignorable_depth: usize,
     unresolved_process_content_depth: usize,
     pending_empty_restore: Option<ScopeSnapshot>,
     saw_unresolved: bool,
     budget_limit: Option<BudgetLimit>,
     fused: bool,
+    #[cfg(test)]
+    scope_match_work: ScopeMatchWork,
 }
 
 impl<'a> MceProjector<'a> {
@@ -507,16 +565,19 @@ impl<'a> MceProjector<'a> {
         Ok(Self::from_empty_scope_reader(reader, max_events, max_depth))
     }
 
-    fn from_empty_scope_reader(reader: XmlReader<'a>, max_events: usize, max_depth: usize) -> Self {
+    fn from_empty_scope_reader(mut reader: XmlReader<'a>, max_events: usize, max_depth: usize) -> Self {
         observation_contract! {
             rules: "-";
-            collections: "type.Vec*5";
+            collections: "type.HashMap*1,type.HashSet*2,type.Vec*4";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
             package_loss: "independent";
         }
 
+        // Keep empty named prefix declarations (`xmlns:=...`) separate from the default
+        // namespace throughout projection, including lookahead and replay.
+        reader.set_isolate_empty_prefix(true);
         Self {
             reader,
             max_events,
@@ -527,15 +588,20 @@ impl<'a> MceProjector<'a> {
             skip_depth: 0,
             frames: Vec::new(),
             alt_stack: Vec::new(),
-            ignorable_strip_uris: Vec::new(),
-            process_content_uris: Vec::new(),
-            process_content_rules: Vec::new(),
+            ignorable_strip_set: HashSet::new(),
+            ignorable_strip_log: Vec::new(),
+            process_content_wildcards: HashSet::new(),
+            process_content_locals: HashMap::new(),
+            process_content_log: Vec::new(),
+            process_content_rule_count: 0,
             unresolved_ignorable_depth: 0,
             unresolved_process_content_depth: 0,
             pending_empty_restore: None,
             saw_unresolved: false,
             budget_limit: None,
             fused: false,
+            #[cfg(test)]
+            scope_match_work: ScopeMatchWork::new(),
         }
     }
 
@@ -571,21 +637,27 @@ impl<'a> MceProjector<'a> {
     }
 
     #[cfg(test)]
-    pub(crate) fn process_content_retained_uri_bytes(&self) -> usize {
-        observation_contract! {
-            rules: "-";
-            collections: "field.process_content_uris*1";
-            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
-            loss: "malformed XML or event, depth, or MCE scope-table budget";
-            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
-            package_loss: "independent";
-        }
+    pub(crate) fn scope_match_work(&self) -> ScopeMatchWork {
+        self.scope_match_work
+    }
 
-        let mut total = 0usize;
-        for uri in &self.process_content_uris {
-            total += uri.len();
-        }
-        total
+    #[cfg(test)]
+    pub(crate) fn retained_uri_bytes(&self) -> usize {
+        self.reader.retained_uri_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn process_content_retained_uri_bytes(&self) -> usize {
+        0
+    }
+
+    fn classify_uri_handle(&mut self, handle: UriHandle) -> u8 {
+        classify_uri_handle_on(
+            &mut self.reader,
+            handle,
+            #[cfg(test)]
+            &mut self.scope_match_work,
+        )
     }
 
     /// Query the active `mc:Ignorable` strip status of a resolved namespace URI `ns`
@@ -594,14 +666,17 @@ impl<'a> MceProjector<'a> {
     pub(crate) fn ignorable_scope_status(&self, ns: &[u8]) -> IgnorableScopeStatus {
         observation_contract! {
             rules: "-";
-            collections: "field.ignorable_strip_uris*1";
+            collections: "field.ignorable_strip_set*2";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
             package_loss: "independent";
         }
 
-        if self.ignorable_strip_uris.iter().any(|uri| uri.as_slice() == ns) {
+        if !self.ignorable_strip_set.is_empty()
+            && let Some(id) = self.reader.lookup_uri_id(ns)
+            && self.ignorable_strip_set.contains(&id)
+        {
             IgnorableScopeStatus::Stripped
         } else if ns == NS_MC.as_bytes() || classify_ignorable(ns) == IgnorableAction::Keep {
             IgnorableScopeStatus::Kept
@@ -617,7 +692,7 @@ impl<'a> MceProjector<'a> {
     pub(crate) fn ignorable_attr_status(&self, ns: &ResolveResult<'_>) -> IgnorableScopeStatus {
         observation_contract! {
             rules: "-";
-            collections: "field.ignorable_strip_uris*1";
+            collections: "field.ignorable_strip_set*1";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
@@ -628,7 +703,7 @@ impl<'a> MceProjector<'a> {
             ResolveResult::Bound(Namespace(uri)) => self.ignorable_scope_status(uri),
             ResolveResult::Unbound => IgnorableScopeStatus::Kept,
             ResolveResult::Unknown(_) => {
-                if !self.ignorable_strip_uris.is_empty() || self.unresolved_ignorable_depth > 0 {
+                if !self.ignorable_strip_set.is_empty() || self.unresolved_ignorable_depth > 0 {
                     IgnorableScopeStatus::Unresolved
                 } else {
                     IgnorableScopeStatus::Kept
@@ -772,7 +847,7 @@ impl<'a> MceProjector<'a> {
     fn snapshot(&self) -> ScopeSnapshot {
         observation_contract! {
             rules: "-";
-            collections: "field.ignorable_strip_uris*1,field.process_content_rules*1,field.process_content_uris*1";
+            collections: "field.ignorable_strip_log*1,field.process_content_log*1";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
@@ -780,9 +855,9 @@ impl<'a> MceProjector<'a> {
         }
 
         ScopeSnapshot {
-            ignorable_len: self.ignorable_strip_uris.len(),
-            process_content_uri_len: self.process_content_uris.len(),
-            process_content_len: self.process_content_rules.len(),
+            ignorable_len: self.ignorable_strip_log.len(),
+            process_content_log_len: self.process_content_log.len(),
+            process_content_rule_count: self.process_content_rule_count,
             unresolved_ignorable_depth: self.unresolved_ignorable_depth,
             unresolved_process_content_depth: self.unresolved_process_content_depth,
         }
@@ -791,16 +866,35 @@ impl<'a> MceProjector<'a> {
     fn restore_scope(&mut self, snapshot: ScopeSnapshot) {
         observation_contract! {
             rules: "-";
-            collections: "field.ignorable_strip_uris*1,field.process_content_rules*1,field.process_content_uris*1";
+            collections: "field.ignorable_strip_log*2,field.ignorable_strip_set*1,field.process_content_locals*2,field.process_content_log*2,field.process_content_wildcards*1";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
             package_loss: "independent";
         }
 
-        self.ignorable_strip_uris.truncate(snapshot.ignorable_len);
-        self.process_content_uris.truncate(snapshot.process_content_uri_len);
-        self.process_content_rules.truncate(snapshot.process_content_len);
+        while self.ignorable_strip_log.len() > snapshot.ignorable_len {
+            if let Some(id) = self.ignorable_strip_log.pop() {
+                self.ignorable_strip_set.remove(&id);
+            }
+        }
+        while self.process_content_log.len() > snapshot.process_content_log_len {
+            match self.process_content_log.pop() {
+                Some(ProcessContentEntry::Wildcard(id)) => {
+                    self.process_content_wildcards.remove(&id);
+                }
+                Some(ProcessContentEntry::Local(id, local)) => {
+                    if let Some(locals) = self.process_content_locals.get_mut(&id) {
+                        locals.remove(local.as_ref());
+                        if locals.is_empty() {
+                            self.process_content_locals.remove(&id);
+                        }
+                    }
+                }
+                None => break,
+            }
+        }
+        self.process_content_rule_count = snapshot.process_content_rule_count;
         self.unresolved_ignorable_depth = snapshot.unresolved_ignorable_depth;
         self.unresolved_process_content_depth = snapshot.unresolved_process_content_depth;
     }
@@ -1030,26 +1124,29 @@ impl<'a> MceProjector<'a> {
             package_loss: "independent";
         }
 
-        let (ns_res, local_name) = resolve_element(self.reader.resolver(), element.name());
+        let (ns_res, local_name) = self.reader.resolve_element_id(element.name());
         let local = local_name.as_ref();
-        let is_mc = matches!(&ns_res, ResolveResult::Bound(Namespace(uri)) if *uri == NS_MC.as_bytes());
-        let is_unknown = matches!(&ns_res, ResolveResult::Unknown(_));
+        let is_unknown = matches!(ns_res, ResolvedUri::Obscured | ResolvedUri::Undeclared);
 
         if parent_is_alt {
+            let is_mc = (local == b"Choice" || local == b"Fallback")
+                && matches!(ns_res, ResolvedUri::Bound(handle) if (self.classify_uri_handle(handle) & URI_CLASS_MC) != 0);
             return self.classify_alt_child(element, is_empty, fallback_check, is_mc, is_unknown, local);
         }
 
-        if is_mc && local == b"AlternateContent" {
-            if !is_empty {
-                self.alt_stack.push(AltState::Searching);
+        if local == b"AlternateContent" {
+            if matches!(ns_res, ResolvedUri::Bound(handle) if (self.classify_uri_handle(handle) & URI_CLASS_MC) != 0) {
+                if !is_empty {
+                    self.alt_stack.push(AltState::Searching);
+                }
+                return Ok(ElementOutcome::PushFrame(FrameKind::AlternateContent));
             }
-            return Ok(ElementOutcome::PushFrame(FrameKind::AlternateContent));
-        }
-        if is_unknown && local == b"AlternateContent" {
-            return Ok(ElementOutcome::Unresolved(UnresolvedReason::UnresolvedAlternateContent));
+            if is_unknown {
+                return Ok(ElementOutcome::Unresolved(UnresolvedReason::UnresolvedAlternateContent));
+            }
         }
 
-        Ok(self.classify_regular_element(ns_res, local))
+        Ok(self.classify_regular_element_id(ns_res, local))
     }
 
     fn classify_alt_child(
@@ -1076,21 +1173,28 @@ impl<'a> MceProjector<'a> {
         }
 
         if is_mc && local == b"Choice" {
-            return Ok(match eval_choice_requires(element, self.reader.resolver()) {
-                ChoiceEval::Supported => {
-                    if let Some(top) = self.alt_stack.last_mut() {
-                        *top = if is_empty { AltState::SelectedDone } else { AltState::InSelectedBranch };
+            return Ok(
+                match eval_choice_requires(
+                    element,
+                    &mut self.reader,
+                    #[cfg(test)]
+                    &mut self.scope_match_work,
+                ) {
+                    ChoiceEval::Supported => {
+                        if let Some(top) = self.alt_stack.last_mut() {
+                            *top = if is_empty { AltState::SelectedDone } else { AltState::InSelectedBranch };
+                        }
+                        ElementOutcome::PushFrame(FrameKind::SelectedBranch)
                     }
-                    ElementOutcome::PushFrame(FrameKind::SelectedBranch)
-                }
-                ChoiceEval::Unsupported => ElementOutcome::Skip,
-                ChoiceEval::Unresolved => {
-                    if let Some(top) = self.alt_stack.last_mut() {
-                        *top = AltState::Unresolved;
+                    ChoiceEval::Unsupported => ElementOutcome::Skip,
+                    ChoiceEval::Unresolved => {
+                        if let Some(top) = self.alt_stack.last_mut() {
+                            *top = AltState::Unresolved;
+                        }
+                        ElementOutcome::Unresolved(UnresolvedReason::ChoiceRequires)
                     }
-                    ElementOutcome::Unresolved(UnresolvedReason::ChoiceRequires)
-                }
-            });
+                },
+            );
         }
 
         // Select mc:Fallback only once established as the final branch before
@@ -1267,10 +1371,11 @@ impl<'a> MceProjector<'a> {
             package_loss: "independent";
         }
 
-        let (ns_res, local_name) = resolve_element(self.reader.resolver(), element.name());
+        let (ns_res, local_name) = self.reader.resolve_element_id(element.name());
         let local = local_name.as_ref();
-        let is_mc = matches!(&ns_res, ResolveResult::Bound(Namespace(uri)) if *uri == NS_MC.as_bytes());
-        let is_unknown = matches!(&ns_res, ResolveResult::Unknown(_));
+        let is_unknown = matches!(ns_res, ResolvedUri::Obscured | ResolvedUri::Undeclared);
+        let is_mc_local = local == b"AlternateContent" || local == b"Choice" || local == b"Fallback";
+        let is_mc = is_mc_local && matches!(ns_res, ResolvedUri::Bound(handle) if (self.classify_uri_handle(handle) & URI_CLASS_MC) != 0);
 
         if let Some(ScanFrame::Alt(pending_fallback)) = scan_stack.last_mut() {
             let early = if is_mc && local == b"Fallback" {
@@ -1338,10 +1443,10 @@ impl<'a> MceProjector<'a> {
         }
     }
 
-    fn classify_regular_element(&self, ns_res: ResolveResult<'_>, local: &[u8]) -> ElementOutcome {
+    fn classify_regular_element_id(&mut self, ns_res: ResolvedUri, local: &[u8]) -> ElementOutcome {
         observation_contract! {
             rules: "-";
-            collections: "field.process_content_rules*1,field.process_content_uris*1";
+            collections: "field.ignorable_strip_set*2,field.process_content_locals*1,field.process_content_wildcards*1";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
@@ -1349,34 +1454,46 @@ impl<'a> MceProjector<'a> {
         }
 
         match ns_res {
-            ResolveResult::Bound(Namespace(uri)) => match self.ignorable_scope_status(uri) {
-                IgnorableScopeStatus::Stripped => {
-                    let matched_pc = self.process_content_rules.iter().any(|rule| {
-                        self.process_content_uris.get(rule.uri_index).is_some_and(|stored| stored.as_slice() == uri)
-                            && match &rule.target {
-                                ProcessContentTarget::Wildcard => true,
-                                ProcessContentTarget::Local(name) => name.as_slice() == local,
-                            }
-                    });
-                    if matched_pc {
-                        ElementOutcome::PushFrame(FrameKind::ProcessContentUnwrap)
-                    } else if self.unresolved_process_content_depth > 0 {
-                        ElementOutcome::Unresolved(UnresolvedReason::ProcessContentScope)
+            ResolvedUri::Bound(handle) => {
+                let status = if self.ignorable_strip_set.contains(&handle.id) {
+                    IgnorableScopeStatus::Stripped
+                } else if self.unresolved_ignorable_depth > 0 {
+                    if (self.classify_uri_handle(handle) & (URI_CLASS_MC | URI_CLASS_IGNORABLE_KEEP)) != 0 {
+                        IgnorableScopeStatus::Kept
                     } else {
-                        ElementOutcome::Skip
+                        IgnorableScopeStatus::Unresolved
                     }
+                } else {
+                    IgnorableScopeStatus::Kept
+                };
+                match status {
+                    IgnorableScopeStatus::Stripped => {
+                        #[cfg(test)]
+                        {
+                            self.scope_match_work.process_content_rule_probes += 1;
+                        }
+                        let matched_pc = self.process_content_wildcards.contains(&handle.id)
+                            || self.process_content_locals.get(&handle.id).is_some_and(|locals| locals.contains(local));
+                        if matched_pc {
+                            ElementOutcome::PushFrame(FrameKind::ProcessContentUnwrap)
+                        } else if self.unresolved_process_content_depth > 0 {
+                            ElementOutcome::Unresolved(UnresolvedReason::ProcessContentScope)
+                        } else {
+                            ElementOutcome::Skip
+                        }
+                    }
+                    IgnorableScopeStatus::Unresolved => ElementOutcome::Unresolved(UnresolvedReason::IgnorableScope),
+                    IgnorableScopeStatus::Kept => ElementOutcome::Emit,
                 }
-                IgnorableScopeStatus::Unresolved => ElementOutcome::Unresolved(UnresolvedReason::IgnorableScope),
-                IgnorableScopeStatus::Kept => ElementOutcome::Emit,
-            },
-            ResolveResult::Unknown(_) => {
-                if self.ignorable_attr_status(&ns_res) == IgnorableScopeStatus::Unresolved {
+            }
+            ResolvedUri::Obscured | ResolvedUri::Undeclared => {
+                if !self.ignorable_strip_set.is_empty() || self.unresolved_ignorable_depth > 0 {
                     ElementOutcome::Unresolved(UnresolvedReason::IgnorableScope)
                 } else {
                     ElementOutcome::Emit
                 }
             }
-            ResolveResult::Unbound => ElementOutcome::Emit,
+            ResolvedUri::Unbound => ElementOutcome::Emit,
         }
     }
 
@@ -1420,33 +1537,36 @@ impl<'a> MceProjector<'a> {
     fn push_ignorable_attr(&mut self, attr: &quick_xml::events::attributes::Attribute<'_>) -> Result<(), BudgetLimit> {
         observation_contract! {
             rules: "-";
-            collections: "field.ignorable_strip_uris*3";
+            collections: "field.ignorable_strip_log*2,field.ignorable_strip_set*2";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
             package_loss: "independent";
         }
 
-        // AttrValue (PR 3) is not on main yet: normalize via quick-xml and treat
-        // any unresolvable general entity as an unresolved Ignorable scope.
-        let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0) else {
+        // Fail closed before installing any tokens when the attribute value is malformed,
+        // contains literal `<` or XML-1.0-illegal characters, or is obscured by a general entity.
+        let Some(value) = attr_value(attr).and_then(AttrValue::into_operative) else {
             self.unresolved_ignorable_depth += 1;
             return Ok(());
         };
         for prefix in split_xml_whitespace(&value) {
-            let Some(uri) = resolve_prefix(self.reader.resolver(), prefix) else {
+            let Some(handle) = is_xml_ncname(prefix).then(|| self.reader.resolve_prefix_id(prefix.as_bytes())).flatten() else {
                 self.unresolved_ignorable_depth += 1;
                 continue;
             };
-            // ECMA-376 Part 3 §10.1.1: the MC namespace itself is never ignorable.
-            if uri == NS_MC.as_bytes() || classify_ignorable(uri) == IgnorableAction::Keep {
+            if self.ignorable_strip_set.contains(&handle.id) {
                 continue;
             }
-            if !self.ignorable_strip_uris.iter().any(|entry| entry.as_slice() == uri) {
-                if self.ignorable_strip_uris.len() >= MAX_SCOPE_ENTRIES {
-                    return Err(BudgetLimit::Scope);
-                }
-                self.ignorable_strip_uris.push(uri.to_vec());
+            // ECMA-376 Part 3 §10.1.1: the MC namespace itself is never ignorable.
+            if (self.classify_uri_handle(handle) & (URI_CLASS_MC | URI_CLASS_IGNORABLE_KEEP)) != 0 {
+                continue;
+            }
+            if self.ignorable_strip_log.len() >= MAX_SCOPE_ENTRIES {
+                return Err(BudgetLimit::Scope);
+            }
+            if self.ignorable_strip_set.insert(handle.id) {
+                self.ignorable_strip_log.push(handle.id);
             }
         }
         Ok(())
@@ -1455,14 +1575,16 @@ impl<'a> MceProjector<'a> {
     fn push_process_content_attr(&mut self, attr: &quick_xml::events::attributes::Attribute<'_>) -> Result<(), BudgetLimit> {
         observation_contract! {
             rules: "-";
-            collections: "field.process_content_rules*2,field.process_content_uris*3";
+            collections: "field.process_content_locals*1,field.process_content_log*2,field.process_content_wildcards*1";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
             package_loss: "independent";
         }
 
-        let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0) else {
+        // Fail closed before installing any rules when the attribute value is malformed,
+        // contains literal `<` or XML-1.0-illegal characters, or is obscured by a general entity.
+        let Some(value) = attr_value(attr).and_then(AttrValue::into_operative) else {
             self.unresolved_process_content_depth += 1;
             return Ok(());
         };
@@ -1475,23 +1597,27 @@ impl<'a> MceProjector<'a> {
                 self.unresolved_process_content_depth += 1;
                 continue;
             }
-            let Some(uri) = resolve_prefix(self.reader.resolver(), prefix) else {
+            let Some(handle) = is_xml_ncname(prefix).then(|| self.reader.resolve_prefix_id(prefix.as_bytes())).flatten() else {
                 self.unresolved_process_content_depth += 1;
                 continue;
             };
-            if self.process_content_rules.len() >= MAX_SCOPE_ENTRIES {
+            if self.process_content_rule_count >= MAX_SCOPE_ENTRIES {
                 return Err(BudgetLimit::Scope);
             }
-            let uri_index = match self.process_content_uris.iter().position(|existing| existing.as_slice() == uri) {
-                Some(idx) => idx,
-                None => {
-                    let idx = self.process_content_uris.len();
-                    self.process_content_uris.push(uri.to_vec());
-                    idx
+            self.process_content_rule_count += 1;
+            if local_name == "*" {
+                if self.process_content_wildcards.insert(handle.id) {
+                    self.process_content_log.push(ProcessContentEntry::Wildcard(handle.id));
                 }
-            };
-            let target = if local_name == "*" { ProcessContentTarget::Wildcard } else { ProcessContentTarget::Local(local_name.as_bytes().to_vec()) };
-            self.process_content_rules.push(ProcessContentRule { uri_index, target });
+            } else {
+                let local_bytes = local_name.as_bytes();
+                let locals = self.process_content_locals.entry(handle.id).or_default();
+                if !locals.contains(local_bytes) {
+                    let boxed: Box<[u8]> = Box::from(local_bytes);
+                    locals.insert(boxed.clone());
+                    self.process_content_log.push(ProcessContentEntry::Local(handle.id, boxed));
+                }
+            }
         }
         Ok(())
     }
@@ -1713,44 +1839,18 @@ fn is_xml_ncname(s: &str) -> bool {
     is_ncname_start_char(first) && chars.all(is_ncname_char)
 }
 
-/// Resolve an XML namespace prefix against the current scope.
-///
-/// Returns `None` for invalid XML 1.0 `NCName`s (empty, containing `:` or `&`, starting with a
-/// digit, etc.), reserved (`xmlns`), undeclared, or entity-obscured (`xmlns:p="&ent;"`) prefixes.
-fn resolve_prefix<'r>(res: &'r NamespaceResolver, prefix: &str) -> Option<&'r [u8]> {
-    observation_contract! {
-        rules: "-";
-        collections: "type.Vec*1";
-        scope: "namespace prefix lookup for one MCE token in the active XML scope";
-        loss: "undeclared, malformed, or entity-obscured namespace declaration";
-        fallback: "return None so the caller treats the MCE reference as unresolved";
-        package_loss: "independent";
-    }
-
-    if prefix == "xmlns" || !is_xml_ncname(prefix) {
-        return None;
-    }
-    let mut qname = Vec::with_capacity(prefix.len().saturating_add(2));
-    qname.extend_from_slice(prefix.as_bytes());
-    qname.extend_from_slice(b":_");
-    match res.resolve_attribute(QName(&qname)).0 {
-        ResolveResult::Bound(Namespace(uri)) => Some(uri),
-        ResolveResult::Unbound | ResolveResult::Unknown(_) => None,
-    }
-}
-
 /// Evaluate `mc:Choice/@Requires` in the current namespace scope.
 ///
-/// - Missing, empty, whitespace-only, malformed, or entity-obscured `@Requires` returns
-///   [`ChoiceEval::Unresolved`] (conservative: missing `@Requires` is not measured on
-///   Windows Word, and general-entity-obscured `@Requires` must not silently pass through;
-///   this is the seam where PR 3's `AttrValue` taint check plugs in once landed).
+/// - Missing, empty, whitespace-only, malformed, XML-1.0-illegal, literal-`<`, or
+///   entity-obscured `@Requires` returns [`ChoiceEval::Unresolved`] (conservative: missing
+///   `@Requires` is not measured on Windows Word, and general-entity-obscured `@Requires`
+///   must not silently pass through).
 /// - If any listed prefix is undeclared, malformed, or bound via an entity-obscured
 ///   `xmlns:prefix` declaration, returns [`ChoiceEval::Unresolved`].
-/// - Otherwise every listed prefix resolves to a concrete URI: returns
+/// - Otherwise every listed prefix resolves to a canonical URI handle: returns
 ///   [`ChoiceEval::Supported`] iff ALL URIs classify as [`RequiresSupport::Supported`],
 ///   and [`ChoiceEval::Unsupported`] if any URI classifies as [`RequiresSupport::Unsupported`].
-fn eval_choice_requires(element: &BytesStart<'_>, res: &NamespaceResolver) -> ChoiceEval {
+fn eval_choice_requires(element: &BytesStart<'_>, reader: &mut XmlReader<'_>, #[cfg(test)] work: &mut ScopeMatchWork) -> ChoiceEval {
     let mut found = None;
     for attr_res in element.attributes() {
         let Ok(attr) = attr_res else { return ChoiceEval::Unresolved };
@@ -1762,17 +1862,17 @@ fn eval_choice_requires(element: &BytesStart<'_>, res: &NamespaceResolver) -> Ch
     let Some(attr) = found else {
         return ChoiceEval::Unresolved;
     };
-    let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0) else {
+    let Some(value) = attr_value(&attr).and_then(AttrValue::into_operative) else {
         return ChoiceEval::Unresolved;
     };
     let mut saw_prefix = false;
     let mut any_unsupported = false;
     for prefix in split_xml_whitespace(&value) {
         saw_prefix = true;
-        let Some(uri) = resolve_prefix(res, prefix) else {
+        let Some(handle) = is_xml_ncname(prefix).then(|| reader.resolve_prefix_id(prefix.as_bytes())).flatten() else {
             return ChoiceEval::Unresolved;
         };
-        if classify_requires(uri) == RequiresSupport::Unsupported {
+        if (classify_uri_handle_on(reader, handle, work) & URI_CLASS_REQUIRES_SUPPORTED) == 0 {
             any_unsupported = true;
         }
     }
