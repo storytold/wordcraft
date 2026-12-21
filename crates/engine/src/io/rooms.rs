@@ -112,6 +112,11 @@ fn now_ms() -> u64 {
 
 /// Renews `owner`'s lease until `ttl_ms` from now and drops expired leases.
 pub fn renew_lease(dir: &Path, name: &str, owner: u64, ttl_ms: u64) -> Result<(), String> {
+    // Lease renewal and pruning are one transaction against the lease set.
+    with_lock(dir, ".leases", || renew_lease_inner(dir, name, owner, ttl_ms))?
+}
+
+fn renew_lease_inner(dir: &Path, name: &str, owner: u64, ttl_ms: u64) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     private(dir);
     let until = now_ms().saturating_add(ttl_ms);
@@ -133,6 +138,10 @@ pub fn renew_lease(dir: &Path, name: &str, owner: u64, ttl_ms: u64) -> Result<()
 
 /// Drops `owner`'s lease. True when no other live lease remains (the checkpoint can be removed).
 pub fn drop_lease(dir: &Path, name: &str, owner: u64) -> bool {
+    with_lock(dir, ".leases", || drop_lease_inner(dir, name, owner)).unwrap_or(false)
+}
+
+fn drop_lease_inner(dir: &Path, name: &str, owner: u64) -> bool {
     let _ = std::fs::remove_file(lease_path(dir, name, owner));
     let prefix = format!(".{name}.lease-");
     if let Ok(entries) = std::fs::read_dir(dir) {
