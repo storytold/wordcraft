@@ -31,7 +31,7 @@ const ROW_LEFT: f32 = 24.0;
 /// past the column border's resize reach.
 const CELL_EDGE: f32 = 5.5;
 /// The insert buttons answer this near a border (points), and above the table this far out.
-const INSERT_REACH: f32 = 3.5;
+pub(crate) const INSERT_REACH: f32 = 3.5;
 const INSERT_OUT: f32 = 14.0;
 /// An insert button's centre sits this far out from the table's edge (points).
 const BUTTON_OUT: f32 = 8.0;
@@ -287,7 +287,7 @@ pub fn caret_handles(l: &DocLayout, doc: &Document, story: StoryRef, table: &Pat
     let Some(g) = table_resize::tables_on(l, doc, page).into_iter().find(|g| g.story == story && g.table == *table) else {
         return (None, None);
     };
-    (first.then(|| handle(&g)), (last && g.resizable_columns()).then(|| g.handle()))
+    (first.then(|| handle(&g)), last.then(|| g.handle()))
 }
 
 /// The insert button a target is, if it's one.
@@ -603,37 +603,48 @@ fn fit_column(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Failed("there's no column border there".into()));
     };
     let t = s.doc.table(target.story, &target.table).ok_or_else(|| CmdError::Failed("there's no table there".into()))?;
-    let g = line.checked_sub(1).ok_or_else(|| CmdError::Failed("there's no column left of that border".into()))?;
+    // The column before the border, from the table's start (a right-to-left table's right).
+    let g = target.grid_line(line).checked_sub(1).ok_or_else(|| CmdError::Failed("there's no column before that border".into()))?;
     let (narrowest, widest) =
         wordcraft_layout::measure_table_columns(&s.doc, t).get(g).copied().ok_or_else(|| CmdError::Failed("there's no such column".into()))?;
-    let current = target.widths().get(g).copied().unwrap_or(0.0);
-    // As in Word, the columns right of it keep their widths and move with the border, so the
-    // table narrows or widens: up to the right margin (a nested table's cell's), never below the
+    let drawn = target.widths();
+    let current = drawn.get(if target.rtl { drawn.len().saturating_sub(1).saturating_sub(g) } else { g }).copied().unwrap_or(0.0);
+    // As in Word, the columns after it keep their widths and move with the border, so the table
+    // narrows or widens: up to the end margin (a nested table's cell's), never below the
     // column's narrowest content.
-    let room = current + (room_right(&l, &s.doc, page, &target) - target.right()).max(0.0);
+    let room = current + room_after(&l, &s.doc, page, &target).max(0.0);
     let want = widest.min(room.max(narrowest));
-    if let Some(w) = target.plan(want - current, 0.0, true).widths {
+    let dx = if target.rtl { current - want } else { want - current };
+    if let Some(w) = target.plan(dx, 0.0, true).widths {
         let t = s.doc.table_mut(target.story, &target.table)?;
+        // A table placed at an offset keeps its start edge, as with a border drag.
+        let keep_start = table_resize::placed_at_offset(t);
         table_resize::set_widths(t, w);
         table_resize::touch(s, &target)?;
+        if keep_start {
+            table_resize::keep_start_edge(s, page, &target)?;
+        }
     }
     sel_result(s)
 }
 
-/// Where the room right of table `target` ends on page `page` (page x): the right margin, or
-/// for a table nested in a cell the right edge of that cell's text.
-fn room_right(l: &DocLayout, doc: &Document, page: usize, target: &ResizeTarget) -> f32 {
-    let margin = l.pages.get(page).map_or(target.right(), |pg| pg.body.right());
-    let Some((outer, row, cell)) = target.table.cell() else { return margin };
-    let Some(t) = doc.table(target.story, &outer) else { return margin };
+/// How much room (points) there is past the end of table `target` on page `page`: up to the
+/// right margin, or a right-to-left table's left one, or for a table nested in a cell that
+/// cell's text.
+fn room_after(l: &DocLayout, doc: &Document, page: usize, target: &ResizeTarget) -> f32 {
+    let room = |margin: f32| if target.rtl { target.left() - margin } else { margin - target.right() };
+    let Some(pg) = l.pages.get(page) else { return 0.0 };
+    let margin = if target.rtl { pg.body.x } else { pg.body.right() };
+    let Some((outer, row, cell)) = target.table.cell() else { return room(margin) };
+    let Some(t) = doc.table(target.story, &outer) else { return room(margin) };
     let boxes = table_resize::cell_boxes(l, page);
     let Some(b) = boxes.iter().find(|b| b.story == target.story && b.table == outer && b.row == row && b.cell == cell) else {
-        return margin;
+        return room(margin);
     };
-    // A cell's right margin is on its right in a right-to-left table too, as the layout draws
-    // it (#6941): Word doesn't mirror cell margins.
-    let right_margin = wordcraft_layout::cell_margins(doc, t, row, cell)[3];
-    (b.rect.right() - right_margin).min(margin)
+    // A cell's margins are on the sides they name in a right-to-left table too, as the layout
+    // draws them (#6941): Word doesn't mirror cell margins.
+    let m = wordcraft_layout::cell_margins(doc, t, row, cell);
+    room(if target.rtl { (b.rect.x + m[1]).max(margin) } else { (b.rect.right() - m[3]).min(margin) })
 }
 
 #[cfg(test)]

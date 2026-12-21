@@ -3,7 +3,9 @@ use super::{
     Block, Border, BorderStyle, CmdError, CmdResult, ListKind, NumRef, OBJ, Path, Pos, Selection, Session, StoryRef, Table, Value, delete_selection,
     p, sel_result, split_para, type_text_effect,
 };
+use crate::cmd::InsertEffect;
 use std::sync::Arc;
+use wordcraft_doc::cluster::{cluster_starts, is_cluster_boundary, next_cluster, prev_cluster};
 
 /// Smart quotes and AutoFormat-as-you-type (lists from "* " / "1. ", dashes).
 fn autoformat(s: &mut Session, text: &str) -> Option<String> {
@@ -39,43 +41,93 @@ pub(crate) fn smart_quote(prev: Option<char>, c: char) -> Option<&'static str> {
 
 /// File › Options › Advanced before typed text goes in: with "Typing replaces selected text"
 /// off the text goes in front of the selection and leaves it; in overtype the text replaces as
-/// many characters after the caret as it has, up to the paragraph's end or an object (picture,
-/// field), which stay.
-pub(super) fn typing_options(s: &mut Session, text: &str) {
+/// many character clusters after the caret as it has, up to the paragraph's end or an object (picture,
+/// field), which stay. Returns whether an overtype range was selected.
+pub(super) fn typing_options(s: &mut Session, text: &str) -> bool {
     if !s.sel.is_collapsed() {
         if !s.prefs.typing_replaces_selection {
             let (start, _) = s.sel.ordered();
             s.sel = Selection::caret(start);
         }
-        return;
+        return false;
     }
     if !s.prefs.overtype || text.contains(['\r', '\n', '\u{2029}', '\u{000B}']) {
-        return;
+        return false;
     }
     let f = s.sel.focus.clone();
-    let Some(rest) = s.doc.para_at(&f).and_then(|p| p.text.get(f.off..)) else { return };
-    let n = text.chars().count();
-    let len: usize = rest.chars().take(n).take_while(|c| *c != OBJ).map(char::len_utf8).sum();
-    if len > 0 {
-        // The caret (focus) stays where typing happens; the characters after it are selected.
-        s.sel = Selection { anchor: Pos { off: f.off + len, ..f.clone() }, focus: f };
+    let Some(para) = s.doc.para_at(&f) else { return false };
+    // Typed text that only extends the cluster before the caret (a vowel sign, a tone mark, a
+    // virama) adds no cluster, so it replaces none.
+    let before = para.text.get(..f.off).unwrap_or_default();
+    let tail = before.get(prev_cluster(before, before.len())..).unwrap_or_default();
+    let count = if text.is_ascii() && tail.is_ascii() {
+        text.len()
+    } else {
+        let joined = format!("{tail}{text}");
+        cluster_starts(&joined).len().saturating_sub(cluster_starts(tail).len())
+    };
+    let mut end = f.off;
+    for _ in 0..count {
+        let next = next_cluster(&para.text, end);
+        let Some(replaced) = para.text.get(end..next) else { break };
+        if replaced.is_empty() || replaced.contains(OBJ) {
+            break;
+        }
+        end = next;
     }
+    if end > f.off {
+        // The caret (focus) stays where typing happens; the characters after it are selected.
+        s.sel = Selection { anchor: Pos { off: end, ..f.clone() }, focus: f };
+        return true;
+    }
+    false
+}
+
+/// Does the cluster that ends at `off` still wait for the next key, like a virama or a coeng
+/// that stacks whatever consonant follows? The caret then stays after it, so the next key
+/// completes the cluster instead of landing after an untouched letter.
+fn awaits_continuation(text: &str, off: usize) -> bool {
+    let Some(before) = text.get(..off) else { return false };
+    let tail = before.get(prev_cluster(before, before.len())..).unwrap_or_default();
+    ['\u{0915}', '\u{1F600}'].into_iter().any(|probe| {
+        let probed = format!("{tail}{probe}");
+        !is_cluster_boundary(&probed, tail.len())
+    })
+}
+
+pub(super) fn type_with_overtype_caret(s: &mut Session, text: &str, overtyped: bool) -> Result<InsertEffect, CmdError> {
+    let effect = type_text_effect(s, text)?;
+    let at = &s.sel.focus;
+    if overtyped
+        && let Some(para) = s.doc.para_at(at)
+        && !is_cluster_boundary(&para.text, at.off)
+        && !awaits_continuation(&para.text, at.off)
+    {
+        // The inserted text can join the untouched suffix. Keep the caret after the resulting
+        // cluster before AutoCorrect captures its own undo snapshot.
+        let caret = Pos { off: next_cluster(&para.text, at.off), ..at.clone() };
+        if s.pending_at.as_ref() == Some(at) {
+            s.pending_at = Some(caret.clone());
+        }
+        s.sel = Selection::caret(caret);
+    }
+    Ok(effect)
 }
 
 /// `text.insert`: type `text` at the selection as the keyboard does (AutoCorrect and
 /// AutoFormat unless `raw`), or, with `paragraphs`, line by line with Enter between. A single
-/// trigger character records the IME outcome, and list, AutoCorrect, dash and double-space
-/// AutoFormat run as a separate undo step when they rewrite the paragraph.
+/// trigger character or a word-ending IME commit runs AutoCorrect, and list, dash and double-space
+/// AutoFormat run on their own keyboard trigger. Rewrites get a separate undo step.
 pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     let text = p::req_str(v, "text")?;
     let raw = p::bool(v, "raw").unwrap_or(false);
     if p::bool(v, "paragraphs").unwrap_or(false) {
         return insert_paragraphs(s, text);
     }
-    typing_options(s, text);
+    let overtyped = typing_options(s, text);
     let smart_quote = if raw { None } else { autoformat(s, text) };
     let was_collapsed = s.sel.is_collapsed();
-    let effect = type_text_effect(s, smart_quote.as_deref().unwrap_or(text))?;
+    let effect = type_with_overtype_caret(s, smart_quote.as_deref().unwrap_or(text), overtyped)?;
     let mut outcome = crate::ImeEditOutcome {
         classified: true,
         content_changed: effect.content_changed,
@@ -83,7 +135,9 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
         transformed: smart_quote.is_some(),
         selection_changed: false,
     };
-    let trigger = text.chars().count() == 1 && text.chars().all(|c| c == ' ' || ",.;:!?".contains(c));
+    // An input method can deliver the word and its finishing space or punctuation in one commit.
+    // Treat that boundary like the corresponding key without changing scripted bulk insertions.
+    let trigger = text.chars().next_back().is_some_and(autocorrect_delimiter) && (s.is_ime_command() || text.chars().count() == 1);
     if raw || !trigger {
         s.set_ime_edit_outcome(outcome);
         return sel_result(s);
@@ -94,7 +148,7 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     // A list label ("a. ") becomes a list before AutoCorrect could capitalise it.
     let listed = text == " " && s.prefs.autocorrect.enabled && list_autoformat(s)?;
     if !listed {
-        crate::cmd::tools::autocorrect(s).inspect_err(|_| s.autocap = None)?;
+        autocorrect_finished_word(s, text).inspect_err(|_| s.autocap = None)?;
     }
     let dashed = text == " "
         && !listed
@@ -131,6 +185,34 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     crate::cmd::tools::AutoCap::clear_uncommitted(&mut s.autocap);
     s.set_ime_edit_outcome(outcome);
     sel_result(s)
+}
+
+fn autocorrect_delimiter(c: char) -> bool {
+    c == ' ' || ",.;:!?".contains(c)
+}
+
+/// IMEs can commit several finishing keys together (`word! `): correct the word when the
+/// first delimiter ends it, then let the final delimiter run the usual checks (including an
+/// ellipsis before a space). The surrounding typing command records one AutoCorrect undo step.
+fn autocorrect_finished_word(s: &mut Session, text: &str) -> Result<(), CmdError> {
+    use crate::cmd::tools::autocorrect;
+    if s.is_ime_command() {
+        let prefix = text.trim_end_matches(autocorrect_delimiter);
+        let suffix = &text[prefix.len()..];
+        let mut focus = s.sel.focus.clone();
+        // These delimiters are ASCII. Confirm that the actual insertion ends there, rather
+        // than moving back into a grapheme that overtype or a joined cluster kept at the caret.
+        if suffix.len() > 1 && s.doc.para_at(&focus).and_then(|p| p.text.get(..focus.off)).is_some_and(|before| before.ends_with(suffix)) {
+            let remaining = suffix.len() - 1;
+            focus.off -= remaining;
+            s.sel = Selection::caret(focus);
+            autocorrect(s)?;
+            let mut end = s.sel.focus.clone();
+            end.off += remaining;
+            s.sel = Selection::caret(end);
+        }
+    }
+    autocorrect(s)
 }
 
 /// "* " / "- " / "> " → bullets, "1. " / "a) " → numbering, typed at the start of a paragraph
