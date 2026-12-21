@@ -416,6 +416,9 @@ fn message(ui: &mut Ui, cx: &Ctx, m: &Message) -> Option<Act> {
 
 /// The chat panel's contents.
 pub fn pane(app: &mut WordApp, ui: &mut Ui) {
+    // A native document window may draw its pane without the main pump having run for this
+    // document yet: keep drafts, seen state and unread counts on the same document.
+    track(app);
     let t = Tokens::get(ui.ctx());
     // Message dates against the messages' own clock (epoch milliseconds, as `chat.send` stamps
     // them); typing and the mention flash keep the monotonic UI clock in `track` (#8297).
