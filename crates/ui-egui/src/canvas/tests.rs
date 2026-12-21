@@ -2080,6 +2080,36 @@ fn ime_literal_commit_after_autoformat_is_input_method() {
     assert_eq!(ime.change_cause, ImeChangeCause::InputMethod, "the literal commit is not the earlier AutoFormat");
 }
 
+/// A Vietnamese IME may commit a whole word and the space that finished it (#11595).
+/// The application must report the sentence capital as its own rewrite.
+#[test]
+fn ime_word_with_finishing_space_capitalizes_and_reports_application_change() {
+    use egui::ImeChangeCause;
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    app.session.set_editing_language(Some("vi-VN"));
+    app.run("text.insert", json!({"text": "Xin chào. "})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    for _ in 0..8 {
+        h.app_frame();
+    }
+    h.event(egui::Event::Ime(egui::ImeEvent::Preedit { text: "đây".into(), active_range_chars: None }));
+    h.app_frame();
+    h.event(egui::Event::Ime(egui::ImeEvent::Commit("đây ".into())));
+    h.app_frame();
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Xin chào. Đây ");
+    let ime = h.output().platform_output.ime.clone().expect("an IME context");
+    assert_eq!(ime.change_cause, ImeChangeCause::Other, "AutoCorrect changes the committed text");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Xin chào. đây ");
+}
+
 /// A real allocator exhaustion (not a hand-built stamp) keeps the engine revision absent;
 /// an equation commit and a wide body deletion still happen but can never certify a receipt.
 #[test]

@@ -996,3 +996,32 @@ fn invisible_characters_are_escaped_and_json_lines_still_parse_back() {
     assert!(line.contains("\\ud800") || line.contains("\\udb40"), "{line}");
     assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), value);
 }
+
+/// #11602: the system's decimal mark applies only when no locale variable names the numbers'
+/// locale; a headless session then reports and writes the same mark as the window.
+#[test]
+fn headless_region_takes_the_system_mark_only_from_the_platform() {
+    let vars = |pairs: &'static [(&'static str, &'static str)]| move |n: &str| pairs.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string());
+    let us = || Some("en-US".to_string());
+    // No locale variable: the platform's locale with its customised mark.
+    let r = region_from(vars(&[]), us, || Some(','));
+    assert_eq!((r.territory.as_str(), r.decimal()), ("US", ','));
+    // A locale variable names the numbers' locale: the system mark is not asked for.
+    for named in [&[("LANG", "en_US.UTF-8")][..], &[("LC_NUMERIC", "en_US.UTF-8")], &[("LC_ALL", "en_US.UTF-8")], &[("WORDCRAFT_REGION", "en-US")]] {
+        let r = region_from(vars(named), us, || panic!("the platform isn't asked when {named:?} is set"));
+        assert_eq!((r.decimal_mark, r.decimal()), (None, '.'), "{named:?}");
+    }
+    // `C` names no locale, so the platform (and its mark) decides; C numerics give a point.
+    let r = region_from(vars(&[("LC_ALL", "C")]), || Some("de-DE".to_string()), || Some('.'));
+    assert_eq!((r.territory.as_str(), r.decimal()), ("DE", '.'));
+    // A locale variable that only sets paper still lets the platform decide the numbers.
+    let r = region_from(vars(&[("LC_PAPER", "de_DE.UTF-8")]), us, || Some(','));
+    assert_eq!((r.decimal(), r.uses_letter()), (',', false));
+
+    // Headless `file.options` reports the same mark and lengths as the window would.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.system_region = region_from(vars(&[]), us, || Some(','));
+    let o = s.run("file.options", &serde_json::json!({"units": "centimeters"})).unwrap();
+    assert_eq!(o["region"]["decimal"], ",");
+    assert_eq!(s.format_length(72.0), "2,54 cm");
+}

@@ -399,8 +399,8 @@ impl<'a> Shaped<'a> {
             && float.wrap == wordcraft_doc::para::Wrap::Inline
             && !float.hidden
         {
-            // A picture wider than the line keeps its size, as in Word: it runs past
-            // the margin and the page edge clips it (see `ParaEnv::fit_objects`).
+            // In Print Layout a picture wider than the line keeps its size. Reading columns
+            // and text boxes scale oversized drawings to fit (`ParaEnv::fit_objects`).
             let maxw = (env.width - cx.rp.indent_left.max(0.0) - cx.rp.indent_right.max(0.0)).max(18.0);
             let h = env.fitted.iter().find(|(i, _)| *i == k).map_or(saved_h, |(_, h)| *h);
             // A horizontal rule takes its whole line; display draws it at its share. Measured for

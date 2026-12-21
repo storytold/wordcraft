@@ -206,13 +206,20 @@ fn an_embedded_file_is_never_saved_where_an_open_documents_missing_file_was() {
     let mut s = embedded_beside(&open);
     std::fs::create_dir(dir.0.join("sub")).unwrap();
     std::fs::remove_file(&open).unwrap();
-    let mut names = vec![open.clone(), dir.0.join("sub").join("..").join("Other.docx"), dir.0.join("OTHER.DOCX")];
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&dir.0, dir.0.join("linked")).unwrap();
         std::os::unix::fs::symlink("Other.docx", dir.0.join("Link.docx")).unwrap();
-        names.extend([dir.0.join("linked").join("Other.docx"), dir.0.join("Link.docx")]);
     }
+    let names = [
+        open.clone(),
+        dir.0.join("sub").join("..").join("Other.docx"),
+        dir.0.join("OTHER.DOCX"),
+        #[cfg(unix)]
+        dir.0.join("linked").join("Other.docx"),
+        #[cfg(unix)]
+        dir.0.join("Link.docx"),
+    ];
     for name in names {
         let err = s.run("object.saveEmbedded", &json!({"path": name.to_string_lossy()})).map_err(|e| e.to_string());
         assert!(err.as_ref().is_err_and(|e| e.contains("open document")), "{}: {err:?}", name.display());
