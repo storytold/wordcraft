@@ -258,14 +258,22 @@ pub(super) fn link_to_previous(s: &mut Session, v: &Value) -> CmdResult {
 
     crate::cmd::page::layout_for_hf(s);
     let footer = p::bool(v, "footer").unwrap_or_else(|| crate::cmd::page::hf_part(s).is_some_and(|(_, header)| !header));
-    let page = crate::cmd::page::hf_page(s).or_else(|| {
-        let focus = s.sel.focus.clone();
-        s.layout().page_of(&focus)
-    });
     let sec_idx = crate::cmd::page::hf_section_of_focus(s);
     if sec_idx == 0 {
         return Err(CmdError::Disabled(FIRST_SECTION.into()));
     }
+    let page = {
+        let layout = s.layout();
+        if crate::cmd::page::hf_part(s).is_some() {
+            let hinted = layout.pages.get(s.page_hint).is_some_and(|p| p.section == sec_idx).then_some(s.page_hint);
+            hinted
+                .or_else(|| crate::cmd::page::hf_page(s).filter(|&pg| layout.pages.get(pg).is_some_and(|p| p.section == sec_idx)))
+                .or_else(|| layout.pages.iter().position(|p| p.section == sec_idx))
+        } else {
+            let focus = s.sel.focus.clone();
+            layout.page_of(&focus)
+        }
+    };
     let block = s.doc.sections().get(sec_idx).map(|(end, _)| *end).unwrap_or(0);
     let (slot, shown) = page
         .and_then(|pg| s.cached_layout()?.pages.get(pg).map(|x| (x.hf_slot, if footer { x.footer_story } else { x.header_story })))
@@ -364,8 +372,11 @@ pub(super) fn hf_nav(s: &mut Session, dir: i32) -> CmdResult {
         targets.push((pg.section, pg.hf_slot, page_idx, story_id));
     }
     let cur_pg = cur_page.and_then(|p| layout.pages.get(p));
-    let idx = cur_pg
-        .and_then(|pg| targets.iter().position(|&(sec, slot, _, _)| sec == pg.section && slot == pg.hf_slot))
+    let idx = targets
+        .iter()
+        .position(|&(sec, _, pg, id)| sec == active_sec && pg == s.page_hint && id == cur_id)
+        .or_else(|| targets.iter().position(|&(sec, _, _, id)| sec == active_sec && id == cur_id))
+        .or_else(|| cur_pg.and_then(|pg| targets.iter().position(|&(sec, slot, _, _)| sec == pg.section && slot == pg.hf_slot)))
         .or_else(|| targets.iter().position(|&(_, _, _, id)| id == cur_id));
     let target_idx = if let Some(i) = idx {
         let next_i = (i as isize + dir as isize).clamp(0, targets.len().saturating_sub(1) as isize) as usize;

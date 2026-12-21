@@ -1129,3 +1129,86 @@ fn edit_header_from_first_page_footer_stays_on_first_page_slot() {
     assert_eq!(s.doc.sections()[0].1.headers.first, Some(h_after));
     assert_eq!(hf_page(&s), Some(0));
 }
+
+#[test]
+fn hf_previous_resolves_active_section_and_unlink_keeps_external_chain_head_text() {
+    // 1) Active section resolution in hf_nav: section 0 has default X, section 1 has
+    // Different First Page Z and inherits X on page 2. With hf_section = 1 and stale
+    // page_hint = 1 (on Z), hf.previous from X must move to Z, not stay at 0.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("s0"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "s1p1"})).unwrap();
+    s.run("insert.pageBreak", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "s1p2"})).unwrap();
+
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("insert.header", &json!({"text": "X"})).unwrap();
+    let x = s.doc.sections()[0].1.headers.default.unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+    s.run("insert.editHeader", &json!({"page": 1})).unwrap();
+    let (z, _) = hf_part(&s).unwrap();
+    s.run("text.insert", &json!({"text": "Z"})).unwrap();
+    s.layout();
+
+    s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Part(x)));
+    s.hf_section = Some(1);
+    s.page_hint = 1;
+    s.run("hf.previous", &json!({})).unwrap();
+    assert_eq!(hf_part(&s), Some((z, true)), "hf.previous resolves active section 1 before hf_page");
+
+    // 2) Unlinking a header containing a follower text box linked from an external body text box
+    // materializes the head's displayed text into the copied box.
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    let body_box = s.run("insert.textBox", &json!({"text": "Overflow text"})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    let hdr_box = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.doc.parts.get_mut(&body_box).unwrap().body.next = Some(hdr_box);
+    s.touch();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    s.run("insert.editHeader", &json!({"page": 2})).unwrap();
+    s.run("layout.linkToPrevious", &json!({"value": false})).unwrap();
+    let own_s1 = s.doc.sections()[1].1.headers.default.unwrap();
+    let copied_box = s.doc.parts[&own_s1]
+        .blocks
+        .iter()
+        .find_map(|b| match &**b {
+            wordcraft_doc::Block::Para(p) => p.objects.iter().find_map(|o| o.text_boxes().into_iter().next()),
+            _ => None,
+        })
+        .expect("copied header has a text box");
+    assert_ne!(copied_box, hdr_box);
+    assert_eq!(s.doc.plain_text(StoryRef::Part(copied_box)), "Overflow text");
+}
+
+#[test]
+fn link_to_previous_uses_active_section_when_inherited_variant_is_hidden() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("s0"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "s1"})).unwrap();
+
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    s.run("text.insert", &json!({"text": "S0 First"})).unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+
+    // Edit section 1's inherited first-page header, then turn off Different First Page
+    // in section 1 so the caret's story is hidden in section 1 (still shown on page 0).
+    s.run("insert.editHeader", &json!({"page": 1})).unwrap();
+    s.run("layout.differentFirstPage", &json!({"value": false})).unwrap();
+    s.run("layout.linkToPrevious", &json!({"value": false})).unwrap();
+
+    let s1 = &s.doc.sections()[1].1;
+    assert!(s1.headers.default.is_some(), "should unlink active Default slot of section 1");
+    assert_eq!(s1.headers.first, None, "must not unlink hidden First slot of section 1");
+}

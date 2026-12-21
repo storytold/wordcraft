@@ -489,6 +489,8 @@ impl Document {
     /// and chained text boxes) into independent `PartKind::TextBox` parts, returning the remapped
     /// blocks and a map from original text-box part IDs to their newly created IDs.
     pub fn clone_story_blocks(&mut self, mut blocks: Blocks) -> Result<(Blocks, std::collections::BTreeMap<u32, u32>)> {
+        let chains = self.text_box_chains();
+        let local_boxes = self.collect_local_text_boxes(&blocks);
         let mut remap = std::collections::BTreeMap::new();
         let mut queue: Vec<u32> = Vec::new();
         let res = (|| -> Result<()> {
@@ -503,7 +505,7 @@ impl Document {
                     let next_old = part.body.next;
                     let taken = std::mem::take(&mut part.blocks);
                     if let Some(next_old) = next_old {
-                        let next_new = Self::clone_tb_id(self, next_old, &mut remap, &mut queue)?;
+                        let next_new = Self::clone_tb_id(self, next_old, &chains, &local_boxes, &mut remap, &mut queue)?;
                         if let Some(part) = self.parts.get_mut(&new_id) {
                             part.body.next = next_new;
                         }
@@ -524,7 +526,7 @@ impl Document {
                     });
                 }
                 for old_id in to_clone {
-                    let _ = Self::clone_tb_id(self, old_id, &mut remap, &mut queue)?;
+                    let _ = Self::clone_tb_id(self, old_id, &chains, &local_boxes, &mut remap, &mut queue)?;
                 }
                 if !remap.is_empty() {
                     for block in &mut cur_blocks {
@@ -698,14 +700,57 @@ impl Document {
             .collect()
     }
 
-    fn clone_tb_id(doc: &mut Document, old_id: u32, remap: &mut std::collections::BTreeMap<u32, u32>, queue: &mut Vec<u32>) -> Result<Option<u32>> {
+    fn collect_local_text_boxes(&self, blocks: &Blocks) -> std::collections::BTreeSet<u32> {
+        let mut local = std::collections::BTreeSet::new();
+        let mut scan = Vec::new();
+        let push_blocks = |bl: &Blocks, local: &mut std::collections::BTreeSet<u32>, scan: &mut Vec<u32>| {
+            for block in bl {
+                edit::each_para(block, 0, &mut |para| {
+                    for obj in &para.objects {
+                        for id in obj.text_boxes() {
+                            if local.insert(id) {
+                                scan.push(id);
+                            }
+                        }
+                    }
+                });
+            }
+        };
+        push_blocks(blocks, &mut local, &mut scan);
+        while let Some(id) = scan.pop() {
+            if let Some(part) = self.parts.get(&id).filter(|p| p.kind == PartKind::TextBox) {
+                if let Some(next_id) = part.body.next
+                    && local.insert(next_id)
+                {
+                    scan.push(next_id);
+                }
+                push_blocks(&part.blocks, &mut local, &mut scan);
+            }
+        }
+        local
+    }
+
+    fn clone_tb_id(
+        doc: &mut Document,
+        old_id: u32,
+        chains: &[Vec<u32>],
+        local_boxes: &std::collections::BTreeSet<u32>,
+        remap: &mut std::collections::BTreeMap<u32, u32>,
+        queue: &mut Vec<u32>,
+    ) -> Result<Option<u32>> {
         if let Some(&new_id) = remap.get(&old_id) {
             return Ok(Some(new_id));
         }
         let Some(old_part) = doc.parts.get(&old_id).filter(|p| p.kind == PartKind::TextBox).cloned() else {
             return Ok(None);
         };
-        let new_id = doc.try_add_part(PartKind::TextBox, old_part.blocks)?;
+        // If this box is a follower whose chain head lies outside the cloned story, materialize
+        // the head's displayed blocks so the independent copy does not turn blank.
+        let blocks = match chains.iter().find(|c| c.contains(&old_id) && c[0] != old_id) {
+            Some(chain) if !local_boxes.contains(&chain[0]) => doc.parts.get(&chain[0]).map(|head| head.blocks.clone()).unwrap_or(old_part.blocks),
+            _ => old_part.blocks,
+        };
+        let new_id = doc.try_add_part(PartKind::TextBox, blocks)?;
         if let Some(part) = doc.parts.get_mut(&new_id) {
             part.body = old_part.body;
         }
