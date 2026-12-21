@@ -496,6 +496,9 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
                     crate::cmd::office::restore_document_settings(previous_id, previous_settings);
                 }
                 s.touch();
+                // `touch` marks the document changed; a failed join must not dirty the restored
+                // document beyond what it was.
+                s.dirty = previous_dirty;
             }
         }
         return Err(CmdError::Failed(e));
