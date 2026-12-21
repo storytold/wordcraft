@@ -1024,7 +1024,7 @@ Imported Word 97–2003 `.doc`/`.dot` files now ask for a supported DOCX target 
 | 2026-10-11 | Customize Keyboard: assign, remove and reset keyboard shortcuts; custom keys override built-ins and are kept between runs (#368) |
 | 2026-10-11 | Field codes like Word's field keys (#339): show codes (Alt+F9, Shift+F9), edit, unlink, lock and step through fields |
 | 2026-10-11 | Word's common keyboard shortcuts (#330): 101 → 125 of ~250 |
-| 2026-10-13 | Georgian (`ka`) interface: 2,788 entries in craft-i18n's `locales/ka/wordcraft.tsv` (every key of the other catalogs and everything the interface audit finds), `ka-GE` system locales and a saved language choice; locale tests; no Georgian proofing resources |
+| 2026-10-13 | Georgian (`ka`) interface: 3,160 entries in craft-i18n's `locales/ka/wordcraft.tsv` (every key of the other catalogs and everything the interface audit finds), `ka-GE` system locales and a saved language choice; locale tests; no Georgian proofing resources |
 | 2026-10-11 | Hungarian (`hu`) interface: all 2,419 catalog entries, built-in style names translated, `hu-HU` system locales and a saved language choice; locale, catalog and bundled-font tests; no Hungarian proofing resources |
 | 2026-10-11 | Turkish (`tr`) interface: all 1,307 catalog entries, `tr-TR`/`tr-CY` system locales and a saved language choice; command search keeps Turkish dotted and dotless I apart (`italik` finds İtalik); locale, catalog, search and bundled-font tests; no Turkish proofing resources |
 | 2026-10-11 | Italian (`it`) interface (#594): 2,399 entries, feature names as Italian Word users know them, locale and saved-preference tests, bundled-font checks; no Italian proofing resources |

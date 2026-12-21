@@ -94,5 +94,5 @@ Georgian proofing.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-10-24 | trivial | The catalog is in storytold/craft-i18n (`locales/ka/wordcraft.tsv`, 2,788 entries) |
+| 2026-10-24 | trivial | The catalog is in storytold/craft-i18n (`locales/ka/wordcraft.tsv`, 3,160 entries) |
 | 2026-10-13 | minor | Georgian interface notes: choosing it, coverage (2,610 entries), script notes, conventions, terminology and checks |
