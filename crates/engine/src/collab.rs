@@ -1113,7 +1113,15 @@ impl Session {
             // size-rejected state must not seed recovery either (#8297).
             return;
         }
-        let Some((room, plugin, state)) = self.collab_recovery() else { return };
+        let Some((room, plugin, mut state)) = self.collab_recovery() else { return };
+        // Merge a checkpoint another disconnected session wrote for the same room, so its
+        // offline edits are not displaced by this session's full state.
+        if let Some((old, _)) = read_recovery(self, &plugin, &room)
+            && let Some(r) = self.collab.room.as_mut()
+            && r.replica.apply_update(&old).is_ok()
+        {
+            state = r.replica.full_state();
+        }
         // A fresh generation per write: a restored checkpoint's generation is retained on
         // restoration, so an older session cannot delete a newer checkpoint (#8297).
         let mut bytes = [0u8; 8];

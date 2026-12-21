@@ -47,7 +47,19 @@ fn with_lock<T>(dir: &Path, name: &str, f: impl FnOnce() -> T) -> Result<T, Stri
                 let _ = std::fs::remove_file(&lock);
                 return Ok(out);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // A crash can leave the non-Unix lock file behind: reclaim it after a minute.
+                if std::fs::metadata(&lock)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > std::time::Duration::from_secs(60))
+                {
+                    let _ = std::fs::remove_file(&lock);
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
             Err(e) => return Err(e.to_string()),
         }
     }
