@@ -994,7 +994,14 @@ fn grab_at(app: &WordApp, layout: &DocLayout, body: &PageBody, at: Pos2) -> Opti
 
 /// [`grab_at`] at the point `(x, y)` (page points) of the already-placed page `pp`.
 fn grab_at_on_page(app: &WordApp, layout: &DocLayout, pp: &PlacedPage, x: f32, y: f32) -> Option<ObjectHit> {
-    let story = active_story(app, layout);
+    // #10132 review: in Read Mode the focus story may belong to a header/footer the user is
+    // not clicking. Resolve the story from the content under the pointer so a body picture
+    // is hit-tested against the body story, not the header story (#10132 review, finding 4901369398).
+    let story = if app.session.view.read_mode {
+        layout.story_at(pp.page, x, y).unwrap_or_else(|| active_story(app, layout))
+    } else {
+        active_story(app, layout)
+    };
     let (page, edge) = (pp.page, edge_of(pp));
     // A Behind Text picture is normally hit only where no body text is present, so text above
     // it remains easy to edit. Once the picture is selected (for example with the arrow keys
