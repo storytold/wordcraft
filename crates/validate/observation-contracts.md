@@ -49,6 +49,7 @@ Recorded reader pairs (exact shapes in the policy):
 
 | Helper | Rules/conclusion | Collections/accessors | Intentional scope | Incompleteness causes | Fallback | Unknown package identity |
 |---|---|---|---|---|---|---|
+| budget.rs::from_entry | - | field.bytes*1 | raw byte slice of a single package reader Entry for CandidateBudget accounting | entry bytes unavailable (directory, oversized, or unreadable ZIP entry) | return None when entry.bytes is None; never synthesizes bytes or concludes absence | independent |
 | grades.rs::fmt | - | field.checks_run*1,field.coverage_notes*1,field.findings*1 | finalized validation report | no additional collection or loss | preserve all finalized fields | independent |
 | grades.rs::serialize | - | field.checks_run*1,field.coverage_notes*1,field.findings*1 | finalized validation report | no additional collection or loss | preserve all finalized fields | independent |
 | grades.rs::ran | - | field.checks*1 | report accumulator and emission budgets; no input definition collection | per-rule findings, total findings, or coverage-note budget | preserve emitted evidence and record truncation/Incomplete; never supplies definition absence | independent |

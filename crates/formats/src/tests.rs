@@ -1520,3 +1520,77 @@ fn plain_text_note_before_a_page_break_keeps_the_paragraph_whole() {
     add_note(&mut d, 0, wordcraft_doc::para::NoteKind::Footnote, "", vec![Paragraph::with_text("Note text.", CharProps::default())]);
     assert_eq!(txt_of(&d), "[1]\u{000C}after\r\n\r\n[1] Note text.");
 }
+
+/// "Left", a positional tab, then "Right", in a paragraph indented by `indents` (left, right).
+fn ptab_para(align: wordcraft_doc::para::PTabAlign, base: wordcraft_doc::para::PTabBase, indents: (f32, f32)) -> Arc<Block> {
+    let mut p = Paragraph::with_text("Left", CharProps::default());
+    let n = p.len();
+    p.insert_object(n, InlineObject::PositionalTab { align, relative_to: base, leader: wordcraft_doc::props::TabLeader::Dot }, &CharProps::default())
+        .unwrap();
+    let n = p.len();
+    p.insert_text(n, "Right", &CharProps::default()).unwrap();
+    (p.props.indent_left, p.props.indent_right) = (Some(indents.0), Some(indents.1));
+    para_block(p)
+}
+
+/// The tab stops of the first paragraph of `blocks`.
+fn first_tabs(blocks: &[Arc<Block>]) -> Vec<wordcraft_doc::props::TabStop> {
+    blocks.first().and_then(|b| b.as_para()).and_then(|p| p.props.tabs.clone()).unwrap_or_default()
+}
+
+/// ODF has no positional tab, so an ODT save writes a plain tab with a stop where the positional
+/// tab lands, keeping its alignment and leader (#7293): at the right margin, or midway between
+/// the indents, not at the next default stop.
+#[test]
+fn odt_export_gives_positional_tabs_a_stop_where_they_land() {
+    use wordcraft_doc::para::{PTabAlign, PTabBase};
+    use wordcraft_doc::props::{TabAlign, TabLeader};
+    let mut d = Document::new();
+    d.body = vec![ptab_para(PTabAlign::Right, PTabBase::Margin, (0.0, 0.0)), ptab_para(PTabAlign::Center, PTabBase::Indent, (72.0, 144.0))];
+    let width = d.last_section.text_width();
+    let back = import("odt", &export("odt", &d).unwrap().unwrap()).unwrap().unwrap();
+    let right = first_tabs(&back.body);
+    assert!(right.iter().any(|t| (t.pos - width).abs() < 1.0 && t.align == TabAlign::Right && t.leader == TabLeader::Dot), "{right:?}");
+    let centre = first_tabs(&back.body[1..]);
+    let mid = (72.0 + width - 144.0) / 2.0;
+    assert!(centre.iter().any(|t| (t.pos - mid).abs() < 1.0 && t.align == TabAlign::Center && t.leader == TabLeader::Dot), "{centre:?}");
+}
+
+/// A paragraph's own stop at the positional tab's place gives way to the positional tab's
+/// alignment and leader, as layout ignores the paragraph's stops for it.
+#[test]
+fn odt_export_positional_tab_replaces_own_stop_at_its_place() {
+    use wordcraft_doc::para::{PTabAlign, PTabBase};
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    let mut d = Document::new();
+    let width = d.last_section.text_width();
+    let block = ptab_para(PTabAlign::Right, PTabBase::Margin, (0.0, 0.0));
+    let mut p = block.as_para().unwrap().clone();
+    p.props.tabs = Some(vec![TabStop { pos: width, align: TabAlign::Left, leader: TabLeader::None }]);
+    d.body = vec![para_block(p)];
+    let back = import("odt", &export("odt", &d).unwrap().unwrap()).unwrap().unwrap();
+    let tabs = first_tabs(&back.body);
+    assert!(tabs.iter().any(|t| (t.pos - width).abs() < 1.0 && t.align == TabAlign::Right && t.leader == TabLeader::Dot), "{tabs:?}");
+    assert!(!tabs.iter().any(|t| (t.pos - width).abs() < 1.0 && t.align == TabAlign::Left), "{tabs:?}");
+}
+
+/// The issue's case: a positional tab in a header gets its stop too.
+#[test]
+fn odt_export_gives_header_positional_tabs_a_stop() {
+    use wordcraft_doc::para::{PTabAlign, PTabBase};
+    let mut d = Document::from_text("Body");
+    d.parts.insert(
+        1,
+        wordcraft_doc::Part {
+            kind: wordcraft_doc::PartKind::Header,
+            blocks: vec![ptab_para(PTabAlign::Right, PTabBase::Margin, (0.0, 0.0))],
+            ..Default::default()
+        },
+    );
+    d.last_section.headers.default = Some(1);
+    let width = d.last_section.text_width();
+    let back = import("odt", &export("odt", &d).unwrap().unwrap()).unwrap().unwrap();
+    let header = back.last_section.headers.default.and_then(|id| back.parts.get(&id)).expect("header survives");
+    let tabs = first_tabs(&header.blocks);
+    assert!(tabs.iter().any(|t| (t.pos - width).abs() < 1.0 && t.align == wordcraft_doc::props::TabAlign::Right), "{tabs:?}");
+}
