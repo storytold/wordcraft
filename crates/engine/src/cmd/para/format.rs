@@ -49,8 +49,9 @@ fn table_style_para(doc: &wordcraft_doc::Document, story: wordcraft_doc::StoryRe
 /// over it, as Word does (`w:beforeLines="0"`). Paragraphs without spacing in lines are left as
 /// they are.
 pub(super) fn cancel_line_spacing(s: &mut Session, before: bool, after: bool) -> CmdResult {
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
+    // Scope to selected table-paragraph targets, not `selected_paths` which returns every
+    // paragraph between the endpoints (including body paragraphs between tables) (#10127 review).
+    for (story, path) in crate::cmd::selected_para_targets(s) {
         let Some(para) = s.doc.para(story, &path) else { continue };
         let table = table_style_para(&s.doc, story, &path);
         let [b, a] = s.doc.styles.resolve_para_in(&para.props, table.as_ref()).space_lines;
