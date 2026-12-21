@@ -186,7 +186,7 @@ fn pagination_write_styles(out: &mut String, para: &ParaLayout) {
 /// One placed paragraph line range and its styles.
 fn pagination_write_lines(out: &mut String, ii: usize, item: &Placed, doc: Option<&Document>) {
     use std::fmt::Write as _;
-    let Placed::Lines { story, path, para, l0, l1, x, y, turn } = item else {
+    let Placed::Lines { story, path, para, l0, l1, x, y, turn, .. } = item else {
         return;
     };
     let text = doc.and_then(|d| d.para(*story, path)).map(|p| p.text.chars().take(96).collect::<String>());
@@ -8524,7 +8524,17 @@ fn split_row_rejects_a_hostile_cut() {
     let Some(Placed::Lines { story, path, para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })).cloned() else {
         panic!("no line")
     };
-    let line = |y: f32| Placed::Lines { story, path: path.clone(), para: para.clone(), l0: 0, l1: 1, x: 0.0, y, turn: TextDirection::Horizontal };
+    let line = |y: f32| Placed::Lines {
+        story,
+        path: path.clone(),
+        para: para.clone(),
+        l0: 0,
+        l1: 1,
+        x: 0.0,
+        y,
+        turn: TextDirection::Horizontal,
+        frames: Vec::new(),
+    };
     let row = |height: f32, bottom: f32| RowLayout {
         edge: 0.0,
         height,
@@ -14848,7 +14858,7 @@ fn a_split_row_moves_shading_below_the_cut_with_it() {
         let Some(Placed::Lines { story, path, para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })).cloned() else {
             panic!("no line")
         };
-        Placed::Lines { story, path, para, l0: 0, l1: 1, x: 0.0, y, turn: TextDirection::Horizontal }
+        Placed::Lines { story, path, para, l0: 0, l1: 1, x: 0.0, y, turn: TextDirection::Horizontal, frames: Vec::new() }
     };
     let fill = |y: f32, h: f32| Placed::Fill { rect: wordcraft_geom::Rect::new(0.0, y, 100.0, h), color: wordcraft_doc::props::Rgb(200, 0, 0) };
     // The row's own shading (from its top) and a nested cell's shading starting below the cut.
@@ -19950,6 +19960,7 @@ fn split_cell_moves_image_frame() {
             path: Path::top(0),
             off: 0,
             spin: Default::default(),
+            frames: Vec::new(),
         };
         let frame = Placed::Object {
             rect,

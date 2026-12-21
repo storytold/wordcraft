@@ -339,10 +339,10 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
 fn strip_mark(page: &mut Page, drawn: usize, keep_others: bool) {
     let tail = page.items.split_off(drawn.min(page.items.len()));
     page.items.extend(tail.into_iter().filter_map(|item| match item {
-        Placed::Lines { story, path, para, l0, l1, x, y, turn } if para.label.is_some() => {
+        Placed::Lines { story, path, para, l0, l1, x, y, turn, frames } if para.label.is_some() => {
             let mut bare = (*para).clone();
             bare.label = None;
-            Some(Placed::Lines { story, path, para: Arc::new(bare), l0, l1, x, y, turn })
+            Some(Placed::Lines { story, path, para: Arc::new(bare), l0, l1, x, y, turn, frames })
         }
         Placed::Lines { story, .. } if story == DECOR_STORY && !keep_others => None,
         line @ Placed::Lines { .. } => Some(line),
@@ -1271,6 +1271,7 @@ fn line_numbers(ctx: &mut Ctx, pb: &mut PageBuilder, pl: &ParaLayout, (l0, l1): 
                 x: pb.column_x() - dist - w,
                 y: ly,
                 turn: TextDirection::Horizontal,
+                frames: Vec::new(),
             });
         }
     }

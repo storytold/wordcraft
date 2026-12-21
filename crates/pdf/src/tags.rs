@@ -40,9 +40,19 @@ pub(crate) struct TagEntry {
     pub(crate) children: Vec<Node>,
     /// Paragraph this entry belongs to, for grouping text boxes and nesting table cells.
     pub(crate) source: Option<(StoryRef, DocPath)>,
+    /// Placed text-box frames enclosing this entry, from outermost to innermost.
+    pub(crate) frames: Vec<u32>,
     /// Where it is first read: the page (in the order pages are drawn) and the place there of
     /// the item it came from (`Page::reading`). The tree is in this order, not the drawing order.
     pub(crate) at: (usize, usize),
+}
+
+/// Source story, block path, and enclosing text-box frames of a tagged item.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct TagSource<'a> {
+    pub(crate) story: StoryRef,
+    pub(crate) path: &'a DocPath,
+    pub(crate) frames: &'a [u32],
 }
 
 /// What the content being drawn is, for tagging.
@@ -52,8 +62,8 @@ pub(crate) enum Role<'a> {
     Para(usize),
     /// Header/footer, decorations: not part of the structure.
     Artifact(ArtifactType),
-    /// A figure (its own `Figure`), optionally anchored to `(story, path)`.
-    Figure(Option<(StoryRef, &'a DocPath)>),
+    /// A figure (its own `Figure`), optionally anchored to [`TagSource`].
+    Figure(Option<TagSource<'a>>),
 }
 
 enum StructNode {
@@ -138,28 +148,7 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
         if group.is_none() && e.source.as_ref().is_none_or(|(_, path)| path.0.len() < 4) {
             continue;
         }
-        if let Some((StoryRef::Part(id), _)) = &e.source
-            && doc.parts.get(id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox)
-        {
-            let id = *id;
-            let push_to_box = |parent_nodes: &mut Vec<StructNode>| {
-                // Only join consecutive entries on the same output page. A repeated page gets
-                // its own section even when the box is the only content on it.
-                if !matches!(parent_nodes.last(), Some(StructNode::TextBox { part, page, .. }) if *part == id && *page == e.at.0) {
-                    parent_nodes.push(StructNode::TextBox { part: id, page: e.at.0, children: Vec::new() });
-                }
-                let Some(StructNode::TextBox { children, .. }) = parent_nodes.last_mut() else { return };
-                push_entry(children, e.source, group, e.at.0);
-            };
-            match anchors.get(&id) {
-                Some((anchor_story, anchor_path)) if anchor_path.0.len() >= 4 => {
-                    with_cell_children(&mut roots, *anchor_story, anchor_path, e.at.0, push_to_box)
-                }
-                _ => push_to_box(&mut roots),
-            }
-        } else {
-            push_entry(&mut roots, e.source, group, e.at.0);
-        }
+        push_into_frames(&mut roots, &anchors, &e.frames, e.source, group, e.at.0);
     }
     // Where each later part of a table split across pages starts, in reading order: a part's row
     // spans stop where the next part starts.
@@ -210,6 +199,35 @@ fn part_starts(doc: &Document, nodes: &[StructNode], copy: bool, parts: &mut Par
                 part_starts(doc, &c.children, copy, parts);
             }
         }
+    }
+}
+
+fn push_into_frames(
+    nodes: &mut Vec<StructNode>,
+    anchors: &HashMap<u32, (StoryRef, DocPath)>,
+    frames: &[u32],
+    source: Option<(StoryRef, DocPath)>,
+    group: Option<TagGroup>,
+    page: usize,
+) {
+    let Some((&id, rest)) = frames.split_first() else {
+        push_entry(nodes, source, group, page);
+        return;
+    };
+    let push_to_box = |parent_nodes: &mut Vec<StructNode>| {
+        // Only join consecutive entries on the same output page. A repeated page gets
+        // its own section even when the box is the only content on it.
+        if !matches!(parent_nodes.last(), Some(StructNode::TextBox { part, page: p, .. }) if *part == id && *p == page) {
+            parent_nodes.push(StructNode::TextBox { part: id, page, children: Vec::new() });
+        }
+        let Some(StructNode::TextBox { children, .. }) = parent_nodes.last_mut() else { return };
+        push_into_frames(children, anchors, rest, source, group, page);
+    };
+    match anchors.get(&id) {
+        Some((anchor_story, anchor_path)) if anchor_path.0.len() >= 4 => {
+            with_cell_children(nodes, *anchor_story, anchor_path, page, push_to_box);
+        }
+        _ => push_to_box(nodes),
     }
 }
 

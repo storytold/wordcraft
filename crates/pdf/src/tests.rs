@@ -3931,6 +3931,163 @@ fn text_box_anchored_in_table_cell_nests_inside_cell_and_reads_before_later_cell
 }
 
 #[test]
+fn inner_text_box_in_table_inside_outer_text_box_keeps_single_table_in_outer_section() {
+    use hayro_syntax::Pdf;
+    use hayro_syntax::object::{Dict, Name, Object};
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+
+    fn kids<'a>(dict: &Dict<'a>) -> Vec<Dict<'a>> {
+        match dict.get::<Object>(b"K").unwrap() {
+            Object::Array(arr) => arr.iter::<Dict>().collect(),
+            Object::Dict(child) => vec![child],
+            other => panic!("unexpected /K: {other:?}"),
+        }
+    }
+
+    for (name, wrap, expected_cell0) in [("in front", Wrap::InFrontOfText, ["P", "Sect"]), ("behind", Wrap::BehindText, ["Sect", "P"])] {
+        let mut d = Document::new();
+        let inner = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Inner box", CharProps::default()))]);
+        let inner_obj = InlineObject::Shape {
+            kind: ShapeKind::TextBox,
+            w: 100.0,
+            h: 30.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 0.0,
+            float: Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 10.0, y: 18.0, ..Default::default() },
+            story: Some(inner),
+            freeform: None,
+            effects: Default::default(),
+            extra: Default::default(),
+        };
+        let mut inner_cell0 = Paragraph::with_text("Inner cell", CharProps::default());
+        inner_cell0.insert_object(inner_cell0.len(), inner_obj, &CharProps::default()).unwrap();
+
+        let mut inner_table = Table::new(1, 2, 260.0);
+        inner_table.rows[0].cells[0].blocks = vec![para_block(inner_cell0)];
+        inner_table.rows[0].cells[1].blocks = vec![para_block(Paragraph::with_text("Sibling cell", CharProps::default()))];
+
+        let outer = d.add_part(wordcraft_doc::PartKind::TextBox, vec![Arc::new(Block::Table(inner_table))]);
+        let outer_obj = InlineObject::Shape {
+            kind: ShapeKind::TextBox,
+            w: 280.0,
+            h: 120.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 0.0,
+            float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 72.0, y: 180.0, ..Default::default() },
+            story: Some(outer),
+            freeform: None,
+            effects: Default::default(),
+            extra: Default::default(),
+        };
+        let mut anchor = Paragraph::with_text("Body", CharProps::default());
+        anchor.insert_object(anchor.len(), outer_obj, &CharProps::default()).unwrap();
+        d.body = vec![para_block(anchor)];
+
+        let pdf = Pdf::new(export(&d, &PdfOptions { tagged: true, ..Default::default() }).unwrap()).unwrap();
+        let struct_tree = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap().get::<Dict>(b"StructTreeRoot").unwrap();
+        let root_kids = kids(&struct_tree);
+        let doc_kids = if root_kids.len() == 1 && root_kids[0].get::<Name>(b"S").is_some_and(|s| s.as_str() == "Document") {
+            kids(&root_kids[0])
+        } else {
+            root_kids
+        };
+        let roles: Vec<_> = doc_kids.iter().map(|k| k.get::<Name>(b"S").unwrap().as_str().to_owned()).collect();
+        assert_eq!(roles, ["P", "Sect"], "{name}: no duplicate Table should appear at Document root");
+
+        let outer_sect_kids = kids(&doc_kids[1]);
+        assert_eq!(outer_sect_kids.len(), 1, "{name}: outer Sect should hold one Table");
+        let table = &outer_sect_kids[0];
+        assert_eq!(table.get::<Name>(b"S").unwrap().as_str(), "Table");
+        let trs = kids(table);
+        assert_eq!(trs.len(), 1);
+        let tds = kids(&trs[0]);
+        assert_eq!(tds.len(), 2);
+
+        let td0_kids = kids(&tds[0]);
+        let td0_roles: Vec<_> = td0_kids.iter().map(|k| k.get::<Name>(b"S").unwrap().as_str().to_owned()).collect();
+        assert_eq!(td0_roles, expected_cell0, "{name}: cell 0 holds P and inner Sect");
+        let inner_sect = td0_kids.iter().find(|k| k.get::<Name>(b"S").is_some_and(|s| s.as_str() == "Sect")).unwrap();
+        let inner_kids = kids(inner_sect);
+        assert_eq!(inner_kids.len(), 1);
+        assert_eq!(inner_kids[0].get::<Name>(b"S").unwrap().as_str(), "P");
+        assert_eq!(inner_sect.get_ref(b"P").map(Into::into), tds[0].obj_id());
+
+        let td1_kids = kids(&tds[1]);
+        assert_eq!(td1_kids.len(), 1);
+        assert_eq!(td1_kids[0].get::<Name>(b"S").unwrap().as_str(), "P");
+    }
+}
+
+#[test]
+fn linked_text_boxes_in_different_table_cells_keep_separate_sections_and_anchors() {
+    use hayro_syntax::Pdf;
+    use hayro_syntax::object::{Dict, Name, Object};
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+
+    fn kids<'a>(dict: &Dict<'a>) -> Vec<Dict<'a>> {
+        match dict.get::<Object>(b"K").unwrap() {
+            Object::Array(arr) => arr.iter::<Dict>().collect(),
+            Object::Dict(child) => vec![child],
+            other => panic!("unexpected /K: {other:?}"),
+        }
+    }
+
+    let mut d = Document::new();
+    let long = Paragraph::with_text("Alpha one two three four five six seven eight nine ten", CharProps::default());
+    let box_a = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(long)]);
+    let box_b = d.add_part(wordcraft_doc::PartKind::TextBox, Vec::new());
+    d.parts.get_mut(&box_a).unwrap().body.next = Some(box_b);
+
+    let shape = |story, x| InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 90.0,
+        h: 26.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x, y: 200.0, ..Default::default() },
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let mut cell_a = Paragraph::with_text("Cell A", CharProps::default());
+    cell_a.insert_object(cell_a.len(), shape(box_a, 72.0), &CharProps::default()).unwrap();
+    let mut cell_b = Paragraph::with_text("Cell B", CharProps::default());
+    cell_b.insert_object(cell_b.len(), shape(box_b, 260.0), &CharProps::default()).unwrap();
+
+    let mut t = Table::new(1, 2, 400.0);
+    t.rows[0].cells[0].blocks = vec![para_block(cell_a)];
+    t.rows[0].cells[1].blocks = vec![para_block(cell_b)];
+    d.body = vec![Arc::new(Block::Table(t))];
+
+    let pdf = Pdf::new(export(&d, &PdfOptions { tagged: true, ..Default::default() }).unwrap()).unwrap();
+    let struct_tree = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap().get::<Dict>(b"StructTreeRoot").unwrap();
+    let root_kids = kids(&struct_tree);
+    let doc_kids = if root_kids.len() == 1 && root_kids[0].get::<Name>(b"S").is_some_and(|s| s.as_str() == "Document") {
+        kids(&root_kids[0])
+    } else {
+        root_kids
+    };
+    assert_eq!(doc_kids.len(), 1, "only the Table should be at Document root");
+    let trs = kids(&doc_kids[0]);
+    assert_eq!(trs.len(), 1);
+    let tds = kids(&trs[0]);
+    assert_eq!(tds.len(), 2);
+
+    for (ci, td) in tds.iter().enumerate() {
+        let td_kids = kids(td);
+        let roles: Vec<_> = td_kids.iter().map(|k| k.get::<Name>(b"S").unwrap().as_str().to_owned()).collect();
+        assert_eq!(roles, ["P", "Sect"], "cell {ci} must hold its P and its own text-box Sect");
+        let sect_kids = kids(&td_kids[1]);
+        assert_eq!(sect_kids.len(), 1, "cell {ci} Sect must hold its continuation P");
+        assert_eq!(sect_kids[0].get::<Name>(b"S").unwrap().as_str(), "P");
+    }
+}
+
+#[test]
 fn a_watermark_fills_its_box() {
     // Word stretches the watermark's text over its shape (`fitshape`): one em down the box's
     // height, the advance across its width, the box centred on the margins. WordCraft made the
@@ -4396,6 +4553,7 @@ fn figure_tag_lookups_do_not_rescan_long_paragraphs() {
                 path: DocPath::top(0),
                 off,
                 spin: Spin::default(),
+                frames: Vec::new(),
             });
         }
         p.runs = vec![Run { len: p.len(), props: CharProps::default() }];
@@ -4471,6 +4629,7 @@ fn figure_tags_keep_story_paths_and_reordered_pages() {
         path,
         off,
         spin: Spin::default(),
+        frames: Vec::new(),
     };
     lay.pages[0].items = vec![
         placed(StoryRef::Body, DocPath::top(0), 5),
@@ -4481,6 +4640,7 @@ fn figure_tags_keep_story_paths_and_reordered_pages() {
             path: DocPath(vec![1, 0, 0, 0]),
             off: 2,
             spin: Spin::default(),
+            frames: Vec::new(),
         },
         placed(StoryRef::Body, DocPath::top(0), 2),
     ];
