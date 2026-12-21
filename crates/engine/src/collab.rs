@@ -394,7 +394,8 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         plugin.ensure_running().map_err(|e| CmdError::Failed(format!("can't start {plugin_id}: {e}")))?;
     }
     // The document: the open one (or `path`) to share; a new one (or `path`) to join.
-    let (previous_doc, previous_path, previous_name, previous_dirty) = (s.doc.clone(), s.path.clone(), s.file_name.clone(), s.dirty);
+    let (previous_doc, previous_path, previous_name, previous_dirty, previous_password) =
+        (s.doc.clone(), s.path.clone(), s.file_name.clone(), s.dirty, s.password.clone());
     match (&path, mode) {
         (Some(path), _) => {
             s.run("file.open", &json!({"path": path}))?;
@@ -473,6 +474,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
             s.path = previous_path;
             s.file_name = previous_name;
             s.dirty = previous_dirty;
+            s.password = previous_password;
             s.touch();
         }
         return Err(CmdError::Failed(e));

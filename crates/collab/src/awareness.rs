@@ -83,6 +83,9 @@ pub fn encode(entries: &[(u64, u64, Option<&Json>)]) -> Vec<u8> {
     out
 }
 
+/// Most peers one room keeps aware of.
+const MAX_PEERS: usize = 10_000;
+
 /// Decodes an update into `(clientId, clock, state)` entries.
 pub fn decode(data: &[u8]) -> Result<Vec<(u64, u64, Option<Json>)>, CollabError> {
     if data.len() > crate::MAX_AWARENESS {
@@ -127,6 +130,14 @@ impl Awareness {
         for (id, clock, state) in decode(data)? {
             if id == self.client_id {
                 continue;
+            }
+            // A client we never saw with no state is not a peer: storing it would let one
+            // packet's null entries grow the map without bound.
+            if state.is_none() && !self.peers.contains_key(&id) {
+                continue;
+            }
+            if !self.peers.contains_key(&id) && self.peers.len() >= MAX_PEERS {
+                return Err(CollabError::Corrupt("awareness: too many clients".into()));
             }
             let newer = match self.peers.get(&id) {
                 Some(p) => clock > p.clock || (clock == p.clock && state.is_none() && p.state.is_some()),
