@@ -151,6 +151,8 @@ impl Session {
                         d.pending = pending;
                         d.pending_at = pending_at;
                         d.dirty = dirty || chat_changed;
+                        d.rev = d.rev.saturating_add(1);
+                        d.made_rev = d.rev;
                     }
                 }
                 self.sel = sel;

@@ -1170,11 +1170,20 @@ mod room_file {
     pub fn write(_: &Path, _: &str, _: &str) -> Result<(), String> {
         Err("the browser keeps no recovery files".into())
     }
+    pub fn update(_: &Path, _: &str, _: impl FnOnce(Option<String>) -> Result<String, String>) -> Result<(), String> {
+        Err("the browser keeps no recovery files".into())
+    }
     pub fn read(_: &Path, _: &str) -> Option<String> {
         None
     }
     pub fn remove(_: &Path, _: &str) {}
     pub fn remove_if(_: &Path, _: &str, _: impl FnOnce(&str) -> bool) {}
+    pub fn renew_lease(_: &Path, _: &str, _: u64, _: u64) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn drop_lease(_: &Path, _: &str, _: u64) -> bool {
+        true
+    }
 }
 
 /// A file name for a room's recovery state (two FNV-1a hashes of the room id).
