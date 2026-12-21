@@ -147,6 +147,10 @@ fn upright_at(root: &Arg, path: &[(usize, usize)]) -> bool {
 
 /// Set every run in `root`, at any depth, bold or not (see [`bolded`]).
 pub fn set_bold_all(root: &mut Arg, on: bool) {
+    set_bold_in_arg(root, on, false);
+}
+
+fn set_bold_in_arg(root: &mut Arg, on: bool, upright: bool) {
     fn go(a: &mut Arg, on: bool, upright: bool, depth: usize) {
         if depth > MAX_DEPTH {
             return;
@@ -167,7 +171,7 @@ pub fn set_bold_all(root: &mut Arg, on: bool) {
         }
         *a = out;
     }
-    go(root, on, false, 0);
+    go(root, on, upright, 0);
     *root = merge_runs(std::mem::take(root));
 }
 
@@ -999,10 +1003,15 @@ fn builds(s: &str) -> bool {
     }) || crate::math_linear::FUNCTION_NAMES.iter().any(|f| s.contains(f))
 }
 
+/// Whether a run is plain math text that build-up may rewrite.
+fn plain_run(r: &MRun) -> bool {
+    !r.nor && !r.lit && r.scr == MScr::Roman && r.color.is_none() && r.size.is_none() && r.font.is_none()
+}
+
 /// A run is plain math text that build-up may rewrite.
 fn plain(n: &MNode) -> bool {
     match n {
-        MNode::Run(r) => !r.nor && !r.lit && r.scr == MScr::Roman && r.color.is_none() && r.size.is_none() && r.font.is_none(),
+        MNode::Run(r) => plain_run(r),
         // Arrays and matrices are finished pieces; typing after them builds up on its own.
         MNode::EqArr { .. } | MNode::Matrix { .. } => false,
         _ => true,
@@ -1095,9 +1104,161 @@ fn unbalanced(nodes: &[MNode], depth: usize) -> bool {
     })
 }
 
+/// Characters that make typed LaTeX text build up into structures or symbols.
+fn latex_builds(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '\\' | '^' | '_' | '{' | '}' | '~') || crate::math::is_nary_char(c))
+}
+
+/// A plain math run that LaTeX build-up may rewrite. Already-built structures stay as nodes:
+/// serialising them to linear UnicodeMath and parsing that as LaTeX corrupts multi-character
+/// scripts, fractions, radicals and other structures (#2819).
+fn latex_plain(n: &MNode) -> bool {
+    matches!(n, MNode::Run(r) if plain_run(r))
+}
+
+/// Apply the bold formatting recorded in `src` (from the typed region) to newly built
+/// arguments. Returns `false` if mixed bold/plain text could not be matched.
+fn apply_region_bold(args: &mut [&mut Arg], src: &[(char, bool)], upright: bool) -> bool {
+    if src.is_empty() || !src.iter().any(|&(_, b)| b) {
+        return true;
+    }
+    if src.iter().all(|&(_, b)| b) {
+        for arg in args {
+            set_bold_in_arg(arg, true, upright);
+        }
+        return true;
+    }
+    let mut used = vec![false; src.len()];
+    let mut cursor = 0;
+    for arg in args {
+        if !restyle_bold(arg, src, &mut used, &mut cursor, upright, 0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `#` numbering wraps the whole equation, not a piece of it.
+fn unwrap_single_numbered(built: Arg) -> Arg {
+    if let [MNode::EqArr { rows }] = built.as_slice()
+        && rows.len() == 1
+        && rows.first().is_some_and(|r| has_number_mark(r))
+    {
+        return rows.first().cloned().unwrap_or_default();
+    }
+    built
+}
+
 /// Build up the linear text before the caret in its argument (`latex`: read it as LaTeX).
 /// Returns the new caret when the structure changed.
 pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
+    if latex { build_up_latex(root, pos) } else { build_up_linear(root, pos) }
+}
+
+/// Tidy only the addressed argument so compatible adjacent runs earlier in an ancestor don't
+/// merge and shift path indices.
+fn tidy_arg(a: &mut Arg) {
+    a.retain(|n| !matches!(n, MNode::Run(r) if r.text.is_empty()));
+    let taken = std::mem::take(a);
+    *a = merge_shallow(taken);
+}
+
+fn latex_prefix_region(a: &[MNode], off: usize) -> Option<(usize, Arg)> {
+    match locate(a, off) {
+        Loc::Before(at) => {
+            let start = a.get(..at)?.iter().rposition(|n| !latex_plain(n)).map(|k| k + 1).unwrap_or(0);
+            let region: Arg = a.get(start..at)?.to_vec();
+            (!region.is_empty()).then_some((start, region))
+        }
+        Loc::Inside(i, k) => {
+            let node = a.get(i)?;
+            if !latex_plain(node) {
+                return None;
+            }
+            let MNode::Run(r) = node else { return None };
+            let start = a.get(..i)?.iter().rposition(|n| !latex_plain(n)).map(|j| j + 1).unwrap_or(0);
+            let mut region: Arg = a.get(start..i)?.to_vec();
+            let mut prefix = r.clone();
+            prefix.text.truncate(byte_at(&r.text, k));
+            if !prefix.text.is_empty() {
+                region.push(MNode::Run(prefix));
+            }
+            (!region.is_empty()).then_some((start, region))
+        }
+    }
+}
+
+fn build_latex_region(prev: Option<&MNode>, text: &str, src: &[(char, bool)], upright: bool) -> Option<(bool, Arg)> {
+    if let Some(prev) = prev {
+        let (mut ops, mut rest) = crate::math_latex::parse_latex_after(text);
+        if ops.is_empty() {
+            if !apply_region_bold(&mut [&mut rest], src, upright) {
+                return None;
+            }
+            return Some((false, merge_runs(rest)));
+        }
+        let mut targets: Vec<&mut Arg> = ops
+            .iter_mut()
+            .filter_map(|op| match op {
+                crate::math_latex::Postfix::Sup(arg) | crate::math_latex::Postfix::Sub(arg) => Some(arg),
+                crate::math_latex::Postfix::Limits(_) => None,
+            })
+            .collect();
+        targets.push(&mut rest);
+        if !apply_region_bold(&mut targets, src, upright) {
+            return None;
+        }
+        return Some((true, crate::math_latex::apply_postfix(prev.clone(), ops, rest)));
+    }
+    let mut built = unwrap_single_numbered(crate::math_latex::parse_latex(text));
+    if !apply_region_bold(&mut [&mut built], src, upright) {
+        return None;
+    }
+    Some((false, merge_runs(built)))
+}
+
+fn build_up_latex(root: &mut Arg, pos: &MathPos) -> Option<MathPos> {
+    let pos = clamp(root, pos);
+    let upright = upright_at(root, &pos.path);
+    let a = arg_at(root, &pos.path)?;
+    // Rewrite only the plain math runs after the last built structure or formatted run.
+    let (start, region) = latex_prefix_region(a, pos.off)?;
+    if region.iter().any(|n| matches!(n, MNode::Run(r) if r.brk.is_some())) {
+        return None;
+    }
+    let mut text = String::new();
+    for n in &region {
+        if let MNode::Run(r) = n {
+            text.push_str(&r.text);
+        }
+    }
+    if !latex_builds(&text) || !crate::math_latex::has_balanced_braces(&text) {
+        return None;
+    }
+    let mut src = Vec::new();
+    bold_chars(&region, &mut src, 0);
+    let prev = start.checked_sub(1).and_then(|k| a.get(k)).filter(|n| !matches!(n, MNode::Run(r) if r.brk.is_some()));
+    let (attached, mut built) = build_latex_region(prev, &text, &src, upright)?;
+    tidy(&mut built);
+    let mut original = Vec::with_capacity(region.len() + usize::from(attached));
+    if attached && let Some(p) = prev {
+        original.push(p.clone());
+    }
+    original.extend(region);
+    if merge_runs(original) == built {
+        return None;
+    }
+    let replace_from = if attached { start - 1 } else { start };
+    let a = arg_at_mut(root, &pos.path)?;
+    let at = split_at(a, pos.off);
+    let new_units = units(&built);
+    let before = node_start(a, replace_from);
+    a.splice(replace_from..at, built);
+    tidy_arg(a);
+    Some(clamp(root, &MathPos { path: pos.path, off: before + new_units }))
+}
+
+fn build_up_linear(root: &mut Arg, pos: &MathPos) -> Option<MathPos> {
     let pos = clamp(root, pos);
     let upright = upright_at(root, &pos.path);
     let a = arg_at_mut(root, &pos.path)?;
@@ -1114,18 +1275,11 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
         return None;
     }
     let text = to_linear(&region);
-    if !latex && !builds(&text) {
+    if !builds(&text) {
         tidy(root);
         return None;
     }
-    let mut built = if latex { crate::math_latex::parse_latex(&text) } else { crate::math_linear::parse(&text) };
-    // `#` numbering wraps the whole equation, not a piece of it.
-    if let [MNode::EqArr { rows }] = built.as_slice()
-        && rows.len() == 1
-        && rows.first().is_some_and(|r| has_number_mark(r))
-    {
-        built = rows.first().cloned().unwrap_or_default();
-    }
+    let mut built = unwrap_single_numbered(crate::math_linear::parse(&text));
     // Bold is kept: what is built takes the bold of the characters it was typed as. Bold and
     // plain text that can't be matched up that way is left as typed rather than lose its bold.
     let mut src = Vec::new();
@@ -1138,7 +1292,7 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     }
     let built = merge_runs(built);
     let unchanged = merge_runs(region.clone()) == built;
-    if unchanged || (!latex && unbalanced(&built, 0)) || (latex && text.matches('{').count() != text.matches('}').count()) {
+    if unchanged || unbalanced(&built, 0) {
         tidy(root);
         return None;
     }
@@ -1514,11 +1668,7 @@ pub fn delete_span(root: &mut Arg, span: &MathSpan) -> MathPos {
                 }
             }
         }
-        // Tidy only the addressed argument so compatible adjacent runs earlier in an ancestor
-        // don't merge and shift `pos.path` indices.
-        a.retain(|n| !matches!(n, MNode::Run(r) if r.text.is_empty()));
-        let taken = std::mem::take(a);
-        *a = merge_shallow(taken);
+        tidy_arg(a);
     }
     clamp(root, &pos)
 }
@@ -1679,6 +1829,11 @@ mod tests {
         let mut eq = vec![MNode::Run(MRun { brk: Some(2), ..MRun::new("a/b+c") })];
         let original = eq.clone();
         assert_eq!(build_up(&mut eq, &MathPos::new(vec![], 3), false), None);
+        assert_eq!(eq, original);
+
+        let mut eq = vec![MNode::Run(MRun { brk: Some(2), ..MRun::new("x^{10}+c") })];
+        let original = eq.clone();
+        assert_eq!(build_up(&mut eq, &MathPos::new(vec![], 6), true), None);
         assert_eq!(eq, original);
     }
 
