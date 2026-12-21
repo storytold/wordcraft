@@ -1241,6 +1241,7 @@ fn handle_transport(s: &mut Session, plugin: &str, incoming: Incoming, generatio
             if let Some(r) = s.collab.room.as_mut().filter(|r| r.plugin == plugin) {
                 r.state = RoomState::Offline;
                 r.message = Some(format!("{plugin} dropped queued changes: reconnecting"));
+                r.exited_at = Some(s.collab.now);
             }
             true
         }

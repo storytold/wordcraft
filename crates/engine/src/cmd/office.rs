@@ -265,19 +265,21 @@ fn sync(s: &mut Session, v: &Value) -> CmdResult {
     // document back, and the file must not keep the failed edit (#8297).
     let outer = !s.defer_saves;
     s.defer_saves = true;
-    let results = s.one_step("Office Add-in", |s| run_actions(s, &addin, office.permissions, &actions).map_err(|e| CmdError::Failed(e.to_string())));
+    let results =
+        s.one_step("Office Add-in", |s| run_actions(s, &addin, office.permissions, &actions, outer).map_err(|e| CmdError::Failed(e.to_string())));
     s.defer_saves = !outer;
-    let deferred = if outer { std::mem::take(&mut s.deferred_save) } else { false };
-    let results = results?;
-    if outer && deferred {
-        s.run("file.save", &json!({})).map_err(|e| CmdError::Failed(format!("the sync ran, but its save failed: {e}")))?;
-    }
-    Ok(json!({"results": results}))
+    Ok(json!({"results": results?}))
 }
 
 /// Runs `actions` in order for the add-in or plugin `addin`: their results, or the first failure
 /// as `{code, message, action}`. The caller makes them one step (and takes them back on failure).
-pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, actions: &[Action]) -> std::result::Result<Vec<Value>, Value> {
+pub(crate) fn run_actions(
+    s: &mut Session,
+    addin: &str,
+    perm: Permission,
+    actions: &[Action],
+    flush_save: bool,
+) -> std::result::Result<Vec<Value>, Value> {
     static SYNC_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let generation = SYNC_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut results: Vec<Value> = Vec::with_capacity(actions.len());
@@ -349,6 +351,13 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
         }
         if s.defer_saves {
             s.deferred_save = true;
+            if flush_save {
+                s.deferred_save = false;
+                if let Err(e) = s.run("file.save", &json!({})) {
+                    restore_settings(&settings_key, settings_had, settings_before.clone());
+                    return Err(json!({"code": e.0, "message": e.1, "action": at}));
+                }
+            }
         } else {
             match run(s, "file.save", json!({})) {
                 Ok(v) if v.get("saved").and_then(Value::as_bool) == Some(false) => {
@@ -1100,19 +1109,22 @@ fn insert_paragraph(s: &mut Session, path: &Path, text: &str, after: bool) -> R<
     if text.contains('\n') || text.contains('\r') || text.contains('\u{2029}') {
         return Err(invalid("a paragraph's text has no line breaks (insert one paragraph at a time)"));
     }
+    // The structural split bypasses the command checks, so apply the same protection rules.
+    crate::cmd::protect::check_before(s, "text.newParagraph", &json!({}))?;
     let len = para_len(s, path);
     let split = if after { Pos::new(StoryRef::Body, path.clone(), len) } else { Pos::new(StoryRef::Body, path.clone(), 0) };
     // A structural split, not interactive Enter: `text.newParagraph` expands sample-text
     // formulas and would replace the document's existing text.
-    let new = s.doc.split_paragraph(&split).map_err(|e| invalid(e.to_string()))?;
+    let tail = s.doc.split_paragraph(&split).map_err(|e| invalid(e.to_string()))?;
     s.touch();
-    note(Edit::InsertPara(new.path.clone()));
-    select(s, &new, &new)?;
+    note(Edit::InsertPara(tail.path.clone()));
+    let (insert, target) = if after { (tail, tail.path.clone()) } else { (Pos::new(StoryRef::Body, path.clone(), 0), path.clone()) };
+    select(s, &insert, &insert)?;
     if !text.is_empty() {
         run(s, "edit.pasteText", json!({"text": text}))?;
+        note(Edit::Text(target.clone(), 0, text.len() as isize));
     }
-    let new = s.sel.focus.path.clone();
-    Ok(json!({"id": para_id(&new)}))
+    Ok(json!({"id": para_id(&target)}))
 }
 
 /// `insertBreak(breakType, location)` at `at`: a page or line break, or a section break (in the

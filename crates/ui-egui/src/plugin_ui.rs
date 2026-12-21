@@ -455,7 +455,7 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
             app.session.dirty = false;
         }
         let joined = app.run("collab.join", params);
-        if app.session.document_id() == document_before {
+        if app.session.document_id() == document_before || joined.is_err() {
             app.session.dirty |= was_dirty;
         }
         if let Err(e) = joined {

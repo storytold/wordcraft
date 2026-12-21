@@ -560,7 +560,7 @@ fn go(app: &mut WordApp, d: &ShareDialog) -> Result<(), String> {
     }
     // Until a session replaces the document, its unsaved changes are still there to save: a
     // failed join, or one still waiting on the add-in's dialog, doesn't lose them.
-    if app.session.document_id() == document_before {
+    if app.session.document_id() == document_before || started.is_err() {
         app.session.dirty |= was_dirty;
     }
     started?;

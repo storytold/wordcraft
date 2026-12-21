@@ -93,7 +93,7 @@ pub fn host_call(s: &mut Session, plugin: &str, method: &str, params: &Value) ->
             // A plugin is a program the user installed: the document is open to it. A failed sync
             // changes nothing; what a good one changes is part of the running command's step.
             let before = (s.doc.clone(), s.sel.clone());
-            match super::office::run_actions(s, plugin, Permission::ReadWriteDocument, &actions) {
+            match super::office::run_actions(s, plugin, Permission::ReadWriteDocument, &actions, false) {
                 Ok(results) => Ok(json!({"results": results})),
                 Err(error) => {
                     (s.doc, s.sel) = before;

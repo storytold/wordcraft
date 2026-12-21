@@ -671,6 +671,9 @@ impl Plugin {
         let r = self.ensure_running_inner();
         // A blocker recorded while startup held the state lock could not stop the new process.
         self.stop_if_blocked();
+        if let Err(e) = self.check_blocked() {
+            return Err(e);
+        }
         if self.failed() != was_failed {
             refresh();
         }
