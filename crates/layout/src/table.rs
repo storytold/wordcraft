@@ -2031,7 +2031,7 @@ fn shift_content(items: &mut std::borrow::Cow<[Placed]>, c: &CellPart, dy: f32) 
 
 /// A cell paragraph's placed lines (not turned text): the paragraph, its lines `l0..l1` and the
 /// top of line `l0`.
-fn text_lines(it: &Placed) -> Option<(&ParaLayout, usize, usize, f32)> {
+pub(crate) fn text_lines(it: &Placed) -> Option<(&ParaLayout, usize, usize, f32)> {
     match it {
         Placed::Lines { para, l0, l1, y, .. } if it.turned_bounds().is_none() => Some((para, *l0, *l1, *y)),
         _ => None,
@@ -2051,7 +2051,7 @@ fn text_lines(it: &Placed) -> Option<(&ParaLayout, usize, usize, f32)> {
 /// alone (a continuation's lone line stays too). A paragraph of four lines or more still takes
 /// one more line along with its widow.
 /// Without this, nothing was kept and the row ran off the bottom of the page (#6823).
-fn line_split(para: &ParaLayout, (l0, l1): (usize, usize), y: f32, limit: f32, end: Option<f32>, first: bool) -> usize {
+pub(crate) fn line_split(para: &ParaLayout, (l0, l1): (usize, usize), y: f32, limit: f32, end: Option<f32>, first: bool) -> usize {
     let n = para.lines.len();
     let mut k = l0;
     while k < l1 {

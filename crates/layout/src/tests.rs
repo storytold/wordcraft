@@ -25,6 +25,7 @@ pub(crate) mod linear;
 mod missing_glyphs;
 mod nbsp;
 mod nested_cant_split;
+mod nested_header_rows;
 mod nested_table;
 mod numeral;
 mod pages;
