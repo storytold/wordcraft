@@ -341,7 +341,12 @@ fn body(ui: &mut Ui, d: &mut PluginDialog) -> Action {
                 action = a;
             }
         }
-        DialogKind::Form => in_multiline = form(ui, d),
+        DialogKind::Form => {
+            let height = (ui.available_height() - 72.0).max(120.0);
+            egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).id_salt("plugin-form-scroll").show(ui, |ui| {
+                in_multiline = form(ui, d);
+            });
+        }
         DialogKind::Message => {}
     }
     if !d.error.is_empty() {

@@ -200,15 +200,16 @@ pub fn when(at: i64, now_ms: f64) -> String {
         }
         return crate::i18n::fmt(tl!("{n} h ago"), &[("n", &(ago / 3_600).to_string())]);
     }
-    wordcraft_engine::doc::chat::iso_ms(at.saturating_add(off))
+    wordcraft_engine::doc::chat::iso_ms(at.saturating_add(local_offset_ms(at)))
 }
 
 /// The local time zone's offset from UTC (milliseconds): the browser's on the web. The desktop
 /// build shows UTC for messages before today (it reads no time zone database).
-fn local_offset_ms(_now: i64) -> i64 {
+fn local_offset_ms(now: i64) -> i64 {
     #[cfg(target_arch = "wasm32")]
     {
-        let minutes = js_sys::Date::new_0().get_timezone_offset();
+        let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(now as f64));
+        let minutes = date.get_timezone_offset();
         if minutes.is_finite() { -(minutes as i64) * 60_000 } else { 0 }
     }
     #[cfg(not(target_arch = "wasm32"))]

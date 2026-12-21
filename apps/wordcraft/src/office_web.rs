@@ -238,6 +238,9 @@ fn call(function: &str, arg: &str) -> String {
 impl OfficeHost for Host {
     fn show(&mut self, key: &str, url: &str, allowed: &[String], rect: egui::Rect, pixels_per_point: f32) {
         let mut inner = self.0.borrow_mut();
+        if inner.views.get(key).is_some_and(|v| v.closed) {
+            inner.views.remove(key);
+        }
         let view = inner.views.entry(key.to_string()).or_insert_with(|| View {
             url: url.to_string(),
             allowed: Rc::new(RefCell::new(allowed.to_vec())),
@@ -274,6 +277,9 @@ impl OfficeHost for Host {
     }
     fn load_hidden(&mut self, key: &str, url: &str, allowed: &[String]) {
         let mut inner = self.0.borrow_mut();
+        if inner.views.get(key).is_some_and(|v| v.closed) {
+            inner.views.remove(key);
+        }
         inner.views.entry(key.to_string()).or_insert_with(|| View {
             url: url.to_string(),
             allowed: Rc::new(RefCell::new(allowed.to_vec())),

@@ -639,6 +639,7 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
                         e.current = e.modules.len() - 1;
                         e.text = source;
                         e.dirty = false;
+                        e.error = None;
                         e.new_module.clear();
                     }
                     Err(err) => e.error = Some(err),
@@ -670,6 +671,7 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
                             .or_else(|| e.modules.first().map(|(_, _, s)| s.clone()))
                             .unwrap_or_default();
                         e.dirty = e.parked.iter().any(|(n, _)| *n == first);
+                        e.error = None;
                     }
                     Err(err) => e.error = Some(err),
                 }
