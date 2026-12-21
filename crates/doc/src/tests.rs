@@ -19,6 +19,20 @@ fn word_count() {
     assert_eq!(count_words(" -- "), 0);
 }
 
+/// #7223: em and en dashes separate words (without spaces too); hyphens and apostrophes don't.
+#[test]
+fn word_count_splits_at_em_and_en_dashes() {
+    assert_eq!(count_words("stopped\u{2014}then"), 2);
+    assert_eq!(count_words("pages 10\u{2013}12"), 3);
+    assert_eq!(count_words("a \u{2014} b"), 2);
+    assert_eq!(count_words("well-known"), 1);
+    assert_eq!(count_words("well\u{2011}known"), 1, "a non-breaking hyphen doesn't separate");
+    assert_eq!(count_words("don't"), 1);
+    assert_eq!(count_words("don\u{2019}t"), 1);
+    assert_eq!(count_words("\u{2014}"), 0);
+    assert_eq!(count_words("word\u{2014}\u{2014}word"), 2);
+}
+
 /// #2797: the status bar's character counts, worded like the Word Count dialog's: characters
 /// with spaces leave the paragraph breaks out, characters without spaces leave every
 /// whitespace character out.
@@ -112,6 +126,25 @@ fn word_count_keeps_a_cjk_list_label_one_word() {
     d.body = vec![Arc::new(Block::Para(p))];
     // The label 第十二章 stays one word (#4547 changed only document text); 总结 is two.
     assert_eq!(d.word_count(), 1 + 2);
+}
+
+/// #11481: numbered-list labels split at em and en dashes just like paragraph text.
+#[test]
+fn word_count_splits_numbered_list_labels_at_em_and_en_dashes() {
+    for dash in ['\u{2014}', '\u{2013}'] {
+        let mut d = Document::new();
+        let num_id = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+        let aid = d.numbering.num(num_id).expect("list num exists").abstract_id;
+        let a = Arc::make_mut(&mut d.numbering).abstracts.iter_mut().find(|a| a.id == aid).expect("abstract num exists");
+        a.levels[0].text = format!("Chapter %1{dash}Opening");
+        let mut p = Paragraph::with_text("Intro", CharProps::default());
+        p.props.numbering = Some(props::NumRef { num: num_id, level: 0 });
+        d.body = vec![Arc::new(Block::Para(p))];
+
+        let same_as_para = count_words(&format!("Chapter 1{dash}Opening Intro"));
+        assert_eq!(same_as_para, 4);
+        assert_eq!(d.word_count(), same_as_para, "dash U+{:04X}", dash as u32);
+    }
 }
 
 #[test]

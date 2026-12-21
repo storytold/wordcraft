@@ -551,6 +551,12 @@ impl ObjectGesture {
             let _ = app.run("smartArt.textPane", json!({"value": true}));
             return Some(Self::inert());
         }
+        // Double-click an embedded object (selected by the first click) to open the file it holds,
+        // such as a workbook, in an app the user picks, or save a copy (#8823).
+        if p.clicks >= 2 && on_selected && wordcraft_engine::cmd::objects::embedded_file(&app.session).is_ok() {
+            let _ = app.run("ui.embeddedFile", json!({}));
+            return Some(Self::inert());
+        }
         // Ctrl/⌘+click on a linked picture or shape follows its link, as on linked text (#5267).
         if hit
             && mods.cmd

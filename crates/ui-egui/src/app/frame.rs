@@ -176,6 +176,7 @@ impl WordApp {
                     tab_ids: r.tab_ids.clone(),
                     controls: r.controls.clone(),
                     tabs: r.tabs,
+                    row: r.row,
                 });
                 r
             }
@@ -188,6 +189,7 @@ impl WordApp {
                         tab_ids: r.tab_ids.clone(),
                         controls: r.controls.clone(),
                         tabs: r.tabs,
+                        row: r.row,
                     },
                     None => ribbon::no_ribbon(),
                 }

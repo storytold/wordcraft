@@ -89,7 +89,14 @@ pub fn parse(text: &str, base: Option<&Path>) -> Result<Script, String> {
         let entry = match c {
             Value::String(id) => Some((id.clone(), Value::Object(Default::default()))),
             Value::Object(o) => match o.get("command") {
-                Some(Value::String(id)) => Some((id.clone(), o.get("params").cloned().unwrap_or_else(|| Value::Object(Default::default())))),
+                Some(Value::String(id)) => {
+                    let params = match o.get("params") {
+                        None | Some(Value::Null) => Value::Object(Default::default()),
+                        Some(v) if v.is_object() => v.clone(),
+                        Some(_) => return Err(format!("command {n} (`{id}`): `params` must be a JSON object")),
+                    };
+                    Some((id.clone(), params))
+                }
                 _ => None,
             },
             _ => None,

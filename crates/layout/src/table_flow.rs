@@ -110,10 +110,13 @@ fn start_need_from_layout(
     headers: usize,
     legacy_headers_only: bool,
 ) -> f32 {
-    // The kept paragraph precedes the table, so the table isn't at the top of the page (#8395),
-    // unless a page break before its first cell moves the table to a new page where the margin is dropped (#11068).
-    let space_before = if table_page_break_before(doc, t) { 0.0 } else { table_space(t.props.space_before) };
-    let head = space_before + tl.rows.iter().take(headers).map(|r| r.height).sum::<f32>();
+    // A table forced onto a new page by a page break before its first cell always starts on a
+    // later page than any preceding kept paragraph, so the paragraph reserves no room (#11068, #11452).
+    if table_page_break_before(doc, t) {
+        return 0.0;
+    }
+    // The kept paragraph precedes the table, so the table isn't at the top of the page (#8395).
+    let head = table_space(t.props.space_before) + tl.rows.iter().take(headers).map(|r| r.height).sum::<f32>();
     if legacy_headers_only {
         // With the border below the last of them, as `place_table` places them.
         return head + tl.rows.get(headers - 1).map_or(0.0, |r| r.edge);
@@ -555,12 +558,14 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         let mut used = 0.0f32;
         for (rj, r) in tl.rows.iter().enumerate().skip(ri) {
             if used + r.height + r.edge <= room + 0.01 {
-                // A fitting row kept with rows that can't start below it moves on with them.
+                // A fitting row kept with rows that can't start below it moves on with them,
+                // as does one whose own merge's content overflows an obstructed band.
                 let defer_kept = used > 0.0
                     && !web
                     && rj.checked_sub(1).and_then(|prev| kept.get(prev)).is_none_or(|&(end, _)| end < rj)
                     && kept_next_cannot_start(rj, room - used, page_height, obstructed);
-                if defer_kept {
+                let defer_merge = used > 0.0 && obstructed && used + merged_content_bottom(r, true) > room + 0.01;
+                if defer_kept || defer_merge {
                     return used;
                 }
                 used += r.height;

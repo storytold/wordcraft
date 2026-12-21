@@ -526,13 +526,26 @@ pub(super) fn drop_cap(s: &mut Session, v: &Value) -> CmdResult {
     // lines, distance and font unless given here.
     let keep = !none && v.get("keep").and_then(Value::as_bool) == Some(true);
     let (distance_given, font_given) = (p::f32(v, "distance").is_some(), v.get("font").is_some());
+    let styles = s.doc.styles.clone();
     crate::cmd::para::fmt(s, &|p| {
-        let own = keep && p.drop_cap.is_some();
-        p.drop_cap = (!none).then(|| if own && !lines_given { p.drop_cap.unwrap_or(lines) } else { lines });
-        p.drop_cap_margin = (!none && margin).then_some(true);
-        let d = if own && !distance_given { p.drop_cap_distance.unwrap_or(0.0) } else { distance };
-        p.drop_cap_distance = (!none && d > 0.0).then_some(d);
-        if !(own && !font_given) {
+        if keep {
+            let cap = styles.resolve_para(p);
+            let (inherited, _) = styles.para_style_props(p.style.as_deref().unwrap_or("Normal"));
+            let has_cap = cap.drop_cap > 0;
+            p.drop_cap = Some(if has_cap && !lines_given { cap.drop_cap } else { lines });
+            // Unset properties inherit. Set explicit defaults when choosing an option that
+            // must override the value supplied by the paragraph's style.
+            p.drop_cap_margin = (margin || inherited.drop_cap_margin == Some(true)).then_some(margin);
+            let d = if has_cap && !distance_given { cap.drop_cap_distance } else { distance };
+            p.drop_cap_distance = (d > 0.0 || inherited.drop_cap_distance.is_some_and(|d| d > 0.0)).then_some(d);
+            p.drop_cap_font = if has_cap && !font_given { cap.drop_cap_font } else { font.clone() };
+            if p.drop_cap_font.is_none() && inherited.drop_cap_font.is_some_and(|f| !f.trim().is_empty()) {
+                p.drop_cap_font = Some(String::new());
+            }
+        } else {
+            p.drop_cap = (!none).then_some(lines);
+            p.drop_cap_margin = (!none && margin).then_some(true);
+            p.drop_cap_distance = (!none && distance > 0.0).then_some(distance);
             p.drop_cap_font = font.clone().filter(|_| !none);
         }
     })

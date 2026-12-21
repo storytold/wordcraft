@@ -37,7 +37,7 @@ pub(crate) enum Command {
     Info(FileArgs),
     /// The plain text
     #[command(after_help = EXIT_STATUS)]
-    Text(FileArgs),
+    Text(TextArgs),
     /// The document structure (JSON)
     #[command(after_help = EXIT_STATUS)]
     Inspect(FileArgs),
@@ -107,6 +107,15 @@ pub(crate) struct FileArgs {
     pub(crate) open: Password,
 }
 
+#[derive(Args, Debug)]
+pub(crate) struct TextArgs {
+    #[command(flatten)]
+    pub(crate) input: FileArgs,
+    /// Include active headers and footers, their visible text boxes, and comments, with labels.
+    #[arg(long)]
+    pub(crate) include_stories: bool,
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub(crate) enum XmlFormat {
     /// A Word 2003 XML Document
@@ -139,6 +148,9 @@ pub(crate) struct ConvertArgs {
     /// For pdf or png output: write nothing and fail if a character can't be drawn or a picture is missing
     #[arg(long)]
     pub(crate) strict: bool,
+    /// Write locked radio labels in a Word copy when editable radio groups cannot be preserved.
+    #[arg(long)]
+    pub(crate) flatten_radio_controls: bool,
     /// The kind of .xml file to write
     #[arg(long, value_enum, value_name = "KIND")]
     pub(crate) format: Option<XmlFormat>,
@@ -173,13 +185,25 @@ pub(crate) struct Cmd {
 }
 
 fn cmd(text: &str) -> Result<Cmd, UsageError> {
-    match text.split_once('=') {
+    let (id, params) = match text.split_once('=') {
         Some((id, p)) => {
-            let params = serde_json::from_str(p).map_err(|e| UsageError::CmdJson { id: id.to_owned(), why: e.to_string() })?;
-            Ok(Cmd { id: id.to_owned(), params })
+            if id.is_empty() {
+                return Err(UsageError::CmdEmpty);
+            }
+            let params: Value = serde_json::from_str(p).map_err(|e| UsageError::CmdJson { id: id.to_owned(), why: e.to_string() })?;
+            if !params.is_object() {
+                return Err(UsageError::CmdNotObject { id: id.to_owned() });
+            }
+            (id, params)
         }
-        None => Ok(Cmd { id: text.to_owned(), params: json!({}) }),
-    }
+        None => {
+            if text.is_empty() {
+                return Err(UsageError::CmdEmpty);
+            }
+            (text, json!({}))
+        }
+    };
+    Ok(Cmd { id: id.to_owned(), params })
 }
 
 fn page(text: &str) -> Result<u64, UsageError> {
@@ -195,13 +219,19 @@ fn scale(text: &str) -> Result<f64, UsageError> {
     if n.is_finite() && n > 0.0 { Ok(n) } else { Err(UsageError::Scale(format!("invalid --scale `{text}`: scale must be a finite positive number"))) }
 }
 
+pub(crate) const TEMPLATES: &[&str] = &["blank", "sample", "letter", "resume", "report"];
+
+fn template(text: &str) -> Result<String, UsageError> {
+    if TEMPLATES.contains(&text) { Ok(text.to_owned()) } else { Err(UsageError::Template(text.to_owned())) }
+}
+
 #[derive(Args, Debug)]
 pub(crate) struct RunArgs {
     /// Open this document first
     #[arg(long, value_name = "F", conflicts_with = "template")]
     pub(crate) file: Option<PathBuf>,
-    /// Start from this template
-    #[arg(long, value_name = "T")]
+    /// Start from this template (blank, sample, letter, resume or report)
+    #[arg(long, value_name = "T", value_parser = template)]
     pub(crate) template: Option<String>,
     /// A script to run first (`-` is stdin)
     #[arg(long, value_name = "FILE")]
@@ -221,6 +251,9 @@ pub(crate) struct RunArgs {
     /// Print each command's result
     #[arg(long)]
     pub(crate) print: bool,
+    /// For a Word save (.docx, .docm, .dotx, .dotm): write locked radio labels instead of radio groups, which Word files cannot keep editable
+    #[arg(long = "flatten-radio-controls")]
+    pub(crate) flatten_radio_controls: bool,
     /// Who tracked changes and comments are by
     #[arg(long, value_name = "NAME")]
     pub(crate) author: Option<String>,
@@ -314,12 +347,18 @@ pub(crate) enum UsageError {
     Page(String),
     #[error("{0}")]
     Scale(String),
+    #[error("--cmd: empty command id")]
+    CmdEmpty,
     #[error("--cmd {id}: bad JSON params: {why}")]
     CmdJson { id: String, why: String },
+    #[error("--cmd {id}: params must be a JSON object")]
+    CmdNotObject { id: String },
     #[error("a folder is needed, not an empty name")]
     EmptyFolder,
     #[error("unknown Zotero command `{0}` (addEditCitation, addEditBibliography, addNote, refresh, removeCodes or setDocPrefs)")]
     Zotero(String),
+    #[error("unknown template `{0}` (blank, sample, letter, resume or report)")]
+    Template(String),
     #[error("mcp: --when-closed takes launch, headless or error")]
     WhenClosed,
 }
@@ -345,7 +384,8 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Cli, clap::Error> {
 fn password_precedence(command: &mut Command, sub: &ArgMatches) -> Result<(), clap::Error> {
     let open = match command {
         Command::Convert(a) => &mut a.open,
-        Command::Info(a) | Command::Text(a) | Command::Inspect(a) => &mut a.open,
+        Command::Info(a) | Command::Inspect(a) => &mut a.open,
+        Command::Text(a) => &mut a.input.open,
         Command::Render(a) => &mut a.open,
         Command::Run(a) => &mut a.open,
         _ => return Ok(()),
