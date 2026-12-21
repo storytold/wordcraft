@@ -1418,6 +1418,12 @@ fn handle(s: &mut Session, p: Pushed) -> bool {
             true
         }
         "collab/leave" => {
+            // A leave queued for an earlier membership must not close the room we joined since.
+            if let Some(room) = params.get("room").and_then(Json::as_str)
+                && s.collab.room.as_ref().is_some_and(|r| r.room != room)
+            {
+                return false;
+            }
             let why = params.get("reason").and_then(Json::as_str).unwrap_or("the transport closed the room").to_string();
             leave_room(s, Some(&why), false);
             true
