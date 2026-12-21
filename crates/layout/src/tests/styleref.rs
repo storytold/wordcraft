@@ -240,6 +240,21 @@ fn heading_level_matches_a_localized_style_id() {
     assert_eq!(h[3], ["Endings"]);
 }
 
+/// A field naming the built-in heading by its localized display name finds it: Spanish Word
+/// writes `STYLEREF "Título 1"` for the style it stores as `heading 1` with id `Ttulo1` (#7020).
+#[test]
+fn style_name_matches_a_localized_display_name() {
+    crate::test_fonts();
+    let paras: Vec<(&str, &str, bool)> = CHAPTERS.iter().map(|(s, t, b)| (if *s == "Heading1" { "Ttulo1" } else { *s }, *t, *b)).collect();
+    let mut d = doc(&paras, &[r#"STYLEREF "Título 1""#, r#"STYLEREF "Heading 1""#]);
+    let st = Arc::make_mut(&mut d.styles).styles.iter_mut().find(|s| s.id == "Heading1").unwrap();
+    st.id = "Ttulo1".into();
+    st.name = "heading 1".into();
+    let h = headers(&d);
+    assert_eq!(h[0], ["Beginnings", "Beginnings"]);
+    assert_eq!(h[3], ["Endings", "Endings"]);
+}
+
 /// Typing in body text that no STYLEREF shows keeps every header paragraph cached (#1286); an
 /// edited heading still updates the headers that show it.
 #[test]

@@ -172,10 +172,27 @@ pub struct Prefs {
     /// How far a touchpad swipe the system reports in points (Wayland, macOS) scrolls (#6146).
     #[serde(default, alias = "touchpadScrollSpeed")]
     pub touchpad_scroll_speed: ScrollSpeed,
-    /// File › Options › Agents: the port agents connect on, the folders they may open from and save
-    /// to, and what `wordcraft-cli mcp` does while the app is closed ([`crate::agents`]). Saved as
-    /// the `integrations` section, which `wordcraft-cli mcp` reads too. Agents can't change it.
-    pub integrations: craft::automation::agents::AgentSettings,
+    /// File › Options › Agents: whether agents may use the open window, the port they connect on,
+    /// the folders they may open from and save to, and what `wordcraft-cli mcp` does while the app
+    /// is closed ([`crate::agents`]). Saved as the `integrations` section, which `wordcraft-cli mcp`
+    /// reads too. Agents can't change it.
+    pub integrations: Integrations,
+}
+
+/// File › Options › Agents: the framework's agent settings, saved flat in the `integrations` section
+/// (`allowAgentControl`, `controlPort`, `readRoot`, `writeRoot`, `whenAppClosed`), and the person's
+/// own consent (`connectAgents`), as PhotoCraft saves them. `wordcraft-cli mcp` reads the same keys
+/// (`wordcraft_mcp::live`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Integrations {
+    #[serde(flatten)]
+    pub agents: craft::automation::agents::AgentSettings,
+    /// Without the suite's `AI-MCP` flag, agents may use the open window: the agent link serves on
+    /// loopback with a token and publishes where, so plain `wordcraft-cli mcp` finds it. Off by
+    /// default; File › Options › Agents turns it on. With the flag the ArtCraft Launcher's switch
+    /// decides instead.
+    pub connect_agents: bool,
 }
 
 impl Default for Prefs {
@@ -238,7 +255,7 @@ impl Default for Prefs {
             font_download_notice: true,
             scroll_speed: ScrollSpeed::default(),
             touchpad_scroll_speed: ScrollSpeed::default(),
-            integrations: craft::automation::agents::AgentSettings::default(),
+            integrations: Integrations::default(),
         }
     }
 }

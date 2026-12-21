@@ -190,9 +190,9 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
 /// Whether `family` names a monospace/coding font by whole word (including CamelCase boundaries
 /// such as `DejaVuSansMono`, `SourceCodePro`, and `SFMono-Regular`) or case-insensitive run suffix
 /// (`dejavusansmono`, `DEJAVUSANSMONO`, `sourcecodepro`), so `Unicode`, `Monotype`, and `Barcode`
-/// do not match `code` or `mono` (#9542, #9694, #9740).
+/// do not match `code` or `mono` (#9542, #9694, #9740, #9843).
 fn is_mono_name(family: &str) -> bool {
-    const STYLE_SUFFIXES: [&str; 15] = [
+    const STYLE_SUFFIXES: [&str; 22] = [
         "pro",
         "regular",
         "bold",
@@ -208,6 +208,13 @@ fn is_mono_name(family: &str) -> bool {
         "extrabold",
         "black",
         "thin",
+        "heavy",
+        "condensed",
+        "semicondensed",
+        "extracondensed",
+        "ultracondensed",
+        "pl",
+        "nl",
     ];
     const CODE_PREFIXES: [&str; 7] = ["fira", "source", "cascadia", "jetbrains", "maple", "lilex", "intelone"];
 
@@ -313,15 +320,21 @@ pub fn has_own_substitutes(family: &str) -> bool {
 /// Whether `family` has substitutes of its own ([`has_own_substitutes`]) and one of them is
 /// installed, so [`resolve`] draws it in a face chosen for it rather than the generic fallback.
 pub fn has_installed_substitute(family: &str) -> bool {
+    has_installed_substitute_in(FontDb::global(), family)
+}
+
+/// [`has_installed_substitute`] against `db`.
+pub fn has_installed_substitute_in(db: &FontDb, family: &str) -> bool {
     let base = charset_base_family(family);
-    has_own_substitutes(base) && substitute(FontDb::global(), base).is_some()
+    has_own_substitutes(base) && substitute(db, base).is_some()
 }
 
 /// Fonts made to measure alike (the same advance widths and line height), so text drawn in one
 /// wraps and paginates as in the others: Carlito for Calibri, Caladea for Cambria, Liberation and
 /// Croscore fonts for Arial, Times New Roman and Courier New, the Palatino look-alikes for Palatino
-/// Linotype and Book Antiqua, and Arial and Helvetica (drawn to Helvetica's widths) for one
-/// another. The one list of them: a missing font is drawn in its first installed twin
+/// Linotype and Book Antiqua, Arial and Helvetica (drawn to Helvetica's widths) for one
+/// another, and TH Sarabun New and TH SarabunPSK (New is PSK revised, keeping its advance
+/// widths). The one list of them: a missing font is drawn in its first installed twin
 /// ([`substitute`]), and text drawn in a twin doesn't change the layout ([`metric_compatible`]).
 /// Not macOS Times or Courier: their advance widths differ from Times New Roman's and Courier
 /// New's.
@@ -332,6 +345,7 @@ const METRIC_TWINS: &[&[&str]] = &[
     &["Calibri", "Carlito"],
     &["Cambria", "Caladea"],
     &["Palatino Linotype", "Palatino", "Book Antiqua", "TeX Gyre Pagella", "P052", "URW Palladio L", "Palladio"],
+    &["TH Sarabun New", "TH SarabunPSK"],
 ];
 
 /// The fonts that measure like `family` ([`METRIC_TWINS`]), in the order they are tried, without
@@ -502,28 +516,29 @@ struct ListClass {
     named: bool,
 }
 
+/// Shared cache for pure string-based fallback-list classifications.
+fn list_class_cache() -> &'static Mutex<HashMap<(u64, usize), (String, ListClass)>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u64, usize), (String, ListClass)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// [`ListClass`] of the semicolon-separated `family`, memoised by its text.
 fn list_class(family: &str) -> ListClass {
     let key = family_list_key(family);
-    let generation = FontDb::global().generation();
     {
-        let mut c = fallback_list_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if c.generation != generation {
-            *c = FallbackListMemo { generation, ..Default::default() };
-        } else if let Some((cached, class)) = c.classes.get(&key)
+        let c = list_class_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached, class)) = c.get(&key)
             && cached == family
         {
             return *class;
         }
     }
     let class = ListClass { thai: classify_thai(family), named: classify_named(family) };
-    let mut c = fallback_list_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if c.generation == generation {
-        if c.classes.len() >= FAMILY_CACHE_MAX {
-            c.classes.clear();
-        }
-        c.classes.insert(key, (family.to_string(), class));
+    let mut c = list_class_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if c.len() >= FAMILY_CACHE_MAX {
+        c.clear();
     }
+    c.insert(key, (family.to_string(), class));
     class
 }
 
@@ -609,7 +624,7 @@ const FAMILY_CACHE_MAX: usize = 4096;
 /// Family names longer than this (bytes) are resolved but never remembered as string keys.
 const FAMILY_KEY_MAX: usize = 256;
 /// Maximum number of direct `FontDb::has_family` catalog scans per uncached fallback list
-/// for candidate names not present in [`FontDb::families`].
+/// for candidate names not present in [`FontDb::family_set`].
 const MAX_DIRECT_CANDIDATE_PROBES: usize = 32;
 
 /// Memoised fallback-list resolutions and installed-family lookups for the current [`FontDb::generation`].
@@ -620,7 +635,6 @@ struct FallbackListMemo {
     probed: HashMap<String, bool>,
     lists: HashMap<(u64, usize), (String, FamilyResolution)>,
     long_resolved: HashMap<(u64, usize, bool, bool), (String, Resolved)>,
-    classes: HashMap<(u64, usize), (String, ListClass)>,
 }
 
 /// Shared cache for fallback-list resolutions and candidate availability checks.
@@ -637,12 +651,26 @@ fn family_list_key(family: &str) -> (u64, usize) {
     (h.finish(), family.len())
 }
 
-/// Whether `cand` is an installed family in `db`, using the memoised family set and bounded
-/// direct catalog probes so long fallback lists do not rescan the font catalog for every candidate.
-fn candidate_has_family(db: &FontDb, cand: &str, direct_probes: &mut usize) -> bool {
+/// Whether `cand` is an installed family in `db`. For the global database (`local_families` is
+/// `None`) it uses the shared memoised family set and memoised, bounded direct catalog probes, so
+/// long fallback lists do not rescan the font catalog for every candidate. For a private database
+/// it checks `local_families`, `db`'s own cached family set, and loaded faces, then makes bounded
+/// direct probes that it does not memoise, and never touches the shared cache.
+fn candidate_has_family(db: &FontDb, local_families: Option<&std::collections::HashSet<String>>, cand: &str, direct_probes: &mut usize) -> bool {
     let cand = cand.trim();
     if cand.is_empty() || cand.len() > FAMILY_KEY_MAX {
         return false;
+    }
+    if let Some(local) = local_families {
+        let lower = cand.to_ascii_lowercase();
+        if local.contains(&lower) || db.is_loaded(cand) {
+            return true;
+        }
+        if *direct_probes == 0 {
+            return false;
+        }
+        *direct_probes -= 1;
+        return db.has_family(cand);
     }
     let generation = db.generation();
     let lower = cand.to_ascii_lowercase();
@@ -652,7 +680,7 @@ fn candidate_has_family(db: &FontDb, cand: &str, direct_probes: &mut usize) -> b
             *c = FallbackListMemo { generation, ..Default::default() };
         }
         if c.families.is_empty() {
-            c.families = db.families().into_iter().map(|f| f.to_ascii_lowercase()).collect();
+            c.families = db.family_set().as_ref().clone();
         }
         if c.families.contains(&lower) {
             return true;
@@ -679,7 +707,10 @@ fn candidate_has_family(db: &FontDb, cand: &str, direct_probes: &mut usize) -> b
 type FamilyResolution = (String, bool, Option<&'static str>);
 
 /// Memoize the chosen family with the core candidate responsible for any substitution.
-fn remember_list_resolution(generation: u64, key: (u64, usize), family: &str, result: FamilyResolution) -> FamilyResolution {
+fn remember_list_resolution(db: &FontDb, generation: u64, key: (u64, usize), family: &str, result: FamilyResolution) -> FamilyResolution {
+    if !db.is_global() {
+        return result;
+    }
     let mut c = fallback_list_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if c.generation == generation {
         if c.lists.len() >= FAMILY_CACHE_MAX {
@@ -703,9 +734,10 @@ fn resolve_family(db: &FontDb, family: &str) -> FamilyResolution {
         };
     }
 
+    let use_cache = db.is_global();
     let generation = db.generation();
     let list_key = family_list_key(family);
-    {
+    if use_cache {
         let mut c = fallback_list_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if c.generation != generation {
             *c = FallbackListMemo { generation, ..Default::default() };
@@ -716,8 +748,9 @@ fn resolve_family(db: &FontDb, family: &str) -> FamilyResolution {
         }
     }
 
-    let result = resolve_fallback_list(db, family, |candidate, probes| candidate_has_family(db, candidate, probes));
-    remember_list_resolution(generation, list_key, family, result)
+    let local_families = (!use_cache).then(|| db.family_set());
+    let result = resolve_fallback_list(db, family, |candidate, probes| candidate_has_family(db, local_families.as_deref(), candidate, probes));
+    remember_list_resolution(db, generation, list_key, family, result)
 }
 
 fn resolve_fallback_list(db: &FontDb, family: &str, has_family: impl Fn(&str, &mut usize) -> bool) -> FamilyResolution {
@@ -775,6 +808,15 @@ fn resolve_fallback_list(db: &FontDb, family: &str, has_family: impl Fn(&str, &m
 
     let core = candidates.first().and_then(|candidate| core_metric_font(candidate));
     (crate::FALLBACK_FAMILY.to_string(), true, core)
+}
+
+/// Resolve `family` with bold/italic against `db`. Uses the global memoisation cache when
+/// `db` is [`FontDb::global`].
+pub fn resolve_in(db: &FontDb, family: &str, bold: bool, italic: bool) -> Resolved {
+    if db.is_global() {
+        return resolve(family, bold, italic);
+    }
+    resolve_with_db(db, family, bold, italic)
 }
 
 /// Resolve `family` with bold/italic to a face (memoised until user fonts are added or removed,
@@ -935,6 +977,8 @@ mod tests {
         assert!(metric_compatible(" arial ", "Liberation Sans"));
         assert!(metric_compatible("Arial CE", "Helvetica"));
         assert!(metric_compatible("Book Antiqua", "TeX Gyre Pagella"));
+        assert!(metric_compatible("TH SarabunPSK", "TH Sarabun New") && metric_compatible("TH Sarabun New", "TH SarabunPSK"));
+        assert!(!metric_compatible("TH SarabunPSK", "Noto Sans Thai"));
         assert!(!metric_compatible("Calibri", "Helvetica Neue"));
         assert!(!metric_compatible("Open Sans", "Carlito"));
         assert!(!metric_compatible("Times New Roman", "Times"));
@@ -1375,7 +1419,7 @@ mod tests {
         // Both are memoised by list text: a second ask answers without rescanning, and a list
         // whose text differs only after the key's hash is not mistaken for the cached one.
         assert!(is_thai_family(&thai_list) && !is_thai_family(&named_list));
-        let cached = fallback_list_cache().lock().unwrap_or_else(|e| e.into_inner()).classes.len();
+        let cached = list_class_cache().lock().unwrap_or_else(|e| e.into_inner()).len();
         assert!(cached >= 2, "{cached} lists classified");
     }
 
@@ -1440,6 +1484,89 @@ mod tests {
         for sans in
             ["lucidasansunicodeextralight", "monotypecorsivaultralight", "free3of9barcodesemilight", "kimonosemilight", "paperclipcodeultralight"]
         {
+            assert_eq!(substitutes(charset_base_family(sans)), SANS, "{sans} should keep SANS");
+        }
+    }
+
+    /// A private `FontDb` still resolves an installed family after more than
+    /// `MAX_DIRECT_CANDIDATE_PROBES` absent candidates in a fallback list.
+    #[test]
+    fn private_db_resolves_installed_family_past_probe_budget() {
+        let db = FontDb::test_fonts();
+        let mut candidates: Vec<String> = (0..MAX_DIRECT_CANDIDATE_PROBES + 8).map(|i| format!("MissingPrivateCandidate{i}")).collect();
+        candidates.push("Source Serif 4".to_string());
+        let list = candidates.join(";");
+
+        let r = resolve_in(&db, &list, false, false);
+        assert!(!r.substituted);
+        assert_eq!(r.face.family, "Source Serif 4");
+    }
+
+    /// #11435: a cataloged (not loaded) font named in a fallback list by a name `has_family`
+    /// accepts but [`FontDb::families`] leaves out (its PostScript name) still resolves after more
+    /// than `MAX_DIRECT_CANDIDATE_PROBES` absent candidates.
+    #[test]
+    fn private_db_resolves_installed_alias_past_probe_budget() {
+        let dir = std::env::temp_dir().join(format!("dc-word-alias-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let family = "Sysfont Alias";
+        // The PostScript name, renamed too (same length) so it doesn't name the bundled Source Sans 3.
+        let alias = "SysfontAliasRegular";
+        let mut data = crate::fontdb::tests::sysfonts::renamed_to("SourceSans3-Regular.ttf", family);
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+        for (from, to) in [(b"SourceSans3-Regular".to_vec(), alias.as_bytes().to_vec()), (utf16("SourceSans3-Regular"), utf16(alias))] {
+            while let Some(at) = data.windows(from.len()).position(|w| w == from) {
+                data[at..at + to.len()].copy_from_slice(&to);
+            }
+        }
+        std::fs::write(dir.join("Alias-Regular.ttf"), data).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir]);
+        let alias = alias.to_string();
+        assert!(db.has_family(&alias) && !db.is_loaded(&alias), "the full name is installed, not loaded");
+        assert!(!db.families().iter().any(|f| f.eq_ignore_ascii_case(&alias)), "the full name is not a family name");
+
+        let mut candidates: Vec<String> = (0..MAX_DIRECT_CANDIDATE_PROBES + 8).map(|i| format!("MissingAliasCandidate{i}")).collect();
+        candidates.push(alias);
+        let r = resolve_in(&db, &candidates.join(";"), false, false);
+        assert!(!r.substituted);
+        assert_eq!(r.face.family, family);
+    }
+
+    /// #9843: `heavy`, the condensed widths and the Powerline/no-ligature `pl`/`nl` variants leave the
+    /// same monospace stem; names that merely end in such a suffix stay sans.
+    #[test]
+    fn joined_mono_names_with_heavy_condensed_and_pl_nl_suffixes_use_mono() {
+        for mono in [
+            "ubuntumonoheavy",
+            "jetbrainsmonoheavyitalic",
+            "robotomonocondensed",
+            "robotomonosemicondensed",
+            "robotomonoextracondensed",
+            "robotomonoultracondensed",
+            "cascadiacodepl",
+            "cascadiamonopl",
+            "CASCADIACODEPL",
+            "jetbrainsmononl",
+            "jetbrainsmononlbold",
+            "JetBrainsMonoNL",
+            "JetBrainsMonoNLBold",
+        ] {
+            assert_eq!(substitutes(charset_base_family(mono)), MONO, "{mono} should use MONO");
+        }
+        for sans in [
+            "Kimono",
+            "kimonoheavy",
+            "Unicode",
+            "Monotype",
+            "monotypecondensed",
+            "Barcode",
+            "barcodepl",
+            "Arial Condensed",
+            "Gill Sans Heavy",
+            "helveticaneuecondensed",
+            "paperclipcodenl",
+        ] {
             assert_eq!(substitutes(charset_base_family(sans)), SANS, "{sans} should keep SANS");
         }
     }
