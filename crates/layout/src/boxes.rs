@@ -209,7 +209,8 @@ fn is_legacy_footer(ctx: &Ctx, story: StoryRef) -> bool {
 /// above the footer's text (whose top is 0); zero for one starting lower, which takes no room.
 fn legacy_footer_reach_of(float: &wordcraft_doc::para::Float, r: Rect) -> f32 {
     let above = if float.dist_top.is_finite() { float.dist_top.clamp(0.0, 1584.0) } else { 0.0 };
-    if float.wrap == Wrap::TopAndBottom { (above - float.spin().bounds(r).y).max(0.0) } else { 0.0 }
+    let top = float.spin().bounds(r).y;
+    if float.wrap == Wrap::TopAndBottom && top < 0.0 { (above - top).max(0.0) } else { 0.0 }
 }
 
 /// Whether an object wrapped `wrap` leaves a legacy header's or footer's own text in place:
