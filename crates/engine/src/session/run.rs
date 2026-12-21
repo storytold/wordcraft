@@ -114,7 +114,10 @@ impl Session {
         let waiting_before = (self.pending.clone(), self.pending_at.clone());
         let sel_before = self.sel.clone();
         // Typing that goes on (and the later frames of a drag) is one undo step, in a room too.
-        let joins = self.join_next || (self.typing_open && matches!(id, "text.insert" | "equation.type"));
+        let joins = self.join_next
+            || (self.typing_open && matches!(id, "text.insert" | "equation.type"))
+            || (self.equation_join_next && matches!(id, "equation.type" | "equation.backspace"))
+            || (id == "text.insert" && self.ime_text_join.as_ref().is_some_and(|sel| sel == &self.sel));
         self.depth = self.depth.saturating_add(1);
         let result = self.run_command(id, params);
         self.depth = self.depth.saturating_sub(1);
