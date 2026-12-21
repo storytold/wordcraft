@@ -69,8 +69,16 @@ fn with_lock<T>(dir: &Path, name: &str, f: impl FnOnce() -> T) -> Result<T, Stri
 /// Writes `body` as `name` in `dir`, making the folder when needed. The previous good copy is
 /// replaced only once the new one is complete (a crash mid-write leaves it intact).
 pub fn write(dir: &Path, name: &str, body: &str) -> Result<(), String> {
+    update(dir, name, |_| Ok(body.to_string()))
+}
+
+/// Reads the previous text under the same lock, builds the replacement with `f`, and writes it.
+/// A failed build leaves the previous checkpoint untouched.
+pub fn update(dir: &Path, name: &str, f: impl FnOnce(Option<String>) -> Result<String, String>) -> Result<(), String> {
     with_lock(dir, name, || {
         let path = dir.join(name);
+        let old = read(dir, name);
+        let body = f(old)?;
         super::safe_save::write(&path, body.as_bytes()).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {

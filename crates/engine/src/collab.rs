@@ -1114,28 +1114,38 @@ impl Session {
             return;
         }
         let Some((room, plugin, mut state)) = self.collab_recovery() else { return };
-        // Merge a checkpoint another disconnected session wrote for the same room, so its
-        // offline edits are not displaced by this session's full state.
-        if let Some((old, _)) = read_recovery(self, &plugin, &room)
-            && let Some(r) = self.collab.room.as_mut()
-            && r.replica.apply_update(&old).is_ok()
-        {
-            state = r.replica.full_state();
-        }
-        // A fresh generation per write: a restored checkpoint's generation is retained on
-        // restoration, so an older session cannot delete a newer checkpoint (#8297).
+        let mut merged = false;
+        // Merge another disconnected session's checkpoint under the same lock as the write, so
+        // its offline edits are neither displaced nor torn.
         let mut bytes = [0u8; 8];
         let owner = if wordcraft_collab::random_bytes(&mut bytes).is_ok() {
             u64::from_le_bytes(bytes)
         } else {
             self.collab.room.as_ref().map(Room::client_id).unwrap_or(0)
         };
-        let body = json!({"room": room, "plugin": plugin, "owner": owner, "update": wordcraft_collab::b64_encode(&state)});
-        if let Err(e) = room_file::write(&dir, &recovery_name(&plugin, &room), &body.to_string()) {
+        let result = room_file::update(&dir, &recovery_name(&plugin, &room), |old| {
+            if let Some(text) = old
+                && let Ok(v) = serde_json::from_str::<Json>(&text)
+                && let Some(update) = v.get("update").and_then(Json::as_str).and_then(|u| wordcraft_collab::b64_decode(u).ok())
+            {
+                let Some(r) = self.collab.room.as_mut() else { return Err("the room is gone".into()) };
+                if r.replica.apply_update(&update).is_err() {
+                    return Err("can't merge the stored checkpoint".into());
+                }
+                state = r.replica.full_state();
+                merged = true;
+            }
+            let body = json!({"room": room, "plugin": plugin, "owner": owner, "update": wordcraft_collab::b64_encode(&state)});
+            Ok(body.to_string())
+        });
+        if let Err(e) = result {
             log::warn!("collab: can't keep the room's state for recovery: {e}");
         } else if let Some(r) = self.collab.room.as_mut().filter(|r| r.room == room) {
             r.recovery_owned = true;
             r.recovery_owner = owner;
+            if merged {
+                sync1(r);
+            }
         }
     }
 
