@@ -17915,6 +17915,67 @@ fn paste_reports_or_falls_back_when_html_import_fails() {
     assert!(none.is_none());
 }
 
+struct CaptureLog;
+thread_local! {
+    /// Records logged on this thread while a capture is active (`None` = not capturing).
+    static CAPTURED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl log::Log for CaptureLog {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+    fn log(&self, r: &log::Record) {
+        CAPTURED.with(|c| {
+            if let Some(v) = c.borrow_mut().as_mut() {
+                v.push(format!("{}: {}", r.level(), r.args()));
+            }
+        });
+    }
+    fn flush(&self) {}
+}
+
+/// The warnings `f` logs that start with `"{LEVEL}: {prefix}"`, captured per thread so parallel tests don't mix their records.
+fn captured_warnings<R>(prefix: &str, f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = log::set_logger(&CaptureLog);
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+    CAPTURED.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    let r = f();
+    let warnings = CAPTURED.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    let ours = format!("WARN: {prefix}");
+    (r, warnings.into_iter().filter(|w| w.starts_with(&ours)).collect())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn markdown_head_read_failure_logs_no_path_and_falls_back() {
+    let path = std::env::temp_dir().join("wordcraft-secret-client-name/missing.md").to_string_lossy().into_owned();
+    let (text, logs) = captured_warnings("file.open:", || cmd::file::markdown_file_text(&path, &json!({})));
+    assert!(text.is_empty(), "falls back to no kept text");
+    assert_eq!(logs, ["WARN: file.open: cannot read the head of the Markdown file"]);
+    for l in &logs {
+        assert!(!l.contains("secret-client-name") && !l.contains("missing.md"), "{l}");
+    }
+}
+
+#[test]
+fn html_import_failure_logs_no_content_and_falls_back() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("kept"));
+    let (fragment, logs) = captured_warnings("paste:", || {
+        wordcraft_formats::with_shared_conversion_error_after(0, "html import failed for secret-clipboard-text", || {
+            cmd::paste::rich_fragment(&mut s, &json!({"html": "<p>secret-clipboard-text</p>", "rtf": "{\\rtf1 from rtf}"}))
+        })
+    });
+    assert_eq!(fragment.map(|f| f.plain_text()), Some("from rtf".to_string()));
+    assert_eq!(logs, ["WARN: paste: html import failed"]);
+    for l in &logs {
+        assert!(!l.contains("secret-clipboard-text"), "{l}");
+    }
+}
+
 #[test]
 fn open_and_save_report_format_conversion_errors() {
     let doc = wordcraft_doc::Document::from_text("hello");

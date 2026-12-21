@@ -312,8 +312,9 @@ fn rich_document(v: &Value) -> Option<Document> {
     let text = p::str(v, "text").filter(|t| t.len() <= MAX_PASTE_BYTES);
     let doc = fits("html").and_then(|html| match import_html(html, text) {
         Ok(d) => Some(d),
-        Err(e) => {
-            log::warn!("paste: html import failed: {e}");
+        Err(_) => {
+            // The error can quote the clipboard's content, so it is not logged.
+            log::warn!("paste: html import failed");
             None
         }
     });
