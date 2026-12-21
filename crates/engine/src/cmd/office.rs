@@ -618,7 +618,7 @@ fn step_name(step: &Step) -> String {
 // ---------------------------------------------------------------- reading
 
 /// The value every character of a range has for one property, or null when they differ.
-fn font_props(s: &Session, a: &Pos, b: &Pos) -> Vec<wordcraft_doc::resolve::ResolvedChar> {
+fn font_props(s: &Session, a: &Pos, b: &Pos) -> R<Vec<wordcraft_doc::resolve::ResolvedChar>> {
     let mut out = Vec::new();
     for path in paths_in(s, a, b) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
@@ -636,10 +636,10 @@ fn font_props(s: &Session, a: &Pos, b: &Pos) -> Vec<wordcraft_doc::resolve::Reso
             out.push(s.doc.styles.resolve_char(style, &p.mark));
         }
         if out.len() > MAX_ITEMS {
-            break;
+            return Err(invalid(format!("the range has more than {MAX_ITEMS} runs")));
         }
     }
-    out
+    Ok(out)
 }
 
 fn common(values: Vec<Value>) -> Value {
@@ -794,7 +794,7 @@ fn load(s: &mut Session, addin: &str, obj: &Obj, props: &[String]) -> R<Value> {
                 _ => return Err(invalid(format!("Range has no property `{p}`"))),
             },
             (Obj::Font(a, b), p) => {
-                let chars = font_props(s, a, b);
+                let chars = font_props(s, a, b)?;
                 let vals: Vec<Value> = chars
                     .iter()
                     .map(|c| match p {
