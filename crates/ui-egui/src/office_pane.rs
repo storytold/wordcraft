@@ -35,6 +35,8 @@ pub trait OfficeHost {
     fn load_hidden(&mut self, key: &str, url: &str, allowed: &[String]);
     /// The messages pages sent since the last call: (key, JSON).
     fn take_messages(&mut self) -> Vec<(String, String)>;
+    /// Puts messages for another document back for that document's next pump.
+    fn requeue(&mut self, _messages: Vec<(String, String)>) {}
     /// Answers the page for `key` (`__craftOfficeReply(json)`).
     fn reply(&mut self, key: &str, json: &str);
     /// Calls the library's `globalThis.<entry>(json)` in the page for `key`
@@ -272,12 +274,13 @@ fn close(app: &mut WordApp, i: usize) {
 pub fn pump(app: &mut WordApp, now: f64) {
     let Some(host) = app.services.office.as_mut() else { return };
     let messages = host.take_messages();
+    let mut deferred = Vec::new();
     for (k, text) in messages {
         // The page is one document's: after a window switch its messages must not run against
         // whichever document is active now (#8297).
         let active = app.session.document_id();
         if app.office.open.iter().any(|p| p.key == k && p.document != active) || app.office.function_documents.get(&k).is_some_and(|d| *d != active) {
-            log::warn!("office pane {k}: a message for another document is dropped");
+            deferred.push((k, text));
             continue;
         }
         let msg: Json = serde_json::from_str(&text).unwrap_or(Json::Null);
@@ -295,6 +298,9 @@ pub fn pump(app: &mut WordApp, now: f64) {
         if let Some(host) = app.services.office.as_mut() {
             host.reply(&k, &answer.to_string());
         }
+    }
+    if let Some(host) = app.services.office.as_mut() {
+        host.requeue(deferred);
     }
     expire_calls(app, now);
     selection_events(app);

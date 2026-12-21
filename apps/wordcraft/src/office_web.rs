@@ -305,6 +305,19 @@ impl OfficeHost for Host {
         };
         std::mem::take(&mut *q)
     }
+    fn requeue(&mut self, messages: Vec<(String, String)>) {
+        if messages.is_empty() {
+            return;
+        }
+        let inbox = self.0.borrow().inbox.clone();
+        let mut q = match inbox.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut rest = std::mem::take(&mut *q);
+        q.extend(messages);
+        q.append(&mut rest);
+    }
     fn reply(&mut self, key: &str, json: &str) {
         if let Some(v) = self.0.borrow_mut().views.get_mut(key) {
             v.scripts.push(call("__craftOfficeReply", json));
