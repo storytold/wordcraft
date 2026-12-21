@@ -300,6 +300,8 @@ impl Session {
             // Keyed by document id and revision, so one cache serves every document.
             protect_facts: _,
             format_state: _,
+            text_box_anchor_reads: _,
+            text_box_anchor_epoch: _,
             // The input method talks to the window, whichever document it shows; the IME
             // context is keyed by `document_id`.
             ime_state_revision: _,
@@ -683,6 +685,12 @@ impl Session {
                 self.others.iter().find(|d| d.document_id == id).and_then(|d| d.path.as_deref()).is_some_and(same)
             }
         })
+    }
+
+    /// The files of all open documents, the active one included, for a write that must not
+    /// replace any of them ([`crate::io::write_file_beside_open`]).
+    pub fn open_paths(&self) -> Vec<std::path::PathBuf> {
+        self.path.iter().cloned().chain(self.others.iter().filter_map(|d| d.path.clone())).collect()
     }
 
     /// Stop a Read Aloud reading of a document that isn't the active one (it highlights its

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use craft::ui::primitives::TextureCache;
 use wordcraft_doc::para::{InlineObject, ShapeKind};
 use wordcraft_doc::{Document, Pos};
 
@@ -1013,6 +1014,113 @@ fn drag_preview_uses_the_replacement_objects_pixels_at_the_same_anchor() {
     assert!(fresh[0].saturating_sub(fresh[2]) > 40, "the fresh preview paints the red text box: {fresh:?}");
     assert!(warm[0].saturating_sub(warm[2]) > 40, "the cached picture must not appear in the red box preview: {warm:?}");
     cancel_drag(&mut h, red_end);
+}
+
+/// #11064: turning a replacement object at the same anchor and zoom must not reuse the earlier object's turn texture.
+#[test]
+fn turn_preview_uses_the_replacement_objects_pixels_at_the_same_anchor() {
+    use crate::table_resize::tests::{H, button, gpu_turn, steps};
+    use wordcraft_doc::para::{Anchor, Float};
+
+    let _gpu = gpu_turn();
+    let at = Pos::body(0, 0);
+    let shape_at = Pos::body(6, 0);
+    let mut doc = Document::from_text("One\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight");
+    let on_page = |x, y| Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x, y, ..Default::default() };
+    let blue = image::RgbaImage::from_pixel(8, 8, image::Rgba([32, 93, 197, 255]));
+    let bytes = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(blue), image::ImageFormat::Png).unwrap();
+    doc.media.insert("turn-picture".into(), Arc::new(bytes));
+    let picture = InlineObject::Image {
+        media: "turn-picture".into(),
+        w: 190.0,
+        h: 190.0,
+        alt: "Blue picture".into(),
+        float: on_page(125.0, 75.0),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    let red_rect = InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w: 190.0,
+        h: 190.0,
+        fill: Some(wordcraft_doc::fill::Fill::solid(wordcraft_doc::Rgb(216, 69, 53))),
+        stroke: None,
+        stroke_width: 0.0,
+        float: on_page(125.0, 75.0),
+        story: None,
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    doc.insert_object(&at, picture, &Default::default()).unwrap();
+    doc.insert_object(&shape_at, red_rect, &Default::default()).unwrap();
+    let app = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+    let mut h = rotation_window(app);
+
+    let start_turn = |h: &mut H| {
+        let end = Pos { off: at.off + OBJ.len_utf8(), ..at.clone() };
+        h.state_mut().run_keep_view("select.range", json!({"anchor": at, "focus": end})).unwrap();
+        steps(h, 2);
+        let o = h.state_mut().session.layout().object(&at, 0).unwrap();
+        let (cx, cy) = (o.rect.x + o.rect.w / 2.0, o.rect.y + o.rect.h / 2.0);
+        let center = crate::canvas::page_to_screen(h.state_mut(), 0, cx, cy).unwrap();
+        let top = crate::canvas::page_to_screen(h.state_mut(), 0, cx, o.rect.y).unwrap();
+        let radius = center.distance(top) + 22.0;
+        let start = center - egui::vec2(0.0, radius);
+        let drag_to = center + egui::vec2(20.0, -radius);
+        h.event(egui::Event::PointerMoved(start));
+        h.step();
+        button(h, start, true);
+        h.step();
+        h.event(egui::Event::PointerMoved(drag_to));
+        steps(h, 3);
+        (center, drag_to)
+    };
+    let sample_center = |h: &mut H, center: egui::Pos2| {
+        assert!(h.state().canvas.turning.is_some(), "turning preview should be active");
+        let ppp = h.ctx.pixels_per_point();
+        h.render().unwrap().get_pixel((center.x * ppp).round() as u32, (center.y * ppp).round() as u32).0
+    };
+    let cancel_turn = |h: &mut H, drag_to| {
+        h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+        h.step();
+        button(h, drag_to, false);
+        steps(h, 2);
+        assert!(h.state().canvas.turning.is_none());
+    };
+
+    let before = h.state().session.doc.clone();
+    let undo = h.state().session.undo_depth();
+    let (center, blue_end) = start_turn(&mut h);
+    let blue_px = sample_center(&mut h, center);
+    assert!(blue_px[2].saturating_sub(blue_px[0]) > 40, "initial turn paints the blue picture: {blue_px:?}");
+    cancel_turn(&mut h, blue_end);
+    assert_eq!(h.state().session.doc, before);
+    assert_eq!(h.state().session.undo_depth(), undo);
+
+    let object_end = |pos: &Pos| Pos { off: pos.off + OBJ.len_utf8(), ..pos.clone() };
+    let shape_end = object_end(&shape_at);
+    let fragment = h.state().session.doc.copy_range(&shape_at, &shape_end);
+    h.state_mut().run_keep_view("select.range", json!({"anchor": shape_at, "focus": shape_end})).unwrap();
+    h.state_mut().run_keep_view("arrange.bounds", json!({"page": 0, "x": 420, "y": 480})).unwrap();
+    let session = &mut h.state_mut().session;
+    let insert_at = session.doc.delete_range(&at, &object_end(&at)).unwrap();
+    assert_eq!(insert_at, at);
+    let end = session.doc.insert_fragment(&insert_at, &fragment).unwrap();
+    session.sel = wordcraft_engine::Selection::caret(end);
+    session.touch();
+    steps(&mut h, 3);
+
+    let (red_center, red_end) = start_turn(&mut h);
+    let warm = sample_center(&mut h, red_center);
+    TextureCache::clear(&h.ctx);
+    assert!(TextureCache::is_empty(&h.ctx));
+    h.step();
+    let fresh = sample_center(&mut h, red_center);
+    assert!(fresh[0].saturating_sub(fresh[2]) > 40, "the fresh turn preview paints the red shape: {fresh:?}");
+    assert!(warm[0].saturating_sub(warm[2]) > 40, "the cached picture must not appear in the red shape turn preview: {warm:?}");
+    cancel_turn(&mut h, red_end);
 }
 
 /// A 100×60 pt rectangle filled E2EFDA: [`fill_pixels`] counts the page's pixels of that colour.

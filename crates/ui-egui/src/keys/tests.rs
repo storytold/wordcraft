@@ -1673,6 +1673,21 @@ fn ctrl_v_with_text_beside_an_image_pastes_the_picture() {
     assert!(!body(h.state()).contains(url), "the URL is not inserted as text");
 }
 
+/// #10977: `craft`'s input filter caps `Event::Paste` at `INPUT_TEXT_LIMIT` characters, while the
+/// live clipboard holds the full text and markup; Ctrl+V still pastes the full text and formatting.
+#[test]
+fn ctrl_v_above_input_text_limit_pastes_full_text_and_formatting() {
+    let len = craft::ui::runtime::egui::input::INPUT_TEXT_LIMIT + 10;
+    let full = "a".repeat(len);
+    let mut h = alt_frame_app();
+    offer(&h, vec![ClipItem::Html(format!("<p><b>{full}</b></p>").into()), ClipItem::Text(full.clone().into())]);
+    batch_frame(&mut h, vec![egui::Event::Paste(full.clone())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()).chars().count(), len);
+    let state = run(&mut h, "format.state", json!({}));
+    assert_eq!(state.get("bold").and_then(serde_json::Value::as_bool), Some(true), "{state}");
+}
+
 /// #10991: pasting inside an equation uses the paste event's text when present, ignoring a stale
 /// live clipboard (e.g., after an external tool restores the clipboard).
 #[test]
@@ -1683,4 +1698,30 @@ fn equation_paste_uses_event_text_over_stale_clipboard() {
     batch_frame(&mut h, vec![egui::Event::Paste("x".into())]);
     crate::test_harness::frame(&mut h);
     assert_eq!(linear(&mut h), "a+x");
+}
+
+/// #11180: right after Ctrl+Enter the caret is at the start of the new page, so the first
+/// typed text goes there with no extra Enter. In the middle of a paragraph the text after the
+/// break stays after what is typed, not overwritten.
+#[test]
+fn typing_right_after_ctrl_enter_goes_on_the_new_page() {
+    let brk = wordcraft_doc::para::PAGE_BREAK;
+    for (at, expect) in [(None, format!("Short paragraph.\n{brk}\nPage two")), (Some(5), format!("Short\n{brk}\nPage two paragraph."))] {
+        let mut h = alt_frame_app();
+        run(&mut h, "text.insert", json!({"text": "Short paragraph."}));
+        if let Some(off) = at {
+            caret(&mut h, off);
+        }
+        let m = mod_held();
+        mods_frame(&mut h, m, vec![key_event(Key::Enter, true, m)]);
+        mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::Enter, false, Modifiers::NONE)]);
+        let focus = h.state().session.sel.focus.clone();
+        assert_eq!(focus, wordcraft_doc::Pos::body(2, 0), "{at:?}: the caret starts the paragraph after the break");
+        let caret = h.state_mut().session.layout().caret(&focus).map(|c| c.page);
+        assert_eq!(caret, Some(1), "{at:?}: the caret is drawn on the new page");
+        mods_frame(&mut h, Modifiers::NONE, vec![egui::Event::Text("Page two".into())]);
+        assert_eq!(body(h.state()), expect, "{at:?}");
+        let focus = h.state().session.sel.focus.clone();
+        assert_eq!(h.state_mut().session.layout().page_of(&focus), Some(1), "{at:?}");
+    }
 }
