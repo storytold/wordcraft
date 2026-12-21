@@ -216,6 +216,12 @@ mod native {
                                     continue;
                                 }
                                 let method = msg.get("method").and_then(Json::as_str);
+                                // A response with no request in flight is junk: keeping it in the
+                                // inbox would let an idle plugin retain memory indefinitely.
+                                if method.is_none() && msg.get("id").is_some() && !busy.load(Ordering::SeqCst) {
+                                    log::debug!("plugin {rid}: dropped an unsolicited response");
+                                    continue;
+                                }
                                 // `host/…` requests during one of the app's requests are still
                                 // answered by that request (protocol 1.1).
                                 let pushed = method.is_some_and(|m| m.starts_with("collab/") || !busy.load(Ordering::SeqCst));
