@@ -531,3 +531,23 @@ fn three_replicas_converge() {
         }
     }
 }
+
+#[test]
+fn delete_only_reconnect_exchanges_delete_sets() {
+    let d = doc_of(&["Hello"]);
+    let (mut a, mut ad, mut b, bd) = pair(&d);
+    ad.delete_range(&Pos::body(0, 1), &Pos::body(0, 4)).unwrap();
+    let update = a.commit(&ad, false).unwrap();
+    assert!(update.is_some());
+    // The update is lost; reconnect with matching state vectors.
+    let sv_a = a.state_vector();
+    let from_b = b.diff_for(&sv_a).unwrap();
+    a.apply_update(&from_b).unwrap();
+    let sv_b = b.state_vector();
+    let from_a = a.diff_for(&sv_b).unwrap();
+    b.apply_update(&from_a).unwrap();
+    let a_doc = a.refresh(&ad).unwrap().map(|r| r.doc).unwrap_or(ad);
+    let b_doc = b.refresh(&bd).unwrap().map(|r| r.doc).unwrap_or(bd);
+    assert_eq!(canonical(&a_doc), canonical(&b_doc), "delete-only reconnect must converge");
+    assert_eq!(text(&b_doc, 0), "Ho");
+}
