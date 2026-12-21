@@ -1260,6 +1260,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // A folder the user named must be scanned: don't silently skip a typo or missing path.
+    for dir in &plugin_dirs {
+        if !dir.is_dir() {
+            eprintln!("wordcraft-cli: add-in folder {} is missing or not a directory", dir.display());
+        }
+    }
     // Add-ins named with --plugin, then those in WORDCRAFT_PLUGIN_PATH. Each starts on first use.
     for (dir, r) in wordcraft_plugin::autoload(&plugin_dirs) {
         if let Err(e) = r {

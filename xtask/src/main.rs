@@ -160,6 +160,15 @@ fn cmd_office_js() -> Result<(), String> {
     run(bindgen, "wasm-bindgen --target no-modules (install it with `cargo install wasm-bindgen-cli` at the version in Cargo.lock)")?;
     let bootstrap = root().join("crates/office-js/bootstrap.js");
     std::fs::copy(&bootstrap, out.join("bootstrap.js")).map_err(|e| format!("{}: {e}", bootstrap.display()))?;
+    // Cargo-run desktop binaries look beside themselves; publish the bridge to both profiles.
+    for profile in ["debug", "release"] {
+        let beside = target.join(profile).join("office-js");
+        let _ = std::fs::remove_dir_all(&beside);
+        if std::fs::create_dir_all(&beside).is_ok() {
+            let _ = std::fs::copy(out.join("office_js.js"), beside.join("office_js.js"));
+            let _ = std::fs::copy(out.join("bootstrap.js"), beside.join("bootstrap.js"));
+        }
+    }
     println!("Office.js library: {}", out.display());
     Ok(())
 }
