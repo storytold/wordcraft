@@ -205,17 +205,18 @@ pub(crate) fn read_para<T: ReadTxn>(txn: &T, el: &XmlElementRef) -> Paragraph {
     p.props = from_object(props);
     p.mark = from_object(attr_object(txn, el, "rPr"));
     p.section = attr_json(txn, el, "sectPr").and_then(from_json).map(Box::new);
-    let mut cache: Vec<(JsonMap<String, Json>, CharProps)> = Vec::new();
+    let mut cache: std::collections::HashMap<String, CharProps> = std::collections::HashMap::new();
     for c in el.children(txn) {
         let XmlOut::Text(t) = c else { continue };
         for d in t.diff(txn, YChange::identity) {
             let Diff { insert, attributes, .. } = d;
             let o = attrs_object(attributes.as_deref());
-            let props = match cache.iter().find(|(k, _)| *k == o) {
-                Some((_, p)) => p.clone(),
+            let key = o.to_string();
+            let props = match cache.get(&key) {
+                Some(p) => p.clone(),
                 None => {
                     let parsed: CharProps = from_object(o.clone());
-                    cache.push((o, parsed.clone()));
+                    cache.insert(key, parsed.clone());
                     parsed
                 }
             };
