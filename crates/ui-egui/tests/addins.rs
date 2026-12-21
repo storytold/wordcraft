@@ -99,7 +99,10 @@ fn add_ins_bring_ribbon_tabs_groups_and_menu_items() {
     let labels = |t: bool, p: bool| wordcraft_ui_egui::plugin_ui::menu_items(t, p).into_iter().map(|i| i.label).collect::<Vec<_>>();
     assert_eq!(labels(false, false), ["Tidy Up"]);
     assert_eq!(labels(true, false), ["Tidy Up", "Count Cells"]);
-    // Turned off, all of it goes.
+    // Turned off, all of it goes, including a contribution to a built-in tab.
+    h.state_mut().run("ui.tab", json!({"tab": "Review"})).unwrap();
+    h.app_steps(4);
+    assert!(h.query_by_label("Count Here").is_some());
     wordcraft_plugin::set_enabled(ID, false).unwrap();
     h.app_steps(4);
     assert!(h.query_by_label("Count Here").is_none());

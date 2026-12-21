@@ -35,6 +35,8 @@ pub struct ChatUi {
     pub editing: Option<String>,
     /// Messages already seen: (document, last message id, when cleared).
     seen: (u64, Option<String>, Option<i64>),
+    /// Every message id counted as seen in the current document.
+    seen_ids: std::collections::HashSet<String>,
     /// Draft, reply and edit targets per document, so a window switch does not mix them.
     compositions: std::collections::HashMap<u64, (String, Option<String>, Option<String>)>,
     /// New messages from others since the panel was last open.
@@ -97,6 +99,7 @@ pub fn track(app: &mut WordApp) {
     if seen_doc != doc || seen_cleared != cleared {
         // Another document, or the chat was cleared: start counting from here.
         st.seen = (doc, last, cleared);
+        st.seen_ids = app.session.doc.chat.messages.iter().map(|m| m.id.clone()).collect();
         st.unread = 0;
         if seen_doc != doc {
             let old = (std::mem::take(&mut st.draft), st.reply_to.take(), st.editing.take());
@@ -114,10 +117,9 @@ pub fn track(app: &mut WordApp) {
         if !open {
             let me = app.session.chat_user_id();
             let name = my_name(app);
-            let start = seen_last.as_deref().and_then(|id| app.session.doc.chat.messages.iter().rposition(|m| m.id == id)).map_or(0, |i| i + 1);
             let st = &mut app.collab.chat;
-            for m in app.session.doc.chat.messages.get(start..).unwrap_or_default() {
-                if Some(&m.author.id) != me.as_ref() && !m.deleted {
+            for m in &app.session.doc.chat.messages {
+                if !st.seen_ids.contains(&m.id) && Some(&m.author.id) != me.as_ref() && !m.deleted {
                     st.unread = st.unread.saturating_add(1);
                     if mentions(m.text(), &name) {
                         st.flash_until = now + FLASH_MS;
@@ -125,6 +127,7 @@ pub fn track(app: &mut WordApp) {
                 }
             }
         }
+        app.collab.chat.seen_ids = app.session.doc.chat.messages.iter().map(|m| m.id.clone()).collect();
         app.collab.chat.seen = (doc, last, cleared);
     }
     if app.session.view.chat_pane {
