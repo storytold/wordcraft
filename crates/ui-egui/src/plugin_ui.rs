@@ -450,11 +450,12 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
         // document it was given for, and only for this join (#8297).
         let consent = app.collab.join_discard.take().filter(|(d, rev)| *d == app.session.document_id() && *rev == app.session.rev());
         let was_dirty = app.session.dirty;
+        let document_before = app.session.document_id();
         if consent.is_some() {
             app.session.dirty = false;
         }
         let joined = app.run("collab.join", params);
-        if app.session.active_room().is_none() {
+        if app.session.document_id() == document_before {
             app.session.dirty |= was_dirty;
         }
         if let Err(e) = joined {

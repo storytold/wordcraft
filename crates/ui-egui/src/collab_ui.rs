@@ -540,6 +540,7 @@ fn go(app: &mut WordApp, d: &ShareDialog) -> Result<(), String> {
     }
     app.run("collab.setUser", json!({"name": d.name.trim(), "color": d.color}))?;
     let was_dirty = app.session.dirty;
+    let document_before = app.session.document_id();
     let params = if d.join {
         if d.discard {
             // The user chose to lose the unsaved changes: joining may replace the document. Keep
@@ -559,7 +560,7 @@ fn go(app: &mut WordApp, d: &ShareDialog) -> Result<(), String> {
     }
     // Until a session replaces the document, its unsaved changes are still there to save: a
     // failed join, or one still waiting on the add-in's dialog, doesn't lose them.
-    if app.session.active_room().is_none() {
+    if app.session.document_id() == document_before {
         app.session.dirty |= was_dirty;
     }
     started?;
