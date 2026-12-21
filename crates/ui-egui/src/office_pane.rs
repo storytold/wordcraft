@@ -97,7 +97,8 @@ pub struct Panes {
     /// Pages whose library has started (`{"event": "ready"}`).
     pub ready: std::collections::BTreeSet<String>,
     /// The selection last told to the pages.
-    selection: Option<wordcraft_engine::Selection>,
+    /// The last selection each document reported, so windows do not overwrite each other.
+    selection: std::collections::HashMap<u64, wordcraft_engine::Selection>,
     /// The page shown last frame, to hide it when it stops showing.
     shown: Option<String>,
 }
@@ -383,19 +384,22 @@ pub fn expire_calls(app: &mut WordApp, now: f64) {
 
 /// Tells the ready pages that the selection changed (`Office.EventType.DocumentSelectionChanged`).
 fn selection_events(app: &mut WordApp) {
-    let now = Some(app.session.sel.clone());
-    if now == app.office.selection {
+    let doc = app.session.document_id();
+    let now = app.session.sel.clone();
+    if app.office.selection.get(&doc) == Some(&now) {
         return;
     }
-    let first = app.office.selection.is_none();
-    app.office.selection = now;
+    let first = app.office.selection.insert(doc, now).is_none();
     if first || app.office.ready.is_empty() {
         return;
     }
     let Some(host) = app.services.office.as_mut() else { return };
     let ev = json!({"type": "documentSelectionChanged"}).to_string();
     for k in &app.office.ready {
-        host.call(k, "__craftOfficeEvent", &ev);
+        let owner = app.office.open.iter().find(|p| &p.key == k).map(|p| p.document).or_else(|| app.office.function_documents.get(k).copied());
+        if owner == Some(doc) {
+            host.call(k, "__craftOfficeEvent", &ev);
+        }
     }
 }
 
