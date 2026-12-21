@@ -74,8 +74,9 @@ editing preferences in `ui.json`). **Unload** removes it until the next start. T
 | `plugins.run` | `{plugin, command, params?}` | Runs an add-in command (one undoable step) |
 
 ```sh
+cargo build -p wordcraft-example-plugin
 mkdir -p ~/addins/example
-wordcraft-example-plugin --manifest > ~/addins/example/plugin.json
+./target/debug/wordcraft-example-plugin --manifest > ~/addins/example/plugin.json
 wordcraft-cli --plugin ~/addins/example run --cmd 'text.insert={"text":"quiet words"}' --cmd select.all \
   --cmd 'plugins.run={"plugin":"org.wordcraft.example","command":"upperCase"}' --save loud.docx
 ```

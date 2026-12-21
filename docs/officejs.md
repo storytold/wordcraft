@@ -46,12 +46,12 @@ table below. Anything else either isn't defined (a `TypeError` in the page) or a
 | Object | Properties | Methods |
 |---|---|---|
 | `Word` | | `run(batch)`, `new Word.RequestContext()`; enums `InsertLocation`, `RangeLocation`, `BreakType`, `Alignment`, `UnderlineType`, `SelectionMode`, `Style`/`BuiltInStyleName`, `ErrorCodes` |
-| `document` | | `body`, `properties`, `getSelection()`, `save()` |
+| `document` | `body`, `properties` | `getSelection()`, `save()` |
 | `DocumentProperties` | `title`, `subject`, `author`, `keywords`, `comments` | |
-| `Body` | `text` (r), `style` | `paragraphs`, `font`, `getRange(Whole/Start/End/Content)`, `insertText(text, Start/End/Replace)`, `insertParagraph(text, Start/End)`, `insertBreak(type, Start/End)`, `clear()`, `search(text, {matchCase, matchWholeWord})` |
+| `Body` | `text` (r), `style`, `paragraphs`, `font` | `getRange(Whole/Start/End/Content)`, `insertText(text, Start/End/Replace)`, `insertParagraph(text, Start/End)`, `insertBreak(type, Start/End)`, `clear()`, `search(text, {matchCase, matchWholeWord})` |
 | `ParagraphCollection` | `items` | `getFirst()`, `getLast()` |
-| `Paragraph` | `text` (r), `style`, `styleBuiltIn`, `alignment`, `firstLineIndent`, `leftIndent`, `rightIndent`, `lineSpacing`, `spaceAfter`, `spaceBefore`, `isListItem` (r) | `font`, `getRange()`, `getNext()`, `getPrevious()`, `insertText(text, Start/End/Replace)`, `insertParagraph(text, Before/After)`, `insertBreak(type, Before/After)`, `delete()`, `select()` |
-| `Range` | `text` (r), `isEmpty` (r), `style` | `font`, `paragraphs`, `insertText(text, Start/End/Before/After/Replace)`, `insertParagraph(text, Before/After)`, `insertBreak(type, Before/After)`, `delete()`, `select(Select/Start/End)` |
+| `Paragraph` | `text` (r), `style`, `styleBuiltIn`, `alignment`, `firstLineIndent`, `leftIndent`, `rightIndent`, `lineSpacing`, `spaceAfter`, `spaceBefore`, `isListItem` (r), `font` | `getRange()`, `getNext()`, `getPrevious()`, `insertText(text, Start/End/Replace)`, `insertParagraph(text, Before/After)`, `insertBreak(type, Before/After)`, `delete()`, `select()` |
+| `Range` | `text` (r), `isEmpty` (r), `style`, `font`, `paragraphs` | `insertText(text, Start/End/Before/After/Replace)`, `insertParagraph(text, Before/After)`, `insertBreak(type, Before/After)`, `delete()`, `select(Select/Start/End)` |
 | `Font` | `bold`, `italic`, `underline`, `size`, `name`, `color`, `highlightColor`, `strikeThrough`, `doubleStrikeThrough`, `subscript`, `superscript` (`null` where the text is mixed) | |
 
 Every object has `load()`, `toJSON()`, `track()`/`untrack()`, `context`, and **`set(properties)`**:
@@ -90,8 +90,10 @@ Every other event type answers, asynchronously as every `*Async` call does, a fa
 
 The library queues the page's actions and sends each `context.sync()` as one JSON batch
 `{"id", "actions": [{"op": "load"|"set"|"call", "path": [...], …}]}`; WordCraft runs it as the
-`office.sync` command: one undo step, all or nothing (a sync that fails changes nothing and
-rejects with the failing action's `code`, `message` and index). Word's API has no ids; WordCraft
+`office.sync` command: one undo step; a sync the host rejects changes nothing and rejects with the
+failing action's `code`, `message` and index. A timeout has an unknown outcome: the host may still
+run a queued mutation after the page's timer fires, so callers must not retry a timed-out mutation
+as if it had not run. Word's API has no ids; WordCraft
 hands out opaque ones (`p:<path>`, `r:<path>:<from>-<path>:<to>`) so an object keeps naming the
 same thing across syncs. The wire format and the id rules are in [plugins.md](plugins.md#office-add-ins)
 and `crates/office-js/src/lib.rs`.
