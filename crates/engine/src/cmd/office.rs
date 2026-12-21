@@ -233,8 +233,6 @@ fn restore_settings(key: &(u64, String), had: bool, before: Option<Value>) {
 }
 
 fn sync(s: &mut Session, v: &Value) -> CmdResult {
-    static SYNC_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let generation = SYNC_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let addin = p::req_str(v, "addin")?.to_string();
     let plugin = wordcraft_plugin::get(&addin).ok_or_else(|| CmdError::Params(format!("no add-in `{addin}` is loaded")))?;
     let office = plugin.manifest.office.clone().ok_or_else(|| CmdError::Params(format!("{addin} isn't an Office add-in")))?;
@@ -258,6 +256,8 @@ fn sync(s: &mut Session, v: &Value) -> CmdResult {
 /// Runs `actions` in order for the add-in or plugin `addin`: their results, or the first failure
 /// as `{code, message, action}`. The caller makes them one step (and takes them back on failure).
 pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, actions: &[Action]) -> std::result::Result<Vec<Value>, Value> {
+    static SYNC_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let generation = SYNC_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut results: Vec<Value> = Vec::with_capacity(actions.len());
     let mut user_sel = s.sel.clone();
     // The settings store is outside `one_step`'s undo snapshot: restore this add-in's entry if
@@ -505,15 +505,19 @@ fn sub_range(a: &Pos, b: &Pos, location: &str) -> R<(Pos, Pos)> {
     }
 }
 
-fn text_of(s: &Session, a: &Pos, b: &Pos) -> String {
+fn text_of(s: &Session, a: &Pos, b: &Pos) -> R<String> {
+    let paths: Vec<Path> = paths(s).into_iter().filter(|p| *p >= a.path && *p <= b.path).collect();
+    if paths.len() > MAX_ITEMS {
+        return Err(invalid(format!("the range has more than {MAX_ITEMS} paragraphs")));
+    }
     let mut out = Vec::new();
-    for path in paths_in(s, a, b) {
+    for path in paths {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
         let from = if path == a.path { a.off } else { 0 };
         let to = if path == b.path { b.off } else { p.text.len() };
         out.push(p.text.get(from.min(to)..to.min(p.text.len())).unwrap_or("").replace(wordcraft_doc::para::OBJ, ""));
     }
-    out.join("\n")
+    Ok(out.join("\n"))
 }
 
 fn resolve(s: &Session, path: &[Step]) -> R<Obj> {
@@ -717,7 +721,7 @@ fn load(s: &mut Session, addin: &str, obj: &Obj, props: &[String]) -> R<Value> {
             }
             (Obj::Body, "text") => {
                 let (a, b) = body_range(s);
-                json!(text_of(s, &a, &b))
+                json!(text_of(s, &a, &b)?)
             }
             (Obj::Body, "style") => {
                 let styles: Vec<Value> = paths(s)
@@ -774,7 +778,7 @@ fn load(s: &mut Session, addin: &str, obj: &Obj, props: &[String]) -> R<Value> {
             }
             (Obj::Range(a, b), p) => match p {
                 "id" => json!(range_id(a, b)),
-                "text" => json!(text_of(s, a, b)),
+                "text" => json!(text_of(s, a, b)?),
                 "isEmpty" => json!(a == b),
                 "style" => {
                     let styles: Vec<Value> = paths_in(s, a, b)
