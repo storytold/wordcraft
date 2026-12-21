@@ -1354,6 +1354,92 @@ fn a_link_to_a_bookmark_puts_the_caret_at_its_start() {
     assert_eq!(s.sel.focus, start, "at the bookmark's start");
 }
 
+#[test]
+fn note_marks_follow_in_both_directions_and_leave_adjacent_text_editable() {
+    use egui::{Event, Modifiers, PointerButton};
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    for command in ["references.footnote", "references.endnote"] {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Body text")), Default::default());
+        a.run("view.commentsPane", json!({"value": false})).unwrap();
+        a.run("caret.docEnd", json!({})).unwrap();
+        let anchor = a.session.sel.focus.clone();
+        a.run(command, json!({"text": "Note text", "mark": "*"})).unwrap();
+        let start = a.session.doc.start_of(a.session.sel.focus.story);
+        a.run("caret.set", json!({"pos": Pos::body(0, 0)})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 2200.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        steps(&mut h, 6);
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Link, "*").is_some(), "the body mark is a named link in the page tree");
+        let mark = |h: &mut H, pos: &Pos| {
+            let l = h.state_mut().session.layout();
+            let to = Pos { off: pos.off + wordcraft_doc::para::OBJ.len_utf8(), ..pos.clone() };
+            let page = l.caret(pos).unwrap().page;
+            let (page, r) = l.selection_rects(&h.state().session.doc, pos, &to, page).into_iter().next().expect("mark's rectangle");
+            page_to_screen(h.state_mut(), page, r.x + r.w / 2.0, r.y + r.h / 2.0).expect("mark on screen")
+        };
+        let click = |h: &mut H, at: Pos2| {
+            h.event(Event::PointerMoved(at));
+            for pressed in [true, false] {
+                h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                h.app_frame();
+            }
+            steps(h, 35);
+        };
+        let body = mark(&mut h, &anchor);
+        click(&mut h, body);
+        assert_eq!(h.state().session.sel.focus, start, "{command}: body mark opens the note");
+        let note = mark(&mut h, &start);
+        click(&mut h, note);
+        assert_eq!(h.state().session.sel.focus, anchor, "{command}: note mark returns to the anchor");
+        assert!(h.state().canvas.focused(&h.ctx));
+
+        let plain = h.state_mut().session.layout().caret(&Pos::body(0, 2)).unwrap();
+        let plain = page_to_screen(h.state_mut(), plain.page, plain.x, plain.top + plain.height / 2.0).unwrap();
+        click(&mut h, plain);
+        assert_eq!(h.state().session.sel.focus.story, StoryRef::Body);
+        let body = mark(&mut h, &anchor);
+        h.event(Event::PointerMoved(body));
+        h.event(Event::PointerButton { pos: body, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.app_frame();
+        h.event(Event::PointerMoved(plain));
+        steps(&mut h, 3);
+        h.event(Event::PointerButton { pos: plain, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        steps(&mut h, 3);
+        assert_eq!(h.state().session.sel.focus.story, StoryRef::Body);
+        assert!(!h.state().session.sel.is_collapsed(), "dragging the mark selects text");
+
+        // A keyboard user can follow the same command from the caret's context menu.
+        h.state_mut().run("caret.set", json!({"pos": anchor})).unwrap();
+        h.event(Event::Key { key: egui::Key::F10, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::SHIFT });
+        steps(&mut h, 3);
+        assert!(h.state().canvas.context_menu_open);
+        let row_focused = |h: &H| {
+            let row = h.get_by_role_and_label(egui::accesskit::Role::MenuItem, "Follow Note Reference");
+            assert!(!row.accesskit_node().is_disabled());
+            row.accesskit_node().is_focused()
+        };
+        for _ in 0..30 {
+            if row_focused(&h) {
+                break;
+            }
+            h.key_press(egui::Key::ArrowDown);
+            steps(&mut h, 2);
+        }
+        assert!(row_focused(&h), "the menu item takes keyboard focus");
+        h.key_press(egui::Key::Enter);
+        steps(&mut h, 4);
+        assert_eq!(h.state().session.sel.focus, start);
+        assert!(h.state().canvas.focused(&h.ctx));
+    }
+}
+
 /// #2945: only a `REF` or `PAGEREF` with `\h` and a bookmark makes a link.
 #[test]
 fn only_hyperlinked_reference_fields_make_links() {

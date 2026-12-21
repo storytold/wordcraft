@@ -13643,6 +13643,58 @@ fn next_footnote_skips_endnotes() {
     assert_eq!(s.sel.focus.off, 9);
 }
 
+#[test]
+fn follow_note_reference_uses_the_part_id_and_returns_to_the_anchor() {
+    let mut s = s();
+    let mut anchors = Vec::new();
+    for (command, text) in [("references.footnote", "First note"), ("references.endnote", "Second note"), ("references.footnote", "Third note")] {
+        let end = s.doc.end_of(StoryRef::Body);
+        run(&mut s, "caret.set", json!({"pos": end}));
+        run(&mut s, "text.insert", json!({"text": text}));
+        let anchor = s.sel.focus.clone();
+        run(&mut s, command, json!({"text": text, "mark": "*"}));
+        anchors.push((anchor, s.sel.focus.story));
+    }
+    let doc = s.doc.clone();
+    let rev = s.rev();
+    let undo = s.undo_steps_so_far();
+    for (anchor, note) in anchors {
+        run(&mut s, "references.followNote", json!({"pos": anchor}));
+        assert_eq!(s.sel.focus, s.doc.start_of(note));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "references.followNote", json!({}));
+        assert_eq!(s.sel.focus, anchor);
+        assert!(s.sel.is_collapsed());
+        run(&mut s, "caret.right", json!({}));
+        run(&mut s, "references.followNote", json!({}));
+        assert_eq!(s.sel.focus.story, note);
+    }
+    assert_eq!(s.doc, doc);
+    assert_eq!(s.rev(), rev);
+    assert_eq!(s.undo_steps_so_far(), undo);
+    let before = s.sel.clone();
+    assert!(s.run("references.followNote", &json!({"pos": Pos::body(0, 0)})).is_err());
+    assert_eq!(s.sel, before);
+}
+
+#[test]
+fn follow_note_reference_in_a_table_and_refuse_a_dangling_mark() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    run(&mut s, "text.insert", json!({"text": "Cell"}));
+    let anchor = s.sel.focus.clone();
+    assert!(anchor.path.cell().is_some());
+    run(&mut s, "references.footnote", json!({"text": "Cell note"}));
+    let note = s.sel.focus.story;
+    let start = s.doc.start_of(note);
+    run(&mut s, "references.followNote", json!({"pos": start}));
+    assert_eq!(s.sel.focus, anchor);
+    let StoryRef::Part(id) = note else { panic!("note story") };
+    s.doc.parts.remove(&id);
+    assert!(s.run("references.followNote", &json!({"pos": anchor})).is_err());
+    assert_eq!(s.sel.focus, anchor);
+}
+
 /// Tests that read or mutate process-wide proofing dictionaries take turns through `DICT_TEST_LOCK`.
 fn dictionaries_turn() -> std::sync::MutexGuard<'static, ()> {
     crate::custom_dict::dict_test_lock()

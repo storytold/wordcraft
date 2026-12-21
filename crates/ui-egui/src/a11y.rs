@@ -269,8 +269,11 @@ impl<'a, 'o> Walk<'a, 'o> {
                 // splits runs here rather than leaving it to the builder.
                 let text: String = text.chars().take(MAX_RUN).collect();
                 let count = text.chars().count();
-                let link = links.iter().find(|(r, _)| r.contains(&cl.start)).map(|(_, u)| u.clone());
-                if (link != cur.link || cur.chars.len() + count > MAX_RUN) && !cur.chars.is_empty() {
+                // A note mark follows an internal navigation command, with no external URL.
+                // Keep each mark separate, including adjacent references with identical labels.
+                let note = matches!(dp.object_at(cl.start), Some(InlineObject::NoteRef { .. }));
+                let link = if note { Some(String::new()) } else { links.iter().find(|(r, _)| r.contains(&cl.start)).map(|(_, u)| u.clone()) };
+                if (note || link != cur.link || cur.chars.len() + count > MAX_RUN) && !cur.chars.is_empty() {
                     flush(&mut cur, &mut pieces, &mut runs, false);
                 }
                 cur.link = link;
@@ -283,6 +286,9 @@ impl<'a, 'o> Walk<'a, 'o> {
                     (x0.min(x1), (x1 - x0).abs())
                 };
                 push_chars(&mut cur, &text, x, w);
+                if note {
+                    flush(&mut cur, &mut pieces, &mut runs, false);
+                }
             }
             if line.end == LineEnd::Para {
                 // The paragraph mark ends the run, as AccessKit expects of a paragraph's end. It takes the
