@@ -49,6 +49,7 @@ fn format_name(ext: &str) -> String {
         "ott" => "OpenDocument Text Template".into(),
         "fodt" => "Flat OpenDocument Text".into(),
         "tex" => "LaTeX".into(),
+        "epub" => "EPUB E-book".into(),
         "png" => "PNG Image".into(),
         "json" => "JSON".into(),
         "xml" => "XML".into(),
