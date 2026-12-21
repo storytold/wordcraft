@@ -394,6 +394,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         plugin.ensure_running().map_err(|e| CmdError::Failed(format!("can't start {plugin_id}: {e}")))?;
     }
     // The document: the open one (or `path`) to share; a new one (or `path`) to join.
+    let previous_id = s.document_id();
     let (previous_doc, previous_path, previous_name, previous_dirty, previous_password) =
         (s.doc.clone(), s.path.clone(), s.file_name.clone(), s.dirty, s.password.clone());
     match (&path, mode) {
@@ -416,10 +417,10 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
     let mut replica = Replica::new(client_id);
     // `join` with `path` merges that file into the room (the file opened above stays), so it is
     // not a read-only join that replaces the document.
-    let mut joining = mode == "join" && path.is_none();
+    let mut joining = mode == "join" && (path.is_none() || view_only);
     let mut recovery_owned = false;
     let mut recovery_owner = 0;
-    if mode == "share" || (mode == "join" && path.is_some()) {
+    if mode == "share" || (mode == "join" && path.is_some() && !view_only) {
         // The title: as given, else the file's name; an unsaved document has none.
         let title =
             title.clone().unwrap_or_else(|| s.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
@@ -472,12 +473,19 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
     if let Err(e) = announce(&mut r) {
         // A failed join must not leave the previously open document replaced by a blank one.
         if mode == "join" {
-            s.doc = previous_doc;
-            s.path = previous_path;
-            s.file_name = previous_name;
-            s.dirty = previous_dirty;
-            s.password = previous_password;
-            s.touch();
+            // Put the original document back by identity; a join with `path` may have opened
+            // or activated another document, which must not inherit these fields.
+            if s.document_id() != previous_id {
+                let _ = s.switch_document(previous_id);
+            }
+            if s.document_id() == previous_id {
+                s.doc = previous_doc;
+                s.path = previous_path;
+                s.file_name = previous_name;
+                s.dirty = previous_dirty;
+                s.password = previous_password;
+                s.touch();
+            }
         }
         return Err(CmdError::Failed(e));
     }

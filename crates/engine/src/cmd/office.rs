@@ -353,9 +353,9 @@ pub(crate) fn run_actions(
             s.deferred_save = true;
             if flush_save {
                 s.deferred_save = false;
-                if let Err(e) = s.run("file.save", &json!({})) {
+                if let Err(e) = run(s, "file.save", json!({})) {
                     restore_settings(&settings_key, settings_had, settings_before.clone());
-                    return Err(json!({"code": e.0, "message": e.1, "action": at}));
+                    return Err(json!({"code": e.0, "message": format!("the sync ran, but its save failed: {}", e.1), "action": at}));
                 }
             }
         } else {
@@ -371,7 +371,7 @@ pub(crate) fn run_actions(
                 Ok(_) => {}
                 Err(e) => {
                     restore_settings(&settings_key, settings_had, settings_before.clone());
-                    return Err(json!({"code": e.0, "message": e.1, "action": at}));
+                    return Err(json!({"code": e.0, "message": format!("the sync ran, but its save failed: {}", e.1), "action": at}));
                 }
             }
         }
@@ -1110,7 +1110,7 @@ fn insert_paragraph(s: &mut Session, path: &Path, text: &str, after: bool) -> R<
         return Err(invalid("a paragraph's text has no line breaks (insert one paragraph at a time)"));
     }
     // The structural split bypasses the command checks, so apply the same protection rules.
-    crate::cmd::protect::check_before(s, "text.newParagraph", &json!({}))?;
+    crate::cmd::protect::check_before(s, "text.newParagraph", &json!({})).map_err(|e| OfficeError("AccessDenied", e.to_string()))?;
     let len = para_len(s, path);
     let split = if after { Pos::new(StoryRef::Body, path.clone(), len) } else { Pos::new(StoryRef::Body, path.clone(), 0) };
     // A structural split, not interactive Enter: `text.newParagraph` expands sample-text
@@ -1118,7 +1118,12 @@ fn insert_paragraph(s: &mut Session, path: &Path, text: &str, after: bool) -> R<
     let tail = s.doc.split_paragraph(&split).map_err(|e| invalid(e.to_string()))?;
     s.touch();
     note(Edit::InsertPara(tail.path.clone()));
-    let (insert, target) = if after { (tail, tail.path.clone()) } else { (Pos::new(StoryRef::Body, path.clone(), 0), path.clone()) };
+    let (insert, target) = if after {
+        let target = tail.path.clone();
+        (tail, target)
+    } else {
+        (Pos::new(StoryRef::Body, path.clone(), 0), path.clone())
+    };
     select(s, &insert, &insert)?;
     if !text.is_empty() {
         run(s, "edit.pasteText", json!({"text": text}))?;

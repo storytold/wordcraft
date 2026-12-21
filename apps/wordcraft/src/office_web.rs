@@ -167,6 +167,8 @@ impl Host {
                         // and function commands wait for the replacement page's own `ready`.
                         scripts.borrow_mut().clear();
                         if let Ok(mut q) = nav_inbox.lock() {
+                            // Replies queued for the previous page must not reach the new one.
+                            q.retain(|(k, _)| k != &nav_key);
                             q.push((nav_key.clone(), "{\"event\":\"navigated\"}".to_string()));
                         }
                         if url == "about:blank" || office_pane::origin_allowed(&url, &nav_allowed.borrow()) {
