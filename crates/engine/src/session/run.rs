@@ -377,6 +377,11 @@ impl Session {
                 if let Some(rev) = rev_restore {
                     self.restore_rev(rev);
                 }
+                if chat_changed {
+                    // The retained chat is newer than the restored revision: recovery must
+                    // write a fresh copy for it (#8297).
+                    self.touch();
+                }
                 if let Some(b) = blocks_before {
                     self.building_blocks = b;
                 }

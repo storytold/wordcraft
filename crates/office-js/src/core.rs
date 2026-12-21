@@ -184,8 +184,8 @@ impl Ctx {
         for _ in 0..=self.refs.len() {
             let Some(r) = self.next_to_pin(path) else { return };
             let Some(nav) = self.refs.get(r).and_then(|x| x.nav.clone()) else { return };
-            let wired = self.wire(&nav);
-            self.queue.push(json!({"op": "load", "path": wired, "props": ["id"]}));
+            // Keep the raw path: `take` wires it only when its dependencies are ready (#8297).
+            self.queue.push(json!({"op": "load", "path": nav, "props": ["id"]}));
             let i = self.queue.len() - 1;
             if let Some(x) = self.refs.get_mut(r) {
                 x.action = Some(i);
@@ -435,13 +435,26 @@ impl Ctx {
 
     /// A sync that never reached the host: release its in-flight pins so a retry can queue them.
     pub fn abandon(&mut self, pending: Pending) {
+        let mut repin = Vec::new();
         for (r, _) in pending.refs {
             if let Some(x) = self.refs.get_mut(r) {
                 x.inflight = false;
                 if x.nav.is_none() {
                     // A creation whose batch never reached the host names nothing.
                     x.failed = true;
+                } else if x.id.is_none()
+                    && let Some(nav) = x.nav.clone()
+                {
+                    repin.push((r, nav));
                 }
+            }
+        }
+        // A failed send never dropped the navigation itself: queue its pin again.
+        for (r, nav) in repin {
+            self.queue.push(json!({"op": "load", "path": nav, "props": ["id"]}));
+            let i = self.queue.len() - 1;
+            if let Some(x) = self.refs.get_mut(r) {
+                x.action = Some(i);
             }
         }
     }
