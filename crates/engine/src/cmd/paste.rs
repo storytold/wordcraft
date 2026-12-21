@@ -603,7 +603,7 @@ fn next_sibling(doc: &Document, at: &Pos) -> Option<Pos> {
 /// Up to `n` shown characters before `at`, nearest first ([`shown_before`]), continuing at the end
 /// of the previous paragraph of the container while that paragraph's mark is tracked-deleted
 /// (accepted, it joins this one). A surviving mark or the container's start ends the walk.
-fn read_before(doc: &Document, at: &Pos, n: usize) -> Vec<char> {
+pub(super) fn read_before(doc: &Document, at: &Pos, n: usize) -> Vec<char> {
     let mut at = at.clone();
     let mut out = Vec::new();
     while let Some(p) = doc.para_at(&at) {

@@ -644,12 +644,20 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             });
         });
     });
+    let dictating = app.session.dictation.is_on();
     row.group(ribbon_group("voice", "Voice", "dictate", None), |ui| {
-        Button::command(CommandRef::new("tools.dictate"))
-            .icon(IconId::new("dictate"))
+        // The arrow chooses the model and the microphone; while dictation is on the button takes
+        // the recording colour as well as its pressed state, so it doesn't read as an ordinary toggle.
+        let mut dictate = SplitButton::<u8>::command(CommandRef::new("tools.dictate"), SplitMenu::Body(Box::new(|ui, _| dictate_menu(ui, app))))
             .label(tl!("Dictate").to_string())
+            .arrow_label(tl!("Dictate options").to_string())
+            .icon(IconId::new("dictate"))
             .arrangement(Arrangement::Stacked)
-            .show(ui);
+            .selected(dictating);
+        if dictating {
+            dictate = dictate.variant(Variant::DANGER);
+        }
+        dictate.show(ui);
     });
     row.group(ribbon_group("editor", "Editor", "editor", None), |ui| {
         Button::command(CommandRef::new("review.spelling"))
@@ -658,6 +666,54 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             .arrangement(Arrangement::Stacked)
             .show(ui);
     });
+}
+
+/// Dictate's menu: the speech model, then the microphone, the chosen ones checked.
+fn dictate_menu(ui: &mut Ui, app: &mut WordApp) {
+    let settings = app.session.prefs.dictation.settings();
+    MenuItem::heading(tl!("Speech Model").to_string()).show(ui);
+    for m in &settings.models {
+        MenuItem::command(CommandRef::with_params("dictation.settings", json!({"model": m.name})))
+            .label(m.name.clone())
+            .check(Some(m) == settings.active())
+            .show(ui);
+    }
+    Divider::horizontal().show(ui);
+    // Listing the devices asks the system, so it happens once each time the menu opens.
+    let (id, pass) = (egui::Id::unique("wordcraft-dictate-microphones"), ui.ctx().cumulative_pass_nr());
+    let names = match ui.data(|d| d.get_temp::<(u64, Vec<String>)>(id)) {
+        Some((shown, names)) if shown + 1 >= pass => names,
+        _ => app
+            .execute("dictation.microphones", json!({}))
+            .ok()
+            .and_then(|r| serde_json::from_value(r["microphones"].clone()).ok())
+            .unwrap_or_default(),
+    };
+    ui.data_mut(|d| d.insert_temp(id, (pass, names.clone())));
+    let current = settings.microphone.clone().unwrap_or_else(|| "default".into());
+    MenuItem::heading(tl!("Microphone").to_string()).show(ui);
+    MenuItem::command(CommandRef::with_params("dictation.settings", json!({"microphone": "default"})))
+        .label(tl!("System Default").to_string())
+        .check(current == "default")
+        .show(ui);
+    for name in &names {
+        MenuItem::command(CommandRef::with_params("dictation.settings", json!({"microphone": name})))
+            .label(name.clone())
+            .check(current == *name)
+            .show(ui);
+    }
+    if current != "default" && !names.contains(&current) {
+        // Chosen earlier but not connected now: dictation reports it when it starts.
+        MenuItem::command(CommandRef::with_params("dictation.settings", json!({"microphone": current})))
+            .label(crate::i18n::fmt(tl!("{name} (not connected)"), &[("name", &current)]))
+            .check(true)
+            .show(ui);
+    }
+    Divider::horizontal().show(ui);
+    MenuItem::command(CommandRef::with_params("file.options", json!({"pane": "dictation"}))).label(tl!("Dictation Settings…").to_string()).show(ui);
+    if app.session.dictation.is_on() {
+        MenuItem::heading(tl!("Changes apply the next time Dictate starts").to_string()).show(ui);
+    }
 }
 
 #[cfg(test)]

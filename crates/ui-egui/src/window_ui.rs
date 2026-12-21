@@ -199,6 +199,8 @@ impl WordApp {
             zotero: _,
             ctx: _,
             read_aloud_error: _,
+            // Dictation belongs to the session, so what was last shown about it is app-wide too.
+            dictation_seen: _,
             saves_in_flight: _,
             recovery_seen: _,
             no_document: _,

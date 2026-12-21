@@ -18,6 +18,7 @@ crate name links to its source tree.
 | Layer | Crate | Lines | Job |
 |---|---|---|---|
 | L0 standalone | [`control-key`](../crates/control-key/src) | 87 | Per-window control-port key files shared by the app and MCP bridge |
+| L0 standalone | [`speech`](../crates/speech/src) | 2,265 | Dictate: microphone audio, voice activity detection (Silero, GigaAM) and speech recognition (Whisper and GigaAM v3 in candle on the user's computer, or an OpenAI-compatible speech service) |
 | L0 | [`geom`](../crates/geom/src) | 1,271 | Units (points, twips, EMU, inches, cm), rectangles and measurement parsing |
 | L1 | [`doc`](../crates/doc/src) | 23,719 | Document model: stories, paragraphs, runs, tables, sections, styles, numbering, fields, notes, comments, revisions and equations; edit primitives and bidi |
 | L1 | [`fonts`](../crates/fonts/src) | 7,088 | Font database, metrics, outlines, HarfRust shaping, Word font substitution and OpenType MATH |
@@ -41,7 +42,7 @@ crate name links to its source tree.
 `cargo xtask layers` (`xtask/src/layers.rs`) enforces these rules across all workspace crates:
 
 - Every workspace crate must be listed in `TABLE` (`apps`, `xtask` and `testkit` are exempt or special-cased).
-- `Standalone` L0 crates (`control-key`, `validate`) may not depend on any workspace crate.
+- `Standalone` L0 crates (`control-key`, `speech`, `validate`) may not depend on any workspace crate.
 - Normal, dev and build dependencies between layered crates must point strictly to lower layers, except the explicit intra-layer orderings (`doc` → `fonts` in L1, `docx` → `formats` in L2).
 - `testkit` may only be used as a dev-dependency, and itself may not depend on L6 crates.
 - Crates below L6 (`ui-egui`) may not depend on UI toolkit or windowing crates (`egui`, `eframe`, `winit`, `egui_kittest`, `rfd`, `bevy*`, `craft-ui`, `craft-ui-test-kit`, `craft-window`, `craft-update`).

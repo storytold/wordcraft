@@ -76,6 +76,8 @@ pub struct Prefs {
     /// in Word). A damaged saved value reads as the defaults.
     #[serde(deserialize_with = "crate::cmd::tools::lenient_autocorrect")]
     pub autocorrect: crate::cmd::tools::AutoCorrectPrefs,
+    /// Dictate's recognizer, voice detector, language and model folders (`dictation.settings`).
+    pub dictation: crate::dictation::DictationPrefs,
 }
 
 impl Default for Prefs {
@@ -107,6 +109,7 @@ impl Default for Prefs {
             detect_language: true,
             default_language: None,
             autocorrect: Default::default(),
+            dictation: Default::default(),
         }
     }
 }

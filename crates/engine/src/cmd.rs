@@ -10,6 +10,7 @@ pub mod connectors;
 pub mod controls;
 pub mod defaults;
 pub mod design;
+pub mod dictate;
 pub mod draw;
 pub mod edit;
 pub mod equation;
@@ -110,6 +111,7 @@ pub fn registry() -> Registry {
     v.extend(user_templates::specs());
     v.extend(protect::specs());
     v.extend(speech::specs());
+    v.extend(dictate::specs());
     v.extend(controls::specs());
     Registry::new(v)
 }
