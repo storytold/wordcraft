@@ -839,8 +839,8 @@ pub fn format_date_parts(fmt: &str, y: i64, m: usize, d: u32, (hh, mm, ss): (u32
             i = end + 1;
             continue;
         }
-        // `am/pm` (any case) is one token: AM or PM.
-        if chars.get(i..i + 5).is_some_and(|w| w.iter().collect::<String>().eq_ignore_ascii_case("am/pm")) {
+        // `am/pm` and `AM/PM` (only these two spellings) are one token: AM or PM.
+        if chars.get(i..i + 5).is_some_and(|w| matches!(w.iter().collect::<String>().as_str(), "am/pm" | "AM/PM")) {
             out.push_str(if hh < 12 { "AM" } else { "PM" });
             i += 5;
             continue;
@@ -1221,6 +1221,9 @@ mod tests {
         assert_eq!(format_date_parts("yyyy 'Q'", 2026, 10, 21, (17, 27, 3), 0), "2026 Q");
         assert_eq!(format_date_parts("yyyy a", 2026, 10, 21, (17, 27, 3), 0), "2026 a");
         assert_eq!(format_date_parts("yyyy 'am/pm'", 2026, 10, 21, (17, 27, 3), 0), "2026 am/pm");
+        assert_eq!(format_date_parts("yyyy aM/pM", 2026, 10, 21, (17, 27, 3), 0), "2026 a10/p10", "mixed case is not the day-period token");
+        assert_eq!(format_date_parts("yyyy AM/PM", 2026, 10, 21, (17, 27, 3), 0), "2026 PM");
+        assert_eq!(format_date_parts("yyyy am/pm", 2026, 10, 21, (9, 27, 3), 0), "2026 AM");
         let d = format_date("yyyy-MM-dd");
         assert_eq!(d.len(), 10);
         assert!(format_date("MMMM d, yyyy").contains(", "));
