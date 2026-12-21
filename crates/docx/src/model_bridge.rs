@@ -609,6 +609,10 @@ fn keep_modelled_part(document: &mut craft_wordmodel::Document, part: &str, byte
 /// `line` into the manifest kept under `key`, once.
 fn push_manifest_line(document: &mut craft_wordmodel::Document, key: &str, line: &str) {
     let mut text = document.passthrough.get(key).map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_default();
+    if text.len().saturating_add(line.len()).saturating_add(1) > 64 << 20 {
+        log::warn!("docx: the {key} manifest would exceed 64 MiB; not adding {line}");
+        return;
+    }
     if !text.lines().any(|l| l == line) {
         text.push_str(line);
         text.push('\n');

@@ -93,6 +93,8 @@ impl Session {
                     d.pending.clone(),
                     d.pending_at.clone(),
                     d.dirty,
+                    d.column.clone(),
+                    d.column_mode,
                 )
             })
             .collect();
@@ -137,7 +139,7 @@ impl Session {
                 let chat_changed = doc.chat != chat;
                 self.doc = doc;
                 self.doc.chat = chat;
-                for (id, doc, history, redo, evicted, typing, sel, pending, pending_at, dirty) in others_before {
+                for (id, doc, history, redo, evicted, typing, sel, pending, pending_at, dirty, column, column_mode) in others_before {
                     if let Some(d) = self.others.iter_mut().find(|d| d.document_id == id) {
                         let chat = d.doc.chat.clone();
                         let chat_changed = doc.chat != chat;
@@ -151,6 +153,8 @@ impl Session {
                         d.pending = pending;
                         d.pending_at = pending_at;
                         d.dirty = dirty || chat_changed;
+                        d.column = column;
+                        d.column_mode = column_mode;
                         d.rev = d.rev.saturating_add(1);
                         d.made_rev = d.rev;
                     }
