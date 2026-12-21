@@ -13015,6 +13015,33 @@ fn a_paragraph_of_only_a_page_break_moves_when_it_does_not_fit() {
     assert_eq!(pages(&doc(LineSpacing::Multiple(2.0), single - 0.2, &start)), 2, "double, break before text");
 }
 
+/// A paragraph of only a page break, then an empty paragraph closing the section before a
+/// next-page section: Word starts one page, with the next section's text at its top. Measured in
+/// Word for Mac's PDFs of public documents (15 of 18 with this ending added a page per break).
+/// WordCraft put the section's empty mark alone on the break's new page, then started the
+/// section on another. A closing paragraph with text still goes on the break's page.
+#[test]
+fn a_page_break_before_an_empty_section_mark_starts_one_page() {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let para = |text: &str| wordcraft_doc::Paragraph::with_text(text, Default::default());
+    let doc = |closing: &str| {
+        let mut d = Document::new();
+        let mut mark = para(closing);
+        mark.section = Some(Box::new(SectionProps::default()));
+        d.body = vec![para("Before"), para("\u{000C}"), mark, para("After")].into_iter().map(wordcraft_doc::para_block).collect();
+        d.last_section.start = SectionStart::NextPage;
+        d
+    };
+    let page_of = |l: &DocLayout, block: u32| {
+        l.pages.iter().position(|p| p.items.iter().any(|it| matches!(it, Placed::Lines { path, .. } if path.0 == [block])))
+    };
+    let l = lay(&doc(""));
+    assert_eq!(l.pages.len(), 2, "one page for the break and the section");
+    assert_eq!((page_of(&l, 2), page_of(&l, 3)), (Some(0), Some(1)), "the mark stays behind the break");
+    let l = lay(&doc("Closing"));
+    assert_eq!(l.pages.len(), 3, "a closing paragraph with text takes the break's page");
+}
+
 /// #534: indents in characters (`w:firstLineChars`) are measured in the paragraph mark's font
 /// size and win over the indent in points.
 #[test]

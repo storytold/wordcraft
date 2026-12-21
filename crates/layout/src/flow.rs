@@ -18,6 +18,13 @@ use crate::WRAP_RELAYS;
 use wordcraft_doc::para::Float;
 use wordcraft_doc::props::TextFrame;
 
+/// Whether the body block after `block` is an empty paragraph closing its section: the section
+/// break's mark alone (measured in Word for Mac's PDFs of public documents: after a paragraph of
+/// only a page break, such a mark before a next-page section starts no page of its own).
+fn empty_section_mark_next(ctx: &Ctx, block: usize) -> bool {
+    matches!(ctx.doc.body.get(block + 1).map(|b| &**b), Some(Block::Para(q)) if q.section.is_some() && q.text.is_empty())
+}
+
 /// A body paragraph. One after a paragraph whose mark is hidden goes on from that one's last line,
 /// as Word shows them, on one line (#3986): see [`Joint`].
 pub(crate) fn place_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize, body_top: f32) {
@@ -1051,6 +1058,10 @@ impl<'a> Flow<'a> {
                 self.p.text.get(l.start..l.stop).is_some_and(|t| !t.is_empty() && t.chars().all(|c| c == wordcraft_doc::para::PAGE_BREAK))
             });
         match forced {
+            // The section's empty closing mark comes next and a page starts after it anyway:
+            // Word keeps that mark on this page, behind the break, and the break and the next
+            // section make one new page, not a blank one between them.
+            Some(LineEnd::PageBreak) if mark_with_break && pb.next_starts_page && !pb.web && empty_section_mark_next(ctx, block) => {}
             Some(LineEnd::PageBreak) if mark_with_break => {
                 pb.new_page(block, body_top);
                 pb.after_break_mark = true;
