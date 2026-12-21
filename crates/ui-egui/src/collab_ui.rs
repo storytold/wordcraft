@@ -231,6 +231,10 @@ fn people(app: &mut WordApp, ui: &mut Ui, control_h: f32) {
 
 /// Moves the selection to a person's caret or selection.
 fn go_to(app: &mut WordApp, p: &Peer) {
+    if app.session.active_room().is_none_or(|r| r.document != app.session.document_id()) {
+        app.status(tl!("That live session belongs to another document").to_string());
+        return;
+    }
     let Some(focus) = p.focus.clone() else {
         app.status(crate::i18n::fmt(tl!("{name}'s caret isn't in a shared paragraph"), &[("name", &p.user.name)]));
         return;
@@ -327,6 +331,9 @@ pub fn status(app: &WordApp, ui: &mut Ui) {
 /// edits (a fading mark). `placements` pairs each visible page's document index with its
 /// screen rectangle; `scale(page, page rect)` is the page's screen scale.
 pub fn paint_remote(app: &WordApp, painter: &Painter, layout: &DocLayout, placements: &[(usize, Rect)], scale: &dyn Fn(usize, Rect) -> f32) {
+    if app.session.active_room().is_none_or(|r| r.document != app.session.document_id()) {
+        return;
+    }
     let to_screen = |pi: usize, x: f32, y: f32, w: f32, h: f32| -> Option<Rect> {
         let (_, pr) = placements.iter().find(|(page, _)| *page == pi)?;
         let s = scale(pi, *pr);
