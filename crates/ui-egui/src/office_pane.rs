@@ -168,8 +168,8 @@ pub fn may_send(url: &str, pane_url: &str) -> bool {
     sent.starts_with("https://") && origin(pane_url).is_some_and(|own| own == sent)
 }
 
-fn key(plugin: &str, pane: Option<&str>, url: &str) -> String {
-    format!("{plugin}#{}", pane.unwrap_or(url))
+fn key(plugin: &str, pane: Option<&str>, url: &str, document: u64) -> String {
+    format!("{plugin}#{document}#{}", pane.unwrap_or(url))
 }
 
 /// A hidden function page's key: a kind no `TaskpaneId` can produce (NUL is not valid in an XML
@@ -180,7 +180,7 @@ fn function_key(plugin: &str, url: &str, document: u64) -> String {
 
 /// Opens (or brings forward) an add-in's task pane.
 pub fn open(app: &mut WordApp, plugin: &str, title: &str, url: &str, pane: Option<&str>) {
-    let k = key(plugin, pane, url);
+    let k = key(plugin, pane, url, app.session.document_id());
     match app.office.open.iter().position(|p| p.key == k) {
         Some(i) => {
             let document = app.session.document_id();
@@ -517,7 +517,7 @@ mod tests {
     fn function_pages_cannot_collide_with_a_task_pane() {
         assert_ne!(
             function_key("acme", "https://acme.example/functions.html", 1),
-            key("acme", Some("functions"), "https://acme.example/functions.html")
+            key("acme", Some("functions"), "https://acme.example/functions.html", 1)
         );
     }
 
