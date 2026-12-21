@@ -18,6 +18,19 @@ fn toggle(s: &mut Session, v: &Value, f: fn(&mut crate::ViewState) -> &mut bool)
 /// Returns the command specifications for the View ribbon tab and window management commands.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        // Viewport-only navigation: the UI changes the view offset, leaving the document caret
+        // and selection alone. These commands are available to keyboard and Quick Access Toolbar
+        // customization just like the other view commands.
+        CommandSpec::new("view.scrollUp", "Scroll Up", "View › Navigation", |s, _| {
+            s.push_ui_request(json!({"viewScroll": "up", "document": s.document_id()}));
+            Ok(json!({"scroll": "up"}))
+        })
+        .pure(),
+        CommandSpec::new("view.scrollDown", "Scroll Down", "View › Navigation", |s, _| {
+            s.push_ui_request(json!({"viewScroll": "down", "document": s.document_id()}));
+            Ok(json!({"scroll": "down"}))
+        })
+        .pure(),
         CommandSpec::new("view.marks", "Show/Hide ¶", "Home › Paragraph", |s, v| {
             let r = toggle(s, v, |x| &mut x.marks);
             s.relayout();

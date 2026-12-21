@@ -229,6 +229,8 @@ pub struct CanvasState {
     pub(crate) ink_ui: crate::ink::InkUi,
     /// Synchronous Scrolling (#322): document points the partner window scrolled, still to apply…
     pub(crate) sync_in: f32,
+    /// Viewport steps requested by commands since the last canvas pass.
+    pub(crate) pending_scroll: i32,
     /// …and this window's own scrolling since the last frame, for the partner.
     pub(crate) sync_out: f32,
     /// Screen rects of the comment balloons last frame (for the control channel and tests).
@@ -509,6 +511,7 @@ impl Default for CanvasState {
             erasing: None,
             ink_ui: Default::default(),
             sync_in: 0.0,
+            pending_scroll: 0,
             sync_out: 0.0,
             balloon_rects: Vec::new(),
             table_tool: None,
@@ -620,6 +623,13 @@ fn hold_scroll_for_preview(app: &mut WordApp, offset: &mut (f64, f64)) -> bool {
     }
     *offset = *app.canvas.preview_scroll.get_or_insert(*offset);
     true
+}
+
+/// The explicit command step is a fraction of the available viewport. Only an unavailable or
+/// invalid viewport uses the conventional fallback height.
+fn command_scroll_delta(viewport_height: f32, steps: i32) -> f64 {
+    let height = if viewport_height.is_finite() && viewport_height > 0.0 { viewport_height } else { 480.0 };
+    f64::from(steps) * f64::from(height * 0.8)
 }
 
 /// The selection's rects by page, in page points, from the layout `layout` is of (the preview's while one shows).
@@ -821,6 +831,7 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
     let columns = Rect::from_min_max(full.min, pos2(full.max.x, (full.max.y - metrics.nav_bar).max(full.min.y)));
     let footer = Rect::from_min_max(pos2(full.min.x, columns.max.y), full.max);
     let mut state = std::mem::take(&mut app.canvas.reading);
+    state.turn(std::mem::take(&mut app.canvas.pending_scroll), layout.pages.len());
     // Read Mode sizes its columns itself: no view scale to rasterise at.
     // Read Mode edits nothing, so no page is rendered in the pass.
     let source = source::WordPages::new(app, layout, false, None, None, None);
@@ -890,10 +901,26 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     }
     // Scrolling the partner window did (Synchronous Scrolling, #322), in screen points at this zoom.
     let scale = state.zoom * f64::from(PX_PER_PT);
-    let synced = f64::from(std::mem::take(&mut app.canvas.sync_in)) * scale;
-    state.offset.1 += synced;
+    let steps = std::mem::take(&mut app.canvas.pending_scroll);
+    if steps == 0 {
+        let synced = f64::from(std::mem::take(&mut app.canvas.sync_in)) * scale;
+        state.offset.1 += synced;
+    } else if app.canvas.sync_in != 0.0 {
+        // Preserve the partner's accumulated movement for the next pass. Let this explicit
+        // command run against PageView's already-clamped state so its applied delta is measurable.
+        ui.ctx().request_repaint();
+    }
     let held = hold_scroll_for_preview(app, &mut state.offset);
+    // The command pass has no incoming sync to echo into the partner. A native gesture in a
+    // mixed pass still follows the existing reader-scroll path.
     let started_at = state.offset.1;
+    if steps != 0 {
+        // Move less than a full view so adjacent context stays visible. A preview pins its
+        // reference offset while text reflows, so include this explicit user step in that pin.
+        let delta = command_scroll_delta(app.canvas.shown.rect.height(), steps);
+        state.offset.1 += delta;
+        app.canvas.scroll_to_caret = false;
+    }
 
     let caret = layout.caret_on(&preview_sel(app).unwrap_or(app.session.sel_ends()).focus, app.session.page_hint);
     if let Some(c) = &caret
@@ -1083,7 +1110,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     }
     // The partner window follows this window's own scrolling, not a zoom's.
     let zoomed = (state.zoom - before.0).abs() > 1e-9 || state.fit != before.1;
-    if !zoomed && scale > 0.0 {
+    if !zoomed && scale > 0.0 && (out.scrolled || steps != 0) {
         app.canvas.sync_out += (moved_by_user / scale) as f32;
     }
     // A zoom the framework made (wheel, pinch) goes to the session; a fit shows its own zoom.
@@ -1126,6 +1153,11 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         app.canvas.focus_page(&ctx);
     }
     app.canvas.resident_pictures = out.resident_pictures();
+    // PageView has now clamped the requested position to its actual layout bounds. Preserve that
+    // applied position as the preview anchor so a later reverse command is not pinned beyond an edge.
+    if steps != 0 && held {
+        app.canvas.preview_scroll = Some(state.offset);
+    }
     app.canvas.view = state;
     if out.toggle_white_space {
         let _ = app.run("view.hideWhiteSpace", json!({"value": !app.session.view.hide_white_space}));
