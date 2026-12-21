@@ -394,6 +394,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         plugin.ensure_running().map_err(|e| CmdError::Failed(format!("can't start {plugin_id}: {e}")))?;
     }
     // The document: the open one (or `path`) to share; a new one (or `path`) to join.
+    let (previous_doc, previous_path, previous_name, previous_dirty) = (s.doc.clone(), s.path.clone(), s.file_name.clone(), s.dirty);
     match (&path, mode) {
         (Some(path), _) => {
             s.run("file.open", &json!({"path": path}))?;
@@ -424,12 +425,12 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
     } else if key.is_none()
         && let Some((state, owner)) = read_recovery(s, &plugin_id, &room)
     {
-        recovery_owned = true;
-        recovery_owner = owner;
         // Our own edits from before a crash: merged with the room's when it answers.
         if replica.apply_update(&state).is_ok()
             && let Ok(Some(r)) = replica.refresh(&s.doc)
         {
+            recovery_owned = true;
+            recovery_owner = owner;
             s.doc = r.doc;
             s.touch();
             s.clamp_selection();
@@ -465,9 +466,19 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         recovery_owned,
         recovery_owner,
     };
+    if let Err(e) = announce(&mut r) {
+        // A failed join must not leave the previously open document replaced by a blank one.
+        if mode == "join" {
+            s.doc = previous_doc;
+            s.path = previous_path;
+            s.file_name = previous_name;
+            s.dirty = previous_dirty;
+            s.touch();
+        }
+        return Err(CmdError::Failed(e));
+    }
     // A room's undo is the person's own: the document's history starts here.
     s.reset_history();
-    announce(&mut r).map_err(CmdError::Failed)?;
     let out =
         json!({"room": room, "clientId": client_id, "mode": mode, "state": if r.joining { "joining" } else { "connecting" }, "encrypted": encrypted});
     s.collab.room = Some(r);
