@@ -74,6 +74,7 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     // draft off the cards until Reopen, even when selection changes to another balloon.
     crate::panes::reconcile_active_comment_draft(app);
     let blocked_edit = if crate::panes::resolved_comment_draft(app).is_some() { app.canvas.comments.editing.take() } else { None };
+    let editing_before = app.canvas.comments.editing.is_some();
     // `PageView` already consumed `ui`'s vertical flow; scope the balloons to the canvas viewport so
     // `CommentBalloons` sizes its `Leaders` clip to `view` instead of a 0-height strip at the bottom.
     let shown = ui
@@ -94,6 +95,14 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
         app.canvas.comments.editing = Some(edit);
     } else {
         crate::panes::bind_balloon_comment_draft(app);
+        // `CommentBalloons` handles Escape/Cancel/Post after painting the card: rerun the pass so the
+        // closed inline editor is not left painted or in the accessibility tree for one extra frame.
+        if editing_before && app.canvas.comments.editing.is_none() {
+            ui.ctx().request_discard("comment balloon edit closed");
+            if !ui.ctx().will_discard() {
+                ui.ctx().request_repaint();
+            }
+        }
     }
     app.canvas.balloon_rects = shown.cards.iter().filter_map(|(t, r)| Some((app_id(*t)?, *r))).collect();
     let edits: Vec<_> = shown

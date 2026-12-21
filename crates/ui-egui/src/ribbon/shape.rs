@@ -88,7 +88,7 @@ pub(super) fn shape_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 Divider::horizontal().show(ui);
                 Menu::submenu_row(ui, tl!("Gradient"), |ui, _| gradient_menu(ui, app, fill.as_ref()));
             });
-            menu_button(ui, Button::new(tl!("Shape Outline")).icon(IconId::new("pen")), tl!("Shape Outline"), Some("shape.outline"), |ui, _| {
+            menu_button(ui, Button::new(tl!("Shape Outline")).icon(crate::icons::id("pen")), tl!("Shape Outline"), Some("shape.outline"), |ui, _| {
                 MenuItem::command(CommandRef::with_params("shape.outline", json!({"color": null}))).label(tl!("No Color")).show(ui);
                 crate::colors::menu(ui, app, Target::cmd("shape.outline"));
                 Divider::horizontal().show(ui);

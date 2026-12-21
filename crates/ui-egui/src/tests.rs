@@ -3947,8 +3947,8 @@ fn task_panes_share_an_edge_close_and_keep_the_styles_place() {
     h.state_mut().run("view.stylesPane", json!({"value": true})).unwrap();
     h.run_steps(3);
     let styles = *bars(&h).last().unwrap();
-    // The title row's menu action ("More actions") opens the pane's menu, which is the one named "Pane options".
-    click_button(&h, styles, "More actions");
+    // The title row's menu action ("{title} menu") opens the pane's menu, which is the one named "Pane options".
+    click_button(&h, styles, "Styles menu");
     h.run_steps(2);
     h.get_by_label("Float").click();
     h.run_steps(3);

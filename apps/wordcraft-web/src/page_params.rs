@@ -36,13 +36,18 @@ mod tests {
             (json!({"data": true, "region": [100, 200, 10, 20]}), json!({"region": [100, 200, 10, 20]})),
             (json!({"data": true, "viewport": "other"}), json!({"viewport": "other"})),
             (json!({"data": true, "path": "capture.png"}), json!({"data": true, "path": "capture.png"})),
-            (json!({"data": true, "path": null}), json!({"data": true, "path": null})),
-            (json!({"data": false}), json!({"data": false})),
             (json!({"data": "true"}), json!({"data": "true"})),
         ] {
             let params = control_params("ui.screenshot", input);
             assert_eq!(params, expected);
             assert!(ScreenshotParams::from_params(&params).is_err());
+        }
+        for (input, expected) in
+            [(json!({"data": true, "path": null}), json!({"data": true, "path": null})), (json!({"data": false}), json!({"data": false}))]
+        {
+            let params = control_params("ui.screenshot", input);
+            assert_eq!(params, expected);
+            assert!(ScreenshotParams::from_params(&params).is_ok());
         }
     }
 
