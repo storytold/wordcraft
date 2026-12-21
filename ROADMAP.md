@@ -207,6 +207,8 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 
 - 2026-11-24: Pasting a plain table over selected cells overwrites from the selection's top-left, even when the copy is wider than the selection (#6742).
 - 2026-12-06: Pasting tables keeps the author of a tracked cell merge held in earlier formatting (#9867).
+- 2026-11-24: A top gutter reserves space above the body and keeps its full width. Mirrored pages keep their inside gutter (#6822).
+
 - 2026-11-21: Layout: strict column balancing measures a kept paragraph again in each candidate column, so a float in one column does not make the paragraph skip another where it fits (#6821). Readiness estimates unchanged.
 
 - 2026-11-20: `.doc` import: Word 6.0 and Word 95 files open instead of being refused (#6307), read by craft-doc-binary (storytold/craft-libs#1351): text, paragraphs, fields, tables, paragraph styles, and character and paragraph formatting, each run's 8-bit text in the code page Word uses. Character styles, sections, headers and footers, notes and pictures are not read yet; files with East Asian text are refused. Readiness unchanged.
