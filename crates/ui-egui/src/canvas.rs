@@ -1100,6 +1100,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         let top = r.y0 + f64::from(c.top) * s;
         Some((c.page, top, top + f64::from(c.height) * s))
     });
+    let view_rect = body_view.map_or(body_rect, |v| v.rect);
     // A measuring run (the shell sizing its slots) places no pages, in a body measured without the slots around it: it
     // is not what the window shows, so the page stays as the last real run left it, as the ribbon keeps its last real
     // output. Stored, it made the next real run find the body moved and the status bar's page changed, and ask for
@@ -1114,7 +1115,6 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             .and_then(|p| Some(out.layout.rects.get(p.page)?.y0 - f64::from(p.rect.min.y - view_area.min.y)))
             .unwrap_or(state.offset.1);
         app.canvas.viewed_page = Some(viewed_page(caret_span, top, &out.layout, f64::from(view_area.height())));
-        let view_rect = body_view.map_or(body_rect, |v| v.rect);
         // The same places two passes running: the view is at rest, and these are the places pictures are made for.
         let placed = |pages: &[PlacedPage]| pages.iter().map(|p| (p.page, p.rect)).collect::<Vec<_>>();
         let now = placed(&out.pages);
