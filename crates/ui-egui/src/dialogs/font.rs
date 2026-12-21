@@ -452,11 +452,11 @@ fn tick(ui: &mut Ui, value: &mut bool, label: &str) -> bool {
     }
 }
 
-/// Leave ordinary scrolling to the view. Alt-scroll steps the focused field under the pointer.
+/// Scrolling belongs to the dialog, even when a number has focus.
 fn font_number(ui: &mut Ui, field: NumberField<'_>) {
     with_env(
         ui,
-        |set| set.wheel = Some(WheelScope::AltStep),
+        |set| set.wheel = Some(WheelScope::Scroll),
         |ui| {
             field.step_arrows(StepArrows::Trailing).show(ui);
         },
@@ -493,10 +493,7 @@ impl WordForm for FontForm {
                 let latin = if self.asian { tl!("Latin text font:") } else { tl!("Font:") };
                 font_row(ui, Label::from(latin), &mut self.font, &self.catalog, &mut self.settings, self.shown_as.as_deref(), asks);
                 Text::new(Label::from(tl!("Size:"))).show(ui);
-                font_number(
-                    ui,
-                    NumberField::new(Label::from(tl!("Size:")), Bind::bound(&mut self.size)).unit_kind(UnitKind::Points).range(1.0..=1638.0),
-                );
+                NumberField::new(Label::from(tl!("Size:")), Bind::bound(&mut self.size)).unit_kind(UnitKind::Points).range(1.0..=1638.0).show(ui);
                 Text::new(Label::from(tl!("Font color:"))).show(ui);
                 let face = if dark_paper(self.paper.unwrap_or(Rgb(255, 255, 255))) {
                     craft::theme::Srgba::rgb(1.0, 1.0, 1.0)

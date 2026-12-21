@@ -3803,55 +3803,44 @@ fn modify_style_for_new_documents_with_a_read_only_template() {
     assert_eq!((&fields["italic"], &fields["newDocuments"]), (&json!(true), &json!(true)), "with the user's edits");
 }
 
-/// Option-scroll is an explicit edit only over the focused field. Releasing Option must stop stepping immediately.
+/// Even a focused number field leaves both the mouse wheel and trackpad to the view.
 #[test]
-fn formatting_fields_take_option_scroll_only_under_the_pointer() {
+fn formatting_fields_ignore_scroll_and_keep_arrow_keys() {
     use egui::{Modifiers, MouseWheelSource, MouseWheelUnit, accesskit::Role};
-    for (dialog, label) in [("font", "Size:"), ("paragraph", "Spacing before")] {
+
+    for (dialog, label) in [("font", "Spacing (pt):"), ("font", "Points and above"), ("paragraph", "Spacing before")] {
+        let mut app = app_with("Kilns");
+        let _ = app.run("select.all", json!({}));
+        let _ = app.run("format.set", json!({"props": {"kern": 14, "spacing": 2}}));
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        open_named(&mut h, dialog, json!({}));
+        h.run_steps(3);
+        let value = |h: &egui_kittest::Harness<'_, WordApp>| {
+            h.get_by_role_and_label(Role::SpinButton, label).accesskit_node().numeric_value().expect("number")
+        };
+        let before = value(&h);
         for (source, unit, amount) in
             [(MouseWheelSource::Wheel, MouseWheelUnit::Line, 1.0), (MouseWheelSource::Trackpad, MouseWheelUnit::Point, 30.0)]
         {
-            let mut h = app_harness(app_with("Kilns"));
-            h.run_steps(2);
-            open_named(&mut h, dialog, json!({}));
-            h.run_steps(3);
-            let value = |h: &egui_kittest::Harness<'_, WordApp>| {
-                h.get_by_role_and_label(Role::SpinButton, label).accesskit_node().numeric_value().expect("number")
-            };
-            let scroll = |h: &mut egui_kittest::Harness<'_, WordApp>, pos, modifiers, dy| {
-                h.event(egui::Event::PointerMoved(pos));
+            for modifiers in [Modifiers::NONE, Modifiers::ALT] {
+                let field = h.get_by_role_and_label(Role::SpinButton, label);
+                field.click();
+                h.run_steps(3);
+                let field = h.get_by_role_and_label(Role::SpinButton, label);
+                assert!(field.is_focused(), "{label} has focus");
+                h.event(egui::Event::PointerMoved(field.rect().center()));
                 h.step();
-                h.event(egui::Event::MouseWheel { unit, delta: egui::vec2(0.0, dy), phase: egui::TouchPhase::Move, modifiers, source });
-                h.run_steps(2);
-            };
-            let field = h.get_by_role_and_label(Role::SpinButton, label);
-            let center = field.rect().center();
-            let before = value(&h);
-            assert!(!field.is_focused());
-            scroll(&mut h, center, Modifiers::ALT, amount);
-            assert_eq!(value(&h), before, "hover must not edit {label}");
-            h.get_by_role_and_label(Role::SpinButton, label).click();
-            h.run_steps(3);
-            assert!(h.get_by_role_and_label(Role::SpinButton, label).is_focused());
-            scroll(&mut h, center, Modifiers::NONE, amount);
-            assert_eq!(value(&h), before, "plain {source:?} must not edit {label}");
-            h.get_by_role_and_label(Role::SpinButton, label).click();
-            h.run_steps(3);
-            scroll(&mut h, center, Modifiers::ALT, amount);
-            let raised = value(&h);
-            assert!(raised > before, "Option + {source:?} should increase {label}");
-            scroll(&mut h, center, Modifiers::NONE, amount);
-            assert_eq!(value(&h), raised, "releasing Option should stop the edit");
-            scroll(&mut h, egui::pos2(20.0, 20.0), Modifiers::ALT, amount);
-            assert_eq!(value(&h), raised, "scrolling away must not edit {label}");
-            h.get_by_role_and_label(Role::SpinButton, label).click();
-            h.run_steps(3);
-            scroll(&mut h, center, Modifiers::ALT, -amount);
-            assert!(value(&h) < raised, "Option + {source:?} should decrease {label}");
-            let lowered = value(&h);
-            h.key_press(egui::Key::ArrowUp);
-            h.run_steps(3);
-            assert!(value(&h) > lowered, "ArrowUp still steps {label}");
+                h.event(egui::Event::MouseWheel { unit, delta: egui::vec2(0.0, amount), phase: egui::TouchPhase::Move, modifiers, source });
+                h.run_steps(3);
+                assert_eq!(value(&h), before, "{source:?} with {modifiers:?} must not edit {label}");
+            }
         }
+        h.key_press(egui::Key::ArrowUp);
+        h.run_steps(3);
+        assert!(value(&h) > before, "ArrowUp still steps {label}");
+        h.key_press(egui::Key::ArrowDown);
+        h.run_steps(3);
+        assert_eq!(value(&h), before, "ArrowDown reverses the step for {label}");
     }
 }
