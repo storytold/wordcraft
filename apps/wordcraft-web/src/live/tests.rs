@@ -129,11 +129,13 @@ fn the_shell_config_and_odd_users_work_too() {
     assert_eq!(c.api, "", "not an http URL");
     assert_eq!(c.interface_language(), None);
     let long = "x".repeat(500);
-    let c = Config::from_json(&json!({"ws": "ws://h/ws/r", "room": "r", "token": "t", "user": {"id": long, "name": "a\u{0}b"}})).unwrap();
+    let c = Config::from_json(&json!({"ws": "ws://127.0.0.1/ws/r", "room": "r", "token": "t", "user": {"id": long, "name": "a\u{0}b"}})).unwrap();
     assert_eq!(c.user["id"].as_str().unwrap().chars().count(), 128);
     assert_eq!(c.user["name"], "ab");
+    let insecure = Config::from_json(&json!({"ws": "ws://live.example/ws/r", "room": "r", "token": "secret"}));
+    assert!(insecure.is_err(), "credentials over plain ws:// off loopback are refused");
     for lang in ["de", "de_AT", "fr_FR"] {
-        let c = Config::from_json(&json!({"ws": "ws://h/ws/r", "room": "r", "token": "t", "lang": lang})).unwrap();
+        let c = Config::from_json(&json!({"ws": "ws://127.0.0.1/ws/r", "room": "r", "token": "t", "lang": lang})).unwrap();
         // Only languages the build has a catalog for (craft-i18n's, from CRAFT_I18N_DIR).
         let built = wordcraft_ui_egui::i18n::normalize_pref(&lang[..2]).is_some();
         assert_eq!(c.interface_language().is_some(), built, "{lang}");
@@ -240,7 +242,7 @@ impl Room {
             self.lease = Some(token.clone());
         }
         let cfg = Config::from_json(&json!({
-            "ws": "ws://live.test/ws/nc%3Acloud%3A1", "room": "nc:cloud:1", "token": token,
+            "ws": "wss://live.test/ws/nc%3Acloud%3A1", "room": "nc:cloud:1", "token": token,
             "user": {"id": user, "name": format!("{user} name"), "color": "#3B7DD8"},
             "role": if edit { "edit" } else { "view" }, "seed": seed,
             "file": "http://live.test/api/v1/rooms/nc%3Acloud%3A1/file", "name": self.file_name,

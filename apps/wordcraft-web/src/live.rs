@@ -294,8 +294,9 @@ impl Config {
     pub fn from_json(v: &Json) -> Result<Config, String> {
         let s = |k: &str| v.get(k).and_then(Json::as_str).unwrap_or("").trim().to_string();
         let ws = s("ws");
-        if !(ws.starts_with("wss://") || ws.starts_with("ws://")) || ws.len() > 4096 {
-            return Err("craft-live: `ws` isn't a WebSocket URL".into());
+        let loopback = ws.starts_with("ws://127.0.0.1") || ws.starts_with("ws://localhost");
+        if !(ws.starts_with("wss://") || loopback) || ws.len() > 4096 {
+            return Err("craft-live: `ws` must use wss:// (plain ws:// only on loopback)".into());
         }
         let room = s("room");
         if room.is_empty() || room.chars().count() > 256 || room.chars().any(char::is_control) {
