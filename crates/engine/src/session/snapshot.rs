@@ -10,6 +10,8 @@ pub(crate) struct ReplacementState {
     disk_stamp: Option<crate::io::FileStamp>,
     #[cfg(not(target_arch = "wasm32"))]
     recovery: crate::recovery::Slot,
+    macros_enabled: bool,
+    location_label: Option<String>,
 }
 
 impl Session {
@@ -22,6 +24,8 @@ impl Session {
             disk_stamp: self.disk_stamp.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             recovery: self.recovery_slot.clone(),
+            macros_enabled: self.macros_enabled,
+            location_label: self.location_label.clone(),
         }
     }
 
@@ -35,6 +39,8 @@ impl Session {
         {
             self.recovery_slot = state.recovery;
         }
+        self.macros_enabled = state.macros_enabled;
+        self.location_label = state.location_label;
     }
 
     /// Replace the document (open/new).

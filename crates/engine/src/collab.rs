@@ -849,8 +849,9 @@ fn flush(s: &mut Session, r: &mut Room, join: bool) {
         }
         Err(e) => {
             log::warn!("collab {}: {e}", r.room);
-            r.message = Some(e.to_string());
-            if e.to_string().contains("nested") {
+            let nested = e.to_string().contains("nested");
+            r.message = Some(if nested { format!("this change can't be shared: {e}") } else { e.to_string() });
+            if nested {
                 // The local document is not representable in the room: take it back to the
                 // shared base and report the command as failed (#8297).
                 if let Some(b) = r.replica.base() {
