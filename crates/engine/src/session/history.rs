@@ -76,7 +76,8 @@ impl Session {
                 // current chat. Compare the undoable state without the chat.
                 let mut current = self.doc.clone();
                 current.chat = doc.chat.clone();
-                let changed = self.rev != rev && current != doc;
+                let formatting_changed = self.pending != pending;
+                let changed = (self.rev != rev && current != doc) || formatting_changed;
                 if self.document_id != document_before {
                     // The closure switched documents: the new document keeps its own history;
                     // never install the previous document's snapshot in it (#8297).
