@@ -79,6 +79,7 @@ impl Session {
     /// Redo are the person's own; while the session's document is read-only (joining, a viewer)
     /// commands that change it are refused.
     pub fn run(&mut self, id: &str, params: &Value) -> Result<Value, CmdError> {
+        let dirty_before = self.dirty;
         if self.collab.room.is_some() {
             if self.depth == 0
                 && let Some(r) = crate::collab::intercept(self, id, params)

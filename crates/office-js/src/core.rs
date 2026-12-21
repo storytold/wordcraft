@@ -109,11 +109,13 @@ struct Ref {
     failed: bool,
     /// A pin (load of the id) is in flight: later actions must wait for it, not queue another.
     inflight: bool,
+    /// A timeout left the outcome unknown: the proxy must not be pinned again.
+    terminal: bool,
 }
 
 impl Ref {
     fn unpinned(&self) -> bool {
-        !self.inflight && self.action.is_none() && self.id.is_none() && self.nav.is_some()
+        !self.inflight && !self.terminal && self.action.is_none() && self.id.is_none() && self.nav.is_some()
     }
 }
 
@@ -306,14 +308,14 @@ impl Ctx {
     /// `insertText`); the path naming the new object, before and after the sync.
     pub fn call_creating(&mut self, path: &[Json], method: &str, args: Vec<Json>, named: Named) -> Path {
         let i = self.push(json!({"op": "call", "path": path, "method": method, "args": args}));
-        self.refs.push(Ref { named, action: Some(i), id: None, nav: None, failed: false, inflight: false });
+        self.refs.push(Ref { named, action: Some(i), id: None, nav: None, failed: false, inflight: false, terminal: false });
         named.path(json!({"ref": self.refs.len() - 1}))
     }
 
     /// The path naming the object the steps `nav` reach (`getSelection()`, `getNext()`), pinned
     /// by the first action that uses it.
     pub fn navigate(&mut self, nav: Path, named: Named) -> Path {
-        self.refs.push(Ref { named, action: None, id: None, nav: Some(nav), failed: false, inflight: false });
+        self.refs.push(Ref { named, action: None, id: None, nav: Some(nav), failed: false, inflight: false, terminal: false });
         named.path(json!({"ref": self.refs.len() - 1}))
     }
 
@@ -345,16 +347,28 @@ impl Ctx {
         let mut ready = Vec::new();
         let mut held = Vec::new();
         let mut map = HashMap::new();
+        let mut held_map = HashMap::new();
         for (old, a) in queue.into_iter().enumerate() {
             let waiting = a.get("path").and_then(Json::as_array).is_some_and(|path| {
                 refs_in(path)
                     .any(|r| self.refs.get(r).is_some_and(|x| x.inflight || (x.action.is_none() && x.id.is_none() && x.nav.is_none() && !x.failed)))
             });
             if waiting {
+                held_map.insert(old, held.len());
                 held.push(a);
             } else {
                 map.insert(old, ready.len());
                 ready.push(a);
+            }
+        }
+        let mut emitted = Vec::new();
+        for (r, x) in self.refs.iter_mut().enumerate() {
+            let Some(old) = x.action else { continue };
+            if let Some(new) = map.get(&old).copied() {
+                x.action = Some(new);
+                emitted.push((r, new));
+            } else if let Some(new) = held_map.get(&old).copied() {
+                x.action = Some(new);
             }
         }
         for a in &mut ready {
@@ -372,12 +386,12 @@ impl Ctx {
             *i = map[i];
         }
         let mut refs = Vec::new();
-        for (r, x) in self.refs.iter_mut().enumerate() {
-            let Some(old) = x.action else { continue };
-            let Some(new) = map.get(&old).copied() else { continue };
-            x.action = None;
-            if x.nav.is_some() {
-                x.inflight = true;
+        for (r, new) in emitted {
+            if let Some(x) = self.refs.get_mut(r) {
+                x.action = None;
+                if x.nav.is_some() {
+                    x.inflight = true;
+                }
             }
             refs.push((r, new));
         }
@@ -392,6 +406,7 @@ impl Ctx {
             if let Some(x) = self.refs.get_mut(r) {
                 x.failed = true;
                 x.inflight = false;
+                x.terminal = true;
             }
         }
     }
