@@ -152,6 +152,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 
 ## Progress log
 
+- 2026-12-21: Layout: the header rows of a table nested in a cell aren't cut where a page ends and, in Word 2013 layout, don't stay there without the start of the row below them.
 - 2026-12-20: AutoFit tables no longer squeeze neighbouring text columns because of paragraph indents in empty unnumbered cells (part of #11535).
 - 2026-12-20: Newly opened document windows inherit the most recently active window’s maximized state along with its cascade placement (#11593).
 
@@ -335,8 +336,6 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 - 2026-11-03: Size keeps the side it isn't asked to change (#5469): typing only the width of a straight line keeps its height of 0 instead of making it 1 pt; the 1–4000 pt limits apply only to the sides a `picture.size` call changes. Readiness unchanged.
 - 2026-11-03: Find and Replace: a keyboard apostrophe also finds typographic single quotes, so smart-quoted typing stays searchable (#5388). Regex, wildcards, literal searches and numeric character codes remain exact. Original UTF-8 match ranges and replacement spelling are preserved; readiness unchanged.
 - 2026-11-03: Security: XLSX import finds each sheet's worksheet part through an index of the workbook's relationships, built once, instead of searching every relationship for every sheet. Readiness unchanged.
-- 2026-12-21: Layout: the header rows of a table nested in a cell aren't cut where a page ends
-  and, in Word 2013 layout, don't stay there without the start of the row below them.
 - 2026-11-03: Layout: a row of a nested table marked Can't Split isn't split with its outer row any more. The outer row moves to the next page whole when that row comes first in it, as Word does (docxide-pdf `nested-first-row-*-cant1`), and otherwise splits above it (inferred, not yet checked in Word); on a fresh page a nested row taller than the room still splits rather than running into the margin. Readiness unchanged.
 - 2026-11-03: Layout: no line break between a full stop and an opening parenthesis. UAX #14 allows one there, Word doesn't: `29.05.2023г.(оформление ЗУ)` and `2023.(Example detail)` now wrap whole at the space before, as in the docxide-pdf `dot-open-token*` Word references. Readiness unchanged.
 - 2026-11-03: Layout: before Word 2013 layout a floating table that may not overlap another and is moved below it keeps its own left edge, as Word places it, also when its first cell has no left margin; the layout took a zero margin for Word 2013 layout and stepped the table in by its distance from the text. Readiness unchanged.
@@ -1060,6 +1059,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 
 ## Revision history
 
+> 2026-12-21 · Progress log: a nested table's header rows aren't cut where a page ends; readiness estimates unchanged.
 > 2026-12-20 · Empty cell AutoFit width measurement (part of #11535); readiness estimates unchanged.
 > 2026-12-20 · New document windows retain the predecessor’s maximized state (#11593); readiness estimates unchanged.
 

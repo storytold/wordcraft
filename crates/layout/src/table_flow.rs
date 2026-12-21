@@ -183,13 +183,18 @@ struct NestedStart<'a> {
     whole: bool,
     /// Where its least height (at least) ends.
     least: f32,
-    /// The topmost lines of each of its cells: their paragraph, line range and top.
+    /// The topmost lines of each of its cells: their paragraph, line range and top. Turned text
+    /// isn't among them (see [`NestedStart::starts_above`]).
     cells: std::collections::BTreeMap<usize, (&'a ParaLayout, (usize, usize), f32)>,
 }
 
 impl NestedStart<'_> {
     /// Whether the row, or a first part of it, stands above `limit`. As in the split itself, a
     /// part leaves no cell empty whose first line would start above it.
+    /// Turned text has no say: Word never makes a row taller for it and wraps it again to fit the
+    /// part of its row on each page, so it doesn't run past the page's end, and beside a cell
+    /// whose first line does, turned text that fits doesn't keep the row there either (measured
+    /// in Word for Windows 16.0, modes 14 and 15).
     fn starts_above(&self, limit: f32) -> bool {
         if self.bottom <= limit + 0.01 {
             return true;
@@ -226,7 +231,9 @@ struct NestedRow<'a> {
     header: bool,
     /// The row right below them.
     below_headers: bool,
-    /// Where its lowest line ends.
+    /// Where its lowest line ends. Turned text doesn't count: Word wraps it to the height the
+    /// row's other text gives it, so it never makes a header row reach further down (measured
+    /// in modes 14 and 15).
     text_bottom: f32,
     cells: std::collections::BTreeMap<usize, (&'a ParaLayout, (usize, usize), f32)>,
 }

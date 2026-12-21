@@ -3,7 +3,7 @@
 //! Every expected page here is Word's own (Word for Windows 16.0.20625, exported to PDF, the
 //! same tables with lines of exactly 20 pt and borders of 0.5 pt).
 use crate::*;
-use wordcraft_doc::props::LineSpacing;
+use wordcraft_doc::props::{LineSpacing, TextDirection};
 use wordcraft_doc::{Row, Table, para_block};
 
 /// One-line paragraphs `{label}1`, `{label}2`, … each exactly 20 pt high.
@@ -52,7 +52,8 @@ fn nest(before: Vec<Arc<Block>>, rows: Vec<Row>) -> Row {
 }
 
 /// The table of `rows` with `room` points left above the page's end, in compatibility mode
-/// `mode`: each page's lines in reading order, a run of them as `H1-6`.
+/// `mode`: each page's lines in reading order, a run of them as `H1-6`. Turned text isn't
+/// listed: Word wraps it again to the part of its row on each page, which WordCraft doesn't.
 fn pages(rows: Vec<Row>, room: f32, mode: u32) -> String {
     let mut d = Document::new();
     d.body.clear();
@@ -70,7 +71,7 @@ fn pages(rows: Vec<Row>, room: f32, mode: u32) -> String {
             .items
             .iter()
             .filter_map(|it| match it {
-                Placed::Lines { story: StoryRef::Body, path, x, y, .. } => {
+                Placed::Lines { story: StoryRef::Body, path, x, y, turn, .. } if !turn.is_turned() => {
                     d.para(StoryRef::Body, path).map(|p| (*y, *x, p.plain_text())).filter(|(_, _, t)| !t.is_empty())
                 }
                 _ => None,
@@ -171,6 +172,42 @@ fn the_row_below_nested_header_rows_starts_as_a_split_row_does() {
         (body.props.height, body.props.height_rule) = (Some(240.0), rule);
         let l = pages(vec![nest(vec![], vec![header(lines("H", 2)), body])], 130.0, 15);
         assert_eq!(l, "X1 | H1-2 B1-2 E1 Z1", "{rule:?}");
+    }
+}
+
+#[test]
+fn turned_text_in_the_row_below_nested_header_rows_has_no_say() {
+    let two_cells = |a: Vec<Arc<Block>>, b: Vec<Arc<Block>>| {
+        let mut t = Table::new(1, 2, 200.0);
+        t.rows[0].cells[0].blocks = a;
+        t.rows[0].cells[1].blocks = b;
+        t.rows.remove(0)
+    };
+    // Turned text of `words` words beside `other`.
+    let body = |dir: TextDirection, words: usize, other: Vec<Arc<Block>>| {
+        let mut r = two_cells(vec![line(&vec!["Vertical"; words].join(" "), 20.0)], other);
+        r.cells[0].props.text_direction = dir;
+        r
+    };
+    let rows = |b: Row| {
+        let mut head = two_cells(lines("H", 1), lines("I", 1));
+        head.props.header = true;
+        vec![nest(lines("T", 2), vec![head, b])]
+    };
+    // Turned text that fits doesn't keep the row on the page when the other cell's first line,
+    // below its space before, runs past the page's end.
+    let low = || {
+        let mut p = Paragraph::with_text("B1", Default::default());
+        (p.props.space_before, p.props.space_after, p.props.line_spacing) = (Some(200.0), Some(0.0), Some(LineSpacing::Exactly(20.0)));
+        vec![para_block(p)]
+    };
+    for dir in [TextDirection::Down, TextDirection::Up] {
+        assert_eq!(both(|| rows(body(dir, 1, low()))), ["X1 T1-2 | H1 I1 B1 E1 Z1", "X1 T1-2 H1 I1 | B1 E1 Z1"], "{dir:?}");
+    }
+    // Turned text running past the page's end doesn't stop the row starting: the text above
+    // the nested table stays too.
+    for dir in [TextDirection::Down, TextDirection::Up] {
+        assert_eq!(both(|| rows(body(dir, 6, lines("B", 12)))), ["X1 T1-2 H1 I1 B1-3 | B4-12 E1 Z1"; 2], "{dir:?}");
     }
 }
 
