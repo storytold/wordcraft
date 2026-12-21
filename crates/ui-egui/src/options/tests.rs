@@ -431,6 +431,22 @@ fn screen_paper_color_options_round_trip_and_work_without_a_document() {
     assert_eq!(b.session.prefs.paper_color, PaperColor::Cream);
 }
 
+#[test]
+fn default_font_options_work_when_no_document_is_open() {
+    let mut a = app();
+    a.session.normal_store = Some(wordcraft_engine::normal_template::MemoryStore::new());
+    a.start_screen();
+    assert!(!a.has_document());
+    a.run("defaults.font", json!({"name": "Inter", "size": 18.0})).unwrap();
+    assert!(!a.has_document(), "setting a default does not open a document");
+    let values = a.run("defaults.font", json!({})).unwrap();
+    assert_eq!(values["name"], "Inter");
+    assert_eq!(values["size"], 18.0);
+    a.run("file.new", json!({})).unwrap();
+    let normal = a.session.doc.styles.resolve_char(Some("Normal"), &Default::default());
+    assert_eq!((normal.font.as_str(), normal.size), ("Inter", 18.0));
+}
+
 /// #5840: File › Options › Proofing has the Dictionary file setting.
 #[test]
 fn proofing_custom_dictionary_file_setting_is_visible() {
