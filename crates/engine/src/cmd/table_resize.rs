@@ -31,7 +31,7 @@ const MAX_LEN: f32 = 1584.0;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec::new("table.resizeDrag", "Resize Table by Dragging", "Table Layout › Cell Size", resize_drag).params(
-        r#"{"page": n, "x": pt, "y": pt, "toX": pt, "toY": pt, "shift"?: bool, "ctrl"?: bool, "reach"?: pt} (a mouse drag in page points, 0-based page, starting on a table border or the resize handle: a column border moves (the column to its right gives or takes the difference, so the table keeps its width; with ctrl the columns right of it share it in proportion; with shift, or on the table's right edge, only the column left of it changes); the table's left edge moves a left-aligned table's indent, the first column making up the difference (a centred or right-aligned table keeps its alignment: only the first column changes); with cells of the table selected, a border of theirs moves only in their rows; a row's bottom border sets that row's height; the handle just outside the bottom-right corner scales every column and the rows on that page. A right-to-left table's are mirrored: its right edge is its start, the column left of a border makes up the difference, and the handle is past its bottom-left corner. `reach` (default 3) is how near the start has to be.)"#,
+        r#"{"page": n, "x": pt, "y": pt, "toX": pt, "toY": pt, "shift"?: bool, "ctrl"?: bool, "reach"?: pt} (a mouse drag in page points, 0-based page, starting on a table border or the resize handle: a column border moves (the column to its right gives or takes the difference, so the table keeps its width; with ctrl the columns right of it share it in proportion; with shift, or on the table's right edge, only the column left of it changes); the table's left edge moves a left-aligned table's indent, the first column making up the difference (a centred or right-aligned table keeps its alignment: only the first column changes); with cells of the table selected, a border of theirs moves only in their rows; a row's bottom border sets that row's height; the handle just outside the bottom-right corner scales every column and the rows on that page (all rows across pages when the whole top-level body table is selected). A right-to-left table's are mirrored: its right edge is its start, the column left of a border makes up the difference, and the handle is past its bottom-left corner. `reach` (default 3) is how near the start has to be.)"#,
     )]
 }
 
@@ -165,6 +165,13 @@ impl ResizeTarget {
         if self.rtl { self.cols.iter().rev().map(|x| -x).collect() } else { self.cols.clone() }
     }
 
+    /// The vertical scale of a corner drag, measured against the visible handle fragment.
+    fn corner_height_scale(&self, dy: f32) -> f32 {
+        let dy = if dy.is_finite() { dy.clamp(-MAX_LEN, MAX_LEN) } else { 0.0 };
+        let height = self.bottom() - self.top();
+        if height > 1.0 { ((height + dy) / height).clamp(0.01, 100.0) } else { 1.0 }
+    }
+
     /// The new widths and heights a drag that moved the pointer by (`dx`, `dy`) points gives;
     /// `share` says who makes up a column border's move (`true`: Shift is held). Widths are in
     /// grid order, from the table's start edge, and `indent_by` moves that edge: a right-to-left
@@ -218,9 +225,9 @@ impl ResizeTarget {
                 Plan { heights: vec![(row, (r.bottom - r.top + dy).clamp(MIN_ROW, MAX_LEN))], ..Plan::default() }
             }
             Edge::Corner => {
-                let (width, height) = (self.right() - self.left(), self.bottom() - self.top());
+                let width = self.right() - self.left();
                 let kx = if width > 1.0 { ((width + dx) / width).clamp(0.01, 100.0) } else { 1.0 };
-                let ky = if height > 1.0 { ((height + dy) / height).clamp(0.01, 100.0) } else { 1.0 };
+                let ky = self.corner_height_scale(dy);
                 let widths = ((kx - 1.0).abs() > 0.001).then(|| w.iter().map(|x| (x * kx).clamp(MIN_COL, MAX_LEN)).collect());
                 let heights = if (ky - 1.0).abs() > 0.001 {
                     self.rows.iter().map(|r| (r.row, ((r.bottom - r.top) * ky).clamp(MIN_ROW, MAX_LEN))).collect()
@@ -398,10 +405,10 @@ pub(crate) fn cell_boxes(l: &DocLayout, page: usize) -> Vec<CellBox> {
 
 /// The drawn geometry of one table on a page, from its cells' boxes: its grid lines as drawn,
 /// left to right, and its rows.
-fn geometry(t: &Table, boxes: &[&CellBox]) -> Option<(Vec<f32>, Vec<DrawnRow>)> {
+fn geometry(t: &Table, boxes: &[&CellBox]) -> (Vec<f32>, Vec<DrawnRow>) {
     let n = t.cols();
     if n == 0 || n > wordcraft_doc::table::MAX_COLS || boxes.is_empty() {
-        return None;
+        return (Vec::new(), Vec::new());
     }
     // Lines are counted from the left as drawn. A right-to-left table's grid runs from its right
     // edge (`layout::table`), so a cell's left edge is the grid line it ends at, from the right.
@@ -430,8 +437,20 @@ fn geometry(t: &Table, boxes: &[&CellBox]) -> Option<(Vec<f32>, Vec<DrawnRow>)> 
             None => rows.push(DrawnRow { row: b.row, top: b.rect.y, bottom: b.rect.bottom(), edges: vec![g, end] }),
         }
     }
+    rows.sort_by_key(|r| r.row);
+    // A row whose every cell starts a vertical merge has only boxes that span further: it ends
+    // where the next row starts.
+    let tops: Vec<(usize, f32)> = rows.iter().map(|r| (r.row, r.top)).collect();
+    for (r, (next, top)) in rows.iter_mut().zip(tops.into_iter().skip(1)) {
+        if next == r.row.saturating_add(1) && top < r.bottom {
+            r.bottom = top.max(r.top);
+        }
+    }
     // A line no cell on this page ends at: between its drawn neighbours, as the grid shares it.
-    let (first, last) = (lines.first().copied().flatten()?, lines.last().copied().flatten()?);
+    // Skipped outer cells may leave no full grid to measure; row geometry is still available.
+    let (Some(first), Some(last)) = (lines.first().copied().flatten(), lines.last().copied().flatten()) else {
+        return (Vec::new(), rows);
+    };
     let weight = |i: usize| {
         let i = if rtl { n.saturating_sub(1).saturating_sub(i) } else { i };
         t.grid.get(i).copied().filter(|w| t.grid.len() == n && w.is_finite() && *w > 0.0).unwrap_or(1.0)
@@ -454,16 +473,7 @@ fn geometry(t: &Table, boxes: &[&CellBox]) -> Option<(Vec<f32>, Vec<DrawnRow>)> 
         }
         cols.push(x);
     }
-    rows.sort_by_key(|r| r.row);
-    // A row whose every cell starts a vertical merge has only boxes that span further: it ends
-    // where the next row starts.
-    let tops: Vec<(usize, f32)> = rows.iter().map(|r| (r.row, r.top)).collect();
-    for (r, (next, top)) in rows.iter_mut().zip(tops.into_iter().skip(1)) {
-        if next == r.row.saturating_add(1) && top < r.bottom {
-            r.bottom = top.max(r.top);
-        }
-    }
-    Some((cols, rows))
+    (cols, rows)
 }
 
 /// Every table drawn on a page, with its geometry there (`edge` is a placeholder).
@@ -480,7 +490,10 @@ pub(crate) fn tables_on(l: &DocLayout, doc: &Document, page: usize) -> Vec<Resiz
         .filter_map(|(story, path)| {
             let t = doc.table(story, path)?;
             let mine: Vec<&CellBox> = boxes.iter().filter(|b| b.story == story && b.table == *path).collect();
-            let (cols, rows) = geometry(t, &mine)?;
+            let (cols, rows) = geometry(t, &mine);
+            if cols.is_empty() {
+                return None;
+            }
             let ends_here = rows.last().is_some_and(|r| r.row + 1 == t.rows.len());
             let rtl = t.props.bidi_visual;
             Some(ResizeTarget { edge: Edge::Corner, story, table: path.clone(), cols, rows, ends_here, rtl, only: Vec::new() })
@@ -604,7 +617,24 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
     let mut target =
         resize_target(&l, &s.doc, page, x, y, reach).ok_or_else(|| CmdError::Failed("there's no table border or resize handle there".into()))?;
     target.limit_to_selection(s, y);
-    let plan = target.plan(to_x - x, to_y - y, share);
+    let mut plan = target.plan(to_x - x, to_y - y, share);
+    // Whole-table selection extends a corner drag beyond the handle's page. A top-level body
+    // table is laid out in document order; repeated header/footer stories and nested tables in
+    // repeated parent rows can have multiple independent copies of the same table path.
+    let whole_table = target.edge == Edge::Corner
+        && !plan.heights.is_empty()
+        && target.story == StoryRef::Body
+        && target.story == s.sel.focus.story
+        && target.table.0.len() == 1
+        && super::table::selected_table(s).as_ref() == Some(&target.table);
+    if whole_table {
+        let drawn = whole_table_heights(&l, &s.doc, &target);
+        if s.doc.table(target.story, &target.table).is_none_or(|t| drawn.len() != t.rows.len()) {
+            return Err(CmdError::Failed("could not measure every row of the selected table".into()));
+        }
+        let ky = target.corner_height_scale(to_y - y);
+        plan.heights = drawn.into_iter().map(|(r, h)| (r, (h * ky).clamp(MIN_ROW, MAX_LEN))).collect();
+    }
     if plan.widths.is_none() && plan.heights.is_empty() && plan.cells.is_empty() {
         return sel_result(s);
     }
@@ -648,11 +678,12 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
     // (and which depend on the table style), and an exact one the bottom margin: measure what the
     // rows came to and take the extra off once. A row its text holds taller keeps the dragged
     // height.
-    let drawn = drawn_heights(&s.layout(), &s.doc, page, &target);
+    let drawn = drawn_heights(&s.layout(), &s.doc, page, &target, whole_table);
     let mut fixed = Vec::new();
     let t = s.doc.table_mut(target.story, &target.table)?;
     for (r, want) in &plan.heights {
-        let Some(got) = drawn.iter().find(|(i, _)| i == r).map(|(_, h)| *h) else { continue };
+        let Ok(i) = drawn.binary_search_by_key(r, |(row, _)| *row) else { continue };
+        let got = drawn[i].1;
         if let Some(row) = t.rows.get_mut(*r)
             && matches!(row.props.height_rule, HeightRule::AtLeast | HeightRule::Exact)
             && got > want + 0.05
@@ -665,10 +696,10 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
         return sel_result(s);
     }
     touch(s, &target)?;
-    let again = drawn_heights(&s.layout(), &s.doc, page, &target);
+    let again = drawn_heights(&s.layout(), &s.doc, page, &target, whole_table);
     let t = s.doc.table_mut(target.story, &target.table)?;
     for (r, want, got) in fixed {
-        let now = again.iter().find(|(i, _)| *i == r).map_or(got, |(_, h)| *h);
+        let now = again.binary_search_by_key(&r, |(row, _)| *row).map_or(got, |i| again[i].1);
         if now >= got - 0.05
             && let Some(row) = t.rows.get_mut(r)
         {
@@ -842,9 +873,44 @@ pub(crate) fn set_widths(t: &mut Table, widths: Vec<f32>) {
     }
 }
 
+/// Measure the selected body's logical rows through their laid-out fragments. A split body row
+/// contributes each fragment's height; a repeated leading header contributes its first only.
+fn whole_table_heights(l: &DocLayout, doc: &Document, target: &ResizeTarget) -> Vec<(usize, f32)> {
+    let Some(t) = doc.table(target.story, &target.table) else { return Vec::new() };
+    let headers = t.rows.iter().take_while(|r| r.props.header).count();
+    let mut heights = vec![None; t.rows.len()];
+    for page in 0..l.pages.len() {
+        let boxes = cell_boxes(l, page);
+        let mine: Vec<_> = boxes.iter().filter(|b| b.story == target.story && b.table == target.table).collect();
+        // A page may contain several flow regions, for instance in a multicolumn section.
+        // Cells arrive in row/cell order within each fragment, restarting at the header or a
+        // continuation row, or moving back to the top at a column break.
+        for fragment in mine.chunk_by(|a, b| (a.row == b.row && a.cell < b.cell) || (a.row < b.row && a.rect.y <= b.rect.y)) {
+            let (_, rows) = geometry(t, fragment);
+            for row in rows {
+                let height = row.bottom - row.top;
+                if let Some(total) = heights.get_mut(row.row)
+                    && height.is_finite()
+                    && height >= 0.0
+                {
+                    if row.row >= headers {
+                        *total = Some(total.unwrap_or(0.0) + height);
+                    } else if total.is_none() {
+                        *total = Some(height);
+                    }
+                }
+            }
+        }
+    }
+    heights.into_iter().enumerate().filter_map(|(r, h)| h.map(|h| (r, h))).collect()
+}
+
 /// The drawn height of each of the target table's rows on `page`, or the page a change moved
-/// the table to.
-fn drawn_heights(l: &DocLayout, doc: &Document, page: usize, target: &ResizeTarget) -> Vec<(usize, f32)> {
+/// the table to. Whole-table drags measure all pages again after repagination.
+fn drawn_heights(l: &DocLayout, doc: &Document, page: usize, target: &ResizeTarget, whole_table: bool) -> Vec<(usize, f32)> {
+    if whole_table {
+        return whole_table_heights(l, doc, target);
+    }
     tables_on(l, doc, drawn_page(l, page, target))
         .into_iter()
         .find(|t| t.story == target.story && t.table == target.table)
