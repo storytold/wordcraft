@@ -652,8 +652,9 @@ impl PreferencesModel for OptionsModel<'_> {
         ));
         let advanced = page_of("advanced", tl!("Advanced"), groups);
 
+        let dictation = PageSpec::custom("dictation", tl!("Dictation"));
         let agents = PageSpec::custom("agents", tl!("Agents"));
-        vec![general, display, proofing, save, language, accessibility, advanced, agents]
+        vec![general, display, proofing, save, language, accessibility, advanced, dictation, agents]
     }
 
     fn set(&mut self, key: &str, value: PrefValue) {
@@ -787,6 +788,9 @@ impl PreferencesModel for OptionsModel<'_> {
     }
 
     fn custom_page(&mut self, ui: &mut Ui, page: &str) -> bool {
+        if page == "dictation" {
+            return crate::dictation::settings_page(self.app, ui);
+        }
         if page != "agents" {
             return false;
         }

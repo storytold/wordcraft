@@ -46,6 +46,8 @@
   </array>
   <key>CFBundleDisplayName</key>
   <string>WordCraft</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Dictate writes what you say into your document. Speech is recognized on this Mac unless you choose an online speech service.</string>
   <key>CFBundleName</key>
   <string>WordCraft</string>
   <key>CFBundleExecutable</key>

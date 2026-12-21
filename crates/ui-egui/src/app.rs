@@ -145,6 +145,7 @@ impl WordApp {
             ime_origin: false,
             user_origin: false,
             read_aloud_error: None,
+            dictation_seen: ("off", None),
             autosave_path: None,
             autosave_choice: None,
             read_from: None,
@@ -447,6 +448,7 @@ impl WordApp {
         }
         zotero::poll(self, ctx);
         read_aloud::poll(self, ctx);
+        crate::dictation::poll(self, ctx);
         self.clear_stale_change_picture();
         let _ = self.poll_file_dialog();
         self.poll_open_with();

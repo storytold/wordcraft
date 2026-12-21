@@ -223,6 +223,8 @@ impl<'a> Exempt<'a> {
         note_global_names();
         let mut names: std::collections::HashSet<String> = GLOBAL_NAMES.with_borrow(Clone::clone);
         names.extend(app.session.doc.styles.styles.iter().map(|s| s.name.clone()));
+        // The speech models' names (File › Options › Dictation): the user's own.
+        names.extend(app.session.prefs.dictation.settings().models.into_iter().map(|m| m.name));
         // Fonts a document asks for, installed or not (the default fonts, whether bundled or not).
         names.extend([wordcraft_doc::styles::BODY_FONT, wordcraft_doc::styles::HEADING_FONT].map(str::to_string));
         // The selected SmartArt graphic's items (the Text Pane): document content.

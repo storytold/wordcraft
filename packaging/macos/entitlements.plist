@@ -5,5 +5,9 @@
      command line and drag-and-drop). Add exceptions here only with a reason in a comment. -->
 <plist version="1.0">
 <dict>
+    <!-- Dictate (Home › Voice) records the microphone; the hardened runtime blocks audio input
+         without this. macOS still asks the user (NSMicrophoneUsageDescription in Info.plist). -->
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
 </dict>
 </plist>

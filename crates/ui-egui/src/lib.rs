@@ -39,6 +39,7 @@ pub mod control;
 pub mod credits;
 pub mod crop;
 pub mod dialogs;
+pub mod dictation;
 pub mod documents;
 pub mod equation_tab;
 pub mod file_dialogs;
@@ -569,6 +570,8 @@ pub struct WordApp {
     /// Read Aloud: the start of the sentence the caret was last moved to, and the last error shown.
     pub(crate) read_aloud_at: Option<wordcraft_engine::doc::Pos>,
     pub(crate) read_aloud_error: Option<String>,
+    /// Dictate: the status and error last shown, so each is shown once.
+    pub(crate) dictation_seen: (&'static str, Option<String>),
     /// The file the document was last explicitly saved to in this session.
     autosave_path: Option<std::path::PathBuf>,
     /// The document's explicit AutoSave switch choice. None follows the shared preference

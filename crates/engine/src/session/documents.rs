@@ -286,6 +286,7 @@ impl Session {
             building_blocks: _,
             ui_requests: _,
             read_aloud: _,
+            dictation: _,
             prefs: _,
             system_region: _,
             keymap: _,

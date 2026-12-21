@@ -1,0 +1,34 @@
+[package]
+name = "wordcraft-speech"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WordCraft speech recognition on the user's own computer: microphone audio, voice activity detection (Silero, GigaAM) and recognizers (Whisper, GigaAM) in pure Rust"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+log = { workspace = true }
+thiserror = { workspace = true }
+
+# The models and the microphone exist on the desktop only; the web build compiles an empty crate.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Whisper and GigaAM run in candle (pure Rust; Metal on Apple silicon).
+candle-core = "0.11"
+candle-nn = "0.11"
+candle-transformers = "0.11"
+# Silero VAD is a small ONNX graph that tract runs on the CPU.
+tract-onnx = "0.22"
+# Microphone input.
+cpal = "0.18"
+# Online speech services (the version craft-libs' updater already uses).
+ureq = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Speech service keys in the login Keychain (already in the build through rustls).
+security-framework = "3"
+candle-core = { version = "0.11", features = ["metal"] }
+candle-nn = { version = "0.11", features = ["metal"] }
+candle-transformers = { version = "0.11", features = ["metal"] }
