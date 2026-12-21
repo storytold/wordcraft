@@ -1121,6 +1121,7 @@ impl Session {
         let mut merged = false;
         // Merge another disconnected session's checkpoint under the same lock as the write, so
         // its offline edits are neither displaced nor torn.
+        let lease = self.collab.room.as_ref().map(Room::client_id).unwrap_or(0);
         let mut bytes = [0u8; 8];
         let owner = if wordcraft_collab::random_bytes(&mut bytes).is_ok() {
             u64::from_le_bytes(bytes)
@@ -1128,6 +1129,8 @@ impl Session {
             self.collab.room.as_ref().map(Room::client_id).unwrap_or(0)
         };
         let result = room_file::update(&dir, &recovery_name(&plugin, &room), |old| {
+            let name = recovery_name(&plugin, &room);
+            let _ = room_file::renew_lease_locked(&dir, &name, lease, 120_000);
             if let Some(text) = old
                 && let Ok(v) = serde_json::from_str::<Json>(&text)
                 && v.get("room").and_then(Json::as_str) == Some(room.as_str())
@@ -1149,7 +1152,6 @@ impl Session {
         } else if let Some(r) = self.collab.room.as_mut().filter(|r| r.room == room) {
             r.recovery_owned = true;
             r.recovery_owner = owner;
-            let _ = room_file::renew_lease(&dir, &recovery_name(&plugin, &room), r.client_id(), 120_000);
             if merged {
                 sync1(r);
             }

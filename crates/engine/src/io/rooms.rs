@@ -116,6 +116,11 @@ pub fn renew_lease(dir: &Path, name: &str, owner: u64, ttl_ms: u64) -> Result<()
     with_lock(dir, ".leases", || renew_lease_inner(dir, name, owner, ttl_ms))?
 }
 
+/// Renews a lease where the caller already holds the checkpoint lock.
+pub fn renew_lease_locked(dir: &Path, name: &str, owner: u64, ttl_ms: u64) -> Result<(), String> {
+    renew_lease_inner(dir, name, owner, ttl_ms)
+}
+
 fn renew_lease_inner(dir: &Path, name: &str, owner: u64, ttl_ms: u64) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     private(dir);

@@ -420,9 +420,11 @@ pub fn parse_manifest(text: &str, host: &str) -> Result<Manifest, String> {
             .child("Requirements")
             .and_then(|r| r.child("Sets"))
             .map(|s| {
-                let default = s.attr("DefaultMinVersion").unwrap_or("1.1").to_string();
+                let default: String = s.attr("DefaultMinVersion").unwrap_or("1.1").chars().take(64).collect();
                 s.children("Set")
-                    .filter_map(|n| Some((n.attr("Name")?.trim().to_string(), n.attr("MinVersion").unwrap_or(&default).trim().to_string())))
+                    .filter_map(|n| {
+                        Some((n.attr("Name")?.trim().to_string(), n.attr("MinVersion").unwrap_or(&default).trim().chars().take(64).collect()))
+                    })
                     .filter(|(name, _)| !name.is_empty() && name.len() <= 128)
                     .take(MAX_REQUIREMENTS)
                     .collect()
