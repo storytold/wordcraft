@@ -11,8 +11,154 @@ use crate::math::{
 use crate::math_linear::{FUNCTION_NAMES, map_args};
 use crate::math_symbols::{name_of, symbol};
 
-#[derive(Clone, Debug, PartialEq)]
-enum Tok {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tok<'a> {
+    Cmd(&'a str),
+    Open,
+    Close,
+    Sup,
+    Sub,
+    Amp,
+    Row,
+    Ch(char),
+}
+
+/// Maximum characters read from a single LaTeX input.
+///
+/// Bounds AST allocation, optional-argument buffering, and worst-case parsing work on
+/// hostile or untrusted inputs (e.g. `equation.set`, `insert.equation`, `equation.convert`),
+/// matching [`crate::math_linear::parse`]'s 20,000-character limit.
+pub(crate) const MAX_LATEX_CHARS: usize = 20_000;
+
+/// Commands whose `{…}` argument is text, where spaces are part of the content.
+const TEXT_COMMANDS: &[&str] = &["text", "textrm", "mbox", "textnormal", "textbf", "textit"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextMode {
+    Math,
+    /// A text command was just read; its `{` starts text, where spaces count (#448).
+    ExpectTextGroup,
+    /// Inside a text argument at the given nested brace depth.
+    InText {
+        depth: u32,
+    },
+}
+
+struct Tokenizer<'a> {
+    rest: &'a str,
+    remaining: usize,
+    text_mode: TextMode,
+    last_was_space: bool,
+}
+
+impl<'a> Tokenizer<'a> {
+    fn new(s: &'a str) -> Self {
+        Self { rest: s, remaining: MAX_LATEX_CHARS, text_mode: TextMode::Math, last_was_space: false }
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.remaining == 0 && !self.rest.is_empty()
+    }
+
+    fn next_char_slice(&mut self) -> Option<(char, &'a str)> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let c = self.rest.chars().next()?;
+        let (slice, tail) = self.rest.split_at_checked(c.len_utf8())?;
+        self.rest = tail;
+        self.remaining -= 1;
+        Some((c, slice))
+    }
+
+    fn take_ascii_word(&mut self) -> &'a str {
+        let len = self.rest.bytes().take(self.remaining).take_while(u8::is_ascii_alphabetic).count();
+        let Some((word, tail)) = self.rest.split_at_checked(len) else { return "" };
+        self.rest = tail;
+        self.remaining -= len;
+        word
+    }
+
+    fn next_escape(&mut self) -> Option<Tok<'a>> {
+        let name = self.take_ascii_word();
+        if name.is_empty() {
+            return match self.next_char_slice() {
+                Some(('\\', _)) => Some(Tok::Row),
+                Some((_, sym)) => Some(Tok::Cmd(sym)),
+                None => None,
+            };
+        }
+        if !matches!(self.text_mode, TextMode::InText { .. }) && TEXT_COMMANDS.contains(&name) {
+            self.text_mode = TextMode::ExpectTextGroup;
+        }
+        Some(Tok::Cmd(name))
+    }
+}
+
+impl<'a> Iterator for Tokenizer<'a> {
+    type Item = Tok<'a>;
+
+    fn next(&mut self) -> Option<Tok<'a>> {
+        while let Some((c, _)) = self.next_char_slice() {
+            if matches!(self.text_mode, TextMode::InText { .. }) && matches!(c, ' ' | '\t' | '\n' | '\r') {
+                // A run of white space is one space, as in LaTeX.
+                if !self.last_was_space {
+                    self.last_was_space = true;
+                    return Some(Tok::Ch(' '));
+                }
+                continue;
+            }
+            let prev_mode = self.text_mode;
+            if prev_mode == TextMode::ExpectTextGroup {
+                self.text_mode = TextMode::Math;
+            }
+            let tok = match c {
+                '\\' => match self.next_escape() {
+                    Some(t) => t,
+                    None => continue,
+                },
+                '{' => {
+                    self.text_mode = match prev_mode {
+                        TextMode::InText { depth } => TextMode::InText { depth: depth.saturating_add(1) },
+                        TextMode::ExpectTextGroup => TextMode::InText { depth: 0 },
+                        TextMode::Math => TextMode::Math,
+                    };
+                    Tok::Open
+                }
+                '}' => {
+                    self.text_mode = match prev_mode {
+                        TextMode::InText { depth } if depth > 0 => TextMode::InText { depth: depth - 1 },
+                        _ => TextMode::Math,
+                    };
+                    Tok::Close
+                }
+                '^' => Tok::Sup,
+                '_' => Tok::Sub,
+                '&' => Tok::Amp,
+                // White space between a text command and its `{` doesn't end the wait.
+                ' ' | '\t' | '\n' | '\r' => {
+                    self.text_mode = prev_mode;
+                    continue;
+                }
+                '~' => Tok::Ch('\u{A0}'),
+                c => Tok::Ch(c),
+            };
+            self.last_was_space = false;
+            return Some(tok);
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.remaining.min(self.rest.len())))
+    }
+}
+
+impl std::iter::FusedIterator for Tokenizer<'_> {}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LegacyTok {
     Cmd(String),
     Open,
     Close,
@@ -23,11 +169,25 @@ enum Tok {
     Ch(char),
 }
 
-/// Commands whose `{…}` argument is text, where spaces are part of the content.
-const TEXT_COMMANDS: &[&str] = &["text", "textrm", "mbox", "textnormal", "textbf", "textit"];
+#[cfg(test)]
+impl Tok<'_> {
+    fn into_legacy(self) -> LegacyTok {
+        match self {
+            Self::Cmd(s) => LegacyTok::Cmd(s.to_string()),
+            Self::Open => LegacyTok::Open,
+            Self::Close => LegacyTok::Close,
+            Self::Sup => LegacyTok::Sup,
+            Self::Sub => LegacyTok::Sub,
+            Self::Amp => LegacyTok::Amp,
+            Self::Row => LegacyTok::Row,
+            Self::Ch(c) => LegacyTok::Ch(c),
+        }
+    }
+}
 
-fn tokenize(s: &str) -> Vec<Tok> {
-    let cs: Vec<char> = s.chars().take(20_000).collect();
+#[cfg(test)]
+fn tokenize_legacy(s: &str) -> Vec<LegacyTok> {
+    let cs: Vec<char> = s.chars().take(MAX_LATEX_CHARS).collect();
     let mut out = Vec::new();
     let mut i = 0;
     // A text command was just read: its `{` starts text, where spaces count (#448).
@@ -38,8 +198,8 @@ fn tokenize(s: &str) -> Vec<Tok> {
         i += 1;
         if text_depth.is_some() && matches!(c, ' ' | '\t' | '\n' | '\r') {
             // A run of white space is one space, as in LaTeX.
-            if out.last() != Some(&Tok::Ch(' ')) {
-                out.push(Tok::Ch(' '));
+            if out.last() != Some(&LegacyTok::Ch(' ')) {
+                out.push(LegacyTok::Ch(' '));
             }
             continue;
         }
@@ -54,18 +214,18 @@ fn tokenize(s: &str) -> Vec<Tok> {
                     match cs.get(i) {
                         Some('\\') => {
                             i += 1;
-                            out.push(Tok::Row);
+                            out.push(LegacyTok::Row);
                         }
                         Some(&c) => {
                             i += 1;
-                            out.push(Tok::Cmd(c.to_string()));
+                            out.push(LegacyTok::Cmd(c.to_string()));
                         }
                         None => {}
                     }
                 } else {
                     let name: String = cs.get(start..i).unwrap_or(&[]).iter().collect();
                     text_next = text_depth.is_none() && TEXT_COMMANDS.contains(&name.as_str());
-                    out.push(Tok::Cmd(name));
+                    out.push(LegacyTok::Cmd(name));
                 }
             }
             '{' => {
@@ -74,22 +234,22 @@ fn tokenize(s: &str) -> Vec<Tok> {
                     None if was_text_next => Some(0),
                     None => None,
                 };
-                out.push(Tok::Open);
+                out.push(LegacyTok::Open);
             }
             '}' => {
                 text_depth = match text_depth {
                     Some(0) | None => None,
                     Some(d) => Some(d.saturating_sub(1)),
                 };
-                out.push(Tok::Close);
+                out.push(LegacyTok::Close);
             }
-            '^' => out.push(Tok::Sup),
-            '_' => out.push(Tok::Sub),
-            '&' => out.push(Tok::Amp),
+            '^' => out.push(LegacyTok::Sup),
+            '_' => out.push(LegacyTok::Sub),
+            '&' => out.push(LegacyTok::Amp),
             // White space between a text command and its `{` doesn't end the wait.
             ' ' | '\t' | '\n' | '\r' => text_next = was_text_next,
-            '~' => out.push(Tok::Ch('\u{A0}')),
-            c => out.push(Tok::Ch(c)),
+            '~' => out.push(LegacyTok::Ch('\u{A0}')),
+            c => out.push(LegacyTok::Ch(c)),
         }
     }
     out
@@ -97,7 +257,7 @@ fn tokenize(s: &str) -> Vec<Tok> {
 
 /// Parse LaTeX math into nodes. Never fails.
 pub fn parse_latex(s: &str) -> Arg {
-    let mut p = Lp { t: tokenize(s), i: 0, depth: 0 };
+    let mut p = Lp::new(TokenSource::Live(Tokenizer::new(s)), 0);
     let out = parse_rest(&mut p);
     if out.iter().any(|n| matches!(n, MNode::Run(r) if !r.nor && r.text.contains('#'))) {
         return vec![MNode::EqArr { rows: vec![out] }];
@@ -105,18 +265,14 @@ pub fn parse_latex(s: &str) -> Arg {
     out
 }
 
-fn parse_rest(p: &mut Lp) -> Arg {
+fn parse_rest(p: &mut Lp<'_>) -> Arg {
     let mut out = Vec::new();
-    while p.i < p.t.len() {
+    while p.peek().is_some() {
         out.extend(p.seq(false));
         // A stray `}` or `&`/`\\` at the top level.
-        match p.t.get(p.i) {
-            Some(Tok::Amp) => out.push(run("&")),
-            Some(Tok::Row) => {}
-            Some(Tok::Close) => {}
-            _ => {}
+        if p.next() == Some(Tok::Amp) {
+            out.push(run("&"));
         }
-        p.i += 1;
     }
     merge_runs(out)
 }
@@ -131,9 +287,11 @@ pub(crate) enum Postfix {
 
 /// Whether unescaped `{` and `}` tokens in `s` are balanced (never closing an unopened group
 /// and leaving no group open). Escaped `\{` and `\}` are commands, not group braces.
+/// Returns `false` if `s` exceeds [`MAX_LATEX_CHARS`].
 pub(crate) fn has_balanced_braces(s: &str) -> bool {
     let mut depth: usize = 0;
-    for tok in tokenize(s) {
+    let mut toks = Tokenizer::new(s);
+    for tok in toks.by_ref() {
         match tok {
             Tok::Open => depth = depth.saturating_add(1),
             Tok::Close => {
@@ -143,35 +301,35 @@ pub(crate) fn has_balanced_braces(s: &str) -> bool {
             _ => {}
         }
     }
-    depth == 0
+    depth == 0 && !toks.is_truncated()
 }
 
 /// Parse LaTeX math typed right after an already-built node: leading postfix operators (`^`,
 /// `_`, `\limits`, `\nolimits`) are returned separately so the caller can style newly typed
 /// arguments before attaching them to the preceding node without re-parsing it.
 pub(crate) fn parse_latex_after(s: &str) -> (Vec<Postfix>, Arg) {
-    let mut p = Lp { t: tokenize(s), i: 0, depth: 0 };
+    let mut p = Lp::new(TokenSource::Live(Tokenizer::new(s)), 0);
     let mut ops = Vec::new();
-    while let Some(tok) = p.peek().cloned() {
+    while let Some(tok) = p.peek() {
         match tok {
             Tok::Sup => {
-                p.i += 1;
+                p.next();
                 ops.push(Postfix::Sup(merge_runs(p.arg())));
             }
             Tok::Sub => {
-                p.i += 1;
+                p.next();
                 ops.push(Postfix::Sub(merge_runs(p.arg())));
             }
-            Tok::Cmd(ref c) if c == "limits" => {
-                p.i += 1;
+            Tok::Cmd("limits") => {
+                p.next();
                 ops.push(Postfix::Limits(crate::math::LimLoc::UndOvr));
             }
-            Tok::Cmd(ref c) if c == "nolimits" => {
-                p.i += 1;
+            Tok::Cmd("nolimits") => {
+                p.next();
                 ops.push(Postfix::Limits(crate::math::LimLoc::SubSup));
             }
-            Tok::Cmd(ref c) if c == "displaystyle" || c == "textstyle" => {
-                p.i += 1;
+            Tok::Cmd("displaystyle" | "textstyle") => {
+                p.next();
             }
             _ => break,
         }
@@ -197,9 +355,7 @@ pub(crate) fn apply_postfix(prev: MNode, ops: Vec<Postfix>, rest: Arg) -> Arg {
                 out.push(script(base, false, s));
             }
             Postfix::Limits(loc) => {
-                if let Some(MNode::Nary { lim_loc, e, .. }) = out.last_mut()
-                    && e.is_empty()
-                {
+                if let Some(MNode::Nary { lim_loc, .. }) = out.last_mut() {
                     *lim_loc = Some(loc);
                 }
             }
@@ -222,15 +378,52 @@ fn nary(chr: char) -> MNode {
     MNode::Nary { chr, lim_loc: None, grow: false, sub_hide: true, sup_hide: true, sub: Vec::new(), sup: Vec::new(), e: Vec::new() }
 }
 
-struct Lp {
-    t: Vec<Tok>,
-    i: usize,
-    depth: usize,
+enum TokenSource<'a> {
+    Live(Tokenizer<'a>),
+    Buffered(std::vec::IntoIter<Tok<'a>>),
 }
 
-impl Lp {
-    fn peek(&self) -> Option<&Tok> {
-        self.t.get(self.i)
+impl<'a> Iterator for TokenSource<'a> {
+    type Item = Tok<'a>;
+
+    fn next(&mut self) -> Option<Tok<'a>> {
+        match self {
+            Self::Live(t) => t.next(),
+            Self::Buffered(b) => b.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Live(t) => t.size_hint(),
+            Self::Buffered(b) => b.size_hint(),
+        }
+    }
+}
+
+impl std::iter::FusedIterator for TokenSource<'_> {}
+
+struct Lp<'a> {
+    tokens: std::iter::Peekable<TokenSource<'a>>,
+    depth: usize,
+    exhausted: bool,
+}
+
+impl<'a> Lp<'a> {
+    fn new(source: TokenSource<'a>, depth: usize) -> Self {
+        Self { tokens: source.peekable(), depth, exhausted: false }
+    }
+
+    fn peek(&mut self) -> Option<Tok<'a>> {
+        if self.exhausted { None } else { self.tokens.peek().copied() }
+    }
+
+    fn next(&mut self) -> Option<Tok<'a>> {
+        if self.exhausted { None } else { self.tokens.next() }
+    }
+
+    fn exhaust(&mut self) {
+        self.exhausted = true;
     }
 
     /// A sequence up to `}` (in a group), `&`, `\\`, `\right`, `\middle` or `\end`.
@@ -238,17 +431,17 @@ impl Lp {
         self.depth += 1;
         let mut out: Arg = Vec::new();
         if self.depth > MAX_DEPTH {
-            self.i = self.t.len();
+            self.exhaust();
             self.depth -= 1;
             return out;
         }
-        while let Some(tok) = self.peek().cloned() {
+        while let Some(tok) = self.peek() {
             match tok {
                 Tok::Close if in_group => break,
                 Tok::Close | Tok::Amp | Tok::Row => break,
-                Tok::Cmd(ref c) if matches!(c.as_str(), "right" | "middle" | "end") => break,
+                Tok::Cmd("right" | "middle" | "end") => break,
                 Tok::Sup | Tok::Sub => {
-                    self.i += 1;
+                    self.next();
                     let s = self.arg();
                     if out.last().is_some_and(too_deep) {
                         // Too deep to wrap (`x^1^1^1…`): the operator is dropped, the script kept.
@@ -258,8 +451,8 @@ impl Lp {
                         out.push(script(base, tok == Tok::Sup, s));
                     }
                 }
-                Tok::Cmd(ref c) if c == "limits" || c == "nolimits" || c == "displaystyle" || c == "textstyle" => {
-                    self.i += 1;
+                Tok::Cmd(c @ ("limits" | "nolimits" | "displaystyle" | "textstyle")) => {
+                    self.next();
                     if c == "nolimits"
                         && let Some(MNode::Nary { lim_loc, .. }) = out.last_mut()
                     {
@@ -286,10 +479,10 @@ impl Lp {
     fn arg(&mut self) -> Arg {
         match self.peek() {
             Some(Tok::Open) => {
-                self.i += 1;
+                self.next();
                 let g = self.seq(true);
-                if self.peek() == Some(&Tok::Close) {
-                    self.i += 1;
+                if self.peek() == Some(Tok::Close) {
+                    self.next();
                 }
                 g
             }
@@ -300,14 +493,13 @@ impl Lp {
 
     /// `[optional]` argument.
     fn opt(&mut self) -> Option<Arg> {
-        if self.peek() != Some(&Tok::Ch('[')) {
+        if self.peek() != Some(Tok::Ch('[')) {
             return None;
         }
-        self.i += 1;
+        self.next();
         let mut toks = Vec::new();
         let mut level = 0i32;
-        while let Some(t) = self.peek().cloned() {
-            self.i += 1;
+        while let Some(t) = self.next() {
             match t {
                 Tok::Ch(']') if level == 0 => break,
                 Tok::Open => level += 1,
@@ -316,30 +508,31 @@ impl Lp {
             }
             toks.push(t);
         }
-        let mut p = Lp { t: toks, i: 0, depth: self.depth };
+        let mut p = Lp::new(TokenSource::Buffered(toks.into_iter()), self.depth);
         Some(p.seq(false))
     }
 
     /// The text of a `{…}` argument, verbatim.
     fn raw_arg(&mut self) -> String {
         let mut s = String::new();
-        if self.peek() != Some(&Tok::Open) {
-            if let Some(Tok::Ch(c)) = self.peek().cloned() {
-                self.i += 1;
+        if self.peek() != Some(Tok::Open) {
+            if let Some(Tok::Ch(c)) = self.peek() {
+                self.next();
                 s.push(c);
             }
             return s;
         }
-        self.i += 1;
+        self.next();
         let mut level = 0i32;
         // The previous token was a control word (`\backslash{}`: the empty braces end its name).
         let mut after_word = false;
-        while let Some(t) = self.peek().cloned() {
-            self.i += 1;
-            let was_word = std::mem::replace(&mut after_word, matches!(&t, Tok::Cmd(c) if c.chars().all(|c| c.is_ascii_alphabetic())));
+        while let Some(t) = self.next() {
+            let was_word = std::mem::replace(&mut after_word, matches!(t, Tok::Cmd(c) if c.chars().all(|c| c.is_ascii_alphabetic())));
             match t {
                 Tok::Close if level == 0 => break,
-                Tok::Open if was_word && self.peek() == Some(&Tok::Close) => self.i += 1,
+                Tok::Open if was_word && self.peek() == Some(Tok::Close) => {
+                    self.next();
+                }
                 Tok::Open => {
                     level += 1;
                     s.push('{');
@@ -351,12 +544,12 @@ impl Lp {
                 Tok::Ch(c) => s.push(c),
                 Tok::Cmd(c) => {
                     if c.chars().all(|c| c.is_ascii_alphabetic()) {
-                        match symbol(&c) {
+                        match symbol(c) {
                             Some(sym) => s.push(sym),
-                            None => s.push_str(&c),
+                            None => s.push_str(c),
                         }
                     } else {
-                        s.push_str(&c);
+                        s.push_str(c);
                     }
                     if c == " " {
                         s.push(' ');
@@ -373,12 +566,11 @@ impl Lp {
 
     /// A delimiter after `\left`, `\right`, `\middle`, `\big…`.
     fn delim(&mut self) -> Option<char> {
-        let t = self.peek().cloned()?;
-        self.i += 1;
+        let t = self.next()?;
         match t {
             Tok::Ch('.') => None,
             Tok::Ch(c) => Some(c),
-            Tok::Cmd(c) => match c.as_str() {
+            Tok::Cmd(c) => match c {
                 "{" => Some('{'),
                 "}" => Some('}'),
                 "|" => Some('‖'),
@@ -390,7 +582,7 @@ impl Lp {
 
     fn atom(&mut self) -> Arg {
         if self.depth > MAX_DEPTH {
-            self.i = self.t.len();
+            self.exhaust();
             return Vec::new();
         }
         self.depth += 1;
@@ -400,20 +592,19 @@ impl Lp {
     }
 
     fn atom_inner(&mut self) -> Arg {
-        let Some(t) = self.peek().cloned() else { return Vec::new() };
-        self.i += 1;
+        let Some(t) = self.next() else { return Vec::new() };
         match t {
             Tok::Open => {
                 let g = self.seq(true);
-                if self.peek() == Some(&Tok::Close) {
-                    self.i += 1;
+                if self.peek() == Some(Tok::Close) {
+                    self.next();
                 }
                 g
             }
             Tok::Ch(c) if is_nary_char(c) => vec![nary(c)],
             Tok::Ch(c) => vec![run(&c.to_string())],
             Tok::Close | Tok::Amp | Tok::Row | Tok::Sup | Tok::Sub => Vec::new(),
-            Tok::Cmd(c) => self.command(&c),
+            Tok::Cmd(c) => self.command(c),
         }
     }
 
@@ -463,8 +654,8 @@ impl Lp {
                 let mut elems = vec![self.seq(false)];
                 let mut sep = None;
                 let mut end = None;
-                while let Some(Tok::Cmd(k)) = self.peek().cloned() {
-                    self.i += 1;
+                while let Some(Tok::Cmd(k)) = self.peek() {
+                    self.next();
                     if k == "middle" {
                         sep = self.delim().or(Some('|'));
                         elems.push(self.seq(false));
@@ -497,14 +688,14 @@ impl Lp {
                 one(MNode::Run(MRun { text: t, nor: true, sty: Some(MSty::Italic), ..Default::default() }))
             }
             "operatorname" => {
-                let starred = self.peek() == Some(&Tok::Ch('*'));
+                let starred = self.peek() == Some(Tok::Ch('*'));
                 if starred {
-                    self.i += 1;
+                    self.next();
                 }
                 let t = self.raw_arg();
                 let name = vec![MNode::Run(MRun::plain(t))];
-                if starred && self.peek() == Some(&Tok::Sub) {
-                    self.i += 1;
+                if starred && self.peek() == Some(Tok::Sub) {
+                    self.next();
                     let lim = self.arg();
                     vec![MNode::Lim { upper: false, e: name, lim }]
                 } else {
@@ -512,9 +703,9 @@ impl Lp {
                 }
             }
             "tag" => {
-                let starred = self.peek() == Some(&Tok::Ch('*'));
+                let starred = self.peek() == Some(Tok::Ch('*'));
                 if starred {
-                    self.i += 1;
+                    self.next();
                 }
                 let t = self.raw_arg();
                 let num_str = if starred { format!("#{t}") } else { format!("# ({t})") };
@@ -575,8 +766,8 @@ impl Lp {
                 let e = self.arg();
                 let g = MNode::GroupChr { chr, top, e };
                 let want = if top { Tok::Sup } else { Tok::Sub };
-                if self.peek() == Some(&want) {
-                    self.i += 1;
+                if self.peek() == Some(want) {
+                    self.next();
                     let lim = self.arg();
                     one(MNode::Lim { upper: top, e: vec![g], lim })
                 } else {
@@ -617,28 +808,26 @@ impl Lp {
             ":" | ">" | "medspace" => vec![run("\u{205F}")],
             ";" | "thickspace" => vec![run("\u{2005}")],
             "!" | "negthinspace" => Vec::new(),
-            " " => vec![run(" ")],
             "qquad" => vec![run("\u{2003}\u{2003}")],
-            "{" | "}" | "%" | "$" | "#" | "&" | "_" => {
+            "{" | "}" | "%" | "$" | "#" | "&" | "_" | " " => {
                 // Escaped characters (`#` must not number the equation; `_`, `{` and `}` must not
-                // rebuild as subscripts or groups).
+                // rebuild as subscripts or groups; `\ ` must survive whitespace normalization).
                 let mut r = MRun::new(c);
-                r.lit = matches!(c, "#" | "_" | "{" | "}");
+                r.lit = matches!(c, "#" | "_" | "{" | "}" | " ");
                 vec![MNode::Run(r)]
             }
             "|" => vec![run("‖")],
             name if FUNCTION_NAMES.contains(&name) => {
                 let plain = vec![MNode::Run(MRun::plain(name))];
                 let limits = matches!(name, "lim" | "liminf" | "limsup" | "max" | "min" | "sup" | "inf" | "det" | "gcd" | "Pr");
-                let named = if limits && self.peek() == Some(&Tok::Sub) {
-                    self.i += 1;
+                let named = if limits && self.peek() == Some(Tok::Sub) {
+                    self.next();
                     let lim = self.arg();
                     vec![MNode::Lim { upper: false, e: plain, lim }]
-                } else if matches!(self.peek(), Some(Tok::Sup) | Some(Tok::Sub)) {
-                    let sup = self.peek() == Some(&Tok::Sup);
-                    self.i += 1;
+                } else if let Some(t @ (Tok::Sup | Tok::Sub)) = self.peek() {
+                    self.next();
                     let s = self.arg();
-                    vec![script(Some(MNode::Run(MRun::plain(name))), sup, s)]
+                    vec![script(Some(MNode::Run(MRun::plain(name))), t == Tok::Sup, s)]
                 } else {
                     plain
                 };
@@ -655,8 +844,8 @@ impl Lp {
     /// A function name applied to the next atom (with its scripts).
     fn apply(&mut self, name: Arg) -> Arg {
         let mut e = self.atom();
-        while let Some(t @ (Tok::Sup | Tok::Sub)) = self.peek().cloned() {
-            self.i += 1;
+        while let Some(t @ (Tok::Sup | Tok::Sub)) = self.peek() {
+            self.next();
             let s = self.arg();
             if any_too_deep(&e) {
                 e.extend(s);
@@ -695,19 +884,13 @@ impl Lp {
             if let Some(r) = rows.last_mut() {
                 r.push(cell);
             }
-            match self.peek().cloned() {
-                Some(Tok::Amp) => self.i += 1,
-                Some(Tok::Row) => {
-                    self.i += 1;
-                    rows.push(vec![]);
-                }
-                Some(Tok::Cmd(k)) if k == "end" => {
-                    self.i += 1;
+            match self.next() {
+                Some(Tok::Row) => rows.push(vec![]),
+                Some(Tok::Cmd("end")) => {
                     let _ = self.raw_arg();
                     break;
                 }
-                Some(Tok::Close) => self.i += 1,
-                Some(_) => self.i += 1,
+                Some(_) => {}
                 None => break,
             }
         }
@@ -1358,5 +1541,101 @@ mod tests {
         };
         let tex = to_latex(&[delim]);
         assert!(tex.contains(r"\middle\|"), "Expected \\middle\\|, got: {tex}");
+    }
+
+    fn assert_tokenizer_matches_legacy(input: &str) -> Result<bool, proptest::test_runner::TestCaseError> {
+        let expected = tokenize_legacy(input);
+        let mut toks = Tokenizer::new(input);
+        let mut actual = Vec::new();
+        loop {
+            let rem = expected.len().saturating_sub(actual.len());
+            let (lo, hi) = toks.size_hint();
+            proptest::prop_assert!(lo <= rem && hi.is_some_and(|u| rem <= u), "bad size_hint {:?} for rem={}", (lo, hi), rem);
+            let Some(tok) = toks.next() else { break };
+            actual.push(tok.into_legacy());
+        }
+        proptest::prop_assert_eq!(actual, expected, "input len {}", input.chars().count());
+        proptest::prop_assert_eq!(toks.size_hint(), (0, Some(0)));
+        proptest::prop_assert!(toks.next().is_none());
+        Ok(toks.is_truncated())
+    }
+
+    #[test]
+    fn streaming_tokenizer_matches_legacy_at_max_chars_boundaries() {
+        let cases = [
+            (format!("{}a", "a".repeat(MAX_LATEX_CHARS - 2)), false),
+            ("a".repeat(MAX_LATEX_CHARS), false),
+            (format!("{}x^{{10}}", "a".repeat(MAX_LATEX_CHARS)), true),
+            (format!("{}{{tail", "a".repeat(MAX_LATEX_CHARS)), true),
+            (format!("{}\\alpha", "a".repeat(MAX_LATEX_CHARS - 3)), true),
+            (format!("{}\\\\", "a".repeat(MAX_LATEX_CHARS - 1)), true),
+            (format!("{}\\α", "a".repeat(MAX_LATEX_CHARS - 1)), true),
+            (format!("{}\\text{{a   b}}", "a".repeat(MAX_LATEX_CHARS - 9)), true),
+            (format!("\\text{{{}   b}}", "a".repeat(MAX_LATEX_CHARS - 7)), true),
+        ];
+        for (input, expect_truncated) in cases {
+            let truncated = assert_tokenizer_matches_legacy(&input).unwrap();
+            assert_eq!(truncated, expect_truncated, "input len {}", input.chars().count());
+            if expect_truncated {
+                assert!(!has_balanced_braces(&input), "truncated input must report unbalanced");
+            } else if input.chars().count() == MAX_LATEX_CHARS {
+                assert!(has_balanced_braces(&input), "exact-limit balanced input must report balanced");
+            }
+        }
+    }
+
+    fn arb_tokenizer_piece() -> proptest::strategy::BoxedStrategy<String> {
+        use proptest::prelude::Strategy;
+        use proptest::sample::select;
+        select(
+            &[
+                r"\text",
+                r"\textrm",
+                r"\mbox",
+                r"\textnormal",
+                r"\textbf",
+                r"\textit",
+                r"\alpha",
+                r"\frac",
+                r"\\",
+                r"\ ",
+                r"\{",
+                r"\}",
+                r"\α",
+                r"\",
+                " ",
+                "\t",
+                "\n",
+                "\r",
+                "{",
+                "}",
+                "^",
+                "_",
+                "&",
+                "~",
+                "a",
+                "Z",
+                "0",
+                "é",
+                "α",
+            ][..],
+        )
+        .prop_map(str::to_string)
+        .boxed()
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig { failure_persistence: None, ..proptest::prelude::ProptestConfig::default() })]
+
+        #[test]
+        fn streaming_tokenizer_matches_legacy_on_arbitrary_unicode(s in ".*") {
+            assert_tokenizer_matches_legacy(&s)?;
+        }
+
+        #[test]
+        fn streaming_tokenizer_matches_legacy_on_structured_latex(parts in proptest::collection::vec(arb_tokenizer_piece(), 0..=40)) {
+            let s = parts.concat();
+            assert_tokenizer_matches_legacy(&s)?;
+        }
     }
 }

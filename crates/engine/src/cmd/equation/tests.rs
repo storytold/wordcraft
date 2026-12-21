@@ -1281,9 +1281,9 @@ fn latex_mode_exponents_and_structures_survive_arrows_enter_and_following_text()
         s
     };
 
-    // `x^{10} y ` + Left + Right keeps superscript `10` intact with zero spurious edits.
+    // `x^{10} y` + Left + Right keeps superscript `10` intact with zero spurious edits.
     let mut s = setup_latex();
-    s.run("equation.type", &json!({"text": "x^{10} y "})).unwrap();
+    s.run("equation.type", &json!({"text": "x^{10} y"})).unwrap();
     let at = s.math.as_ref().unwrap().at.clone();
     let before = nodes_of(&s, &at).unwrap();
     let depth = s.undo_depth();
@@ -1295,13 +1295,15 @@ fn latex_mode_exponents_and_structures_survive_arrows_enter_and_following_text()
     assert!(matches!(after.first(), Some(MNode::Script { kind: ScriptKind::Sup, sup, .. }) if to_linear(sup) == "10"), "{after:#?}");
     assert_eq!(s.run("equation.get", &json!({})).unwrap()["latex"], "{x}^{10}y");
 
-    // `e^{-x} dx ` + Left + Right + Enter keeps superscript `-x` intact.
+    // `e^{-x} dx` + Left + Right + Enter keeps superscript `-x` intact.
     let mut s = setup_latex();
-    s.run("equation.type", &json!({"text": "e^{-x} dx "})).unwrap();
+    s.run("equation.type", &json!({"text": "e^{-x} dx"})).unwrap();
     let at = s.math.as_ref().unwrap().at.clone();
     let before = nodes_of(&s, &at).unwrap();
+    let depth = s.undo_depth();
     s.run("equation.move", &json!({"dir": "left"})).unwrap();
     s.run("equation.move", &json!({"dir": "right"})).unwrap();
+    assert_eq!(s.undo_depth(), depth);
     s.run("equation.enter", &json!({})).unwrap();
     let after = nodes_of(&s, &at).unwrap();
     assert_eq!(after, before);
@@ -1311,9 +1313,9 @@ fn latex_mode_exponents_and_structures_survive_arrows_enter_and_following_text()
     let round_tripped = nodes_of(&reopened, &at).unwrap();
     assert!(matches!(round_tripped.first(), Some(MNode::Script { kind: ScriptKind::Sup, sup, .. }) if to_linear(sup) == "-x"), "{round_tripped:#?}");
 
-    // `\frac{a}{b} x ` + Left + Right keeps the fraction.
+    // `\frac{a}{b} x` + Left + Right keeps the fraction.
     let mut s = setup_latex();
-    s.run("equation.type", &json!({"text": r"\frac{a}{b} x "})).unwrap();
+    s.run("equation.type", &json!({"text": r"\frac{a}{b} x"})).unwrap();
     let at = s.math.as_ref().unwrap().at.clone();
     s.run("equation.move", &json!({"dir": "left"})).unwrap();
     s.run("equation.move", &json!({"dir": "right"})).unwrap();
@@ -1323,7 +1325,7 @@ fn latex_mode_exponents_and_structures_survive_arrows_enter_and_following_text()
 
     // `\int` + Space + `_{0}^{1}` + Space + `e^{-x} dx` + Left + Right + Enter keeps Nary and operand.
     let mut s = setup_latex();
-    for chunk in [r"\int", " ", "_{0}^{1}", " ", "e^{-x} dx "] {
+    for chunk in [r"\int", " ", "_{0}^{1}", " ", "e^{-x} dx"] {
         s.run("equation.type", &json!({"text": chunk})).unwrap();
     }
     let at = s.math.as_ref().unwrap().at.clone();
@@ -1352,8 +1354,51 @@ fn latex_mode_exponents_and_structures_survive_arrows_enter_and_following_text()
         "{nodes:#?}"
     );
 
-    // Escaped braces and postfix empty-n-ary operand boundaries.
+    // Escaped braces, whitespace normalization, control space, and postfix empty-n-ary operand boundaries.
+    check_latex_whitespace_normalization(&setup_latex);
     check_latex_escaped_braces_and_nary_stop(setup_latex);
+}
+
+fn check_latex_whitespace_normalization(setup_latex: &impl Fn() -> Session) {
+    use wordcraft_doc::math::ScriptKind;
+
+    // `x^{10} y ` normalizes the trailing space on Left while keeping superscript `10` intact;
+    // subsequent arrow moves make zero edits and add zero undo steps.
+    let mut s = setup_latex();
+    s.run("equation.type", &json!({"text": "x^{10} y "})).unwrap();
+    let at = s.math.as_ref().unwrap().at.clone();
+    s.run("equation.move", &json!({"dir": "left"})).unwrap();
+    let normalized = nodes_of(&s, &at).unwrap();
+    assert!(matches!(normalized.first(), Some(MNode::Script { kind: ScriptKind::Sup, sup, .. }) if to_linear(sup) == "10"), "{normalized:#?}");
+    assert!(matches!(normalized.get(1), Some(MNode::Run(r)) if r.text == "y"), "{normalized:#?}");
+    let depth = s.undo_depth();
+    s.run("equation.move", &json!({"dir": "right"})).unwrap();
+    s.run("equation.move", &json!({"dir": "left"})).unwrap();
+    assert_eq!(nodes_of(&s, &at).unwrap(), normalized);
+    assert_eq!(s.undo_depth(), depth);
+
+    // `x y ` normalizes to `xy`, consumes the trailing Space, and round-trips through convert.
+    let mut s = setup_latex();
+    s.run("equation.type", &json!({"text": "x y "})).unwrap();
+    let at = s.math.as_ref().unwrap().at.clone();
+    let nodes = nodes_of(&s, &at).unwrap();
+    assert_eq!(nodes, vec![MNode::Run(wordcraft_doc::math::MRun::new("xy"))]);
+    s.run("equation.convert", &json!({"to": "linear"})).unwrap();
+    s.run("equation.convert", &json!({"to": "professional"})).unwrap();
+    assert_eq!(nodes_of(&s, &at).unwrap(), nodes);
+
+    // Explicit `\ ` space (`a\ b`) survives Left, Right and subsequent typing.
+    let mut s = setup_latex();
+    s.run("equation.set", &json!({"latex": r"a\ b"})).unwrap();
+    let at = s.math.as_ref().unwrap().at.clone();
+    let before = nodes_of(&s, &at).unwrap();
+    s.run("equation.move", &json!({"dir": "left"})).unwrap();
+    s.run("equation.move", &json!({"dir": "right"})).unwrap();
+    assert_eq!(nodes_of(&s, &at).unwrap(), before);
+    s.run("equation.type", &json!({"text": " c "})).unwrap();
+    let after = nodes_of(&s, &at).unwrap();
+    assert!(after.iter().any(|n| matches!(n, MNode::Run(r) if r.text == " " && r.lit)), "{after:#?}");
+    assert!(matches!(after.last(), Some(MNode::Run(r)) if r.text == "bc"), "{after:#?}");
 }
 
 fn check_latex_escaped_braces_and_nary_stop(setup_latex: impl Fn() -> Session) {
@@ -1401,8 +1446,8 @@ mod latex_props {
     use super::{contains_broken_paren_sup, contains_node, nodes_of, session};
     use crate::Session;
 
-    const CHUNKS: &[&str] = &[r"\frac{a}{b} ", r"\sqrt{x+1} ", r"\left(a+b\right) ", "y "];
-    const CONVERT_CHUNKS: &[&str] = &[r"\frac{a}{b} ", r"\sqrt{x+1} ", r"\left(a+b\right) ", r"\{x\} ", r"a\_b "];
+    const CHUNKS: &[&str] = &[r"\frac{a}{b} ", r"\sqrt{x+1} ", r"\left(a+b\right) ", "y", "a b "];
+    const CONVERT_CHUNKS: &[&str] = &[r"\frac{a}{b} ", r"\sqrt{x+1} ", r"\left(a+b\right) ", r"\{x\} ", r"a\_b ", "a b "];
     const DIRS: &[&str] = &["left", "right", "up", "down", "home", "end"];
 
     #[derive(Clone, Debug)]
@@ -1557,7 +1602,7 @@ mod latex_props {
                         seen_exps.push(exp);
                     }
                     Step::Integral => {
-                        for part in [r"\int", " ", "_{0}^{1}", " ", "t "] {
+                        for part in [r"\int", " ", "_{0}^{1}", " ", "t"] {
                             s.run("equation.type", &json!({"text": part})).unwrap();
                         }
                         saw_nary = true;
