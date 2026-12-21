@@ -81,7 +81,8 @@ impl Session {
     pub fn run(&mut self, id: &str, params: &Value) -> Result<Value, CmdError> {
         let dirty_before = self.dirty;
         let chat_before = self.doc.chat.clone();
-        if self.depth > 0 && self.collab.room.is_some() && matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
+        let room_document = self.collab.room.as_ref().map(|r| r.document);
+        if self.depth > 0 && room_document == Some(self.document_id()) && matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
             return Err(CmdError::Disabled(format!("{id}: Undo and Redo can't run inside another command in a live session")));
         }
         if self.collab.room.is_some() {
