@@ -571,7 +571,9 @@ async fn sync(ctx: Rc<RefCell<Ctx>>) -> Result<(), JsValue> {
         Err(e) => {
             // A timeout is an unknown outcome (the host may have applied the batch): keep the
             // pins so a proxy cannot silently re-pin to a different object (#8297).
-            if e.code != "Timeout" {
+            if e.code == "Timeout" {
+                ctx.borrow_mut().fail(pending);
+            } else {
                 ctx.borrow_mut().abandon(pending);
             }
             return Err(js_error(&e));

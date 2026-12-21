@@ -696,6 +696,8 @@ impl WordApp {
             // document of its own is the document's own save path, which checks them and can
             // refuse (#8297).
             "file.save" if p.as_object().is_none_or(|o| o.is_empty()) => crate::HostRequest::Save,
+            // `save: true` asks for save-before-close; the host hook cannot await that order.
+            "file.close" if p.get("save").and_then(Value::as_bool) == Some(true) => return None,
             "file.close" => crate::HostRequest::Close,
             _ => return None,
         };

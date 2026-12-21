@@ -307,6 +307,7 @@ pub fn pump(app: &mut WordApp, now: f64) {
         }
         app.office.function_documents.remove(&k);
         app.office.function_pages.retain(|(fk, _)| *fk != k);
+        app.office.calls.retain(|c| c.key != k);
         app.office.ready.remove(&k);
     }
 }

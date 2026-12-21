@@ -339,39 +339,61 @@ impl Ctx {
 
     /// The queued actions, taken for one sync, and what waits for its answer.
     pub fn take(&mut self) -> (Vec<Json>, Pending) {
-        // First decide what is ready, using the raw references, then wire only those actions.
-        // An action naming a creation whose id is not back yet waits for it; an action naming a
-        // navigation pin in flight waits too (#8297).
-        let (mut ready, held): (Vec<Json>, Vec<Json>) = std::mem::take(&mut self.queue).into_iter().partition(|a| {
-            !a.get("path").and_then(Json::as_array).is_some_and(|path| {
+        // Decide readiness from the raw references, keeping a map from queue index to emitted
+        // action index so load/listing/reference metadata stays with its action (#8297).
+        let queue = std::mem::take(&mut self.queue);
+        let mut ready = Vec::new();
+        let mut held = Vec::new();
+        let mut map = HashMap::new();
+        for (old, a) in queue.into_iter().enumerate() {
+            let waiting = a.get("path").and_then(Json::as_array).is_some_and(|path| {
                 refs_in(path)
                     .any(|r| self.refs.get(r).is_some_and(|x| x.inflight || (x.action.is_none() && x.id.is_none() && x.nav.is_none() && !x.failed)))
-            })
-        });
+            });
+            if waiting {
+                held.push(a);
+            } else {
+                map.insert(old, ready.len());
+                ready.push(a);
+            }
+        }
         for a in &mut ready {
-            let path = match &*a {
-                Json::Object(o) => match o.get("path") {
-                    Some(Json::Array(v)) => Some(v.clone()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(path) = path {
+            if let Some(path) = a.get("path").and_then(Json::as_array) {
+                let path = path.to_vec();
                 a["path"] = Json::Array(self.wire(&path));
             }
         }
+        self.loads.retain(|(i, ..)| map.contains_key(i));
+        for (i, ..) in &mut self.loads {
+            *i = map[i];
+        }
+        self.listings.retain(|(i, ..)| map.contains_key(i));
+        for (i, ..) in &mut self.listings {
+            *i = map[i];
+        }
         let mut refs = Vec::new();
         for (r, x) in self.refs.iter_mut().enumerate() {
-            if let Some(i) = x.action.take() {
-                if x.nav.is_some() {
-                    x.inflight = true;
-                }
-                refs.push((r, i));
+            let Some(old) = x.action else { continue };
+            let Some(new) = map.get(&old).copied() else { continue };
+            x.action = None;
+            if x.nav.is_some() {
+                x.inflight = true;
             }
+            refs.push((r, new));
         }
         self.queue = held;
         let pending = Pending { loads: std::mem::take(&mut self.loads), refs, listings: std::mem::take(&mut self.listings) };
         (ready, pending)
+    }
+
+    /// A timed-out sync has an unknown outcome: its pins name nothing and must not be reused.
+    pub fn fail(&mut self, pending: Pending) {
+        for (r, _) in pending.refs {
+            if let Some(x) = self.refs.get_mut(r) {
+                x.failed = true;
+                x.inflight = false;
+            }
+        }
     }
 
     /// A sync that never reached the host: release its in-flight pins so a retry can queue them.

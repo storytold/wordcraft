@@ -384,7 +384,15 @@ fn split_args(
     let mut ended = false;
     for (i, a) in raw.enumerate() {
         match a.into_string() {
-            Ok(a) if !ended && args.last().is_some_and(|p| p == "--plugin") => {
+            Ok(a)
+                if !ended
+                    && a != "--"
+                    && args.last().is_some_and(|p| p == "--plugin")
+                    && !matches!(
+                        args.get(args.len().wrapping_sub(2)).map(String::as_str),
+                        Some("--control" | "--control-token" | "--control-token-file")
+                    ) =>
+            {
                 // Keep Unicode and non-Unicode plugin folders in one ordered list, so loading
                 // order does not depend on whether a path was text (#8297).
                 args.pop();

@@ -247,6 +247,7 @@ struct LiveShell {
 impl LiveShell {
     /// Feeds what happened to the session and carries out what it asks.
     fn step(&mut self, app: &mut WordApp, events: Vec<wordcraft_web::live::Event>) {
+        let was_in_room = self.in_room.get();
         self.run(app, events);
         self.in_room.set(app.session.active_room().is_some());
         self.refused.set(app.session.active_room().is_some_and(|r| r.refused.is_some()));

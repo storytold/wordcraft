@@ -133,6 +133,9 @@ impl Session {
             if result.is_ok()
                 && let Some(e) = self.collab.flush_error.take()
             {
+                if let Some(d) = dirty_before {
+                    self.dirty = d;
+                }
                 return Err(CmdError::Failed(e));
             }
         }
