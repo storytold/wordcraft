@@ -405,6 +405,10 @@ struct Fit {
     /// The empty mark closing a section before a new page stays on a full page without room for
     /// it: the footnotes are placed as if it weren't there (Word, #3974).
     mark_over: bool,
+    /// Whether an unfitting first line may overflow this column instead of moving on: at a fresh
+    /// column top, or when the first line still overflows at the column top even without
+    /// space-before (#7468).
+    can_overflow: bool,
     /// The footnotes referenced on those lines.
     notes: Vec<NoteBox>,
 }
@@ -524,10 +528,48 @@ impl<'a> Flow<'a> {
     }
 
     /// Whether an unfitting first line may overflow this column instead of moving on: at a fresh
-    /// column top, or when a float pushes the line past the whole column height even without
-    /// space-before (#7468).
-    fn can_overflow(&self, pb: &PageBuilder, lead: f32) -> bool {
-        self.fresh(pb) || (self.fresh_start(pb) && lead > 0.0)
+    /// column top, or when the first line still overflows at `pb.top` even without space-before
+    /// (#7468).
+    fn can_overflow(
+        &self,
+        ctx: &mut Ctx,
+        pb: &PageBuilder,
+        (top_room, notes): (f32, &[(usize, u32)]),
+        (l, line_notes, limit, tail): (&para::Line, &[NoteBox], f32, f32),
+    ) -> bool {
+        if self.fresh(pb) {
+            return true;
+        }
+        if !self.fresh_start(pb) {
+            return false;
+        }
+        let wraps = if pb.web { Vec::new() } else { body_wraps(ctx, pb) };
+        let rel = (!wraps.is_empty()).then(|| rel_exclusions(&wraps, pb.col_x(), pb.top, 0.0));
+        let pl_no_space =
+            rel.as_deref().map(|r| again(ctx, self.eq_start, |ctx| ctx.para_labelled(self.p, self.laid_width, None, r, 0.0, self.label.clone())));
+        let (pl, first) = match &pl_no_space {
+            Some(pl) => match pl.lines.first() {
+                Some(first) => (&**pl, first),
+                None => return false,
+            },
+            None => (&*self.pl, l),
+        };
+        let lead = if pl_no_space.is_some() { first.top.max(0.0) } else { 0.0 } + top_room;
+        let same_span = (first.c0, first.c1) == (l.c0, l.c1);
+        let extra = if same_span { Vec::new() } else { notes_on_line(ctx, pb, first, notes, &[]) };
+        let notes0 = if same_span { line_notes } else { &extra };
+        let limit0 = if same_span { limit } else { notes_limit(pb, &[], notes0) };
+        let free0 = pb.notes.is_empty() && notes0.is_empty();
+        let bottom = pb.top + lead + fit_height(pb, first, &pl.rp, free0);
+        let tail0 = if same_span && pl.lines.len() == self.n() {
+            tail
+        } else if !free0 && pl.lines.len() == 1 {
+            space_after_kept(ctx, self.block, &pl.rp, self.label.is_some())
+        } else {
+            0.0
+        };
+        let split = bottom > limit0 + 0.01 && notes_split(pb, (&[], notes0), bottom);
+        bottom + tail0 > limit0 + 0.01 && !split
     }
 
     fn n(&self) -> usize {
@@ -770,11 +812,12 @@ impl<'a> Flow<'a> {
     }
 
     /// The lines from `l0` that go on this page (`lead`: the room above the first line, from a
-    /// float pushing it down or its border), with the footnotes on them.
-    fn fit_lines(&self, ctx: &mut Ctx, pb: &PageBuilder, notes: &[(usize, u32)], lead: f32) -> Fit {
+    /// float pushing it down or its border; `top_room`: the paragraph's own top border room),
+    /// with the footnotes on them.
+    fn fit_lines(&self, ctx: &mut Ctx, pb: &PageBuilder, notes: &[(usize, u32)], (lead, top_room): (f32, f32)) -> Fit {
         let (pl, n, l0) = (&self.pl, self.n(), self.l0);
         let first_top = pl.lines.get(l0).map_or(0.0, |f| f.top);
-        let mut fit = Fit { l1: l0, forced: None, mark_with_break: false, mark_over: false, notes: Vec::new() };
+        let mut fit = Fit { l1: l0, forced: None, mark_with_break: false, mark_over: false, can_overflow: self.fresh(pb), notes: Vec::new() };
         // Worked out only for a last line on a page with notes.
         let mut after_on_page: Option<f32> = None;
         while let Some(l) = pl.lines.get(fit.l1) {
@@ -796,7 +839,10 @@ impl<'a> Flow<'a> {
             if over && fit.l1 > l0 && !split {
                 break;
             }
-            let kept_over = over && fit.l1 == l0 && !self.can_overflow(pb, lead) && !split;
+            if fit.l1 == l0 && over && !split && !fit.can_overflow {
+                fit.can_overflow = self.can_overflow(ctx, pb, (top_room, notes), (l, &line_notes, limit, tail));
+            }
+            let kept_over = over && fit.l1 == l0 && !fit.can_overflow && !split;
             if kept_over && !self.stays_at_bottom(pb, l) {
                 break;
             }
@@ -1345,7 +1391,7 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
         let Some(first) = f.pl.lines.get(f.l0) else { break };
         let lead = if f.l0 == 0 { first.top.max(0.0) + rooms.top } else { 0.0 };
         let notes = para_notes(ctx.doc, p, &f.pl);
-        let mut fit = f.fit_lines(ctx, pb, &notes, lead);
+        let mut fit = f.fit_lines(ctx, pb, &notes, (lead, rooms.top));
         let (end, widowed) = f.settled_end(ctx, pb, &fit);
         let settled = end;
         fit.l1 = end;
@@ -1355,7 +1401,7 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
         // down from a fresh column top, only overflow if the line would not fit even without that
         // space-before (e.g. pushed past the page by its own float, #7468), and never when
         // widow/orphan control moved all lines on.
-        let overflow = fit.l1 == f.l0 && f.can_overflow(pb, lead) && !widowed && !kept_over;
+        let overflow = fit.l1 == f.l0 && fit.can_overflow && !widowed && !kept_over;
         if f.settle_late(pb, fit.l1, overflow) {
             continue;
         }
@@ -1807,7 +1853,7 @@ mod tests {
             flow.place_due_late(ctx, pb);
             assert_eq!(pb.excl.len(), 1, "the anchor line fits before widow control");
 
-            let fit = flow.fit_lines(ctx, pb, &[], 0.0);
+            let fit = flow.fit_lines(ctx, pb, &[], (0.0, 0.0));
             assert_eq!(fit.l1, 2);
             let (end, widowed) = flow.settled_end(ctx, pb, &fit);
             assert_eq!((end, widowed), (1, true));
