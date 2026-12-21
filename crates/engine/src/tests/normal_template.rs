@@ -65,6 +65,65 @@ fn font_set_as_default_reaches_every_blank_document_path() {
     assert_ne!(body_font(&s.doc).0, "Georgia", "a .docx keeps its own formatting");
 }
 
+#[test]
+fn default_font_options_read_and_update_the_normal_template_without_editing_open_documents() {
+    let store = MemoryStore::new();
+    let mut s = session(&store);
+    run(&mut s, "format.setDefault", json!({"props": {"font": "Georgia", "size": 14.0, "bold": true}}));
+    run(&mut s, "para.setDefault", json!({"props": {"spaceAfter": 18.0}}));
+    run(&mut s, "format.setDefault", json!({"props": {"font": "Garamond", "size": 11.0}, "scope": "document"}));
+    let before = s.doc.clone();
+    let rev = s.rev();
+    let undo = s.undo_steps_so_far();
+    let saved = store.get();
+    assert_eq!(run(&mut s, "defaults.font", json!({})), json!({"name": "Georgia", "size": 14.0, "canPersist": true}));
+    assert_eq!(store.get(), saved, "reading the setting doesn't write the template");
+
+    run(&mut s, "defaults.font", json!({"size": 17.26}));
+    let mut other = session(&store);
+    assert_eq!(body_font(&other.normal_document()), ("Georgia".into(), 17.5));
+    run(&mut other, "defaults.font", json!({"name": " Inter "}));
+    assert_eq!(run(&mut s, "defaults.font", json!({})), json!({"name": "Inter", "size": 17.5, "canPersist": true}));
+    assert_eq!((&s.doc, s.rev(), s.undo_steps_so_far()), (&before, rev, undo));
+
+    let mut fresh = session(&store);
+    run(&mut fresh, "file.new", json!({}));
+    let normal = fresh.doc.styles.resolve_char(Some("Normal"), &Default::default());
+    assert_eq!((normal.font.as_str(), normal.size), ("Inter", 17.5));
+    assert!(normal.bold);
+    assert_eq!(fresh.doc.styles.default_para.space_after, Some(18.0));
+    run(&mut fresh, "text.insert", json!({"text": "New document"}));
+    let props = fresh.doc.para_at(&fresh.sel.focus).unwrap().props.clone();
+    let run_props = fresh.doc.para_at(&fresh.sel.focus).unwrap().props_of_char(0);
+    let resolved = fresh.doc.styles.resolve_char(props.style.as_deref().or(Some("Normal")), run_props);
+    assert_eq!((resolved.font.as_str(), resolved.size), ("Inter", 17.5));
+}
+
+#[test]
+fn default_font_options_refuse_invalid_changes_and_sessions_without_persistence() {
+    let store = MemoryStore::new();
+    let mut s = session(&store);
+    run(&mut s, "defaults.font", json!({"name": "Georgia", "size": 14.0}));
+    let saved = store.get();
+    for bad in [
+        json!({"name": ""}),
+        json!({"name": "x".repeat(129)}),
+        json!({"name": 4}),
+        json!({"name": "Font\u{0}Name"}),
+        json!({"name": "Inter", "size": 0.0}),
+        json!({"size": 1639.0}),
+        json!({"size": null}),
+        json!({"font": "Inter"}),
+        json!(null),
+    ] {
+        assert!(s.run("defaults.font", &bad).is_err(), "{bad}");
+        assert_eq!(store.get(), saved);
+    }
+    let mut headless = Session::new(Document::new());
+    assert_eq!(run(&mut headless, "defaults.font", json!({}))["canPersist"], false);
+    assert!(headless.run("defaults.font", &json!({"size": 18.0})).is_err());
+}
+
 /// "This document only" changes the document's defaults and leaves the template alone; the
 /// document change is one undo step either way.
 #[test]

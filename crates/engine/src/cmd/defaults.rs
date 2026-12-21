@@ -29,6 +29,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("styles.setDefault", "New Documents Based on This Template", "Home › Styles › Modify Style", style_default)
             .params(r#"{"style": string (id or name), "scope"?: "document" (this document only) | "new" (this document and all new documents based on the Normal template; the default)} — the style, with the styles it is based on, its next and linked styles and the lists it uses, saved for new documents ("document" changes nothing)"#)
             .pure(),
+        CommandSpec::new("defaults.font", "Default Font for New Documents", "File › Options › General", default_font)
+            .params(r#"{} reads the effective Normal font's name and size; {"name"?: string, "size"?: number (1–1638 pt)} updates the supplied values for new documents only"#)
+            .pure(),
         CommandSpec::new("defaults.reset", "Reset Default Formatting", "File › Options › Advanced", reset)
             .params(r#"{} — deletes the Normal template: new documents use WordCraft's built-in formatting again. Can't be undone. Open documents don't change."#)
             .pure(),
@@ -241,6 +244,33 @@ fn apply_char(d: &mut Document, c: &CharProps) {
     if let Some(n) = styles.get_mut("Normal") {
         n.chr.overlay(c);
     }
+}
+
+/// Options reads the same Normal font that File › New will actually use. A write queues
+/// only the supplied properties on that template, without applying them to the open document.
+fn default_font(s: &mut Session, v: &Value) -> CmdResult {
+    let fields = v.as_object().ok_or_else(|| CmdError::Params("expected an object".into()))?;
+    if let Some(key) = fields.keys().find(|k| !matches!(k.as_str(), "name" | "size")) {
+        return Err(CmdError::Params(format!("unknown default font parameter: {key}")));
+    }
+    let name = super::format::font_name(v, "name")?;
+    if name.as_ref().is_some_and(|name| name.chars().any(|c| c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}'))) {
+        return Err(CmdError::Params("Font name contains invalid characters".into()));
+    }
+    let size = v.get("size").map(|_| super::format::font_size(v)).transpose()?;
+    if name.is_none() && size.is_none() {
+        let doc = s.normal_document();
+        let font = doc.styles.resolve_char(Some("Normal"), &Default::default());
+        return Ok(json!({"name": font.font, "size": font.size, "canPersist": s.normal_store.is_some()}));
+    }
+    if s.normal_store.is_none() {
+        return Err(CmdError::Failed("This session has no Normal template store for new documents".into()));
+    }
+    let east_asia = name.clone().filter(|n| super::format::is_east_asian_font(n));
+    let props = CharProps { font: name.clone(), font_cs: name.clone(), font_ea: east_asia, size, size_cs: size, ..Default::default() };
+    queue(s, TemplateEdit::Char(props))?;
+    s.status = "New documents will use this font.".into();
+    Ok(json!({"name": name, "size": size}))
 }
 
 /// Font › Set As Default.
