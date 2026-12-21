@@ -1,6 +1,7 @@
 use super::format::fmt;
 use super::{CmdError, CmdResult, LineSpacing, ListKind, NumRef, ParaProps, Session, Style, StyleKind, Value, json, p, sel_result};
 use std::sync::Arc;
+use wordcraft_doc::Block;
 
 /// Toggle lists using effective paragraph numbering; an explicit off request removes numbering.
 pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
@@ -141,6 +142,19 @@ pub fn manage_list(s: &Session, alphabetical: bool) -> Value {
                     "name": st.name,
                     "type": ty,
                     "builtIn": st.builtin || (st.kind == StyleKind::Table && crate::cmd::table_style::is_builtin_table_style(st)),
+                    "inUse": (s.doc.body.iter().any(|b| match &**b {
+                        Block::Para(p) => p.props.style.as_deref() == Some(st.id.as_str())
+                            || p.props.style.is_none() && s.doc.styles.resolve_para(&p.props).style == st.id
+                            || p.runs.iter().any(|r| r.props.style.as_deref() == Some(st.id.as_str())),
+                        Block::Table(t) => t.rows.iter().any(|row| row.cells.iter().any(|cell| {
+                            cell.blocks.iter().any(|cb| match &**cb {
+                                Block::Para(p) => p.props.style.as_deref() == Some(st.id.as_str())
+                                    || p.runs.iter().any(|r| r.props.style.as_deref() == Some(st.id.as_str())),
+                                _ => false,
+                            })
+                        })),
+                    }) || st.id == "Normal"),
+                    "custom": !st.builtin,
                     "inGallery": st.quick && !st.hidden && st.kind != StyleKind::Table,
                     "hidden": st.hidden,
                     "basedOn": st.based_on.as_deref().and_then(|b| sheet.get(b)).map(|b| b.name.clone()),
