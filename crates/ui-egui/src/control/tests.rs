@@ -425,3 +425,61 @@ fn inspect_lists_recent_documents_as_full_paths() {
     let Reply::Done(r) = control::handle(&mut a, &installed(), &req) else { panic!("ui.inspect answers at once") };
     assert_eq!(r["result"]["ui"]["recent"], json!([full]), "{r}");
 }
+
+/// Quit with a table title still typed in the focused Alt Text field: the root window's close (the built-in Quit)
+/// commits the draft and asks Save Changes; `ui.quit` (the app menu's Quit, ⌘Q, the Dock) must do the same (#8790),
+/// and asks only once: Don't Save quits.
+#[test]
+fn quit_commits_the_focused_fields_draft_before_asking() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    fn caption(a: &WordApp) -> Option<String> {
+        let focus = &a.session.sel.focus;
+        let (path, _, _) = focus.path.cell()?;
+        a.session.doc.table(focus.story, &path)?.props.caption.clone()
+    }
+    fn typed_title() -> egui_kittest::Harness<'static, WordApp> {
+        let mut a = app();
+        a.run("insert.table", json!({"rows": 1, "cols": 1})).unwrap();
+        a.session.dirty = false;
+        a.session.view.alt_text_pane = true;
+        let mut h = harness(a);
+        h.get_by_role_and_label(Role::TextInput, "Title:").click();
+        frames(&mut h, 2);
+        h.get_by_role_and_label(Role::TextInput, "Title:").type_text("Prices");
+        frames(&mut h, 2);
+        assert!(!h.state().session.dirty && caption(h.state()).is_none(), "the title is still a draft in the focused field");
+        h
+    }
+    fn host_close(h: &mut egui_kittest::Harness<'static, WordApp>) {
+        h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        frames(h, 6);
+    }
+
+    // The root window's close, as the built-in Quit sent it.
+    let mut h = typed_title();
+    host_close(&mut h);
+    let a = h.state();
+    assert_eq!(prompt(a), Some("saveChanges"), "root close asks about the committed title");
+
+    // The app menu's Quit (⌘Q), then the close the host sends once `quit_requested` is set.
+    let mut h = typed_title();
+    h.state_mut().run("ui.quit", json!({})).unwrap();
+    frames(&mut h, 2);
+    host_close(&mut h);
+    let a = h.state();
+    assert!(
+        prompt(a) == Some("saveChanges") && !a.quit_requested,
+        "ui.quit lost the typed title: caption={:?} dirty={} quit_requested={}",
+        caption(a),
+        a.session.dirty,
+        a.quit_requested
+    );
+    assert_eq!(caption(a).as_deref(), Some("Prices"), "the prompt is about the committed title");
+
+    // Don't Save answers the quit: it is not asked again, though the last document stays open and modified.
+    h.state_mut().run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+    assert!(h.state().quit_requested, "Don't Save quits");
+    host_close(&mut h);
+    assert!(h.state().quit_requested && prompt(h.state()).is_none(), "the answered quit is not asked about again");
+}

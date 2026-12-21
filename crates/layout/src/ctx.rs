@@ -27,6 +27,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) cache: &'a mut LayoutCache,
     pub(crate) opts: &'a LayoutOptions,
     pub(crate) counters: Counters,
+    /// List `num` ids touched while laying out a turned cell, to keep only their counter state.
+    pub(crate) num_log: Option<Vec<u32>>,
     pub(crate) fields: FieldCtx,
     pub(crate) notes_hash: u64,
     pub(crate) numbers: HashMap<u32, Arc<ParaLayout>>,
@@ -136,8 +138,8 @@ struct WrapAreas<'a> {
 pub(crate) struct Pin {
     pub(crate) story: StoryRef,
     pub(crate) sect: SectionProps,
-    /// Rendered header Margin boundary; absent in footers and height probes.
-    pub(crate) margin_top: Option<f32>,
+    /// Rendered body top and bottom for header Margin anchors; absent in footers and height probes.
+    pub(crate) margin_area: Option<(f32, f32)>,
     pub(crate) number: u32,
     pub(crate) mirror: bool,
     pub(crate) behind: Vec<Placed>,
@@ -162,7 +164,7 @@ pub(crate) fn with_pin<T>(
     id: u32,
     sect: &SectionProps,
     number: u32,
-    margin_top: Option<f32>,
+    margin_area: Option<(f32, f32)>,
     f: impl FnOnce(&mut Ctx) -> T,
 ) -> (T, Vec<Placed>, Vec<Placed>) {
     let tables = ctx.doc.parts.get(&id).is_some_and(|p| p.blocks.iter().any(|b| matches!(**b, Block::Table(_))));
@@ -172,7 +174,7 @@ pub(crate) fn with_pin<T>(
     let pin = Pin {
         story: StoryRef::Part(id),
         sect: sect.clone(),
-        margin_top,
+        margin_area,
         number,
         mirror: ctx.mirror,
         behind: Vec::new(),
@@ -221,11 +223,21 @@ pub(crate) fn picture_outline(
 }
 
 impl Ctx<'_> {
-    /// The outline Tight and Through wrapping follow around `o` (see [`contour::wrap_outline`]);
-    /// pictures' are worked out once per picture and crop.
-    pub(crate) fn wrap_outline(&mut self, o: &InlineObject) -> Option<Arc<Vec<(f32, f32)>>> {
+    /// A paragraph's resolved properties with its spacing in lines turned into points as layout
+    /// places it: a line is the section's line pitch when it has a line grid, else 12 pt.
+    pub(crate) fn resolve_spaced(&self, props: &wordcraft_doc::props::ParaProps) -> wordcraft_doc::resolve::ResolvedPara {
+        let mut rp = self.doc.styles.resolve_para(props);
+        if rp.space_lines.iter().any(|l| *l != 0.0) {
+            rp.set_line_unit(self.grid.line.unwrap_or(wordcraft_doc::resolve::LINE_UNIT));
+        }
+        rp
+    }
+
+    /// The outline Tight and Through wrapping follow around `o` drawn in a frame of `size` (see
+    /// [`contour::wrap_outline`]); pictures' are worked out once per picture and crop.
+    pub(crate) fn wrap_outline(&mut self, o: &InlineObject, size: (f32, f32)) -> Option<Arc<Vec<(f32, f32)>>> {
         let (doc, cache, alphas) = (self.doc, &mut *self.cache, &mut self.alphas);
-        contour::wrap_outline(o, |media, crop| {
+        contour::wrap_outline(o, size, |media, crop| {
             let bytes = doc.media.get(media)?;
             let key = (media.to_string(), Arc::as_ptr(bytes) as usize, bytes.len(), crop.map(f32::to_bits));
             picture_outline(&mut cache.outlines, alphas, key, bytes, crop)
@@ -248,6 +260,7 @@ impl Ctx<'_> {
         let mut p = Paragraph::with_text(&n.to_string(), CharProps { style, ..Default::default() });
         p.props.space_after = Some(0.0);
         p.props.space_before = Some(0.0);
+        (p.props.space_before_lines, p.props.space_after_lines) = (Some(0.0), Some(0.0));
         let env = para::ParaEnv {
             doc: self.doc,
             width: 60.0,
@@ -304,6 +317,11 @@ impl Ctx<'_> {
     }
     pub(crate) fn next_label(&mut self, p: &Paragraph) -> Option<(String, Level)> {
         let n = p.props.numbering.or_else(|| self.doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0)?;
+        if let Some(log) = &mut self.num_log
+            && !log.contains(&n.num)
+        {
+            log.push(n.num);
+        }
         self.counters.next_label_indexed(&self.numbering, n.num, n.level)
     }
 
@@ -503,9 +521,10 @@ impl Ctx<'_> {
             eq: if eq_here > 0 { eq_number } else { 0 },
             read_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing.map(f32::to_bits) } else { None },
             grid: self.grid.key(),
-            fit: self.boxes.inside(),
+            fit: self.fit_inline_objects(),
             fitted: if fitted.is_empty() { 0 } else { hash_of(&format!("{fitted:?}")) },
             hide_deleted: self.hide_deleted,
+            section_end: p.section.is_some(),
             sref: if self.fields.styleref.is_some() && styleref::has_styleref(p) { self.fields.styleref_key(p) } else { 0 },
             typing: self.opts.typing_word.filter(|t| t.rev == p.rev).map(|t| (t.start, t.end)),
             joined: self.joined.filter(|j| j.rev == p.rev).map(Joining::key),
@@ -547,10 +566,16 @@ impl Ctx<'_> {
             eq_number,
             read_line_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing } else { None },
             grid: self.grid,
-            fit_objects: self.boxes.inside(),
+            fit_objects: self.fit_inline_objects(),
             fitted,
             joined,
         }
+    }
+
+    /// Text boxes and reading columns fit oversized inline drawings to their available width.
+    /// Keep the same choice in the paragraph cache key and layout environment.
+    fn fit_inline_objects(&self) -> bool {
+        self.boxes.inside() || self.opts.view == ViewMode::Read
     }
 }
 
@@ -610,6 +635,7 @@ mod tests {
             cache: &mut cache,
             opts: &opts,
             counters: Default::default(),
+            num_log: None,
             fields: FieldCtx::default(),
             notes_hash: 0,
             numbers: Default::default(),
