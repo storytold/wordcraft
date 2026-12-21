@@ -501,15 +501,25 @@ impl Plugin {
     /// Sends a request and waits for its result, starting the plugin when needed, answering
     /// the plugin's `host/…` requests with `host` meanwhile (protocol 1.1).
     fn request_with(&self, method: &str, params: Json, timeout: Duration, host: &mut HostHandler<'_>) -> Result<Json, String> {
-        self.request_guarded(method, params, timeout, false, host)
+        self.request_guarded(method, params, timeout, false, None, host)
     }
 
     /// An event (protocol 1.2): `timeout` is the whole time it has, host requests or not.
     pub(crate) fn request_event(&self, method: &str, params: Json, timeout: Duration, host: &mut HostHandler<'_>) -> Result<Json, String> {
-        self.request_guarded(method, params, timeout, true, host)
+        // The event's advertised time is a whole-request deadline: it includes waiting for the
+        // plugin's state lock behind another request.
+        self.request_guarded(method, params, timeout, true, Some(std::time::Instant::now() + timeout), host)
     }
 
-    fn request_guarded(&self, method: &str, params: Json, timeout: Duration, hard: bool, host: &mut HostHandler<'_>) -> Result<Json, String> {
+    fn request_guarded(
+        &self,
+        method: &str,
+        params: Json,
+        timeout: Duration,
+        hard: bool,
+        deadline: Option<std::time::Instant>,
+        host: &mut HostHandler<'_>,
+    ) -> Result<Json, String> {
         // A host request of this plugin's can run a command that calls the plugin again: that
         // waits for nobody, it fails.
         if BUSY.with(|b| b.borrow().contains(&self.manifest.id)) {
@@ -519,7 +529,7 @@ impl Plugin {
         self.start_requirements()?;
         let was_failed = self.failed();
         BUSY.with(|b| b.borrow_mut().push(self.manifest.id.clone()));
-        let r = self.request_inner(method, params, timeout, hard, host);
+        let r = self.request_inner(method, params, timeout, hard, deadline, host);
         BUSY.with(|b| {
             let mut b = b.borrow_mut();
             if let Some(i) = b.iter().rposition(|x| *x == self.manifest.id) {
@@ -536,7 +546,15 @@ impl Plugin {
         r
     }
 
-    fn request_inner(&self, method: &str, params: Json, timeout: Duration, hard: bool, host: &mut HostHandler<'_>) -> Result<Json, String> {
+    fn request_inner(
+        &self,
+        method: &str,
+        params: Json,
+        timeout: Duration,
+        hard: bool,
+        deadline: Option<std::time::Instant>,
+        host: &mut HostHandler<'_>,
+    ) -> Result<Json, String> {
         if self.manifest.office.is_some() {
             return Err(format!("{} is an Office add-in: it runs in its task pane", self.manifest.id));
         }
@@ -566,6 +584,16 @@ impl Plugin {
             }
         }
         let State::Running(conn) = state else { return Err("plugin not running".into()) };
+        let timeout = match deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(format!("plugin {}: the request timed out while waiting for it", self.manifest.id));
+                }
+                left
+            }
+            None => timeout,
+        };
         match conn.request_bounded(method, params, timeout, hard, host) {
             Ok(v) => Ok(v),
             Err(e) if e.fatal => {
