@@ -3,88 +3,103 @@
 use proptest::collection::vec;
 use proptest::prelude::{BoxedStrategy, Just, ProptestConfig, Strategy, prop_assert, prop_assert_eq, prop_oneof};
 use proptest::proptest;
-use wordcraft_doc::math::{Arg, ColJc, FracKind, LimLoc, MAX_DEPTH, MNode, MRun, MScr, MSty, ScriptKind, is_nary_char, merge_runs};
+use proptest::sample::select;
+use wordcraft_doc::math::{Arg, ColJc, FracKind, LimLoc, MAX_DEPTH, MNode, MRun, MScr, MSty, NARY_CHARS, ScriptKind, is_nary_char, merge_runs};
 use wordcraft_doc::math_edit::{
     MathPos, TypeStyle, autocorrect, build_up, child, child_count, clamp, delete_back, each_run_mut, insert_text, is_bold, move_left, move_right,
     move_vertical, units,
 };
 use wordcraft_doc::math_latex::{parse_latex, to_latex};
-use wordcraft_doc::math_symbols::SYMBOLS;
+use wordcraft_doc::math_symbols::{SYMBOLS, name_of};
 use wordcraft_doc::props::Rgb;
+
+const NARY_STOP_OPS: &[char] = &['+', '-', '=', '<', '>', ',', ';', '&'];
+
+fn has_latex_trigger(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '\\' | '^' | '_') || is_nary_char(c))
+}
+
+fn arb_nary_char() -> BoxedStrategy<char> {
+    select(NARY_CHARS).boxed()
+}
+
+fn arb_named_symbol_latex() -> BoxedStrategy<String> {
+    let names: Vec<&'static str> =
+        SYMBOLS.iter().filter(|(_, c)| !c.is_ascii() && c.is_alphabetic() && !is_nary_char(*c)).map(|(name, _)| *name).collect();
+    select(names).prop_map(|name| format!("\\{name}")).boxed()
+}
+
+fn arb_nary_latex_head() -> BoxedStrategy<String> {
+    (arb_nary_char(), proptest::bool::ANY)
+        .prop_map(|(ch, use_cmd)| match (use_cmd, name_of(ch)) {
+            (true, Some(name)) => format!("\\{name}"),
+            _ => ch.to_string(),
+        })
+        .boxed()
+}
+
+fn arb_nary_latex_expr() -> BoxedStrategy<String> {
+    (arb_nary_latex_head(), proptest::option::of(arb_script_arg()), proptest::option::of(arb_script_arg()), arb_atom_latex())
+        .prop_map(|(head, sub, sup, operand)| {
+            let mut s = head;
+            if let Some(lo) = sub {
+                s.push_str(&format!("_{{{lo}}}"));
+            }
+            if let Some(hi) = sup {
+                s.push_str(&format!("^{{{hi}}}"));
+            }
+            s.push(' ');
+            s.push_str(&operand);
+            s
+        })
+        .boxed()
+}
 
 /// Small atomic LaTeX expressions that never start with a postfix operator.
 fn arb_atom_latex() -> BoxedStrategy<String> {
-    prop_oneof![
-        Just("x".to_string()),
-        Just("y".to_string()),
-        Just("z".to_string()),
-        Just("a".to_string()),
-        Just("b".to_string()),
-        Just("n".to_string()),
-        Just("10".to_string()),
-        Just("256".to_string()),
-        Just(r"\alpha".to_string()),
-        Just(r"\pi".to_string()),
-    ]
-    .boxed()
+    prop_oneof!["[a-zA-Z]", "[0-9]{1,4}", arb_named_symbol_latex()].boxed()
 }
 
 /// Multi-character script arguments that previously broke when re-parsed from UnicodeMath.
 fn arb_script_arg() -> BoxedStrategy<String> {
-    prop_oneof![
-        Just("10".to_string()),
-        Just("256".to_string()),
-        Just("-x".to_string()),
-        Just("-2".to_string()),
-        Just("+n-1".to_string()),
-        Just("2x".to_string()),
-        Just("i+1".to_string()),
-        Just("n-1".to_string()),
-        Just("dx".to_string()),
-        Just(r"\alpha".to_string()),
-        Just(r"\pi".to_string()),
-        Just("a".to_string()),
-    ]
-    .boxed()
+    prop_oneof!["[0-9]{1,4}", "[a-zA-Z]{1,4}", "[+-][a-zA-Z0-9]{1,3}", "[a-zA-Z0-9]{1,2}[+-][a-zA-Z0-9]{1,2}", arb_named_symbol_latex()].boxed()
 }
 
 /// Recursive LaTeX expression generator (bounded depth) covering structures users type in LaTeX mode.
 fn arb_latex_expr(depth: u32) -> BoxedStrategy<String> {
-    let leaf = prop_oneof![
+    arb_latex_expr_opts(depth, true)
+}
+
+fn arb_latex_expr_opts(depth: u32, include_mathit: bool) -> BoxedStrategy<String> {
+    let mut leaves: Vec<BoxedStrategy<String>> = vec![
         arb_atom_latex(),
-        (arb_atom_latex(), arb_script_arg()).prop_map(|(b, s)| format!("{b}^{{{s}}}")),
-        (arb_atom_latex(), arb_script_arg()).prop_map(|(b, s)| format!("{b}_{{{s}}}")),
-        (arb_atom_latex(), arb_script_arg(), arb_script_arg()).prop_map(|(b, sub, sup)| format!("{b}_{{{sub}}}^{{{sup}}}")),
-        Just(r"\text{a b}".to_string()),
-        Just(r"\mathrm{dx}".to_string()),
-        Just(r"\mathbf{v}".to_string()),
-        Just(r"\mathit{u}".to_string()),
-        Just(r"\mathbb{R}".to_string()),
-        Just(r"\mathcal{L}".to_string()),
-        Just(r"a\_b".to_string()),
-        Just(r"\{x\}".to_string()),
-        Just("a + b".to_string()),
-        Just("x = y".to_string()),
-        Just(r"\int_{0}^{1} x".to_string()),
-        Just(r"\sum_{i=1}^{n} i".to_string()),
-        Just(r"\prod_{k=1}^{n} k".to_string()),
-        Just(r"\iint x".to_string()),
-        Just(r"\oint x".to_string()),
-        Just("∫_{0}^{1} x".to_string()),
-        Just("∑_{i=1}^{n} i".to_string()),
-        Just("∏_{k=1}^{n} k".to_string()),
-        Just("⨌ x".to_string()),
-        Just(r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}".to_string()),
-        Just(r"\begin{cases} a & b \\ c & d \end{cases}".to_string()),
-    ]
-    .boxed();
+        (arb_atom_latex(), arb_script_arg()).prop_map(|(b, s)| format!("{b}^{{{s}}}")).boxed(),
+        (arb_atom_latex(), arb_script_arg()).prop_map(|(b, s)| format!("{b}_{{{s}}}")).boxed(),
+        (arb_atom_latex(), arb_script_arg(), arb_script_arg()).prop_map(|(b, sub, sup)| format!("{b}_{{{sub}}}^{{{sup}}}")).boxed(),
+        Just(r"\text{a b}".to_string()).boxed(),
+        Just(r"\mathrm{dx}".to_string()).boxed(),
+        Just(r"\mathbf{v}".to_string()).boxed(),
+        Just(r"\mathbb{R}".to_string()).boxed(),
+        Just(r"\mathcal{L}".to_string()).boxed(),
+        Just(r"a\_b".to_string()).boxed(),
+        Just(r"\{x\}".to_string()).boxed(),
+        Just("a + b".to_string()).boxed(),
+        Just("x = y".to_string()).boxed(),
+        arb_nary_latex_expr(),
+        Just(r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}".to_string()).boxed(),
+        Just(r"\begin{cases} a & b \\ c & d \end{cases}".to_string()).boxed(),
+    ];
+    if include_mathit {
+        leaves.push(Just(r"\mathit{u}".to_string()).boxed());
+    }
+    let leaf = proptest::strategy::Union::new(leaves).boxed();
 
     if depth == 0 {
         return leaf;
     }
 
-    let inner = arb_latex_expr(depth - 1);
-    let inner2 = arb_latex_expr(depth - 1);
+    let inner = arb_latex_expr_opts(depth - 1, include_mathit);
+    let inner2 = arb_latex_expr_opts(depth - 1, include_mathit);
     prop_oneof![
         3 => leaf,
         2 => (inner.clone(), inner2.clone()).prop_map(|(a, b)| format!(r"\frac{{{a}}}{{{b}}}")),
@@ -134,71 +149,62 @@ fn arb_math_run() -> BoxedStrategy<MRun> {
 /// Directly constructed `MNode`s covering variants that neither `to_linear` nor `to_latex` round-trips losslessly.
 fn arb_structure_node(depth: u32) -> BoxedStrategy<MNode> {
     let base_arg = || vec![MNode::Run(MRun::new("x"))];
+    let arb_frac = (select(&[FracKind::Bar, FracKind::Skewed, FracKind::Linear, FracKind::NoBar][..]), "[a-z0-9]{1,2}", "[a-z0-9]{1,2}")
+        .prop_map(|(kind, num, den)| MNode::Frac { kind, num: vec![MNode::Run(MRun::new(num))], den: vec![MNode::Run(MRun::new(den))] });
+    let arb_script =
+        (select(&[ScriptKind::Sup, ScriptKind::Sub, ScriptKind::SubSup, ScriptKind::Pre][..]), "[a-zA-Z]", "[a-z0-9+-]{1,3}", "[a-z0-9+-]{1,3}")
+            .prop_map(|(kind, base, sub, sup)| MNode::Script {
+                kind,
+                base: vec![MNode::Run(MRun::new(base))],
+                sub: if matches!(kind, ScriptKind::Sup) { Vec::new() } else { vec![MNode::Run(MRun::new(sub))] },
+                sup: if matches!(kind, ScriptKind::Sub) { Vec::new() } else { vec![MNode::Run(MRun::new(sup))] },
+            });
+    let arb_nary = (
+        arb_nary_char(),
+        select(&[None, Some(LimLoc::SubSup), Some(LimLoc::UndOvr)][..]),
+        proptest::bool::ANY,
+        proptest::bool::ANY,
+        proptest::bool::ANY,
+        proptest::bool::ANY,
+        "[a-z0-9]{1,2}",
+        "[a-z0-9]{1,2}",
+        "[a-z]",
+    )
+        .prop_map(|(chr, lim_loc, grow, sub_hide, sup_hide, has_e, sub_txt, sup_txt, e_txt)| MNode::Nary {
+            chr,
+            lim_loc,
+            grow,
+            sub_hide,
+            sup_hide,
+            sub: if sub_hide { Vec::new() } else { vec![MNode::Run(MRun::new(sub_txt))] },
+            sup: if sup_hide { Vec::new() } else { vec![MNode::Run(MRun::new(sup_txt))] },
+            e: if has_e { vec![MNode::Run(MRun::new(e_txt))] } else { Vec::new() },
+        });
+    let arb_bar = proptest::bool::ANY.prop_map(move |top| MNode::Bar { top, e: vec![MNode::Run(MRun::new("x"))] });
+    let arb_border = (proptest::array::uniform4(proptest::bool::ANY), proptest::array::uniform4(proptest::bool::ANY))
+        .prop_map(|(hide, strike)| MNode::BorderBox { hide, strike, e: vec![MNode::Run(MRun::new("x"))] });
+    let arb_phant = (proptest::bool::ANY, proptest::bool::ANY, proptest::bool::ANY, proptest::bool::ANY)
+        .prop_map(|(show, zero_wid, zero_asc, zero_desc)| MNode::Phant { show, zero_wid, zero_asc, zero_desc, e: vec![MNode::Run(MRun::new("x"))] });
+
     let leaf_node = prop_oneof![
-        Just(MNode::Frac { kind: FracKind::Bar, num: vec![MNode::Run(MRun::new("a"))], den: vec![MNode::Run(MRun::new("b"))] }),
-        Just(MNode::Frac { kind: FracKind::Skewed, num: vec![MNode::Run(MRun::new("a"))], den: vec![MNode::Run(MRun::new("b"))] }),
-        Just(MNode::Frac { kind: FracKind::Linear, num: vec![MNode::Run(MRun::new("a"))], den: vec![MNode::Run(MRun::new("b"))] }),
-        Just(MNode::Frac { kind: FracKind::NoBar, num: vec![MNode::Run(MRun::new("n"))], den: vec![MNode::Run(MRun::new("k"))] }),
-        Just(MNode::Script {
-            kind: ScriptKind::Sup,
-            base: vec![MNode::Run(MRun::new("e"))],
-            sub: Vec::new(),
-            sup: vec![MNode::Run(MRun::new("-x"))]
-        }),
-        Just(MNode::Script {
-            kind: ScriptKind::Sub,
-            base: vec![MNode::Run(MRun::new("x"))],
-            sub: vec![MNode::Run(MRun::new("10"))],
-            sup: Vec::new()
-        }),
-        Just(MNode::Script {
-            kind: ScriptKind::SubSup,
-            base: vec![MNode::Run(MRun::new("x"))],
-            sub: vec![MNode::Run(MRun::new("i"))],
-            sup: vec![MNode::Run(MRun::new("10"))],
-        }),
-        Just(MNode::Script {
-            kind: ScriptKind::Pre,
-            base: vec![MNode::Run(MRun::new("X"))],
-            sub: vec![MNode::Run(MRun::new("1"))],
-            sup: vec![MNode::Run(MRun::new("2"))],
-        }),
-        Just(MNode::Rad { deg: vec![MNode::Run(MRun::new("3"))], deg_hide: false, e: base_arg() }),
-        Just(MNode::Nary {
-            chr: '∫',
-            lim_loc: Some(LimLoc::SubSup),
-            grow: true,
-            sub_hide: false,
-            sup_hide: false,
-            sub: vec![MNode::Run(MRun::new("0"))],
-            sup: vec![MNode::Run(MRun::new("1"))],
-            e: Vec::new(),
-        }),
-        Just(MNode::Nary {
-            chr: '∫',
-            lim_loc: Some(LimLoc::SubSup),
-            grow: true,
-            sub_hide: false,
-            sup_hide: false,
-            sub: vec![MNode::Run(MRun::new("0"))],
-            sup: vec![MNode::Run(MRun::new("1"))],
-            e: vec![MNode::Run(MRun::new("t"))],
-        }),
-        Just(MNode::Nary { chr: '∑', lim_loc: None, grow: false, sub_hide: true, sup_hide: true, sub: Vec::new(), sup: Vec::new(), e: Vec::new() }),
-        Just(MNode::Delim { beg: Some('('), end: Some(')'), sep: None, grow: false, shp_match: true, elems: vec![base_arg()] }),
-        Just(MNode::Func { name: vec![MNode::Run(MRun::plain("sin"))], e: base_arg() }),
-        Just(MNode::Lim { upper: false, e: vec![MNode::Run(MRun::plain("lim"))], lim: vec![MNode::Run(MRun::new("n"))] }),
-        Just(MNode::Acc { chr: '\u{302}', e: base_arg() }),
-        Just(MNode::Bar { top: true, e: base_arg() }),
-        Just(MNode::BorderBox { hide: [true, false, true, false], strike: [false, true, false, false], e: base_arg() }),
-        Just(MNode::Boxed { e: base_arg() }),
-        Just(MNode::GroupChr { chr: '⏞', top: true, e: base_arg() }),
-        Just(MNode::Phant { show: false, zero_wid: true, zero_asc: false, zero_desc: false, e: base_arg() }),
-        Just(MNode::Matrix {
+        2 => arb_frac,
+        2 => arb_script,
+        2 => arb_nary,
+        1 => Just(MNode::Rad { deg: vec![MNode::Run(MRun::new("3"))], deg_hide: false, e: base_arg() }),
+        1 => Just(MNode::Delim { beg: Some('('), end: Some(')'), sep: None, grow: false, shp_match: true, elems: vec![base_arg()] }),
+        1 => Just(MNode::Func { name: vec![MNode::Run(MRun::plain("sin"))], e: base_arg() }),
+        1 => Just(MNode::Lim { upper: false, e: vec![MNode::Run(MRun::plain("lim"))], lim: vec![MNode::Run(MRun::new("n"))] }),
+        1 => Just(MNode::Acc { chr: '\u{302}', e: base_arg() }),
+        1 => arb_bar,
+        1 => arb_border,
+        1 => Just(MNode::Boxed { e: base_arg() }),
+        1 => Just(MNode::GroupChr { chr: '⏞', top: true, e: base_arg() }),
+        1 => arb_phant,
+        1 => Just(MNode::Matrix {
             rows: vec![vec![vec![MNode::Run(MRun::new("a"))], vec![MNode::Run(MRun::new("b"))]]],
             col_jc: vec![ColJc::Left, ColJc::Right],
         }),
-        Just(MNode::EqArr { rows: vec![vec![MNode::Run(MRun::new("a=b"))], vec![MNode::Run(MRun::new("c=d"))]] }),
+        1 => Just(MNode::EqArr { rows: vec![vec![MNode::Run(MRun::new("a=b"))], vec![MNode::Run(MRun::new("c=d"))]] }),
     ]
     .boxed();
 
@@ -212,6 +218,29 @@ fn arb_structure_node(depth: u32) -> BoxedStrategy<MNode> {
         1 => (child_arg.clone(), child_arg.clone()).prop_map(|(num, den)| MNode::Frac { kind: FracKind::Bar, num, den }),
         1 => child_arg.clone().prop_map(|sup| MNode::Script { kind: ScriptKind::Sup, base: vec![MNode::Run(MRun::new("e"))], sub: Vec::new(), sup }),
         1 => child_arg.prop_map(|e| MNode::Delim { beg: Some('['), end: Some(']'), sep: None, grow: false, shp_match: false, elems: vec![e] }),
+    ]
+    .boxed()
+}
+
+/// Built base LaTeX expressions whose incremental postfix/continuation build-up matches one-shot `parse_latex`.
+fn arb_built_base_latex() -> BoxedStrategy<String> {
+    prop_oneof![
+        Just(r"\frac{a}{b}".to_string()),
+        Just(r"\sqrt{x+1}".to_string()),
+        Just(r"\sqrt[3]{x}".to_string()),
+        Just(r"\left(a+b\right)".to_string()),
+        Just(r"\left[x\right]".to_string()),
+        (arb_atom_latex(), arb_script_arg()).prop_map(|(b, s)| format!("{b}^{{{s}}}")),
+        (arb_atom_latex(), arb_script_arg()).prop_map(|(b, s)| format!("{b}_{{{s}}}")),
+        (arb_atom_latex(), arb_script_arg(), arb_script_arg()).prop_map(|(b, lo, hi)| format!("{b}_{{{lo}}}^{{{hi}}}")),
+        arb_nary_latex_head(),
+        Just(r"\hat{x}".to_string()),
+        Just(r"\overline{a+b}".to_string()),
+        Just(r"\boxed{x}".to_string()),
+        Just(r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}".to_string()),
+        Just(r"\text{note}".to_string()),
+        Just(r"a\_".to_string()),
+        Just(r"\{x\}".to_string()),
     ]
     .boxed()
 }
@@ -245,70 +274,112 @@ enum PostfixKind {
     Nolimits,
 }
 
-fn arb_postfix_latex() -> BoxedStrategy<(PostfixKind, String)> {
-    prop_oneof![
-        (arb_script_arg(), proptest::bool::ANY)
-            .prop_map(|(s, tail)| (PostfixKind::Sup, if tail { format!("^{{{s}}} + y") } else { format!("^{{{s}}}") })),
-        (arb_script_arg(), proptest::bool::ANY)
-            .prop_map(|(s, tail)| (PostfixKind::Sub, if tail { format!("_{{{s}}} + y") } else { format!("_{{{s}}}") })),
-        (arb_script_arg(), arb_script_arg(), proptest::bool::ANY).prop_map(|(a, b, op_tail)| {
-            (PostfixKind::SubSup, if op_tail { format!("_{{{a}}}^{{{b}}} x + y") } else { format!("_{{{a}}}^{{{b}}}") })
-        }),
-        (arb_script_arg(), arb_script_arg()).prop_map(|(a, b)| (PostfixKind::SupSub, format!("^{{{a}}}_{{{b}}}"))),
-        (arb_script_arg(), arb_script_arg()).prop_map(|(a, b)| (PostfixKind::StackedSup, format!("^{{{a}}}^{{{b}}}"))),
-        (arb_script_arg(), arb_script_arg()).prop_map(|(a, b)| (PostfixKind::Limits, format!(r"\limits_{{{a}}}^{{{b}}}"))),
-        arb_script_arg().prop_map(|a| (PostfixKind::Nolimits, format!(r"\nolimits_{{{a}}}"))),
-    ]
-    .boxed()
+#[derive(Clone, Copy, Debug)]
+enum PostfixTail {
+    None,
+    Stop(char),
+    OperandAndStop(char),
 }
 
-/// Incomplete LaTeX inputs with unbalanced unescaped braces.
+#[derive(Clone, Debug)]
+struct PostfixCase {
+    kind: PostfixKind,
+    text: String,
+    tail: PostfixTail,
+}
+
+fn arb_postfix_latex() -> BoxedStrategy<PostfixCase> {
+    let prefix = select(&["", r"\displaystyle ", r"\textstyle "][..]);
+    let stop = select(NARY_STOP_OPS);
+    let body = prop_oneof![
+        (arb_script_arg(), proptest::option::of(stop.clone())).prop_map(|(s, stop)| match stop {
+            Some(op) => (PostfixKind::Sup, format!("^{{{s}}} {op} y"), PostfixTail::Stop(op)),
+            None => (PostfixKind::Sup, format!("^{{{s}}}"), PostfixTail::None),
+        }),
+        (arb_script_arg(), proptest::option::of(stop.clone())).prop_map(|(s, stop)| match stop {
+            Some(op) => (PostfixKind::Sub, format!("_{{{s}}} {op} y"), PostfixTail::Stop(op)),
+            None => (PostfixKind::Sub, format!("_{{{s}}}"), PostfixTail::None),
+        }),
+        (arb_script_arg(), arb_script_arg(), proptest::option::of(stop)).prop_map(|(a, b, stop)| match stop {
+            Some(op) => (PostfixKind::SubSup, format!("_{{{a}}}^{{{b}}} x {op} y"), PostfixTail::OperandAndStop(op)),
+            None => (PostfixKind::SubSup, format!("_{{{a}}}^{{{b}}}"), PostfixTail::None),
+        }),
+        (arb_script_arg(), arb_script_arg()).prop_map(|(a, b)| (PostfixKind::SupSub, format!("^{{{a}}}_{{{b}}}"), PostfixTail::None)),
+        (arb_script_arg(), arb_script_arg()).prop_map(|(a, b)| (PostfixKind::StackedSup, format!("^{{{a}}}^{{{b}}}"), PostfixTail::None)),
+        (arb_script_arg(), arb_script_arg()).prop_map(|(a, b)| (PostfixKind::Limits, format!(r"\limits_{{{a}}}^{{{b}}}"), PostfixTail::None)),
+        arb_script_arg().prop_map(|a| (PostfixKind::Nolimits, format!(r"\nolimits_{{{a}}}"), PostfixTail::None)),
+    ];
+    (prefix, body).prop_map(|(lead, (kind, text, tail))| PostfixCase { kind, text: format!("{lead}{text}"), tail }).boxed()
+}
+
+/// Incomplete LaTeX inputs with unbalanced unescaped braces (including escaped braces inside groups).
 fn arb_incomplete_latex() -> BoxedStrategy<String> {
+    let inner = arb_latex_expr(1);
     prop_oneof![
-        arb_script_arg().prop_map(|s| format!("x^{{{s}")),
-        arb_script_arg().prop_map(|s| format!(r"\frac{{{s}}}{{c")),
+        inner.clone().prop_map(|e| format!("x^{{{e}")),
+        inner.clone().prop_map(|e| format!(r"\frac{{{e}}}{{c")),
+        inner.clone().prop_map(|e| format!("{{{e}")),
+        inner.clone().prop_map(|e| format!(r"x^{{{e}\}}")),
+        inner.clone().prop_map(|e| format!(r"x^{{\{{{e}")),
+        inner.clone().prop_map(|e| format!(r"\frac{{{e}\}}}}{{c")),
+        inner.clone().prop_map(|e| format!("{e}}}")),
+        inner.prop_map(|e| format!("}}{e}{{")),
         Just(r"\text{for all".to_string()),
-        Just("}{".to_string()),
-        Just("x^}".to_string()),
-        Just("a{b{c}".to_string()),
     ]
     .boxed()
 }
 
 /// Hostile LaTeX token soups for fuzzing stability and caret invariants.
 fn arb_hostile_latex() -> BoxedStrategy<String> {
-    const PIECES: &[&str] = &[
-        "\\",
-        "{",
-        "}",
-        "^",
-        "_",
-        "(",
-        ")",
-        "/",
-        "∫",
-        "∑",
-        "∏",
-        "⨌",
-        "#",
-        "&",
-        "~",
-        "a",
-        "x",
-        "1",
-        "0",
-        " ",
-        r"\frac",
-        r"\sqrt",
-        r"\left",
-        r"\right",
-        r"\limits",
-        r"\nolimits",
-        r"\_",
-        r"\{",
-        r"\}",
+    let piece = prop_oneof![
+        3 => select(&[
+            "\\", "{", "}", "^", "_", "(", ")", "/", "#", "&", "~", "a", "x", "1", "0", " ",
+            r"\frac", r"\sqrt", r"\left", r"\right", r"\limits", r"\nolimits", r"\displaystyle ", r"\textstyle ",
+            r"\_", r"\{", r"\}",
+        ][..]).prop_map(str::to_string),
+        1 => arb_nary_char().prop_map(|c| c.to_string()),
     ];
-    vec(proptest::sample::select(PIECES), 0..=16).prop_map(|parts| parts.concat()).boxed()
+    vec(piece, 0..=16).prop_map(|parts| parts.concat()).boxed()
+}
+
+#[derive(Clone, Debug)]
+enum HostileOp {
+    Insert(String),
+    MoveLeft,
+    MoveRight,
+    MoveVertical(bool),
+    DeleteBack,
+    BuildUpAt(usize, usize),
+    Autocorrect,
+    BuildUp,
+}
+
+fn arb_hostile_op() -> BoxedStrategy<HostileOp> {
+    prop_oneof![
+        arb_hostile_latex().prop_map(HostileOp::Insert),
+        Just(HostileOp::MoveLeft),
+        Just(HostileOp::MoveRight),
+        proptest::bool::ANY.prop_map(HostileOp::MoveVertical),
+        Just(HostileOp::DeleteBack),
+        (0usize..4, 0usize..12).prop_map(|(node_idx, off)| HostileOp::BuildUpAt(node_idx, off)),
+        Just(HostileOp::Autocorrect),
+        Just(HostileOp::BuildUp),
+    ]
+    .boxed()
+}
+
+fn build_incremental(chunks: &[String]) -> Result<Arg, proptest::test_runner::TestCaseError> {
+    let mut eq: Arg = Vec::new();
+    let mut pos = MathPos::default();
+    for chunk in chunks {
+        let p = insert_text(&mut eq, &pos, chunk, TypeStyle::default());
+        let Some(next) = build_up(&mut eq, &p, true) else {
+            prop_assert!(false, "incremental build-up returned None for chunk {:?} in {:?}", chunk, chunks);
+            return Ok(eq);
+        };
+        pos = next;
+    }
+    Ok(eq)
 }
 
 fn tree_depth(a: &[MNode]) -> usize {
@@ -385,7 +456,7 @@ proptest! {
         let style = TypeStyle { nor: false, bold };
         let caret = insert_text(&mut eq, &end, &suffix, style);
         let res = build_up(&mut eq, &caret, true);
-        let expects_build = suffix.chars().any(|c| matches!(c, '\\' | '^' | '_') || is_nary_char(c));
+        let expects_build = has_latex_trigger(&suffix);
         if expects_build {
             prop_assert!(res.is_some(), "expected build-up for suffix={:?} after prefix={:?}", suffix, prefix);
         }
@@ -420,13 +491,15 @@ proptest! {
     #[test]
     fn latex_postfix_scripts_attach_to_preceding_node_without_altering_it(
         prev in arb_structure_node(1),
-        (kind, postfix) in arb_postfix_latex(),
+        case in arb_postfix_latex(),
         bold in arb_optional_bold(),
     ) {
+        let kind = case.kind;
+        let postfix = &case.text;
         let mut eq = vec![prev.clone()];
         let style = TypeStyle { nor: false, bold };
         let want_bold = bold.unwrap_or(false);
-        let caret = insert_text(&mut eq, &MathPos::new(Vec::new(), 1), &postfix, style);
+        let caret = insert_text(&mut eq, &MathPos::new(Vec::new(), 1), postfix, style);
         let res = build_up(&mut eq, &caret, true);
 
         let effective_kind = match (&prev, kind) {
@@ -467,30 +540,38 @@ proptest! {
                 } else {
                     prop_assert_eq!(sup, prev_sup);
                 }
-                if postfix.ends_with(" x + y") {
-                    prop_assert!(
-                        matches!(nary_e.as_slice(), [MNode::Run(r)] if r.text == "x"),
-                        "expected only x in nary operand for {:?}, got {:?}",
-                        postfix,
-                        nary_e
-                    );
-                    assert_runs_bold(nary_e, want_bold, "nary operand")?;
-                    prop_assert!(
-                        matches!(eq.get(1), Some(MNode::Run(r)) if r.text.starts_with('+')),
-                        "expected +y outside nary operand for {:?}, got {:?}",
-                        postfix,
-                        eq
-                    );
-                    assert_runs_bold(&eq[1..], want_bold, "after nary operand")?;
-                } else if postfix.ends_with(" + y") {
-                    prop_assert!(nary_e.is_empty(), "expected empty nary operand for {:?}, got {:?}", postfix, nary_e);
-                    prop_assert!(
-                        matches!(eq.get(1), Some(MNode::Run(r)) if r.text == "+y"),
-                        "expected +y after nary for {:?}, got {:?}",
-                        postfix,
-                        eq
-                    );
-                    assert_runs_bold(&eq[1..], want_bold, "after nary")?;
+                match case.tail {
+                    PostfixTail::OperandAndStop(stop) => {
+                        let expected_tail = format!("{stop}y");
+                        prop_assert!(
+                            matches!(nary_e.as_slice(), [MNode::Run(r)] if r.text == "x"),
+                            "expected only x in nary operand for {:?}, got {:?}",
+                            postfix,
+                            nary_e
+                        );
+                        assert_runs_bold(nary_e, want_bold, "nary operand")?;
+                        prop_assert!(
+                            matches!(eq.get(1), Some(MNode::Run(r)) if r.text == expected_tail),
+                            "expected {:?} outside nary operand for {:?}, got {:?}",
+                            expected_tail,
+                            postfix,
+                            eq
+                        );
+                        assert_runs_bold(&eq[1..], want_bold, "after nary operand")?;
+                    }
+                    PostfixTail::Stop(stop) => {
+                        let expected_tail = format!("{stop}y");
+                        prop_assert!(nary_e.is_empty(), "expected empty nary operand for {:?}, got {:?}", postfix, nary_e);
+                        prop_assert!(
+                            matches!(eq.get(1), Some(MNode::Run(r)) if r.text == expected_tail),
+                            "expected {:?} after nary for {:?}, got {:?}",
+                            expected_tail,
+                            postfix,
+                            eq
+                        );
+                        assert_runs_bold(&eq[1..], want_bold, "after nary")?;
+                    }
+                    PostfixTail::None => {}
                 }
             }
             (MNode::Script { kind: ScriptKind::Sub, base, sub, .. }, PostfixKind::Sup | PostfixKind::StackedSup | PostfixKind::SupSub) => {
@@ -601,22 +682,17 @@ proptest! {
         suffix.push(' ');
         suffix.push_str(&operand);
 
-        for &(name, ch) in SYMBOLS {
-            if !is_nary_char(ch) {
-                continue;
-            }
+        for &ch in NARY_CHARS {
             let literal = parse_latex(&format!("{ch}{suffix}"));
-            let command = parse_latex(&format!("\\{name} {suffix}"));
-            prop_assert_eq!(&literal, &command, "mismatch for \\{} ({})", name, ch);
             prop_assert!(matches!(literal.first(), Some(MNode::Nary { chr, .. }) if *chr == ch), "expected Nary for {}: {:?}", ch, literal);
-        }
-
-        for ch in ['∱', '∲', '∳', '⨌'] {
-            let literal = parse_latex(&format!("{ch}{suffix}"));
-            prop_assert!(matches!(literal.first(), Some(MNode::Nary { chr, .. }) if *chr == ch), "expected Nary for unnamed {}: {:?}", ch, literal);
             let exported = to_latex(&literal);
-            let back = parse_latex(&exported);
-            prop_assert!(matches!(back.first(), Some(MNode::Nary { chr, .. }) if *chr == ch), "round-trip lost Nary for {} ({:?}): {:?}", ch, exported, back);
+            prop_assert_eq!(&parse_latex(&exported), &literal, "round-trip mismatch for {} ({:?})", ch, exported);
+            for &(name, sym) in SYMBOLS {
+                if sym == ch {
+                    let command = parse_latex(&format!("\\{name} {suffix}"));
+                    prop_assert_eq!(&literal, &command, "mismatch for \\{} ({})", name, ch);
+                }
+            }
         }
     }
 
@@ -662,7 +738,7 @@ proptest! {
         };
         let p = insert_text(&mut eq_open, &p, &format!(" {expr}"), TypeStyle::default());
         let after_res = build_up(&mut eq_open, &p, true);
-        if expr.chars().any(|c| matches!(c, '\\' | '^' | '_') || is_nary_char(c)) {
+        if has_latex_trigger(&expr) {
             prop_assert!(after_res.is_some(), "unmatched escaped brace blocked build-up for {:?}", expr);
         }
         prop_assert!(
@@ -676,30 +752,30 @@ proptest! {
     #[test]
     fn latex_build_up_never_panics_and_preserves_valid_caret_on_hostile_input(
         seed in vec(arb_structure_node(0), 0..=3),
-        ops in vec((0u8..8, arb_hostile_latex(), 0usize..12, 0usize..4), 0..=20),
+        ops in vec(arb_hostile_op(), 0..=20),
     ) {
         let mut eq = seed;
         let mut pos = MathPos::default();
-        for (kind, text, off, node_idx) in ops {
-            match kind {
-                0 => pos = insert_text(&mut eq, &pos, &text, TypeStyle::default()),
-                1 => pos = move_left(&eq, &pos).unwrap_or_default(),
-                2 => pos = move_right(&eq, &pos).unwrap_or_else(|| MathPos::new(Vec::new(), units(&eq))),
-                3 => pos = move_vertical(&eq, &pos, off % 2 == 0).unwrap_or(pos),
-                4 => pos = delete_back(&mut eq, &pos),
-                5 => {
+        for op in ops {
+            match op {
+                HostileOp::Insert(text) => pos = insert_text(&mut eq, &pos, &text, TypeStyle::default()),
+                HostileOp::MoveLeft => pos = move_left(&eq, &pos).unwrap_or_default(),
+                HostileOp::MoveRight => pos = move_right(&eq, &pos).unwrap_or_else(|| MathPos::new(Vec::new(), units(&eq))),
+                HostileOp::MoveVertical(up) => pos = move_vertical(&eq, &pos, up).unwrap_or(pos),
+                HostileOp::DeleteBack => pos = delete_back(&mut eq, &pos),
+                HostileOp::BuildUpAt(node_idx, off) => {
                     let bad = MathPos::new(vec![(node_idx, off)], off);
                     if let Some(p) = build_up(&mut eq, &bad, true) {
                         prop_assert_eq!(&clamp(&eq, &p), &p);
                     }
                 }
-                6 => {
+                HostileOp::Autocorrect => {
                     if let Some(p) = autocorrect(&mut eq, &pos) {
                         prop_assert_eq!(&clamp(&eq, &p), &p);
                         pos = p;
                     }
                 }
-                _ => {
+                HostileOp::BuildUp => {
                     if let Some(p) = build_up(&mut eq, &pos, true) {
                         prop_assert_eq!(&clamp(&eq, &p), &p);
                         pos = p;
@@ -708,5 +784,99 @@ proptest! {
             }
             prop_assert!(tree_depth(&eq) <= MAX_DEPTH + 4, "depth exceeded: {}", tree_depth(&eq));
         }
+    }
+
+    #[test]
+    fn latex_build_up_preserves_mixed_bold_on_standalone_and_postfix(
+        base_txt in "[a-zA-Z]",
+        sub_txt in "[a-z0-9]{1,3}",
+        sup_txt in "[a-z0-9]{1,3}",
+        prev in arb_structure_node(0),
+        b1 in proptest::bool::ANY,
+    ) {
+        let s1 = TypeStyle { nor: false, bold: Some(b1) };
+        let s2 = TypeStyle { nor: false, bold: Some(!b1) };
+
+        // Standalone mixed bold: `base` with `b1`, then `^{sup}` with `!b1`.
+        let mut eq: Arg = Vec::new();
+        let p = insert_text(&mut eq, &MathPos::default(), &base_txt, s1);
+        let p = insert_text(&mut eq, &p, &format!("^{{{sup_txt}}}"), s2);
+        prop_assert!(build_up(&mut eq, &p, true).is_some(), "standalone mixed bold failed for {}^{{{}}}", base_txt, sup_txt);
+        let Some(MNode::Script { kind: ScriptKind::Sup, base, sup, .. }) = eq.first() else {
+            prop_assert!(false, "expected standalone Sup, got {:?}", eq);
+            return Ok(());
+        };
+        assert_runs_bold(base, b1, "standalone base")?;
+        assert_runs_bold(sup, !b1, "standalone sup")?;
+
+        // Postfix mixed bold after an existing structure: `_{sub}` with `b1`, then `^{sup}` with `!b1`.
+        let mut eq = vec![prev.clone()];
+        let p = insert_text(&mut eq, &MathPos::new(Vec::new(), 1), &format!("_{{{sub_txt}}}"), s1);
+        let p = insert_text(&mut eq, &p, &format!("^{{{sup_txt}}}"), s2);
+        prop_assert!(build_up(&mut eq, &p, true).is_some(), "postfix mixed bold failed after {:?}", prev);
+        match &prev {
+            MNode::Nary { chr, grow, e, .. } if e.is_empty() => {
+                let Some(MNode::Nary { chr: c2, grow: g2, sub, sup, .. }) = eq.first() else {
+                    prop_assert!(false, "expected Nary, got {:?}", eq);
+                    return Ok(());
+                };
+                prop_assert_eq!(c2, chr);
+                prop_assert_eq!(g2, grow);
+                assert_runs_bold(sub, b1, "nary mixed sub")?;
+                assert_runs_bold(sup, !b1, "nary mixed sup")?;
+            }
+            MNode::Script { kind: ScriptKind::Sup, base, sup: prev_sup, .. } => {
+                let Some(MNode::Script { kind: ScriptKind::Sup, base: outer_base, sup: outer_sup, .. }) = eq.first() else {
+                    prop_assert!(false, "expected outer Sup, got {:?}", eq);
+                    return Ok(());
+                };
+                let Some(MNode::Script { kind: ScriptKind::SubSup, base: b2, sub, sup: sp2, .. }) = outer_base.first() else {
+                    prop_assert!(false, "expected inner SubSup, got {:?}", outer_base);
+                    return Ok(());
+                };
+                prop_assert_eq!(b2, base);
+                prop_assert_eq!(sp2, prev_sup);
+                assert_runs_bold(sub, b1, "merged mixed sub")?;
+                assert_runs_bold(outer_sup, !b1, "outer mixed sup")?;
+            }
+            _ => {
+                let Some(MNode::Script { base, sub, sup, .. }) = eq.first() else {
+                    prop_assert!(false, "expected Script wrapping prev, got {:?}", eq);
+                    return Ok(());
+                };
+                prop_assert_eq!(base.as_slice(), std::slice::from_ref(&prev));
+                assert_runs_bold(sub, b1, "wrapped mixed sub")?;
+                assert_runs_bold(sup, !b1, "wrapped mixed sup")?;
+            }
+        }
+    }
+
+    #[test]
+    fn latex_incremental_build_up_matches_one_shot_parse_latex(
+        base in arb_built_base_latex(),
+        case in arb_postfix_latex(),
+        chain in vec(arb_built_base_latex(), 2..=4),
+    ) {
+        let chunks = [base.clone(), case.text.clone()];
+        let eq = build_incremental(&chunks)?;
+        prop_assert_eq!(&eq, &parse_latex(&chunks.concat()), "incremental mismatch for {:?}", chunks);
+
+        let mut chained_chunks = Vec::with_capacity(chain.len());
+        for (i, part) in chain.iter().enumerate() {
+            chained_chunks.push(if i == 0 { part.clone() } else { format!(" + {part}") });
+        }
+        let eq2 = build_incremental(&chained_chunks)?;
+        prop_assert_eq!(&eq2, &parse_latex(&chained_chunks.concat()), "chained mismatch for {:?}", chained_chunks);
+    }
+
+    #[test]
+    fn latex_parse_to_latex_round_trips_and_stays_idempotent(expr in arb_latex_expr_opts(2, false)) {
+        let parsed = parse_latex(&expr);
+        let printed = to_latex(&parsed);
+        let mut reparsed = parse_latex(&printed);
+        prop_assert_eq!(&reparsed, &parsed, "expr={:?} printed={:?}", expr, printed);
+        let end = MathPos::new(Vec::new(), units(&reparsed));
+        prop_assert_eq!(build_up(&mut reparsed, &end, true), None, "round-tripped expr was not idempotent: {:?} -> {:?}", expr, printed);
+        prop_assert_eq!(&reparsed, &parsed, "round-tripped expr mutated on build_up: {:?} -> {:?}", expr, printed);
     }
 }

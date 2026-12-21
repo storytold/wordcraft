@@ -368,13 +368,44 @@ pub fn has_number_mark(row: &[MNode]) -> bool {
 }
 
 /// Integral signs (their limits default to sub/sup positions).
-pub fn is_integral(c: char) -> bool {
-    matches!(c, '∫' | '∬' | '∭' | '∮' | '∯' | '∰' | '∱' | '∲' | '∳' | '⨌')
+pub const INTEGRAL_CHARS: &[char] = &['∫', '∬', '∭', '∮', '∯', '∰', '∱', '∲', '∳', '⨌'];
+
+/// All characters that take n-ary operator form in linear and LaTeX math.
+pub const NARY_CHARS: &[char] = &{
+    const OTHER_NARY_CHARS: &[char] = &['∑', '∏', '∐', '⋃', '⋂', '⋁', '⋀', '⨁', '⨂', '⨀', '⨄', '⨆'];
+    let mut out = ['\0'; INTEGRAL_CHARS.len() + OTHER_NARY_CHARS.len()];
+    let mut i = 0;
+    while i < INTEGRAL_CHARS.len() {
+        out[i] = INTEGRAL_CHARS[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < OTHER_NARY_CHARS.len() {
+        out[INTEGRAL_CHARS.len() + j] = OTHER_NARY_CHARS[j];
+        j += 1;
+    }
+    out
+};
+
+const fn contains_char(chars: &[char], c: char) -> bool {
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == c {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Integral signs (their limits default to sub/sup positions).
+pub const fn is_integral(c: char) -> bool {
+    contains_char(INTEGRAL_CHARS, c)
 }
 
 /// Characters that take n-ary operator form in the linear format.
-pub fn is_nary_char(c: char) -> bool {
-    is_integral(c) || matches!(c, '∑' | '∏' | '∐' | '⋃' | '⋂' | '⋁' | '⋀' | '⨁' | '⨂' | '⨀' | '⨄' | '⨆')
+pub const fn is_nary_char(c: char) -> bool {
+    contains_char(NARY_CHARS, c)
 }
 
 /// Mathematical alphanumeric for `c` in a style and alphabet (Unicode block U+1D400).
