@@ -3844,3 +3844,34 @@ fn formatting_fields_ignore_scroll_and_keep_arrow_keys() {
         assert_eq!(value(&h), before, "ArrowDown reverses the step for {label}");
     }
 }
+
+/// In a short window the Font body must actually scroll, even with the pointer over a focused field.
+#[test]
+fn font_dialog_scroll_over_spacing_moves_the_body() {
+    use egui::{Modifiers, MouseWheelSource, MouseWheelUnit, accesskit::Role};
+
+    for (source, unit, delta) in [(MouseWheelSource::Wheel, MouseWheelUnit::Line, -1.0), (MouseWheelSource::Trackpad, MouseWheelUnit::Point, -30.0)] {
+        let mut h = app_harness(app_with("Kilns"));
+        h.set_size(egui::vec2(1000.0, 360.0));
+        h.run_steps(2);
+        open_named(&mut h, "font", json!({}));
+        h.run_steps(3);
+        let field = |h: &egui_kittest::Harness<'_, WordApp>| {
+            let spacing = h.get_by_role_and_label(Role::SpinButton, "Spacing (pt):");
+            let top = h.get_by_role_and_label(Role::Dialog, "Font").rect().top();
+            (spacing.rect().center().y - top, spacing.accesskit_node().numeric_value().expect("spacing"))
+        };
+        h.get_by_role_and_label(Role::SpinButton, "Spacing (pt):").click();
+        h.run_steps(3);
+        let spacing = h.get_by_role_and_label(Role::SpinButton, "Spacing (pt):");
+        assert!(spacing.is_focused());
+        h.event(egui::Event::PointerMoved(spacing.rect().center()));
+        h.step();
+        let (before, value) = field(&h);
+        h.event(egui::Event::MouseWheel { unit, delta: egui::vec2(0.0, delta), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE, source });
+        h.run_steps(3);
+        let (after, current) = field(&h);
+        assert!(after < before, "{source:?} should scroll the dialog body up: {before} -> {after}");
+        assert_eq!(current, value, "{source:?} must leave spacing unchanged");
+    }
+}
