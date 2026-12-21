@@ -299,20 +299,41 @@ fn is_builtin_tab(tab: &str) -> bool {
     )
 }
 
+/// Shows large buttons in order, then small ones in three-button vertical columns.
+fn show_sized(ui: &mut egui::Ui, large: Vec<Button>, small: Vec<Button>) {
+    for b in large {
+        b.show(ui);
+    }
+    if small.is_empty() {
+        return;
+    }
+    let columns = small.len().div_ceil(3);
+    ui.columns(columns, |cols| {
+        for (i, b) in small.into_iter().enumerate() {
+            b.show(&mut cols[i / 3]);
+        }
+    });
+}
+
 /// Draws the add-in groups declared for `tab`, as the old ribbon did: large buttons, small ones stacked.
 fn addin_groups(row: &mut RibbonRow<'_>, tab: &str) {
     for (index, (name, buttons)) in crate::plugin_ui::groups(tab).into_iter().enumerate() {
         let icon = buttons.first().map_or_else(|| crate::icons::spec("addins"), |b| crate::icons::spec_owned(&b.icon));
         let group = RibbonGroup::new(("addin", tab, index, name.as_str()), name.clone(), icon);
         row.group(group, |ui| {
+            let (mut large, mut small) = (Vec::new(), Vec::new());
             for b in &buttons {
                 let button = Button::command(CommandRef::with_params("plugins.run", b.run_params()))
                     .icon(crate::icons::spec_owned(&b.icon))
                     .label(b.label.clone())
                     .tooltip(b.tooltip.clone());
-                let button = if b.small { button } else { button.arrangement(Arrangement::Stacked) };
-                button.show(ui);
+                if b.small {
+                    small.push(button);
+                } else {
+                    large.push(button.arrangement(Arrangement::Stacked));
+                }
             }
+            show_sized(ui, large, small);
         });
     }
 }
@@ -324,13 +345,18 @@ fn book_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, tab: &str) {
         let group = RibbonGroup::new(("document", tab, g.id.as_str()), title, crate::icons::spec("macros"));
         row.group(group, |ui| {
             Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+                let (mut large, mut small) = (Vec::new(), Vec::new());
                 for b in &g.buttons {
                     let button = Button::command(CommandRef::with_params("developer.pressRibbonButton", json!({"id": b.id})))
                         .icon(crate::icons::spec(crate::dialogs_developer::picture(b.image.as_deref())))
                         .label(b.label.clone());
-                    let button = if b.large { button.arrangement(Arrangement::Stacked) } else { button };
-                    button.show(ui);
+                    if b.large {
+                        large.push(button.arrangement(Arrangement::Stacked));
+                    } else {
+                        small.push(button);
+                    }
                 }
+                show_sized(ui, large, small);
             });
         });
     }
