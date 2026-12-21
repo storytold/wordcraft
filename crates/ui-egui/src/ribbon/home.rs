@@ -19,6 +19,7 @@ use super::underline::underline_menu;
 use egui::vec2;
 use serde_json::Value;
 
+use super::insert::symbol_tip;
 use super::{Ui, WordApp, json};
 use crate::colors::{Remember, Target};
 
@@ -107,49 +108,73 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
         key,
         current,
         |ui, family| {
-            let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), family);
+            let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), Bind::bound(&mut *family));
+            // A pick names the face it picked (#8340); the box goes on showing it.
+            if let Some(picked) = &out.picked {
+                family.clone_from(picked);
+            }
             (out.edit, out.picked)
         },
         |picked: &Option<String>| picked.clone(),
     );
     if let Some(f) = &picked {
         let _ = app.run("format.font", json!({"name": f}));
-        // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233).
-        // Up, Down and the wheel step the font while keeping focus in the box (#9247).
-        let held = ui.ctx().memory(|m| m.focused());
-        if !stepped_in_box(ui.ctx(), &edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id)) {
-            app.canvas.focus_page(ui.ctx());
-        }
+    }
+    // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233, #5580), also when
+    // Enter follows Up, Down or the wheel steps with nothing left to apply.
+    // Up, Down and the wheel step the font while keeping focus in the box (#9247).
+    let finished = picked.is_some() || (edit.submitted && !edit.unparsed && !current.is_empty());
+    let held = ui.ctx().memory(|m| m.focused());
+    if finished && !stepped_in_box(ui.ctx(), &edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id)) {
+        app.canvas.focus_page(ui.ctx());
     }
 }
 
 /// The Home tab's Font Size box over `current`, the selection's formatted font size.
 fn font_size_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
     let key = egui::Id::unique("home.fontSize.wheelRun");
-    let (edit, _, wheel_commit) = wheel_run_box(
+    let (edit, editing, wheel_commit) = wheel_run_box(
         ui,
         key,
         current,
         |ui, size| {
-            let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size.clone()), font_size_entries())
-                .tooltip(tl!("Font Size").to_string())
-                .show(ui);
-            (out.edit, ())
+            let (out, editing) = craft::ui::runtime::edit::watch_gestures(&ui.ctx().clone(), || {
+                craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size.clone()), font_size_entries())
+                    .tooltip(tl!("Font Size").to_string())
+                    .show(ui)
+            });
+            (out.edit, editing)
         },
-        |_: &()| None,
+        |_: &bool| None,
     );
-    if let Some(v) = edit.events.committed()
+    // Enter can reach the filtered list first. Its Set carries the field text just before the pick,
+    // including a row explicitly put there with an arrow key (#11066, #10631).
+    let committed = edit
+        .events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            EditEvent::Set { before, after, .. } => {
+                let enter = editing
+                    && craft::ui::runtime::keys::pass_events(ui.ctx())
+                        .iter()
+                        .any(|(_, event)| matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }));
+                Some(if enter { before.same().unwrap_or(after) } else { after })
+            }
+            _ => None,
+        })
+        .or_else(|| edit.events.committed());
+    if let Some(v) = committed
         && let Ok(x) = v.trim().parse::<f64>()
     {
         let _ = app.run("format.size", json!({"size": x}));
     }
-    // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233).
+    // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233, #5580), also when
+    // Enter follows Up, Down or the wheel steps with nothing left to apply.
     // Up, Down and the wheel step the size while keeping focus in the box (#9351).
     let held = ui.ctx().memory(|m| m.focused());
-    if edit.events.committed().is_some()
-        && !stepped_in_box(ui.ctx(), &edit, wheel_commit)
-        && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id))
-    {
+    let finished = committed.is_some() || (edit.submitted && !edit.unparsed && current.trim().parse::<f64>().is_ok());
+    if finished && !stepped_in_box(ui.ctx(), &edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id)) {
         app.canvas.focus_page(ui.ctx());
     }
 }
@@ -176,18 +201,10 @@ fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
     if armed && !sticky {
         button = button.variant(Variant::look(Emphasis::Outline, Tone::Accent));
     }
-    if button.show(ui).clicks == 2 {
-        painter_double_click(app);
+    let clicks = button.show(ui).clicks;
+    if clicks > 0 && ui.input(|i| i.pointer.any_released()) {
+        app.note_format_painter_release(ui.ctx(), clicks == 2);
     }
-}
-
-/// A double-click fires `clicked()` twice, so by now the painter has been armed and disarmed again.
-/// Arm it once more, this time sticky.
-pub(super) fn painter_double_click(app: &mut WordApp) {
-    if app.session.painter.is_some() {
-        let _ = app.run("edit.formatPainter", json!({}));
-    }
-    let _ = app.run("edit.formatPainter", json!({"sticky": true}));
 }
 
 /// The bullets of the Bullet Library, in tile order.
@@ -222,7 +239,7 @@ fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         .natural_height(true)
         .show_items(ui, &source, &mut |c, _| {
             let c: &'static str = c;
-            Tile::new(c).thumb(ThumbAspect::SQUARE, move |cx, r| paint_bullet(cx, r, c))
+            Tile::new(c).thumb(ThumbAspect::SQUARE, move |cx, r| paint_bullet(cx, r, c)).tooltip(symbol_tip(c, ""))
         });
     for event in &out.response.events {
         if let CollectionEvent::Activate(c) = event {
@@ -294,24 +311,25 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     let st = wordcraft_engine::cmd::format::cached_state(&app.session);
     let flag = |k: &str| st.get(k).and_then(Value::as_bool).unwrap_or(false);
     row.group(ribbon_group("clipboard", "Clipboard", "paste", Some("edit.clipboardPane")), |ui| {
-        // The face opens the menu and runs no command, so its tooltip adds Paste's key itself, as this
-        // platform writes it ("Paste (Ctrl+V)", "Paste (⌘V)" on macOS). The name screen readers read is "Paste".
-        let paste_tip = match craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.paste")).chord {
-            Some(chord) => craft::ui::contract::tooltip::with_chord(tl!("Paste"), &chord, craft::ui::runtime::windows::os_of(ui.ctx())),
-            None => tl!("Paste").to_string(),
-        };
-        let face = Button::new(tl!("Paste").to_string()).icon(IconId::new("paste")).tooltip(paste_tip).arrangement(Arrangement::Stacked);
-        menu_button(ui, face, tl!("Paste").to_string(), Some("edit.paste"), |ui, _| {
-            crate::canvas::context_menu::paste_menu_item(app, ui);
-            for (label, id) in [
-                ("Keep Text Only", "edit.pasteText"),
-                ("Merge Formatting", "edit.pasteMerge"),
-                ("Paste as Nested Table", "edit.pasteNestedTable"),
-                ("Paste Special…", "edit.pasteSpecial"),
-            ] {
-                MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);
-            }
-        });
+        SplitButton::<u8>::command(
+            CommandRef::new("edit.paste"),
+            SplitMenu::Body(Box::new(|ui, _| {
+                crate::canvas::context_menu::paste_menu_item(app, ui);
+                for (label, id) in [
+                    ("Keep Text Only", "edit.pasteText"),
+                    ("Merge Formatting", "edit.pasteMerge"),
+                    ("Paste as Nested Table", "edit.pasteNestedTable"),
+                    ("Paste Special…", "edit.pasteSpecial"),
+                ] {
+                    MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);
+                }
+            })),
+        )
+        .label(tl!("Paste").to_string())
+        .arrow_label(crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("Paste"))]))
+        .icon(IconId::new("paste"))
+        .arrangement(Arrangement::Stacked)
+        .show(ui);
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             for (icon, label, id) in [("cut", "Cut", "edit.cut"), ("copy", "Copy", "edit.copy")] {
                 Button::command(CommandRef::new(id))
@@ -500,14 +518,19 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .tooltip(tl!("Show/Hide ¶").to_string())
                         .show(ui);
                 } else {
-                    for (icon, tip, id, on) in [
+                    let mut align_entries = [
                         ("alignLeft", "Align Left", "para.alignLeft", align == Align::Left),
                         ("alignCenter", "Center", "para.alignCenter", align == Align::Center),
                         ("alignRight", "Align Right", "para.alignRight", align == Align::Right),
                         ("justify", "Justify", "para.justify", align == Align::Justify),
+                    ];
+                    if craft::ui::runtime::env::Env::of(ui).direction.is_rtl() {
+                        align_entries[..3].reverse();
+                    }
+                    for (icon, tip, id, on) in align_entries.into_iter().chain([
                         ("textLtr", "Left-to-Right Text Direction", "para.ltr", !rtl),
                         ("textRtl", "Right-to-Left Text Direction", "para.rtl", rtl),
-                    ] {
+                    ]) {
                         ToggleButton::command(CommandRef::new(id))
                             .icon(crate::icons::spec(icon))
                             .icon_only()
@@ -665,6 +688,20 @@ mod tests {
                 "Borders",
             ],
         ];
+        const RTL_ROWS: [&[&str]; 2] = [
+            &["Show/Hide ¶", "Sort", "Increase Indent", "Decrease Indent", "Multilevel List", "Numbering", "Bullets"],
+            &[
+                "Borders",
+                "Shading",
+                "Line and Paragraph Spacing",
+                "Right-to-Left Text Direction",
+                "Left-to-Right Text Direction",
+                "Justify",
+                "Align Left",
+                "Center",
+                "Align Right",
+            ],
+        ];
         let mut original_sizes: Option<Vec<egui::Vec2>> = None;
         for (width, rtl, collapsed) in [(1440.0, false, false), (700.0, false, true), (1440.0, true, false), (700.0, true, true)] {
             let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
@@ -702,14 +739,25 @@ mod tests {
             } else {
                 original_sizes = Some(sizes);
             }
-            for (names, rects) in ROWS.iter().zip(&bounds) {
+            let expected = if rtl { RTL_ROWS } else { ROWS };
+            for (row_idx, (names, rects)) in ROWS.iter().zip(&bounds).enumerate() {
                 for (name, rect) in names.iter().zip(rects) {
                     assert!(rect.width() >= 23.5 && rect.height() >= 23.5, "{name}: the 24-point command target shrank: {rect:?}");
                 }
-                for pair in rects.windows(2) {
-                    assert!((pair[0].center().y - pair[1].center().y).abs() <= 0.5, "controls left their row: {pair:?}");
-                    let (left, right) = if rtl { (pair[1], pair[0]) } else { (pair[0], pair[1]) };
-                    assert!((left.right() - right.left()).abs() <= 0.5, "controls should remain adjacent, without overlaps or new gaps: {pair:?}");
+                let mut physical: Vec<(&str, egui::Rect)> = names.iter().copied().zip(rects.iter().copied()).collect();
+                physical.sort_by(|a, b| a.1.center().x.total_cmp(&b.1.center().x));
+                let actual: Vec<&str> = physical.iter().map(|(name, _)| *name).collect();
+                assert_eq!(
+                    actual.as_slice(),
+                    expected[row_idx],
+                    "width={width}, rtl={rtl}, collapsed={collapsed}, row={row_idx}: controls are in the wrong physical order"
+                );
+                for pair in physical.windows(2) {
+                    assert!((pair[0].1.center().y - pair[1].1.center().y).abs() <= 0.5, "controls left their row: {pair:?}");
+                    assert!(
+                        (pair[0].1.right() - pair[1].1.left()).abs() <= 0.5,
+                        "controls should remain adjacent, without overlaps or new gaps: {pair:?}"
+                    );
                 }
             }
             for name in ["Bullets", "Numbering", "Multilevel List", "Shading", "Borders"] {

@@ -13,6 +13,17 @@ impl Session {
         self.layout_with(typing)
     }
 
+    /// [`Session::layout`] as Print Layout lays the document out, whatever view is showing: where
+    /// page numbers stored in the document come from (#9871), since Web Layout, Draft and Outline
+    /// have one continuous page. The view's own layout stays cached beside it.
+    pub(crate) fn page_layout(&mut self) -> Arc<DocLayout> {
+        let (mode, read_mode) = (self.view.mode, self.view.read_mode);
+        (self.view.mode, self.view.read_mode) = (ViewMode::Print, false);
+        let l = self.layout();
+        (self.view.mode, self.view.read_mode) = (mode, read_mode);
+        l
+    }
+
     /// Most recently computed layout for the current document revision, if any.
     pub(crate) fn cached_layout(&self) -> Option<&DocLayout> {
         self.layout.iter().flatten().find(|e| e.0.0 == self.rev).map(|e| &*e.5)

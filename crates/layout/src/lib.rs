@@ -87,7 +87,7 @@ use headers::MAX_HEADER_ITEMS;
 use headers::placed_cost;
 use headers::placed_cost_by;
 pub use metafile::{MAX_METAFILE_DASHES, crop_sides, crop_window, metafile_average_color, metafile_dashes, metafile_miter_limit};
-pub use missing::{MAX_MISSING_GLYPHS, MissingGlyphs, metafile_text_run, missing_watermark_glyphs, watermark_run};
+pub use missing::{MAX_MISSING_GLYPHS, MetafileTextRun, MetafileTextSpan, MissingGlyphs, metafile_text_run, missing_watermark_glyphs, watermark_run};
 pub use notes::DECOR_STORY;
 pub(crate) use notes::NOTE_SEP_W;
 use notes::{MAX_NOTE_PASSES, footnote_pages};
@@ -369,11 +369,12 @@ pub fn layout(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) -> 
     let mut marks: Option<Arc<fields::BookmarkPages>> = None;
     let mut mark_passes = 0;
     // Linked boxes sized as a share of the page or a margin split their text at their size on the
-    // page the pass before drew them on: odd until a pass finds them on an even page (bounded).
-    let mut chain_even = Arc::new(std::collections::BTreeSet::new());
+    // page the pass before drew them on. First-page parts shown by continuous or next-column
+    // sections also use their first drawn section (bounded).
+    let mut chain_pages = Arc::new(textbox::ChainPages::default());
     let mut chain_passes = 0;
     let mut l = loop {
-        let found = (&note_pages, marks.as_ref(), &chain_even);
+        let found = (&note_pages, marks.as_ref(), &chain_pages);
         match layout_pass(doc, cache, opts, found, &totals, passes < MAX_TOTAL_PASSES, (&early, rewraps < MAX_REWRAP_PASSES)) {
             Pass::Again(t) => {
                 totals = t;
@@ -406,9 +407,9 @@ pub fn layout(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) -> 
                     }
                 }
                 if chain_passes < textbox::MAX_CHAIN_PASSES {
-                    let even = textbox::chain_pages(doc, &l.pages);
-                    if even != *chain_even {
-                        chain_even = Arc::new(even);
+                    let found = textbox::chain_pages(doc, &l.pages);
+                    if found != *chain_pages {
+                        chain_pages = Arc::new(found);
                         chain_passes += 1;
                         // The text split anew can move text to other pages, as page numbers can.
                         passes = 0;

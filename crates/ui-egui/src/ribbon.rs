@@ -21,7 +21,7 @@ mod design;
 mod draw;
 mod galleries;
 mod home;
-mod insert;
+pub(crate) mod insert;
 mod language;
 mod layout;
 mod mailings;
@@ -70,7 +70,7 @@ use view::{outlining, view};
 /// What a pass with no ribbon reports.
 pub(crate) fn no_ribbon() -> RibbonOutput<String> {
     // PLAN: assumed `RibbonOutput::tab_ids` (S-L361) has a `Default` value; the field replaces `menu`.
-    RibbonOutput { shown: None, picked: None, controls: None, tabs: None, tab_ids: Default::default() }
+    RibbonOutput { shown: None, picked: None, controls: None, tabs: None, tab_ids: Default::default(), row: None }
 }
 
 /// How the ribbon buttons look, in points: large icons 36 points square, so a large button (its
@@ -93,6 +93,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
         reading_toolbar(app, ui);
         return no_ribbon();
     }
+    let _anchor_reads = app.session.reuse_text_box_anchors();
     // Editing an equation brings up the Equation tab; leaving it goes back.
     if app.session.math.is_some() {
         if app.equation_prev_tab.is_none() {

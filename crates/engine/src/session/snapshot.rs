@@ -84,6 +84,11 @@ impl Session {
             file_name: _,
             // The custom dictionary file, like the file path: host wiring, not an edit.
             user_dict_path: _,
+            // Host wiring, like the dictionary file.
+            normal_store: _,
+            // Written or dropped before `run` returns.
+            pending_template: _,
+            run_depth: _,
             default_user_dict_path: _,
             dirty,
             clipboard: _,
@@ -94,7 +99,7 @@ impl Session {
             clipboard_html: _,
             clipboard_rtf: _,
             clip_history: _,
-            find: _,
+            find,
             goal_x: _,
             page_hint: _,
             registry: _,
@@ -121,6 +126,8 @@ impl Session {
             rev: _,
             protect_facts: _,
             format_state: _,
+            text_box_anchor_reads: _,
+            text_box_anchor_epoch: _,
             cache: _,
             layout: _,
             // The word being typed, like `column`: valid only while `sel` is where typing left it.
@@ -176,6 +183,7 @@ impl Session {
             password: _,
             #[cfg(target_os = "linux")]
             confirmed_output: _,
+            password_rev: _,
             #[cfg(not(target_arch = "wasm32"))]
                 recovery: _,
             #[cfg(not(target_arch = "wasm32"))]
@@ -190,8 +198,10 @@ impl Session {
             // Go Back's places, like the caret history: not part of the document.
             edit_marks: _,
             go_back_step: _,
+            edit_after: _,
         } = self;
         let head = if history.len() + SNAPSHOT_HEAD > MAX_UNDO { history.iter().take(SNAPSHOT_HEAD).cloned().collect() } else { Vec::new() };
+        let tail = history.last().cloned();
         EditSnapshot {
             doc: doc.clone(),
             sel: sel.clone(),
@@ -200,6 +210,7 @@ impl Session {
             history_len: history.len(),
             evicted: *undo_evicted,
             head,
+            tail,
             redo: redo.clone(),
             typing_open: *typing_open,
             join_next: *join_next,
@@ -208,6 +219,7 @@ impl Session {
             join_anchor: *join_anchor,
             dirty: *dirty,
             ime_body_epoch: *ime_body_epoch,
+            find: find.clone(),
         }
     }
 
@@ -223,6 +235,7 @@ impl Session {
             history_len,
             evicted,
             head,
+            tail,
             redo,
             typing_open,
             join_next,
@@ -231,6 +244,7 @@ impl Session {
             join_anchor,
             dirty,
             ime_body_epoch,
+            find,
         } = snap;
         let gone = usize::try_from(self.undo_evicted.saturating_sub(evicted)).unwrap_or(usize::MAX);
         if gone > 0 {
@@ -246,12 +260,18 @@ impl Session {
         self.also_selected.clear();
         self.member = None;
         self.history.truncate(history_len);
+        if self.history.len() == history_len
+            && let (Some(last), Some(tail)) = (self.history.last_mut(), tail)
+        {
+            *last = tail;
+        }
         self.redo = redo;
         self.typing_open = typing_open;
         self.join_next = join_next;
         self.equation_join_next = equation_join_next;
         self.ime_text_join = ime_text_join;
         self.ime_body_epoch = ime_body_epoch;
+        self.find = find;
         self.join_anchor = join_anchor;
         self.touch();
         self.dirty = dirty;
@@ -291,10 +311,18 @@ impl Session {
     /// command cached at the revision it touched to is dropped: that number comes round again
     /// with the next edit, for a different document.
     pub(super) fn restore_rev(&mut self, rev: u64) {
+        // A rejected handler can cache matches before its edit commits a new revision.
+        // Restoring the document must invalidate those matches even when `rev` is unchanged.
+        if let Some((r, _)) = &mut self.find.results_revision {
+            *r = rev.wrapping_sub(1);
+        }
         if self.rev == rev {
             return;
         }
         self.rev = rev;
+        // A nested read scope can restore an older entry when it exits. Change the key
+        // so both active and suspended reads miss after rollback.
+        self.text_box_anchor_epoch = self.text_box_anchor_epoch.and_then(|epoch| epoch.checked_add(1));
         for slot in &mut self.layout {
             if slot.as_ref().is_some_and(|l| l.0.0 != rev) {
                 *slot = None;
