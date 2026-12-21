@@ -1166,7 +1166,9 @@ fn insert_paragraph(s: &mut Session, path: &Path, text: &str, after: bool) -> R<
     let split = if after { Pos::new(StoryRef::Body, path.clone(), len) } else { Pos::new(StoryRef::Body, path.clone(), 0) };
     // A structural split, not interactive Enter: `text.newParagraph` expands sample-text
     // formulas and would replace the document's existing text.
-    let tail = s.doc.split_paragraph(&split).map_err(|e| invalid(e.to_string()))?;
+    // The structural split (not interactive Enter) also applies Track Changes to the paragraph
+    // mark, so an inserted paragraph break is a tracked insertion.
+    let tail = crate::cmd::split_para(s, &split).map_err(|e| invalid(e.to_string()))?;
     s.touch();
     note(Edit::InsertPara(if after { tail.path.clone() } else { path.clone() }));
     let (insert, target) = if after {
