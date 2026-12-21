@@ -42,6 +42,7 @@ pub(crate) fn bg(ui: &Ui, r: Rect, resp: &Response, checked: bool, t: &Tokens) {
 /// pass `false` so their visual state cannot imply that they are interactive.
 pub(crate) fn bg_if(ui: &Ui, r: Rect, resp: &Response, checked: bool, t: &Tokens, on: bool) {
     let hover = ui.ctx().animate_bool_responsive(resp.id.with("hover"), resp.hovered() && on);
+    let focused = resp.has_focus();
     let fill = if resp.is_pointer_button_down_on() && on {
         t.pressed
     } else if checked {
@@ -49,11 +50,16 @@ pub(crate) fn bg_if(ui: &Ui, r: Rect, resp: &Response, checked: bool, t: &Tokens
     } else if hover > 0.0 {
         Color32::TRANSPARENT.lerp_to_gamma(t.hover, hover)
     } else {
+        if focused {
+            ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+        }
         return;
     };
     ui.painter().rect_filled(r, CornerRadius::same(4), fill);
     if checked {
         ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, t.accent.linear_multiply(0.5)), egui::StrokeKind::Inside);
+    } else if focused {
+        ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
     }
 }
 

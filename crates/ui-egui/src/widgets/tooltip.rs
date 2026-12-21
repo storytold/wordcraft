@@ -4,19 +4,16 @@ use super::{Response, Ui, WordApp};
 /// Shortcut text for a command (`⌘B` on macOS, `Ctrl+B` elsewhere): its first key in effect,
 /// custom keys included (Customize Keyboard).
 pub fn shortcut_text(app: &WordApp, id: &str) -> String {
-    app.session.keymap().get(id).and_then(|keys| keys.first()).map(|k| key_text(k)).unwrap_or_default()
+    let mac = app.ctx.as_ref().map_or(cfg!(target_os = "macos"), |ctx| craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac);
+    app.session.keymap().get(id).and_then(|keys| keys.first()).map(|k| key_text(k, mac)).unwrap_or_default()
 }
 
 /// A key as the platform writes it (`⌘⇧K` on macOS, `Ctrl+Shift+K` elsewhere).
-pub fn key_text(sc: &str) -> String {
+pub fn key_text(sc: &str, mac: bool) -> String {
     if sc.is_empty() {
         return String::new();
     }
-    if cfg!(target_os = "macos") {
-        sc.replace("Mod+", "⌘").replace("Shift+", "⇧").replace("Alt+", "⌥").replace("Ctrl+", "⌃")
-    } else {
-        sc.replace("Mod+", "Ctrl+")
-    }
+    if mac { sc.replace("Mod+", "⌘").replace("Shift+", "⇧").replace("Alt+", "⌥").replace("Ctrl+", "⌃") } else { sc.replace("Mod+", "Ctrl+") }
 }
 
 /// The lines of a control's hover hint: the title (`Name (Ctrl+B)`), then the group it lives in

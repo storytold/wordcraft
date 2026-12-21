@@ -20,7 +20,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use wordcraft_ui_egui::office_pane::{self, OfficeHost};
-use wry::dpi::{LogicalPosition, LogicalSize};
+use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::raw_window_handle::HasWindowHandle;
 use wry::{Rect, WebView, WebViewBuilder};
 
@@ -98,6 +98,8 @@ struct View {
     page: Rc<RefCell<String>>,
     webview: Option<WebView>,
     rect: egui::Rect,
+    /// The interface scale egui drew `rect` with.
+    scale: f32,
     visible: bool,
     /// Scripts waiting for the page (answers, function commands, events).
     scripts: Vec<String>,
@@ -135,9 +137,11 @@ impl Host {
         }
         inner.views.retain(|_, v| !v.closed);
         for (key, view) in inner.views.iter_mut() {
+            let scale = view.scale.max(0.01);
             let bounds = Rect {
-                position: LogicalPosition::new(f64::from(view.rect.min.x), f64::from(view.rect.min.y)).into(),
-                size: LogicalSize::new(f64::from(view.rect.width().max(1.0)), f64::from(view.rect.height().max(1.0))).into(),
+                position: PhysicalPosition::new((view.rect.min.x * scale).round() as i32, (view.rect.min.y * scale).round() as i32).into(),
+                size: PhysicalSize::new((view.rect.width().max(1.0) * scale).round() as u32, (view.rect.height().max(1.0) * scale).round() as u32)
+                    .into(),
             };
             if view.webview.is_none() {
                 let k = key.clone();
@@ -232,7 +236,7 @@ fn call(function: &str, arg: &str) -> String {
 }
 
 impl OfficeHost for Host {
-    fn show(&mut self, key: &str, url: &str, allowed: &[String], rect: egui::Rect, _pixels_per_point: f32) {
+    fn show(&mut self, key: &str, url: &str, allowed: &[String], rect: egui::Rect, pixels_per_point: f32) {
         let mut inner = self.0.borrow_mut();
         let view = inner.views.entry(key.to_string()).or_insert_with(|| View {
             url: url.to_string(),
@@ -240,6 +244,7 @@ impl OfficeHost for Host {
             page: Rc::new(RefCell::new(url.to_string())),
             webview: None,
             rect,
+            scale: pixels_per_point.max(0.01),
             visible: true,
             scripts: Vec::new(),
             closed: false,
@@ -253,6 +258,7 @@ impl OfficeHost for Host {
         }
         view.url = url.to_string();
         view.rect = rect;
+        view.scale = pixels_per_point.max(0.01);
         view.visible = true;
     }
     fn hide(&mut self, key: &str) {
@@ -274,6 +280,7 @@ impl OfficeHost for Host {
             page: Rc::new(RefCell::new(url.to_string())),
             webview: None,
             rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0, 1.0)),
+            scale: 1.0,
             visible: false,
             scripts: Vec::new(),
             closed: false,
