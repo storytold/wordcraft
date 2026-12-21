@@ -78,8 +78,24 @@ impl Session {
         let mut settings_docs = vec![self.document_id];
         settings_docs.extend(self.others.iter().map(|d| d.document_id));
         let settings_before = crate::cmd::office::settings_for_documents(&settings_docs);
-        let others_before: Vec<_> =
-            self.others.iter().map(|d| (d.document_id, d.doc.clone(), d.history.clone(), d.redo.clone(), d.undo_evicted, d.typing_open)).collect();
+        let others_before: Vec<_> = self
+            .others
+            .iter()
+            .map(|d| {
+                (
+                    d.document_id,
+                    d.doc.clone(),
+                    d.history.clone(),
+                    d.redo.clone(),
+                    d.undo_evicted,
+                    d.typing_open,
+                    d.sel.clone(),
+                    d.pending.clone(),
+                    d.pending_at.clone(),
+                    d.dirty,
+                )
+            })
+            .collect();
         let column = self.column.clone();
         let pending = self.pending.clone();
         let pending_at = self.pending_at.clone();
