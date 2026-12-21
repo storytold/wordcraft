@@ -112,6 +112,7 @@ fn pages(app: &mut WordApp, ui: &mut Ui) {
     let labels: Vec<Place> =
         layout.pages.iter().enumerate().map(|(at, p)| (at, crate::i18n::fmt(tl!("Page {page}"), &[("page", &p.number.to_string())]))).collect();
     let current = app.session.page_hint;
+    let window = app.windows.shown();
     let store = page_thumbs::store(&ctx);
     let source = page_thumbs::PageThumbs::new(app, layout.clone());
     let seen = Cell::new(None::<(usize, usize)>);
@@ -131,14 +132,14 @@ fn pages(app: &mut WordApp, ui: &mut Ui) {
                         return;
                     }
                     seen.set(Some(seen.get().map_or((page_no, page_no), |(first, last)| (first.min(page_no), last.max(page_no)))));
-                    page_thumbs::paint(cx, rect, store, source, page_no);
+                    page_thumbs::paint(cx, rect, store, source, window, page_no);
                 },
             )
         });
     app.canvas.thumb_keys = source.finish();
     app.canvas.page_thumbs_shown = true;
     // Only the pictures near the tab's view stay: scrolling a long document would otherwise keep one of every page.
-    page_thumbs::retain_near(&ctx, seen.get(), layout.pages.len());
+    page_thumbs::retain_near(&ctx, window, seen.get(), layout.pages.len());
     for page in out.events.iter().filter_map(picked_row) {
         let _ = app.run("edit.goto", json!({"page": page + 1}));
     }

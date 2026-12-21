@@ -1654,3 +1654,30 @@ fn a_click_in_a_window_that_kept_focus_runs_its_command_there() {
     assert_eq!(a.window_count(), 3);
     assert_eq!(text(&a), "Typed", "the new window shows the clicked window's document");
 }
+
+/// Two windows showing the Navigation pane's Pages tab keep their own page thumbnails without overwriting or
+/// evicting each other, stop rendering once settled, and drop only the closed window's pictures when one closes.
+#[test]
+fn two_windows_on_pages_tab_keep_their_page_thumbnails_and_settle() {
+    let mut rig = Rig::new();
+    let mut a = app("First");
+    a.run("view.navigationPane", json!({"value": true})).unwrap();
+    a.ui.nav_tab = "pages".into();
+    rig.frames(&mut a, 4);
+    assert_eq!(crate::canvas::page_thumbs::held(&rig.ctx()), 1);
+
+    a.run("file.new", json!({})).unwrap();
+    let second = a.windows.shown();
+    rig.frames(&mut a, 4);
+    assert_eq!(a.window_count(), 2);
+    assert_eq!(crate::canvas::page_thumbs::held(&rig.ctx()), 2, "both windows hold their own page thumbnail");
+
+    rig.frame(&mut a);
+    assert_eq!(crate::canvas::page_thumbs::uploads(&rig.ctx()), 0, "rendering settles with no per-frame ping-pong");
+
+    a.close_window(second);
+    rig.frames(&mut a, 3);
+    assert_eq!(a.window_count(), 1);
+    assert_eq!(crate::canvas::page_thumbs::held(&rig.ctx()), 1, "closing one window drops only its thumbnails");
+    assert_eq!(crate::canvas::page_thumbs::uploads(&rig.ctx()), 0);
+}

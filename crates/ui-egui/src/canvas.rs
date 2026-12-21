@@ -877,7 +877,7 @@ pub(crate) fn settle_page_thumbs(app: &mut WordApp, ctx: &egui::Context) {
     if std::mem::take(&mut app.canvas.page_thumbs_shown) {
         app.canvas.page_thumbs_held = true;
     } else if std::mem::take(&mut app.canvas.page_thumbs_held) {
-        page_thumbs::clear(ctx);
+        page_thumbs::clear(ctx, app.windows.shown());
         // The fingerprints hold their layout.
         app.canvas.thumb_keys = PageKeys::default();
     }

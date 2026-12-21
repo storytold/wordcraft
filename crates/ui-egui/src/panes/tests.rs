@@ -325,7 +325,7 @@ fn page_thumbnail_revisions_differ_between_documents() {
     let layout = app.session.layout();
     let revision = |app: &mut crate::WordApp| {
         let source = crate::canvas::page_thumbs::PageThumbs::new(app, layout.clone());
-        source.revision(&0, &ThumbRequest::for_cell(100.0, 1.0))
+        source.revision(&(0, 0), &ThumbRequest::for_cell(100.0, 1.0))
     };
     let first = revision(&mut app);
     assert!(first == revision(&mut app), "the same document keeps its pictures");
