@@ -41,6 +41,7 @@ wordcraft-pdf = { path = "crates/pdf" }
 wordcraft-proof = { package = "craft-proof", git = "https://github.com/mocenigo/craft-libs-mine", rev = "0e4ed9a7871bb492efb5d99aeec777c57c3227aa", version = "=0.1.0" }
 craft-font-store = { git = "https://github.com/mocenigo/craft-libs-mine", rev = "0e4ed9a7871bb492efb5d99aeec777c57c3227aa", version = "=0.1.0" }
 craft-font-catalog = { git = "https://github.com/mocenigo/craft-libs-mine", rev = "0e4ed9a7871bb492efb5d99aeec777c57c3227aa", version = "=0.1.0" }
+craft-fonts-build = { git = "https://github.com/mocenigo/craft-libs-mine", rev = "0e4ed9a7871bb492efb5d99aeec777c57c3227aa", version = "=0.1.0" }
 craft-ssip = { git = "https://github.com/mocenigo/craft-libs-mine", rev = "0e4ed9a7871bb492efb5d99aeec777c57c3227aa", version = "=0.1.0" }
 wordcraft-engine = { path = "crates/engine" }
 wordcraft-mcp = { path = "crates/mcp" }
