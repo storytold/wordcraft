@@ -81,7 +81,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("edit.cut", "Cut", LINKED_CLIPBOARD_LOCATION, cut).key("Mod+X").when(has_sel),
         CommandSpec::new("edit.copy", "Copy", LINKED_CLIPBOARD_LOCATION, copy)
             .key("Mod+C / Mod+Insert")
-            .params(r#"{"keepEmptyEndpoint"?: bool (keep a real empty last paragraph selected at offset 0, as nav.copy does)}"#)
+            .params(r#"{"keepEmptyEndpoint"?: bool (keep a real empty last paragraph selected at offset 0, as a caller selecting a whole empty heading needs)}"#)
             .pure()
             .when(has_sel),
         // Word's Spike (Ctrl+F3, Ctrl+Shift+F3; ⌘ on the Mac): the AutoText entry "Spike", so Quick
@@ -357,7 +357,7 @@ fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
     match super::paste::paste_content_with_styles(s, v)? {
         (super::paste::Pasted::Fragment(mut frag), source_styles, source_numbering) => {
             super::paste::adopt_fragment_styles(s, &mut frag, &source_styles, &source_numbering);
-            super::paste::insert_as_is(s, frag)?;
+            super::paste::insert_as_is_spaced(s, frag)?;
         }
         (super::paste::Pasted::Text(text), _, _) => super::paste::insert_text(s, &text)?,
     }
@@ -442,7 +442,16 @@ impl ClipHistory {
         // Text plus per-paragraph overhead, plus the picture bytes the fragment keeps alive.
         let paras = text.matches('\n').count().saturating_add(f.blocks.len()).saturating_add(f.parts.len()).saturating_add(1);
         let media = f.media.values().map(|m| m.len()).fold(0, usize::saturating_add);
-        let bytes = text.len().saturating_mul(2).saturating_add(paras.saturating_mul(256)).saturating_add(media);
+        // The item also keeps the style and list definitions it was copied with; they may be
+        // shared with the live document now but outlive it once either is edited.
+        let defs = styles
+            .styles
+            .len()
+            .saturating_mul(512)
+            .saturating_add(styles.latent_styles.as_ref().map_or(0, String::len))
+            .saturating_add(numbering.abstracts.len().saturating_mul(1024))
+            .saturating_add(numbering.nums.len().saturating_mul(256));
+        let bytes = text.len().saturating_mul(2).saturating_add(paras.saturating_mul(256)).saturating_add(media).saturating_add(defs);
         if bytes > CLIP_ITEM_BYTES || f.blocks.is_empty() {
             return;
         }

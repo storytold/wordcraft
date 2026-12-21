@@ -46,8 +46,9 @@ pub struct Fragment {
     #[serde(default)]
     pub includes_paragraph_boundary: bool,
     /// Whether the last empty block is only the endpoint of a range ending at the next paragraph's
-    /// start. Structural paste drops that marker, but preserves a real empty heading copied by
-    /// `nav.copy` (which also ends at offset 0 of its last paragraph).
+    /// start. Structural paste drops that marker, but preserves a real
+    /// empty heading copied with `keepEmptyEndpoint` (which also ends at offset 0 of its
+    /// last paragraph).
     #[serde(default)]
     pub trailing_endpoint_is_placeholder: bool,
 }
@@ -260,11 +261,6 @@ fn table_height(t: &Table) -> usize {
     most
 }
 
-/// `b` as blocks nesting at most `room` tables deep: a table that would go deeper is replaced by
-/// its paragraphs (tables in its cells too, document order), as the DOCX reader does.
-/// Whether a fragment will actually end in a table once it is fitted to the destination depth
-/// and its endpoint placeholder (if any) is dropped. Tracked structural paste must derive its
-/// break bounds from these effective blocks, not from the raw clipboard tail.
 /// The blocks actually inserted at `pos`: tables fitted to the destination depth. The
 /// structural-heading decision (and the tracked-break bounds derived from it) must use these
 /// effective blocks, not the raw clipboard tail: a too-deep table still shows an inner heading
@@ -278,14 +274,19 @@ fn fitted_fragment_blocks(frag: &Fragment, pos: &Pos) -> Vec<Block> {
     blocks
 }
 
-fn fragment_ends_with_table_at(frag: &Fragment, pos: &Pos) -> bool {
-    let mut blocks = fitted_fragment_blocks(frag, pos);
-    if frag.trailing_endpoint_is_placeholder && blocks.len() > 1 && matches!(blocks.last(), Some(Block::Para(p)) if p.is_empty()) {
-        blocks.pop();
+/// Whether fitted `blocks` will actually end in a table once the endpoint placeholder (if any)
+/// is dropped. Tracked structural paste must derive its break bounds from these effective
+/// blocks, not from the raw clipboard tail.
+fn blocks_end_with_table(blocks: &[Block], trailing_endpoint_is_placeholder: bool) -> bool {
+    let mut blocks = blocks;
+    if trailing_endpoint_is_placeholder && blocks.len() > 1 && matches!(blocks.last(), Some(Block::Para(p)) if p.is_empty()) {
+        blocks = &blocks[..blocks.len() - 1];
     }
     matches!(blocks.last(), Some(Block::Table(_)))
 }
 
+/// `b` as blocks nesting at most `room` tables deep: a table that would go deeper is replaced by
+/// its paragraphs (tables in its cells too, document order), as the DOCX reader does.
 fn fit_tables(b: Block, room: usize, out: &mut Vec<Block>) {
     match b {
         Block::Table(t) if room == 0 => {
@@ -1495,7 +1496,7 @@ impl Document {
     }
 
     /// Copy `a..b`, keeping a real empty last paragraph when the range ends at its offset 0.
-    /// `nav.copy` needs this: an empty numbered heading is selected even though its only
+    /// `edit.copy` with `keepEmptyEndpoint` uses this: an empty numbered heading is selected even though its only
     /// position is 0, while ordinary Select Paragraph ends at the *next* paragraph's start.
     pub fn copy_range_keeping_endpoint(&self, a: &Pos, b: &Pos) -> Fragment {
         self.copy_range_with_endpoint_policy(a, b, true)
@@ -1515,15 +1516,20 @@ impl Document {
         // started at the paragraph's beginning; a mid-paragraph selection ends there too but
         // must stay inline when pasted. Ending at the start of a later paragraph (Select
         // Paragraph) also includes the earlier paragraph's mark.
-        let ends_at_paragraph_mark = self.para(b.story, &b.path).is_some_and(|p| b.off >= p.len() || ends_at_next_start);
+        // When another paragraph follows, the end of this paragraph's text is not its mark: the
+        // mark is part of the copy only once the range reaches the next paragraph's offset 0.
+        let ends_at_paragraph_mark =
+            self.para(b.story, &b.path).is_some_and(|p| ends_at_next_start || (b.off >= p.len() && self.next_para(b.story, &b.path).is_none()));
         let includes_paragraph_boundary = ends_at_paragraph_mark && (a.path != b.path || (a.off == 0 && a.path == b.path));
         // Half a content control (one marker without the other) isn't copied.
         crate::control::balance_blocks(&mut blocks);
         let parts = self.text_box_parts(&blocks);
         let media = self.media_of_blocks(&blocks);
-        self.with_link_marks(Fragment::new(blocks, parts, media)
-            .with_paragraph_boundary(includes_paragraph_boundary)
-            .with_trailing_endpoint_placeholder(ends_at_next_start && !keep_endpoint))
+        self.with_link_marks(
+            Fragment::new(blocks, parts, media)
+                .with_paragraph_boundary(includes_paragraph_boundary)
+                .with_trailing_endpoint_placeholder(ends_at_next_start && !keep_endpoint),
+        )
     }
 
     /// `f`, built from this document's stories, with its boxes and the boxes they link to marked,
@@ -2340,23 +2346,15 @@ impl Document {
     /// (#10122 review): whether the fragment took the structural-heading path and the
     /// block range whose paragraph marks were newly inserted under Track Changes.
     pub fn insert_fragment_linked_with_breaks(&mut self, pos: &Pos, frag: &Fragment) -> Result<(Pos, Option<(usize, usize)>, bool)> {
-        let structural =
-            frag.includes_paragraph_boundary && structural_heading(self, &fitted_fragment_blocks(frag, pos), frag.trailing_endpoint_is_placeholder);
+        let (structural, ends_with_table) = structural_plan(self, frag, pos);
         let target_len = self.para(pos.story, &pos.path).map_or(0, Paragraph::len);
         let at_start = pos.off == 0;
         let at_end = pos.off >= target_len;
-        let ends_with_table = fragment_ends_with_table_at(frag, pos);
         let creates_tail = ends_with_table && !at_start && at_end && self.para(pos.story, &pos.path.with_last(pos.path.last() + 1)).is_none();
         let end = self.insert_fragment_linked(pos, frag)?;
         let breaks = if structural && self.settings.track_changes && pos.story == end.story && pos.path.parent() == end.path.parent() {
             let from = if at_start || !at_end { pos.path.last() } else { pos.path.last() + 1 };
-            let to = if ends_with_table {
-                end.path.last() + usize::from(creates_tail)
-            } else if at_start || at_end {
-                end.path.last() + 1
-            } else {
-                end.path.last()
-            };
+            let to = if ends_with_table { end.path.last() + usize::from(creates_tail) } else { end.path.last() + 1 };
             (from <= to).then_some((from, to))
         } else {
             None
@@ -2374,28 +2372,20 @@ impl Document {
     pub fn insert_fragment_with_breaks(&mut self, pos: &Pos, frag: &Fragment) -> Result<(Pos, Option<(usize, usize)>, bool)> {
         // Decide structural from the same fitted blocks the insertion path uses, so a too-deep
         // table's inner heading cannot inflate the reported break bounds (#10122 review).
-        let structural =
-            frag.includes_paragraph_boundary && structural_heading(self, &fitted_fragment_blocks(frag, pos), frag.trailing_endpoint_is_placeholder);
+        let (structural, ends_with_table) = structural_plan(self, frag, pos);
         let target_len = self.para(pos.story, &pos.path).map_or(0, Paragraph::len);
         let at_start = pos.off == 0;
         let at_end = pos.off >= target_len;
         // A fragment that ends in a table reports the paragraph *after* the table as its caret.
         // That paragraph can be the destination's original paragraph, so its mark must stay out
         // of the inserted-break range; only the pasted blocks own new marks.
-        let ends_with_table = fragment_ends_with_table_at(frag, pos);
         // Pasting at the end of the last paragraph makes the paragraph after the table, so its
         // mark is new and belongs in the bounds. An existing following paragraph stays out.
         let creates_tail = ends_with_table && !at_start && at_end && self.para(pos.story, &pos.path.with_last(pos.path.last() + 1)).is_none();
         let end = self.insert_fragment(pos, frag)?;
         let breaks = if structural && self.settings.track_changes && pos.story == end.story && pos.path.parent() == end.path.parent() {
             let from = if at_start || !at_end { pos.path.last() } else { pos.path.last() + 1 };
-            let to = if ends_with_table {
-                end.path.last() + usize::from(creates_tail)
-            } else if at_start || at_end {
-                end.path.last() + 1
-            } else {
-                end.path.last()
-            };
+            let to = if ends_with_table { end.path.last() + usize::from(creates_tail) } else { end.path.last() + 1 };
             (from <= to).then_some((from, to))
         } else {
             None
@@ -2452,14 +2442,15 @@ impl Document {
                 budget.skipped
             );
         }
+        budget.alloc.warn();
         // A heading is a structural boundary: pasting it into another paragraph must not adopt
-        // that paragraph's style. Keep heading-bearing fragments as whole paragraphs, splitting
-        // the destination in the middle so both halves keep their own style (#1199). Ordinary
-        // inline text, pictures and text boxes keep the existing merge behaviour.
+        // that paragraph's style. Keep heading-bearing fragments that were copied with their
+        // paragraph mark as whole paragraphs, splitting the destination in the middle so both
+        // halves keep their own style (#1199). Ordinary inline text, pictures, text boxes and
+        // a heading's text copied without its mark keep the existing merge behaviour.
         if frag.includes_paragraph_boundary && structural_heading(self, &blocks, frag.trailing_endpoint_is_placeholder) {
             return self.insert_heading_fragment(pos, blocks, frag.trailing_endpoint_is_placeholder);
         }
-        budget.alloc.warn();
         // Single paragraph: inline insert keeping runs.
         if blocks.len() == 1
             && let Some(Block::Para(src)) = blocks.first()
@@ -2531,12 +2522,12 @@ impl Document {
             Some(Block::Para(p)) => {
                 let r = self.para_mut(pos.story, &right)?;
                 // The right half is the destination's paragraph continued after the split. It
-                // keeps its own paragraph properties even when the copied endpoint was an empty
-                // heading; the endpoint still supplies the paragraph break, as an ordinary paste
-                // expects. Taking the endpoint's style here would reformat the tail.
-                // A fully copied final paragraph landing in an empty destination tail must keep
-                // its own numbering/style; the destination tail has no formatting worth saving.
-                // An endpoint placeholder or a non-empty tail still keeps the destination props.
+                // keeps its own paragraph properties when the copied endpoint is only a
+                // placeholder for the paragraph break (an empty heading at the end of Select
+                // Paragraph) or when the tail has text: taking the endpoint's style there would
+                // reformat the tail. When the tail is empty (or the destination was empty) and
+                // the last block is a real copied paragraph, it keeps its own numbering and
+                // style, since the empty tail has no formatting worth saving.
                 let tail_empty = r.is_empty();
                 let keep = if (is_dest_empty || tail_empty) && !frag.trailing_endpoint_is_placeholder { p.props.clone() } else { r.props.clone() };
                 let tail = std::mem::replace(r, p.clone());
@@ -2563,8 +2554,8 @@ impl Document {
         // When the copied range ended at the *next* paragraph's start, `copy_blocks` leaves an
         // empty endpoint block. The paragraph mark is carried by `includes_paragraph_boundary`;
         // inserting that empty block here would add a paragraph the user did not select. A real
-        // empty heading copied by `nav.copy` also ends at offset 0, but is flagged as selected and
-        // must survive the paste.
+        // empty heading copied with `keepEmptyEndpoint` also ends at offset 0, but is flagged as
+        // selected and must survive the paste.
         if drop_trailing_placeholder && blocks.len() > 1 && matches!(blocks.last(), Some(Block::Para(p)) if p.is_empty()) {
             blocks.pop();
         }
@@ -2618,11 +2609,9 @@ impl Document {
                 self.insert_block(story, &after, Block::Para(Paragraph::new()))?;
             }
             Ok(Pos { story, path: after, off: 0 })
-        } else if split_middle && self.settings.track_changes {
-            // End at the right half so the caller's inserted-break marking stops before its
-            // original mark; its start is the caret just after the pasted paragraph.
-            Ok(Pos { story, path: pos.path.with_last(idx), off: 0 })
         } else {
+            // The caret ends the pasted heading's text, whether or not Track Changes is on, so
+            // text typed next goes into the same paragraph in both modes.
             let path = pos.path.with_last(idx.saturating_sub(1));
             let off = self.para(story, &path).map_or(0, Paragraph::len);
             Ok(Pos { story, path, off })
@@ -2670,6 +2659,17 @@ fn table_style_para(doc: &Document, pos: &Pos) -> Option<ParaProps> {
     Some(doc.styles.table_style(id)?.para.clone())
 }
 
+/// Whether `frag` takes the structural-heading path at `pos`, and (only when it does) whether
+/// its fitted blocks end in a table. Both come from one fitting of the blocks.
+fn structural_plan(doc: &Document, frag: &Fragment, pos: &Pos) -> (bool, bool) {
+    if !frag.includes_paragraph_boundary {
+        return (false, false);
+    }
+    let blocks = fitted_fragment_blocks(frag, pos);
+    let structural = structural_heading(doc, &blocks, frag.trailing_endpoint_is_placeholder);
+    (structural, structural && blocks_end_with_table(&blocks, frag.trailing_endpoint_is_placeholder))
+}
+
 /// Whether a copied fragment carries a heading paragraph. Only these pastes need structural
 /// insertion; keeping this narrow preserves Word's ordinary inline paste for text and objects.
 fn fragment_has_heading(doc: &Document, blocks: &[Block]) -> bool {
@@ -2699,11 +2699,11 @@ fn fragment_has_heading(doc: &Document, blocks: &[Block]) -> bool {
 /// A trailing empty heading is the endpoint of a copy that ended at the next paragraph's start.
 /// It carries the paragraph break for an ordinary paste, not a structural heading the user chose;
 /// counting it would split an inline paste into three paragraphs. A single empty heading (a real
-/// empty numbered section copied by `nav.copy`) still counts as structural.
+/// empty numbered section copied with `keepEmptyEndpoint`) still counts as structural.
 fn structural_heading(doc: &Document, blocks: &[Block], drop_trailing_placeholder: bool) -> bool {
     let mut scanned = blocks;
     // Only a flagged endpoint placeholder may be dropped. A selected empty heading copied by
-    // `nav.copy` with `keepEmptyEndpoint` also ends at offset 0 but carries the flag false, and
+    // A copy with `keepEmptyEndpoint` also ends at offset 0 but carries the flag false, and
     // must remain structural.
     if drop_trailing_placeholder && blocks.len() > 1 && matches!(blocks.last(), Some(Block::Para(p)) if p.is_empty()) {
         scanned = &blocks[..blocks.len() - 1];

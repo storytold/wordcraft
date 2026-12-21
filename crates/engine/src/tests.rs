@@ -2389,6 +2389,46 @@ fn rich_paste_keeps_the_sources_style_definitions_for_emphasis() {
 }
 
 #[test]
+fn merge_formatting_reads_emphasis_from_the_copys_style_definitions() {
+    // The copy's character style is bold in its own document and plain in the one pasted into
+    // (which has a style of the same id): Merge Formatting keeps the bold the copy showed.
+    use wordcraft_doc::styles::{Style, StyleKind};
+    let emph = |bold: Option<bool>| Style {
+        id: "Emph".into(),
+        name: "Emph".into(),
+        kind: StyleKind::Character,
+        chr: wordcraft_doc::CharProps { bold, ..Default::default() },
+        ..Default::default()
+    };
+    let mut s = s();
+    Arc::make_mut(&mut s.doc.styles).upsert(emph(Some(true)));
+    run(&mut s, "document.setText", json!({"text": "Styled"}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.charStyle", json!({"style": "Emph"}));
+    run(&mut s, "edit.copy", json!({}));
+
+    let mut dest = wordcraft_doc::Document::from_text("Dest");
+    Arc::make_mut(&mut dest.styles).upsert(emph(None));
+    s.set_document(dest);
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.pasteMerge", json!({}));
+    let mut bold = Vec::new();
+    for b in &mut s.doc.body.clone() {
+        crate::cmd::paste::each_para(Arc::make_mut(b), 0, &mut |p| {
+            let text = p.text.clone();
+            let mut at = 0;
+            for r in &p.runs {
+                if text.get(at..at + r.len).is_some_and(|t| t.contains("Styled")) {
+                    bold.push(r.props.bold == Some(true));
+                }
+                at += r.len;
+            }
+        });
+    }
+    assert!(!bold.is_empty() && bold.iter().all(|b| *b), "the pasted text keeps the bold of the copy's style");
+}
+
+#[test]
 fn paste_merge_formatting_leaves_plain_what_the_source_draws_plain() {
     // #4852 review: a run marked `w:cs` is bold and italic only by `w:bCs` and `w:iCs`, so one
     // with `w:b` and `w:i` alone is drawn plain and pastes plain; one with `w:bCs` pastes bold.

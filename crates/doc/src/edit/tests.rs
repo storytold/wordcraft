@@ -2168,6 +2168,37 @@ fn partial_heading_text_pastes_inline_without_a_paragraph_mark() {
     assert_eq!(d.para(StoryRef::Body, &Path::top(0)).unwrap().props.style.as_deref(), None, "the destination paragraph keeps its own style");
 }
 
+/// A heading's whole text copied without its mark (another paragraph follows) pastes inline.
+#[test]
+fn whole_heading_text_copy_without_its_mark_pastes_inline() {
+    let mut src = doc(&["Intro", "Next"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(0, 5));
+    assert!(!frag.includes_paragraph_boundary);
+
+    let mut d = doc(&["abcd"]);
+    d.insert_fragment(&Pos::body(0, 2), &frag).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "abIntrocd");
+
+    let mid = src.copy_range(&Pos::body(0, 2), &Pos::body(0, 5));
+    assert!(!mid.includes_paragraph_boundary);
+}
+
+/// The caret after a mid-paragraph heading paste is the same with Track Changes on and off.
+#[test]
+fn mid_paragraph_heading_paste_puts_the_caret_in_the_same_place_with_track_changes_on_or_off() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(0, 7));
+    let mut carets = Vec::new();
+    for track in [false, true] {
+        let mut d = doc(&["leftright"]);
+        d.settings.track_changes = track;
+        carets.push(d.insert_fragment(&Pos::body(0, 4), &frag).unwrap());
+    }
+    assert_eq!(carets[0], carets[1]);
+}
+
 /// A heading copied from its start through the paragraph mark remains a structural paste.
 #[test]
 fn whole_heading_copy_still_pastes_as_a_heading_paragraph() {
@@ -2229,7 +2260,7 @@ fn select_paragraph_copy_ends_at_next_paragraph_start_without_extra_pasted_parag
     assert_eq!(d.para(StoryRef::Body, &Path::top(2)).unwrap().props.style.as_deref(), Some("Normal"));
 }
 
-/// `nav.copy` on a section whose last heading is an empty numbered paragraph ends at that
+/// `edit.copy` with `keepEmptyEndpoint` on a section whose last heading is an empty numbered paragraph ends at that
 /// paragraph's offset 0. It is a selected block, not the endpoint marker of Select Paragraph,
 /// and must survive a structural paste.
 #[test]
@@ -2268,7 +2299,8 @@ fn tracked_heading_paste_marks_only_the_two_new_breaks() {
     let at = Pos::body(0, 4);
     let end = d.insert_fragment(&at, &frag).unwrap();
     // Mirror the engine's inserted-break marking (paste.rs `insert_as_is`).
-    for i in at.path.last()..end.path.last() {
+    // The caret ends the pasted heading's text; the break after it belongs to the next block.
+    for i in at.path.last()..=end.path.last() {
         if let Ok(p) = d.para_mut(at.story, &at.path.with_last(i)) {
             p.mark.ins = Some(1);
             p.mark.del = None;

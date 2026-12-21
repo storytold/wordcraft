@@ -112,8 +112,8 @@ pub(super) fn copy_to(s: &mut Session, v: &Value) -> CmdResult {
         let at = landing(s, &pos, &to)?;
         // An object copied on its own is inline content, even when its source paragraph is a
         // Heading: carry no paragraph mark so paste takes the inline path and the destination
-        // paragraph is not split into a heading. Standalone heading copies use nav.copy, which
-        // keeps its structural behavior. (#10122 review)
+        // paragraph is not split into a heading. Standalone heading copies (`edit.copy`) keep
+        // their structural behavior. (#10122 review)
         let frag = s.doc.copy_range(&pos, &end).with_paragraph_boundary(false);
         s.sel = Selection::caret(at.clone());
         crate::cmd::paste::insert(s, frag)?;
