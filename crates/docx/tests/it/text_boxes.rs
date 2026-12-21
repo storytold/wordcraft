@@ -302,10 +302,20 @@ fn left_to_right_vertical_text_still_opens() {
     let d = wordcraft_docx::read(&zip(&[("_rels/.rels", root.as_bytes()), ("word/document.xml", doc.as_bytes())]))
         .expect("left-to-right vertical text opens");
     let cell = d.body[0].as_table().expect("table").rows[0].cells[0].props.text_direction;
-    assert_eq!(cell, TextDirection::Down, "the cell stays vertical");
+    assert_eq!(cell, TextDirection::DownLeftToRight, "the cell keeps DownLeftToRight");
     let section = d.sections().last().map(|(_, s)| s.text_direction);
-    assert_eq!(section, Some(TextDirection::Down), "the section stays vertical");
+    assert_eq!(section, Some(TextDirection::DownLeftToRight), "the section keeps DownLeftToRight");
     let got = boxes(&d);
     assert_eq!(got.len(), 1, "the box is read");
-    assert_eq!(d.parts.get(&got[0]).unwrap().body.vert, TextVert::Vert, "the box stays vertical");
+    assert_eq!(d.parts.get(&got[0]).unwrap().body.vert, TextVert::VertLeftToRight, "the box keeps VertLeftToRight");
+
+    let saved = wordcraft_docx::write(&d).expect("left-to-right vertical text saves");
+    let xml = document_xml(&saved);
+    assert!(xml.contains("tbLrV"), "saved xml should preserve tbLrV: {xml}");
+    assert!(xml.contains("mongolianVert"), "saved xml should preserve mongolianVert: {xml}");
+    let d2 = wordcraft_docx::read(&saved).expect("resaved left-to-right vertical text opens");
+    assert_eq!(d2.body[0].as_table().unwrap().rows[0].cells[0].props.text_direction, TextDirection::DownLeftToRight);
+    assert_eq!(d2.sections().last().map(|(_, s)| s.text_direction), Some(TextDirection::DownLeftToRight));
+    let got2 = boxes(&d2);
+    assert_eq!(d2.parts.get(&got2[0]).unwrap().body.vert, TextVert::VertLeftToRight);
 }

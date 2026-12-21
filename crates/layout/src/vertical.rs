@@ -26,7 +26,7 @@ pub(crate) fn unturned_sect(s: &SectionProps, body_top: f32) -> SectionProps {
     // top edge is the real right edge (left for `Up`), its left edge the real top (bottom).
     match s.text_direction {
         TextDirection::Horizontal => return v,
-        TextDirection::Down => {
+        TextDirection::Down | TextDirection::DownLeftToRight => {
             (v.margin_top, v.margin_left, v.margin_bottom, v.margin_right) = (right, top, left, bottom);
             v.page_borders = s.page_borders.as_ref().map(|b| Borders { top: b.right, left: b.top, bottom: b.left, right: b.bottom, ..*b });
         }
@@ -42,7 +42,7 @@ pub(crate) fn unturned_sect(s: &SectionProps, body_top: f32) -> SectionProps {
 fn origin(turn: TextDirection, w: f32, h: f32) -> (f32, f32) {
     match turn {
         TextDirection::Horizontal => (0.0, 0.0),
-        TextDirection::Down => (w, 0.0),
+        TextDirection::Down | TextDirection::DownLeftToRight => (w, 0.0),
         TextDirection::Up => (0.0, h),
     }
 }

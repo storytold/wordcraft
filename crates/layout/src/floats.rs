@@ -275,7 +275,8 @@ pub(crate) fn merge_early(early: &mut EarlyFloats, found: EarlyFloats) {
 }
 
 /// The area text keeps clear of around a floating object at `r` (its rectangle grown by the
-/// distances from text; Tight and Through: around `outline`, unit coordinates across `r`, when
+/// distances from text and, for Square and Top-and-Bottom, the stored effect extents;
+/// Tight and Through: around `outline`, unit coordinates across `r`, when
 /// it has one), and whether text may only go above and below it. `None` when text flows over
 /// or under the object.
 pub(crate) fn wrap_area(r: Rect, float: &Float, outline: Option<&[(f32, f32)]>) -> Option<WrapArea> {
@@ -288,11 +289,15 @@ pub(crate) fn wrap_area(r: Rect, float: &Float, outline: Option<&[(f32, f32)]>) 
         return Some((area, false, Some(Arc::new(c)), float.wrap_text, AreaKind::Tight));
     }
     let d = |v: f32| if v.is_finite() { v.clamp(0.0, 1584.0) } else { 0.0 };
-    let (side, top, bottom) = (d(float.dist), d(float.dist_top), d(float.dist_bottom));
+    // Square and Top-and-Bottom wrapping keep the text outside the stored effect extent
+    // as well as the distance from text (#6352). Tight and Through ignore the effect extent,
+    // even when a missing contour makes them use the frame.
+    let [el, et, er, eb] = if matches!(float.wrap, Wrap::Square | Wrap::TopAndBottom) { float.effect_extent() } else { [0.0; 4] };
+    let (left, right, top, bottom) = (d(float.dist) + el, d(float.dist) + er, d(float.dist_top) + et, d(float.dist_bottom) + eb);
     // A rotated object keeps text clear of its rotated bounds.
     let r = float.spin().bounds(r);
     let kind = if matches!(float.wrap, Wrap::Tight | Wrap::Through) { AreaKind::Tight } else { AreaKind::Object };
-    Some((Rect::new(r.x - side, r.y - top, r.w + side * 2.0, r.h + top + bottom), float.wrap == Wrap::TopAndBottom, None, float.wrap_text, kind))
+    Some((Rect::new(r.x - left, r.y - top, r.w + left + right, r.h + top + bottom), float.wrap == Wrap::TopAndBottom, None, float.wrap_text, kind))
 }
 
 /// `float` as a drawing's [`wrap_area`] takes it: before Word 2013's layout (compatibility mode
