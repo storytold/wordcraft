@@ -252,6 +252,8 @@ impl Session {
             picture_looks: _,
             versions: _,
             autosave: _,
+            defer_saves: _,
+            deferred_save: _,
             bib_style: _,
             merge: _,
             math: _,

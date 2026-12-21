@@ -43,13 +43,9 @@
 //! # Building the library a task pane loads
 //!
 //! ```sh
-//! cargo build --release -p wordcraft-office-js --target wasm32-unknown-unknown
-//! mkdir -p "$CARGO_TARGET_DIR/office-js"
-//! wasm-bindgen --target no-modules --no-typescript --out-name office_js \
-//!     --out-dir "$CARGO_TARGET_DIR/office-js" \
-//!     "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/wordcraft_office_js.wasm"
-//! cp crates/office-js/bootstrap.js "$CARGO_TARGET_DIR/office-js/bootstrap.js"
+//! cargo xtask office-js
 //! ```
+//! (`xtask` resolves Cargo's configured target directory; `CARGO_TARGET_DIR` need not be set.)
 //!
 //! (`wasm-bindgen-cli` at the `wasm-bindgen` version in `Cargo.lock`.) The output is
 //! `office_js.js` (glue defining `wasm_bindgen`), `office_js_bg.wasm` and `bootstrap.js`. The

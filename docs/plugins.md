@@ -443,8 +443,9 @@ hexadecimal digits, braces allowed), `<Permissions>` must be present and one of 
 `<Hosts>` must name at least one host, a `<SourceLocation>` or command page that is present must be
 `https://`, and a manifest over 1 MiB is refused. The parser refuses a `DOCTYPE` and an entity it
 doesn't know (both would change what the manifest means), and keeps only `https` `<AppDomain>`s.
-Those domains bound where the page may navigate; only the add-in's own page may send document
-messages.
+Those domains bound where the page may navigate. Document messages are trusted by **origin**, not
+by page path: any HTTPS page on the task pane's origin can send them, so the whole origin must be
+trusted.
 
 The task pane is the system web view (WKWebView on macOS, WebView2 on Windows) over a right-hand
 panel (`apps/wordcraft/src/office_web.rs`). Before the page's scripts run it gets
@@ -464,10 +465,10 @@ what's covered and what isn't: [officejs.md](officejs.md).
 |---|---|---|
 | `document` | `body`, `properties` | `getSelection()`, `save()` |
 | `DocumentProperties` | `title`, `subject`, `author`, `keywords`, `comments` | |
-| `Body` | `text` (r), `style` | `paragraphs`, `font`, `getRange(Whole/Start/End)`, `insertText(text, Start/End/Replace)`, `insertParagraph(text, Start/End)`, `insertBreak(type, Start/End)`, `clear()`, `search(text, {matchCase, matchWholeWord})` |
+| `Body` | `text` (r), `style`, `paragraphs`, `font` | `getRange(Whole/Start/End)`, `insertText(text, Start/End/Replace)`, `insertParagraph(text, Start/End)`, `insertBreak(type, Start/End)`, `clear()`, `search(text, {matchCase, matchWholeWord})` |
 | `ParagraphCollection` | `items` | `getFirst()`, `getLast()` |
-| `Paragraph` | `text` (r), `style`, `styleBuiltIn`, `alignment`, `firstLineIndent`, `leftIndent`, `rightIndent`, `lineSpacing`, `spaceAfter`, `spaceBefore`, `isListItem` (r) | `font`, `getRange()`, `getNext()`, `getPrevious()`, `insertText`, `insertParagraph(text, Before/After)`, `insertBreak(type, Before/After)`, `delete()`, `select()` |
-| `Range` | `text` (r), `isEmpty` (r), `style` | `font`, `paragraphs`, `insertText(text, Start/End/Before/After/Replace)`, `insertParagraph`, `insertBreak(type, Before/After)`, `delete()`, `select(Select/Start/End)` |
+| `Paragraph` | `text` (r), `style`, `styleBuiltIn`, `alignment`, `firstLineIndent`, `leftIndent`, `rightIndent`, `lineSpacing`, `spaceAfter`, `spaceBefore`, `isListItem` (r), `font` | `getRange()`, `getNext()`, `getPrevious()`, `insertText`, `insertParagraph(text, Before/After)`, `insertBreak(type, Before/After)`, `delete()`, `select()` |
+| `Range` | `text` (r), `isEmpty` (r), `style`, `font`, `paragraphs` | `insertText(text, Start/End/Before/After/Replace)`, `insertParagraph`, `insertBreak(type, Before/After)`, `delete()`, `select(Select/Start/End)` |
 | `Font` | `bold`, `italic`, `underline`, `size`, `name`, `color`, `highlightColor`, `strikeThrough`, `doubleStrikeThrough`, `subscript`, `superscript` (`null` when the text is mixed) | |
 
 Every object also has `set({...})`. Colours are `#RRGGBB` or CSS colour names (`"blue"`).

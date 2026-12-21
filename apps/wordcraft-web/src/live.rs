@@ -671,7 +671,7 @@ impl Live {
         if msgs.is_empty() || s.active_room().is_none() {
             return;
         }
-        let pushed = msgs.into_iter().map(|m| Pushed { plugin: TRANSPORT.into(), incoming: Incoming::Message(m) }).collect();
+        let pushed = msgs.into_iter().map(|m| Pushed { plugin: TRANSPORT.into(), incoming: Incoming::Message(m), generation: 0 }).collect();
         s.collab_poll_pushed(self.now, pushed);
     }
 

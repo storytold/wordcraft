@@ -280,14 +280,15 @@ fn field(v: &Json) -> Result<Field, String> {
             Json::Null => Json::Null,
             Json::Number(_) => raw.clone(),
             Json::String(s) if s.trim().is_empty() => Json::Null,
-            Json::String(s) => s
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|x| x.is_finite())
-                .and_then(serde_json::Number::from_f64)
-                .map(Json::Number)
-                .ok_or_else(|| format!("{what} `{id}`: `value` must be a number"))?,
+            Json::String(s) => {
+                let t = s.trim();
+                t.parse::<i64>()
+                    .ok()
+                    .map(Json::Number)
+                    .or_else(|| t.parse::<u64>().ok().map(Json::Number))
+                    .or_else(|| t.parse::<f64>().ok().filter(|x| x.is_finite()).and_then(serde_json::Number::from_f64).map(Json::Number))
+                    .ok_or_else(|| format!("{what} `{id}`: `value` must be a number"))?
+            }
             _ => return Err(format!("{what} `{id}`: `value` must be a number")),
         },
         FieldKind::Checkbox => match raw {
