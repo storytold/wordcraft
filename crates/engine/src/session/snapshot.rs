@@ -2,18 +2,39 @@ use super::doc_state::{MAX_UNDO, Selection, doc_bib_style};
 use super::snapshot_types::{EditSnapshot, SNAPSHOT_HEAD};
 use super::{Document, Session, StoryRef, next_document_id};
 
+/// The document identity and view state `set_document` replaces.
+pub(crate) struct ReplacementState {
+    id: u64,
+    sel: Selection,
+    order: Vec<u64>,
+    disk_stamp: Option<crate::io::FileStamp>,
+    #[cfg(not(target_arch = "wasm32"))]
+    recovery: crate::recovery::Slot,
+}
+
 impl Session {
     /// The identity and view state `set_document` replaces, for undoing a failed replacement.
-    pub(crate) fn replacement_state(&self) -> (u64, Selection, Vec<u64>, crate::recovery::Slot) {
-        (self.document_id, self.sel.clone(), self.order.clone(), self.recovery_slot.clone())
+    pub(crate) fn replacement_state(&self) -> ReplacementState {
+        ReplacementState {
+            id: self.document_id,
+            sel: self.sel.clone(),
+            order: self.order.clone(),
+            disk_stamp: self.disk_stamp.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            recovery: self.recovery_slot.clone(),
+        }
     }
 
     /// Puts back [`Self::replacement_state`] after a failed replacement.
-    pub(crate) fn restore_replacement_state(&mut self, (id, sel, order, recovery): (u64, Selection, Vec<u64>, crate::recovery::Slot)) {
-        self.document_id = id;
-        self.sel = sel;
-        self.order = order;
-        self.recovery_slot = recovery;
+    pub(crate) fn restore_replacement_state(&mut self, state: ReplacementState) {
+        self.document_id = state.id;
+        self.sel = state.sel;
+        self.order = state.order;
+        self.disk_stamp = state.disk_stamp;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.recovery_slot = state.recovery;
+        }
     }
 
     /// Replace the document (open/new).
