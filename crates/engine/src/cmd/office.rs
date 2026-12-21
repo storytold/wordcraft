@@ -226,14 +226,13 @@ fn settings_store() -> &'static std::sync::Mutex<HashMap<(u64, String), Value>> 
 
 /// Drops the settings an add-in saved for document `id`: the document closed, or a new one took
 /// its place. Document ids are never reused, so nothing else reads them.
-pub(crate) fn all_settings() -> Vec<((u64, String), serde_json::Value)> {
-    settings_store().lock().map(|s| s.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
+pub(crate) fn settings_for_documents(ids: &[u64]) -> Vec<((u64, String), serde_json::Value)> {
+    settings_store().lock().map(|s| s.iter().filter(|((d, _), _)| ids.contains(d)).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
 }
 
-/// Replaces the in-memory add-in settings with a snapshot (a failed outer command).
-pub(crate) fn set_settings(snapshot: Vec<((u64, String), serde_json::Value)>) {
+/// Puts back only the entries a [`settings_for_documents`] snapshot holds.
+pub(crate) fn restore_settings_snapshot(snapshot: Vec<((u64, String), serde_json::Value)>) {
     if let Ok(mut store) = settings_store().lock() {
-        store.clear();
         store.extend(snapshot);
     }
 }

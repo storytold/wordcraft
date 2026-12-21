@@ -75,7 +75,9 @@ impl Session {
         let before = (self.doc.clone(), self.sel.clone(), self.history.clone(), self.redo.clone(), self.typing_open, self.undo_evicted);
         // A grouped command may switch documents and edit one of them before failing: roll back
         // the parked documents too, not only the document that was active at entry.
-        let settings_before = crate::cmd::office::all_settings();
+        let mut settings_docs = vec![self.document_id];
+        settings_docs.extend(self.others.iter().map(|d| d.document_id));
+        let settings_before = crate::cmd::office::settings_for_documents(&settings_docs);
         let others_before: Vec<_> =
             self.others.iter().map(|d| (d.document_id, d.doc.clone(), d.history.clone(), d.redo.clone(), d.undo_evicted, d.typing_open)).collect();
         let column = self.column.clone();
@@ -112,7 +114,7 @@ impl Session {
                 }
             }
             Err(_) => {
-                crate::cmd::office::set_settings(settings_before);
+                crate::cmd::office::restore_settings_snapshot(settings_before);
                 // The chat isn't rolled back (its changes may have been shared already), so a
                 // message the command kept is the document's unsaved change too (#8297).
                 let chat = self.doc.chat.clone();
