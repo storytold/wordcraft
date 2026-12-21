@@ -384,6 +384,12 @@ fn split_args(
     let mut ended = false;
     for (i, a) in raw.enumerate() {
         match a.into_string() {
+            Ok(a) if !ended && args.last().is_some_and(|p| p == "--plugin") => {
+                // Keep Unicode and non-Unicode plugin folders in one ordered list, so loading
+                // order does not depend on whether a path was text (#8297).
+                args.pop();
+                plugins.push(a.into());
+            }
             Ok(a) => {
                 ended |= a == "--";
                 args.push(a);
@@ -1026,6 +1032,14 @@ mod tests {
         assert_eq!(files, [std::path::PathBuf::from(os(b"n\xe9.txt"))]);
         assert_eq!(plugins, [std::path::PathBuf::from(os(b"/opt/caf\xe9"))]);
         assert_eq!(split_args(vec![os(b"--control"), os(b"\xff")].into_iter()).map_err(|e| e.0), Err(2));
+    }
+
+    #[test]
+    fn plugin_folders_keep_argument_order_across_unicode() {
+        let os = |b: &[u8]| std::ffi::OsString::from_vec(b.to_vec());
+        let raw = vec![os(b"--plugin"), os(b"/opt/one"), os(b"--plugin"), os(b"/opt/tw\xf6")];
+        let (_, _, plugins) = split_args(raw.into_iter()).unwrap();
+        assert_eq!(plugins, [std::path::PathBuf::from("/opt/one"), std::path::PathBuf::from(os(b"/opt/tw\xf6"))]);
     }
 
     /// `--` ends the options: what follows is a document, even when its name isn't Unicode.

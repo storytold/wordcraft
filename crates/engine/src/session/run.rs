@@ -130,6 +130,11 @@ impl Session {
         }
         if self.depth == 0 && self.collab.room.is_some() {
             crate::collab::after_command(self, joins && result.is_ok());
+            if result.is_ok()
+                && let Some(e) = self.collab.flush_error.take()
+            {
+                return Err(CmdError::Failed(e));
+            }
         }
         result
     }

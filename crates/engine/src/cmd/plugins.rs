@@ -477,6 +477,13 @@ fn run_step(s: &mut Session, v: &Value) -> CmdResult {
     // `run` makes this command's undo step and restores the document if it fails. The reply's
     // commands join that step, and aren't recorded in a macro or Repeat on their own (this
     // command is).
+    // A reply that opens another document and then runs more commands could leave those edits
+    // in the other document if a later command fails; only a document switch as the last command
+    // is safe to roll back (#8297).
+    let switches = |id: &str| matches!(id, "file.open" | "file.new" | "file.close");
+    if reply.commands.iter().enumerate().any(|(i, (id, _))| switches(id) && i + 1 != reply.commands.len()) {
+        return Err(CmdError::Failed(format!("{plugin} › {command} can't switch documents before its last command")));
+    }
     let recording = s.recording.take();
     let last = s.last_command.clone();
     let home = s.document_id();

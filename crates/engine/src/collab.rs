@@ -225,6 +225,8 @@ pub struct Collab {
     /// Answers to transports' requests and messages of rooms left, for
     /// [`Session::collab_take_outgoing`].
     answers: Vec<Json>,
+    /// A command whose change could not be shared, reported after the command's rollback.
+    pub(crate) flush_error: Option<String>,
 }
 
 impl Collab {
@@ -798,6 +800,16 @@ fn flush(s: &mut Session, r: &mut Room, join: bool) {
         Err(e) => {
             log::warn!("collab {}: {e}", r.room);
             r.message = Some(e.to_string());
+            if e.to_string().contains("nested") {
+                // The local document is not representable in the room: take it back to the
+                // shared base and report the command as failed (#8297).
+                if let Some(b) = r.replica.base() {
+                    s.doc = b.clone();
+                    s.touch();
+                    s.clamp_selection();
+                }
+                s.collab.flush_error = Some(format!("this change can't be shared: {e}"));
+            }
         }
     }
     r.synced_rev = s.rev();
