@@ -102,7 +102,7 @@ struct View {
     scale: f32,
     visible: bool,
     /// Scripts waiting for the page (answers, function commands, events).
-    scripts: Vec<String>,
+    scripts: Rc<RefCell<Vec<String>>>,
     closed: bool,
 }
 
@@ -148,6 +148,7 @@ impl Host {
                 let inbox = inbox.clone();
                 let nav_allowed = view.allowed.clone();
                 let trusted_page = view.page.clone();
+                let scripts = view.scripts.clone();
                 let mut builder = WebViewBuilder::new()
                     .with_url(view.url.clone())
                     .with_bounds(bounds)
@@ -160,6 +161,8 @@ impl Host {
                     // As in Office: the pane stays on the add-in's origin and its `<AppDomains>`
                     // (the page there gets the document); any other link opens in the browser.
                     .with_navigation_handler(move |url| {
+                        // A reply queued for the previous page must not run in the new one.
+                        scripts.borrow_mut().clear();
                         if url == "about:blank" || office_pane::origin_allowed(&url, &nav_allowed.borrow()) {
                             return true;
                         }
@@ -205,7 +208,7 @@ impl Host {
             if let Some(w) = &view.webview {
                 let _ = w.set_bounds(bounds);
                 let _ = w.set_visible(view.visible);
-                for script in view.scripts.drain(..) {
+                for script in view.scripts.borrow_mut().drain(..) {
                     if let Err(e) = w.evaluate_script(&script) {
                         log::warn!("Office add-in pane {key}: {e}");
                     }
@@ -249,7 +252,7 @@ impl OfficeHost for Host {
             rect,
             scale: pixels_per_point.max(0.01),
             visible: true,
-            scripts: Vec::new(),
+            scripts: Rc::new(RefCell::new(Vec::new())),
             closed: false,
         });
         *view.allowed.borrow_mut() = allowed.to_vec();
@@ -288,13 +291,13 @@ impl OfficeHost for Host {
             rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0, 1.0)),
             scale: 1.0,
             visible: false,
-            scripts: Vec::new(),
+            scripts: Rc::new(RefCell::new(Vec::new())),
             closed: false,
         });
     }
     fn call(&mut self, key: &str, entry: &str, json: &str) {
         if let Some(v) = self.0.borrow_mut().views.get_mut(key) {
-            v.scripts.push(call(entry, json));
+            v.scripts.borrow_mut().push(call(entry, json));
         }
     }
     fn take_messages(&mut self) -> Vec<(String, String)> {
@@ -320,7 +323,7 @@ impl OfficeHost for Host {
     }
     fn reply(&mut self, key: &str, json: &str) {
         if let Some(v) = self.0.borrow_mut().views.get_mut(key) {
-            v.scripts.push(call("__craftOfficeReply", json));
+            v.scripts.borrow_mut().push(call("__craftOfficeReply", json));
         }
     }
 }
