@@ -1126,6 +1126,8 @@ impl Session {
         let result = room_file::update(&dir, &recovery_name(&plugin, &room), |old| {
             if let Some(text) = old
                 && let Ok(v) = serde_json::from_str::<Json>(&text)
+                && v.get("room").and_then(Json::as_str) == Some(room.as_str())
+                && v.get("plugin").and_then(Json::as_str) == Some(plugin.as_str())
                 && let Some(update) = v.get("update").and_then(Json::as_str).and_then(|u| wordcraft_collab::b64_decode(u).ok())
             {
                 let Some(r) = self.collab.room.as_mut() else { return Err("the room is gone".into()) };

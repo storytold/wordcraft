@@ -147,6 +147,7 @@ impl Session {
             pending_ime_application_change: false,
             ime_origin: false,
             depth: 0,
+            office_caller: None,
             collab: Default::default(),
             cache,
             layout,

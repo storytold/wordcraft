@@ -412,6 +412,7 @@ pub fn answer(app: &mut WordApp, plugin: Option<&str>, text: &str) -> Json {
     };
     let actions = msg.get("actions").cloned().unwrap_or(Json::Array(Vec::new()));
     // A failed sync's error is the command's message: {code, message, action}.
+    app.session.office_caller = Some(plugin.to_string());
     let out = match app.session.run("office.sync", &json!({"addin": plugin, "actions": actions})) {
         Ok(out) => out,
         Err(e) => {

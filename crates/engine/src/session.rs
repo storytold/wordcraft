@@ -262,6 +262,8 @@ pub struct Session {
     /// Commands running inside commands (a plugin command's steps): a live session shares the
     /// outermost one's effect as one change.
     pub(crate) depth: u32,
+    /// The add-in whose task pane is calling `office.sync` (settings privacy).
+    pub(crate) office_caller: Option<String>,
     /// The recovery worker every open document's copy is kept through (desktop hosts only).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) recovery: Option<crate::recovery::Recovery>,

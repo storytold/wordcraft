@@ -292,6 +292,14 @@ fn sync(s: &mut Session, v: &Value) -> CmdResult {
     if actions.len() > MAX_ACTIONS {
         return Err(CmdError::Params(format!("at most {MAX_ACTIONS} actions in one sync")));
     }
+    let settings_action = |a: &Action| match a {
+        Action::Load { path, .. } | Action::Set { path, .. } | Action::Call { path, .. } => {
+            path.first().is_some_and(|s| matches!(s, Step::Prop { p } if p == "settings"))
+        }
+    };
+    if actions.iter().any(settings_action) && s.office_caller.as_deref() != Some(addin.as_str()) {
+        return Err(CmdError::Failed("an add-in's settings can only be read by that add-in's pane".into()));
+    }
     // Stage a `document.save` until the whole sync succeeded: a later failing action takes the
     // document back, and the file must not keep the failed edit (#8297).
     let outer = !s.defer_saves;
