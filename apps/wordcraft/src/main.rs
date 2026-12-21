@@ -23,6 +23,8 @@ mod launch_profile;
 #[cfg(any(target_os = "macos", test))]
 mod native_menu;
 mod nightly_session;
+#[cfg(target_os = "macos")]
+mod panels;
 mod prefs;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod primary;
@@ -91,6 +93,10 @@ impl App {
     /// path. Without `frame` (a test over no window) the dialogs have no parent window.
     fn logic_pass(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
         self.app.logic(ctx);
+        #[cfg(target_os = "macos")]
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            panels::tie(mtm);
+        }
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.native_menu {
             native_menu::update(menu, &mut self.app, ctx);
@@ -397,6 +403,8 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
         .then(|| -> MakeDefault { Box::new(|| craft::platform::default_app::make_default(&default_apps::identity())) });
     #[cfg(not(any(unix, windows)))]
     let make_default_app: Option<MakeDefault> = None;
+    // macOS only: More Colors… shows the system Colors panel, with Cancel and OK, as Mac apps do.
+    craft::color_ui::ui::use_system_color_panel(cfg!(target_os = "macos"));
     Services {
         print: Some(spool),
         #[cfg(any(windows, unix))]
@@ -409,6 +417,8 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
         templates_dir: wordcraft_control_key::settings_dir().map(|d| d.join("Templates")),
         make_default_app,
         intake: Some(intake),
+        // macOS only: the Paragraph dialog opens as a utility panel in a window of its own.
+        paragraph_window: cfg!(target_os = "macos"),
         #[cfg(all(unix, not(target_os = "macos")))]
         set_primary_text: Some(Box::new(primary::set)),
         ..Default::default()

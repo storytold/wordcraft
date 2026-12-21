@@ -535,6 +535,7 @@ Imported Word 97–2003 `.doc`/`.dot` files now ask for a supported DOCX target 
 | 2026-12-13 | **Page breaks (#3403):** Ctrl+Enter, Insert › Page Break and Blank Page put the break in a paragraph of its own and the caret goes on after it, on the new page, so the first Enter adds a line there. Backspace and Delete by the break join paragraphs as usual. Follows Word for Mac and Windows (user-checked on Mac); Word for the web differs. In a table cell or a one-line content control the break stays in the paragraph |
 | 2026-10-27 | Tracked multi-paragraph replacements keep inserted paragraph breaks on Accept All and original marks on Reject All (#4530) |
 | 2026-11-18 | trivial | Progress log: an MCP tool call with an extra top-level argument still runs (#6972) |
+| 2026-11-19 | on macOS the Paragraph dialog opens as a utility panel in a window of its own, tied to the document window |
 | 2026-11-20 | trivial | Progress log: `wordcraft-cli mcp` needs both automation roots; `--connect` refused (#7124) |
 | 2026-11-17 | trivial | Progress log: file formats, codecs and protocols come from craft-libs (#778) |
 | 2026-11-15 | trivial | Progress log: Get the Missing Fonts (download pages for missing fonts their publisher gives away) |
