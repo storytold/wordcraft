@@ -101,7 +101,7 @@ fn para_label(doc: &Document, p: &Paragraph, counters: &mut Counters) -> Option<
     let (label, def) = counters.next_label(&doc.numbering, n.num, n.level)?;
     let font = doc.styles.resolve_char(p.props.style.as_deref(), &p.mark.clone().overlaid(&def.chr)).font;
     let label = wordcraft_doc::symbol_fonts::map_text(&font, &label);
-    (!label.is_empty()).then_some((n.level, label))
+    (!label.is_empty()).then_some((n.level.min(8), label))
 }
 
 fn visible_note_ids(p: &Paragraph) -> Vec<u32> {
@@ -137,7 +137,7 @@ impl<'a> LabelCollector<'a> {
         doc_blocks: &[Arc<wordcraft_doc::Block>],
         shared_blocks: &[Arc<craft_wordmodel::Block>],
         depth: usize,
-    ) {
+    ) -> usize {
         let mut fi = 0;
         for (db, sb) in doc_blocks.iter().zip(shared_blocks) {
             match (&**db, &**sb) {
@@ -157,24 +157,34 @@ impl<'a> LabelCollector<'a> {
                     fi += pieces;
                 }
                 (wordcraft_doc::Block::Table(dt), craft_wordmodel::Block::Table(st)) => {
-                    if let Some(FBlock::Table(ft)) = flow_blocks.get(fi)
-                        && depth <= 8
-                    {
-                        for ((dr, sr), fr) in dt.rows.iter().zip(&st.rows).zip(&ft.rows) {
-                            for ((dc, sc), fc) in dr.cells.iter().zip(&sr.cells).zip(fr.iter().skip(sr.first_grid())) {
-                                if !fc.covered {
-                                    self.collect(&fc.blocks, &dc.blocks, &sc.blocks, depth + 1);
+                    if let Some(FBlock::Table(ft)) = flow_blocks.get(fi) {
+                        if depth <= 8 {
+                            for ((dr, sr), fr) in dt.rows.iter().zip(&st.rows).zip(&ft.rows) {
+                                for ((dc, sc), fc) in dr.cells.iter().zip(&sr.cells).zip(fr.iter().skip(sr.first_grid())) {
+                                    if !fc.covered {
+                                        self.collect(&fc.blocks, &dc.blocks, &sc.blocks, depth + 1);
+                                    }
                                 }
                             }
                         }
+                        fi += 1;
+                    } else {
+                        // `craft_flow` flattens tables at `depth >= MAX_DEPTH` into their cells'
+                        // blocks in place instead of emitting an `FBlock::Table`.
+                        for (dr, sr) in dt.rows.iter().zip(&st.rows) {
+                            for (dc, sc) in dr.cells.iter().zip(&sr.cells) {
+                                let rest = flow_blocks.get(fi..).unwrap_or(&[]);
+                                fi += self.collect(rest, &dc.blocks, &sc.blocks, depth);
+                            }
+                        }
                     }
-                    fi += 1;
                 }
                 _ => {
                     fi += 1;
                 }
             }
         }
+        fi
     }
 }
 
@@ -613,5 +623,30 @@ mod tests {
             .unwrap();
 
         assert_eq!(String::from_utf8(export(&doc)).unwrap(), "Main.[1]\r\n\r\n[1] i. first ii. second");
+    }
+
+    #[test]
+    fn txt_export_aligns_labels_across_nine_nested_tables() {
+        use wordcraft_doc::ListKind;
+        use wordcraft_doc::props::NumRef;
+
+        let mut doc = Document::new();
+        let num = Arc::make_mut(&mut doc.numbering).add_list(ListKind::Numbered);
+        let item = |text| {
+            let mut p = Paragraph::with_text(text, CharProps::default());
+            p.props.numbering = Some(NumRef { num, level: 0 });
+            para_block(p)
+        };
+
+        let mut inner = item("deep");
+        for _ in 0..9 {
+            let mut t = Table::new(1, 1, 100.0);
+            t.rows[0].cells[0].blocks = vec![inner];
+            inner = Arc::new(Block::Table(t));
+        }
+
+        doc.body = vec![inner, item("after")];
+
+        assert_eq!(String::from_utf8(export(&doc)).unwrap(), "1. deep\r\n2.\tafter");
     }
 }
