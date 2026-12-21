@@ -109,9 +109,15 @@ fn shift_pos(pos: &mut Pos, edit: &Edit, at_end: bool) {
     }
     if let Edit::Text(path, off, delta) = edit
         && path == &pos.path
-        && (pos.off > *off || (at_end && pos.off == *off))
     {
-        pos.off = (pos.off as isize + delta).max(0) as usize;
+        if *delta < 0 {
+            // A deletion never moves a boundary before the deletion's offset.
+            if pos.off > *off {
+                pos.off = ((pos.off as isize + delta).max(*off as isize)) as usize;
+            }
+        } else if pos.off > *off || (at_end && pos.off == *off) {
+            pos.off = (pos.off as isize + delta).max(0) as usize;
+        }
     }
     shift_path(&mut pos.path, edit);
 }

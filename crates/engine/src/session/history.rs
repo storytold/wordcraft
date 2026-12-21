@@ -121,7 +121,7 @@ impl Session {
                 let chat_changed = doc.chat != chat;
                 self.doc = doc;
                 self.doc.chat = chat;
-                for (id, doc, history, redo, evicted, typing) in others_before {
+                for (id, doc, history, redo, evicted, typing, sel, pending, pending_at, dirty) in others_before {
                     if let Some(d) = self.others.iter_mut().find(|d| d.document_id == id) {
                         let chat = d.doc.chat.clone();
                         d.doc = doc;
@@ -130,6 +130,10 @@ impl Session {
                         d.redo = redo;
                         d.undo_evicted = evicted;
                         d.typing_open = typing;
+                        d.sel = sel;
+                        d.pending = pending;
+                        d.pending_at = pending_at;
+                        d.dirty = dirty;
                     }
                 }
                 self.sel = sel;
