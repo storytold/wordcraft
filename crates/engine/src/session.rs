@@ -337,9 +337,8 @@ impl Session {
     /// with the section of `page` if that section displays the active part.
     pub fn set_page_hint(&mut self, page: usize) {
         self.page_hint = page;
-        if let StoryRef::Part(id) = self.sel.focus.story
-            && self.doc.parts.get(&id).is_some_and(|p| matches!(p.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
-            && let Some(sec) = self.cached_layout().and_then(|l| l.pages.get(page)).map(|pg| pg.section)
+        if let Some((id, _)) = crate::cmd::page::hf_part(self)
+            && let Some(sec) = self.layout().pages.get(page).map(|pg| pg.section)
         {
             let sections = self.doc.sections();
             let sec = sec.min(sections.len().saturating_sub(1));

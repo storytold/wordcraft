@@ -5242,7 +5242,7 @@ fn header_and_footer_commands_change_the_section_of_the_header_the_caret_is_in()
     assert_eq!(s.layout().pages[page2].header_story, Some(h1));
     let in_h1 = |s: &mut Session, page: usize| {
         s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Part(h1)));
-        s.page_hint = page;
+        s.set_page_hint(page);
     };
     in_h1(&mut s, page2);
     assert_eq!(run(&mut s, "insert.editFooter", json!({}))["story"], f2, "Edit Footer opens the footer section 2 shows");
