@@ -83,7 +83,8 @@ fn queued_size(p: &Pushed) -> usize {
 
 /// Everything pushed since the last call, oldest first.
 pub fn take() -> Vec<Pushed> {
-    let out = crate::lock(queue()).drain(..).collect();
+    let mut q = crate::lock(queue());
+    let out = q.drain(..).collect();
     QUEUED_BYTES.store(0, Ordering::Relaxed);
     out
 }

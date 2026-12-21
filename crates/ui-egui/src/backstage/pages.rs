@@ -185,7 +185,7 @@ fn statistics(ui: &mut Ui, info: &serde_json::Value) {
     let file = craft::i18n::path(path, direction);
     // An add-in's words for where the document came from (Nextcloud…), the file path on hover.
     let label = info.get("location").and_then(|v| v.as_str()).filter(|l| !l.is_empty());
-    let shown = label.map_or(file, str::to_string);
+    let shown = label.map_or_else(|| file.clone(), str::to_string);
     let response = Text::new(tl!("Location: {path}").replace("{path}", &shown)).show(ui);
     if label.is_some() {
         // The add-in's label replaces the path in the line; the path remains on hover.

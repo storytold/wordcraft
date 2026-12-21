@@ -566,7 +566,13 @@ async fn sync(ctx: Rc<RefCell<Ctx>>) -> Result<(), JsValue> {
     if actions.is_empty() {
         return Ok(());
     }
-    let answer = send(actions).await.map_err(|e| js_error(&e))?;
+    let answer = match send(actions).await {
+        Ok(answer) => answer,
+        Err(e) => {
+            ctx.borrow_mut().abandon(pending);
+            return Err(js_error(&e));
+        }
+    };
     ctx.borrow_mut().apply(pending, &answer).map(|_| ()).map_err(|e| js_error(&e))
 }
 

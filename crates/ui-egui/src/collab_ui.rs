@@ -73,8 +73,9 @@ pub struct CollabUi {
     pub recovery_at: f64,
     /// The document chat's panel and button.
     pub chat: crate::chat_ui::ChatUi,
-    /// A Join approved for discarding this document's changes, through an add-in dialog (#8297).
-    pub join_discard: Option<u64>,
+    /// A Join approved for discarding this document's changes, through an add-in dialog:
+    /// (document id, revision approved) (#8297).
+    pub join_discard: Option<(u64, u64)>,
 }
 
 /// The session's state in words.
@@ -431,7 +432,10 @@ pub fn show_dialog(app: &mut WordApp, ctx: &egui::Context) {
     }
     match action {
         Action::None => app.dialog = Some(crate::office_dialog::OfficeDialog::Share(d)),
-        Action::Close => app.canvas.focus_pending = true,
+        Action::Close => {
+            app.collab.join_discard = None;
+            app.canvas.focus_pending = true;
+        }
         Action::Go => {
             if let Err(e) = go(app, &d) {
                 d.error = e;
@@ -528,7 +532,7 @@ fn go(app: &mut WordApp, d: &ShareDialog) -> Result<(), String> {
         if d.discard {
             // The user chose to lose the unsaved changes: joining may replace the document. Keep
             // the consent for a dialog continuation, which runs collab.join later.
-            app.collab.join_discard = Some(d.document);
+            app.collab.join_discard = Some((d.document, app.session.rev()));
             app.session.dirty = false;
         }
         json!({"link": d.link.trim(), "name": d.name.trim(), "color": d.color})
@@ -536,6 +540,11 @@ fn go(app: &mut WordApp, d: &ShareDialog) -> Result<(), String> {
         json!({"name": d.name.trim(), "color": d.color, "encrypt": d.encrypt})
     };
     let started = app.run("plugins.run", json!({"plugin": plugin, "command": command, "params": params}));
+    // Consent belongs to this attempt only: a failure, or no continuation, drops it. While an
+    // add-in dialog is pending, the approved continuation may still use it.
+    if started.is_err() || (app.session.active_room().is_none() && app.dialog.is_none()) {
+        app.collab.join_discard = None;
+    }
     // Until a session replaces the document, its unsaved changes are still there to save: a
     // failed join, or one still waiting on the add-in's dialog, doesn't lose them.
     if app.session.active_room().is_none() {

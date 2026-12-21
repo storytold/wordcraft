@@ -79,6 +79,9 @@ mod web {
         pub fn start(_m: &Manifest, _dir: &Path) -> Result<Connection, String> {
             Err("plugins need the desktop app or the CLI".into())
         }
+        pub fn generation(&self) -> u64 {
+            0
+        }
         pub fn request(&mut self, _method: &str, _params: Json, _timeout: Duration) -> Result<Json, RequestError> {
             Err(RequestError::fatal("plugins need the desktop app or the CLI"))
         }
@@ -321,6 +324,10 @@ mod native {
             Some(Notifier(self.to_plugin.clone()))
         }
 
+        pub fn generation(&self) -> u64 {
+            self.generation
+        }
+
         fn request_inner(
             &mut self,
             method: &str,
@@ -334,7 +341,12 @@ mod native {
             let mut bytes = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
                 .map_err(|e| RequestError::fatal(format!("encoding the request: {e}")))?;
             bytes.push(b'\n');
-            self.to_plugin.send(bytes).map_err(|_| RequestError::fatal("the plugin stopped reading"))?;
+            self.to_plugin.try_send(bytes).map_err(|e| {
+                RequestError::fatal(match e {
+                    std::sync::mpsc::TrySendError::Full(_) => "the plugin stopped reading (outbound queue full)",
+                    std::sync::mpsc::TrySendError::Disconnected(_) => "the plugin stopped reading",
+                })
+            })?;
             let mut deadline = Instant::now() + timeout;
             loop {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -361,7 +373,12 @@ mod native {
                         };
                         let mut bytes = serde_json::to_vec(&reply).map_err(|e| RequestError::fatal(format!("encoding an answer: {e}")))?;
                         bytes.push(b'\n');
-                        self.to_plugin.send(bytes).map_err(|_| RequestError::fatal("the plugin stopped reading"))?;
+                        self.to_plugin.try_send(bytes).map_err(|e| {
+                            RequestError::fatal(match e {
+                                std::sync::mpsc::TrySendError::Full(_) => "the plugin stopped reading (outbound queue full)",
+                                std::sync::mpsc::TrySendError::Disconnected(_) => "the plugin stopped reading",
+                            })
+                        })?;
                     }
                     if !hard {
                         deadline = Instant::now() + timeout;
@@ -393,7 +410,7 @@ mod native {
 
         /// Asks the plugin to exit, then makes sure it has.
         pub fn shutdown(mut self) {
-            let _ = self.to_plugin.send(b"{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}\n".to_vec());
+            let _ = self.to_plugin.try_send(b"{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}\n".to_vec());
             let deadline = Instant::now() + Duration::from_millis(500);
             while Instant::now() < deadline {
                 if matches!(self.child.try_wait(), Ok(Some(_))) {

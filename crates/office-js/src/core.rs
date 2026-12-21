@@ -360,6 +360,15 @@ impl Ctx {
         (ready, pending)
     }
 
+    /// A sync that never reached the host: release its in-flight pins so a retry can queue them.
+    pub fn abandon(&mut self, pending: Pending) {
+        for (r, _) in pending.refs {
+            if let Some(x) = self.refs.get_mut(r) {
+                x.inflight = false;
+            }
+        }
+    }
+
     fn keep_items(&mut self, path: &[Json], props: &Map<String, Json>, named: Option<Named>, stamp: u64) {
         // A property set after this load was queued wins over its answer; the check is against
         // the generation the load was queued at, so a later load cannot make an earlier reply

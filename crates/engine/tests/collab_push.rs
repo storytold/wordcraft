@@ -24,11 +24,11 @@ use wordcraft_plugin::push::{self, Incoming};
 const PLUGIN: &str = "org.wordcraft.test-relay";
 
 fn main() {
-    if !selected("two_sessions_edit_through_the_transport") {
-        return;
-    }
     if std::env::args().any(|a| a == "--serve-transport") {
         serve();
+        return;
+    }
+    if !selected("two_sessions_edit_through_the_transport") {
         return;
     }
     let dir = std::env::temp_dir().join(format!("wordcraft-engine-relay-{}", std::process::id()));
@@ -57,21 +57,28 @@ fn selected(test: &str) -> bool {
         return false;
     }
     let mut skip = false;
+    let mut operand = false;
+    let mut exact = false;
     let mut want: Option<&str> = None;
-    let mut iter = args.iter();
-    while let Some(a) = iter.next() {
+    for a in &args {
         if skip {
             if a == test {
                 return false;
             }
             skip = false;
+        } else if operand {
+            operand = false;
         } else if a == "--skip" {
             skip = true;
+        } else if a == "--exact" {
+            exact = true;
+        } else if matches!(a.as_str(), "--test-threads" | "--format" | "--color" | "--logfile") {
+            operand = true;
         } else if !a.starts_with('-') {
             want = Some(a);
         }
     }
-    want.is_none_or(|w| w == test)
+    want.is_none_or(|w| if exact { w == test } else { test.contains(w) })
 }
 
 // ---------------------------------------------------------------- the transport

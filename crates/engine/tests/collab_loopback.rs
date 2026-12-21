@@ -15,9 +15,6 @@ const PLUGIN: &str = "org.craft.collab.loopback";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if !selected("loopback_end_to_end") {
-        return;
-    }
     if let Some(i) = args.iter().position(|a| a == "--peer") {
         let role = args.get(i + 1).cloned().unwrap_or_default();
         let dir = args.get(i + 2).cloned().unwrap_or_default();
@@ -28,6 +25,9 @@ fn main() {
                 1
             }
         });
+    }
+    if !selected("loopback_end_to_end") {
+        return;
     }
     let Some(exe) = std::env::var_os("CRAFT_COLLAB_LOOPBACK") else {
         println!("test loopback_end_to_end ... skipped (set CRAFT_COLLAB_LOOPBACK)");
@@ -72,21 +72,28 @@ fn selected(test: &str) -> bool {
         return false;
     }
     let mut skip = false;
+    let mut operand = false;
+    let mut exact = false;
     let mut want: Option<&str> = None;
-    let mut iter = args.iter();
-    while let Some(a) = iter.next() {
+    for a in &args {
         if skip {
             if a == test {
                 return false;
             }
             skip = false;
+        } else if operand {
+            operand = false;
         } else if a == "--skip" {
             skip = true;
+        } else if a == "--exact" {
+            exact = true;
+        } else if matches!(a.as_str(), "--test-threads" | "--format" | "--color" | "--logfile") {
+            operand = true;
         } else if !a.starts_with('-') {
             want = Some(a);
         }
     }
-    want.is_none_or(|w| w == test)
+    want.is_none_or(|w| if exact { w == test } else { test.contains(w) })
 }
 
 fn text(s: &Session) -> String {

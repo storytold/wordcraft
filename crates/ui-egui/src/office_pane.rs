@@ -172,8 +172,8 @@ fn key(plugin: &str, pane: Option<&str>, url: &str) -> String {
 
 /// A hidden function page's key: a kind no `TaskpaneId` can produce (NUL is not valid in an XML
 /// attribute), so it cannot collide with a task pane named `functions`.
-fn function_key(plugin: &str, url: &str) -> String {
-    format!("{plugin}#\u{0}function:{url}")
+fn function_key(plugin: &str, url: &str, document: u64) -> String {
+    format!("{plugin}#\u{0}function:{document}:{url}")
 }
 
 /// Opens (or brings forward) an add-in's task pane.
@@ -209,7 +209,7 @@ pub fn open(app: &mut WordApp, plugin: &str, title: &str, url: &str, pane: Optio
 pub fn run_function(app: &mut WordApp, plugin: &str, url: &str, function: &str, control: &str) {
     // A function page is not a task pane: a manifest may name a pane "functions", so the key
     // uses a NUL-prefixed kind no pane id can produce (XML attribute values cannot hold NUL).
-    let k = function_key(plugin, url);
+    let k = function_key(plugin, url, app.session.document_id());
     let Some(host) = app.services.office.as_mut() else {
         app.status(crate::tl!("Office add-ins need the WordCraft desktop app on macOS or Windows."));
         return;
@@ -485,7 +485,7 @@ mod tests {
     #[test]
     fn function_pages_cannot_collide_with_a_task_pane() {
         assert_ne!(
-            function_key("acme", "https://acme.example/functions.html"),
+            function_key("acme", "https://acme.example/functions.html", 1),
             key("acme", Some("functions"), "https://acme.example/functions.html")
         );
     }

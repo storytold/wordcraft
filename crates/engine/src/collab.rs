@@ -1090,6 +1090,7 @@ mod room_file {
         None
     }
     pub fn remove(_: &Path, _: &str) {}
+    pub fn remove_if(_: &Path, _: &str, _: impl FnOnce(&str) -> bool) {}
 }
 
 /// A file name for a room's recovery state (two FNV-1a hashes of the room id).

@@ -702,7 +702,8 @@ impl WordApp {
         let host = self.services.host.as_ref()?;
         // The page owns the document it opened; after File › New or an opened/dropped document,
         // Save and Close use the normal document path instead of a closed room (#8297).
-        if self.services.host_document.is_some_and(|d| d != self.session.document_id()) {
+        let live = self.session.active_room().map(|r| r.document);
+        if self.services.host_document.is_some_and(|d| d != self.session.document_id() && live != Some(self.session.document_id())) {
             return None;
         }
         host(request);

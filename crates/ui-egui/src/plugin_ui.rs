@@ -448,7 +448,7 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
         params["plugin"] = json!(plugin);
         // The Share dialog's consent may be waiting on this add-in dialog: apply it only to the
         // document it was given for, and only for this join (#8297).
-        let consent = app.collab.join_discard.take().filter(|d| *d == app.session.document_id());
+        let consent = app.collab.join_discard.take().filter(|(d, rev)| *d == app.session.document_id() && *rev == app.session.rev());
         let was_dirty = app.session.dirty;
         if consent.is_some() {
             app.session.dirty = false;

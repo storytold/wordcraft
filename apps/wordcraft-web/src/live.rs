@@ -618,8 +618,9 @@ impl Live {
     /// Every frame: reconnects when it's time, and sends what the engine produced.
     pub fn tick(&mut self, s: &mut Session, now: u64) {
         self.now = now;
-        // Everything went out: a later Close with new unsent edits warns again.
-        if !self.has_unsent() {
+        // Everything went out: a later Close with new unsent edits warns again. A dirty refused
+        // room still holds local-only work, so the warning stays until a second Close confirms it.
+        if !self.has_unsent() && !(s.dirty && s.active_room().is_some_and(|r| r.refused.is_some())) {
             self.close_warned = false;
         }
         if self.socket == Socket::Down

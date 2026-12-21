@@ -462,7 +462,7 @@ what's covered and what isn't: [officejs.md](officejs.md).
 
 | Object | Properties | Methods |
 |---|---|---|
-| `document` | | `body`, `properties`, `getSelection()`, `save()` |
+| `document` | `body`, `properties` | `getSelection()`, `save()` |
 | `DocumentProperties` | `title`, `subject`, `author`, `keywords`, `comments` | |
 | `Body` | `text` (r), `style` | `paragraphs`, `font`, `getRange(Whole/Start/End)`, `insertText(text, Start/End/Replace)`, `insertParagraph(text, Start/End)`, `insertBreak(type, Start/End)`, `clear()`, `search(text, {matchCase, matchWholeWord})` |
 | `ParagraphCollection` | `items` | `getFirst()`, `getLast()` |

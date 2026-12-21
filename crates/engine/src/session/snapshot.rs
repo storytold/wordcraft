@@ -134,6 +134,8 @@ impl Session {
             picture_looks: _,
             last_command: _,
             recording: _,
+            defer_saves: _,
+            deferred_save: _,
             macros: _,
             versions: _,
             building_blocks: _,

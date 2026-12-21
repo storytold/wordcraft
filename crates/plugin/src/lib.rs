@@ -393,7 +393,7 @@ enum State {
 impl State {
     fn generation(&self) -> Option<u64> {
         match self {
-            State::Running(conn) => Some(conn.generation),
+            State::Running(conn) => Some(conn.generation()),
             _ => None,
         }
     }
@@ -715,7 +715,7 @@ impl Plugin {
     /// connection does not stop the replacement (#8297).
     pub fn exited(&self, generation: u64) {
         let mut guard = lock(&self.state);
-        if matches!(&guard.0, State::Running(conn) if conn.generation == generation) {
+        if matches!(&guard.0, State::Running(conn) if conn.generation() == generation) {
             guard.0 = State::Idle;
             *lock(&self.notifier) = None;
         }

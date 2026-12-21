@@ -450,7 +450,7 @@ fn error(ui: &mut Ui, e: &Option<String>) {
 }
 
 /// The Macros dialog: (close, the module to open in the editor, the macro to put on the ribbon).
-fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<(String, Option<String>)>, Option<String>) {
+fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<(String, Option<String>)>, Option<(String, Option<String>)>) {
     // The list is one document's: another one now gets its own, so Run never sends a name from a
     // document that is no longer open to whichever is (#8297).
     if f.document.is_some_and(|d| d != app.session.document_id()) {
