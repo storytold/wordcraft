@@ -330,6 +330,13 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
         ('ownership.rs', 'parts', 'owners'),
         # Traversal state of the TIFF directory graph, not an observed definition set.
         ('tiff_admission.rs', 'chain_path', 'self.followed'),
+        # Active MCE scope rules (paired with unresolved_*_depth guards), not observed definition sets.
+        ('mce.rs', 'ignorable_scope_status', 'self.ignorable_strip_set'),
+        ('mce.rs', 'classify_regular_element_id', 'self.ignorable_strip_set'),
+        ('mce.rs', 'classify_regular_element_id', 'self.process_content_wildcards'),
+        ('mce.rs', 'classify_regular_element_id', 'locals'),
+        ('mce.rs', 'push_ignorable_attr', 'self.ignorable_strip_set'),
+        ('mce.rs', 'push_process_content_attr', 'locals'),
     }
     for access in re.finditer(MEMBERSHIP, code):
         receiver=re.sub(r'\s+', '', access.group(1))
