@@ -310,6 +310,19 @@ pub fn pump(app: &mut WordApp, now: f64) {
         app.office.calls.retain(|c| c.key != k);
         app.office.ready.remove(&k);
     }
+    // A visible task pane whose document is gone cannot answer: close it too.
+    let stale_panes: Vec<usize> = app.office.open.iter().enumerate().filter(|(_, p)| !open.contains(&p.document)).map(|(i, _)| i).collect();
+    for i in stale_panes.into_iter().rev() {
+        let p = app.office.open.remove(i);
+        if let Some(host) = app.services.office.as_mut() {
+            host.close(&p.key);
+        }
+        if app.office.current > i {
+            app.office.current -= 1;
+        } else if app.office.current == i {
+            app.office.current = 0;
+        }
+    }
 }
 
 /// An event from a page's library (not a `context.sync()`): true if `msg` was one.

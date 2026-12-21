@@ -58,8 +58,11 @@ impl WordApp {
         // part of it: saving and exporting go on without it (the refusal stays on the status
         // line), and replacing the document asks Save / Don't Save / Cancel about it.
         let refused = if flushes_comment_drafts(id, &params) { panes::flush_comment_drafts(self).err() } else { None };
-        // The host saves or closes the document as it stands, so after the draft is in it.
-        if let Some(r) = self.host_command(id, &params) {
+        // The host saves or closes the document as it stands, so after the draft is in it. A
+        // draft the document refused is not in it: fall through to the unsaved-work guard.
+        if refused.is_none()
+            && let Some(r) = self.host_command(id, &params)
+        {
             return r;
         }
         // An add-in command run from the interface: its dialog or file comes after it (below).
