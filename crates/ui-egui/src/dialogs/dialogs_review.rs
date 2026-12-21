@@ -301,7 +301,11 @@ impl WordForm for CompareForm {
 
 fn compare_status_message(v: &Value) -> String {
     let n = v.get("changes").and_then(Value::as_u64).unwrap_or(0).to_string();
-    let base = crate::i18n::fmt(tl!("Compared: {changes} changes"), &[("changes", &n)]);
+    let mut base = crate::i18n::fmt(tl!("Compared: {changes} changes"), &[("changes", &n)]);
+    if v.get("comparisonBudgetFallback").and_then(Value::as_u64).is_some_and(|count| count > 0) {
+        // Put the warning first so it survives a narrow status bar.
+        base = crate::i18n::fmt(tl!("Reduced precision (comparison limit reached). {status}"), &[("status", &base)]);
+    }
     let unsupported: Vec<&str> = v
         .get("notHonoured")
         .and_then(Value::as_array)
@@ -838,5 +842,12 @@ mod tests {
             compare_status_message(&json!({"changes": 2, "notHonoured": ["tables", "level"]})),
             "Compared: 2 changes (not compared: Tables, Character level)"
         );
+        let mut result = json!({"changes": 2, "notHonoured": ["level"], "comparisonBudgetFallback": 0});
+        let ordinary = compare_status_message(&result);
+        assert!(!ordinary.contains("Reduced precision"));
+        result["comparisonBudgetFallback"] = json!(1);
+        let warning = compare_status_message(&result);
+        assert!(warning.starts_with("Reduced precision"));
+        assert!(warning.ends_with(&ordinary));
     }
 }

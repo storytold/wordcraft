@@ -200,6 +200,29 @@ language… or Refresh buttons. An install or a refresh runs in the background
 (`"started": true`); `proof.packs` reports its progress, then the result.
 `ui.dialog {"name": "languageData"}` opens About › Language data.
 
+### Comparison precision
+
+`engine.execute` for `review.compare` and `review.combine` returns two independent
+counts alongside `changes` and `notHonoured`.
+
+- `comparisonBudgetFallback` counts alignments that used bounded greedy matching
+  because the next comparison table would exceed the remaining cell budget.
+  A positive count means unchanged text may appear in a replacement or notes
+  may pair differently. Both dialogs show a reduced precision warning in the
+  status bar. Check for a positive count even if `notHonoured` is empty.
+- `characterFallback` counts paragraph pairs switched from requested character
+  level to word level because a paragraph exceeded 2,000 characters. This adds
+  `level` to `notHonoured`. Budget fallback keeps the chosen granularity.
+
+Block and paragraph alignments share one budget, including those inside tables
+and notes. Matching footnotes and endnotes uses a separate budget. Both note
+sequence alignment and individual note similarity scores count when they use
+the fallback, since either can change which references match. References still
+need matching when `footnotes` is false. One alignment counts once even if it
+has multiple windows. Spending the last cell exactly, normal windowing and
+the separate note run size limit do not count. Zero means no budget fallback,
+with no guarantee of a globally shortest edit script.
+
 ### Open documents
 
 Several documents can be open at once. Each has an id, a whole number that stays the same while
