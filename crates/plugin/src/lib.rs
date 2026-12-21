@@ -641,6 +641,8 @@ impl Plugin {
         self.start_requirements()?;
         let was_failed = self.failed();
         let r = self.ensure_running_inner();
+        // A blocker recorded while startup held the state lock could not stop the new process.
+        self.stop_if_blocked();
         if self.failed() != was_failed {
             refresh();
         }
@@ -1127,6 +1129,9 @@ fn remove(id: &str) -> bool {
         let Some(i) = all.iter().position(|p| p.manifest.id == id) else { return false };
         all.remove(i)
     };
+    // A queued event worker may still hold this instance: make sure it cannot start the
+    // removed plugin's process again after unload returns.
+    plugin.enabled.store(false, std::sync::atomic::Ordering::Relaxed);
     plugin.stop();
     true
 }
