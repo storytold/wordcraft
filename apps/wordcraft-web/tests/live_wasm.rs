@@ -54,5 +54,9 @@ fn a_session_seeds_from_the_file() {
     // The server's sync step 1 is answered with the whole document.
     let sent: Vec<Frame> = live.take_actions().into_iter().filter_map(|a| if let Action::Send(b) = a { Frame::decode(&b) } else { None }).collect();
     assert!(sent.iter().any(|f| matches!(f, Frame::Sync2(u) if u.len() > 100)), "{sent:?}");
+    // The server's seed acknowledgement is what returns the document to editable; wait for it
+    // before treating chat writes as successful.
+    live.handle(&mut s, Event::Frame(Frame::Control(json!({"type": "seeded", "modified": false})).encode()));
+    assert!(s.active_room().is_some_and(|r| !r.view_only), "the seed acknowledgement must unlock the document");
     assert!(s.run("chat.send", &json!({"text": "hi"})).is_ok(), "chat ids need random numbers in wasm too");
 }
