@@ -37,7 +37,12 @@ fn section_metadata_survives_native_json_and_two_docx_save_reopen_cycles() {
         assert!(xml.contains(r#"<w15:footnoteColumns w:val="3"/>"#), "cycle {cycle}: {xml}");
         assert!(xml.contains(r#"w:chapStyle="1" w:chapSep="hyphen""#), "cycle {cycle}: {xml}");
         assert!(xml.contains(r#"w:chapStyle="10" w:chapSep="colon""#), "cycle {cycle}: {xml}");
-        assert!(xml.contains("xmlns:w15=") && xml.contains("mc:Ignorable=\"w14 w15 wp14 w16du\""), "cycle {cycle}: {xml}");
+        let root = craft_xml::parse(xml.as_bytes()).unwrap();
+        assert_eq!(root.attr("xmlns:w15"), Some("http://schemas.microsoft.com/office/word/2012/wordml"));
+        let ignorable = root.attr("mc:Ignorable").unwrap();
+        for prefix in ["w14", "w15", "wp14", "w16du"] {
+            assert!(ignorable.split_ascii_whitespace().any(|item| item == prefix), "cycle {cycle}: {xml}");
+        }
         document = wordcraft_docx::read(&bytes).unwrap();
         let json = serde_json::to_vec(&document).unwrap();
         document = serde_json::from_slice(&json).unwrap();
