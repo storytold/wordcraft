@@ -1464,11 +1464,12 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             let b = c.borders;
             let (x0, x1, y0, y1) = (c.x, c.x + c.w, 0.0, rh);
             // Horizontal edges run on over half of each visible vertical edge, so the corners
-            // close the way Word draws them instead of leaving a notch at thick borders.
+            // close the way Word draws them instead of leaving a notch at thick borders. A width-0
+            // edge is drawn too (a hairline) but takes no room.
             let half = |o: Option<Border>| o.filter(Border::is_visible).map_or(0.0, |e| crate::display::rule_width(&e) / 2.0);
             let (hx0, hx1) = (x0 - half(b.left), x1 + half(b.right));
-            let top = b.top.filter(Border::is_visible);
-            let bottom = b.bottom.filter(Border::is_visible);
+            let top = b.top.filter(Border::is_drawn);
+            let bottom = b.bottom.filter(Border::is_drawn);
             // Each visible horizontal edge uses these endpoints, including merge continuations.
             let cap = top.iter().chain(bottom.iter()).map(border_cap_radius).fold(0.0, f32::max);
             border_bounds.0 = border_bounds.0.min(x0 - border_outset(b.left)).min(hx0 - cap);
@@ -1512,10 +1513,10 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     merge.top.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
                 }
             }
-            if let Some(e) = b.left.filter(Border::is_visible) {
+            if let Some(e) = b.left.filter(Border::is_drawn) {
                 items.push(Placed::Rule { x0, y0, x1: x0, y1, border: e });
             }
-            if let Some(e) = b.right.filter(Border::is_visible) {
+            if let Some(e) = b.right.filter(Border::is_drawn) {
                 items.push(Placed::Rule { x0: x1, y0, x1, y1, border: e });
             }
             items.push(Placed::Cell {
