@@ -177,6 +177,7 @@ fn call(s: &mut Session, label: &str, plugin: &str, method: &str, params: Value)
             // The macro succeeded: the host-requested save runs now, outside the rolled-back step.
             if let Err(e) = s.run("file.save", &json!({})) {
                 s.status = format!("the macro ran, but its save failed: {e}");
+                return Err(CmdError::Failed(format!("the macro ran, but its save failed: {e}")));
             }
         }
     }
@@ -371,7 +372,11 @@ fn edit_ribbon_button(s: &mut Session, v: &Value) -> CmdResult {
     let r = ribbon_mut(s)?;
     let b = r.button_mut(&id).ok_or_else(|| CmdError::Params(format!("no ribbon button `{id}`")))?;
     if let Some(m) = on_action {
-        b.on_action = m;
+        // Keep the explicit `craft:provider!` binding when only the macro name is edited.
+        b.on_action = match b.on_action.split_once('!') {
+            Some((provider, _)) if !m.contains('!') => format!("{provider}!{m}"),
+            _ => m,
+        };
     }
     if let Some(l) = text(v, "label").filter(|l| !l.is_empty()) {
         b.label = l;

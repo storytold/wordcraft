@@ -233,6 +233,8 @@ fn restore_settings(key: &(u64, String), had: bool, before: Option<Value>) {
 }
 
 fn sync(s: &mut Session, v: &Value) -> CmdResult {
+    static SYNC_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let generation = SYNC_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let addin = p::req_str(v, "addin")?.to_string();
     let plugin = wordcraft_plugin::get(&addin).ok_or_else(|| CmdError::Params(format!("no add-in `{addin}` is loaded")))?;
     let office = plugin.manifest.office.clone().ok_or_else(|| CmdError::Params(format!("{addin} isn't an Office add-in")))?;
@@ -339,7 +341,7 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
         if is_settings_load(&actions[i]) {
             continue;
         }
-        reconcile_ids(v, i, &i.to_string());
+        reconcile_ids(v, i, &format!("{generation}.{i}"));
     }
     Ok(results)
 }
@@ -358,7 +360,7 @@ fn with_results(a: &Action, results: &[Value]) -> Action {
                                 .get(i as usize)
                                 .and_then(|r| r.get("id"))
                                 .and_then(Value::as_str)
-                                .map(|id| json!(current_id(id, i as usize).unwrap_or_else(|| deleted_id(id, &format!("result-{i}")))))
+                                .map(|id| json!(current_id(id, i as usize).unwrap_or_else(|| deleted_id(id, &format!("{generation}.result-{i}")))))
                                 .unwrap_or(json!("")),
                             None => v.clone(),
                         })
