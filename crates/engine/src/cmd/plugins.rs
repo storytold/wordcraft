@@ -151,7 +151,7 @@ pub fn install_fetched(
     let plugin = fetched.manifest.id.clone();
     info["release"] = json!(fetched.release);
     if with_requirements {
-        let (installed, failed) = install_requirements(s, &plugin, root, false, fetch);
+        let (installed, failed) = install_requirements(s, &plugin, root, force, fetch);
         info["installed"] = Value::Array(installed);
         info["failed"] = Value::Array(failed);
         // Its own state may have changed since `load_from`.
