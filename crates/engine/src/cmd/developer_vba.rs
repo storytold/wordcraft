@@ -97,7 +97,6 @@ pub fn host_call(s: &mut Session, plugin: &str, method: &str, params: &Value) ->
                 Ok(results) => Ok(json!({"results": results})),
                 Err(error) => {
                     (s.doc, s.sel) = before;
-                    s.touch();
                     let message = error.get("message").and_then(Value::as_str).unwrap_or("failed").to_string();
                     Err(HostError { code: -32000, message, data: error })
                 }
@@ -487,13 +486,18 @@ fn record_macro(s: &mut Session, v: &Value) -> CmdResult {
     }
     let module = p::str(v, "module").unwrap_or("Module1").to_string();
     let existing = call(s, "Record Macro", &plugin, "macros/modules", json!({}))?;
-    let before = existing
+    let known = existing
         .get("modules")
         .and_then(Value::as_array)
-        .and_then(|m| m.iter().find(|x| x.get("name").and_then(Value::as_str) == Some(module.as_str())))
-        .and_then(|m| m.get("source").and_then(Value::as_str))
-        .map(|t| format!("{}\r\n\r\n", t.trim_end()))
-        .unwrap_or_default();
+        .and_then(|m| m.iter().find(|x| x.get("name").and_then(Value::as_str) == Some(module.as_str())));
+    let before = match known {
+        Some(m) => m
+            .get("source")
+            .and_then(Value::as_str)
+            .map(|t| format!("{}\r\n\r\n", t.trim_end()))
+            .ok_or_else(|| CmdError::Failed(format!("the add-in didn't return source for module `{module}`")))?,
+        None => String::new(),
+    };
     call(s, "Record Macro", &plugin, "macros/saveModule", json!({"name": module, "source": format!("{before}{source}")}))?;
     // The steps stay recorded until the add-in has accepted the whole macro; a failure above
     // leaves them for a retry (#8297).
