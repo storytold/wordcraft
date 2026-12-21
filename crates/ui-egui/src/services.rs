@@ -46,4 +46,8 @@ pub struct Services {
     pub intake: Option<craft::platform::open::FileIntake>,
     /// Desktop (Linux/BSD): publish `text` to the X11/Wayland primary selection (#6473).
     pub set_primary_text: Option<Box<dyn Fn(&str) -> bool>>,
+    /// Desktop: show the system's font panel (macOS) on the selection's font, given its family,
+    /// size in points, bold and italic (Mod+D, `ui.showFonts`). The host formats the selection
+    /// with what the user picks there.
+    pub show_fonts: Option<Box<dyn Fn(&str, f64, bool, bool)>>,
 }
