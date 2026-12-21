@@ -140,6 +140,10 @@ pub fn contextual_tabs(s: &wordcraft_engine::Session) -> Vec<&'static str> {
     if has_chart_selected(s) {
         tabs.push("Chart Design");
     }
+    // Editing a header or footer (or a text box anchored in one).
+    if in_header_footer(s) {
+        tabs.push("Header & Footer");
+    }
     // Editing an equation.
     if s.math.is_some() {
         tabs.push("Equation");
@@ -159,6 +163,17 @@ pub fn resolve_tab<'a>(current: &'a str, available: &[&str]) -> &'a str {
 /// Whether the caret is inside a table (so the contextual tabs and their badges are shown).
 pub fn in_table_public(app: &WordApp) -> bool {
     app.session.sel.focus.path.cell().is_some()
+}
+
+/// Whether the caret is in a header or footer, or a text box anchored in one (so the Header &
+/// Footer tab and its badge are shown; pure, tested).
+pub fn in_header_footer(s: &wordcraft_engine::Session) -> bool {
+    wordcraft_engine::cmd::page::hf_part(s).is_some()
+}
+
+/// [`in_header_footer`] for the app (keytips).
+pub fn in_header_footer_public(app: &WordApp) -> bool {
+    in_header_footer(&app.session)
 }
 
 #[cfg(test)]

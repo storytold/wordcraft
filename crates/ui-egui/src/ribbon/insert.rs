@@ -167,58 +167,7 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             .show(ui);
     });
     row.group(RibbonGroup::new("Header & Footer", crate::tl!("Header & Footer"), IconId::new("header").into()), |ui| {
-        menu_button(
-            ui,
-            Button::new(crate::tl!("Header")).icon(IconId::new("header")).tooltip(crate::tl!("Header")).arrangement(Arrangement::Stacked),
-            crate::tl!("Header"),
-            Some("insert.header"),
-            |ui, _| {
-                for (label, preset) in [("Blank", "blank"), ("Blank (Three Columns)", "blankThree"), ("Document Title", "title")] {
-                    MenuItem::command(CommandRef::with_params("insert.header", json!({"preset": preset}))).label(crate::tl!(label)).show(ui);
-                }
-                Divider::horizontal().show(ui);
-                for (label, id) in [("Edit Header", "insert.editHeader"), ("Remove Header", "insert.removeHeader")] {
-                    MenuItem::command(CommandRef::with_params(id, json!({}))).label(crate::tl!(label)).show(ui);
-                }
-            },
-        );
-        menu_button(
-            ui,
-            Button::new(crate::tl!("Footer")).icon(IconId::new("footer")).tooltip(crate::tl!("Footer")).arrangement(Arrangement::Stacked),
-            crate::tl!("Footer"),
-            Some("insert.footer"),
-            |ui, _| {
-                for (label, preset) in [("Blank", "blank"), ("Blank (Three Columns)", "blankThree"), ("Page Number", "pageNumber")] {
-                    MenuItem::command(CommandRef::with_params("insert.footer", json!({"preset": preset}))).label(crate::tl!(label)).show(ui);
-                }
-                Divider::horizontal().show(ui);
-                for (label, id) in [("Edit Footer", "insert.editFooter"), ("Remove Footer", "insert.removeFooter")] {
-                    MenuItem::command(CommandRef::with_params(id, json!({}))).label(crate::tl!(label)).show(ui);
-                }
-            },
-        );
-        menu_button(
-            ui,
-            Button::new(crate::tl!("Page\nNumber"))
-                .icon(crate::icons::spec("pageNumber"))
-                .tooltip(crate::tl!("Page Number"))
-                .arrangement(Arrangement::Stacked),
-            crate::tl!("Page Number"),
-            Some("insert.pageNumber"),
-            |ui, _| {
-                for (label, params) in [
-                    ("Top of Page", json!({"position": "top", "align": "right"})),
-                    ("Bottom of Page", json!({"position": "bottom", "align": "center"})),
-                    ("Page X of Y", json!({"position": "bottom", "format": "x of y"})),
-                    ("Current Position", json!({"position": "current"})),
-                ] {
-                    MenuItem::command(CommandRef::with_params("insert.pageNumber", params)).label(crate::tl!(label)).show(ui);
-                }
-                MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "pageNumbers"})))
-                    .label(crate::tl!("Format Page Numbers…"))
-                    .show(ui);
-            },
-        );
+        header_footer_menus(ui, app);
     });
     row.group(RibbonGroup::new("Text", crate::tl!("Text"), crate::icons::spec("textBox")), |ui| {
         Button::command(CommandRef::with_params("insert.textBox", json!({})))
@@ -232,17 +181,7 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 Button::new(crate::tl!("Quick Parts")).icon(IconId::new("quickParts")).tooltip(crate::tl!("Quick Parts")),
                 crate::tl!("Quick Parts"),
                 Some("insert.quickParts"),
-                |ui, _| {
-                    // This session's building blocks, then the document's own Quick Parts.
-                    let mut parts: Vec<String> = app.session.building_blocks.keys().cloned().collect();
-                    let mut seen: std::collections::HashSet<String> = parts.iter().cloned().collect();
-                    let glossary = app.session.doc.glossary.iter().filter(|e| e.gallery == wordcraft_doc::QUICK_PARTS_GALLERY);
-                    parts.extend(glossary.filter(|e| seen.insert(e.name.clone())).map(|e| e.name.clone()));
-                    for name in parts {
-                        MenuItem::command(CommandRef::with_params("insert.quickParts", json!({"insert": name}))).label(name).show(ui);
-                    }
-                    MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "field"}))).label(crate::tl!("Field…")).show(ui);
-                },
+                |ui, _| quick_parts_items(ui, app),
             );
             menu_button(
                 ui,
@@ -288,6 +227,75 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             },
         );
     });
+}
+
+/// The Header, Footer and Page Number menus (shared between Insert › Header & Footer and the
+/// Header & Footer contextual tab).
+pub(super) fn header_footer_menus(ui: &mut Ui, _app: &WordApp) {
+    menu_button(
+        ui,
+        Button::new(crate::tl!("Header")).icon(IconId::new("header")).tooltip(crate::tl!("Header")).arrangement(Arrangement::Stacked),
+        crate::tl!("Header"),
+        Some("insert.header"),
+        |ui, _| {
+            for (label, preset) in [("Blank", "blank"), ("Blank (Three Columns)", "blankThree"), ("Document Title", "title")] {
+                MenuItem::command(CommandRef::with_params("insert.header", json!({"preset": preset}))).label(crate::tl!(label)).show(ui);
+            }
+            Divider::horizontal().show(ui);
+            for (label, id) in [("Edit Header", "insert.editHeader"), ("Remove Header", "insert.removeHeader")] {
+                MenuItem::command(CommandRef::with_params(id, json!({}))).label(crate::tl!(label)).show(ui);
+            }
+        },
+    );
+    menu_button(
+        ui,
+        Button::new(crate::tl!("Footer")).icon(IconId::new("footer")).tooltip(crate::tl!("Footer")).arrangement(Arrangement::Stacked),
+        crate::tl!("Footer"),
+        Some("insert.footer"),
+        |ui, _| {
+            for (label, preset) in [("Blank", "blank"), ("Blank (Three Columns)", "blankThree"), ("Page Number", "pageNumber")] {
+                MenuItem::command(CommandRef::with_params("insert.footer", json!({"preset": preset}))).label(crate::tl!(label)).show(ui);
+            }
+            Divider::horizontal().show(ui);
+            for (label, id) in [("Edit Footer", "insert.editFooter"), ("Remove Footer", "insert.removeFooter")] {
+                MenuItem::command(CommandRef::with_params(id, json!({}))).label(crate::tl!(label)).show(ui);
+            }
+        },
+    );
+    menu_button(
+        ui,
+        Button::new(crate::tl!("Page\nNumber"))
+            .icon(crate::icons::spec("pageNumber"))
+            .tooltip(crate::tl!("Page Number"))
+            .arrangement(Arrangement::Stacked),
+        crate::tl!("Page Number"),
+        Some("insert.pageNumber"),
+        |ui, _| {
+            for (label, params) in [
+                ("Top of Page", json!({"position": "top", "align": "right"})),
+                ("Bottom of Page", json!({"position": "bottom", "align": "center"})),
+                ("Page X of Y", json!({"position": "bottom", "format": "x of y"})),
+                ("Current Position", json!({"position": "current"})),
+            ] {
+                MenuItem::command(CommandRef::with_params("insert.pageNumber", params)).label(crate::tl!(label)).show(ui);
+            }
+            MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "pageNumbers"})))
+                .label(crate::tl!("Format Page Numbers…"))
+                .show(ui);
+        },
+    );
+}
+
+/// The Quick Parts menu items: this session's building blocks, the document's Quick Parts, and Field….
+pub(super) fn quick_parts_items(ui: &mut Ui, app: &WordApp) {
+    let mut parts: Vec<String> = app.session.building_blocks.keys().cloned().collect();
+    let mut seen: std::collections::HashSet<String> = parts.iter().cloned().collect();
+    let glossary = app.session.doc.glossary.iter().filter(|e| e.gallery == wordcraft_doc::QUICK_PARTS_GALLERY);
+    parts.extend(glossary.filter(|e| seen.insert(e.name.clone())).map(|e| e.name.clone()));
+    for name in parts {
+        MenuItem::command(CommandRef::with_params("insert.quickParts", json!({"insert": name}))).label(name).show(ui);
+    }
+    MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "field"}))).label(crate::tl!("Field…")).show(ui);
 }
 
 /// The characters the grid offers after the recent ones, with their Unicode names (UnicodeData.txt). No Unicode-names

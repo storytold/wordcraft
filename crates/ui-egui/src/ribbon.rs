@@ -20,6 +20,7 @@ mod context_menu;
 mod design;
 mod draw;
 mod galleries;
+mod header_footer;
 mod home;
 pub(crate) mod insert;
 mod language;
@@ -41,6 +42,7 @@ pub(crate) use common::weight_menu;
 pub(crate) use context_menu::command_menu;
 use design::design;
 use draw::draw;
+use header_footer::header_footer;
 use home::home;
 use insert::insert;
 #[cfg(test)]
@@ -63,7 +65,8 @@ use shape::shape_format;
 use table::{table_design, table_layout};
 use tabs::reading_toolbar;
 pub use tabs::{
-    TABS, contextual_tabs, has_chart_selected, has_picture_selected, has_shape_selected, has_smart_art_selected, in_table_public, resolve_tab,
+    TABS, contextual_tabs, has_chart_selected, has_picture_selected, has_shape_selected, has_smart_art_selected, in_header_footer,
+    in_header_footer_public, in_table_public, resolve_tab,
 };
 use view::{outlining, view};
 
@@ -94,6 +97,18 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
         return no_ribbon();
     }
     let _anchor_reads = app.session.reuse_text_box_anchors();
+    // Editing a header or footer brings up the Header & Footer tab; leaving it goes back to the
+    // tab that was showing. A tab the user picked meanwhile stays.
+    if in_header_footer(&app.session) {
+        if app.hf_prev_tab.is_none() {
+            app.hf_prev_tab = Some(app.ui.tab.clone());
+            app.ui.tab = "Header & Footer".into();
+        }
+    } else if let Some(prev) = app.hf_prev_tab.take()
+        && app.ui.tab == "Header & Footer"
+    {
+        app.ui.tab = prev;
+    }
     // Editing an equation brings up the Equation tab; leaving it goes back.
     if app.session.math.is_some() {
         if app.equation_prev_tab.is_none() {
@@ -247,6 +262,7 @@ fn tab_body(row: &mut RibbonRow<'_>, app: &mut WordApp, tab: &str) {
         "SmartArt Design" => smart_art_design(row, app),
         "Outlining" => outlining(row, app),
         "Chart Design" => chart_design(row, app),
+        "Header & Footer" => header_footer(row, app),
         _ => home(row, app),
     }
 }

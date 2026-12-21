@@ -66,13 +66,23 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"value"?: "horizontal|down|up"} (also lrTb|tbRl|btLr; down: rotate all text 90°, lines top to bottom stacking right to left; up: 270°; default: the next after the current). In a table cell it turns the selected cells, in a text box the box; anywhere else the section(s) of the selection"#,
         ),
         CommandSpec::new("layout.differentFirstPage", "Different First Page", "Header & Footer › Options", |s, v| {
+            layout_for_hf(s);
             let on = p::bool(v, "value").unwrap_or(!sect(s).title_page);
-            with_sect(s, |x| x.title_page = on)
-        }),
+            let page = hf_page(s);
+            let r = with_sect(s, |x| x.title_page = on)?;
+            follow_hf(s, page, false);
+            Ok(r)
+        })
+        .params(r#"{"value"?: bool} (without a value it toggles; a caret in a header or footer goes to the one its page shows now)"#),
         CommandSpec::new("layout.differentOddEven", "Different Odd & Even Pages", "Header & Footer › Options", |s, v| {
+            layout_for_hf(s);
+            let page = hf_page(s);
             s.doc.settings.even_odd_headers = p::bool(v, "value").unwrap_or(!s.doc.settings.even_odd_headers);
+            s.touch();
+            follow_hf(s, page, false);
             sel_result(s)
-        }),
+        })
+        .params(r#"{"value"?: bool} (without a value it toggles; a caret in a header or footer goes to the one its page shows now)"#),
         CommandSpec::new("layout.pageNumberFormat", "Format Page Numbers", "Insert › Header & Footer › Page Number", |s, v| {
             let fmt = p::str(v, "format").map(wordcraft_doc::section::NumFormat::from_ooxml);
             with_sect(s, |x| {
@@ -224,6 +234,68 @@ fn manual_hyphenation(s: &mut Session, v: &Value) -> CmdResult {
     Ok(best.map(|(_, v)| v).unwrap_or_else(|| json!({"done": true})))
 }
 
+/// After an option changed which header or footer `page` shows, a caret in one moves to the
+/// existing header or footer the page shows now. When `create_if_missing` is true (such as
+/// unlinking/linking away from a deleted part), a missing part is created in the same undo step
+/// so the caret never remains in a removed story.
+pub(crate) fn follow_hf(s: &mut Session, page: Option<usize>, create_if_missing: bool) {
+    let (Some(page), Some((cur_id, header))) = (page, hf_part(s)) else { return };
+    let shown = s.layout().pages.get(page).and_then(|pg| if header { pg.header_story } else { pg.footer_story });
+    if shown == Some(cur_id) {
+        return;
+    }
+    if let Some(target_id) = shown {
+        s.sel = Selection::caret(s.doc.end_of(StoryRef::Part(target_id)));
+        return;
+    }
+    if !create_if_missing {
+        return;
+    }
+    let last = s.last_command.clone();
+    s.join_next_undo();
+    let _ = s.run(if header { "insert.createHeader" } else { "insert.createFooter" }, &json!({ "page": page }));
+    s.last_command = last;
+}
+
+/// Lays out when the caret is in a header or footer: which page shows it is known from the
+/// layout only. A caret in the body needs no layout for the section commands.
+pub(crate) fn layout_for_hf(s: &mut Session) {
+    if hf_part(s).is_some() {
+        let _ = s.layout();
+    }
+}
+
+/// The header or footer part the caret is in (a text box anchored in one counts), and whether
+/// it is a header.
+pub fn hf_part(s: &Session) -> Option<(u32, bool)> {
+    use wordcraft_doc::PartKind;
+    let StoryRef::Part(mut id) = s.sel.focus.story else { return None };
+    for _ in 0..8 {
+        match s.doc.parts.get(&id).map(|p| p.kind) {
+            Some(PartKind::TextBox) => match s.text_box_anchor(id).map(|a| a.story) {
+                Some(StoryRef::Part(host)) => id = host,
+                _ => return None,
+            },
+            Some(PartKind::Header) => return Some((id, true)),
+            Some(PartKind::Footer) => return Some((id, false)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The page showing the header or footer the caret is in, from the layout last computed: the
+/// caret's last page when it does, else the first page that does.
+pub fn hf_page(s: &Session) -> Option<usize> {
+    let (id, header) = hf_part(s)?;
+    let layout = s.cached_layout()?;
+    let shows = |pg: &wordcraft_layout::Page| (if header { pg.header_story } else { pg.footer_story }) == Some(id);
+    if layout.pages.get(s.page_hint).is_some_and(shows) {
+        return Some(s.page_hint);
+    }
+    layout.pages.iter().position(shows)
+}
+
 /// Whether `sec` displays header/footer part `id` (directly or inherited from an earlier section).
 pub(crate) fn section_uses_hf_part(sections: &[(usize, &SectionProps)], sec: usize, id: u32) -> bool {
     let slice = sections.get(..=sec).unwrap_or(sections);
@@ -287,9 +359,20 @@ pub(crate) fn section_of_part(s: &Session, id: u32) -> usize {
 }
 
 pub fn section_index_of_focus(s: &Session) -> usize {
+    if let Some((id, _)) = hf_part(s) {
+        return section_of_part(s, id);
+    }
     match s.sel.focus.story {
         wordcraft_doc::StoryRef::Body => s.doc.section_index_of(s.sel.focus.path.0.first().copied().unwrap_or(0) as usize),
-        wordcraft_doc::StoryRef::Part(id) => section_of_part(s, id),
+        wordcraft_doc::StoryRef::Part(id) => {
+            if s.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox)
+                && let Some(anchor) = s.text_box_anchor(id)
+                && anchor.story == wordcraft_doc::StoryRef::Body
+            {
+                return s.doc.section_index_of(anchor.path.0.first().copied().unwrap_or(0) as usize);
+            }
+            section_of_part(s, id)
+        }
     }
 }
 
@@ -297,7 +380,7 @@ pub fn section_index_of_focus(s: &Session) -> usize {
 /// section of the caret's page when that page shows it: a section linked to the previous one
 /// shows that section's header, so the header alone names the earlier section (#3639).
 pub fn hf_section_of_focus(s: &mut Session) -> usize {
-    let wordcraft_doc::StoryRef::Part(id) = s.sel.focus.story else { return section_index_of_focus(s) };
+    let Some((id, _)) = hf_part(s) else { return section_index_of_focus(s) };
     let layout = s.layout();
     match layout.pages.get(s.page_hint) {
         Some(pg) if pg.header_story == Some(id) || pg.footer_story == Some(id) => pg.section,
@@ -344,6 +427,7 @@ pub(crate) fn with_sect(s: &mut Session, f: impl Fn(&mut SectionProps)) -> CmdRe
     for block in selected_section_ends(s) {
         f(s.doc.section_mut(block));
     }
+    s.touch();
     Ok(serde_json::to_value(sect(s)).unwrap_or(Value::Null))
 }
 

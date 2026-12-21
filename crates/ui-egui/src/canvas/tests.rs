@@ -1164,6 +1164,7 @@ fn double_click_margin_creates_header_and_footer() {
     let at = page_to_screen(h.state_mut(), 0, x, top).expect("top margin on screen");
     double_click(&mut h, at);
     assert_eq!(kind(&h), Some(PartKind::Header), "editing a new header");
+    assert_eq!(h.state().ui.tab, "Header & Footer", "entering header selects Header & Footer tab");
     let header = h.state().session.sel.focus.story;
     h.event(Event::Text("Running head".into()));
     for _ in 0..3 {
@@ -1174,13 +1175,16 @@ fn double_click_margin_creates_header_and_footer() {
     // Double-click the body: back in it, the header kept.
     double_click(&mut h, body);
     assert_eq!(h.state().session.sel.focus.story, StoryRef::Body);
+    assert_eq!(h.state().ui.tab, "Home", "leaving header restores previous tab");
     assert_eq!(h.state_mut().session.layout().pages[0].header_story.map(StoryRef::Part), Some(header));
     // Bottom margin: a new footer; left empty, leaving takes it away again.
     let at = page_to_screen(h.state_mut(), 0, x, bottom).expect("bottom margin on screen");
     double_click(&mut h, at);
     assert_eq!(kind(&h), Some(PartKind::Footer), "editing a new footer");
+    assert_eq!(h.state().ui.tab, "Header & Footer", "entering footer selects Header & Footer tab");
     double_click(&mut h, body);
     assert_eq!(h.state().session.sel.focus.story, StoryRef::Body);
+    assert_eq!(h.state().ui.tab, "Home");
     assert!(h.state().session.doc.last_section.footers.default.is_none(), "the empty footer is gone");
     // And a written footer stays.
     double_click(&mut h, at);

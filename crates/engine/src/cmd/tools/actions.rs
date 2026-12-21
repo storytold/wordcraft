@@ -246,23 +246,109 @@ fn document_entry(doc: &Document, name: &str, gallery: &str) -> Option<usize> {
     g.iter().position(|e| e.name == name && e.gallery == gallery).or_else(|| g.iter().position(|e| e.name == name))
 }
 
-pub(super) fn hf_nav(s: &mut Session, dir: i32) -> CmdResult {
-    let StoryRef::Part(cur) = s.sel.focus.story else { return Err(CmdError::Disabled("edit a header or footer first".into())) };
-    let mut ids: Vec<u32> = Vec::new();
-    for (_, sect) in s.doc.sections() {
-        for id in [sect.headers.default, sect.headers.first, sect.headers.even, sect.footers.default, sect.footers.first, sect.footers.even]
-            .into_iter()
-            .flatten()
-        {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
+/// Why Link to Previous is off in the first section.
+pub(super) const FIRST_SECTION: &str = "the first section has no previous section";
+
+/// Link to Previous for the slot (default, first page, even page) the caret's page uses: linking
+/// takes the section's own part away and the caret goes to the one the page shows now; unlinking
+/// gives the section a copy of what the page shows (empty when it shows none) with the caret in it.
+pub(super) fn link_to_previous(s: &mut Session, v: &Value) -> CmdResult {
+    use wordcraft_doc::{Paragraph, PartKind};
+    use wordcraft_layout::HfSlot;
+
+    crate::cmd::page::layout_for_hf(s);
+    let footer = p::bool(v, "footer").unwrap_or_else(|| crate::cmd::page::hf_part(s).is_some_and(|(_, header)| !header));
+    let page = crate::cmd::page::hf_page(s).or_else(|| {
+        let focus = s.sel.focus.clone();
+        s.layout().page_of(&focus)
+    });
+    let sec_idx = crate::cmd::page::hf_section_of_focus(s);
+    if sec_idx == 0 {
+        return Err(CmdError::Disabled(FIRST_SECTION.into()));
+    }
+    let block = s.doc.sections().get(sec_idx).map(|(end, _)| *end).unwrap_or(0);
+    let (slot, shown) = page
+        .and_then(|pg| s.cached_layout()?.pages.get(pg).map(|x| (x.hf_slot, if footer { x.footer_story } else { x.header_story })))
+        .unwrap_or_else(|| {
+            let sections = s.doc.sections();
+            let inherited = sections.iter().take(sec_idx + 1).rev().find_map(|(_, sp)| if footer { sp.footers.default } else { sp.headers.default });
+            (HfSlot::Default, inherited)
+        });
+
+    fn own_slot(sect: &mut wordcraft_doc::section::SectionProps, footer: bool, slot: HfSlot) -> &mut Option<u32> {
+        let set = if footer { &mut sect.footers } else { &mut sect.headers };
+        match slot {
+            HfSlot::First => &mut set.first,
+            HfSlot::Even => &mut set.even,
+            HfSlot::Default => &mut set.default,
         }
     }
-    let i = ids.iter().position(|x| *x == cur).unwrap_or(0) as i32;
-    let n = ids.len().max(1) as i32;
-    let next = ids.get(((i + dir).rem_euclid(n)) as usize).copied().unwrap_or(cur);
-    s.sel = Selection::caret(s.doc.start_of(StoryRef::Part(next)));
+
+    let own = *own_slot(s.doc.section_mut(block), footer, slot);
+    let link = p::bool(v, "value").unwrap_or(own.is_some());
+    if link && let Some(old_id) = own {
+        *own_slot(s.doc.section_mut(block), footer, slot) = None;
+        s.touch();
+        crate::cmd::page::follow_hf(s, page, true);
+        let still_used = s.doc.sections().iter().any(|(_, sp)| {
+            [sp.headers.default, sp.headers.first, sp.headers.even, sp.footers.default, sp.footers.first, sp.footers.even].contains(&Some(old_id))
+        });
+        if !still_used {
+            s.doc.parts.remove(&old_id);
+        }
+    } else if !link && own.is_none() {
+        let kind = if footer { PartKind::Footer } else { PartKind::Header };
+        let style = if footer { "Footer" } else { "Header" };
+        let blocks = shown
+            .and_then(|id| s.doc.parts.get(&id).map(|part| part.blocks.clone()))
+            .unwrap_or_else(|| vec![super::para_block(Paragraph::new().styled(style))]);
+        let id = s.doc.try_add_part(kind, blocks)?;
+        *own_slot(s.doc.section_mut(block), footer, slot) = Some(id);
+        if let Some(old) = shown {
+            for pos in [&mut s.sel.anchor, &mut s.sel.focus] {
+                if pos.story == StoryRef::Part(old) {
+                    pos.story = StoryRef::Part(id);
+                }
+            }
+        } else if crate::cmd::page::hf_part(s).is_some() {
+            s.sel = Selection::caret(s.doc.start_of(StoryRef::Part(id)));
+        }
+        s.touch();
+    }
+    Ok(json!({"linked": link}))
+}
+
+pub(super) fn hf_nav(s: &mut Session, dir: i32) -> CmdResult {
+    let Some((cur_id, header)) = crate::cmd::page::hf_part(s) else {
+        return Err(CmdError::Disabled("edit a header or footer first".into()));
+    };
+    crate::cmd::page::layout_for_hf(s);
+    let cur_page = crate::cmd::page::hf_page(s);
+    let layout = s.layout();
+    let mut targets: Vec<(usize, wordcraft_layout::HfSlot, usize, u32)> = Vec::new();
+    for (page_idx, pg) in layout.pages.iter().enumerate() {
+        let Some(story_id) = (if header { pg.header_story } else { pg.footer_story }) else { continue };
+        if !s.doc.parts.contains_key(&story_id) {
+            continue;
+        }
+        if targets.iter().any(|&(sec, slot, _, _)| sec == pg.section && slot == pg.hf_slot) {
+            continue;
+        }
+        targets.push((pg.section, pg.hf_slot, page_idx, story_id));
+    }
+    let cur_pg = cur_page.and_then(|p| layout.pages.get(p));
+    let idx = cur_pg
+        .and_then(|pg| targets.iter().position(|&(sec, slot, _, _)| sec == pg.section && slot == pg.hf_slot))
+        .or_else(|| targets.iter().position(|&(_, _, _, id)| id == cur_id));
+    if let Some(i) = idx {
+        let next_i = (i as isize + dir as isize).clamp(0, targets.len().saturating_sub(1) as isize) as usize;
+        if next_i != i {
+            let (target_sec, _, target_page, target_id) = targets[next_i];
+            s.page_hint = target_page;
+            s.hf_section = Some(target_sec);
+            s.sel = Selection::caret(s.doc.start_of(StoryRef::Part(target_id)));
+        }
+    }
     sel_result(s)
 }
 

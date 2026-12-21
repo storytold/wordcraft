@@ -535,11 +535,17 @@ fn untranslated_interface_text() {
     let _ = app.run("ui.tab", json!({"tab": "Equation"}));
     let drawn = frame(&ctx, &mut app);
     record(&app, "tab Equation", drawn);
+    frames(&ctx, &mut app, escape());
+    let _ = app.run("insert.editFooter", json!({}));
+    let _ = app.run("ui.tab", json!({"tab": "Header & Footer"}));
+    let drawn = frame(&ctx, &mut app);
+    record(&app, "tab Header & Footer", drawn);
+    let _ = app.run("insert.closeHeader", json!({}));
     // Every ribbon control on every tab, and whatever menu or dialog it opens. A fresh app per
     // tab keeps one tab's commands from changing the next.
     // A fresh app per control, set up the same way, so no click changes what the next one hits
     // (Escape, for one, leaves an equation and takes the Equation tab with it).
-    let contextual = ["Table Design", "Table Layout", "Equation", "Chart Design", "SmartArt Design"];
+    let contextual = ["Table Design", "Table Layout", "Equation", "Chart Design", "SmartArt Design", "Header & Footer"];
     let open = |tab: &str| {
         let ctx = crate::test_harness::context();
         let mut app = pseudo_app(&ctx);
@@ -548,6 +554,7 @@ fn untranslated_interface_text() {
             "Equation" => drop(app.run("insert.equation", json!({}))),
             "SmartArt Design" => drop(app.run("insert.smartArt", json!({"layout": "process"}))),
             "Chart Design" => drop(app.run("insert.chart", json!({"type": "column"}))),
+            "Header & Footer" => drop(app.run("insert.editFooter", json!({}))),
             _ => {}
         }
         let _ = app.run("ui.tab", json!({"tab": tab}));
@@ -597,7 +604,7 @@ fn report_catalog_gaps(mut keys: std::collections::BTreeSet<String>) {
     if !problems.is_empty() {
         eprintln!("{} catalog rows are skipped (they show in English):\n{problems:#?}", problems.len());
     }
-    let tabs = crate::ribbon::TABS.iter().chain(&["Table Design", "Table Layout"]);
+    let tabs = crate::ribbon::TABS.iter().chain(&["Table Design", "Table Layout", "Header & Footer"]);
     keys.extend(tabs.map(|t| t.to_string()));
     keys.extend(["Good morning", "Good afternoon", "Good evening"].map(String::from));
     keys.extend(disabled_reasons());
@@ -990,13 +997,14 @@ fn the_arabic_interface_is_mirrored_and_never_panics() {
     let _ = app.run("ui.tab", json!({"tab": "Equation"}));
     frame(&ctx, &mut app);
     // Every ribbon control on every tab, hovered and clicked: its tooltip, menu or dialog.
-    let contextual = ["Table Design", "Table Layout", "Equation"];
+    let contextual = ["Table Design", "Table Layout", "Equation", "Header & Footer"];
     let open = |tab: &str| {
         let ctx = crate::test_harness::context();
         let mut app = start(&ctx);
         match tab {
             "Table Design" | "Table Layout" => drop(app.run("insert.table", json!({"rows": 2, "cols": 2}))),
             "Equation" => drop(app.run("insert.equation", json!({}))),
+            "Header & Footer" => drop(app.run("insert.editFooter", json!({}))),
             _ => {}
         }
         let _ = app.run("ui.tab", json!({"tab": tab}));

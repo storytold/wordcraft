@@ -908,3 +908,90 @@ fn exact_margins_survive_margins_and_orientation() {
     sides.sort_by(f32::total_cmp);
     assert_eq!(sides, [40.0, 60.0], "the exact margins' sizes go to the sides");
 }
+
+/// #11681: Different First Page and Different Odd & Even Pages move the caret to the header or
+/// footer the page now shows (in the same undo step), and Link to Previous links/unlinks only
+/// the active slot on the caret's page without leaving the caret in a deleted part.
+#[test]
+fn hf_options_and_link_to_previous_target_active_page_and_slot() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("one"));
+    assert!(s.run("layout.linkToPrevious", &json!({})).is_err(), "first section cannot link to previous");
+    assert!((s.registry.get("layout.linkToPrevious").unwrap().enabled)(&s).is_some());
+
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "two"})).unwrap();
+    assert_eq!(s.doc.sections().len(), 2);
+
+    // Edit section 2's own header; section 1 already has a first-page header.
+    s.run("insert.header", &json!({"text": "Second"})).unwrap();
+    let own = s.doc.sections()[1].1.headers.default.unwrap();
+    assert_eq!(hf_part(&s), Some((own, true)));
+    s.layout();
+
+    // Toggling Different First Page when no first-page header exists yet keeps it uncreated (#2826),
+    // and moves the caret to an existing first-page header when one is present.
+    let r = s.run("layout.differentFirstPage", &json!({})).unwrap();
+    assert_eq!(r["titlePage"], true);
+    assert_eq!(s.doc.sections()[0].1.headers.first, None);
+    assert!(!s.doc.sections()[0].1.title_page, "section 1 stays untouched");
+
+    // Create the first-page header on page 1 (stored in section 0 because section 1 is linked).
+    s.run("insert.editHeader", &json!({"page": 1})).unwrap();
+    let (first_hdr, _) = hf_part(&s).unwrap();
+    assert_ne!(first_hdr, own);
+    assert_eq!(s.doc.sections()[0].1.headers.first, Some(first_hdr));
+    s.run("text.insert", &json!({"text": "First"})).unwrap();
+
+    // Toggling Different First Page off then back on follows the existing header on that page.
+    s.run("layout.differentFirstPage", &json!({"value": false})).unwrap();
+    assert_eq!(hf_part(&s), Some((own, true)));
+    s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+    assert_eq!(hf_part(&s), Some((first_hdr, true)));
+    // Unlink section 2's first-page header: clones the shown header, keeps the caret in it, and leaves default intact.
+    let r = s.run("layout.linkToPrevious", &json!({"value": false})).unwrap();
+    assert_eq!(r["linked"], false);
+    let copy = s.doc.sections()[1].1.headers.first.unwrap();
+    assert_ne!(copy, first_hdr);
+    assert_eq!(s.doc.plain_text(StoryRef::Part(copy)), "First");
+    assert_eq!(hf_part(&s), Some((copy, true)));
+    assert_eq!(s.doc.sections()[1].1.headers.default, Some(own), "other slots are kept");
+
+    // Re-link: removes the unlinked copy and puts the caret back on the inherited header.
+    let r = s.run("layout.linkToPrevious", &json!({})).unwrap();
+    assert_eq!(r["linked"], true);
+    assert_eq!(s.doc.sections()[1].1.headers.first, None);
+    assert!(!s.doc.parts.contains_key(&copy));
+    assert_eq!(hf_part(&s), Some((first_hdr, true)));
+}
+
+#[test]
+fn hf_navigation_stays_within_headers_or_footers_across_sections() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("one"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "two"})).unwrap();
+
+    s.run("insert.footer", &json!({"text": "F2"})).unwrap();
+    s.run("insert.header", &json!({"text": "H2"})).unwrap();
+    let h2 = s.doc.sections()[1].1.headers.default.unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("insert.footer", &json!({"text": "F1"})).unwrap();
+    s.run("insert.header", &json!({"text": "H1"})).unwrap();
+    let h1 = s.doc.sections()[0].1.headers.default.unwrap();
+    s.layout();
+    assert_eq!(hf_part(&s), Some((h1, true)));
+    assert_eq!(hf_page(&s), Some(0));
+
+    s.run("hf.next", &json!({})).unwrap();
+    assert_eq!(hf_part(&s), Some((h2, true)), "hf.next stays in headers and moves to section 2");
+    assert_eq!(hf_page(&s), Some(1));
+    assert_eq!(section_index_of_focus(&s), 1);
+
+    s.run("hf.previous", &json!({})).unwrap();
+    assert_eq!(hf_part(&s), Some((h1, true)), "hf.previous returns to section 1 header");
+    assert_eq!(hf_page(&s), Some(0));
+    assert_eq!(section_index_of_focus(&s), 0);
+}
