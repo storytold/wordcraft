@@ -163,15 +163,14 @@ impl Host {
                     // As in Office: the pane stays on the add-in's origin and its `<AppDomains>`
                     // (the page there gets the document); any other link opens in the browser.
                     .with_navigation_handler(move |url| {
-                        // A reply queued for the previous page must not run in the new one,
-                        // and function commands wait for the replacement page's own `ready`.
-                        scripts.borrow_mut().clear();
-                        if let Ok(mut q) = nav_inbox.lock() {
-                            // Replies queued for the previous page must not reach the new one.
-                            q.retain(|(k, _)| k != &nav_key);
-                            q.push((nav_key.clone(), "{\"event\":\"navigated\"}".to_string()));
-                        }
                         if url == "about:blank" || office_pane::origin_allowed(&url, &nav_allowed.borrow()) {
+                            // Only a real navigation invalidates the old page's queued replies
+                            // and ready state.
+                            scripts.borrow_mut().clear();
+                            if let Ok(mut q) = nav_inbox.lock() {
+                                q.retain(|(k, _)| k != &nav_key);
+                                q.push((nav_key.clone(), "{\"event\":\"navigated\"}".to_string()));
+                            }
                             return true;
                         }
                         open_with_system(&url);

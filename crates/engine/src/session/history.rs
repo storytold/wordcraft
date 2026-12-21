@@ -56,6 +56,18 @@ impl Session {
         self.join_anchor = true;
     }
 
+    /// The undo/redo stacks, for restoring a document after a failed replacement.
+    pub(crate) fn undo_state(&self) -> (Vec<std::sync::Arc<Undo>>, Vec<std::sync::Arc<Undo>>, u64) {
+        (self.history.clone(), self.redo.clone(), self.undo_evicted)
+    }
+
+    /// Puts back stacks from [`Self::undo_state`].
+    pub(crate) fn restore_undo(&mut self, (history, redo, evicted): (Vec<std::sync::Arc<Undo>>, Vec<std::sync::Arc<Undo>>, u64)) {
+        self.history = history;
+        self.redo = redo;
+        self.undo_evicted = evicted;
+    }
+
     /// Runs `f` (which runs commands of its own) as one undo step named `label`: the steps the
     /// commands inside make are folded into one, recorded only if the document changed. If `f`
     /// fails, the document, the selection and the undo history go back to how they were.
@@ -63,7 +75,8 @@ impl Session {
         let before = (self.doc.clone(), self.sel.clone(), self.history.clone(), self.redo.clone(), self.typing_open, self.undo_evicted);
         // A grouped command may switch documents and edit one of them before failing: roll back
         // the parked documents too, not only the document that was active at entry.
-        let others_before: Vec<_> = self.others.iter().map(|d| (d.document_id, d.doc.clone())).collect();
+        let others_before: Vec<_> =
+            self.others.iter().map(|d| (d.document_id, d.doc.clone(), d.history.clone(), d.redo.clone(), d.undo_evicted)).collect();
         let column = self.column.clone();
         let pending = self.pending.clone();
         let pending_at = self.pending_at.clone();
@@ -104,9 +117,14 @@ impl Session {
                 let chat_changed = doc.chat != chat;
                 self.doc = doc;
                 self.doc.chat = chat;
-                for (id, doc) in others_before {
+                for (id, doc, history, redo, evicted) in others_before {
                     if let Some(d) = self.others.iter_mut().find(|d| d.document_id == id) {
+                        let chat = d.doc.chat.clone();
                         d.doc = doc;
+                        d.doc.chat = chat;
+                        d.history = history;
+                        d.redo = redo;
+                        d.undo_evicted = evicted;
                     }
                 }
                 self.sel = sel;

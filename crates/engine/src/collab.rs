@@ -397,6 +397,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
     let previous_id = s.document_id();
     let (previous_doc, previous_path, previous_name, previous_dirty, previous_password) =
         (s.doc.clone(), s.path.clone(), s.file_name.clone(), s.dirty, s.password.clone());
+    let previous_undo = s.undo_state();
     match (&path, mode) {
         (Some(path), _) => {
             s.run("file.open", &json!({"path": path}))?;
@@ -475,15 +476,16 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         if mode == "join" {
             // Put the original document back by identity; a join with `path` may have opened
             // or activated another document, which must not inherit these fields.
-            if s.document_id() != previous_id {
+            if s.document_id() != previous_id && path.is_some() {
                 let _ = s.switch_document(previous_id);
             }
-            if s.document_id() == previous_id {
+            if s.document_id() == previous_id || path.is_none() {
                 s.doc = previous_doc;
                 s.path = previous_path;
                 s.file_name = previous_name;
                 s.dirty = previous_dirty;
                 s.password = previous_password;
+                s.restore_undo(previous_undo);
                 s.touch();
             }
         }

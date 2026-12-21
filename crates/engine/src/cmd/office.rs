@@ -1110,14 +1110,15 @@ fn insert_paragraph(s: &mut Session, path: &Path, text: &str, after: bool) -> R<
         return Err(invalid("a paragraph's text has no line breaks (insert one paragraph at a time)"));
     }
     // The structural split bypasses the command checks, so apply the same protection rules.
-    crate::cmd::protect::check_before(s, "text.newParagraph", &json!({})).map_err(|e| OfficeError("AccessDenied", e.to_string()))?;
+    let guard = crate::cmd::protect::check_before(s, "text.newParagraph", &json!({})).map_err(|e| OfficeError("AccessDenied", e.to_string()))?;
+    let before = guard.then(|| s.doc.clone());
     let len = para_len(s, path);
     let split = if after { Pos::new(StoryRef::Body, path.clone(), len) } else { Pos::new(StoryRef::Body, path.clone(), 0) };
     // A structural split, not interactive Enter: `text.newParagraph` expands sample-text
     // formulas and would replace the document's existing text.
     let tail = s.doc.split_paragraph(&split).map_err(|e| invalid(e.to_string()))?;
     s.touch();
-    note(Edit::InsertPara(tail.path.clone()));
+    note(Edit::InsertPara(if after { tail.path.clone() } else { path.clone() }));
     let (insert, target) = if after {
         let target = tail.path.clone();
         (tail, target)
@@ -1128,6 +1129,11 @@ fn insert_paragraph(s: &mut Session, path: &Path, text: &str, after: bool) -> R<
     if !text.is_empty() {
         run(s, "edit.pasteText", json!({"text": text}))?;
         note(Edit::Text(target.clone(), 0, text.len() as isize));
+    }
+    if let Some(before) = before
+        && !crate::cmd::protect::outside_unchanged(&before, &s.doc, &s.author)
+    {
+        return Err(OfficeError("AccessDenied", "the insertion changes protected content".into()));
     }
     Ok(json!({"id": para_id(&target)}))
 }
