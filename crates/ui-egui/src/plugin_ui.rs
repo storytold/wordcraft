@@ -874,7 +874,9 @@ pub fn plugin_card(app: &mut WordApp, ui: &mut Ui, p: &wordcraft_plugin::Plugin,
                 ui.horizontal(|ui| {
                     if ui.button(if one { tl!("Turn Both Off") } else { tl!("Turn All Off") }).clicked() {
                         app.plugin_install.confirm_off = None;
-                        turn_off(app, &m.id, unloading, &dependents);
+                        // The dependency graph may have changed while the question was open.
+                        let current = wordcraft_plugin::required_by(&m.id);
+                        turn_off(app, &m.id, unloading, &current);
                     }
                     if ui.button(tl!("Cancel")).clicked() {
                         app.plugin_install.confirm_off = None;
