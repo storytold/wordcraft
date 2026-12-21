@@ -80,12 +80,12 @@ pub const MAX_TYPED_PARAGRAPHS: usize = 10_000;
 /// refused before anything is typed.
 pub(super) fn insert_paragraphs(s: &mut Session, text: &str) -> CmdResult {
     let text = text.replace("\r\n", "\n");
-    let lines = text.split(['\n', '\r', '\u{2029}']).count();
+    let lines = text.split(['\n', '\r', '\u{2028}', '\u{2029}']).count();
     if lines > MAX_TYPED_PARAGRAPHS {
         return Err(CmdError::Params(format!("text.insert: `text` has {lines} lines; type at most {MAX_TYPED_PARAGRAPHS} paragraphs per call")));
     }
     typing_options(s, &text);
-    for (i, line) in text.split(['\n', '\r', '\u{2029}']).enumerate() {
+    for (i, line) in text.split(['\n', '\r', '\u{2028}', '\u{2029}']).enumerate() {
         if i > 0 {
             if crate::cmd::controls::refuses_paragraph(s) {
                 return Err(CmdError::Disabled("text.insert: this content control takes no paragraph breaks".into()));
