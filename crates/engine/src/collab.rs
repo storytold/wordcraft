@@ -421,7 +421,9 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
             title.clone().unwrap_or_else(|| s.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
         replica.seed(&s.doc, &title).map_err(|e| CmdError::Failed(e.to_string()))?;
         s.doc.set_id_space(replica.id_space());
-    } else if let Some((state, owner)) = read_recovery(s, &plugin_id, &room) {
+    } else if key.is_none()
+        && let Some((state, owner)) = read_recovery(s, &plugin_id, &room)
+    {
         recovery_owned = true;
         recovery_owner = owner;
         // Our own edits from before a crash: merged with the room's when it answers.
