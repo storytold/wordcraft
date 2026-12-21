@@ -94,7 +94,7 @@ mod native {
         fs::symlink_metadata(path).is_ok_and(|info| info.is_file() && identity(&info) == expected)
     }
     pub(super) fn publish_captured(path: &Path, bytes: &[u8], captured: &Captured) -> io::Result<fs::Metadata> {
-        publish_checked(path, bytes, Some(captured), |_| Ok(()))
+        publish_checked(path, bytes, Some(captured), |_| Ok(()), || Ok(()))
     }
     #[cfg(test)]
     fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -103,13 +103,14 @@ mod native {
 
     #[cfg(test)]
     fn publish_with(path: &Path, bytes: &[u8], before_commit: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
-        publish_checked(path, bytes, None, before_commit).map(|_| ())
+        publish_checked(path, bytes, None, before_commit, || Ok(())).map(|_| ())
     }
     fn publish_checked(
         path: &Path,
         bytes: &[u8],
         captured: Option<&Captured>,
         before_commit: impl FnOnce(&Path) -> io::Result<()>,
+        before_publish: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<fs::Metadata> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let name = path.file_name().ok_or_else(|| io::Error::other("A document filename is required"))?;
@@ -157,7 +158,14 @@ mod native {
                 captured.validate(&directory, &target)?;
             }
             let written = file.metadata()?;
-            fs::rename(&temporary, &target)?;
+            before_publish()?;
+            if captured.is_some_and(|captured| captured.entry.is_none()) {
+                // A new entry can appear after validation; never replace it without consent.
+                use rustix::fs::{CWD, RenameFlags, renameat_with};
+                renameat_with(CWD, &temporary, CWD, &target, RenameFlags::NOREPLACE).map_err(io::Error::from)?;
+            } else {
+                fs::rename(&temporary, &target)?;
+            }
             Ok(written)
         })();
         if result.is_err() && owns(&temporary, owned) {
@@ -360,12 +368,44 @@ mod native {
             assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
         }
         #[test]
+        fn confirmed_absent_entry_created_after_validation_is_preserved() {
+            let root = Fixture::new();
+            let path = root.path("copy");
+            let captured = capture(&path).unwrap();
+            let mut competing_facts = None;
+            let result = publish_checked(
+                &path,
+                b"copy",
+                Some(&captured),
+                |_| Ok(()),
+                || {
+                    OpenOptions::new().write(true).create_new(true).open(&path)?.write_all(b"Another producer")?;
+                    competing_facts = Some(EntryFacts::from(&fs::symlink_metadata(&path)?));
+                    Ok(())
+                },
+            );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&path).unwrap(), b"Another producer");
+            assert!(Some(EntryFacts::from(&fs::symlink_metadata(&path).unwrap())) == competing_facts);
+            assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+        }
+        #[test]
+        fn confirmed_absent_entry_is_published_and_staging_is_removed() {
+            let root = Fixture::new();
+            let path = root.path("copy");
+            let captured = super::super::capture_output(&path).unwrap();
+            let stamp = super::super::write_captured(&captured, b"copy").unwrap();
+            assert_eq!(super::super::super::file_stamp(&path), Some(stamp));
+            assert_eq!(fs::read(&path).unwrap(), b"copy");
+            assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+        }
+        #[test]
         fn confirmed_change_during_staging_cleans_only_owned_output() {
             let root = Fixture::new();
             let path = root.path("copy");
             fs::write(&path, b"old").unwrap();
             let captured = capture(&path).unwrap();
-            assert!(publish_checked(&path, b"copy", Some(&captured), |_| fs::write(&path, b"Concurrent edit")).is_err());
+            assert!(publish_checked(&path, b"copy", Some(&captured), |_| fs::write(&path, b"Concurrent edit"), || Ok(())).is_err());
             assert_eq!(fs::read(&path).unwrap(), b"Concurrent edit");
             assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
         }
