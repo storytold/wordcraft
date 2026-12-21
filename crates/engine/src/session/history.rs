@@ -61,6 +61,9 @@ impl Session {
     /// fails, the document, the selection and the undo history go back to how they were.
     pub fn one_step<T, E>(&mut self, label: &str, f: impl FnOnce(&mut Session) -> Result<T, E>) -> Result<T, E> {
         let before = (self.doc.clone(), self.sel.clone(), self.history.clone(), self.redo.clone(), self.typing_open, self.undo_evicted);
+        // A grouped command may switch documents and edit one of them before failing: roll back
+        // the parked documents too, not only the document that was active at entry.
+        let others_before = self.others.clone();
         let column = self.column.clone();
         let pending = self.pending.clone();
         let pending_at = self.pending_at.clone();
@@ -101,6 +104,7 @@ impl Session {
                 let chat_changed = doc.chat != chat;
                 self.doc = doc;
                 self.doc.chat = chat;
+                self.others = others_before;
                 self.sel = sel;
                 self.column = column;
                 self.history = history;
