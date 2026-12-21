@@ -284,8 +284,8 @@ fn field(v: &Json) -> Result<Field, String> {
                 let t = s.trim();
                 t.parse::<i64>()
                     .ok()
-                    .map(Json::Number)
-                    .or_else(|| t.parse::<u64>().ok().map(Json::Number))
+                    .map(Json::from)
+                    .or_else(|| t.parse::<u64>().ok().map(Json::from))
                     .or_else(|| t.parse::<f64>().ok().filter(|x| x.is_finite()).and_then(serde_json::Number::from_f64).map(Json::Number))
                     .ok_or_else(|| format!("{what} `{id}`: `value` must be a number"))?
             }
