@@ -4,7 +4,7 @@ use super::chars::caps_char;
 use super::grid::{auto_space, snap_chars};
 use super::justify::hyphenation_points;
 use super::lines::break_lines;
-use super::model::{ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, ParaEnv, RubyLayout, undrawable_bullet};
+use super::model::{ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, ParaEnv, RubyLayout, StyleRun, undrawable_bullet};
 use super::proof::{ProofRun, is_list_item, proof_issues};
 use wordcraft_fonts::ShapeContext;
 
@@ -61,10 +61,10 @@ impl Slot {
             break_after: false,
             obj_h,
             obj_d,
+            run_h: 0.0,
             dot: false,
             kern: 0.0,
-            metric_notice: 0,
-            substituted_mask: 0,
+            font_notice: 0,
         }
     }
 }
@@ -107,7 +107,7 @@ fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
     let mut rp = doc.styles.resolve_para_in(&p.props, env.table.map(|t| &t.para));
     // Before Word 2013 layout (compatibility mode 15) a row split across pages divides its cells'
     // text at any line: widow/orphan control doesn't apply in a table (measured in modes 12, 14).
-    if env.table.is_some() && doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT {
+    if env.table.is_some() && doc.settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT {
         rp.widow_control = false;
     }
     if let Some(spacing) = env.read_line_spacing.filter(|s| s.is_finite() && (1.0..=2.0).contains(s)) {
@@ -116,6 +116,10 @@ fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
     // Indents in characters are measured in the paragraph mark's font size.
     if rp.indent_chars.iter().any(|c| *c != 0.0) {
         rp.set_char_unit(doc.styles.resolve_char_in(p.props.style.as_deref(), env.table.map(|t| &t.chr), &p.mark).size);
+    }
+    // Spacing in lines: a line is the section's line pitch when it has a line grid.
+    if rp.space_lines.iter().any(|l| *l != 0.0) {
+        rp.set_line_unit(env.grid.line.unwrap_or(wordcraft_doc::resolve::LINE_UNIT));
     }
     list_indents(&mut rp, p, env);
     // An empty paragraph that ends a section shows no shading and no borders, whether the next
@@ -238,7 +242,7 @@ impl<'a> Shaped<'a> {
             Some(last) if last.end == range.start => last.end = range.end,
             _ => self.left.push(range.clone()),
         }
-        let si = self.b.style(rc, None, false);
+        let si = self.b.style(rc, None, false, false);
         let g = self.b.glyphs.len() as u32;
         // Word still prints the note of a hidden reference mark (and numbers it); a deleted
         // reference is gone from the final text, note and all.
@@ -283,7 +287,7 @@ impl<'a> Shaped<'a> {
             }
             before = "";
             seg = i + c.len_utf8();
-            let style = self.b.style(rc, None, false);
+            let style = self.b.style(rc, None, false, false);
             let slot = Slot { start: range.start + i, end: range.start + i + c.len_utf8(), style, g: self.b.glyphs.len() as u32 };
             self.special(cx, c, slot, (rc, props));
         }
@@ -395,8 +399,8 @@ impl<'a> Shaped<'a> {
             && float.wrap == wordcraft_doc::para::Wrap::Inline
             && !float.hidden
         {
-            // A picture wider than the line keeps its size, as in Word: it runs past
-            // the margin and the page edge clips it (see `ParaEnv::fit_objects`).
+            // In Print Layout a picture wider than the line keeps its size. Reading columns
+            // and text boxes scale oversized drawings to fit (`ParaEnv::fit_objects`).
             let maxw = (env.width - cx.rp.indent_left.max(0.0) - cx.rp.indent_right.max(0.0)).max(18.0);
             let h = env.fitted.iter().find(|(i, _)| *i == k).map_or(saved_h, |(_, h)| *h);
             // A horizontal rule takes its whole line; display draws it at its share. Measured for
@@ -410,17 +414,16 @@ impl<'a> Shaped<'a> {
                 },
                 _ => w,
             };
-            // Word keeps the height in whole twips and drops the rest of the EMUs: 2007874 EMU
-            // (3161.99tw) is drawn 158.05pt high, and only that has to fit above the bottom margin
-            // (Word for Mac and Windows). Back to whole EMUs first: f32 points keep them to the EMU
-            // for pictures up to a page high.
-            let h = (((h as f64 * 12_700.0).round() / 635.0).floor() / 20.0) as f32;
+            // ODF uses the drawing's full height. Word drops the EMUs past a whole twip
+            // (2,661,310 EMU becomes 4,191 twips, or 209.55 pt). Recover whole EMUs first
+            // so a rounding error in the stored points cannot cost a whole twip.
+            let h = if env.doc.settings.odf.is_some() { h } else { (((h as f64 * 12_700.0).round() / 635.0).floor() / 20.0) as f32 };
             let (w, h) = (w.clamp(1.0, 4000.0), h.clamp(1.0, 4000.0));
             let s = if env.fit_objects && w > maxw { maxw / w } else { 1.0 };
             // The line makes room for effects (shadows) around the picture too, and
             // for a rotated one's bounds, as Word does.
             let [el, et, er, eb] = float.effect_extent();
-            let (px, py) = float.line_pad(w * s, h * s, env.doc.settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT);
+            let (px, py) = float.line_pad(w * s, h * s, env.doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT);
             let tall = h * s + et + eb + 2.0 * py;
             // Lowered further than its height, its top stays on the baseline while the line
             // reaches as far down as the lowering (Word, measured: a 6 pt picture lowered 30 pt
@@ -554,10 +557,45 @@ impl<'a> BreakText<'a> {
 }
 
 /// Mark the clusters a line may break after.
-fn mark_break_opportunities(clusters: &mut [Cluster], bt: &BreakText, rp: &ResolvedPara) {
-    let opps: std::collections::HashSet<usize> = break_positions(&bt.text, rp).into_iter().filter_map(|i| bt.to_para(i)).collect();
-    for c in clusters {
+fn mark_break_opportunities(clusters: &mut [Cluster], bt: &BreakText, rp: &ResolvedPara, source: &str, styles: &[StyleRun]) {
+    // The slashes in a complex-script run (`w:cs`, or `w:rtl`), by their offset in the paragraph:
+    // Word breaks around those as around Thai.
+    let cs_slashes: std::collections::HashSet<usize> = clusters
+        .iter()
+        .filter(|c| source.get(c.start..c.end) == Some("/") && styles.get(c.style as usize).is_some_and(|s| s.rc.cs || s.rc.rtl))
+        .map(|c| c.start)
+        .collect();
+    let cs_slash = |i: usize| !cs_slashes.is_empty() && bt.to_para(i + 1).is_some_and(|end| cs_slashes.contains(&(end - 1)));
+    let opps: std::collections::HashSet<usize> = break_positions(&bt.text, rp, &cs_slash).into_iter().filter_map(|i| bt.to_para(i)).collect();
+    for c in clusters.iter_mut() {
         c.break_after = opps.contains(&c.end) || matches!(c.kind, ClKind::Object(_) | ClKind::Tab);
+    }
+    glue_objects(clusters);
+}
+
+/// An inline object that takes room on the line (an inline picture, equation, legacy form check
+/// box or inline shape) is a character of the word it touches: Word keeps it and the text right
+/// after it (no space between) on one line. Zero-size objects (float anchors, empty separators)
+/// keep their break.
+///
+/// Touching sized objects (only markers between them) go with that word as one unit, as in Word:
+/// `glue` is where the run of sized objects starts while only objects and markers follow it;
+/// markers between them and the text keep no break either.
+pub(crate) fn glue_objects(clusters: &mut [Cluster]) {
+    let mut glue: Option<usize> = None;
+    for i in 0..clusters.len() {
+        let Some(kind) = clusters.get(i).map(|c| (c.kind, c.adv > 0.0 || c.obj_h > 0.0)) else { break };
+        match kind {
+            (ClKind::Marker, _) => {}
+            (ClKind::Text, _) => {
+                for c in glue.and_then(|g| clusters.get_mut(g..i)).into_iter().flatten() {
+                    c.break_after = false;
+                }
+                glue = None;
+            }
+            (ClKind::Object(_), true) => glue = glue.or(Some(i)),
+            _ => glue = None,
+        }
     }
 }
 
@@ -578,7 +616,7 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
     // A bullet no installed font can draw would come from whatever icon font has its
     // private-use code (Font Awesome's Twitter logo at U+F081, #1683): it shows the level's
     // default bullet instead.
-    let fixed = undrawable_bullet(text, lvl, &rc)
+    let fixed = undrawable_bullet(b.db, text, lvl, &rc)
         .then(|| wordcraft_doc::numbering::default_bullet(usize::from(rp.numbering.map_or(0, |n| n.level))).to_string());
     let text: &str = fixed.as_deref().unwrap_or(text);
     // A Symbol/Wingdings bullet (U+F0B7…) is drawn as its Unicode equivalent when the font
@@ -610,9 +648,8 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
         }
         x += c.adv;
     }
-    let metric_notice = b.merge_metric_notices(cl.clusters.iter().map(|cluster| cluster.metric_notice));
-    let substituted_mask = cl.clusters.iter().fold(0u64, |acc, cluster| acc | cluster.substituted_mask);
-    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, metric_notice, substituted_mask })
+    let font_notice = b.merge_font_notices(cl.clusters.iter().map(|cluster| cluster.font_notice));
+    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, font_notice })
 }
 
 /// A label's clusters (in visual order) and the glyphs they index, shaped and taken back out of
@@ -685,14 +722,14 @@ fn shown_text(cx: &Cx) -> Option<String> {
 /// Each run's end byte and the installed East Asian font (`w:eastAsiaTheme` over `w:eastAsia`)
 /// it resolves to, `None` when none is resolved or it isn't installed. Empty when `wanted` is
 /// false or the text is ASCII, which has no East Asian characters to look the fonts up for.
-fn installed_east_asian_fonts(cx: &Cx, wanted: bool) -> Vec<(usize, Option<wordcraft_fonts::FaceRef>)> {
+fn installed_east_asian_fonts(cx: &Cx, db: &wordcraft_fonts::FontDb, wanted: bool) -> Vec<(usize, Option<wordcraft_fonts::FaceRef>)> {
     if !wanted || cx.p.text.is_ascii() {
         return Vec::new();
     }
     cx.p.run_ranges()
         .map(|(range, props)| {
             let rc = cx.res.char(props);
-            let face = super::chars::east_asian_font(cx.env.doc, &rc).map(|f| wordcraft_fonts::word::resolve(f, rc.bold, rc.italic));
+            let face = super::chars::east_asian_font(cx.env.doc, &rc).map(|f| wordcraft_fonts::word::resolve_in(db, f, rc.bold, rc.italic));
             (range.end, face.filter(|r| !r.substituted).map(|r| r.face))
         })
         .collect()
@@ -702,12 +739,18 @@ fn installed_east_asian_fonts(cx: &Cx, wanted: bool) -> Vec<(usize, Option<wordc
 pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     #[cfg(test)]
     crate::test_fonts();
+    layout_para_in(p, env, wordcraft_fonts::FontDb::global())
+}
+
+/// Lay out one paragraph against `db`.
+pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts::FontDb) -> ParaLayout {
     let doc = env.doc;
     let rp = paragraph_props(p, env);
     let res = Resolver { doc, style: p.props.style.as_deref(), table: env.table.map(|t| &t.chr) };
     let levels = bidi_levels(&p.text, rp.bidi);
     let b = Builder {
         env,
+        db,
         styles: Vec::new(),
         style_index: Default::default(),
         glyphs: Vec::new(),
@@ -715,14 +758,14 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         levels,
         shown: Vec::new(),
         substituted: Vec::new(),
-        metric_notices: Default::default(),
+        font_notices: Default::default(),
     };
     let mut cx =
         Cx { p, env, rp: &rp, res, math_props: doc.settings.math.clone().unwrap_or_default(), drop_first: drop_cap_char(p, &rp), shown: None };
     cx.shown = shown_text(&cx);
     let mut sh = Shaped::new(b, env.eq_number);
     let mark_rc = cx.res.char(&p.mark);
-    let mark_style = sh.b.style(&mark_rc, None, false);
+    let mark_style = sh.b.style(&mark_rc, None, false, false);
     for (range, props) in p.run_ranges() {
         sh.run(&cx, range, props);
     }
@@ -734,7 +777,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     let auto_space = if rp.snap_to_grid && env.grid.snap_all && env.grid.chars.is_some() {
         Vec::new()
     } else {
-        let ea = installed_east_asian_fonts(&cx, rp.auto_space_de || rp.auto_space_dn);
+        let ea = installed_east_asian_fonts(&cx, db, rp.auto_space_de || rp.auto_space_dn);
         // Runs come in order, so their ends rise: the run holding `at` is a binary search away.
         let ea_lacks = |at: usize, c: char| {
             ea.get(ea.partition_point(|(end, _)| *end <= at)).and_then(|(_, face)| *face).is_some_and(|f: wordcraft_fonts::FaceRef| !f.covers(c))
@@ -744,7 +787,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     let mut skip = sh.left.clone();
     skip.extend(sh.bare.iter().cloned());
     let bt = BreakText::new(&p.text, skip);
-    mark_break_opportunities(&mut sh.b.clusters, &bt, &rp);
+    mark_break_opportunities(&mut sh.b.clusters, &bt, &rp, &p.text, &sh.b.styles);
     let label = list_label(&cx, &mut sh.b, mark_style);
     let joined_cluster_starts = joined_cluster_starts(p, &sh.b.clusters);
     let Shaped {
@@ -767,7 +810,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     let mut pl = ParaLayout {
         rp,
         substituted: b.substituted,
-        metric_notices: b.metric_notices.sets,
+        font_notices: b.font_notices.sets,
         styles: b.styles,
         glyphs: b.glyphs,
         clusters: b.clusters,
@@ -806,7 +849,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     let gone = mark_left_out && (p.text.is_empty() || left.first() == Some(&(0..p.text.len())));
     pl.left_out = left;
     keep_graphemes_whole(&mut pl);
-    break_lines(&mut pl, env, mark_style, env.label.as_ref().map(|(_, l)| l));
+    break_lines(&mut pl, env, mark_style, env.label.as_ref().map(|(_, l)| l), &p.text);
     if gone {
         collapse(&mut pl);
     }
@@ -872,7 +915,7 @@ fn collapse(pl: &mut ParaLayout) {
     pl.label = None;
     // It draws nothing, so no font it asks for is shown in another (its label was shaped).
     pl.substituted.clear();
-    pl.metric_notices.clear();
+    pl.font_notices.clear();
     // Its shading and borders would be drawn across the page at no height.
     pl.rp.shading = None;
     pl.rp.borders = None;
@@ -903,22 +946,41 @@ fn word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara) -> Vec<usize> {
+/// The places a line of `text` may break after. `cs_slash(i)`: whether the slash at offset `i` is in
+/// a complex-script run (`w:cs`).
+fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_slash: &dyn Fn(usize) -> bool) -> Vec<usize> {
     let mut found = Vec::new();
+    // Measured in Word for Windows (compatibility modes 14 and 15, Thai in `w:cs` runs): a slash
+    // with Thai after it is a place to break after ("planning/" | "แผนการ", "2563/" | "แผนการ",
+    // ".../wiki/" | "ภาษาไทย"). One with Thai only before it is when the slash itself is in a
+    // `w:cs` run, as Thai text types it ("ปีงบประมาณ/" | "2563"), not when it is in a Latin run
+    // ("แผนการ" + "/planning" stays whole). Between Latin letters and digits it never is.
+    let thai = |c: Option<char>| c.is_some_and(|c| matches!(c, '\u{0e00}'..='\u{0e7f}'));
+    let next_char = |i: usize| text.get(i..).and_then(|t| t.chars().next());
+    let break_after_slash = |i: usize| {
+        text.get(..i).and_then(|t| t.strip_suffix('/')).is_some_and(|t| thai(next_char(i)) || (cs_slash(i - 1) && thai(t.chars().next_back())))
+            && next_char(i).is_some_and(char::is_alphanumeric)
+    };
     for (i, o) in unicode_linebreak::linebreaks(text) {
         // Word keeps "and/or" and web addresses whole: no break right after a slash before a letter,
-        // digit or underscore ("/_back"), nor after the question mark of a query ("/?type="), which
-        // takes an ASCII one (a question mark in CJK text keeps its break). A word too long for
-        // the line still breaks anywhere.
-        let next = text.get(i..).and_then(|t| t.chars().next());
+        // digit or underscore ("/_back"), unless Thai is next to it (above), nor after the question
+        // mark of a query ("/?type="), which takes an ASCII one (a question mark in CJK text keeps
+        // its break). A word too long for the line still breaks anywhere.
+        let next = next_char(i);
         let after_slash = match text.get(..i).and_then(|t| t.chars().next_back()) {
-            Some('/') => next.is_some_and(word_char),
+            Some('/') => next.is_some_and(word_char) && !break_after_slash(i),
             Some('?') => next.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'),
             _ => false,
         };
         if (o == unicode_linebreak::BreakOpportunity::Allowed || i < text.len()) && !after_slash {
             found.push(i);
         }
+    }
+    let thai_slash_breaks: Vec<usize> = text.match_indices('/').map(|(i, _)| i + 1).filter(|&i| break_after_slash(i)).collect();
+    if !thai_slash_breaks.is_empty() {
+        found.extend(thai_slash_breaks);
+        found.sort_unstable();
+        found.dedup();
     }
     // UAX #14 (LB13) also forbids a break between a space and a slash, so with the break after the
     // slash gone as well, "caption /word" had no break at all and the word split mid-letter. Word
@@ -934,6 +996,12 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara) -> Vec
     if !before_slash.is_empty() {
         found.extend(before_slash);
     }
+    // A `w:cs` slash between a Latin letter or digit and Thai goes with the Thai: Word breaks
+    // before it too ("planning" | "/แผนการ"), where LB13 forbids a break before a slash.
+    found.extend(text.match_indices('/').map(|(i, _)| i).filter(|&i| {
+        let prev = text.get(..i).and_then(|t| t.chars().next_back());
+        cs_slash(i) && thai(next_char(i + 1)) && prev.is_some_and(|c| c.is_alphanumeric() && !thai(Some(c)))
+    }));
     // Word breaks after a space whatever follows it, where UAX #14 keeps a space with a closing
     // bracket or punctuation after it (LB13: "x :=", "false );", "JDK} ,") and an opening bracket
     // with the space after it (LB14: "( word"). Measured in Word for Mac and Windows: the next line
@@ -950,7 +1018,9 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara) -> Vec
     // slash: add those positions back. Word keeps "fitness-/1589" whole, so a slash before a digit
     // gains no break. Word also breaks between two hyphens in a row ("--------" is a ruled line
     // that wraps at any hyphen), where UAX #14 keeps them together (LB21): without it a row of
-    // hyphens after a gap moves to the next line whole instead of filling the line first. Only
+    // hyphens after a gap moves to the next line whole instead of filling the line first. Word
+    // breaks before an opening guillemet too ("«North Ural»-" / "«Branch»", "Ural-" / "«Branch»"),
+    // where UAX #14 keeps a hyphen with a quotation mark after it (LB19). Only
     // U+002D is added here; a non-breaking hyphen (U+2011) and a minus sign (U+2212) stay
     // unbreakable, and the other dashes keep their ordinary UAX #14 breaks.
     let hyphen_breaks: Vec<usize> = text
@@ -962,6 +1032,9 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara) -> Vec
                 Some(n) if n.is_ascii_digit() => Some(i),
                 Some('/') => next.next().is_some_and(char::is_alphabetic).then_some(i),
                 Some('-') => Some(i),
+                // Only an opening «: a letter or digit follows it. In German and Danish quotes
+                // (»Haupt-« und) the « closes, and a break would strand it on the next line.
+                Some('«') => next.next().is_some_and(char::is_alphanumeric).then_some(i),
                 _ => None,
             }
         })
