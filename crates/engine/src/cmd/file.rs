@@ -511,6 +511,14 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let exact = super::md_source::text_to_save(s, &path, opts.markup);
     let rewritten = exact.is_none() && !s.md_file.is_empty() && super::md_source::is_markdown_file(&path);
     let doc = copy.as_ref().unwrap_or(&s.doc);
+    // Check the redirected destination once more at commit time: a file may have appeared there
+    // while the document was being prepared.
+    if renamed.is_some() && (as_copy || s.path.as_deref() != Some(path.as_path())) && crate::io::is_regular_file(&path).is_some() {
+        return Err(CmdError::Failed(format!(
+            "this document has macros, so it is saved as {}, and a file with that name already exists: choose another name",
+            path.display()
+        )));
+    }
     let mut metric_font_notices = None;
     let written = match &exact {
         Some(text) => crate::io::save_text_path_checked(&path, text, unchanged),
