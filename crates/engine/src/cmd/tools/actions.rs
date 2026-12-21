@@ -287,27 +287,44 @@ pub(super) fn link_to_previous(s: &mut Session, v: &Value) -> CmdResult {
     let own = *own_slot(s.doc.section_mut(block), footer, slot);
     let link = p::bool(v, "value").unwrap_or(own.is_some());
     if link && let Some(old_id) = own {
+        let editing_old = crate::cmd::page::hf_part(s).is_some_and(|(id, h)| id == old_id && h == !footer);
         *own_slot(s.doc.section_mut(block), footer, slot) = None;
         s.touch();
-        crate::cmd::page::follow_hf(s, page, true);
+        let shown_after = page.and_then(|pg| s.layout().pages.get(pg).and_then(|x| if footer { x.footer_story } else { x.header_story }));
+        if editing_old {
+            if let Some(inherited_id) = shown_after {
+                s.sel = Selection::caret(s.doc.end_of(StoryRef::Part(inherited_id)));
+            } else {
+                // No inherited header/footer exists in earlier sections: exit header/footer editing
+                // rather than creating a part in section 0 or stranding the caret in a removed part.
+                s.sel = s.hf_return.take().unwrap_or_else(|| Selection::caret(s.doc.start_of(StoryRef::Body)));
+                s.hf_section = None;
+            }
+        }
         let still_used = s.doc.sections().iter().any(|(_, sp)| {
             [sp.headers.default, sp.headers.first, sp.headers.even, sp.footers.default, sp.footers.first, sp.footers.even].contains(&Some(old_id))
         });
         if !still_used {
             s.doc.parts.remove(&old_id);
+            s.doc.prune_text_boxes();
         }
     } else if !link && own.is_none() {
         let kind = if footer { PartKind::Footer } else { PartKind::Header };
         let style = if footer { "Footer" } else { "Header" };
-        let blocks = shown
-            .and_then(|id| s.doc.parts.get(&id).map(|part| part.blocks.clone()))
-            .unwrap_or_else(|| vec![super::para_block(Paragraph::new().styled(style))]);
+        let (blocks, tb_remap) = match shown.and_then(|id| s.doc.parts.get(&id).map(|part| part.blocks.clone())) {
+            Some(source_blocks) => s.doc.clone_story_blocks(source_blocks)?,
+            None => (vec![super::para_block(Paragraph::new().styled(style))], Default::default()),
+        };
         let id = s.doc.try_add_part(kind, blocks)?;
         *own_slot(s.doc.section_mut(block), footer, slot) = Some(id);
         if let Some(old) = shown {
             for pos in [&mut s.sel.anchor, &mut s.sel.focus] {
                 if pos.story == StoryRef::Part(old) {
                     pos.story = StoryRef::Part(id);
+                } else if let StoryRef::Part(tb_id) = pos.story
+                    && let Some(&new_tb) = tb_remap.get(&tb_id)
+                {
+                    pos.story = StoryRef::Part(new_tb);
                 }
             }
         } else if crate::cmd::page::hf_part(s).is_some() {
@@ -324,6 +341,7 @@ pub(super) fn hf_nav(s: &mut Session, dir: i32) -> CmdResult {
     };
     crate::cmd::page::layout_for_hf(s);
     let cur_page = crate::cmd::page::hf_page(s);
+    let active_sec = crate::cmd::page::section_index_of_focus(s);
     let layout = s.layout();
     let mut targets: Vec<(usize, wordcraft_layout::HfSlot, usize, u32)> = Vec::new();
     for (page_idx, pg) in layout.pages.iter().enumerate() {
@@ -340,14 +358,30 @@ pub(super) fn hf_nav(s: &mut Session, dir: i32) -> CmdResult {
     let idx = cur_pg
         .and_then(|pg| targets.iter().position(|&(sec, slot, _, _)| sec == pg.section && slot == pg.hf_slot))
         .or_else(|| targets.iter().position(|&(_, _, _, id)| id == cur_id));
-    if let Some(i) = idx {
+    let target_idx = if let Some(i) = idx {
         let next_i = (i as isize + dir as isize).clamp(0, targets.len().saturating_sub(1) as isize) as usize;
-        if next_i != i {
-            let (target_sec, _, target_page, target_id) = targets[next_i];
-            s.page_hint = target_page;
-            s.hf_section = Some(target_sec);
-            s.sel = Selection::caret(s.doc.start_of(StoryRef::Part(target_id)));
+        (next_i != i).then_some(next_i)
+    } else if !targets.is_empty() {
+        let (sec, page) = match cur_pg {
+            Some(pg) => (pg.section, cur_page.unwrap_or(0)),
+            None => {
+                let page = layout.pages.iter().position(|pg| pg.section == active_sec).unwrap_or(s.page_hint);
+                (active_sec, page)
+            }
+        };
+        if dir < 0 {
+            targets.iter().rposition(|&(t_sec, _, t_pg, _)| t_sec < sec || (t_sec == sec && t_pg < page))
+        } else {
+            targets.iter().position(|&(t_sec, _, t_pg, _)| t_sec > sec || (t_sec == sec && t_pg > page))
         }
+    } else {
+        None
+    };
+    if let Some(next_i) = target_idx {
+        let (target_sec, _, target_page, target_id) = targets[next_i];
+        s.page_hint = target_page;
+        s.hf_section = Some(target_sec);
+        s.sel = Selection::caret(s.doc.start_of(StoryRef::Part(target_id)));
     }
     sel_result(s)
 }

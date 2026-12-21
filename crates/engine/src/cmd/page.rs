@@ -70,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let on = p::bool(v, "value").unwrap_or(!sect(s).title_page);
             let page = hf_page(s);
             let r = with_sect(s, |x| x.title_page = on)?;
-            follow_hf(s, page, false);
+            follow_hf(s, page);
             Ok(r)
         })
         .params(r#"{"value"?: bool} (without a value it toggles; a caret in a header or footer goes to the one its page shows now)"#),
@@ -79,7 +79,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let page = hf_page(s);
             s.doc.settings.even_odd_headers = p::bool(v, "value").unwrap_or(!s.doc.settings.even_odd_headers);
             s.touch();
-            follow_hf(s, page, false);
+            follow_hf(s, page);
             sel_result(s)
         })
         .params(r#"{"value"?: bool} (without a value it toggles; a caret in a header or footer goes to the one its page shows now)"#),
@@ -235,10 +235,8 @@ fn manual_hyphenation(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 /// After an option changed which header or footer `page` shows, a caret in one moves to the
-/// existing header or footer the page shows now. When `create_if_missing` is true (such as
-/// unlinking/linking away from a deleted part), a missing part is created in the same undo step
-/// so the caret never remains in a removed story.
-pub(crate) fn follow_hf(s: &mut Session, page: Option<usize>, create_if_missing: bool) {
+/// existing header or footer the page shows now.
+pub(crate) fn follow_hf(s: &mut Session, page: Option<usize>) {
     let (Some(page), Some((cur_id, header))) = (page, hf_part(s)) else { return };
     let shown = s.layout().pages.get(page).and_then(|pg| if header { pg.header_story } else { pg.footer_story });
     if shown == Some(cur_id) {
@@ -246,15 +244,7 @@ pub(crate) fn follow_hf(s: &mut Session, page: Option<usize>, create_if_missing:
     }
     if let Some(target_id) = shown {
         s.sel = Selection::caret(s.doc.end_of(StoryRef::Part(target_id)));
-        return;
     }
-    if !create_if_missing {
-        return;
-    }
-    let last = s.last_command.clone();
-    s.join_next_undo();
-    let _ = s.run(if header { "insert.createHeader" } else { "insert.createFooter" }, &json!({ "page": page }));
-    s.last_command = last;
 }
 
 /// Lays out when the caret is in a header or footer: which page shows it is known from the
@@ -424,11 +414,15 @@ pub(crate) fn with_sect(s: &mut Session, f: impl Fn(&mut SectionProps)) -> CmdRe
     if s.sel.focus.story != wordcraft_doc::StoryRef::Body {
         let _ = s.layout();
     }
-    for block in selected_section_ends(s) {
-        f(s.doc.section_mut(block));
+    let ends = selected_section_ends(s);
+    let block = ends.first().copied().unwrap_or(0);
+    for end in ends {
+        f(s.doc.section_mut(end));
     }
+    let idx = s.doc.section_index_of(block);
+    let result = s.doc.sections().get(idx).map(|(_, x)| (*x).clone()).unwrap_or_default();
     s.touch();
-    Ok(serde_json::to_value(sect(s)).unwrap_or(Value::Null))
+    Ok(serde_json::to_value(result).unwrap_or(Value::Null))
 }
 
 /// The text direction Layout › Text Direction would change: the caret cell's, the text box's,

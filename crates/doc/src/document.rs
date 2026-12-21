@@ -485,6 +485,81 @@ impl Document {
         Ok(id)
     }
 
+    /// Clones `blocks` and every `TextBox` story referenced by its shapes/groups (including nested
+    /// and chained text boxes) into independent `PartKind::TextBox` parts, returning the remapped
+    /// blocks and a map from original text-box part IDs to their newly created IDs.
+    pub fn clone_story_blocks(&mut self, mut blocks: Blocks) -> Result<(Blocks, std::collections::BTreeMap<u32, u32>)> {
+        let mut remap = std::collections::BTreeMap::new();
+        let mut queue: Vec<u32> = Vec::new();
+        let res = (|| -> Result<()> {
+            let mut root = true;
+            loop {
+                let (cur_part, mut cur_blocks) = if root {
+                    root = false;
+                    (None, std::mem::take(&mut blocks))
+                } else {
+                    let Some(new_id) = queue.pop() else { break };
+                    let Some(part) = self.parts.get_mut(&new_id) else { continue };
+                    let next_old = part.body.next;
+                    let taken = std::mem::take(&mut part.blocks);
+                    if let Some(next_old) = next_old {
+                        let next_new = Self::clone_tb_id(self, next_old, &mut remap, &mut queue)?;
+                        if let Some(part) = self.parts.get_mut(&new_id) {
+                            part.body.next = next_new;
+                        }
+                    }
+                    (Some(new_id), taken)
+                };
+
+                let mut to_clone: Vec<u32> = Vec::new();
+                for block in &cur_blocks {
+                    edit::each_para(block, 0, &mut |para| {
+                        for obj in &para.objects {
+                            for old_id in obj.text_boxes() {
+                                if !remap.contains_key(&old_id) && self.parts.get(&old_id).is_some_and(|p| p.kind == PartKind::TextBox) {
+                                    to_clone.push(old_id);
+                                }
+                            }
+                        }
+                    });
+                }
+                for old_id in to_clone {
+                    let _ = Self::clone_tb_id(self, old_id, &mut remap, &mut queue)?;
+                }
+                if !remap.is_empty() {
+                    for block in &mut cur_blocks {
+                        edit::each_para_mut(Arc::make_mut(block), 0, &mut |para| {
+                            for obj in &mut para.objects {
+                                for slot in obj.text_box_slots() {
+                                    if let Some(old_id) = *slot
+                                        && let Some(&new_id) = remap.get(&old_id)
+                                    {
+                                        *slot = Some(new_id);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                if let Some(new_id) = cur_part {
+                    if let Some(part) = self.parts.get_mut(&new_id) {
+                        part.blocks = cur_blocks;
+                    }
+                } else {
+                    blocks = cur_blocks;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            for new_id in remap.into_values() {
+                self.parts.remove(&new_id);
+            }
+            return Err(err);
+        }
+        Ok((blocks, remap))
+    }
+
     /// Count words like Word's status bar ([`crate::count_words`], plus generated numbered-list labels).
     pub fn word_count(&self) -> usize {
         self.story_word_count(StoryRef::Body)
@@ -621,6 +696,22 @@ impl Document {
                 _ => None,
             })
             .collect()
+    }
+
+    fn clone_tb_id(doc: &mut Document, old_id: u32, remap: &mut std::collections::BTreeMap<u32, u32>, queue: &mut Vec<u32>) -> Result<Option<u32>> {
+        if let Some(&new_id) = remap.get(&old_id) {
+            return Ok(Some(new_id));
+        }
+        let Some(old_part) = doc.parts.get(&old_id).filter(|p| p.kind == PartKind::TextBox).cloned() else {
+            return Ok(None);
+        };
+        let new_id = doc.try_add_part(PartKind::TextBox, old_part.blocks)?;
+        if let Some(part) = doc.parts.get_mut(&new_id) {
+            part.body = old_part.body;
+        }
+        remap.insert(old_id, new_id);
+        queue.push(new_id);
+        Ok(Some(new_id))
     }
 
     /// Drop the text box stories no box shows or links to any more (a deleted or cut box's text),

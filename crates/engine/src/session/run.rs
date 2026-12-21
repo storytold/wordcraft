@@ -555,9 +555,10 @@ impl Session {
         if !self.ime_origin && !no_op && (ime_outcome.content_changed || ime_outcome.state_changed || (!ime_outcome.classified && mutates)) {
             self.pending_ime_application_change = true;
         }
-        if sel_before.focus.story == StoryRef::Body && self.in_header_footer() {
+        let in_hf = crate::cmd::page::hf_part(self).is_some();
+        if sel_before.focus.story == StoryRef::Body && in_hf {
             self.hf_return = Some(sel_before.clone());
-        } else if sel_before.focus.story != StoryRef::Body && !self.in_header_footer() {
+        } else if sel_before.focus.story != StoryRef::Body && !in_hf {
             // Back in the body: a header or footer entered next starts its own return position
             // and section, so a stale one cannot steer its section commands.
             self.hf_section = None;

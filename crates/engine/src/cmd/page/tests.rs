@@ -995,3 +995,112 @@ fn hf_navigation_stays_within_headers_or_footers_across_sections() {
     assert_eq!(hf_page(&s), Some(0));
     assert_eq!(section_index_of_focus(&s), 0);
 }
+
+#[test]
+fn with_sect_returns_mutated_section_when_hf_section_is_none() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("one"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "two"})).unwrap();
+    s.run("insert.header", &json!({"text": "Shared"})).unwrap();
+    let shared = s.doc.sections()[1].1.headers.default.unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    // Section 1 has the shared header; section 2 inherits it. Point page_hint at page 1 with
+    // hf_section cleared so with_sect must keep the resolved section across s.touch().
+    s.doc.section_mut(0).headers.default = Some(shared);
+    s.doc.last_section.headers.default = None;
+    s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Part(shared)));
+    s.page_hint = 1;
+    s.hf_section = None;
+
+    let r = s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+    assert_eq!(r["titlePage"], true);
+    assert!(s.doc.sections()[1].1.title_page);
+    assert!(!s.doc.sections()[0].1.title_page);
+}
+
+#[test]
+fn unlink_clones_header_text_boxes_and_relink_without_inherited_does_not_create_section_one_part() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("one"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "two"})).unwrap();
+
+    // Section 1 owns a header containing a text box; section 2 inherits it.
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("insert.header", &json!({"text": "H1"})).unwrap();
+    let h1 = s.doc.sections()[0].1.headers.default.unwrap();
+    let tb1 = s.run("insert.textBox", &json!({"text": "Box1"})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    // Move to section 2's inherited header (inside the text box) and unlink.
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.editHeader", &json!({})).unwrap();
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Part(tb1)));
+    let r = s.run("layout.linkToPrevious", &json!({"value": false})).unwrap();
+    assert_eq!(r["linked"], false);
+
+    let h2 = s.doc.sections()[1].1.headers.default.unwrap();
+    assert_ne!(h2, h1);
+    let StoryRef::Part(tb2) = s.sel.focus.story else { panic!("caret should stay in copied text box") };
+    assert_ne!(tb2, tb1);
+    s.run("text.insert", &json!({"text": " edited"})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Part(tb1)), "Box1", "section 1 text box is untouched");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(tb2)), "Box1 edited");
+
+    // Re-link when section 1 has no header at all: never creates a part in section 1, removes h2/tb2,
+    // and exits back to the saved body selection.
+    s.doc.section_mut(0).headers.default = None;
+    s.touch();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    let body_pos = s.sel.focus.clone();
+    s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Part(h2)));
+    s.hf_return = Some(crate::Selection::caret(body_pos.clone()));
+    s.page_hint = 1;
+    s.hf_section = Some(1);
+
+    let r = s.run("layout.linkToPrevious", &json!({"value": true})).unwrap();
+    assert_eq!(r["linked"], true);
+    assert_eq!(s.doc.sections()[0].1.headers.default, None, "section 1 stays without a header");
+    assert_eq!(s.doc.sections()[1].1.headers.default, None);
+    assert!(!s.doc.parts.contains_key(&h2) && !s.doc.parts.contains_key(&tb2));
+    assert_eq!(s.sel.focus, body_pos);
+}
+
+#[test]
+fn hf_previous_from_hidden_header_and_close_from_anchored_text_box() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("one"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    let body_end = s.sel.focus.clone();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "two"})).unwrap();
+
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("insert.header", &json!({"text": "H1"})).unwrap();
+    let h1 = s.doc.sections()[0].1.headers.default.unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    // Close Header and Footer from inside a text box anchored in a header restores hf_return.
+    s.sel = crate::Selection::caret(body_end.clone());
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    assert_eq!(s.hf_return.as_ref().map(|sel| &sel.focus), Some(&body_end));
+    let tb = s.run("insert.textBox", &json!({"text": "InHeader"})).unwrap()["story"].as_u64().unwrap() as u32;
+    assert_eq!(s.sel.focus.story, StoryRef::Part(tb));
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, body_end, "closeHeader from anchored text box restores hf_return");
+
+    // Section 2 owns H2 in default slot, hidden because Different First Page is on.
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.header", &json!({"text": "H2"})).unwrap();
+    let h2 = s.doc.sections()[1].1.headers.default.unwrap();
+    s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+    s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Part(h2)));
+    s.page_hint = 1;
+    s.hf_section = Some(1);
+
+    s.run("hf.previous", &json!({})).unwrap();
+    assert_eq!(hf_part(&s), Some((h1, true)), "hf.previous moves from hidden H2 to visible H1");
+    assert_eq!(hf_page(&s), Some(0));
+}
