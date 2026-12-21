@@ -1230,6 +1230,16 @@ fn handle_transport(s: &mut Session, plugin: &str, incoming: Incoming, generatio
             }
             any
         }
+        Incoming::SyncLost => {
+            if let Some(running) = wordcraft_plugin::get(plugin) {
+                running.exited(generation);
+            }
+            if let Some(r) = s.collab.room.as_mut().filter(|r| r.plugin == plugin) {
+                r.state = RoomState::Offline;
+                r.message = Some(format!("{plugin} dropped queued changes: reconnecting"));
+            }
+            true
+        }
         Incoming::Overlong => {
             if let Some(running) = wordcraft_plugin::get(plugin) {
                 running.count_failure_from(generation, "a message larger than 64 MiB was dropped");

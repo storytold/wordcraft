@@ -35,6 +35,8 @@ pub enum Incoming {
     Overlong,
     /// The plugin flooded the app and was cut off.
     Flood,
+    /// Queued collaboration messages were evicted: the room must resynchronize.
+    SyncLost,
 }
 
 /// One pushed message and the plugin it came from.
@@ -66,14 +68,23 @@ pub(crate) fn push_from(plugin: &str, incoming: Incoming, generation: u64) {
 /// Adds one message to a queue under the count and byte budgets.
 fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, p: Pushed) {
     let size = queued_size(&p);
+    let mut lost_collab = false;
     while !q.is_empty() && (q.len() >= MAX_QUEUED || bytes.saturating_add(size) > MAX_QUEUED_BYTES) {
         if let Some(old) = q.pop_front() {
             *bytes = bytes.saturating_sub(queued_size(&old));
+            if matches!(&old.incoming, Incoming::Message(v) if v.get("method").and_then(Json::as_str).is_some_and(|m| m.starts_with("collab/"))) {
+                lost_collab = true;
+            }
         }
         log::warn!("plugin {}: the app isn't taking pushed messages; the oldest was dropped", p.plugin);
     }
     q.push_back(p);
     *bytes = bytes.saturating_add(size);
+    if lost_collab {
+        let plugin = q.back().map(|p| p.plugin.clone()).unwrap_or_default();
+        let generation = q.back().map_or(0, |p| p.generation);
+        q.push_back(Pushed { plugin, incoming: Incoming::SyncLost, generation });
+    }
 }
 
 /// A queued message's approximate footprint (JSON values dominate; small markers are tiny).
@@ -82,7 +93,7 @@ fn queued_size(p: &Pushed) -> usize {
         + match &p.incoming {
             Incoming::Message(v) => serde_json::to_vec(v).map_or(0, |b| b.len()),
             Incoming::Exited(s) => s.len(),
-            Incoming::Overlong | Incoming::Flood => 0,
+            Incoming::Overlong | Incoming::Flood | Incoming::SyncLost => 0,
         }
 }
 
