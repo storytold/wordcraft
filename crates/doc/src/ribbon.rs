@@ -103,15 +103,29 @@ impl Ribbon {
     /// Removes the button `id`, and its group and tab when they are left empty. Whether it was there.
     pub fn remove_button(&mut self, id: &str) -> bool {
         let mut found = false;
-        for t in &mut self.tabs {
-            for g in &mut t.groups {
-                let before = g.buttons.len();
-                g.buttons.retain(|b| b.id != id);
-                found |= g.buttons.len() != before;
+        let mut empty_tabs = Vec::new();
+        for (ti, t) in self.tabs.iter_mut().enumerate() {
+            let mut emptied = Vec::new();
+            for (gi, g) in t.groups.iter_mut().enumerate() {
+                if g.buttons.iter().any(|b| b.id == id) {
+                    found = true;
+                    g.buttons.retain(|b| b.id != id);
+                    if g.buttons.is_empty() {
+                        emptied.push(gi);
+                    }
+                }
             }
-            t.groups.retain(|g| !g.buttons.is_empty());
+            let touched = !emptied.is_empty();
+            for gi in emptied.into_iter().rev() {
+                t.groups.remove(gi);
+            }
+            if touched && t.groups.is_empty() {
+                empty_tabs.push(ti);
+            }
         }
-        self.tabs.retain(|t| !t.groups.is_empty());
+        for ti in empty_tabs.into_iter().rev() {
+            self.tabs.remove(ti);
+        }
         found
     }
 }

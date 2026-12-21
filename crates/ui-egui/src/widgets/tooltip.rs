@@ -88,8 +88,13 @@ pub(super) fn show_hint(resp: &Response, title: &str, notes: &[String]) {
         let pointer_over_other = ctx.data(|d| d.get_temp::<u64>(hover_key)).is_some_and(|p| p + 1 >= pass);
         if waited < delay {
             ctx.request_repaint_after_secs(delay - waited);
-        } else if !resp.hovered() && pointer_idle && !pointer_over_other && !egui::Popup::is_any_open(ctx) {
-            egui::Tooltip::for_widget(resp).show(add);
+        } else if !resp.hovered() && !pointer_over_other && !egui::Popup::is_any_open(ctx) {
+            if pointer_idle {
+                egui::Tooltip::for_widget(resp).show(add);
+            } else {
+                let moved = ctx.input(|i| i.pointer.time_since_last_movement());
+                ctx.request_repaint_after_secs((2.0 - moved).max(0.01));
+            }
         }
     }
 }

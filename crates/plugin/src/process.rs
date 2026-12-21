@@ -225,7 +225,7 @@ mod native {
                                         push::push_from(&rid, Incoming::Overlong, marker);
                                         continue;
                                     }
-                                    push::push(&rid, Incoming::Message(msg));
+                                    push::push_from(&rid, Incoming::Message(msg), marker);
                                 } else if inbox.send(Ok(msg)).is_err() {
                                     break;
                                 }
