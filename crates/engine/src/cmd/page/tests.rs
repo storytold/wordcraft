@@ -1384,7 +1384,43 @@ fn re_entering_header_chain_preserves_downstream_slice() {
         })
         .collect();
     assert_eq!(copied_boxes.len(), 2);
+    assert_eq!(s.doc.plain_text(StoryRef::Part(copied_boxes[0])).trim_end(), "TopHdr");
     assert_eq!(s.doc.plain_text(StoryRef::Part(copied_boxes[1])), "BottomHdr");
+    assert_eq!(s.doc.parts[&hdr_a].body.next, Some(body_b));
+}
+
+#[test]
+fn header_head_exiting_to_body_bounds_copied_text_on_unlink() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("s0"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "s1"})).unwrap();
+
+    s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+    let body_b = s.run("insert.textBox", &json!({"width": 144.0, "height": 72.0})).unwrap()["story"].as_u64().unwrap() as u32;
+
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    let hdr_a = s.run("insert.textBox", &json!({"width": 144.0, "height": 18.0})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("text.insert", &json!({"text": "HeaderSlice\nBodyOnly"})).unwrap();
+    s.doc.parts.get_mut(&hdr_a).unwrap().body.next = Some(body_b);
+    s.touch();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    s.run("insert.editHeader", &json!({"page": 1})).unwrap();
+    s.run("layout.linkToPrevious", &json!({"value": false})).unwrap();
+    let own_s1 = s.doc.sections()[1].1.headers.default.unwrap();
+    let copied_head = s.doc.parts[&own_s1]
+        .blocks
+        .iter()
+        .find_map(|b| match &**b {
+            wordcraft_doc::Block::Para(p) => p.objects.iter().find_map(|o| o.text_boxes().into_iter().next()),
+            _ => None,
+        })
+        .unwrap();
+    let text = s.doc.plain_text(StoryRef::Part(copied_head));
+    assert_eq!(text.trim_end(), "HeaderSlice");
+    assert!(!text.contains("BodyOnly"), "body-bound continuation must not leak into unlinked header copy: {text:?}");
+    assert_eq!(s.doc.parts[&copied_head].body.next, None);
     assert_eq!(s.doc.parts[&hdr_a].body.next, Some(body_b));
 }
 

@@ -301,7 +301,11 @@ fn external_chain_slices(
                 connected_to_local_head = false;
                 continue;
             }
-            if connected_to_local_head {
+            let mut tail = i;
+            while chain.get(tail + 1).is_some_and(|next_id| local_boxes.contains(next_id)) {
+                tail += 1;
+            }
+            if connected_to_local_head && tail + 1 == chain.len() {
                 continue;
             }
             match layout.chain_slices.get(&id) {
@@ -309,10 +313,6 @@ fn external_chain_slices(
                     out.insert(id, Vec::new());
                 }
                 Some(Some(slice)) => {
-                    let mut tail = i;
-                    while chain.get(tail + 1).is_some_and(|next_id| local_boxes.contains(next_id)) {
-                        tail += 1;
-                    }
                     let end = (i..=tail).rev().find_map(|k| layout.chain_slices.get(&chain[k]).and_then(|s| s.as_ref())).and_then(|s| s.end.as_ref());
                     out.insert(id, slice_head_story(doc, slice.head, slice.start.as_ref(), end));
                 }
