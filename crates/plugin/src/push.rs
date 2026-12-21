@@ -70,6 +70,13 @@ fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, p: Pushed) {
     let size = queued_size(&p);
     let mut lost_collab = None;
     while !q.is_empty() && (q.len() >= MAX_QUEUED || bytes.saturating_add(size) > MAX_QUEUED_BYTES) {
+        if q.front().is_some_and(|p| matches!(p.incoming, Incoming::SyncLost)) {
+            // The sync-loss marker is the one message that must survive the budget.
+            if let Some(p) = q.pop_front() {
+                q.push_back(p);
+            }
+            break;
+        }
         if let Some(old) = q.pop_front() {
             *bytes = bytes.saturating_sub(queued_size(&old));
             if matches!(&old.incoming, Incoming::Message(v) if v.get("method").and_then(Json::as_str).is_some_and(|m| m.starts_with("collab/"))) {
