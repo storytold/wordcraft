@@ -1056,13 +1056,17 @@ pub fn missing(id: &str) -> Vec<requires::Missing> {
 /// installed). Bounded by [`requires::MAX_DEPTH`] and cycles.
 pub fn requirements(id: &str) -> Result<Json, String> {
     let p = get(id).ok_or_else(|| format!("no plugin `{id}` is loaded"))?;
-    fn tree(p: &Plugin, seen: &mut Vec<String>, depth: usize) -> Vec<Json> {
+    fn tree(p: &Plugin, seen: &mut Vec<String>, depth: usize, budget: &mut usize) -> Vec<Json> {
         p.manifest
             .requires
             .addins
             .iter()
             .map(|r| {
                 let dep = get(&r.id);
+                if *budget == 0 {
+                    return json!({"id": r.id, "name": r.label(), "state": "limit", "children": []});
+                }
+                *budget -= 1;
                 let mut node = json!({
                     "id": r.id, "name": dep.as_ref().map(|d| d.manifest.name.clone()).unwrap_or_else(|| r.label()),
                     "need": r.need(), "have": dep.as_ref().map(|d| d.manifest.version.clone()),
@@ -1074,7 +1078,7 @@ pub fn requirements(id: &str) -> Result<Json, String> {
                     && !seen.contains(&r.id)
                 {
                     seen.push(r.id.clone());
-                    node["children"] = Json::Array(tree(&d, seen, depth + 1));
+                    node["children"] = Json::Array(tree(&d, seen, depth + 1, budget));
                     seen.pop();
                 }
                 node
@@ -1082,11 +1086,12 @@ pub fn requirements(id: &str) -> Result<Json, String> {
             .collect()
     }
     let mut seen = vec![id.to_string()];
+    let mut budget = 10_000usize;
     Ok(json!({
         "id": id,
         "satisfied": !p.is_blocked(),
         "blockedBy": p.blocked_by(),
-        "tree": tree(&p, &mut seen, 0),
+        "tree": tree(&p, &mut seen, 0, &mut budget),
     }))
 }
 
