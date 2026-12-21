@@ -27,7 +27,7 @@
 
   // Microsoft's CDNs (any script there) and npm copies of @microsoft/office-js.
   var CDN = /^https?:\/\/(appsforoffice\.microsoft\.com|officeapis\.public\.onecdn\.static\.microsoft|[a-z0-9.-]+\.officeapps\.live\.com)\//i;
-  var NPM = /\/@microsoft\/office-js\/.*\.js([?#].*)?$/i;
+  var NPM = /\/@microsoft\/office-js(@[^/]+)?\/.*\.js([?#].*)?$/i;
   var EMPTY = "data:text/javascript,%2F*%20WordCraft%3A%20Office.js%20is%20built%20in%20*%2F";
   function isOfficeJs(url) {
     var u = String(url || "");

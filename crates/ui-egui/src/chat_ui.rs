@@ -175,7 +175,7 @@ pub fn button(app: &mut WordApp, ui: &mut Ui, control_h: f32) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
     }
     let name = if unread > 0 { crate::i18n::fmt(tl!("Chat, {count} unread"), &[("count", &unread.to_string())]) } else { tl!("Chat").to_string() };
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &name));
     if resp.on_hover_text(name.clone()).clicked() {
         let _ = app.run("view.chat", json!({}));
         if app.session.view.chat_pane {

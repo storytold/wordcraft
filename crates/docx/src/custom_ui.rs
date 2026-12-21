@@ -132,6 +132,11 @@ fn visible(e: &El) -> bool {
     !matches!(e.attr("visible"), Some("false" | "0"))
 }
 
+/// Whether an element is enabled (`enabled`, default true).
+fn enabled(e: &El) -> bool {
+    !matches!(e.attr("enabled"), Some("false" | "0"))
+}
+
 /// The macro buttons of any ribbon part, wherever they sit in a group (menus and split buttons
 /// included), for showing a ribbon that isn't modelled. Buttons without a fixed label are named
 /// by their id; built-in commands (`idMso`) and buttons without `onAction` are left out.
@@ -171,14 +176,14 @@ pub fn parse_buttons(bytes: &[u8]) -> Ribbon {
 }
 
 fn collect(e: &El, out: &mut Vec<RibbonButton>, depth: usize) {
-    if depth > 8 || !visible(e) {
+    if depth > 8 || !visible(e) || !enabled(e) {
         return;
     }
     for c in els(e) {
         if out.len() >= MAX_RIBBON_ITEMS {
             return;
         }
-        if name(c) == "button" && c.attr("idMso").is_none() && visible(c) {
+        if name(c) == "button" && c.attr("idMso").is_none() && visible(c) && enabled(c) {
             let large = c.attr("size") == Some("large");
             if let Some(mut b) = button(c, c.attr("id").or(c.attr("idQ")).unwrap_or(""), large) {
                 if b.label.is_empty() {

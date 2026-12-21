@@ -272,8 +272,10 @@ pub fn show(app: &mut WordApp, ctx: &egui::Context) {
         ui.set_max_width(if wide { 760.0 } else { 560.0 });
         action = body(ui, &mut d);
     });
-    if shown.is_some() {
+    if let Some(shown) = &shown {
         crate::office_dialog::count_dialog_frame(ctx, id);
+        ctx.move_to_top(shown.response.layer_id);
+        ctx.memory_mut(|m| m.set_modal_layer(shown.response.layer_id));
     }
     if !open {
         action = Action::Close;
