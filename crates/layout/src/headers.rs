@@ -276,7 +276,7 @@ pub(crate) fn header_table_areas(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<Rect> {
     let base = hf.defining_width(false, page.section, Some(id));
     let counters = std::mem::take(&mut ctx.counters);
     let boxes = std::mem::take(&mut ctx.boxes);
-    let chains = std::mem::take(&mut ctx.chains);
+    let mut chains = std::mem::take(&mut ctx.chains);
     let fields = ctx.fields.clone();
     let grid = std::mem::take(&mut ctx.grid);
     let track = std::mem::replace(&mut ctx.track_totals, false);
@@ -290,6 +290,9 @@ pub(crate) fn header_table_areas(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<Rect> {
     });
     ctx.counters = counters;
     ctx.boxes = boxes;
+    for (k, v) in std::mem::take(&mut ctx.chains.slices) {
+        chains.slices.entry(k).or_insert(v);
+    }
     ctx.chains = chains;
     ctx.fields = fields;
     ctx.grid = grid;

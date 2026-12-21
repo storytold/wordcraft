@@ -1351,3 +1351,100 @@ fn link_to_previous_from_continuous_break_body_uses_own_section_slot() {
     assert!(s1.headers.default.is_some(), "body caret in continuous section 1 should unlink Default slot");
     assert_eq!(s1.headers.first, None, "must not populate unused First slot of continuous section 1");
 }
+
+#[test]
+fn re_entering_header_chain_preserves_downstream_slice() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("s0"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "s1"})).unwrap();
+
+    s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+    let body_b = s.run("insert.textBox", &json!({"width": 144.0, "height": 18.0})).unwrap()["story"].as_u64().unwrap() as u32;
+
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    let hdr_a = s.run("insert.textBox", &json!({"width": 144.0, "height": 18.0})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("text.insert", &json!({"text": "TopHdr\nMidBody\nBottomHdr"})).unwrap();
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Part(s.doc.sections()[0].1.headers.default.unwrap())));
+    let hdr_c = s.run("insert.textBox", &json!({"width": 144.0, "height": 72.0})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.doc.parts.get_mut(&hdr_a).unwrap().body.next = Some(body_b);
+    s.doc.parts.get_mut(&body_b).unwrap().body.next = Some(hdr_c);
+    s.touch();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    s.run("insert.editHeader", &json!({"page": 1})).unwrap();
+    s.run("layout.linkToPrevious", &json!({"value": false})).unwrap();
+    let own_s1 = s.doc.sections()[1].1.headers.default.unwrap();
+    let copied_boxes: Vec<u32> = s.doc.parts[&own_s1]
+        .blocks
+        .iter()
+        .flat_map(|b| match &**b {
+            wordcraft_doc::Block::Para(p) => p.objects.iter().flat_map(|o| o.text_boxes()).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(copied_boxes.len(), 2);
+    assert_eq!(s.doc.plain_text(StoryRef::Part(copied_boxes[1])), "BottomHdr");
+    assert_eq!(s.doc.parts[&hdr_a].body.next, Some(body_b));
+}
+
+#[test]
+fn link_to_previous_no_value_on_own_default_fallback_is_disabled() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("p1"));
+    for p in ["p2", "p3", "p4"] {
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("insert.pageBreak", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": p})).unwrap();
+    }
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("insert.header", &json!({"text": "S0"})).unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "s1p1"})).unwrap();
+    s.run("insert.pageBreak", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "s1p2"})).unwrap();
+    s.run("layout.differentOddEven", &json!({"value": true})).unwrap();
+    let odd_s1 = s.layout().pages.iter().position(|p| p.section == 1 && !p.number.is_multiple_of(2)).unwrap();
+    let even_s1 = s.layout().pages.iter().position(|p| p.section == 1 && p.number.is_multiple_of(2)).unwrap();
+    s.run("insert.editHeader", &json!({"page": odd_s1})).unwrap();
+    s.run("insert.header", &json!({"text": "S1Def"})).unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    s.run("insert.editHeader", &json!({"page": even_s1})).unwrap();
+    assert!(s.run("layout.linkToPrevious", &json!({})).is_err(), "no-value toggle on own default fallback must be rejected");
+    assert_eq!(s.doc.sections()[1].1.headers.even, None, "must not create an Even variant when unpressed toggle is clicked");
+}
+
+#[test]
+fn follower_slice_keeps_full_line_start_when_wider_than_head() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("s0"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "s1"})).unwrap();
+
+    s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+    let head = s.run("insert.textBox", &json!({"width": 50.0, "height": 36.0})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("text.insert", &json!({"text": "word1\nword2 word3 word4"})).unwrap();
+
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    let follower = s.run("insert.textBox", &json!({"width": 220.0, "height": 72.0})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.doc.parts.get_mut(&head).unwrap().body.next = Some(follower);
+    s.touch();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    s.run("insert.editHeader", &json!({"page": 1})).unwrap();
+    s.run("layout.linkToPrevious", &json!({"value": false})).unwrap();
+    let own_s1 = s.doc.sections()[1].1.headers.default.unwrap();
+    let copied = s.doc.parts[&own_s1]
+        .blocks
+        .iter()
+        .find_map(|b| match &**b {
+            wordcraft_doc::Block::Para(p) => p.objects.iter().find_map(|o| o.text_boxes().into_iter().next()),
+            _ => None,
+        })
+        .unwrap();
+    let copied_text = s.doc.plain_text(StoryRef::Part(copied));
+    assert!(copied_text.contains("word2 word3 word4"), "wider follower copy must start at its displayed line start, got {copied_text:?}");
+}

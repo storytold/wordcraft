@@ -295,11 +295,13 @@ fn external_chain_slices(
         return out;
     }
     for chain in doc.text_box_chains() {
-        if chain.first().is_none_or(|head| local_boxes.contains(head)) {
-            continue;
-        }
+        let mut connected_to_local_head = true;
         for (i, &id) in chain.iter().enumerate() {
             if !local_boxes.contains(&id) {
+                connected_to_local_head = false;
+                continue;
+            }
+            if connected_to_local_head {
                 continue;
             }
             match layout.chain_slices.get(&id) {
@@ -344,10 +346,10 @@ pub(super) fn link_to_previous(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
 
-    let link = p::bool(v, "value").unwrap_or(own.is_some());
-    if link && own_fallback {
+    if own_fallback && p::bool(v, "value") != Some(false) {
         return Err(CmdError::Disabled("the page shows this section's own default header/footer".into()));
     }
+    let link = p::bool(v, "value").unwrap_or(own.is_some());
     if link && let Some(old_id) = own {
         let editing_old = crate::cmd::page::hf_part(s).is_some_and(|(id, h)| id == old_id && h == !footer);
         *own_slot(s.doc.section_mut(block), footer, slot) = None;

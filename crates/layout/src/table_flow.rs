@@ -42,7 +42,7 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
     let base = hf.defining_width(true, page.section, Some(id));
     let counters = std::mem::take(&mut ctx.counters);
     let boxes = std::mem::take(&mut ctx.boxes);
-    let chains = std::mem::take(&mut ctx.chains);
+    let mut chains = std::mem::take(&mut ctx.chains);
     let fields = ctx.fields.clone();
     let grid = std::mem::take(&mut ctx.grid);
     let track = std::mem::replace(&mut ctx.track_totals, false);
@@ -63,6 +63,9 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
     });
     ctx.counters = counters;
     ctx.boxes = boxes;
+    for (k, v) in std::mem::take(&mut ctx.chains.slices) {
+        chains.slices.entry(k).or_insert(v);
+    }
     ctx.chains = chains;
     ctx.fields = fields;
     ctx.grid = grid;
