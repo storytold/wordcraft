@@ -121,9 +121,10 @@ A story map: `kind` (`header`, `footer`, `footnote`, `endnote`, `textBox`), `con
 `initials`, `date`, `parent` (replies), `resolved`, `durableId`, `dateUtc`, each its own key.
 
 Story (part), comment and list ids are integers below 2³². Ids below 65,536 are the document's
-when it was shared. In a session WordCraft makes new ones in its own block of 65,536 ids from
-65,536 × (1 + clientId mod 32,767), never giving one twice (an id an undo gave up isn't reused),
-so two people adding a footnote, a comment or a list at once never collide. Stories and
+when it was shared. In a session WordCraft makes new ones in its own block of 65,536 ids derived
+from a hash of the full client id (65,521 blocks), and never gives one twice (an id an undo gave
+up isn't reused), so two people adding a footnote, a comment or a list at once do not share a
+block unless their hashes collide (about 1 in 65,521 per pair). Stories and
 comments are read together, so updates arriving out of order can't hide one behind another's id.
 
 ### Edits

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use wordcraft_doc::para::InlineObject;
 use wordcraft_doc::{Block, CharProps, Comment, Document, Paragraph, PartKind, Path, Pos, StoryRef, Table, para_block};
 
-use crate::{CollabError, Replica, canonical};
+use crate::{CollabError, Replica, canonical, id_space};
 
 fn doc_of(lines: &[&str]) -> Document {
     let mut d = Document::new();
@@ -119,6 +119,13 @@ fn stories_comments_styles_and_lists_travel() {
     assert_eq!(a.parts.values().filter(|p| p.kind == PartKind::Footnote).count(), 2);
     assert_eq!(a.numbering.nums.len(), 2);
     assert_eq!(b.styles.default_chr.size, Some(13.0));
+}
+
+#[test]
+fn id_blocks_do_not_repeat_for_far_apart_client_ids() {
+    assert_ne!(id_space(1), id_space(32_768));
+    assert_ne!(id_space(2), id_space(32_769));
+    assert_ne!(id_space(1), id_space(65_522));
 }
 
 #[test]

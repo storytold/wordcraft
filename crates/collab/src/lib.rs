@@ -114,10 +114,17 @@ pub fn new_client_id() -> u64 {
 }
 
 /// The first id of the block of 65,536 story and comment ids a client creates new ones in
-/// (schema 1, "Ids"): 65,536 × (1 + clientId mod 32,767). Ids below 65,536 are the ones the
-/// document had when it was shared, so a room's peers never pick the same new id.
+/// (schema 1, "Ids"). The block is a hash of the whole 53-bit client id over 65,521 blocks, so
+/// ids 32,767 apart do not share one; a collision needs a 1-in-65,521 hash collision rather than
+/// a fixed offset. Ids below 65,536 are the document's when it was shared.
 pub fn id_space(client_id: u64) -> u32 {
-    ((client_id % 32_767) as u32 + 1) << 16
+    let mut x = client_id ^ 0x9e37_79b9_7f4a_7c15;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    ((x % 65_521) as u32 + 1) << 16
 }
 
 #[cfg(test)]
