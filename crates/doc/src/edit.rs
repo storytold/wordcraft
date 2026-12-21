@@ -1301,18 +1301,40 @@ impl Document {
             media.insert(key.clone(), self.add_media(data.to_vec(), ext));
         }
         let next_abs = self.numbering.abstracts.iter().map(|a| a.id.saturating_add(1)).max().unwrap_or(0);
+        // Take the room's id space for imported numbering, so two peers adopting the same file
+        // do not both make the same num ids.
+        let mut taken: Vec<u32> = self.numbering.abstracts.iter().map(|a| a.id).collect();
+        let abs_ids: Vec<u32> = (0..src.numbering.abstracts.len())
+            .map(|_| {
+                let id =
+                    self.id_space.next(taken.iter().copied(), next_abs).unwrap_or_else(|| taken.iter().copied().max().unwrap_or(0).saturating_add(1));
+                taken.push(id);
+                self.id_space.take(id);
+                id
+            })
+            .collect();
         let mut abs_map = BTreeMap::new();
         for (i, a) in src.numbering.abstracts.iter().enumerate() {
-            let id = next_abs.saturating_add(i as u32);
+            let id = abs_ids[i];
             abs_map.insert(a.id, id);
             let mut a = crate::numbering::AbstractNum { id, ..a.clone() };
             a.levels.iter_mut().for_each(|l| restyle(&mut l.style));
             Arc::make_mut(&mut self.numbering).abstracts.push(a);
         }
         let next_num = self.numbering.nums.iter().map(|n| n.id.saturating_add(1)).max().unwrap_or(1).max(1);
+        let mut taken: Vec<u32> = self.numbering.nums.iter().map(|n| n.id).collect();
+        let num_ids: Vec<u32> = (0..src.numbering.nums.len())
+            .map(|_| {
+                let id =
+                    self.id_space.next(taken.iter().copied(), next_num).unwrap_or_else(|| taken.iter().copied().max().unwrap_or(1).saturating_add(1));
+                taken.push(id);
+                self.id_space.take(id);
+                id
+            })
+            .collect();
         let mut nums = BTreeMap::new();
         for (i, n) in src.numbering.nums.iter().enumerate() {
-            let id = next_num.saturating_add(i as u32);
+            let id = num_ids[i];
             nums.insert(n.id, id);
             let abstract_id = abs_map.get(&n.abstract_id).copied().unwrap_or(n.abstract_id);
             let mut n = crate::numbering::Num { id, abstract_id, ..n.clone() };
