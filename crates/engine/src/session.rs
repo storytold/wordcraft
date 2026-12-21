@@ -264,6 +264,9 @@ pub struct Session {
     pub(crate) depth: u32,
     /// The add-in whose task pane is calling `office.sync` (settings privacy).
     pub(crate) office_caller: Option<String>,
+    /// Running a command against another document temporarily (`with_document`): don't end the
+    /// home document's live session.
+    pub(crate) temporary_document: bool,
     /// The recovery worker every open document's copy is kept through (desktop hosts only).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) recovery: Option<crate::recovery::Recovery>,

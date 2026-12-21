@@ -148,6 +148,7 @@ impl Session {
             ime_origin: false,
             depth: 0,
             office_caller: None,
+            temporary_document: false,
             collab: Default::default(),
             cache,
             layout,

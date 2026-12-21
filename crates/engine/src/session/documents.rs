@@ -275,6 +275,7 @@ impl Session {
             collab: _,
             depth: _,
             office_caller: _,
+            temporary_document: _,
             review_target: _,
             user_dict_path: _,
             default_user_dict_path: _,
@@ -676,7 +677,9 @@ impl Session {
     /// document that was active. An id that isn't open is an error and `f` doesn't run.
     pub fn with_document<R>(&mut self, id: u64, f: impl FnOnce(&mut Session) -> R) -> Result<R, CmdError> {
         let home = self.document_id;
+        let temporary = self.temporary_document;
         self.switch_to(id)?;
+        self.temporary_document = true;
         // The queue drops its oldest entries when full, so `f`'s requests are told apart by
         // collecting them on their own rather than by position.
         let earlier = std::mem::take(&mut self.ui_requests);
@@ -693,6 +696,7 @@ impl Session {
         if self.document_id != home && self.is_open(home) {
             self.switch_to(home)?;
         }
+        self.temporary_document = temporary;
         Ok(r)
     }
 

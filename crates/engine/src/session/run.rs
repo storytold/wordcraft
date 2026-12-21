@@ -137,7 +137,7 @@ impl Session {
         } else if self.document_id == document_before {
             (self.pending, self.pending_at) = waiting_before;
         }
-        if self.depth == 0 && self.collab.room.is_some() {
+        if self.depth == 0 && self.collab.room.is_some() && !self.temporary_document {
             crate::collab::after_command(self, joins && result.is_ok());
             if result.is_ok()
                 && let Some(e) = self.collab.flush_error.take()

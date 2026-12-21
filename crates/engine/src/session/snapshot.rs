@@ -227,6 +227,7 @@ impl Session {
             collab: _,
             depth: _,
             office_caller: _,
+            temporary_document: _,
             #[cfg(not(target_arch = "wasm32"))]
                 recovery: _,
             #[cfg(not(target_arch = "wasm32"))]
