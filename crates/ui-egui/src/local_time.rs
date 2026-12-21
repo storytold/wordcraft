@@ -29,6 +29,12 @@ pub(crate) fn comment_time(c: &wordcraft_doc::Comment) -> String {
     stamp(&c.date, c.date_utc.as_deref(), offset_minutes)
 }
 
+/// A UTC timestamp such as Google Drive's `modifiedTime` (`2026-11-09T10:00:00.000Z`) as
+/// `YYYY-MM-DD HH:MM` in local time; empty when it isn't a date.
+pub(crate) fn utc_time(rfc3339: &str) -> String {
+    stamp(rfc3339, Some(rfc3339), offset_minutes)
+}
+
 /// A tracked change's time for its hover tip, read as [`comment_time`] reads a comment: the UTC
 /// time (`date_utc`, Word's `w16du:dateUtc`, which WordCraft keeps for the changes it makes) wins
 /// and shows in local time. Without it (`w:date` only), Word writes local time there with a `Z`

@@ -70,6 +70,7 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("clear", include_bytes!("../icons/clear.svg")),
     ("wordcraft.close", include_bytes!("../icons/close.svg")),
     ("closeOutline", include_bytes!("../icons/closeOutline.svg")),
+    // Google Drive's File page: a plain cloud with an arrow up into it (generic; no service's logo).
     ("colWidth", include_bytes!("../icons/colWidth.svg")),
     ("colors", include_bytes!("../icons/colors.svg")),
     ("columns", include_bytes!("../icons/columns.svg")),
@@ -235,6 +236,7 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("railBack", include_bytes!("../icons/railBack.svg")),
     ("railBackRtl", include_bytes!("../icons/railBackRtl.svg")),
     ("railClose", include_bytes!("../icons/railClose.svg")),
+    ("railDrive", include_bytes!("../icons/railDrive.svg")),
     ("railExport", include_bytes!("../icons/railExport.svg")),
     ("railHome", include_bytes!("../icons/railHome.svg")),
     ("railInfo", include_bytes!("../icons/railInfo.svg")),
