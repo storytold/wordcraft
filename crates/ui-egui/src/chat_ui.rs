@@ -33,8 +33,8 @@ pub struct ChatUi {
     pub reply_to: Option<String>,
     /// The (own) message the draft edits.
     pub editing: Option<String>,
-    /// Messages already seen: (document, number of messages, when cleared).
-    seen: (u64, usize, Option<i64>),
+    /// Messages already seen: (document, last message id, when cleared).
+    seen: (u64, Option<String>, Option<i64>),
     /// Draft, reply and edit targets per document, so a window switch does not mix them.
     compositions: std::collections::HashMap<u64, (String, Option<String>, Option<String>)>,
     /// New messages from others since the panel was last open.
@@ -89,13 +89,14 @@ fn prefix_len_ignore_case(s: &str, prefix: &str) -> Option<usize> {
 pub fn track(app: &mut WordApp) {
     let now = crate::now_ms();
     let doc = app.session.document_id();
-    let (len, cleared) = (app.session.doc.chat.messages.len(), app.session.doc.chat.cleared_at);
+    let last = app.session.doc.chat.messages.last().map(|m| m.id.clone());
+    let cleared = app.session.doc.chat.cleared_at;
     let open = app.session.view.chat_pane;
     let st = &mut app.collab.chat;
-    let (seen_doc, seen_len, seen_cleared) = st.seen;
-    if seen_doc != doc || seen_cleared != cleared || len < seen_len {
+    let (seen_doc, seen_last, seen_cleared) = st.seen.clone();
+    if seen_doc != doc || seen_cleared != cleared || seen_last.is_none() {
         // Another document, or the chat was cleared: start counting from here.
-        st.seen = (doc, len, cleared);
+        st.seen = (doc, last, cleared);
         st.unread = 0;
         if seen_doc != doc {
             let old = (std::mem::take(&mut st.draft), st.reply_to.take(), st.editing.take());
@@ -109,12 +110,13 @@ pub fn track(app: &mut WordApp) {
             }
             st.confirm_clear = false;
         }
-    } else if len > seen_len {
+    } else if last != seen_last {
         if !open {
             let me = app.session.chat_user_id();
             let name = my_name(app);
+            let start = seen_last.as_deref().and_then(|id| app.session.doc.chat.messages.iter().rposition(|m| m.id == id)).map_or(0, |i| i + 1);
             let st = &mut app.collab.chat;
-            for m in app.session.doc.chat.messages.get(seen_len..).unwrap_or_default() {
+            for m in app.session.doc.chat.messages.get(start..).unwrap_or_default() {
                 if Some(&m.author.id) != me.as_ref() && !m.deleted {
                     st.unread = st.unread.saturating_add(1);
                     if mentions(m.text(), &name) {
@@ -123,7 +125,7 @@ pub fn track(app: &mut WordApp) {
                 }
             }
         }
-        app.collab.chat.seen = (doc, len, cleared);
+        app.collab.chat.seen = (doc, last, cleared);
     }
     if app.session.view.chat_pane {
         app.collab.chat.unread = 0;
