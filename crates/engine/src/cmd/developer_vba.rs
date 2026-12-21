@@ -410,20 +410,18 @@ fn press_ribbon_button(s: &mut Session, v: &Value) -> CmdResult {
     let b = r.button(id).ok_or_else(|| CmdError::Params(format!("no ribbon button `{id}`")))?;
     // A macro named with its file (`'Letter.docm'!Module1.Go`) is this document's. A button made
     // for one macro add-in keeps that add-in's id before `!` (#8297).
-    let (plugin, name) = match b.on_action.rsplit_once('!') {
-        Some((p, n)) => {
-            if let Some(id) = p.strip_prefix("craft:") {
-                if !macro_plugins().iter().any(|(loaded, _)| loaded == id) {
-                    return Err(CmdError::Failed(format!("the ribbon button's macro add-in `{id}` isn't loaded")));
-                }
-                (Some(id), n)
-            } else if macro_plugins().iter().any(|(id, _)| id == p) {
-                (Some(p), n)
-            } else {
-                (None, b.on_action.rsplit('!').next().unwrap_or(&b.on_action))
-            }
+    let (plugin, name) = if let Some(rest) = b.on_action.strip_prefix("craft:") {
+        let (id, n) = rest.split_once('!').unwrap_or((rest, ""));
+        if !macro_plugins().iter().any(|(loaded, _)| loaded == id) {
+            return Err(CmdError::Failed(format!("the ribbon button's macro add-in `{id}` isn't loaded")));
         }
-        None => (None, b.on_action.as_str()),
+        (Some(id), n)
+    } else if let Some((p, n)) = b.on_action.rsplit_once('!')
+        && macro_plugins().iter().any(|(id, _)| id == p)
+    {
+        (Some(p), n)
+    } else {
+        (None, b.on_action.rsplit('!').next().unwrap_or(&b.on_action))
     };
     let mut params = json!({"name": name, "control": {"id": b.id, "tag": b.tag.clone().unwrap_or_default()}});
     if let Some(plugin) = plugin {

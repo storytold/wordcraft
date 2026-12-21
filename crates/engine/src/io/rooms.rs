@@ -8,47 +8,48 @@ fn lock_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!(".{name}.lock"))
 }
 
-/// Runs `f` holding a cross-process lock for `name`, so a write and a conditional removal of
-/// the same checkpoint cannot interleave (#8297).
+/// Runs `f` holding a cross-process advisory lock for `name`: the OS releases it when the
+/// process dies, so a crash cannot leave a stale lock behind (#8297).
+#[cfg(unix)]
 fn with_lock<T>(dir: &Path, name: &str, f: impl FnOnce() -> T) -> Result<T, String> {
+    use rustix::fs::{FlockOperation, flock};
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let lock = lock_path(dir, name);
-    for _ in 0..200 {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
-            Ok(mut f) => {
-                use std::io::Write as _;
-                let _ = write!(f, "{}", std::process::id());
+    let mut file = std::fs::OpenOptions::new().create(true).write(true).open(&lock).map_err(|e| e.to_string())?;
+    for _ in 0..600 {
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {
+                let _ = file.set_len(0);
+                let _ = std::io::Write::write_fmt(&mut file, format_args!("{}", std::process::id()));
                 let out = f();
-                let _ = std::fs::remove_file(&lock);
+                let _ = flock(&file, FlockOperation::Unlock);
                 return Ok(out);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // A process killed while holding the lock leaves it behind: its PID no longer
-                // runs, so the lock is stale (#8297).
-                if lock_is_stale(&lock) {
-                    let _ = std::fs::remove_file(&lock);
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-            }
+            Err(e) if e == rustix::io::Errno::WOULDBLOCK => std::thread::sleep(std::time::Duration::from_millis(10)),
             Err(e) => return Err(e.to_string()),
         }
     }
     Err(format!("{}: another process is writing it", lock.display()))
 }
 
-fn lock_is_stale(lock: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(lock) else { return false };
-    let Ok(pid) = text.trim().parse::<u32>() else { return false };
-    #[cfg(unix)]
-    {
-        !Path::new("/proc").join(pid.to_string()).exists()
+#[cfg(not(unix))]
+fn with_lock<T>(dir: &Path, name: &str, f: impl FnOnce() -> T) -> Result<T, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let lock = lock_path(dir, name);
+    for _ in 0..200 {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+            Ok(mut lock_file) => {
+                use std::io::Write as _;
+                let _ = write!(lock_file, "{}", std::process::id());
+                let out = f();
+                let _ = std::fs::remove_file(&lock);
+                return Ok(out);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(e) => return Err(e.to_string()),
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
+    Err(format!("{}: another process is writing it", lock.display()))
 }
 
 /// Writes `body` as `name` in `dir`, making the folder when needed. The previous good copy is

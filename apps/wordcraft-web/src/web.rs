@@ -250,6 +250,15 @@ impl LiveShell {
         self.run(app, events);
         self.in_room.set(app.session.active_room().is_some());
         self.refused.set(app.session.active_room().is_some_and(|r| r.refused.is_some()));
+        // The page owns the live room's document once that room joins (the initial join replaces
+        // the startup blank with a new document id). Another page-created room is not ours.
+        if self
+            .config
+            .as_ref()
+            .is_ok_and(|c| app.session.active_room().is_some_and(|r| r.plugin == wordcraft_web::live::TRANSPORT && r.room == c.room))
+        {
+            app.services.host_document = Some(app.session.document_id());
+        }
     }
 
     fn run(&mut self, app: &mut WordApp, events: Vec<wordcraft_web::live::Event>) {

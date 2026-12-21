@@ -298,6 +298,17 @@ pub fn pump(app: &mut WordApp, now: f64) {
     }
     expire_calls(app, now);
     selection_events(app);
+    // A closed document's hidden function pages are not reused: release their web views.
+    let open: std::collections::HashSet<u64> = app.session.documents().iter().map(|d| d.id).collect();
+    let stale: Vec<String> = app.office.function_documents.iter().filter(|(_, d)| !open.contains(d)).map(|(k, _)| k.clone()).collect();
+    for k in stale {
+        if let Some(host) = app.services.office.as_mut() {
+            host.close(&k);
+        }
+        app.office.function_documents.remove(&k);
+        app.office.function_pages.retain(|(fk, _)| *fk != k);
+        app.office.ready.remove(&k);
+    }
 }
 
 /// An event from a page's library (not a `context.sync()`): true if `msg` was one.
