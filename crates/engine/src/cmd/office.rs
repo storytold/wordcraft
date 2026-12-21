@@ -1033,9 +1033,10 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
         note(Edit::Reset);
         log::debug!("office.sync: a cross-paragraph insert; earlier ids in this sync name nothing");
     } else if to.off > at.off {
-        if s.doc.settings.track_changes {
-            // Removed bytes may remain as deletion markup; shifting ids by the selection would
-            // name text that is still there (#8297).
+        if s.doc.settings.track_changes || !text.is_empty() {
+            // Removed bytes may remain as deletion markup, and a replacement consumes the
+            // ranges that named them: shifting ids would name text that is gone or newly
+            // inserted there (#8297).
             note(Edit::Reset);
         } else {
             note(Edit::Text(at.path.clone(), at.off, -((to.off - at.off) as isize)));
