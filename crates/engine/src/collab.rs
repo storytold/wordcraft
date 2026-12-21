@@ -398,6 +398,8 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
     let (previous_doc, previous_path, previous_name, previous_dirty, previous_password) =
         (s.doc.clone(), s.path.clone(), s.file_name.clone(), s.dirty, s.password.clone());
     let previous_undo = s.undo_state();
+    let previous_replacement = s.replacement_state();
+    let previous_settings = crate::cmd::office::document_settings(previous_id);
     match (&path, mode) {
         (Some(path), _) => {
             s.run("file.open", &json!({"path": path}))?;
@@ -487,6 +489,12 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
                 s.dirty = previous_dirty;
                 s.password = previous_password;
                 s.restore_undo(previous_undo);
+                if path.is_none() {
+                    s.restore_replacement_state(previous_replacement);
+                    s.sel.anchor = s.doc.clamp(&s.sel.anchor);
+                    s.sel.focus = s.doc.clamp(&s.sel.focus);
+                    crate::cmd::office::restore_document_settings(previous_id, previous_settings);
+                }
                 s.touch();
             }
         }

@@ -3,6 +3,19 @@ use super::snapshot_types::{EditSnapshot, SNAPSHOT_HEAD};
 use super::{Document, Session, StoryRef, next_document_id};
 
 impl Session {
+    /// The identity and view state `set_document` replaces, for undoing a failed replacement.
+    pub(crate) fn replacement_state(&self) -> (u64, Selection, Vec<u64>, crate::recovery::Slot) {
+        (self.document_id, self.sel.clone(), self.order.clone(), self.recovery_slot.clone())
+    }
+
+    /// Puts back [`Self::replacement_state`] after a failed replacement.
+    pub(crate) fn restore_replacement_state(&mut self, (id, sel, order, recovery): (u64, Selection, Vec<u64>, crate::recovery::Slot)) {
+        self.document_id = id;
+        self.sel = sel;
+        self.order = order;
+        self.recovery_slot = recovery;
+    }
+
     /// Replace the document (open/new).
     pub fn set_document(&mut self, doc: Document) {
         self.autocap = None;

@@ -226,6 +226,19 @@ fn settings_store() -> &'static std::sync::Mutex<HashMap<(u64, String), Value>> 
 
 /// Drops the settings an add-in saved for document `id`: the document closed, or a new one took
 /// its place. Document ids are never reused, so nothing else reads them.
+pub(crate) fn document_settings(id: u64) -> Vec<(String, serde_json::Value)> {
+    settings_store().lock().map(|s| s.iter().filter(|((d, _), _)| *d == id).map(|((_, k), v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
+}
+
+/// Puts back the settings [`document_settings`] read for a document restored after a failed join.
+pub(crate) fn restore_document_settings(id: u64, settings: Vec<(String, serde_json::Value)>) {
+    if let Ok(mut store) = settings_store().lock() {
+        for (k, v) in settings {
+            store.insert((id, k), v);
+        }
+    }
+}
+
 pub(crate) fn forget_document(id: u64) {
     if let Ok(mut store) = settings_store().lock() {
         store.retain(|(document, _), _| *document != id);
@@ -1108,6 +1121,10 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
 fn insert_paragraph(s: &mut Session, path: &Path, text: &str, after: bool) -> R<Value> {
     if text.contains('\n') || text.contains('\r') || text.contains('\u{2029}') {
         return Err(invalid("a paragraph's text has no line breaks (insert one paragraph at a time)"));
+    }
+    // View-only and joining rooms refuse structural changes even when the text is empty.
+    if let Some(why) = crate::collab::read_only(s) {
+        return Err(OfficeError("AccessDenied", why));
     }
     // The structural split bypasses the command checks, so apply the same protection rules.
     let guard = crate::cmd::protect::check_before(s, "text.newParagraph", &json!({})).map_err(|e| OfficeError("AccessDenied", e.to_string()))?;
