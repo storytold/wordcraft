@@ -185,10 +185,10 @@ impl Component for ContentControls<'_> {
             arrow_width: t.size.icon.sm,
             arrow_height: t.size.handle.sm,
             line: cx.color(t.color.overlay.line),
-            accent: cx.color(t.color.accent.solid),
+            accent: cx.color(t.color.accent.indicator),
             soft: cx.color(t.color.accent.soft),
-            strong: cx.color(t.color.accent.strong),
-            on_strong: cx.color(t.color.text.on_strong),
+            strong: cx.color(t.color.accent.fill),
+            on_strong: cx.color(t.color.text.on_accent_fill),
             ink: cx.color(t.color.text.normal),
         }
     }

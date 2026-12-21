@@ -1027,7 +1027,7 @@ fn the_print_button_leads_the_settings_and_is_the_primary_action() {
     let blurb = h.get_by_label(BLURB).rect();
     assert!(print.min.y < blurb.min.y, "the Print button leads the settings: {print:?} above {blurb:?}");
     let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
-    let accent = egui::Color32::from(craft::theme::Srgba::from(env.tokens.color.accent.strong));
+    let accent = egui::Color32::from(craft::theme::Srgba::from(env.tokens.color.surface.primary));
     let mut shapes = Vec::new();
     collect_shapes(&h.output().shapes, &mut shapes);
     assert!(

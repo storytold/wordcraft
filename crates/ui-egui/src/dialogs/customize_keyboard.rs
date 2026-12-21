@@ -46,7 +46,9 @@ impl CustomizeKeyboardDialog {
 /// Only combinations with Mod, Ctrl or Alt, or function keys, can be assigned from the dialog (plain letters and
 /// Shift+letter type text).
 fn assignable(binding: &Binding) -> bool {
-    let chord = &binding.trigger.chord;
+    let Some(chord) = binding.trigger.chord() else {
+        return false;
+    };
     chord.mods.cmd || chord.mods.ctrl || chord.mods.alt || chord.is_function_key()
 }
 

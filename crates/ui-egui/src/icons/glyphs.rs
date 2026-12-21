@@ -84,7 +84,7 @@ impl Glyph for TextIcon {
         // The framework passes `text.disabled` as `color` to a disabled button, and a glyph has no other way
         // to learn that; then both inks go grey (the accent ink would stay bright on a disabled button).
         let disabled = color == rgba_color(tokens.color.text.disabled);
-        let accent = if disabled { color } else { rgba_color(tokens.color.accent.solid) };
+        let accent = if disabled { color } else { rgba_color(tokens.color.accent.indicator) };
         let pen = Pen { p: painter, r: rect, c: color, a: accent, w: 1.25, d: disabled };
         paint(&pen, self.0);
     }
@@ -448,9 +448,10 @@ mod tests {
             text_size: TextSize::default(),
             reduced_motion: false,
         };
-        let tokens = UiTokens::new(std::sync::Arc::new(craft::theme::resolve(theme, appearance, None).tokens), Contrast::Standard, Size::Compact);
+        let tokens =
+            UiTokens::new(std::sync::Arc::new(craft::theme::resolve(theme, appearance, None).tokens), Mode::Light, Contrast::Standard, Size::Compact);
         let (accent, disabled, normal) =
-            (rgba_color(tokens.color.accent.solid), rgba_color(tokens.color.text.disabled), rgba_color(tokens.color.text.normal));
+            (rgba_color(tokens.color.accent.indicator), rgba_color(tokens.color.text.disabled), rgba_color(tokens.color.text.normal));
         assert_ne!(accent, disabled);
         let inks = |color: Color32| {
             let mut out = Vec::new();

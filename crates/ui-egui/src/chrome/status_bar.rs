@@ -13,7 +13,7 @@ use craft::ui::contract::{Bind, BodyCx, Gap, Props as _, Show as _, ShowContaine
 use craft::ui::display::{Divider, Text};
 use craft::ui::layout_components::Row;
 use craft::ui::menu::{Menu, MenuItem};
-use craft::ui::value_drag::{Slider, SliderScale};
+use craft::ui::value_drag::{Slider, SliderFill, SliderScale};
 use egui::Ui;
 use serde_json::json;
 use wordcraft_doc::{PartKind, StoryRef};
@@ -290,7 +290,7 @@ fn controls(app: &mut WordApp, ui: &mut Ui, fit: usize) -> Option<egui::Rect> {
                     .size(ControlSize::Md)
                     .scale(if reading { SliderScale::Linear } else { SliderScale::Log })
                     // A plain rail, as the old zoom slider's (prod `chrome.rs:911`): no fill up to the thumb.
-                    .fill(false)
+                    .fill(SliderFill::None)
                     .label(name.to_string())
                     .show(ui);
                 rects.push(slider.response().rect);

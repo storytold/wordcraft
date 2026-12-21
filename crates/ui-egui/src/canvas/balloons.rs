@@ -53,7 +53,7 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     // First author takes the app's accent blue, followed by the theme's categorical data colours.
     let color_tokens = &Env::of(ui).tokens.color;
     let rgb = |c: craft::theme::Rgba| Color32::from_rgb(c.0[0], c.0[1], c.0[2]);
-    let mut palette: Vec<Color32> = vec![rgb(color_tokens.accent.solid)];
+    let mut palette: Vec<Color32> = vec![rgb(color_tokens.accent.indicator)];
     palette.extend(color_tokens.data.series.iter().copied().map(rgb));
     let BalloonItems { cards } = collect_items(app, layout, only_shown, shown, &palette);
     let items: Vec<BalloonItem<'_>> = cards

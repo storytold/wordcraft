@@ -987,8 +987,8 @@ fn title_bar_discord_button_keeps_accent_fill_and_icon_contrast_in_wide_and_narr
             }
 
             let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
-            let accent_strong = to_color32(env.tokens.color.accent.strong);
-            let on_strong = to_color32(env.tokens.color.text.on_strong);
+            let accent_strong = to_color32(env.tokens.color.accent.fill);
+            let on_strong = to_color32(env.tokens.color.text.on_accent_fill);
 
             let mut shapes = Vec::new();
             collect_shapes(&h.output().shapes, &mut shapes);
@@ -1078,8 +1078,8 @@ fn discord_icons_distinguish_title_bar_pill_and_ribbon_accent() {
         crate::test_harness::frames(&mut h, 6);
 
         let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
-        let on_strong = to_color32(env.tokens.color.text.on_strong);
-        let accent_solid = to_color32(env.tokens.color.accent.solid);
+        let on_strong = to_color32(env.tokens.color.text.on_accent_fill);
+        let accent_solid = to_color32(env.tokens.color.accent.indicator);
 
         let mut shapes = Vec::new();
         collect_shapes(&h.output().shapes, &mut shapes);

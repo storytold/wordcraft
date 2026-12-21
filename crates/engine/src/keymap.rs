@@ -202,7 +202,7 @@ mod tests {
         assert_eq!(id("Mod+U"), None, "the removed built-in key runs nothing");
         let platform = keymap.platform();
         let bold = keymap.bindings(&CommandRef::new("format.bold"));
-        assert!(!bold.iter().any(|b| b.trigger.chord.effective(platform) == chord("Mod+B").effective(platform)), "{bold:?}");
+        assert!(!bold.iter().any(|b| b.trigger.chord().map(|c| c.effective(platform)) == Some(chord("Mod+B").effective(platform))), "{bold:?}");
         assert!(keymap.problems().is_empty(), "{:?}", keymap.problems());
 
         // An assignment of a command's own built-in key changes nothing.

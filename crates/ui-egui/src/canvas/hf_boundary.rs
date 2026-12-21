@@ -110,9 +110,9 @@ impl Component for HeaderFooterBoundaries<'_> {
             tab_height: t.size.control.sm,
             pad: t.space.pad.chip,
             radius: t.shape.radius.sm,
-            line: cx.color(t.color.accent.solid),
-            tab: cx.color(t.color.accent.strong),
-            ink: cx.color(t.color.text.on_strong),
+            line: cx.color(t.color.accent.indicator),
+            tab: cx.color(t.color.accent.fill),
+            ink: cx.color(t.color.text.on_accent_fill),
         }
     }
 
