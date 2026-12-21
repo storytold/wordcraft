@@ -2978,6 +2978,46 @@ impl Document {
         }
         let mut renamed: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
         let mut given = std::collections::HashSet::new();
+        // #10123 review: reserve unresolved destination style references before importing.
+        // A destination paragraph naming an undefined style (e.g. `Footer`) resolves through
+        // Normal; installing a definition under that id would change how those paragraphs
+        // resolve. Scan the destination for referenced-but-undefined style ids and add
+        // them to `given` so the import allocates fresh ids instead.
+        fn scan_undefined_refs(doc: &Document, given: &mut std::collections::HashSet<String>) {
+            fn walk(blocks: &[std::sync::Arc<Block>], doc: &Document, given: &mut std::collections::HashSet<String>) {
+                for b in blocks {
+                    match &**b {
+                        Block::Para(p) => {
+                            if let Some(sid) = &p.props.style {
+                                if doc.styles.get(sid).is_none() {
+                                    given.insert(sid.clone());
+                                }
+                            }
+                            for r in &p.runs {
+                                if let Some(sid) = &r.props.style {
+                                    if doc.styles.get(sid).is_none() {
+                                        given.insert(sid.clone());
+                                    }
+                                }
+                            }
+                        }
+                        Block::Table(t) => {
+                            for row in &t.rows {
+                                for cell in &row.cells {
+                                    walk(&cell.blocks, doc, given);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            walk(&doc.body, doc, given);
+            for p in doc.parts.values() {
+                walk(&p.blocks, doc, given);
+            }
+        }
+        scan_undefined_refs(self, &mut given);
         // Every set that can exclude a candidate id must be counted: the live sheet, the
         // snapshot's reservations and the ids we allocate this pass. Otherwise snapshot-only
         // holes (A1..A4) exhaust a too-small bound and the import silently keeps the live A
