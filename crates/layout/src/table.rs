@@ -1575,18 +1575,53 @@ pub fn split_row_keeping_cells(row: &RowLayout, cut: f32) -> Option<(RowLayout, 
     split_row_with(row, cut, true)
 }
 
-fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLayout, RowLayout)> {
+/// Whether [`split_row`] would split the row at `cut`, without building the parts.
+pub(crate) fn row_splits(row: &RowLayout, cut: f32) -> bool {
+    plan_split(row, cut, false).is_some()
+}
+
+/// Whether [`split_row_keeping_cells`] would split the row at `cut`, leaving no line alone on the
+/// page of a paragraph that widow control applies to and that was begun on the page before.
+pub(crate) fn row_goes_on(row: &RowLayout, cut: f32) -> bool {
+    let lone = |(it, &split): (&Placed, &usize)| {
+        text_lines(it).is_some_and(|(para, l0, _, _)| para.rp.widow_control && l0 > 0 && split == l0 + 1 && split < para.lines.len())
+    };
+    plan_split(row, cut, true).is_some_and(|plan| !plan.cells.iter().zip(&plan.splits).any(|(items, splits)| items.iter().zip(splits).any(lone)))
+}
+
+/// Where a split of a row cuts it.
+struct SplitPlan<'a> {
+    /// The room for text above the cut.
+    limit: f32,
+    /// Each cell's background areas.
+    areas: Vec<Rect>,
+    /// Each cell's items.
+    cells: CellItems<'a>,
+    /// Where each cell's content ends.
+    ends: Vec<Option<f32>>,
+    /// The first line of each paragraph that moves on, by cell and item.
+    splits: Vec<Vec<usize>>,
+    /// The top of the first thing that moves on in each cell (`f32::MAX` where nothing does).
+    moved: Vec<f32>,
+}
+
+/// A cell's background picture (a clip as big as the cell's area): split with the area like
+/// shading, not moved on like a picture in the text.
+fn is_background(areas: &[Rect], it: &Placed) -> bool {
+    matches!(it, Placed::Clip { rect, .. } if areas.contains(rect))
+}
+
+/// Decide how [`split_row_with`] splits the row: `None` when it can't.
+fn plan_split(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<SplitPlan<'_>> {
     // Also rejects a NaN cut.
     if !(cut > 0.0 && cut < row.height) {
         return None;
     }
     let limit = cut - row.bottom.clamp(0.0, cut);
     let fits = |bottom: f32| bottom <= limit + 0.01;
-    // A cell's background picture (a clip as big as the cell's area): split with the area like
-    // shading, not moved on like a picture in the text.
     let areas: Vec<Rect> =
         row.items.iter().filter_map(|it| if let Placed::Cell { rect, covered: false, .. } = it { Some(*rect) } else { None }).collect();
-    let background = |it: &Placed| matches!(it, Placed::Clip { rect, .. } if areas.contains(rect));
+    let background = |it: &Placed| is_background(&areas, it);
     // Each cell's items: every item of a row is in one of its cells.
     let (mut cells, mut ends, realign) = cells_from_top(row, limit);
     // A nested table's cell is deeper than the row's own.
@@ -1700,15 +1735,21 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             }
         }
     }
-    let kept_any = kept_cells.iter().any(|&k| k);
-    let first_moved = moved.iter().copied().fold(f32::MAX, f32::min);
-    if !kept_any || first_moved == f32::MAX {
+    if !kept_cells.iter().any(|&k| k) || moved.iter().all(|&m| m == f32::MAX) {
         return None;
     }
     // A cell left with nothing here because its first line or picture runs below the cut.
     if whole_cells && kept_cells.iter().zip(&cut_through).any(|(&kept, &through)| !kept && through) {
         return None;
     }
+    Some(SplitPlan { limit, areas, cells, ends, splits, moved })
+}
+
+fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLayout, RowLayout)> {
+    let SplitPlan { limit, areas, cells, ends, splits, moved } = plan_split(row, cut, whole_cells)?;
+    let fits = |bottom: f32| bottom <= limit + 0.01;
+    let background = |it: &Placed| is_background(&areas, it);
+    let first_moved = moved.iter().copied().fold(f32::MAX, f32::min);
     // Each cell resumes below its own top margin and border band.
     let shifts: Vec<f32> = moved.iter().zip(&row.cells).map(|(&m, c)| ((if m < f32::MAX { m } else { first_moved }) - c.top).max(0.0)).collect();
     // The continuation is as tall as the cell needing the most room (what it moves on and the

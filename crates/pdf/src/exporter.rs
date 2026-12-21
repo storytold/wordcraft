@@ -200,7 +200,7 @@ impl Exporter<'_> {
                 self.figure_links.clear();
                 // A figure in a text box belongs to its section even outside a table.
                 let source = source.filter(|(st, p)| matches!(st, StoryRef::Part(_)) || p.0.len() >= 4).map(|(st, p)| (st, p.clone()));
-                self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source, at: self.at });
+                self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source, line: None, at: self.at });
             }
         }
     }
@@ -279,7 +279,7 @@ impl Exporter<'_> {
             LinkTag::Group { at, .. } | LinkTag::Standalone(at) => at,
         };
         let g = TagGroup::with_children(Tag::Link, vec![Node::Leaf(annot_id)]);
-        self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source: None, at });
+        self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source: None, line: None, at });
     }
 
     /// One draw of a paragraph's line, tagged for what it is: text as the paragraph's content
@@ -461,7 +461,13 @@ impl Exporter<'_> {
             }
             return i;
         }
-        self.tags.push(TagEntry { kind: heading.unwrap_or_else(|| Tag::P.into()), children: Vec::new(), source: Some(key.clone()), at: self.at });
+        self.tags.push(TagEntry {
+            kind: heading.unwrap_or_else(|| Tag::P.into()),
+            children: Vec::new(),
+            source: Some(key.clone()),
+            line: Some(lines.start),
+            at: self.at,
+        });
         let i = self.tags.len() - 1;
         self.tag_index.insert(key, i);
         i

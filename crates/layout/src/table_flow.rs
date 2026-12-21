@@ -331,11 +331,7 @@ fn goes_on_under_headers(doc: &wordcraft_doc::Document, row: &wordcraft_doc::Row
     if !can_split_body_row(row) || short_of_least(row, room) {
         return false;
     }
-    let lone_line = |it: &Placed| {
-        matches!(it, Placed::Lines { para, l0, l1, .. }
-            if para.rp.widow_control && *l0 > 0 && l1.saturating_sub(*l0) == 1 && *l1 < para.lines.len())
-    };
-    split_keeping_nested(doc, laid, room).is_some_and(|(part, _)| !part.items.iter().any(lone_line))
+    table::row_goes_on(laid, nested_keep_cut(doc, laid, room))
 }
 
 /// Whether `laid` would lose text placed under repeated header rows with `room` left below them
@@ -343,7 +339,9 @@ fn goes_on_under_headers(doc: &wordcraft_doc::Document, row: &wordcraft_doc::Row
 /// whatever is left under them, and what doesn't fit runs off the page. The header rows are left
 /// off there instead, so that all the text can be read.
 fn hides_text_under_headers(doc: &wordcraft_doc::Document, row: &wordcraft_doc::Row, laid: &table::RowLayout, room: f32, paper: f32) -> bool {
-    if laid.height + laid.edge <= room + 0.01 || (!is_exact_height(row) && split_on_fresh_page(doc, laid, room).is_some()) {
+    if laid.height + laid.edge <= room + 0.01
+        || (!is_exact_height(row) && (table::row_splits(laid, nested_keep_cut(doc, laid, room)) || table::row_splits(laid, room)))
+    {
         return false;
     }
     // An exact height hides what is below it on any page.

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::{ArtifactType, DocPath, Document, Draw, GraphicKind, Node, NonZeroU32, StoryRef, TableHeaderScope, Tag, TagGroup, TagKind, TagTree};
 
@@ -40,6 +40,8 @@ pub(crate) struct TagEntry {
     pub(crate) children: Vec<Node>,
     /// Paragraph this entry belongs to, for grouping text boxes and nesting table cells.
     pub(crate) source: Option<(StoryRef, DocPath)>,
+    /// The first of that paragraph's lines in it, `None` for a figure or a link.
+    pub(crate) line: Option<usize>,
     /// Where it is first read: the page (in the order pages are drawn) and the place there of
     /// the item it came from (`Page::reading`). The tree is in this order, not the drawing order.
     pub(crate) at: (usize, usize),
@@ -72,6 +74,9 @@ struct TableNode {
 
 struct RowNode {
     index: usize,
+    /// It holds a paragraph's lines that an earlier page has too: the row is drawn again, as
+    /// header rows are. A row going on from the page before holds what comes after those.
+    again: bool,
     cells: Vec<CellNode>,
 }
 
@@ -84,6 +89,7 @@ struct CellNode {
 /// Within it, paragraphs, figures and tables keep the same structure as in the body.
 pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
     let mut roots = Vec::new();
+    let mut seen = HashSet::new();
     for e in tags {
         let group = (!e.children.is_empty()).then(|| TagGroup::with_children(e.kind, e.children));
         // Skip empty paragraphs before opening a section. A blank cell still needs its TD/TH.
@@ -106,7 +112,8 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
         if let Some((story, path)) = e.source
             && path.0.len() >= 4
         {
-            insert_into_nodes(nodes, story, &path, e.at.0, group);
+            let again = e.line.is_some_and(|line| !seen.insert((story, path.clone(), line)));
+            insert_into_nodes(nodes, story, &path, (e.at.0, again), group);
         } else if let Some(group) = group {
             nodes.push(StructNode::Leaf(group));
         }
@@ -118,7 +125,6 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
     for later in parts.starts.values_mut() {
         later.pop_front();
     }
-    parts.seen.clear();
     let mut tree = TagTree::new().with_lang(doc.styles.default_chr.lang.clone());
     for node in roots {
         tree.push(into_tag_group(doc, node, false, &mut parts));
@@ -131,18 +137,15 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
 struct Parts {
     /// The first body row of each part of each table.
     starts: HashMap<(StoryRef, DocPath), VecDeque<usize>>,
-    /// Tables met so far, each with the last row of its part met last.
-    seen: HashMap<(StoryRef, DocPath), usize>,
 }
 
-impl Parts {
-    /// Notes this part of a table. Whether the header rows in it are drawn again: the part before
-    /// it went past them. If not, they go on here from that part (a header row taller than a page
-    /// breaks like any row).
-    fn repeats_headers(&mut self, key: &(StoryRef, DocPath), rows: &[RowNode], header_rows: usize) -> bool {
-        let last = rows.last().map_or(0, |r| r.index);
-        self.seen.insert(key.clone(), last).is_some_and(|before| before >= header_rows)
-    }
+/// The header rows of this part of a table, and whether they are drawn again in it: repeated at the
+/// top of the page. If not, they are the table's own, which can start or go on there too (a header
+/// row taller than a page breaks, and before Word 2013 layout one can stay alone on the page
+/// before).
+fn header_rows(table: Option<&wordcraft_doc::Table>, rows: &[RowNode]) -> (usize, bool) {
+    let count = table.map_or(0, |t| t.rows.iter().take_while(|r| r.props.header).count());
+    (count, rows.iter().any(|r| r.again && r.index < count))
 }
 
 /// `copy`: inside a repeated header row, drawn whole again on a later page, so not a part.
@@ -157,8 +160,7 @@ fn part_starts(doc: &Document, nodes: &[StructNode], copy: bool, parts: &mut Par
             StructNode::Table(t) => t,
         };
         let key = (t.story, t.path.clone());
-        let header_rows = doc.table(t.story, &t.path).map_or(0, |dt| dt.rows.iter().take_while(|r| r.props.header).count());
-        let repeated = parts.repeats_headers(&key, &t.rows, header_rows);
+        let (header_rows, repeated) = header_rows(doc.table(t.story, &t.path), &t.rows);
         // A part starts at its first body row where header rows repeat at the top of the page.
         if !copy {
             let first =
@@ -174,7 +176,7 @@ fn part_starts(doc: &Document, nodes: &[StructNode], copy: bool, parts: &mut Par
     }
 }
 
-fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &DocPath, page: usize, group: Option<TagGroup>) {
+fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &DocPath, (page, again): (usize, bool), group: Option<TagGroup>) {
     let mut k = 0usize;
     while k.saturating_add(3) < path.0.len() {
         let Some(prefix) = path.0.get(..=k) else { break };
@@ -204,11 +206,12 @@ fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &Do
         let row_pos = match table.rows.binary_search_by_key(&row_idx, |r| r.index) {
             Ok(pos) => pos,
             Err(pos) => {
-                table.rows.insert(pos, RowNode { index: row_idx, cells: Vec::new() });
+                table.rows.insert(pos, RowNode { index: row_idx, again: false, cells: Vec::new() });
                 pos
             }
         };
         let Some(row) = table.rows.get_mut(row_pos) else { return };
+        row.again |= again;
 
         let cell_pos = match row.cells.binary_search_by_key(&cell_idx, |c| c.index) {
             Ok(pos) => pos,
@@ -240,12 +243,11 @@ fn into_tag_group(doc: &Document, node: StructNode, copy: bool, parts: &mut Part
             // Only the unbroken run of header rows at the top of the table are headers, as layout
             // counts them (`take_while(|r| r.props.header)`); a row marked as a header further down
             // is a body row, so its cells get TD and not TH.
-            let header_rows = doc_table.map(|dt| dt.rows.iter().take_while(|r| r.props.header).count()).unwrap_or(0);
+            let (header_rows, repeated) = header_rows(doc_table, &t.rows);
             // A table continued on a later page is split (`insert_into_nodes`): a row span stops
             // where the table's next part starts, but still reaches this part's last row, which the
             // next part holds too when that row breaks across the page.
             let key = (t.story, t.path.clone());
-            let repeated = parts.repeats_headers(&key, &t.rows, header_rows);
             let next = if copy { None } else { parts.starts.get_mut(&key).and_then(VecDeque::pop_front) };
             let until = next.map(|first| t.rows.last().map_or(first, |r| first.max(r.index.saturating_add(1))));
             let mut covered = HashMap::new();
