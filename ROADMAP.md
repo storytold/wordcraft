@@ -152,6 +152,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 
 ## Progress log
 
+- 2026-11-22: On desktop, Ctrl/⌘+click on a hyperlink opens only web links with a host and email links that parse as URLs, and hands the parsed URL to the system, with any `|` percent-encoded. A link such as `https://example.com:99999/` used to pass the scheme check, and the desktop opener then read it as a local file path. The web build checks only the scheme; the browser's `window.open` never opens a local file. (#3732)
 - 2026-12-20: AutoFit tables no longer squeeze neighbouring text columns because of paragraph indents in empty unnumbered cells (part of #11535).
 - 2026-12-20: Newly opened document windows inherit the most recently active window’s maximized state along with its cascade placement (#11593).
 
@@ -1104,6 +1105,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-22 | trivial | Progress log: on desktop, Ctrl/⌘+click opens only links that parse as URLs (#3732) |
 | 2026-12-08 | trivial | Charts from Word, now drawn by craft-docx (storytold/craft-libs#2736): bubble charts instead of a placeholder (#5941); one-series charts vary colours by point (#5955); line, scatter and radar points (not a filled radar) take their `c:dPt` colours (#5960); automatic colours from six on are shaded and tinted as in Word (#5961); a one-series bar, line, scatter or radar chart lists its categories in the legend when its colours vary by point or one point is coloured on its own; area, filled radar and bubble charts keep their series entry (#5978) |
 | 2026-12-14 | minor | Deduplicated status lines, removed stray branch line, and synced Headline, By dimension, Features, Languages and Upcoming sections with `docs/target-app-parity.md`, `docs/roadmap.md` and main `5be69a2532` (v0.21.0); readiness estimates unchanged |
 | 2026-11-23 | trivial | Progress log: a narrow ideographic comma or full stop stays in its own square in vertical text (#6060) |
