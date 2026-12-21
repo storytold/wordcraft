@@ -360,7 +360,7 @@ fn with_results(a: &Action, results: &[Value]) -> Action {
                                 .get(i as usize)
                                 .and_then(|r| r.get("id"))
                                 .and_then(Value::as_str)
-                                .map(|id| json!(current_id(id, i as usize).unwrap_or_else(|| deleted_id(id, &format!("{generation}.result-{i}")))))
+                                .map(|id| json!(current_id(id, i as usize).unwrap_or_else(|| deleted_id(id, &format!("result-{i}")))))
                                 .unwrap_or(json!("")),
                             None => v.clone(),
                         })
@@ -1066,26 +1066,17 @@ fn insert_paragraph(s: &mut Session, path: &Path, text: &str, after: bool) -> R<
         return Err(invalid("a paragraph's text has no line breaks (insert one paragraph at a time)"));
     }
     let len = para_len(s, path);
-    let new = if after {
-        let end = Pos::new(StoryRef::Body, path.clone(), len);
-        select(s, &end, &end)?;
-        run(s, "text.newParagraph", json!({}))?;
-        let at = s.sel.focus.clone();
-        note(Edit::InsertPara(at.path.clone()));
-        if !text.is_empty() {
-            run(s, "edit.pasteText", json!({"text": text}))?;
-        }
-        at.path
-    } else {
-        let start = Pos::new(StoryRef::Body, path.clone(), 0);
-        select(s, &start, &start)?;
-        if !text.is_empty() {
-            run(s, "edit.pasteText", json!({"text": text}))?;
-        }
-        run(s, "text.newParagraph", json!({}))?;
-        note(Edit::InsertPara(path.clone()));
-        path.clone()
-    };
+    let split = if after { Pos::new(StoryRef::Body, path.clone(), len) } else { Pos::new(StoryRef::Body, path.clone(), 0) };
+    // A structural split, not interactive Enter: `text.newParagraph` expands sample-text
+    // formulas and would replace the document's existing text.
+    let new = s.doc.split_paragraph(&split).map_err(|e| invalid(e.to_string()))?;
+    s.touch();
+    note(Edit::InsertPara(new.path.clone()));
+    select(s, &new, &new)?;
+    if !text.is_empty() {
+        run(s, "edit.pasteText", json!({"text": text}))?;
+    }
+    let new = s.sel.focus.path.clone();
     Ok(json!({"id": para_id(&new)}))
 }
 
