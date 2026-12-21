@@ -389,11 +389,12 @@ impl WordApp {
     /// Whether command `id` (File › Close) closes the drawn window alone, asking nothing: other
     /// windows show its document. Quitting closes documents, not windows.
     pub(crate) fn closes_only_its_window(&self, id: &str, params: &Value) -> bool {
+        let quitting = ["quit", "quitting"].iter().any(|k| params.get(k).and_then(Value::as_bool) == Some(true));
         (id == "file.close"
             || (id == "ui.backstage"
                 && params.get("page").and_then(Value::as_str) == Some("close")
                 && params.get("value").and_then(Value::as_bool) != Some(false)))
-            && params.get("quit").and_then(Value::as_bool) != Some(true)
+            && !quitting
             && self.other_window_on_document().is_some()
     }
 
