@@ -187,6 +187,7 @@ impl FontDb {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn scan_font_dirs(&self) -> usize {
+        let _scanning = self.scanning.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut found = Vec::new();
         let mut stack = if self.system_dirs { super::system_font_dirs() } else { self.font_dirs.clone() };
         // Each folder once, however links lead back to it.

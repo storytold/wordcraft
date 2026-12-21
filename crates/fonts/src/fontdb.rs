@@ -76,6 +76,10 @@ pub struct FontDb {
     /// numbered cloud font caches) appear while the app runs.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     system_dirs: bool,
+    /// Held through a scan of the font folders, from listing them to publishing the catalog, so
+    /// an older scan never replaces the catalog of a newer one.
+    #[cfg(not(target_arch = "wasm32"))]
+    scanning: Mutex<()>,
     /// Set once the font folders have been scanned. Lookups by family name wait for the first
     /// scan, so what they find doesn't depend on what ran before them.
     #[cfg(not(target_arch = "wasm32"))]
@@ -143,6 +147,8 @@ impl FontDb {
             generation: AtomicU64::new(0),
             font_dirs,
             system_dirs: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            scanning: Mutex::new(()),
             #[cfg(not(target_arch = "wasm32"))]
             cataloged: std::sync::OnceLock::new(),
             #[cfg(not(target_arch = "wasm32"))]

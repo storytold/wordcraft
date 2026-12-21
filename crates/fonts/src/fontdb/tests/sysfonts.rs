@@ -1092,3 +1092,19 @@ fn diagram_fallback_skips_stale_cache_publish_when_add_font_arrives_between_sele
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn office_cloud_fonts_come_from_the_numbered_cache_folders_only() {
+    let local = std::env::temp_dir().join(format!("dc-sysfonts-{}-cloud", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    let cache = local.join("Microsoft").join("FontCache");
+    for folder in ["4/CloudFonts", "12/CloudFonts", "4/PreviewFont", "Previews/CloudFonts"] {
+        std::fs::create_dir_all(cache.join(folder)).unwrap();
+    }
+    let mut dirs = crate::fontdb::names::office_cloud_font_dirs(&local);
+    dirs.sort();
+    assert_eq!(dirs, [cache.join("12").join("CloudFonts"), cache.join("4").join("CloudFonts")]);
+    // No cache at all: nothing to scan, not an error.
+    assert!(crate::fontdb::names::office_cloud_font_dirs(&local.join("missing")).is_empty());
+    let _ = std::fs::remove_dir_all(local);
+}

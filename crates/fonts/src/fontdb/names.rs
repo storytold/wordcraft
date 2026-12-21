@@ -264,6 +264,22 @@ pub(super) fn mini_font(tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
     font
 }
 
+/// The folders Office keeps the fonts it downloads on demand in, under the user's local
+/// application data folder `local`: `Microsoft\FontCache\<number>\CloudFonts`. The cache's
+/// other folders hold preview fonts, which are not whole families.
+pub(super) fn office_cloud_font_dirs(local: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(versions) = std::fs::read_dir(local.join("Microsoft").join("FontCache")) else { return Vec::new() };
+    versions
+        .flatten()
+        .filter(|v| {
+            let name = v.file_name();
+            let name = name.to_string_lossy();
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_digit())
+        })
+        .map(|v| v.path().join("CloudFonts"))
+        .collect()
+}
+
 /// The platform's font folders (the system's and the user's), scanned by [`FontDb::global`].
 /// Empty on wasm.
 pub fn system_font_dirs() -> Vec<std::path::PathBuf> {
@@ -293,15 +309,7 @@ pub fn system_font_dirs() -> Vec<std::path::PathBuf> {
         if let Some(l) = std::env::var_os("LOCALAPPDATA") {
             let local = std::path::PathBuf::from(l);
             dirs.push(local.join("Microsoft\\Windows\\Fonts"));
-            // Office cloud fonts are installed per user outside the Windows font
-            // folder. Scan only the downloaded font families, not preview fonts.
-            if let Ok(versions) = std::fs::read_dir(local.join("Microsoft\\FontCache")) {
-                for version in versions.flatten() {
-                    if version.file_name().to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
-                        dirs.push(version.path().join("CloudFonts"));
-                    }
-                }
-            }
+            dirs.extend(office_cloud_font_dirs(&local));
         }
     } else {
         dirs.extend(["/usr/share/fonts", "/usr/local/share/fonts"].map(Into::into));
