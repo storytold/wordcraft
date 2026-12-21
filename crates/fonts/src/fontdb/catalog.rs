@@ -188,39 +188,22 @@ impl FontDb {
     #[cfg(not(target_arch = "wasm32"))]
     fn scan_font_dirs(&self) -> usize {
         let _scanning = self.scanning.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut found = Vec::new();
-        let mut stack = if self.system_dirs { super::system_font_dirs() } else { self.font_dirs.clone() };
+        let (installed, caches) = if self.system_dirs {
+            (super::system_font_dirs(), super::names::office_font_cache_dirs())
+        } else {
+            (self.font_dirs.clone(), self.cache_dirs.clone())
+        };
         // Each folder once, however links lead back to it.
         let mut visited = std::collections::HashSet::new();
-        while let Some(d) = stack.pop() {
-            if !visited.insert(std::fs::canonicalize(&d).unwrap_or_else(|_| d.clone())) {
-                continue;
-            }
-            let Ok(rd) = std::fs::read_dir(&d) else { continue };
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                    continue;
-                }
-                let ext = p.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
-                if !matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc" | "otc")) {
-                    continue;
-                }
-                for f in file_face_names(&p) {
-                    found.push(CatalogEntry {
-                        family: f.family,
-                        style: f.style,
-                        legacy: f.legacy,
-                        full_name: f.full_name,
-                        postscript: f.postscript,
-                        local: f.local,
-                        east_asian: f.east_asian,
-                        path: p.clone(),
-                    });
-                }
-            }
-        }
+        let mut found = Vec::new();
+        scan_font_tree(installed, false, &mut visited, &mut found);
+        // A cached face never replaces an installed one: it is listed only when no installed
+        // font has that family and style (what `add_fonts` tells faces apart by).
+        let key = |c: &CatalogEntry| (c.family.to_ascii_lowercase(), c.style.to_ascii_lowercase());
+        let have: std::collections::HashSet<_> = found.iter().map(key).collect();
+        let mut cached = Vec::new();
+        scan_font_tree(caches, true, &mut visited, &mut cached);
+        found.extend(cached.into_iter().filter(|c| !have.contains(&key(c))));
         let n = found.len();
         log::debug!("cataloged {n} system font faces");
         *self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner) = found;
@@ -264,9 +247,63 @@ impl FontDb {
             })
             .map(|c| c.family.as_str())
             .collect();
-        let mut p: Vec<_> = cat.iter().filter(|c| families.iter().any(|f| c.family.eq_ignore_ascii_case(f))).map(|c| c.path.clone()).collect();
+        // Installed files before cached ones: loading keeps the first face of each family and
+        // style, and a cached file listed for one face may hold others an installed file has.
+        let mut p: Vec<_> =
+            cat.iter().filter(|c| families.iter().any(|f| c.family.eq_ignore_ascii_case(f))).map(|c| (c.cached, c.path.clone())).collect();
         p.sort();
         p.dedup();
-        p
+        p.into_iter().map(|(_, path)| path).collect()
+    }
+}
+
+/// Catalog the font files in `roots` and the folders below them into `found`. Installed font
+/// folders are followed through links; a font cache (`cached`) is not, neither to a folder nor to
+/// a file, so nothing outside it is cataloged as its font.
+#[cfg(not(target_arch = "wasm32"))]
+fn scan_font_tree(
+    roots: Vec<std::path::PathBuf>,
+    cached: bool,
+    visited: &mut std::collections::HashSet<std::path::PathBuf>,
+    found: &mut Vec<CatalogEntry>,
+) {
+    let mut stack = roots;
+    while let Some(d) = stack.pop() {
+        if cached && !super::names::is_real_dir(&d) {
+            continue;
+        }
+        if !visited.insert(std::fs::canonicalize(&d).unwrap_or_else(|_| d.clone())) {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            // An entry's own type is the link's, not its target's.
+            let own = e.file_type().ok();
+            if if cached { own.is_some_and(|t| t.is_dir()) } else { p.is_dir() } {
+                stack.push(p);
+                continue;
+            }
+            if cached && !own.is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let ext = p.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+            if !matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc" | "otc")) {
+                continue;
+            }
+            for f in file_face_names(&p) {
+                found.push(CatalogEntry {
+                    family: f.family,
+                    style: f.style,
+                    legacy: f.legacy,
+                    full_name: f.full_name,
+                    postscript: f.postscript,
+                    local: f.local,
+                    east_asian: f.east_asian,
+                    path: p.clone(),
+                    cached,
+                });
+            }
+        }
     }
 }

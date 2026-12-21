@@ -1108,3 +1108,76 @@ fn office_cloud_fonts_come_from_the_numbered_cache_folders_only() {
     assert!(crate::fontdb::names::office_cloud_font_dirs(&local.join("missing")).is_empty());
     let _ = std::fs::remove_dir_all(local);
 }
+
+/// A database whose installed fonts are in `installed` and whose font caches are `caches`.
+fn with_caches(installed: &Path, caches: Vec<PathBuf>) -> FontDb {
+    FontDb { cache_dirs: caches, ..FontDb::with_font_dirs(vec![installed.to_path_buf()]) }
+}
+
+/// Make `link` a link to the folder `target` (a junction on Windows, which needs no privilege).
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        // `mklink` reads a `/` in a path as a switch.
+        let native = |p: &Path| p.components().collect::<PathBuf>();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(native(link)).arg(native(target)).output().unwrap();
+        assert!(made.status.success(), "junction not made: {}", String::from_utf8_lossy(&made.stderr));
+    }
+}
+
+#[test]
+fn a_cached_font_fills_in_a_missing_face_without_replacing_an_installed_one() {
+    let dir = font_dir("cache-order");
+    // The cache sorts before the installed folder, and its file holds Bold, which no installed
+    // font has, before a Regular, which one has.
+    let (cache, installed) = (dir.join("a-cache"), dir.join("b-installed"));
+    std::fs::create_dir_all(cache.join("Family")).unwrap();
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::rename(dir.join("Sysfont-Regular.ttf"), installed.join("Sysfont-Regular.ttf")).unwrap();
+    std::fs::write(cache.join("Family/1.ttc"), collection(&[renamed("SourceSans3-Bold.ttf"), renamed("SourceSans3-Regular.ttf")])).unwrap();
+    let db = || with_caches(&installed, vec![cache.clone()]);
+    assert_eq!(db().face(FAMILY, "Regular").index(), 0, "the installed file's face, not the collection's second");
+    assert_eq!(db().face(FAMILY, "Bold").style, "Bold", "the cache has the face that is not installed");
+    // Whichever style is asked for first.
+    let db = db();
+    assert_eq!(db.face(FAMILY, "Bold").style, "Bold");
+    assert_eq!(db.face(FAMILY, "Regular").index(), 0);
+    assert_eq!(db.styles(FAMILY), ["Regular", "Bold"]);
+    // A cache alone serves the whole family.
+    assert_eq!(with_caches(&dir.join("missing"), vec![cache]).face(FAMILY, "Regular").index(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_font_cache_scan_follows_no_link_out_of_the_cache() {
+    let dir = font_dir("cache-links");
+    // `outside` holds the family; the cache only links to it.
+    let (outside, cache, installed) = (dir.join("outside"), dir.join("cache"), dir.join("installed"));
+    for d in [&outside, &cache, &installed] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::rename(dir.join("Sysfont-Regular.ttf"), outside.join("Sysfont-Regular.ttf")).unwrap();
+    link_dir(&outside, &cache.join("linked"));
+    link_dir(&outside, &dir.join("cache-link"));
+    assert!(!with_caches(&installed, vec![cache.clone()]).has_family(FAMILY), "a link inside the cache is not followed");
+    assert!(!with_caches(&installed, vec![dir.join("cache-link")]).has_family(FAMILY), "a cache that is a link is not read");
+    // The same links are followed from an installed font folder, and a real cache folder is read.
+    assert!(FontDb::with_font_dirs(vec![cache.clone()]).has_family(FAMILY));
+    assert!(with_caches(&installed, vec![outside.clone()]).has_family(FAMILY));
+
+    // Office's cache: a numbered folder or a CloudFonts that is a link is not one of its folders.
+    let office = dir.join("local/Microsoft/FontCache");
+    std::fs::create_dir_all(office.join("4/CloudFonts")).unwrap();
+    std::fs::create_dir_all(office.join("5")).unwrap();
+    link_dir(&outside, &office.join("5/CloudFonts"));
+    link_dir(&office.join("4"), &office.join("6"));
+    assert_eq!(crate::fontdb::names::office_cloud_font_dirs(&dir.join("local")), [office.join("4").join("CloudFonts")]);
+    // Remove the links themselves first, so removing the tree never reaches through one.
+    for link in [cache.join("linked"), dir.join("cache-link"), office.join("5/CloudFonts"), office.join("6")] {
+        let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

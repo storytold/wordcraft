@@ -72,6 +72,11 @@ pub struct FontDb {
     /// The folders the system font scan reads (the platform's font folders for [`FontDb::global`]).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     font_dirs: Vec<std::path::PathBuf>,
+    /// Folders of fonts an application downloaded for itself (Office's cloud font caches). Their
+    /// faces stand in only for those no font in `font_dirs` has, and the scan follows no link in
+    /// them, so it stays inside them.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    cache_dirs: Vec<std::path::PathBuf>,
     /// The folders are the platform's: each scan lists them again, since some (Office's
     /// numbered cloud font caches) appear while the app runs.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -146,6 +151,7 @@ impl FontDb {
             user: RwLock::new(user::UserFonts::default()),
             generation: AtomicU64::new(0),
             font_dirs,
+            cache_dirs: Vec::new(),
             system_dirs: false,
             #[cfg(not(target_arch = "wasm32"))]
             scanning: Mutex::new(()),

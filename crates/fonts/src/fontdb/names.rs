@@ -70,6 +70,8 @@ pub(super) struct CatalogEntry {
     /// A Chinese, Japanese or Korean font ([`FontFace::is_east_asian`]).
     pub(super) east_asian: bool,
     pub(super) path: std::path::PathBuf,
+    /// Found in a font cache folder (`FontDb::cache_dirs`), not an installed font.
+    pub(super) cached: bool,
 }
 
 /// The longest name a document's font table gives an embedded font that faces take on.
@@ -264,20 +266,42 @@ pub(super) fn mini_font(tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
     font
 }
 
+/// Is `path` a folder itself, not a link or junction to one?
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn is_real_dir(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
 /// The folders Office keeps the fonts it downloads on demand in, under the user's local
 /// application data folder `local`: `Microsoft\FontCache\<number>\CloudFonts`. The cache's
-/// other folders hold preview fonts, which are not whole families.
+/// other folders hold preview fonts, which are not whole families. A link or junction on the way
+/// could lead to those or anywhere else, so each folder below `local` has to be a real one.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn office_cloud_font_dirs(local: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let Ok(versions) = std::fs::read_dir(local.join("Microsoft").join("FontCache")) else { return Vec::new() };
+    let cache = local.join("Microsoft").join("FontCache");
+    if !is_real_dir(&local.join("Microsoft")) || !is_real_dir(&cache) {
+        return Vec::new();
+    }
+    let Ok(versions) = std::fs::read_dir(&cache) else { return Vec::new() };
     versions
         .flatten()
         .filter(|v| {
             let name = v.file_name();
             let name = name.to_string_lossy();
-            !name.is_empty() && name.chars().all(|c| c.is_ascii_digit())
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) && is_real_dir(&v.path())
         })
         .map(|v| v.path().join("CloudFonts"))
+        .filter(|fonts| is_real_dir(fonts))
         .collect()
+}
+
+/// Office's cloud font folders on this system ([`office_cloud_font_dirs`]): Windows only.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn office_font_cache_dirs() -> Vec<std::path::PathBuf> {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(local) if cfg!(windows) => office_cloud_font_dirs(std::path::Path::new(&local)),
+        _ => Vec::new(),
+    }
 }
 
 /// The platform's font folders (the system's and the user's), scanned by [`FontDb::global`].
@@ -307,9 +331,7 @@ pub fn system_font_dirs() -> Vec<std::path::PathBuf> {
         let root = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
         dirs.push(root.join("Fonts"));
         if let Some(l) = std::env::var_os("LOCALAPPDATA") {
-            let local = std::path::PathBuf::from(l);
-            dirs.push(local.join("Microsoft\\Windows\\Fonts"));
-            dirs.extend(office_cloud_font_dirs(&local));
+            dirs.push(std::path::PathBuf::from(l).join("Microsoft\\Windows\\Fonts"));
         }
     } else {
         dirs.extend(["/usr/share/fonts", "/usr/local/share/fonts"].map(Into::into));
