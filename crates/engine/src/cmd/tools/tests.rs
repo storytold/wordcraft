@@ -3988,3 +3988,111 @@ fn compare_explicit_word_level_is_honoured_for_cjk_paragraphs() {
     assert!(inserted.contains("四"), "the revised paragraph is inserted as one word, got {inserted:?}");
     assert!(!unmarked.contains("会议"), "word level leaves no character-matched fragment unmarked, got {unmarked:?}");
 }
+
+/// A document saved as `.docx` bytes, base64, as a web page hands it over.
+fn docx_base64(doc: &Document) -> String {
+    crate::cmd::insert::base64_encode(&crate::io::save_bytes("doc.docx", doc).unwrap())
+}
+
+/// #10969: Compare and Combine take the revised document as bytes (`data`, with `path` only
+/// naming it), so a page with no file system compares a real document: a difference in
+/// formatting alone, which plain `text` can't carry, becomes a formatting change.
+#[test]
+fn compare_and_combine_take_the_revised_document_as_bytes() {
+    let mut rev = Document::from_text("Same words.");
+    rev.format_range(&rev.start_of(StoryRef::Body), &rev.end_of(StoryRef::Body), &|c| c.bold = Some(true)).unwrap();
+    let data = docx_base64(&rev);
+    for cmd in ["review.compare", "review.combine"] {
+        let mut s = Session::new(Document::from_text("Same words."));
+        let r = s.run(cmd, &json!({"path": "revised.docx", "data": data})).unwrap();
+        assert_eq!(r["changes"], 1, "{cmd}");
+        assert!(s.doc.revisions.iter().any(|x| x.kind == RevisionKind::Format), "{cmd}");
+    }
+}
+
+/// #10969: the original can come as bytes too (`originalData`, with `original` naming it): the
+/// result is that document with the revised one's differences, not the open one.
+#[test]
+fn compare_takes_the_original_document_as_bytes() {
+    let mut rev = Document::from_text("Same words.");
+    rev.format_range(&rev.start_of(StoryRef::Body), &rev.end_of(StoryRef::Body), &|c| c.bold = Some(true)).unwrap();
+    let mut s = Session::new(Document::from_text("Another document."));
+    let params = json!({"path": "revised.docx", "data": docx_base64(&rev), "original": "original.docx", "originalData": docx_base64(&Document::from_text("Same words."))});
+    let r = s.run("review.compare", &params).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Same words.");
+    assert_eq!(r["changes"], 1);
+    assert!(s.doc.revisions.iter().any(|x| x.kind == RevisionKind::Format));
+}
+
+/// #10969: bytes need a name that gives their format, must be base64, and don't go with `text`
+/// (which would win and drop them). Refused, the open document stays as it is.
+#[test]
+fn compare_refuses_bytes_without_a_name_or_not_base64() {
+    let data = docx_base64(&Document::from_text("Revised."));
+    for params in [
+        json!({"data": data}),
+        json!({"path": "revised.docx", "data": "not base64!"}),
+        json!({"text": "Revised.", "path": "revised.docx", "data": data}),
+        json!({"text": "Revised.", "originalData": data}),
+        json!({"text": "Revised.", "original": "original.docx", "originalData": "not base64!"}),
+    ] {
+        let mut s = Session::new(Document::from_text("Open document."));
+        assert!(matches!(s.run("review.compare", &params), Err(CmdError::Params(_))), "{params}");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Open document.", "{params}");
+        assert!(s.doc.revisions.is_empty(), "{params}");
+    }
+}
+
+/// #10969: base64 that holds no whole byte ("A", "=") is refused, not taken as empty bytes, and so
+/// is base64 with a character left over past its last byte.
+#[test]
+fn compare_refuses_base64_without_a_whole_byte() {
+    for params in [
+        json!({"path": "revised.docx", "data": "A"}),
+        json!({"path": "revised.docx", "data": "=="}),
+        json!({"path": "revised.docx", "data": "AAAAA"}),
+        json!({"path": "revised.docx", "data": "AA==A"}),
+        json!({"path": "revised.docx", "data": "AA==AAAA"}),
+        json!({"path": "revised.docx", "data": format!("{}A", docx_base64(&Document::from_text("Revised.")))}),
+        json!({"text": "Revised.", "original": "original.docx", "originalData": "A"}),
+    ] {
+        let mut s = Session::new(Document::from_text("Open document."));
+        assert!(matches!(s.run("review.compare", &params), Err(CmdError::Params(_))), "{params}");
+        assert!(s.doc.revisions.is_empty(), "{params}");
+    }
+}
+
+/// #10969: padding must close the last group of four: too much padding is refused in either
+/// field and command, while base64 without padding is taken.
+#[test]
+fn compare_refuses_base64_padded_past_its_last_group() {
+    let data = docx_base64(&Document::from_text("Revised."));
+    for cmd in ["review.compare", "review.combine"] {
+        for params in [
+            json!({"path": "revised.docx", "data": format!("{data}====")}),
+            json!({"path": "revised.docx", "data": "AAAA="}),
+            json!({"text": "Revised.", "original": "original.docx", "originalData": format!("{data}====")}),
+        ] {
+            let mut s = Session::new(Document::from_text("Open document."));
+            assert!(matches!(s.run(cmd, &params), Err(CmdError::Params(_))), "{cmd} {params}");
+            assert!(s.doc.revisions.is_empty(), "{cmd} {params}");
+        }
+        let mut s = Session::new(Document::from_text("Open document."));
+        let unpadded = json!({"path": "revised.docx", "data": data.trim_end_matches('=')});
+        assert!(s.run(cmd, &unpadded).is_ok(), "{cmd}: base64 without padding");
+    }
+}
+
+/// #10969: empty bytes are an empty file, which `file.open` opens as a new blank document (#1384):
+/// compared with it, the open document's text is deleted.
+#[test]
+fn compare_takes_empty_bytes_as_a_blank_document() {
+    let mut s = Session::new(Document::from_text("Same words."));
+    let r = s.run("review.compare", &json!({"path": "revised.docx", "data": ""})).unwrap();
+    assert!(r["changes"].as_u64().unwrap() >= 1);
+    let p = s.doc.body[0].as_para().unwrap();
+    assert!(p.run_ranges().any(|(r, c)| c.del.is_some() && p.text[r].contains("Same words.")), "{:?}", p.text);
+    // White space alone is no bytes either.
+    let mut s = Session::new(Document::from_text("Same words."));
+    assert!(s.run("review.compare", &json!({"path": "revised.docx", "data": " \n"})).is_ok());
+}
