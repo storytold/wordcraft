@@ -93,7 +93,36 @@ fn cmd_and_script_values_are_checked_by_the_parser() {
         usage(&argv);
     }
     assert!(usage(&["run", "--cmd", "text.insert={nope"]).contains("bad JSON params"));
+    assert!(usage(&["run", "--cmd", ""]).contains("empty command id"));
+    assert!(usage(&["run", "--cmd", r#"={"text":"Hi"}"#]).contains("empty command id"));
     assert_eq!(run(&args(&["run", "--cmd", "caret.docEnd", "--cmd", "caret.docStart"])), Ok(()));
+}
+
+#[test]
+fn cmd_and_script_reject_non_object_params_as_usage_error() {
+    let dir = std::env::temp_dir().join(format!("wc-cli-cmd-nonobj-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("out.docx");
+    let out_str = out.to_string_lossy().into_owned();
+
+    assert!(
+        usage(&["run", "--cmd", r#"file.open="in.docx""#, "--cmd", r#"text.insert={"text":"Hi"}"#, "--save", &out_str])
+            .contains("params must be a JSON object")
+    );
+    assert!(!out.exists(), "must write nothing on non-object --cmd params");
+
+    assert!(usage(&["run", "--cmd", r#"file.new="sample""#, "--save", &out_str]).contains("params must be a JSON object"));
+    assert!(!out.exists(), "must write nothing on non-object --cmd params");
+
+    for bad in ["file.open=123", "file.open=[]", "file.open=true", "file.open=null"] {
+        assert!(usage(&["run", "--cmd", bad]).contains("params must be a JSON object"), "{bad}");
+    }
+
+    let script_err = script::parse(r#"{"commands":[{"command":"file.new","params":"sample"}]}"#, None).unwrap_err();
+    assert!(script_err.contains("must be a JSON object"), "{script_err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -544,6 +573,49 @@ fn run_saves_script_and_cli_outputs() {
     }
 }
 
+/// An ODT with two radio choices in one group, as a file `run --file` can open.
+fn odt_with_radios(path: &Path) {
+    let content = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+        xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:form="urn:oasis:names:tc:opendocument:xmlns:form:1.0"
+        xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" office:version="1.3"><office:body><office:text>
+        <office:forms><form:form form:name="A">
+        <form:radio form:id="North" form:name="Direction" form:label="North" form:selected="true" form:current-selected="false"/>
+        <form:radio form:id="South" form:name="Direction" form:label="South" form:selected="false" form:current-selected="true"/>
+        </form:form></office:forms>
+        <text:p><draw:control text:anchor-type="as-char" draw:control="North"/></text:p>
+        <text:p><draw:control text:anchor-type="as-char" draw:control="South"/></text:p>
+        </office:text></office:body></office:document-content>"#;
+    let mut zip = craft_zip::Writer::new();
+    zip.add("mimetype", b"application/vnd.oasis.opendocument.text", craft_zip::Compression::Stored).unwrap();
+    zip.add("content.xml", content.as_bytes(), craft_zip::Compression::Stored).unwrap();
+    std::fs::write(path, zip.finish().unwrap()).unwrap();
+}
+
+/// `run --save` to a Word file refuses ODT radio groups in words of the command line, writing nothing, and
+/// `--flatten-radio-controls` writes the locked-label copy.
+#[test]
+fn run_save_refuses_radio_groups_in_a_word_file_unless_flattened() {
+    let dir = script_dir("radio-save");
+    let input = dir.join("in.odt");
+    odt_with_radios(&input);
+    let (input_path, docx, odt) = (input.to_string_lossy(), dir.join("out.docx"), dir.join("out.odt"));
+    let (docx_path, odt_path) = (docx.to_string_lossy(), odt.to_string_lossy());
+
+    let e = run(&args(&["run", "--file", &input_path, "--save", &odt_path, "--save", &docx_path])).unwrap_err();
+    assert_eq!(e.code, 1);
+    assert!(e.text.contains("--flatten-radio-controls") && !e.text.contains("WriteOptions"), "{e}");
+    assert!(!docx.exists() && !odt.exists(), "a refusal writes nothing");
+
+    // RTF cannot keep them either (#11444): refused before the ODT ahead of it is written.
+    let rtf = dir.join("out.rtf");
+    let e = run(&args(&["run", "--file", &input_path, "--save", &odt_path, "--save", &rtf.to_string_lossy()])).unwrap_err();
+    assert!(e.text.contains(".rtf file cannot keep editable radio groups"), "{e}");
+    assert!(!rtf.exists() && !odt.exists(), "a refusal writes nothing");
+
+    run(&args(&["run", "--file", &input_path, "--flatten-radio-controls", "--save", &odt_path, "--save", &docx_path])).unwrap();
+    assert!(docx.is_file() && odt.is_file());
+}
+
 /// A `--save` with no path, or one that is empty, is a usage error before any output is written.
 #[test]
 fn run_rejects_a_missing_or_empty_save_path_before_writing() {
@@ -745,6 +817,24 @@ fn command_line_template_wins_over_the_scripts_file() {
 }
 
 #[test]
+fn run_template_rejects_unknown_names_without_writing() {
+    let dir = script_dir("bad-template");
+    let out = dir.join("out.docx");
+    let out_str = out.to_string_lossy().into_owned();
+    for bad in ["sampl", "Sample", ""] {
+        let err = usage(&["run", "--template", bad, "--save", &out_str]);
+        assert!(err.contains("unknown template"), "{bad:?}: {err}");
+        assert!(!out.exists(), "{bad:?} should not write {out_str}");
+    }
+
+    let script = write_script(&dir, r#"{"template":"sampl","commands":["caret.docEnd"]}"#);
+    let (code, _, err) = exec(&["run", "--script", &script, "--save", &out_str]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("unknown template `sampl`"), "{err}");
+    assert!(!out.exists());
+}
+
+#[test]
 fn script_reads_from_a_stream_and_caps_its_size() {
     let s = script::load_from(&br#"{"commands":["caret.docEnd"],"save":["o.docx"]}"#[..], "-", None).unwrap();
     assert_eq!((s.commands.len(), s.save), (1, vec!["o.docx".to_string()]));
@@ -905,4 +995,33 @@ fn invisible_characters_are_escaped_and_json_lines_still_parse_back() {
     assert!(!line.chars().any(is_unsafe_char), "{line}");
     assert!(line.contains("\\ud800") || line.contains("\\udb40"), "{line}");
     assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), value);
+}
+
+/// #11602: the system's decimal mark applies only when no locale variable names the numbers'
+/// locale; a headless session then reports and writes the same mark as the window.
+#[test]
+fn headless_region_takes_the_system_mark_only_from_the_platform() {
+    let vars = |pairs: &'static [(&'static str, &'static str)]| move |n: &str| pairs.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string());
+    let us = || Some("en-US".to_string());
+    // No locale variable: the platform's locale with its customised mark.
+    let r = region_from(vars(&[]), us, || Some(','));
+    assert_eq!((r.territory.as_str(), r.decimal()), ("US", ','));
+    // A locale variable names the numbers' locale: the system mark is not asked for.
+    for named in [&[("LANG", "en_US.UTF-8")][..], &[("LC_NUMERIC", "en_US.UTF-8")], &[("LC_ALL", "en_US.UTF-8")], &[("WORDCRAFT_REGION", "en-US")]] {
+        let r = region_from(vars(named), us, || panic!("the platform isn't asked when {named:?} is set"));
+        assert_eq!((r.decimal_mark, r.decimal()), (None, '.'), "{named:?}");
+    }
+    // `C` names no locale, so the platform (and its mark) decides; C numerics give a point.
+    let r = region_from(vars(&[("LC_ALL", "C")]), || Some("de-DE".to_string()), || Some('.'));
+    assert_eq!((r.territory.as_str(), r.decimal()), ("DE", '.'));
+    // A locale variable that only sets paper still lets the platform decide the numbers.
+    let r = region_from(vars(&[("LC_PAPER", "de_DE.UTF-8")]), us, || Some(','));
+    assert_eq!((r.decimal(), r.uses_letter()), (',', false));
+
+    // Headless `file.options` reports the same mark and lengths as the window would.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.system_region = region_from(vars(&[]), us, || Some(','));
+    let o = s.run("file.options", &serde_json::json!({"units": "centimeters"})).unwrap();
+    assert_eq!(o["region"]["decimal"], ",");
+    assert_eq!(s.format_length(72.0), "2,54 cm");
 }

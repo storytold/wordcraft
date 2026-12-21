@@ -16,10 +16,10 @@ use crate::scan::ParseGuard;
 pub(crate) const MAIN_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
 /// The template main-document content type (ECMA-376 Part 1 §11.3.10).
 pub(crate) const TEMPLATE_MAIN_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml";
-/// The macro-enabled main-document content type (`.docm`).
-pub(crate) const MACRO_MAIN_CONTENT_TYPE: &str = "application/vnd.ms-word.document.macroEnabled.main+xml";
-/// The macro-enabled template main-document content type (`.dotm`).
-pub(crate) const MACRO_TEMPLATE_MAIN_CONTENT_TYPE: &str = "application/vnd.ms-word.template.macroEnabled.main+xml";
+/// The macro-enabled main-document content type (`.docm`), lowercased to match manifest identity normalization.
+pub(crate) const MACRO_MAIN_CONTENT_TYPE: &str = "application/vnd.ms-word.document.macroenabled.main+xml";
+/// The macro-enabled template main-document content type (`.dotm`), lowercased to match manifest identity normalization.
+pub(crate) const MACRO_TEMPLATE_MAIN_CONTENT_TYPE: &str = "application/vnd.ms-word.template.macroenabled.main+xml";
 /// Every content type a package's main document part may carry: document, template, and their
 /// macro-enabled variants. They are spellings of one main type, not different kinds of part.
 pub(crate) const MAIN_CONTENT_TYPES: &[&str] =
@@ -35,10 +35,10 @@ pub(crate) const HEADER_CONTENT_TYPE: &str = "application/vnd.openxmlformats-off
 pub(crate) const FOOTER_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml";
 /// The comments part's content type.
 pub(crate) const COMMENTS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml";
-/// The commentsExtended part's content type.
-pub(crate) const COMMENTS_EXTENDED_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml";
-/// The commentsIds part's content type.
-pub(crate) const COMMENTS_IDS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsIds+xml";
+/// The commentsExtended part's content type (lowercased for normalized matching).
+pub(crate) const COMMENTS_EXTENDED_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsextended+xml";
+/// The commentsIds part's content type (lowercased for normalized matching).
+pub(crate) const COMMENTS_IDS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsids+xml";
 /// The footnotes part's content type.
 pub(crate) const FOOTNOTES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml";
 /// The endnotes part's content type.
@@ -49,14 +49,14 @@ pub(crate) const NUMBERING_CONTENT_TYPE: &str = "application/vnd.openxmlformats-
 pub(crate) const STYLES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
 /// The settings part's content type.
 pub(crate) const SETTINGS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml";
-/// The font table part's content type.
-pub(crate) const FONT_TABLE_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml";
+/// The font table part's content type (lowercased for normalized matching).
+pub(crate) const FONT_TABLE_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.fonttable+xml";
 /// The theme part's content type.
 pub(crate) const THEME_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.theme+xml";
 /// The glossary document part's content type.
 pub(crate) const GLOSSARY_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.glossary+xml";
-/// The web-settings part's content type (ECMA-376 Part 1 §11.3.13).
-pub(crate) const WEB_SETTINGS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.webSettings+xml";
+/// The web-settings part's content type (ECMA-376 Part 1 §11.3.13; lowercased for normalized matching).
+pub(crate) const WEB_SETTINGS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.websettings+xml";
 /// The people part's content type (MS-DOCX; absent from ECMA-376 Part 1).
 pub(crate) const PEOPLE_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.people+xml";
 /// The chart part's content type (ECMA-376 Part 1 §14.2.1).
@@ -64,8 +64,23 @@ pub(crate) const CHART_CONTENT_TYPE: &str = "application/vnd.openxmlformats-offi
 /// The plain-XML content type a custom XML item and a bibliography part require
 /// (ECMA-376 Part 1 §§15.2.5, 15.2.3).
 pub(crate) const XML_CONTENT_TYPE: &str = "application/xml";
-/// A custom-XML item-properties part's content type.
-pub(crate) const CUSTOM_XML_PROPS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
+/// A custom-XML item-properties part's content type (lowercased for normalized matching).
+pub(crate) const CUSTOM_XML_PROPS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.customxmlproperties+xml";
+/// Standard spellings of the lowercased catalogue types above, for messages only: the lowercase
+/// constants are comparison keys, but the standard writes these types in camelCase.
+const CONTENT_TYPE_DISPLAY: &[(&str, &str)] = &[
+    (COMMENTS_EXTENDED_CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"),
+    (COMMENTS_IDS_CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsIds+xml"),
+    (FONT_TABLE_CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml"),
+    (WEB_SETTINGS_CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.wordprocessingml.webSettings+xml"),
+    (CUSTOM_XML_PROPS_CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.customXmlProperties+xml"),
+];
+
+/// The standard spelling of a catalogue content type's comparison key, for display in messages;
+/// a type with no distinct spelling is returned as given.
+pub(crate) fn display_content_type(key: &str) -> &str {
+    CONTENT_TYPE_DISPLAY.iter().find(|(k, _)| *k == key).map_or(key, |(_, shown)| shown)
+}
 /// The custom document-properties part's content type (docProps/custom.xml).
 pub(crate) const CUSTOM_PROPERTIES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.custom-properties+xml";
 
@@ -86,14 +101,29 @@ pub(crate) struct Entry {
     pub content_unavailable: bool,
 }
 
+/// One validated manifest entry: the normalized content-type string (`type/subtype` lowercased,
+/// `;...` parameters preserved verbatim) and whether its essence denotes XML (`+xml`, `text/xml`,
+/// or `application/xml`), computed once at parse time.
+struct ContentTypeEntry {
+    value: String,
+    is_xml: bool,
+}
+
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
+/// Recorded content-type values have their `type/subtype` essence lowercased once at parse time
+/// while preserving any `;...` parameter text verbatim.
 /// Duplicate declarations are recorded too, for `CT-DUP-DEFAULT`/`CT-DUP-OVERRIDE`.
 #[derive(Default)]
 pub(crate) struct ContentTypes {
-    overrides: HashMap<String, String>,
+    overrides: HashMap<String, ContentTypeEntry>,
+    /// Every (normalized) value declared by an Override for a part name, including conflicting
+    /// ones: a conflicted declaration may still carry a type a lookup asks for.
+    override_values: HashMap<String, HashSet<String>>,
     /// Later declarations were not examined; absence and Default fallbacks are unestablished.
     pub incomplete: bool,
-    defaults: HashMap<String, String>,
+    defaults: HashMap<String, ContentTypeEntry>,
+    /// Every (normalized) value declared by a Default for an extension, including conflicting ones.
+    default_values: HashMap<String, HashSet<String>>,
     /// Extensions with more than one Default entry (lowercased).
     pub dup_defaults: BTreeSet<String>,
     /// Part names with more than one Override entry (lowercased, leading `/` stripped).
@@ -101,8 +131,8 @@ pub(crate) struct ContentTypes {
 }
 
 impl ContentTypes {
-    /// The effective content type of `part` (a package path, leading `/` ignored).
-    pub fn of(&self, part: &str) -> Option<&str> {
+    /// Shared effective-entry lookup: Override by part name, else Default by extension when complete.
+    fn entry(&self, part: &str) -> Option<&ContentTypeEntry> {
         observation_contract! {
             rules: "-";
             collections: "field.defaults*1,field.incomplete*1,field.overrides*1";
@@ -113,15 +143,84 @@ impl ContentTypes {
         }
 
         let part = part.trim_start_matches('/').to_ascii_lowercase();
-        if let Some(t) = self.overrides.get(&part) {
-            return Some(t);
+        if let Some(entry) = self.overrides.get(&part) {
+            return Some(entry);
         }
         // An unexamined Override can supersede any recorded Default.
         if self.incomplete {
             return None;
         }
         let ext = part.rsplit_once('.').map(|(_, e)| e)?;
-        self.defaults.get(ext).map(String::as_str)
+        self.defaults.get(ext)
+    }
+
+    /// The effective content type of `part` (a package path, leading `/` ignored).
+    pub fn of(&self, part: &str) -> Option<&str> {
+        self.entry(part).map(|e| e.value.as_str())
+    }
+
+    /// Whether the effective content type of `part` denotes XML (`+xml`, `text/xml`, or
+    /// `application/xml`), using the flag precomputed when the manifest entry was recorded.
+    pub fn of_is_xml(&self, part: &str) -> bool {
+        self.entry(part).is_some_and(|e| e.is_xml)
+    }
+
+    /// Whether `ct` is among the values declared for `part`'s selecting
+    /// declaration (its Override when one exists, else the Default for its
+    /// extension), even when those declarations conflict: a conflicted
+    /// candidate may still carry the requested type, so absence must not be
+    /// concluded from it.
+    pub fn could_be(&self, part: &str, ct: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.default_values*1,field.incomplete*1,field.override_values*1";
+            scope: "declared content type candidates for one package part";
+            loss: "unexamined content-type declarations";
+            fallback: "withhold absence conclusions that require an established effective type";
+            package_loss: "independent";
+        }
+
+        let part = part.trim_start_matches('/').to_ascii_lowercase();
+        if let Some(values) = self.override_values.get(&part) {
+            return values.contains(ct);
+        }
+        // An unexamined Override can supersede any recorded Default, so on
+        // an incomplete manifest a Default makes nothing possible either
+        // (mirroring `of`): the unknown is unexamined discovery, not a
+        // conflict among declarations that were never fully read.
+        if self.incomplete {
+            return false;
+        }
+        let Some(ext) = part.rsplit_once('.').map(|(_, e)| e) else { return false };
+        self.default_values.get(ext).is_some_and(|values| values.contains(ct))
+    }
+
+    /// Whether `ct` is the ESTABLISHED content type of `part`: every value
+    /// its selecting declaration carries (its Override when one exists, else
+    /// the Default for its extension) is `ct`. A declaration whose values
+    /// disagree establishes no type, however the last-wins [`ContentTypes::of`]
+    /// happens to land; identical duplicates agree. Defaults are not
+    /// consulted on an incomplete manifest, mirroring `of`: an unexamined
+    /// Override can supersede any recorded Default.
+    pub fn established(&self, part: &str, ct: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.default_values*1,field.incomplete*1,field.override_values*1";
+            scope: "declared content type candidates for one package part";
+            loss: "unexamined content-type declarations or disagreeing selecting values";
+            fallback: "withhold roles and grades that require a unique effective type";
+            package_loss: "independent";
+        }
+
+        let part = part.trim_start_matches('/').to_ascii_lowercase();
+        if let Some(values) = self.override_values.get(&part) {
+            return values.len() == 1 && values.contains(ct);
+        }
+        if self.incomplete {
+            return false;
+        }
+        let Some(ext) = part.rsplit_once('.').map(|(_, e)| e) else { return false };
+        self.default_values.get(ext).is_some_and(|values| values.len() == 1 && values.contains(ct))
     }
 }
 
@@ -247,6 +346,8 @@ pub(crate) struct Package {
     pub roots_ambiguous: bool,
     /// Lowercased names of parts reachable from the package root.
     pub reachable: HashSet<String>,
+    /// Lowercased names of the non-directory entries, for single-lookup existence checks.
+    pub entry_names: HashSet<String>,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
@@ -529,6 +630,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
     let reachable = reachability(&rels, main_name);
+    let entry_names = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
     Some(Package {
         entries,
         collapsed_names,
@@ -539,6 +641,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         glossary,
         roots_ambiguous,
         reachable,
+        entry_names,
         xml_parts,
         entries_truncated,
         identity_incomplete: unknown_unreadable,
@@ -701,13 +804,6 @@ fn decode_entry(e: &mut Entry) {
     e.decode_error = decode_error;
 }
 
-/// Whether a content type denotes XML text: a `+xml` suffix, `text/xml` or `application/xml`. The
-/// relationships type (`application/vnd.openxmlformats-package.relationships+xml`) matches by
-/// suffix.
-pub(crate) fn is_xml_content_type(ct: &str) -> bool {
-    ct.ends_with("+xml") || ct == "text/xml" || ct == "application/xml"
-}
-
 /// Whether a part is XML text (a part the XML pass decodes and parses).
 pub(crate) fn is_text_part(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
@@ -801,7 +897,7 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
         {
             continue;
         }
-        if ct.of(&e.name).is_some_and(is_xml_content_type) || l.ends_with(".rels") || role_targets.contains(&l) {
+        if ct.of_is_xml(&e.name) || l.ends_with(".rels") || role_targets.contains(&l) {
             set.insert(l);
         }
     }
@@ -1748,15 +1844,19 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
 /// but a zip item name is never decoded: an entry `word/media/my%20image.png` is the part named
 /// with those literal escapes, and only a target spelled with the same escapes
 /// (`media/my%20image.png`) refers to it; the unescaped `media/my image.png` is a different name.
+/// Likewise, a literal `%20` in the target does not match a literal space in a stored entry name
+/// (Word requires repair for that mismatch): when the target carries a `%20`, only an entry spelled
+/// the same matches, and otherwise a hit on the decoded space name is rewritten back to the
+/// as-spelled target so it dangles. Other percent-escapes keep the existing behaviour.
 /// Rewriting once, here, lets every later comparison of a target against an entry name (dangling,
-/// reachability, ownership, content type) agree. A decoded target that matches an entry as stored
-/// always wins and is left alone; otherwise the as-spelled target is matched against the stored
-/// names and, on a hit, replaces the decoded one. Matching is ASCII case-insensitive. The match is on
-/// the spelling, never on a decoded entry name, so a target whose escapes did not decode to valid
-/// UTF-8 (`caf%E9.png`) or that encoded a separator (`a%2Fb.png`) is aligned only with an entry
-/// spelled the same, and is never folded onto the replacement text or folder its decoding invents.
-/// When entry discovery is incomplete nothing is rewritten: the exact spelling may sit beyond the
-/// examined prefix.
+/// reachability, ownership, content type) agree. Without a `%20`, a decoded target that matches an
+/// entry as stored always wins and is left alone; otherwise the as-spelled target is matched
+/// against the stored names and, on a hit, replaces the decoded one. Matching is ASCII
+/// case-insensitive. The match is on the spelling, never on a decoded entry name, so a target whose
+/// escapes did not decode to valid UTF-8 (`caf%E9.png`) or that encoded a separator (`a%2Fb.png`)
+/// is aligned only with an entry spelled the same, and is never folded onto the replacement text or
+/// folder its decoding invents. When entry discovery is incomplete nothing is rewritten: the exact
+/// spelling may sit beyond the examined prefix.
 fn align_targets_with_entries(entries: &[Entry], rels: &mut [RelsPart], entries_complete: bool) {
     observation_contract! {
         rules: "-";
@@ -1773,7 +1873,16 @@ fn align_targets_with_entries(entries: &[Entry], rels: &mut [RelsPart], entries_
     let stored: HashMap<String, &str> = entries.iter().filter(|e| !e.is_dir).map(|e| (e.name.to_ascii_lowercase(), e.name.as_str())).collect();
     for rel in rels.iter_mut().flat_map(|rp| rp.rels.iter_mut()) {
         let (Some(target), Some(spelled)) = (rel.target_abs.as_mut(), rel.target_spelled.as_ref()) else { continue };
-        if stored.contains_key(&target.to_ascii_lowercase()) {
+        let target_key = target.to_ascii_lowercase();
+        if has_literal_percent20(spelled) {
+            if let Some(name) = stored.get(&spelled.to_ascii_lowercase()) {
+                *target = (*name).to_string();
+            } else if stored.contains_key(target_key.trim_start_matches('/')) {
+                *target = spelled.clone();
+            }
+            continue;
+        }
+        if stored.contains_key(&target_key) {
             continue;
         }
         if let Some(name) = stored.get(&spelled.to_ascii_lowercase()) {
@@ -1855,6 +1964,26 @@ fn percent_decode_bytes(s: &str) -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+/// Whether `s` contains a `%20` escape that `percent_decode_bytes` decodes to an ASCII space
+/// (ignoring escaped percents such as `%2520`).
+fn has_literal_percent20(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let (Some(hi), Some(lo)) = (b.get(i + 1).and_then(|c| hex(*c)), b.get(i + 2).and_then(|c| hex(*c)))
+        {
+            if hi * 16 + lo == b' ' {
+                return true;
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Convert an ASCII hexadecimal byte to its numeric nibble value (0..=15).
@@ -1972,32 +2101,139 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
 }
 
 /// Parse `[Content_Types].xml`. Returns `true` when the declaration budget stopped it early.
+///
+/// Uses a dedicated walk (leaving `parse_opc_children` / `parse_rels` unchanged) so paired
+/// `<Override>` / `<Default>` elements are committed only when their `Event::End` arrives without
+/// disqualifying content: XML-whitespace-only `Event::Text` (space, tab, CR, LF — ignorable
+/// whitespace used by real-world manifests such as `<Default ...> </Default>`), well-formed XML
+/// comments, and well-formed processing instructions are permitted, whereas child elements,
+/// non-whitespace text, character/entity references, malformed comments/PIs, `Decl`/`DocType`, and
+/// any CDATA section (including whitespace-only CDATA, because CDATA is explicit character data
+/// rather than ignorable whitespace) disqualify the pending entry.
 fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mut ParseGuard) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.incomplete*1,parser.parse_content_types*1,parser.parse_opc_children*1";
+        collections: "access.is_complete*1,field.incomplete*1,parser.parse_content_types*1,parser.parse_doctype_entities*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    let mut count = 0usize;
-    let mut capped = false;
-    let (complete, _) = parse_opc_children(text, b"Types", b"http://schemas.openxmlformats.org/package/2006/content-types", guard, |e| {
-        if !matches!(e.local_name().as_ref(), b"Default" | b"Override") {
-            return true;
+    let mut reader = XmlReader::new(text);
+    let mut buf = Vec::new();
+    let mut walk = ContentTypesWalk::default();
+    let mut complete = false;
+    loop {
+        if !guard.tick() {
+            break;
         }
-        if count >= cap {
-            capped = true;
-        } else {
-            record_content_type(e, ct);
-            count += 1;
+        let Ok(event) = reader.read_event_into(&mut buf) else { break };
+        let opens = matches!(event, Event::Start(_));
+        match event {
+            Event::Start(e) | Event::Empty(e) => {
+                if opens && !guard.enter() {
+                    break;
+                }
+                walk.on_open(reader.resolver(), &e, opens, cap, ct);
+            }
+            Event::End(_) => {
+                guard.leave();
+                if walk.depth == 2
+                    && let Some(entry) = walk.pending.take()
+                {
+                    record_content_type(entry, ct);
+                }
+                walk.depth = walk.depth.saturating_sub(1);
+            }
+            Event::Text(e) => {
+                // XML-whitespace-only character content (space, tab, CR, LF) is ignorable
+                // whitespace in paired `<Default>` / `<Override>` elements.
+                if !crate::scan::is_whitespace(&e) {
+                    walk.pending = None;
+                }
+            }
+            Event::GeneralRef(e) => {
+                walk.pending = None;
+                let defined = matches!(e.as_ref(), b"lt" | b"gt" | b"amp" | b"apos" | b"quot");
+                walk.unknown_namespace |= !defined && !e.as_ref().starts_with(b"#");
+            }
+            // Any CDATA section (including whitespace-only) is explicit character data and disqualifies.
+            Event::CData(_) | Event::Decl(_) => walk.pending = None,
+            Event::Comment(e) => {
+                if !valid_xml_comment(e.as_ref()) {
+                    walk.pending = None;
+                }
+            }
+            Event::PI(e) => {
+                if !valid_xml_pi_target(e.target()) || !std::str::from_utf8(e.as_ref()).is_ok_and(|s| s.chars().all(craft_xml::is_xml_char)) {
+                    walk.pending = None;
+                }
+            }
+            Event::DocType(e) => {
+                walk.pending = None;
+                walk.unknown_namespace |= !crate::scan::parse_doctype_entities(e.as_ref(), 4096).0.is_complete();
+            }
+            Event::Eof => {
+                complete = walk.depth == 0 && !walk.unknown_namespace;
+                break;
+            }
         }
-        !capped
-    });
-    ct.incomplete |= capped || !complete;
-    capped
+        buf.clear();
+    }
+    ct.incomplete |= walk.capped || !complete;
+    walk.capped
+}
+
+#[derive(Default)]
+struct ContentTypesWalk {
+    depth: usize,
+    valid_root: bool,
+    unknown_namespace: bool,
+    count: usize,
+    capped: bool,
+    pending: Option<PendingContentType>,
+}
+
+impl ContentTypesWalk {
+    fn on_open(&mut self, res: &NamespaceResolver, e: &BytesStart, opens: bool, cap: usize, ct: &mut ContentTypes) {
+        const CT_NS: &[u8] = b"http://schemas.openxmlformats.org/package/2006/content-types";
+        let ns = crate::xml::resolve_element(res, e.name()).0;
+        let local = e.local_name();
+        self.unknown_namespace |= references_unexpanded_entity(e.attributes_raw());
+        let recognized = matches!(&ns, ResolveResult::Bound(uri) if uri.as_ref() == CT_NS);
+        self.unknown_namespace |= matches!(&ns, ResolveResult::Unknown(_))
+            && (self.depth == 0 || (self.depth == 1 && matches!(local.as_ref(), b"Relationship" | b"Override" | b"Default")));
+        if self.depth == 0 {
+            self.valid_root = recognized && local.as_ref() == b"Types";
+        } else if self.depth == 1 && self.valid_root && recognized && matches!(local.as_ref(), b"Default" | b"Override") {
+            if self.count >= cap {
+                self.capped = true;
+            } else {
+                // Count recognized declarations at their opening event even when later rejected.
+                self.count += 1;
+                let candidate = extract_content_type_entry(e);
+                if opens {
+                    self.pending = candidate;
+                } else if let Some(entry) = candidate {
+                    record_content_type(entry, ct);
+                }
+            }
+        } else if self.depth >= 2 {
+            self.pending = None;
+        }
+        self.depth += usize::from(opens);
+    }
+}
+
+fn valid_xml_comment(raw: &[u8]) -> bool {
+    !raw.ends_with(b"-")
+        && !raw.windows(2).any(|bytes| bytes == b"--")
+        && std::str::from_utf8(raw).is_ok_and(|s| s.chars().all(craft_xml::is_xml_char))
+}
+
+fn valid_xml_pi_target(target: &[u8]) -> bool {
+    !target.eq_ignore_ascii_case(b"xml") && target.iter().all(|&b| b != b':') && std::str::from_utf8(target).is_ok_and(craft_xml::is_name)
 }
 
 /// Visit only namespace-qualified direct children of the expected OPC root container.
@@ -2248,30 +2484,249 @@ pub(crate) fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
     next.is_none()
 }
 
-/// Extract and record an `Override` or `Default` content type declaration from an XML element.
-fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
+struct PendingContentType {
+    is_override: bool,
+    key: String,
+    entry: ContentTypeEntry,
+}
+
+/// Record a validated `Override` or `Default` content type declaration once its empty content
+/// model is established (immediately for self-closing elements, or at `Event::End` for paired ones).
+fn record_content_type(pending: PendingContentType, ct: &mut ContentTypes) {
     observation_contract! {
         rules: "-";
-        collections: "field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.overrides*1";
+        collections: "field.default_values*1,field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.override_values*1,field.overrides*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    let local = e.local_name();
-    let l = local.as_ref();
-    if l != b"Override" && l != b"Default" {
-        return;
+    let (map, dups, values) = if pending.is_override {
+        (&mut ct.overrides, &mut ct.dup_overrides, &mut ct.override_values)
+    } else {
+        (&mut ct.defaults, &mut ct.dup_defaults, &mut ct.default_values)
+    };
+    values.entry(pending.key.clone()).or_default().insert(pending.entry.value.clone());
+    if map.insert(pending.key.clone(), pending.entry).is_some() {
+        dups.insert(pending.key);
     }
-    let key = attr_plain(e, b"PartName").or_else(|| attr_plain(e, b"Extension"));
-    let Some(key) = key else { return };
-    let Some(value) = attr_plain(e, b"ContentType") else { return };
-    let key = key.trim_start_matches('/').to_ascii_lowercase();
-    let (map, dups) = if l == b"Override" { (&mut ct.overrides, &mut ct.dup_overrides) } else { (&mut ct.defaults, &mut ct.dup_defaults) };
-    if map.insert(key.clone(), value).is_some() {
-        dups.insert(key);
+}
+
+/// Validate and normalize one `<Override>` or `<Default>` element from `[Content_Types].xml`.
+/// Enforces element QName validity, local attribute syntax (separating whitespace and trailing
+/// bytes), attribute value readability (including `xmlns` bindings), legal/unique `xmlns`
+/// declarations, exact non-namespace attribute set, key grammar, and `ST_ContentType` syntax.
+fn extract_content_type_entry(e: &BytesStart) -> Option<PendingContentType> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1";
+        scope: "attributes on one byte-bounded [Content_Types].xml declaration element";
+        loss: "malformed names, syntax or values, illegal or duplicate bindings, or schema-invalid manifest fields";
+        fallback: "omit only the invalid declaration; valid sibling declarations remain observable";
+        package_loss: "independent";
     }
+
+    if !valid_element_name(e.name().as_ref()) {
+        return None;
+    }
+    let is_override = match e.local_name().as_ref() {
+        b"Override" => true,
+        b"Default" => false,
+        _ => return None,
+    };
+    let expected_key: &[u8] = if is_override { b"PartName" } else { b"Extension" };
+    let mut key: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut seen_ns = HashSet::new();
+    let mut raw = e.attributes_raw();
+    for attr in e.attributes().with_checks(false) {
+        let attr = attr.ok()?;
+        raw = opc_attribute_tail(raw, &attr)?;
+        let raw_key = attr.key.into_inner();
+        if !valid_qname(raw_key) || attr.value.split(|&byte| byte == b'<').nth(1).is_some() {
+            return None;
+        }
+        let value = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?;
+        if !value.chars().all(craft_xml::is_xml_char) {
+            return None;
+        }
+        if let Some(prefix) = attr.key.as_namespace_binding() {
+            if illegal_binding(&prefix, value.as_ref()) || !seen_ns.insert(raw_key) {
+                return None;
+            }
+            continue;
+        }
+        let slot = if raw_key == expected_key {
+            &mut key
+        } else if raw_key == b"ContentType" {
+            &mut content_type
+        } else {
+            return None;
+        };
+        if slot.replace(value.into_owned()).is_some() {
+            return None;
+        }
+    }
+    if !raw.iter().all(xml_space) {
+        return None;
+    }
+    let key = normalize_manifest_key(is_override, &key?)?;
+    let entry = normalize_content_type(&content_type?)?;
+    Some(PendingContentType { is_override, key, entry })
+}
+
+/// Validate and normalize a manifest entry key (`PartName` for `Override`, `Extension` for `Default`).
+///
+/// Extensions must match the full ECMA-376 Part 2 `ST_Extension` grammar
+/// `([!$&'\(\)\*\+,:=]|(%[0-9a-fA-F][0-9a-fA-F])|[:@]|[a-zA-Z0-9\-_~])+`:
+/// a non-empty sequence of those literal characters or complete `%HH` percent-encodings
+/// (so `;`, `.`, `/`, whitespace and a bare or truncated `%` are all rejected).
+fn normalize_manifest_key(is_override: bool, raw: &str) -> Option<String> {
+    if is_override {
+        let trimmed = raw.trim_start_matches('/');
+        (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+    } else {
+        valid_extension(raw).then(|| raw.to_ascii_lowercase())
+    }
+}
+
+/// Whether `raw` matches ECMA-376 Part 2 `ST_Extension` (see `normalize_manifest_key`).
+fn valid_extension(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if bytes.len() - i < 3 || !bytes[i + 1].is_ascii_hexdigit() || !bytes[i + 2].is_ascii_hexdigit() {
+                return false;
+            }
+            i += 3;
+        } else if b.is_ascii_alphanumeric()
+            || matches!(b, b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b':' | b'=' | b'@' | b'-' | b'_' | b'~')
+        {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a validated `type/subtype` essence denotes XML (`+xml` suffix, `text/xml`, or
+/// `application/xml`), evaluated once at manifest parse time.
+fn is_xml_media_type(ty: &str, subtype: &str) -> bool {
+    subtype.as_bytes().last_chunk::<4>().is_some_and(|s| s.eq_ignore_ascii_case(b"+xml"))
+        || (subtype.eq_ignore_ascii_case("xml") && (ty.eq_ignore_ascii_case("text") || ty.eq_ignore_ascii_case("application")))
+}
+
+/// Validate an OPC `ST_ContentType` value, lowercase its `type/subtype` essence while preserving
+/// any `;...` parameter text verbatim, and precompute whether the essence denotes XML.
+fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
+    let (media_raw, params_raw) = match raw.find(';') {
+        Some(semi) => (&raw[..semi], Some(&raw[semi..])),
+        None => (raw, None),
+    };
+    let media = if params_raw.is_some() { media_raw.trim_end_matches(|c: char| c.is_ascii_whitespace()) } else { media_raw };
+    let (ty, subtype) = media.split_once('/')?;
+    if !is_media_token(ty) || !is_media_token(subtype) {
+        return None;
+    }
+    let is_xml = is_xml_media_type(ty, subtype);
+    let value = if let Some(params) = params_raw {
+        if !valid_media_params(params) {
+            return None;
+        }
+        let mut out = String::with_capacity(raw.len());
+        out.extend(media_raw.chars().map(|c| c.to_ascii_lowercase()));
+        out.push_str(params);
+        out
+    } else {
+        media_raw.to_ascii_lowercase()
+    };
+    Some(ContentTypeEntry { value, is_xml })
+}
+
+/// Whether `b` is a legal HTTP / OPC `ST_ContentType` token character.
+fn is_media_token_byte(b: u8) -> bool {
+    b.is_ascii_graphic()
+        && !matches!(b, b'(' | b')' | b'<' | b'>' | b'@' | b',' | b';' | b':' | b'\\' | b'"' | b'/' | b'[' | b']' | b'?' | b'=' | b'{' | b'}')
+}
+
+fn is_media_token(s: &str) -> bool {
+    !s.is_empty() && s.as_bytes().iter().all(|&b| is_media_token_byte(b))
+}
+
+/// Validate zero or more `; name=value` parameter segments starting at the leading `;`,
+/// against the parameter grammar of ECMA-376 Part 2 `ST_ContentType`:
+/// `((\s+)*;(\s+)* name = (token | quoted-string))*`, where a quoted string is a
+/// double quote, then any sequence of ordinary quoted characters, whitespace, and
+/// backslash escapes, then a closing double quote.
+///
+/// Inside a quoted string a backslash is ambiguous in the schema grammar: it is
+/// itself an ordinary quoted character (Basic Latin or Latin-1 Supplement other than Cc and `"`)
+/// and also the start of a `\` + Basic Latin escape, so `"\é"` and `"abc\"` are
+/// valid alongside `"a\"b"`. Validity is therefore existential. A left-to-right
+/// finite-state simulation tracks all live parses in a fixed set of modes,
+/// taking linear time and constant auxiliary memory.
+fn valid_media_params(params: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "-";
+        scope: "one [Content_Types].xml ContentType parameter suffix";
+        loss: "malformed parameter grammar";
+        fallback: "reject the declaration; valid sibling declarations remain observable";
+        package_loss: "independent";
+    }
+
+    #[derive(Default)]
+    struct Modes {
+        at_boundary: bool,
+        boundary_ws: bool,
+        after_semi: bool,
+        in_name: bool,
+        expect_value: bool,
+        in_token_value: bool,
+        in_quote: bool,
+        in_quote_after_backslash: bool,
+    }
+
+    let mut live = Modes { at_boundary: true, ..Modes::default() };
+    for c in params.chars() {
+        let ascii = c.is_ascii();
+        let whitespace = c.is_ascii_whitespace();
+        let token = ascii && is_media_token_byte(c as u8);
+        let backslash = c == '\\';
+        let can_separate = live.at_boundary || live.boundary_ws || live.in_token_value;
+
+        // A preceding backslash can be ordinary content or can escape this ASCII character.
+        let read_quoted = live.in_quote || live.in_quote_after_backslash;
+        let escaped = live.in_quote_after_backslash && ascii;
+        let ordinary_quoted = read_quoted && !backslash && (matches!(c, ' ' | '\t' | '\n' | '\r') || valid_quoted_char(c));
+
+        live = Modes {
+            at_boundary: read_quoted && c == '"',
+            boundary_ws: can_separate && whitespace,
+            after_semi: (can_separate && c == ';') || (live.after_semi && whitespace),
+            in_name: (live.after_semi || live.in_name) && token,
+            expect_value: live.in_name && c == '=',
+            in_token_value: (live.expect_value || live.in_token_value) && token,
+            in_quote: (live.expect_value && c == '"') || escaped || ordinary_quoted,
+            in_quote_after_backslash: read_quoted && backslash,
+        };
+    }
+    live.at_boundary || live.in_token_value
+}
+
+/// Whether `c` may appear unescaped inside an `ST_ContentType` quoted parameter value:
+/// a Basic Latin or Latin-1 Supplement character that is neither a Cc control nor `"`.
+/// (Whitespace reaches this check only as space; tab/newline/CR are handled by the
+/// caller's whitespace arm, per the schema's separate `(\s+)` alternative.)
+fn valid_quoted_char(c: char) -> bool {
+    !c.is_control() && c != '"' && (c as u32) <= 0xFF
 }
 
 /// Parse a `.rels` part. Returns `(relationships, capped, complete, inventory_complete)` where `capped` is set when the budget
@@ -2366,6 +2821,249 @@ fn attr_plain(e: &BytesStart, name: &[u8]) -> Option<String> {
 mod tests {
     include!("zip_name_tests.rs");
 
+    /// #8182 M2: `ContentTypes::of_is_xml` returns the XML flag precomputed at manifest parse time,
+    /// handling parameter-bearing `+xml`, case-insensitive `TEXT/XML` / `Application/Xml`, non-XML
+    /// types (even with `+xml` inside a parameter), Override precedence, and `incomplete` semantics.
+    #[test]
+    fn content_types_of_is_xml_uses_precomputed_flag() {
+        let manifest = r#"<?xml version="1.0"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="chart" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+XML; Charset=UTF-8"/>
+  <Default Extension="txt" ContentType="TEXT/XML"/>
+  <Default Extension="app" ContentType="Application/Xml; version=1"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Default Extension="fake" ContentType="text/plain; note=foo+xml"/>
+  <Override PartName="/word/overridden.png" ContentType="application/custom+XML; k=V"/>
+  <Override PartName="/word/overridden.txt" ContentType="application/octet-stream"/>
+</Types>"#;
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1024, 32);
+        assert!(!parse_content_types(manifest, &mut ct, 64, &mut guard));
+        assert!(!ct.incomplete);
+
+        // Parameter-bearing +XML and TEXT/XML / Application/Xml classify as XML via the precomputed flag.
+        assert!(ct.of_is_xml("word/c1.chart"));
+        assert_eq!(ct.of("word/c1.chart"), Some("application/vnd.openxmlformats-officedocument.drawingml.chart+xml; Charset=UTF-8"));
+        assert!(ct.of_is_xml("word/note.txt"));
+        assert_eq!(ct.of("word/note.txt"), Some("text/xml"));
+        assert!(ct.of_is_xml("word/doc.app"));
+
+        // Non-XML types (including a parameter containing `+xml`) do not classify as XML.
+        assert!(!ct.of_is_xml("word/media/img.png"));
+        assert!(!ct.of_is_xml("word/data.fake"));
+        assert!(!ct.of_is_xml("word/undeclared.bin"));
+
+        // Override precedence over Default in both directions.
+        assert!(ct.of_is_xml("word/overridden.png"));
+        assert!(!ct.of_is_xml("word/overridden.txt"));
+
+        // Incomplete manifest withholds Defaults while preserving recorded Overrides (same as `of`).
+        ct.incomplete = true;
+        assert!(ct.of_is_xml("word/overridden.png"));
+        assert!(!ct.of_is_xml("word/c1.chart"));
+        assert!(!ct.of_is_xml("word/note.txt"));
+    }
+
+    /// #8182 CR 6319079053 item 1: `Default` extensions must be accepted over the full
+    /// ECMA-376 Part 2 `ST_Extension` grammar, not the `[A-Za-z0-9_+-]` subset: `foo~`
+    /// types `word/data.foo~`, as do the other literal characters and complete `%HH`
+    /// encodings. Malformed extensions (`;`, `.`, `/`, whitespace, bare/truncated `%`)
+    /// still drop only their own declaration.
+    #[test]
+    fn content_types_accept_full_st_extension_grammar() {
+        let manifest = r#"<?xml version="1.0"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="foo~" ContentType="application/octet-stream"/>
+  <Default Extension="a!b" ContentType="text/plain"/>
+  <Default Extension="x@y" ContentType="text/plain"/>
+  <Default Extension="a:b" ContentType="text/plain"/>
+  <Default Extension="a%20B" ContentType="text/plain"/>
+  <Default Extension="UP~" ContentType="text/plain"/>
+  <Default Extension="chart;bad" ContentType="text/plain"/>
+  <Default Extension="a%2" ContentType="text/plain"/>
+  <Default Extension="a%zz" ContentType="text/plain"/>
+  <Default Extension="a b" ContentType="text/plain"/>
+  <Default Extension="a.b" ContentType="text/plain"/>
+</Types>"#;
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1024, 32);
+        assert!(!parse_content_types(manifest, &mut ct, 64, &mut guard));
+        assert!(!ct.incomplete);
+
+        assert_eq!(ct.of("word/data.foo~"), Some("application/octet-stream"));
+        assert_eq!(ct.of("word/data.a!b"), Some("text/plain"));
+        assert_eq!(ct.of("word/data.x@y"), Some("text/plain"));
+        assert_eq!(ct.of("word/data.a:b"), Some("text/plain"));
+        assert_eq!(ct.of("word/data.a%20b"), Some("text/plain"));
+        assert_eq!(ct.of("word/data.up~"), Some("text/plain"));
+
+        // Malformed extensions confer no type.
+        assert_eq!(ct.of("word/data.chart;bad"), None);
+        assert_eq!(ct.of("word/data.a%2"), None);
+        assert_eq!(ct.of("word/data.a%zz"), None);
+        assert_eq!(ct.of("word/data.a b"), None);
+    }
+
+    /// #8182 CR 6319079053 item 2: quoted parameter values accept the ECMA-376 Part 2
+    /// `ST_ContentType` quoted-string repertoire (Basic Latin + Latin-1 Supplement minus
+    /// Cc controls and the quote), so `note="café"` is preserved verbatim and the entry
+    /// still types its part. Characters above U+00FF, unescaped Cc controls, and
+    /// non-ASCII characters in unquoted token values still invalidate the entry.
+    #[test]
+    fn content_types_preserve_latin1_quoted_params() {
+        let manifest = r#"<?xml version="1.0"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Override PartName="/word/doc.xml" ContentType='application/xml; note="café"'/>
+  <Default Extension="bin" ContentType='application/octet-stream; note="café"'/>
+  <Default Extension="esc" ContentType='application/octet-stream; note="a\"b"'/>
+  <Default Extension="euro" ContentType='application/octet-stream; note="caf€"'/>
+  <Default Extension="tok" ContentType="application/octet-stream; note=café"/>
+</Types>"#;
+        let nel_manifest =
+            manifest.replace("</Types>", "  <Default Extension=\"nel\" ContentType='application/octet-stream; note=\"a\u{85}b\"'/>\n</Types>");
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1024, 32);
+        assert!(!parse_content_types(&nel_manifest, &mut ct, 64, &mut guard));
+        assert!(!ct.incomplete);
+
+        assert_eq!(ct.of("word/doc.xml"), Some(r#"application/xml; note="café""#));
+        assert!(ct.of_is_xml("word/doc.xml"));
+        assert_eq!(ct.of("word/data.bin"), Some(r#"application/octet-stream; note="café""#));
+        assert_eq!(ct.of("word/data.esc"), Some(r#"application/octet-stream; note="a\"b""#));
+
+        // Out-of-repertoire quoted characters and non-ASCII token values confer no type.
+        assert_eq!(ct.of("word/data.euro"), None);
+        assert_eq!(ct.of("word/data.nel"), None);
+        assert_eq!(ct.of("word/data.tok"), None);
+    }
+    /// #8182 Astra delta on c6e011ffd: inside an `ST_ContentType` quoted string a
+    /// backslash is both an ordinary quoted character and an escape starter, so
+    /// validity is existential — `note="\é"` (ordinary backslash) and `note="abc\"`
+    /// (backslash before the closing quote) are schema-valid, as is the escape parse
+    /// `note="a\"b"` followed by further parameters. Unterminated strings, including
+    /// a trailing backslash with no closing quote, still invalidate the entry.
+    #[test]
+    fn content_types_quoted_param_backslash_is_existential() {
+        let manifest = r#"<?xml version="1.0"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="bs1" ContentType='text/plain; note="\é"'/>
+  <Default Extension="bs2" ContentType='text/plain; note="abc\"'/>
+  <Default Extension="bs3" ContentType='text/plain; note="a\"b"; x=1'/>
+  <Default Extension="bs4" ContentType='text/plain; note="abc'/>
+  <Default Extension="bs5" ContentType='text/plain; note="a\'/>
+</Types>"#;
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1024, 32);
+        assert!(!parse_content_types(manifest, &mut ct, 64, &mut guard));
+        assert!(!ct.incomplete);
+
+        assert_eq!(ct.of("word/data.bs1"), Some(r#"text/plain; note="\é""#));
+        assert_eq!(ct.of("word/data.bs2"), Some(r#"text/plain; note="abc\""#));
+        assert_eq!(ct.of("word/data.bs3"), Some(r#"text/plain; note="a\"b"; x=1"#));
+
+        // Unterminated quoted strings confer no type.
+        assert_eq!(ct.of("word/data.bs4"), None);
+        assert_eq!(ct.of("word/data.bs5"), None);
+    }
+    /// #8182 Astra delta round 2 on c5b7978d1: the suffix-table check must stay
+    /// linear on pathological whitespace runs (a 10,000-space quoted value is
+    /// schema-valid and must type its part, without rescanning the run per
+    /// position), and long whitespace before a `;` segment separator is admitted
+    /// exactly as the grammar's `(\s+)*` allows.
+    #[test]
+    fn content_types_params_long_whitespace_runs_stay_valid() {
+        let spaces = " ".repeat(10_000);
+        let manifest = format!(
+            r#"<?xml version="1.0"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="big" ContentType='text/plain; note="{spaces}"'/>
+  <Default Extension="gap" ContentType="text/plain; x=1 ; y=2"/>
+</Types>"#
+        );
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1024, 32);
+        assert!(!parse_content_types(&manifest, &mut ct, 64, &mut guard));
+        assert!(!ct.incomplete);
+        assert_eq!(ct.of("word/data.big"), Some(format!("text/plain; note=\"{spaces}\"").as_str()));
+        assert_eq!(ct.of("word/data.gap"), Some("text/plain; x=1 ; y=2"));
+    }
+
+    #[test]
+    fn media_params_accept_complete_segments() {
+        for params in ["", r#"; note="café""#, r#"; a="\é""#, r#"; a="abc\""#, r#"; a="a\"b""#, "; a=b ; c=d", "; a=\"\\\x0c\""] {
+            assert!(valid_media_params(params), "rejected {params:?}");
+        }
+        for params in ["; a=b ", r#"; a="b" "#, " \t\n\x0c\r", "; a=\"\x0c\""] {
+            assert!(!valid_media_params(params), "accepted {params:?}");
+        }
+    }
+
+    #[test]
+    fn media_params_large_quoted_value_must_close() {
+        let mut params = format!("; a=\"{}\"", "x".repeat(1024 * 1024));
+        assert!(valid_media_params(&params));
+        params.pop();
+        assert!(!valid_media_params(&params));
+    }
+
+    fn parse_ct(body: &str) -> ContentTypes {
+        let xml = format!(r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">{body}</Types>"#);
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(100_000, 512);
+        let capped = parse_content_types(&xml, &mut ct, 10_000, &mut guard);
+        assert!(!capped);
+        assert!(!ct.incomplete);
+        ct
+    }
+
+    #[test]
+    fn content_types_default_identical_and_conflicting_duplicates() {
+        let ct_a = XML_CONTENT_TYPE;
+        let ct_b = MAIN_CONTENT_TYPE;
+        let ct_c = HEADER_CONTENT_TYPE;
+        let part = "word/document.xml";
+
+        let identical = parse_ct(&format!(r#"<Default Extension="xml" ContentType="{ct_a}"/><Default Extension="xml" ContentType="{ct_a}"/>"#));
+        assert_eq!(identical.of(part), Some(ct_a));
+        assert!(identical.established(part, ct_a));
+        assert!(identical.could_be(part, ct_a));
+        assert!(!identical.could_be(part, ct_b));
+
+        let conflicting = parse_ct(&format!(r#"<Default Extension="xml" ContentType="{ct_a}"/><Default Extension="xml" ContentType="{ct_b}"/>"#));
+        assert_eq!(conflicting.of(part), Some(ct_b));
+        assert!(!conflicting.established(part, ct_a));
+        assert!(!conflicting.established(part, ct_b));
+        assert!(conflicting.could_be(part, ct_a));
+        assert!(conflicting.could_be(part, ct_b));
+        assert!(!conflicting.could_be(part, ct_c));
+    }
+
+    #[test]
+    fn content_types_override_identical_and_conflicting_duplicates() {
+        let ct_a = MAIN_CONTENT_TYPE;
+        let ct_b = HEADER_CONTENT_TYPE;
+        let ct_c = FOOTER_CONTENT_TYPE;
+        let part = "word/document.xml";
+
+        let identical = parse_ct(&format!(
+            r#"<Override PartName="/word/document.xml" ContentType="{ct_a}"/><Override PartName="/word/document.xml" ContentType="{ct_a}"/>"#
+        ));
+        assert_eq!(identical.of(part), Some(ct_a));
+        assert!(identical.established(part, ct_a));
+        assert!(identical.could_be(part, ct_a));
+        assert!(!identical.could_be(part, ct_b));
+
+        let conflicting = parse_ct(&format!(
+            r#"<Override PartName="/word/document.xml" ContentType="{ct_a}"/><Override PartName="/word/document.xml" ContentType="{ct_b}"/>"#
+        ));
+        assert_eq!(conflicting.of(part), Some(ct_b));
+        assert!(!conflicting.established(part, ct_a));
+        assert!(!conflicting.established(part, ct_b));
+        assert!(conflicting.could_be(part, ct_a));
+        assert!(conflicting.could_be(part, ct_b));
+        assert!(!conflicting.could_be(part, ct_c));
+    }
+
     fn aligned(names: &[&str], target: &str, entries_complete: bool) -> String {
         let entries: Vec<Entry> = names.iter().map(|n| blank_entry((*n).to_string(), false)).collect();
         let (target_abs, target_spelled) = resolve("word", target);
@@ -2415,5 +3113,16 @@ mod tests {
         assert_eq!(aligned(&["word/media/a%2Fb%20c.png"], "media/a%2Fb%20c.png", true), "word/media/a%2Fb%20c.png");
         // Ordinary escapes still align.
         assert_eq!(aligned(&["word/media/a/b%20c.png"], "media/a/b%20c.png", true), "word/media/a/b%20c.png");
+    }
+
+    #[test]
+    fn space_entry_never_matches_percent20_target() {
+        assert_eq!(aligned(&["word/media/my image.png"], "media/my%20image.png", true), "word/media/my%20image.png");
+        assert_eq!(aligned(&["word/media/my image.png", "word/media/my%20image.png"], "media/my%20image.png", true), "word/media/my%20image.png");
+        assert_eq!(aligned(&["word/media/my image.png", "word/media/my%20image.png"], "media/my image.png", true), "word/media/my image.png");
+        assert_eq!(aligned(&["word/media/a%20b.png"], "media/a%2520b.png", true), "word/media/a%20b.png");
+        assert_eq!(aligned(&["word/media/a/b c.png", "word/media/a/b%20c.png"], "media/a%2Fb%20c.png", true), "word/media/a%2Fb%20c.png");
+        assert_eq!(aligned(&["word/media/café.png"], "media/caf%C3%A9.png", true), "word/media/café.png");
+        assert_eq!(aligned(&["word/media/café image.png"], "media/caf%C3%A9%20image.png", true), "word/media/caf%C3%A9%20image.png");
     }
 }
