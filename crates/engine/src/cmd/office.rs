@@ -247,9 +247,17 @@ fn sync(s: &mut Session, v: &Value) -> CmdResult {
     if actions.len() > MAX_ACTIONS {
         return Err(CmdError::Params(format!("at most {MAX_ACTIONS} actions in one sync")));
     }
-    // One step, or nothing at all: a failure's message is the error the task pane reads.
-    let results =
-        s.one_step("Office Add-in", |s| run_actions(s, &addin, office.permissions, &actions).map_err(|e| CmdError::Failed(e.to_string())))?;
+    // Stage a `document.save` until the whole sync succeeded: a later failing action takes the
+    // document back, and the file must not keep the failed edit (#8297).
+    let outer = !s.defer_saves;
+    s.defer_saves = true;
+    let results = s.one_step("Office Add-in", |s| run_actions(s, &addin, office.permissions, &actions).map_err(|e| CmdError::Failed(e.to_string())));
+    s.defer_saves = !outer;
+    let deferred = if outer { std::mem::take(&mut s.deferred_save) } else { false };
+    let results = results?;
+    if outer && deferred {
+        s.run("file.save", &json!({})).map_err(|e| CmdError::Failed(format!("the sync ran, but its save failed: {e}")))?;
+    }
     Ok(json!({"results": results}))
 }
 
