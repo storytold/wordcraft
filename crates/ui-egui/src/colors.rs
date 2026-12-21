@@ -570,11 +570,11 @@ pub fn fill_split(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>, targe
 }
 
 /// The split-button icon and colour bar for the remembered highlight choice. A remembered name
-/// that is not a highlight shows as No Color.
+/// that is not a highlight shows as No Color. The marker's base icon has no baked-in yellow
+/// line, so the colour bar drawn by the button is the only one visible.
 pub(crate) fn highlight_button_appearance(name: &str) -> (&'static str, Option<Color32>, &'static str) {
     let highlight = wordcraft_doc::props::Highlight::from_ooxml(name);
-    let icon = if highlight == wordcraft_doc::props::Highlight::None { "highlightNoColor" } else { "highlight" };
-    (icon, highlight.rgb().map(color32), highlight.ooxml())
+    ("highlightNoColor", highlight.rgb().map(color32), highlight.ooxml())
 }
 
 /// The highlight drop-down: the highlight colours five to a row, then No Color. A pick, No Color
@@ -592,7 +592,6 @@ fn highlight_body(ui: &mut Ui, app: &mut WordApp, cx: &mut BodyCx<'_>) -> (Color
         .show_all(ui);
     let mut picked = None;
     if let Some((h, c)) = out.selected.and_then(|i| shown.get(i)) {
-        app.canvas.last_highlight = h.ooxml().to_string();
         let _ = app.run("format.highlight", json!({"color": h.ooxml()}));
         picked = Some(*c);
         cx.request_close();
@@ -607,7 +606,6 @@ fn highlight_body(ui: &mut Ui, app: &mut WordApp, cx: &mut BodyCx<'_>) -> (Color
     let none = CommandRef::with_params("format.highlight", json!({"color": "none"}));
     let no_color = MenuItem::new(tl!("No Color").to_string()).command(none).check(in_effect == Some(None)).show(ui);
     if no_color.ran {
-        app.canvas.last_highlight = "none".into();
         cx.request_close();
     }
     let empty_hovered = no_color.response.hovered() && !no_color.ran;
@@ -617,9 +615,8 @@ fn highlight_body(ui: &mut Ui, app: &mut WordApp, cx: &mut BodyCx<'_>) -> (Color
 /// Text Highlight Color: the highlight grid under the arrow; the main part applies the remembered
 /// highlight.
 pub fn highlight_split(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>) -> ColorPick {
-    let (icon_name, bar, ooxml) = highlight_button_appearance(&app.canvas.last_highlight);
-    // PLAN: assumed `for_command("format.highlightNoColor")` names the No Color icon (ribbon-w13 icons).
-    let mut icon = crate::icons::for_command(if icon_name == "highlightNoColor" { "format.highlightNoColor" } else { "format.highlight" });
+    let (icon_name, bar, ooxml) = highlight_button_appearance(app.session.last_highlight().ooxml());
+    let mut icon = crate::icons::spec(icon_name);
     if let Some(c) = bar {
         icon = icon.with_mark(IconMark::bar(DataColor::new(c)));
     }
