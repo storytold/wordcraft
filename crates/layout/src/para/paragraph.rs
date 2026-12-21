@@ -183,6 +183,12 @@ fn drop_cap_char(p: &Paragraph, rp: &ResolvedPara) -> Option<char> {
         .filter(|c| p.text.len() > c.len_utf8())
 }
 
+/// The width of the paragraph's widest line: its column without its indents.
+fn widest_line(cx: &Cx) -> f32 {
+    let left = cx.rp.indent_left + cx.rp.indent_first.min(0.0);
+    (cx.env.width - cx.rp.indent_right - left).max(1.0)
+}
+
 /// A field's result with the link of the reference it makes, if its run has none.
 fn linked(rc: &Arc<ResolvedChar>, instr: &str) -> Arc<ResolvedChar> {
     match reference_link(instr) {
@@ -483,7 +489,11 @@ impl<'a> Shaped<'a> {
             None => {
                 let (t, page_dep) = field_text_on(instr, result, cx.env.fields, cx.env.fields.page_at(start));
                 self.has_page_fields |= page_dep;
-                self.b.shape_atomic(&t, start, end, &linked(rc, instr));
+                let rc = linked(rc, instr);
+                // A page number is never that long, and its text changes from page to page.
+                if page_dep || !self.b.shape_wrapping(&t, (start, end), &rc, widest_line(cx), &break_positions(&t, cx.rp, &|_| false)) {
+                    self.b.shape_atomic(&t, start, end, &rc);
+                }
             }
         }
     }
@@ -757,6 +767,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         clusters: Vec::new(),
         levels,
         shown: Vec::new(),
+        result_breaks: Vec::new(),
         substituted: Vec::new(),
         font_notices: Default::default(),
     };
@@ -788,6 +799,15 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
     skip.extend(sh.bare.iter().cloned());
     let bt = BreakText::new(&p.text, skip);
     mark_break_opportunities(&mut sh.b.clusters, &bt, &rp, &p.text, &sh.b.styles);
+    // Inside a field result shaped to wrap, a line ends where the result's own text allows; after
+    // its last cluster, where the paragraph's text does.
+    for (i, &(k, allowed)) in sh.b.result_breaks.iter().enumerate() {
+        let last =
+            sh.b.result_breaks.get(i + 1).is_none_or(|(next, _)| sh.b.clusters.get(*next).map(|c| c.start) != sh.b.clusters.get(k).map(|c| c.start));
+        if let Some(c) = sh.b.clusters.get_mut(k).filter(|_| !last) {
+            c.break_after = allowed;
+        }
+    }
     let label = list_label(&cx, &mut sh.b, mark_style);
     let joined_cluster_starts = joined_cluster_starts(p, &sh.b.clusters);
     let Shaped {

@@ -21,6 +21,9 @@ pub(super) struct Builder<'a> {
     pub(super) levels: Vec<u8>,
     /// Text drawn by clusters that stand for an object, by cluster index (see `ParaLayout::shown`).
     pub(super) shown: Vec<(usize, String, Vec<std::ops::Range<usize>>)>,
+    /// The clusters of a field result shaped to wrap ([`Builder::shape_wrapping`]), by cluster
+    /// index, and whether a line may end after each.
+    pub(super) result_breaks: Vec<(usize, bool)>,
     /// Fonts asked for that aren't installed, and the faces drawn instead (see
     /// `ParaLayout::substituted`).
     pub(super) substituted: Vec<(String, FaceRef)>,
@@ -851,6 +854,49 @@ impl<'a> Builder<'a> {
             dot: false,
             kern: 0.0,
         });
+    }
+
+    /// A field result wider than `room`, the paragraph's widest line: shaped as the same text
+    /// typed, so it goes on to the next line inside its column or cell, not over what is beside
+    /// it. Each cluster stands for the whole field (`start..end`) and shows its own part of the
+    /// result; a line may end after the offsets in `breaks`, and anywhere when a word is still
+    /// too long. False, with nothing shaped, for a result that fits a line (it stays one piece,
+    /// see [`Builder::shape_atomic`]) or has right-to-left text.
+    pub(super) fn shape_wrapping(&mut self, text: &str, (start, end): (usize, usize), rc: &Arc<ResolvedChar>, room: f32, breaks: &[usize]) -> bool {
+        if text.chars().any(|c| strong_rtl(c) == Some(true)) {
+            return false;
+        }
+        let (c0, g0) = (self.clusters.len(), self.glyphs.len());
+        self.shape_with(text, start, rc, None, Dir::Guess);
+        let added: Vec<Cluster> = self.clusters.drain(c0..).collect();
+        let plain = added.iter().all(|c| matches!(c.kind, ClKind::Text | ClKind::Space));
+        if !plain || added.iter().map(|c| c.adv).sum::<f32>() <= room {
+            self.glyphs.truncate(g0);
+            return false;
+        }
+        for c in added {
+            let (a, b) = (c.start.saturating_sub(start), c.end.saturating_sub(start));
+            let part = text.get(a..b).unwrap_or("");
+            // A ligature's later letters have no glyph of their own: they stay with its glyph.
+            if c.g1 <= c.g0
+                && self.clusters.len() > c0
+                && let (Some(last), Some((_, shown, ranges)), Some(br)) =
+                    (self.clusters.last_mut(), self.shown.last_mut(), self.result_breaks.last_mut())
+            {
+                last.adv += c.adv;
+                shown.push_str(part);
+                for r in ranges.iter_mut() {
+                    r.end = shown.len();
+                }
+                br.1 = breaks.binary_search(&b).is_ok();
+                continue;
+            }
+            let k = self.clusters.len();
+            self.shown.push((k, part.to_string(), (c.g0..c.g1).map(|_| 0..part.len()).collect()));
+            self.result_breaks.push((k, breaks.binary_search(&b).is_ok()));
+            self.clusters.push(Cluster { start, end, ..c });
+        }
+        true
     }
 
     /// Shape `texts` on top of one another as one cluster for `start..end`: each aligned within

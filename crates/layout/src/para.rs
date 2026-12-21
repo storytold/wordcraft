@@ -247,12 +247,21 @@ impl ParaLayout {
         };
         Some(end.unwrap_or(l.left).max(l.right))
     }
-    /// The line holding offset `off` (a position at a wrap point belongs to the next line).
+    /// Whether line `li` ends inside an object whose text goes on to the next line (a field result
+    /// too long for a line): both lines then hold clusters of the one object.
+    fn wraps_inside_object(&self, li: usize) -> bool {
+        let last = self.lines.get(li).and_then(|l| l.c1.checked_sub(1)).and_then(|k| self.clusters.get(k));
+        let next = self.lines.get(li + 1).and_then(|l| self.clusters.get(l.c0));
+        matches!((last, next), (Some(a), Some(b)) if a.start == b.start && a.end == b.end && a.end > a.start)
+    }
+
+    /// The line holding offset `off` (a position at a wrap point belongs to the next line; one
+    /// before an object that wraps, to the line the object starts on).
     pub fn line_of(&self, off: usize) -> usize {
         for (i, l) in self.lines.iter().enumerate() {
             let next_start = self.lines.get(i + 1).map(|n| n.start);
             match next_start {
-                Some(ns) if off < ns => return i,
+                Some(ns) if off < ns || (off == ns && self.wraps_inside_object(i)) => return i,
                 Some(_) => {}
                 None => return i,
             }
