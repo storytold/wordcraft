@@ -191,7 +191,7 @@ pub fn button(app: &mut WordApp, ui: &mut Ui, control_h: f32) {
 pub fn when(at: i64, now_ms: f64) -> String {
     let now = now_ms as i64;
     let off = local_offset_ms(now);
-    let day = |ms: i64| (ms + off).div_euclid(86_400_000);
+    let day = |ms: i64| (ms + local_offset_ms(ms)).div_euclid(86_400_000);
     let ago = now.saturating_sub(at) / 1000;
     if day(at) == day(now) && ago >= -60 {
         if ago < 60 {

@@ -444,6 +444,10 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
         hide_shown(app);
         return;
     };
+    if pane.document != app.session.document_id() {
+        hide_shown(app);
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     let max = (ui.available_width() / 2.0).max(320.0);
     let mut page_rect = None;

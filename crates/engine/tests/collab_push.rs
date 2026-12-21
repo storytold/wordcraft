@@ -68,6 +68,8 @@ fn selected(test: &str) -> bool {
             if opt == "--skip" {
                 skips.push(a.clone());
             }
+        } else if let Some(name) = a.strip_prefix("--skip=") {
+            skips.push(name.to_string());
         } else if a == "--skip" {
             option = Some(a.clone());
         } else if matches!(a.as_str(), "--test-threads" | "--format" | "--color" | "--logfile" | "--exact" | "--ignored" | "--include-ignored") {

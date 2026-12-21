@@ -334,6 +334,7 @@ impl WordApp {
         // frames) must also invalidate it, or the memo serves stale controls (#8297).
         crate::chat_ui::has_button(self).hash(&mut h);
         self.collab.chat.unread.hash(&mut h);
+        self.session.view.chat_pane.hash(&mut h);
         if crate::now_ms() < self.collab.chat.flash_until {
             return None;
         }
