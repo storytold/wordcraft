@@ -299,8 +299,11 @@ impl OrganizerDialog {
             });
             Stack::new().show(ui, |ui, _| {
                 ui.set_min_width(LIST_WIDTH);
-                let name = std::path::Path::new(&self.file).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "—".into());
-                Text::new(label(name)).show(ui);
+                let heading = std::path::Path::new(&self.file)
+                    .file_name()
+                    .map(|name| label(name.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| label(tl!("Template")));
+                Text::new(heading).show(ui);
                 let mut selection = Selection::single(self.right.clone());
                 let other = &self.other;
                 let source = keyed(other, |(n, _)| n.clone());
@@ -322,13 +325,17 @@ impl OrganizerDialog {
                         self.right = key.clone();
                     }
                 }
+                let picked = ui
+                    .scope(|ui| {
+                        ui.set_width(LIST_WIDTH);
+                        template_row(label(tl!("Template")), Bind::bound(&mut self.file), reason.clone()).show(ui).picked
+                    })
+                    .inner;
+                if let Some(path) = picked {
+                    self.requests.push(Request::Load(path));
+                }
             });
         });
-        // The other file's path and Browse stand under both lists, at the dialog's full width.
-        let picked = template_row(label(tl!("Template")), Bind::bound(&mut self.file), reason.clone()).show(ui).picked;
-        if let Some(path) = picked {
-            self.requests.push(Request::Load(path));
-        }
         if !self.message.is_empty() {
             Notice::new(craft::theme::variant::Tone::Bad, label(&self.message)).show(ui);
         }

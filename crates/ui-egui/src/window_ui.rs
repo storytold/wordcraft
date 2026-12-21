@@ -29,6 +29,8 @@ pub(crate) struct WindowUi {
     pub(crate) recipient_list_pending: bool,
     pub(crate) ribbon_dropped: bool,
     pub(crate) nav_search_focus: bool,
+    pub(crate) nav_query: String,
+    pub(crate) nav_results_gen: Option<u64>,
     pub(crate) escape_free: bool,
     pub(crate) status_counts: (u64, crate::StatusCounts),
     /// Per window, as each window shows its own layout: one shared list would be read again
@@ -42,6 +44,7 @@ pub(crate) struct WindowUi {
     pub(crate) outline_prev_tab: Option<String>,
     pub(crate) read_aloud_at: Option<wordcraft_engine::doc::Pos>,
     pub(crate) file_dialog: Option<file_dialogs::PendingDialog>,
+    pub(crate) open_with: Vec<std::sync::mpsc::Receiver<Result<(), String>>>,
     pub(crate) info_editing: Option<(&'static str, u64)>,
     pub(crate) shown_document: u64,
     pub(crate) backstage_state: backstage::BackstageState,
@@ -58,6 +61,9 @@ pub(crate) struct WindowUi {
     pub(crate) equation_symbol_set: usize,
     pub(crate) md_source_visit: u64,
     pub(crate) more_colors: std::collections::HashMap<String, colors::Target>,
+    /// Last selection this window published to the primary selection (#6473). Per window: each
+    /// window has its own caret, and another window's pass must not reset or replace it.
+    pub(crate) shared_selection: Option<crate::system_clipboard::SharedSelection>,
     // From Prefs.
     pub(crate) tab: String,
     pub(crate) backstage: bool,
@@ -83,6 +89,8 @@ impl WindowUi {
             recipient_list_pending: false,
             ribbon_dropped: false,
             nav_search_focus: false,
+            nav_query: String::new(),
+            nav_results_gen: None,
             escape_free: false,
             status_counts: NOT_COUNTED,
             missing_fonts: Default::default(),
@@ -93,6 +101,7 @@ impl WindowUi {
             outline_prev_tab: None,
             read_aloud_at: None,
             file_dialog: None,
+            open_with: Vec::new(),
             info_editing: None,
             shown_document: document,
             backstage_state: Default::default(),
@@ -109,6 +118,7 @@ impl WindowUi {
             equation_symbol_set: Default::default(),
             md_source_visit: 0,
             more_colors: Default::default(),
+            shared_selection: None,
             tab,
             backstage,
             backstage_page,
@@ -139,6 +149,7 @@ impl WordApp {
             // A close operation walks every window's documents, so it outlives a window swap.
             closing: _,
             session: _,
+            recent_details: _,
             services: _,
             host: _,
             settings: _,
@@ -152,27 +163,38 @@ impl WordApp {
             keytip_cache: _,
             search_cache: _,
             fonts_frames: _,
+            // One primary selection for every window: a write in one supersedes another's retry.
+            primary_published: _,
             printing: _,
+            pending_print_properties: _,
             print_feedback_seen: _,
             print_gen: _,
             font_generation: _,
+            #[cfg(test)]
+                font_catalog: _,
             updates_rt: _,
             font_notice_seen: _,
             font_notices: _,
             packs_rt: _,
             // The control channel's screenshots and input go to the active window, whichever it is.
             control: _,
+            #[cfg(not(target_arch = "wasm32"))]
+                agents: _,
+            pass_roots: _,
             capture_token: _,
+            file_panel_queue: _,
             fallback_chooser: _,
             // The current command's origin, set and cleared around it.
             ime_origin: _,
             user_origin: _,
             native_scale: _,
+            software_drawing: _,
             auto_scale_limit: _,
             legacy_interface_size: _,
             applied_editing: _,
             frame_ms: _,
             quit_requested: _,
+            quit_recheck: _,
             autosave: _,
             zotero: _,
             ctx: _,
@@ -182,9 +204,12 @@ impl WordApp {
             no_document: _,
             windows: _,
             print_document: _,
+            chooser_parents: _,
             clipboard_published: _,
             // Per document: the shown document's, swapped with `parked` on a document switch.
             autosave_path: _,
+            autosave_choice: _,
+            read_from: _,
             parked: _,
             // Per window.
             ui,
@@ -198,6 +223,8 @@ impl WordApp {
             recipient_list_pending,
             ribbon_dropped,
             nav_search_focus,
+            nav_query,
+            nav_results_gen,
             escape_free,
             status_counts,
             missing_fonts,
@@ -208,6 +235,7 @@ impl WordApp {
             outline_prev_tab,
             read_aloud_at,
             file_dialog,
+            open_with,
             info_editing,
             shown_document,
             backstage_state,
@@ -224,6 +252,7 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            shared_selection,
         } = self;
         let Prefs {
             // App-wide: preferences, recent lists, and the settings the session owns while
@@ -247,6 +276,7 @@ impl WordApp {
             status_count: _,
             scroll_speed: _,
             touchpad_scroll_speed: _,
+            integrations: _,
             nav_pane: _,
             show_discord: _,
             author: _,
@@ -256,6 +286,7 @@ impl WordApp {
             read_aloud_skip_citations: _,
             keytips_enabled: _,
             dark_page: _,
+            numerals: _,
             check_spelling: _,
             caret_animation: _,
             keyboard: _,
@@ -297,6 +328,8 @@ impl WordApp {
             recipient_list_pending,
             ribbon_dropped,
             nav_search_focus,
+            nav_query,
+            nav_results_gen,
             escape_free,
             status_counts,
             missing_fonts,
@@ -307,6 +340,7 @@ impl WordApp {
             outline_prev_tab,
             read_aloud_at,
             file_dialog,
+            open_with,
             info_editing,
             shown_document,
             backstage_state,
@@ -323,6 +357,7 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            shared_selection,
             tab,
             backstage,
             backstage_page,
@@ -333,6 +368,7 @@ impl WordApp {
         // arriving one's, as production did with its app-wide drafts. Swapped with the canvas, the switch would park the
         // arriving window's state under the document that left.
         std::mem::swap(&mut canvas.comments, &mut w.canvas.comments);
+        std::mem::swap(&mut canvas.comment_draft_id, &mut w.canvas.comment_draft_id);
     }
 }
 

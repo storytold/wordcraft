@@ -291,11 +291,14 @@ impl NumFormat {
     }
     /// Format `n` (1-based). Formats WordCraft doesn't draw yet (Hebrew, Hindi, Thai letters
     /// and counting, Vietnamese, text amounts) show decimal, as do values past a sequence's end
-    /// (the 21st item of ①…⑳). Thai numbers are the decimal number in Thai digits (๑, ๒ … ๑๐).
+    /// (the 21st item of ①…⑳). Cardinal and ordinal text keep decimal digits above 999,999,
+    /// as field results do; list labels apply their own omission rule. Thai numbers are the
+    /// decimal number in Thai digits (๑, ๒ … ๑๐).
     pub fn format(self, n: u32) -> String {
         use crate::cjk_numbers as cjk;
         match self {
             NumFormat::DecimalZero => format!("{n:02}"),
+            NumFormat::Hex => format!("{n:X}"),
             NumFormat::ThaiNumbers => thai_digits(n),
             NumFormat::UpperRoman => roman(n).to_uppercase(),
             NumFormat::LowerRoman => roman(n),
@@ -306,6 +309,7 @@ impl NumFormat {
             NumFormat::ArabicAlpha => repeated_letter(&ARABIC_ALPHA, n),
             NumFormat::ArabicAbjad => repeated_letter(&ARABIC_ABJAD, n),
             NumFormat::Ordinal => format!("{n}{}", ordinal_suffix(n)),
+            NumFormat::CardinalText | NumFormat::OrdinalText if n > 999_999 => n.to_string(),
             NumFormat::CardinalText => cardinal_text(n),
             NumFormat::OrdinalText => ordinal_text(n),
             NumFormat::Bullet | NumFormat::None => String::new(),
@@ -341,7 +345,6 @@ impl NumFormat {
             NumFormat::Chosung => cjk::chosung(n),
             NumFormat::Decimal
             | NumFormat::DecimalHalfWidth
-            | NumFormat::Hex
             | NumFormat::VietnameseCounting
             | NumFormat::Hebrew1
             | NumFormat::Hebrew2
@@ -496,13 +499,21 @@ pub fn cardinal_text(n: u32) -> String {
                 let h = format!("{} hundred", words(n / 100));
                 if n.is_multiple_of(100) { h } else { format!("{h} {}", words(n % 100)) }
             }
-            _ => {
+            1_000..=999_999 => {
                 let th = format!("{} thousand", words(n / 1000));
                 if n.is_multiple_of(1000) { th } else { format!("{th} {}", words(n % 1000)) }
             }
+            1_000_000..=999_999_999 => {
+                let m = format!("{} million", words(n / 1_000_000));
+                if n.is_multiple_of(1_000_000) { m } else { format!("{m} {}", words(n % 1_000_000)) }
+            }
+            _ => {
+                let b = format!("{} billion", words(n / 1_000_000_000));
+                if n.is_multiple_of(1_000_000_000) { b } else { format!("{b} {}", words(n % 1_000_000_000)) }
+            }
         }
     }
-    capitalize(&words(n.min(999_999)))
+    capitalize(&words(n))
 }
 
 /// English ordinal words (`Twenty-First`).
@@ -765,6 +776,10 @@ pub struct SectionProps {
     pub page_w: f32,
     pub page_h: f32,
     pub landscape: bool,
+    /// Top and bottom margins, points. Negative is Word's exact margin (`w:pgMar` `w:top` /
+    /// `w:bottom` below zero, ECMA-376 §17.6.11; DOC `dyaTop` / `dyaBottom`): the text starts
+    /// (ends) at the absolute value from the page edge even when the header (footer) is taller,
+    /// and overlaps it.
     pub margin_top: f32,
     pub margin_bottom: f32,
     pub margin_left: f32,
@@ -904,17 +919,21 @@ impl SectionProps {
     pub fn text_width(&self) -> f32 {
         (self.page_w - self.margin_left - self.margin_right - self.gutter).max(18.0)
     }
+    /// Height of the text area between the margins, points (a negative, exact margin counts at
+    /// its size).
     pub fn text_height(&self) -> f32 {
-        (self.page_h - self.margin_top - self.margin_bottom).max(18.0)
+        (self.page_h - self.margin_top.abs() - self.margin_bottom.abs()).max(18.0)
     }
     /// Swap to landscape/portrait (keeps margins relative to the paper as Word does: rotates them).
+    /// An exact (negative) top or bottom turns into a side at its size, as in Word: only the top
+    /// and bottom can be exact.
     pub fn set_landscape(&mut self, on: bool) {
         if on == self.landscape {
             return;
         }
         self.landscape = on;
         std::mem::swap(&mut self.page_w, &mut self.page_h);
-        let (t, b, l, r) = (self.margin_top, self.margin_bottom, self.margin_left, self.margin_right);
+        let (t, b, l, r) = (self.margin_top.abs(), self.margin_bottom.abs(), self.margin_left, self.margin_right);
         if on {
             self.margin_top = l;
             self.margin_bottom = r;
@@ -1002,6 +1021,27 @@ mod tests {
             assert!(f == NumFormat::Bullet || f == NumFormat::None || !f.format(u32::MAX).is_empty(), "{f:?}");
         }
         assert_eq!(NumFormat::from_ooxml("klingon"), NumFormat::Decimal, "unknown formats are decimal");
+    }
+
+    #[test]
+    fn hexadecimal_numbers() {
+        assert_eq!(NumFormat::Hex.format(10), "A");
+        assert_eq!(NumFormat::Hex.format(15), "F");
+        assert_eq!(NumFormat::Hex.format(16), "10");
+        assert_eq!(NumFormat::Hex.format(255), "FF");
+    }
+
+    #[test]
+    fn spelled_out_numbers_keep_their_digits_past_999999() {
+        for (format, last_text) in [
+            (NumFormat::CardinalText, "Nine Hundred Ninety-Nine Thousand Nine Hundred Ninety-Nine"),
+            (NumFormat::OrdinalText, "Nine Hundred Ninety-Nine Thousand Nine Hundred Ninety-Ninth"),
+        ] {
+            assert_eq!(format.format(999_999), last_text);
+            for n in [1_000_000, 1_000_001, 2_000_000_000, u32::MAX] {
+                assert_eq!(format.format(n), NumFormat::Decimal.format(n), "{format:?} at {n}");
+            }
+        }
     }
 
     /// #5757: Thai numbers are the decimal number in Thai digits, every digit, at any length.
