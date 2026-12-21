@@ -127,6 +127,8 @@ fn arch_tokens(arch: &str) -> &'static [&'static str] {
 
 const ALL_OS: [&str; 4] = ["macos", "linux", "windows", "freebsd"];
 const ALL_ARCH: [&str; 2] = ["aarch64", "x86_64"];
+/// Architectures this build does not run, but which still name an architecture in an asset.
+const OTHER_ARCH: [&str; 6] = ["armv6", "armv7", "i686", "x86", "riscv64", "powerpc64"];
 
 /// The release asset to install on `os`/`arch` (as in `std::env::consts`): a `.zip` naming this
 /// platform (with this architecture, `universal`, or no architecture), else a `.zip` naming no
@@ -139,7 +141,7 @@ pub fn pick_asset(names: &[String], os: &str, arch: &str) -> Option<usize> {
         let tokens: Vec<&str> = stem.split(['-', '.', ' ', '+', '_']).collect();
         let has = |words: &[&str]| words.iter().any(|w| tokens.contains(w) || (w.contains(['_', '-']) && stem.contains(w)));
         let names_os = ALL_OS.iter().any(|o| has(os_tokens(o)));
-        let names_arch = ALL_ARCH.iter().any(|a| has(arch_tokens(a)));
+        let names_arch = ALL_ARCH.iter().any(|a| has(arch_tokens(a))) || OTHER_ARCH.iter().any(|a| tokens.contains(a));
         let score = if !names_os {
             // No OS in the name: still this build's generic asset only when it claims no other
             // architecture (an arm64 build on x86_64 must not win the generic slot).
