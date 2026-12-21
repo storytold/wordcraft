@@ -102,6 +102,17 @@ fn note(edit: Edit) {
     });
 }
 
+/// Moves a saved position through `edit`.
+fn shift_pos(pos: &mut Pos, edit: &Edit) {
+    if let Edit::Text(path, off, delta) = edit
+        && path == &pos.path
+        && pos.off >= *off
+    {
+        pos.off = (pos.off as isize + delta).max(0) as usize;
+    }
+    shift_path(&mut pos.path, edit);
+}
+
 /// A path as it is after `edit`, or false when the edit deleted the paragraph it names.
 fn shift_path(path: &mut Path, edit: &Edit) -> bool {
     let (at, delta) = match edit {
@@ -282,6 +293,7 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
         }
     };
     EDITS.with(|e| *e.borrow_mut() = (0, Vec::new()));
+    let mut reconciled = 0usize;
     for (i, a) in actions.iter().enumerate() {
         EDITS.with(|e| e.borrow_mut().0 = i);
         // An object made earlier in the same sync is named by that action's result.
@@ -289,6 +301,15 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
         let r = run_action(s, addin, perm, &a);
         match r {
             Ok((v, keep_selection)) => {
+                // Shift the saved user selection through this action's edits before restoring it.
+                if !keep_selection {
+                    let edits = EDITS.with(|e| e.borrow().1.clone());
+                    for edit in &edits[reconciled..] {
+                        shift_pos(&mut user_sel.anchor, &edit.1);
+                        shift_pos(&mut user_sel.focus, &edit.1);
+                    }
+                    reconciled = edits.len();
+                }
                 // `select()` makes the user's selection; anything else puts it back.
                 if keep_selection {
                     user_sel = s.sel.clone();
