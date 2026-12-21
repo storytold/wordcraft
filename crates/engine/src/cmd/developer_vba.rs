@@ -108,6 +108,9 @@ pub fn host_call(s: &mut Session, plugin: &str, method: &str, params: &Value) ->
             Ok(json!({"base64": bytes}))
         }
         "host/vbaProject/set" => {
+            if s.collab.room.as_ref().is_some_and(|r| r.view_only) {
+                return Err(fail("this live session is view only: its project can't be changed".into()));
+            }
             let b64 = params.get("base64").and_then(Value::as_str).ok_or_else(|| fail("`base64` is required".into()))?;
             if b64.len() > MAX_PROJECT / 3 * 4 + 8 {
                 return Err(fail("the project is larger than 64 MiB".into()));
