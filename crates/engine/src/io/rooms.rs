@@ -14,6 +14,7 @@ fn lock_path(dir: &Path, name: &str) -> PathBuf {
 fn with_lock<T>(dir: &Path, name: &str, f: impl FnOnce() -> T) -> Result<T, String> {
     use rustix::fs::{FlockOperation, flock};
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    private(dir);
     let lock = lock_path(dir, name);
     let mut file = std::fs::OpenOptions::new().create(true).write(true).open(&lock).map_err(|e| e.to_string())?;
     for _ in 0..600 {
@@ -35,6 +36,7 @@ fn with_lock<T>(dir: &Path, name: &str, f: impl FnOnce() -> T) -> Result<T, Stri
 #[cfg(not(unix))]
 fn with_lock<T>(dir: &Path, name: &str, f: impl FnOnce() -> T) -> Result<T, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    private(dir);
     let lock = lock_path(dir, name);
     for _ in 0..200 {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
@@ -55,7 +57,27 @@ fn with_lock<T>(dir: &Path, name: &str, f: impl FnOnce() -> T) -> Result<T, Stri
 /// Writes `body` as `name` in `dir`, making the folder when needed. The previous good copy is
 /// replaced only once the new one is complete (a crash mid-write leaves it intact).
 pub fn write(dir: &Path, name: &str, body: &str) -> Result<(), String> {
-    with_lock(dir, name, || super::safe_save::write(&dir.join(name), body.as_bytes()).map_err(|e| e.to_string()))?
+    with_lock(dir, name, || {
+        let path = dir.join(name);
+        super::safe_save::write(&path, body.as_bytes()).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    })?
+}
+
+/// Keeps a room-state folder private to this account where the platform allows it.
+fn private(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 /// Reads `name` in `dir` (at most 64 MiB), if it's there.

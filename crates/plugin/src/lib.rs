@@ -624,7 +624,9 @@ impl Plugin {
         }
         let mut guard = lock(&self.state);
         *lock(&self.notifier) = None;
-        if let State::Running(conn) = std::mem::replace(&mut guard.0, State::Idle) {
+        if matches!(&guard.0, State::Running(_))
+            && let State::Running(conn) = std::mem::replace(&mut guard.0, State::Idle)
+        {
             conn.shutdown();
         }
     }
@@ -843,7 +845,9 @@ impl Plugin {
     fn stop(&self) {
         let mut guard = lock(&self.state);
         *lock(&self.notifier) = None;
-        if let State::Running(conn) = std::mem::replace(&mut guard.0, State::Idle) {
+        if matches!(&guard.0, State::Running(_))
+            && let State::Running(conn) = std::mem::replace(&mut guard.0, State::Idle)
+        {
             conn.shutdown();
         }
     }
@@ -991,7 +995,9 @@ pub fn refresh() -> requires::Resolution {
             // Not while it's answering (this may run from inside one of its requests).
             if let Ok(mut guard) = p.state.try_lock() {
                 *lock(&p.notifier) = None;
-                if let State::Running(conn) = std::mem::replace(&mut guard.0, State::Idle) {
+                if matches!(&guard.0, State::Running(_))
+                    && let State::Running(conn) = std::mem::replace(&mut guard.0, State::Idle)
+                {
                     conn.shutdown();
                 }
             }
