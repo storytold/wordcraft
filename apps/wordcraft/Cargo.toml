@@ -75,6 +75,8 @@ winit = { version = "0.30", default-features = false, features = ["x11", "waylan
 # these versions and with this feature.
 x11-dl = "2.21"
 xkbcommon-dl = { version = "0.4.2", features = ["x11"] }
+# Publish document selections to the X11/Wayland PRIMARY selection (#6473).
+arboard = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # The update helper: a copy of this program started with `--finish-update`
