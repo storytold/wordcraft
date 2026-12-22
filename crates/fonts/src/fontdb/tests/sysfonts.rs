@@ -1435,6 +1435,33 @@ fn a_cached_collection_holding_another_familys_face_leaves_that_family_its_insta
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A font cache that appears after a character found no font: the rescan that lists it lets
+/// each kind of fallback lookup find it, though each had remembered there was none.
+#[test]
+fn a_rescan_finds_a_cache_made_since_for_a_character_that_had_no_font() {
+    type Lookup = fn(&FontDb, char, u32) -> Option<Arc<FontFace>>;
+    let lookups: [(&str, Lookup); 3] = [
+        ("character", |db, c, primary| db.fallback_for(c, primary)),
+        ("run", |db, c, primary| db.fallback_for_run(&[c], primary, false, false)),
+        ("diagram", |db, c, primary| db.fallback_for_diagram(&[c], primary, false)),
+    ];
+    let missing = '\u{F0071}';
+    for (kind, lookup) in lookups {
+        let dir = font_dir(&format!("cache-after-miss-{kind}"));
+        let (cache, installed) = (dir.join("cache"), dir.join("installed"));
+        std::fs::create_dir_all(&installed).unwrap();
+        let db = with_caches(&installed, vec![cache.clone()]);
+        let primary = db.face(FALLBACK_FAMILY, "Regular").id();
+        assert!(lookup(&db, missing, primary).is_none(), "{kind}: no font maps it yet");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("1.ttf"), mapping("SourceSans3-Regular.ttf", "Cache Sysfont", missing as u32, missing as u32)).unwrap();
+        assert!(lookup(&db, missing, primary).is_none(), "{kind}: the cache is not listed until a rescan");
+        db.load_system_fonts();
+        assert_eq!(lookup(&db, missing, primary).map(|f| f.family.clone()).as_deref(), Some("Cache Sysfont"), "{kind}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[test]
 fn a_rescan_puts_a_face_installed_since_before_the_cached_one() {
     let dir = font_dir("cache-rescan");
