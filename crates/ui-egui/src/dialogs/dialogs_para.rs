@@ -27,6 +27,7 @@ use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use wordcraft_doc::props::{Border, BorderStyle, Borders, Rgb, TabAlign, TabLeader, TabStop};
+use wordcraft_engine::Selection;
 
 use super::host::{Asks, ChildAnswer, DialogHooks, Keyed, Settle, WordForm, captioned, open_form, open_with};
 use crate::WordApp;
@@ -127,6 +128,8 @@ fn radio_set(ui: &mut Ui, label: Label, labels: &[Label], current: usize) -> Opt
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct ParagraphSortForm {
     descending: bool,
+    /// The selection that the dialog opened over; OK sorts no other.
+    selection: Selection,
 }
 
 impl WordForm for ParagraphSortForm {
@@ -146,6 +149,14 @@ impl WordForm for ParagraphSortForm {
         true
     }
 
+    /// The page takes no input behind the dialog, but an agent or Read Aloud can still move the selection.
+    fn check(&self, app: &WordApp) -> Result<(), Label> {
+        if self.selection == app.session.sel {
+            return Ok(());
+        }
+        Err(word(tl!("The selection changed while this dialog was open. Cancel, select the paragraphs and sort again.")))
+    }
+
     fn commands(&self) -> Vec<(String, Value)> {
         vec![("para.sort".to_string(), json!({"descending": self.descending}))]
     }
@@ -155,7 +166,10 @@ impl WordForm for ParagraphSortForm {
 /// `None` for another name, and while no paragraph holds the caret.
 pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     let tab = match name {
-        "paragraphSort" => return Some(open_form(app, parent, ParagraphSortForm::default())),
+        "paragraphSort" => {
+            let form = ParagraphSortForm { descending: false, selection: app.session.sel.clone() };
+            return Some(open_form(app, parent, form));
+        }
         "tabs" => {
             let dialog = tabs_dialog(app)?;
             return Some(open_with(app, parent, dialog, DialogHooks { prepare: None, settle: settle_tabs }));
@@ -689,6 +703,30 @@ mod tests {
         h.run_steps(4);
         assert_eq!(body(&h), "Apricots\nLemons\nPlums\nBring two bags", "Enter at once sorts ascending");
         assert!(h.state().canvas.focused(&h.ctx), "the page has the keyboard again");
+    }
+
+    /// OK sorts the paragraphs that the dialog opened over, and no others: an agent can move the selection behind it.
+    /// The order is set here as an agent sets it, through the dialog's fields.
+    #[test]
+    fn sort_paragraphs_sorts_only_what_it_opened_over() {
+        let body = |h: &egui_kittest::Harness<'static, WordApp>| h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+        let lines = |from: usize, to: usize| json!({"anchor": {"block": from, "off": 0}, "focus": {"block": to, "off": 4}});
+        let text = "Alder\nBirch\nCedar\nPine\nWillow";
+        let mut h = harness(app_with(text));
+        h.state_mut().execute("select.range", lines(0, 2)).expect("the first three lines are selected");
+        let id = crate::dialogs::open(h.state_mut(), "paragraphSort", &json!({})).expect("Sort Paragraphs opens");
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.set_json_field(&ctx, id, "descending", json!(true)).expect("the order is a field");
+
+        h.state_mut().execute("select.range", lines(3, 4)).expect("an agent selects the last two lines");
+        confirm(&mut h, id);
+        assert_eq!(body(&h), text, "no line moves");
+        assert!(!h.state().dialog_host.is_empty(), "the dialog stays open");
+
+        h.state_mut().execute("select.range", lines(0, 2)).expect("the first three lines are selected again");
+        confirm(&mut h, id);
+        assert_eq!(body(&h), "Cedar\nBirch\nAlder\nPine\nWillow");
     }
 
     /// #320: OK in Borders and Shading applies a box border with the chosen style, colour and
