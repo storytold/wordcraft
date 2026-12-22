@@ -531,8 +531,8 @@ impl WordApp {
                 self.status(msg);
             }
             // The guard waits on this save when it asks about no one and its front document is
-            // the one saved.
-            let waits = self.closing.as_ref().is_some_and(|c| c.prompt.is_none() && c.guard.current() == Some(&save.document));
+            // the one saved. An embedded object's file is no save of the document (#8823).
+            let waits = !save.embedded_file && self.closing.as_ref().is_some_and(|c| c.prompt.is_none() && c.guard.current() == Some(&save.document));
             if !waits {
                 continue;
             }
@@ -848,7 +848,7 @@ impl WordApp {
         if self.autosaves() && self.session.dirty && now - self.last_autosave > 2500.0 && self.canvas.glide.since_restart_ms(now) > 1500.0 {
             self.last_autosave = now;
             match self.session.run("file.save", &json!({"ifUnchanged": true})) {
-                Ok(v) => self.note_kept_previous(&v),
+                Ok(v) => self.note_kept_previous(Some(&v)),
                 Err(e) => {
                     log::warn!("AutoSave failed: {e}");
                     self.autosave_path = None;

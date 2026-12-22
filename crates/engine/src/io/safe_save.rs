@@ -2,8 +2,12 @@
 //! succeeds; concurrent saves have separate files and the last successful replacement wins.
 //!
 //! When a folder or network share refuses overwrite-in-rename (`ReplaceIfExists`), non-encrypted
-//! saves can move the existing destination into an exclusive sibling backup folder, install the
-//! replacement via a non-replacing move, and remove the backup once verified.
+//! saves first try moving the existing destination into an exclusive sibling backup folder and
+//! installing the replacement via a non-replacing move. Only for ordinary unencrypted document
+//! saves on a confirmed network volume—and never on local disks, exports, encrypted saves,
+//! symlinks, or read-only files—if move-aside is also refused, `safe_save` backs up the existing
+//! file to the persistent per-user recovery folder and writes in place with writer exclusion,
+//! verification, and recovery registration (`docs/adr/0002-in-place-save-fallback.md`).
 //!
 //! When the folder refuses the temporary file (macOS privacy protection, #2138, or a read-only
 //! folder), an existing destination is never written in place: it is left exactly as it was and
@@ -13,18 +17,70 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::recovery::{
+    InPlaceBackupManifest, MAX_IN_PLACE_BACKUP_BYTES, in_place_dir, lock_in_place_registration, new_record_id, write_in_place_manifest,
+};
+
+/// Counts saves-side changes to recovery records (in-place backup created, retained backup
+/// registered, undeletable leftover recorded), so a caller can tell whether one save touched them.
+static RECOVERY_RECORD_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// The number of recovery record changes made by saves in this process so far.
+pub(crate) fn recovery_record_events() -> u64 {
+    RECOVERY_RECORD_EVENTS.load(Ordering::Relaxed)
+}
+
+fn note_recovery_record_event() {
+    RECOVERY_RECORD_EVENTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Maximum lifetime for retained sibling move-aside backup folders before automatic expiry.
+const RETAINED_BACKUP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// Minimum age before cleaning an empty/probe-only leftover backup folder so concurrent probes are not interrupted.
+const RETAINED_PROBE_ORPHAN_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+/// Maximum number of retained move-aside backup folders kept per destination folder.
+const MAX_RETAINED_BACKUP_DIRS_PER_FOLDER: usize = 2;
+
+/// Specific destination files on confirmed network volumes where replacement already failed and
+/// deleting the sibling staged temporary file after an in-place commit was denied
+/// (`PermissionDenied`, e.g. a Create+Write without Delete share). Tracked per-destination with
+/// the leftover temp path (plus any leftover backup probe folder) and leftover temp fingerprint
+/// (and destination/temp `(dev, ino)` on Unix) so subsequent in-place saves can recheck delete
+/// support, permissions, and identity before skipping sibling staging (#10034).
+static IN_PLACE_UNDELETABLE_DESTS: Mutex<Vec<UndeletableInPlaceRecord>> = Mutex::new(Vec::new());
+
+#[derive(Clone)]
+struct UndeletableInPlaceRecord {
+    path: PathBuf,
+    leftover_temp: PathBuf,
+    leftover_dir: Option<PathBuf>,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    #[cfg(unix)]
+    leftover_temp_dev_ino: (u64, u64),
+    #[cfg(windows)]
+    file_id: (u32, u64),
+    #[cfg(windows)]
+    leftover_temp_file_id: (u32, u64),
+    leftover_temp_fingerprint: FileFingerprint,
+}
 
 /// Fallback strategy when atomic rename replacement is refused by a share or filesystem (#10034).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FallbackPolicy {
-    /// Atomic rename replacement only (no sibling backup move): used when encrypting with a
-    /// password so a failed cleanup or interruption cannot leave plaintext behind.
+    /// Atomic rename replacement only (no sibling backup move, no in-place copy): used when
+    /// encrypting with a password so a failed cleanup or interruption cannot leave plaintext behind.
     AtomicOnly,
     /// Replacement only (atomic rename or exclusive-folder backup-and-rename, never in-place).
     /// Either way a new file takes the name, so other hard links to the old file keep its old
     /// bytes: they are left unchanged, not updated.
     ReplaceOnly,
+    /// Full fallback chain including backed-up in-place overwrite on confirmed network volumes:
+    /// enabled only for ordinary unencrypted document saves.
+    AllowInPlace,
 }
 
 /// What a finished save put in place.
@@ -44,19 +100,17 @@ impl Installed {
 }
 
 #[derive(Clone, Copy)]
-struct SavePolicy {
+struct SavePolicy<'a> {
     fallback: FallbackPolicy,
     conditional: bool,
+    recovery_root: Option<&'a Path>,
 }
 
-/// Writes `bytes` safely to `path`, replacing an existing destination via a temporary file.
-/// Replacement is atomic when the filesystem supports overwriting rename; when a share refuses
-/// overwriting rename, non-encrypted saves may move the existing destination aside before
-/// installing the staged file, so the destination name can be momentarily absent. If the
-/// destination's folder refuses the temporary file, a new file is created directly and removed
-/// on failure; an existing file is left untouched.
+/// Writes `bytes` safely to `path`, replacing an existing destination atomically via a
+/// temporary file. If the destination's folder refuses the temporary file, a new file
+/// is created directly and removed on failure; an existing file is left untouched.
 pub(super) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_checked(path, bytes, FallbackPolicy::ReplaceOnly, false, |_| Ok(())).map(|_| ())
+    write_checked(path, bytes, FallbackPolicy::ReplaceOnly, false, None, |_| Ok(())).map(|_| ())
 }
 
 /// [`write`], calling `check` once the new bytes are ready, just before they replace (or create)
@@ -70,15 +124,16 @@ pub(super) fn write_checked(
     bytes: &[u8],
     policy: FallbackPolicy,
     conditional: bool,
+    recovery_root: Option<&Path>,
     check: impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
 ) -> io::Result<Installed> {
-    write_checked_with_ops(path, bytes, SavePolicy { fallback: policy, conditional }, check, &mut RealOps)
+    write_checked_with_ops(path, bytes, SavePolicy { fallback: policy, conditional, recovery_root }, check, &mut RealOps)
 }
 
 fn write_checked_with_ops(
     path: &Path,
     bytes: &[u8],
-    save: SavePolicy,
+    save: SavePolicy<'_>,
     mut check: impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
     ops: &mut impl SaveOps,
 ) -> io::Result<Installed> {
@@ -90,6 +145,21 @@ fn write_checked_with_ops(
     };
     let permissions = existing.as_ref().map(fs::Metadata::permissions);
     check_writable_destination(cfg!(windows), permissions.as_ref(), &mut || check(None))?;
+    if save.fallback == FallbackPolicy::AllowInPlace
+        && (!save.conditional || cfg!(windows))
+        && ops.is_network_volume(path)
+        && let Some(record) = reusable_undeletable_in_place_record(path, ops)
+    {
+        match overwrite_in_place_from_bytes(path, bytes, save, &record, &mut check, ops) {
+            Ok(meta) => return Ok(Installed::new(meta)),
+            Err(InPlaceBytesError::OpenFailed) => {
+                // Destination may no longer accept a writable open or no longer matches the
+                // validated file identity; clear the stale record and fall back to normal replacement.
+                clear_undeletable_in_place_dest(path);
+            }
+            Err(InPlaceBytesError::Other(e)) => return Err(explain(e)),
+        }
+    }
     // A new document gets the usual mode (0666 less the umask); a replaced one keeps its own,
     // and its temporary file stays private until that mode is applied.
     let private = permissions.is_some();
@@ -190,10 +260,10 @@ fn full_flush_unsupported(e: &io::Error) -> bool {
 /// share mounted by GVFS (`smb://` in the Linux file manager) refuses every mode change (#3003).
 /// So does KDE's kio-fuse (WebDAV/SMB, e.g. behind the Flatpak document portal), which maps
 /// KIO's unsupported-action error to ENOTTY on chmod (#6924).
-/// There is no mode to keep there, so the save goes on.
 /// On Windows, some SMB/NAS shares refuse `SetFileInformationByHandle` on the fresh temp file
 /// with `PermissionDenied` even though the destination is writable (#10034); read-only files
-/// were already rejected by [`check_writable_destination`]. Any other failure still stops the save.
+/// were already rejected by [`check_writable_destination`].
+/// There is no mode to keep on such shares, so the save goes on; any other failure still stops it.
 fn keep_permissions(set: io::Result<()>) -> io::Result<()> {
     keep_permissions_on(cfg!(windows), set)
 }
@@ -206,7 +276,7 @@ fn keep_permissions_on(windows: bool, set: io::Result<()>) -> io::Result<()> {
 }
 
 /// ENOTSUP and EOPNOTSUPP, which std doesn't count as `Unsupported` (only ENOSYS), plus that kind.
-/// On Linux also ENOTTY, which kio-fuse returns for a mode change its worker can't do (#6924).
+/// On Linux/Android also ENOTTY, which kio-fuse returns for a mode change its worker can't do (#6924).
 fn not_supported(e: &io::Error) -> bool {
     const CODES: &[i32] = if cfg!(any(target_os = "linux", target_os = "android")) {
         &[95, 25]
@@ -228,18 +298,19 @@ fn not_supported(e: &io::Error) -> bool {
 fn replace_with(
     path: &Path,
     private: bool,
-    policy: FallbackPolicy,
+    fallback: FallbackPolicy,
     check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
     prepare: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<Installed> {
-    replace_with_ops(path, private, 0, SavePolicy { fallback: policy, conditional: false }, check, prepare, &mut RealOps)
+    let save = SavePolicy { fallback, conditional: false, recovery_root: None };
+    replace_with_ops(path, private, 0, save, check, prepare, &mut RealOps)
 }
 
 fn replace_with_ops(
     path: &Path,
     private: bool,
     windows_attrs: u32,
-    save: SavePolicy,
+    save: SavePolicy<'_>,
     check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
     prepare: impl FnOnce(&mut File) -> io::Result<()>,
     ops: &mut impl SaveOps,
@@ -258,7 +329,7 @@ fn replace_with_ops(
     if let Err(err) = prepare(temp.file()?) {
         return Err(temp.discard_reporting(err, ops));
     }
-    temp.commit_with_ops(path, save.fallback, save.conditional, check, ops)
+    temp.commit_with_ops(path, save, check, ops)
 }
 
 /// No temporary file may be created beside `path` (`refused` says why). A file that doesn't exist
@@ -451,12 +522,44 @@ fn open_private_file_rw(path: &Path, exclusive: bool) -> io::Result<File> {
     options.open(path)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileFingerprint {
     len: u64,
     modified: Option<std::time::SystemTime>,
     h1: u64,
     h2: u64,
+}
+
+impl FileFingerprint {
+    fn encode(&self) -> String {
+        match self.modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+            Some(d) => format!("{}:{:016x}:{:016x}:{}:{}", self.len, self.h1, self.h2, d.as_secs(), d.subsec_nanos()),
+            None => format!("{}:{:016x}:{:016x}:none", self.len, self.h1, self.h2),
+        }
+    }
+
+    fn decode(s: &str) -> Option<Self> {
+        let mut parts = s.trim().split(':');
+        let len = parts.next()?.parse().ok()?;
+        let h1 = u64::from_str_radix(parts.next()?, 16).ok()?;
+        let h2 = u64::from_str_radix(parts.next()?, 16).ok()?;
+        let modified = match (parts.next()?, parts.next()) {
+            ("none", None) => None,
+            (secs_s, Some(nanos_s)) => {
+                let secs: u64 = secs_s.parse().ok()?;
+                let nanos: u32 = nanos_s.parse().ok()?;
+                if nanos >= 1_000_000_000 {
+                    return None;
+                }
+                Some(std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))?)
+            }
+            _ => return None,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self { len, modified, h1, h2 })
+    }
 }
 
 fn read_full_or_eof(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
@@ -500,38 +603,13 @@ fn fingerprint_file(path: &Path) -> io::Result<FileFingerprint> {
     fingerprint_open_file(&mut file)
 }
 
-fn verify_backup_unchanged(path: &Path, expected: FileFingerprint) -> io::Result<bool> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.write(true);
-    #[cfg(unix)]
-    let (mut file, require_lock) = match options.open(path) {
-        Ok(file) => (file, false),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => (File::open(path)?, true),
-        Err(e) => return Err(e),
-    };
-    // The counterpart of the lock below: refused while another program has the file open to write.
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 0x1;
-        const FILE_SHARE_DELETE: u32 = 0x4;
-        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
-    }
-    #[cfg(not(unix))]
-    let mut file = match options.open(path) {
-        Err(e) if is_windows_sharing_violation(cfg!(windows), &e) => return Ok(false),
-        opened => opened?,
-    };
-    #[cfg(unix)]
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Ok(false),
-        Err(fs::TryLockError::Error(e)) if !require_lock && not_supported(&e) => {}
-        Err(fs::TryLockError::Error(e)) => return Err(e),
-    }
-    Ok(fingerprint_open_file(&mut file)? == expected)
+#[cfg(test)]
+pub(crate) fn backup_file_fingerprint(path: &Path) -> io::Result<String> {
+    fingerprint_file(path).map(|fp| fp.encode())
+}
+
+pub(crate) fn backup_open_file_fingerprint(file: &mut File) -> io::Result<String> {
+    fingerprint_open_file(file).map(|fp| fp.encode())
 }
 
 trait SaveOps {
@@ -564,6 +642,18 @@ trait SaveOps {
     fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn path_exists(&self, path: &Path) -> io::Result<bool> {
         inspect_path_exists(path)
+    }
+    fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
+        default_write_new(src_path, dst)
+    }
+    fn write_new_bytes(&mut self, bytes: &[u8], dst: &mut File) -> Result<(), WriteNewError> {
+        default_write_new_bytes(bytes, dst)
+    }
+    fn verify_after_close(&self) -> bool {
+        true
+    }
+    fn is_network_volume(&self, path: &Path) -> bool {
+        is_network_volume_real(path)
     }
     fn rename_retry_delays_ms(&self) -> &'static [u64] {
         if cfg!(windows) { &[15, 30, 60] } else { &[] }
@@ -607,6 +697,1140 @@ impl SaveOps for RealOps {
     fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
         no_replace_move_with(from, to, self)
     }
+}
+
+fn dest_key(destination: &Path) -> PathBuf {
+    fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf())
+}
+
+#[cfg(unix)]
+fn unix_dev_ino(meta: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(unix)]
+fn same_unix_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    unix_dev_ino(a) == unix_dev_ino(b)
+}
+
+#[cfg(windows)]
+fn windows_file_id(path: &Path) -> Option<(u32, u64)> {
+    use winsafe::co;
+    let path_str = path.to_str()?;
+    let (hfile, _) = winsafe::HFILE::CreateFile(
+        path_str,
+        co::GENERIC::default(),
+        Some(co::FILE_SHARE::READ | co::FILE_SHARE::WRITE | co::FILE_SHARE::DELETE),
+        None,
+        co::DISPOSITION::OPEN_EXISTING,
+        co::FILE_ATTRIBUTE::NORMAL,
+        Some(co::FILE_FLAG::OPEN_REPARSE_POINT),
+        None,
+        None,
+    )
+    .ok()?;
+    let info = hfile.GetFileInformationByHandle().ok()?;
+    if info.dwFileAttributes.has(co::FILE_ATTRIBUTE::REPARSE_POINT) || info.dwFileAttributes.has(co::FILE_ATTRIBUTE::DIRECTORY) {
+        return None;
+    }
+    let file_index = info.nFileIndex();
+    (file_index != 0).then_some((info.dwVolumeSerialNumber, file_index))
+}
+
+fn confirm_leftover_temp_identity(record: &UndeletableInPlaceRecord) -> bool {
+    let Ok(temp_meta) = fs::symlink_metadata(&record.leftover_temp) else {
+        return false;
+    };
+    if !temp_meta.is_file() || temp_meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(unix)]
+    if unix_dev_ino(&temp_meta) != record.leftover_temp_dev_ino {
+        return false;
+    }
+    #[cfg(windows)]
+    if windows_file_id(&record.leftover_temp) != Some(record.leftover_temp_file_id) {
+        return false;
+    }
+    fingerprint_file(&record.leftover_temp).is_ok_and(|fp| fp == record.leftover_temp_fingerprint)
+}
+
+#[cfg(test)]
+fn should_reuse_undeletable_in_place(destination: &Path, ops: &impl SaveOps) -> bool {
+    reusable_undeletable_in_place_record(destination, ops).is_some()
+}
+
+fn reusable_undeletable_in_place_record(destination: &Path, ops: &impl SaveOps) -> Option<UndeletableInPlaceRecord> {
+    let key = dest_key(destination);
+    let record = IN_PLACE_UNDELETABLE_DESTS.lock().ok().and_then(|paths| paths.iter().find(|r| r.path == key).cloned())?;
+    let Ok(meta) = fs::symlink_metadata(destination) else {
+        clear_undeletable_in_place_record(&record);
+        return None;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.permissions().readonly() {
+        clear_undeletable_in_place_record(&record);
+        return None;
+    }
+    #[cfg(unix)]
+    if unix_dev_ino(&meta) != record.dev_ino {
+        clear_undeletable_in_place_record(&record);
+        return None;
+    }
+    #[cfg(windows)]
+    if windows_file_id(destination) != Some(record.file_id) {
+        clear_undeletable_in_place_record(&record);
+        return None;
+    }
+    if matches!(fs::symlink_metadata(&record.leftover_temp), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        if let Some(dir) = &record.leftover_dir {
+            let _ = cleanup_backup_dir(dir, ops);
+        }
+        clear_undeletable_in_place_record(&record);
+        return None;
+    }
+    if !confirm_leftover_temp_identity(&record) {
+        clear_undeletable_in_place_record(&record);
+        return None;
+    }
+    match ops.remove_file(&record.leftover_temp) {
+        Ok(()) => {
+            if let Some(dir) = &record.leftover_dir {
+                let _ = cleanup_backup_dir(dir, ops);
+            }
+            clear_undeletable_in_place_record(&record);
+            None
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(dir) = &record.leftover_dir {
+                let _ = cleanup_backup_dir(dir, ops);
+            }
+            clear_undeletable_in_place_record(&record);
+            None
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Some(record),
+        Err(_) => {
+            clear_undeletable_in_place_record(&record);
+            None
+        }
+    }
+}
+
+fn opened_destination_matches_record(_dst: &File, destination: &Path, original_meta: &fs::Metadata, expected: &UndeletableInPlaceRecord) -> bool {
+    #[cfg(unix)]
+    if unix_dev_ino(original_meta) != expected.dev_ino {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let Ok(path_meta) = fs::symlink_metadata(destination) else {
+            return false;
+        };
+        // `dst` holds `FILE_SHARE_READ` (excluding delete/rename), so `destination` cannot be
+        // swapped away while `dst` is open; confirm handle metadata matches the path and verify
+        // the file ID against `expected.file_id` before backing up or writing.
+        if path_meta.file_type().is_symlink()
+            || original_meta.creation_time() != path_meta.creation_time()
+            || original_meta.file_size() != path_meta.file_size()
+        {
+            return false;
+        }
+        if windows_file_id(destination) != Some(expected.file_id) {
+            return false;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = destination;
+    #[cfg(not(any(unix, windows)))]
+    let _ = (original_meta, expected);
+    true
+}
+
+fn is_backup_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| n.starts_with(".wordcraft-save-backup-dir-") && n.ends_with(".tmp"))
+}
+
+fn backup_dir_seq_key(path: &Path) -> Option<(u64, u64)> {
+    let name = path.file_name()?.to_str()?;
+    let inner = name.strip_prefix(".wordcraft-save-backup-dir-")?.strip_suffix(".tmp")?;
+    let (pid, seq) = inner.rsplit_once('-')?;
+    Some((pid.parse().ok()?, seq.parse().ok()?))
+}
+
+fn lock_backup_file_if_present(path: &Path) -> Result<Option<File>, ()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Ok(None),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Err(()),
+            Err(fs::TryLockError::Error(_)) => Ok(None),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
+fn revalidate_backup_file(path: &Path, guard: Option<File>, expected: FileFingerprint) -> bool {
+    let actual = match guard {
+        Some(mut file) => fingerprint_open_file(&mut file),
+        None => fingerprint_file(path),
+    };
+    matches!(actual, Ok(fp) if fp == expected)
+}
+
+fn cleanup_backup_dir(dir: &Path, ops: &impl SaveOps) -> bool {
+    let Some(name) = dir.file_name() else {
+        return false;
+    };
+    if !is_backup_dir_name(name) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(lock_guard) = lock_backup_file_if_present(&dir.join("backup.orig")) else {
+        return false;
+    };
+    for file_name in ["backup.orig", "probe-1", "probe-2", "committed"] {
+        let file_path = dir.join(file_name);
+        if let Err(e) = ops.remove_file(&file_path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return false;
+        }
+    }
+    drop(lock_guard);
+    match ops.remove_dir(dir) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn prune_retained_backup_dirs(destination: &Path, keep_dir: Option<&Path>, ops: &impl SaveOps) {
+    let parent = match destination.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut retained_with_orig: Vec<(std::time::SystemTime, Option<(u64, u64)>, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_backup_dir_name(&entry.file_name()) || keep_dir.is_some_and(|k| k == path) {
+            continue;
+        }
+        let Ok(dir_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+            continue;
+        }
+        let orig_path = path.join("backup.orig");
+        match fs::symlink_metadata(&orig_path) {
+            Ok(orig_meta) => {
+                if !orig_meta.is_file() || orig_meta.file_type().is_symlink() {
+                    continue;
+                }
+                let committed_path = path.join("committed");
+                let Ok(committed_meta) = fs::symlink_metadata(&committed_path) else {
+                    continue;
+                };
+                if !committed_meta.is_file() || committed_meta.file_type().is_symlink() {
+                    continue;
+                }
+                let Some(expected_fp) = fs::read_to_string(&committed_path).ok().and_then(|s| FileFingerprint::decode(&s)) else {
+                    continue;
+                };
+                let Ok(lock_guard) = lock_backup_file_if_present(&orig_path) else {
+                    continue;
+                };
+                if !revalidate_backup_file(&orig_path, lock_guard, expected_fp) {
+                    let _ = ops.remove_file(&committed_path);
+                    continue;
+                }
+                let activity_time = match (dir_meta.modified().ok(), orig_meta.modified().ok()) {
+                    (Some(d), Some(f)) => d.max(f),
+                    (Some(t), None) | (None, Some(t)) => t,
+                    (None, None) => std::time::UNIX_EPOCH,
+                };
+                if now.duration_since(activity_time).is_ok_and(|age| age >= RETAINED_BACKUP_MAX_AGE) {
+                    let _ = cleanup_backup_dir(&path, ops);
+                } else {
+                    retained_with_orig.push((activity_time, backup_dir_seq_key(&path), path));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if dir_meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= RETAINED_PROBE_ORPHAN_MIN_AGE) {
+                    let _ = cleanup_backup_dir(&path, ops);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    retained_with_orig.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)));
+    let keep_others = MAX_RETAINED_BACKUP_DIRS_PER_FOLDER.saturating_sub(usize::from(keep_dir.is_some()));
+    for (_, _, dir) in retained_with_orig.into_iter().skip(keep_others) {
+        let _ = cleanup_backup_dir(&dir, ops);
+    }
+}
+
+fn record_undeletable_in_place_dest_with_dir(destination: &Path, leftover_temp: &Path, leftover_dir: Option<PathBuf>) {
+    note_recovery_record_event();
+    let Ok(meta) = fs::symlink_metadata(destination) else {
+        return;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return;
+    }
+    let Ok(temp_meta) = fs::symlink_metadata(leftover_temp) else {
+        return;
+    };
+    if !temp_meta.is_file() || temp_meta.file_type().is_symlink() {
+        return;
+    }
+    let Ok(leftover_temp_fingerprint) = fingerprint_file(leftover_temp) else {
+        return;
+    };
+    #[cfg(windows)]
+    let Some(file_id) = windows_file_id(destination) else {
+        return;
+    };
+    #[cfg(windows)]
+    let Some(leftover_temp_file_id) = windows_file_id(leftover_temp) else {
+        return;
+    };
+    let key = dest_key(destination);
+    let record = UndeletableInPlaceRecord {
+        path: key.clone(),
+        leftover_temp: leftover_temp.to_path_buf(),
+        leftover_dir,
+        #[cfg(unix)]
+        dev_ino: unix_dev_ino(&meta),
+        #[cfg(unix)]
+        leftover_temp_dev_ino: unix_dev_ino(&temp_meta),
+        #[cfg(windows)]
+        file_id,
+        #[cfg(windows)]
+        leftover_temp_file_id,
+        leftover_temp_fingerprint,
+    };
+    if let Ok(mut paths) = IN_PLACE_UNDELETABLE_DESTS.lock() {
+        paths.retain(|r| r.path != key);
+        if paths.len() >= 64 {
+            paths.remove(0);
+        }
+        paths.push(record);
+    }
+}
+
+fn clear_undeletable_in_place_record(record: &UndeletableInPlaceRecord) {
+    if let Ok(mut paths) = IN_PLACE_UNDELETABLE_DESTS.lock() {
+        paths.retain(|r| !(r.path == record.path && r.leftover_temp == record.leftover_temp));
+    }
+}
+
+fn clear_undeletable_in_place_dest(destination: &Path) {
+    let key = dest_key(destination);
+    if let Ok(mut paths) = IN_PLACE_UNDELETABLE_DESTS.lock() {
+        paths.retain(|r| r.path != key);
+    }
+}
+
+/// Checks whether `path` resides on a confirmed network volume so local disks are never written in
+/// place (`docs/adr/0002-in-place-save-fallback.md`). Fails closed (`false`) when uncertain.
+fn is_network_volume_real(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        is_windows_network_volume(path)
+    }
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "dragonfly"))]
+    {
+        is_unix_network_volume(path)
+    }
+    #[cfg(not(any(windows, target_vendor = "apple", target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "dragonfly")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_network_path_str(p: &str) -> bool {
+    let sep = |c: Option<&u8>| matches!(c, Some(b'\\' | b'/'));
+    let b = p.as_bytes();
+    let prefix = sep(b.first())
+        && sep(b.get(3))
+        && match (b.get(1), b.get(2)) {
+            (Some(b'?'), Some(b'?')) => true,
+            (c, Some(b'?' | b'.')) => sep(c),
+            _ => false,
+        };
+    if prefix {
+        return p.get(4..7).is_some_and(|s| s.eq_ignore_ascii_case("UNC")) && sep(b.get(7)) && b.get(8).is_some_and(|c| !sep(Some(c)));
+    }
+    sep(b.first()) && sep(b.get(1)) && b.get(2).is_some_and(|c| !matches!(c, b'?' | b'.' | b'\\' | b'/'))
+}
+
+#[cfg(windows)]
+fn windows_drive_root(path: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    match path.components().next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Some(format!("{}:\\", drive as char)),
+            Prefix::Verbatim(name) => {
+                let name = name.to_str()?;
+                name.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Volume{")).then(|| format!(r"\\?\{name}\"))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn is_windows_network_volume(path: &Path) -> bool {
+    if is_windows_network_path_str(&path.to_string_lossy()) {
+        return true;
+    }
+    let resolved = fs::canonicalize(path).or_else(|_| path.parent().map_or_else(|| Err(io::Error::other("no parent")), fs::canonicalize));
+    let check_path = resolved.as_deref().unwrap_or(path);
+    if is_windows_network_path_str(&check_path.to_string_lossy()) {
+        return true;
+    }
+    let Some(root) = windows_drive_root(check_path) else {
+        return false;
+    };
+    winsafe::GetDriveType(Some(&root)) == winsafe::co::DRIVE::REMOTE
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "dragonfly"))]
+fn open_volume_probe(path: &Path) -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let try_open = |p: &Path| OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p);
+    try_open(path).ok().or_else(|| path.parent().and_then(|parent| try_open(parent).ok()))
+}
+
+#[cfg(target_os = "linux")]
+fn is_unix_network_volume(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    const NFS_SUPER_MAGIC: u64 = 0x6969;
+    const SMB_SUPER_MAGIC: u64 = 0x517b;
+    const SMB2_SUPER_MAGIC: u64 = 0xfe53_4d42;
+    const CIFS_SUPER_MAGIC: u64 = 0xff53_4d42;
+    const V9FS_MAGIC: u64 = 0x0102_1997;
+    const AFS_SUPER_MAGIC: u64 = 0x5346_414f;
+    const CEPH_SUPER_MAGIC: u64 = 0x00c3_6400;
+    const NCP_SUPER_MAGIC: u64 = 0x564c;
+    const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+
+    let Some(file) = open_volume_probe(path) else {
+        return false;
+    };
+    let Ok(stat) = rustix::fs::fstatfs(&file) else {
+        return false;
+    };
+    let fs_type = stat.f_type as u32 as u64;
+    if matches!(
+        fs_type,
+        NFS_SUPER_MAGIC | SMB_SUPER_MAGIC | SMB2_SUPER_MAGIC | CIFS_SUPER_MAGIC | V9FS_MAGIC | AFS_SUPER_MAGIC | CEPH_SUPER_MAGIC | NCP_SUPER_MAGIC
+    ) {
+        return true;
+    }
+    if fs_type == FUSE_SUPER_MAGIC
+        && let Ok(meta) = file.metadata()
+        && let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo")
+    {
+        let dev = meta.dev();
+        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+        let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+        return is_linux_network_fuse_mount(major, minor, &mountinfo);
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_network_fuse_mount(dev_major: u64, dev_minor: u64, mountinfo: &str) -> bool {
+    const NETWORK_FS_TYPES: &[&str] = &[
+        "cifs",
+        "smb3",
+        "smbfs",
+        "nfs",
+        "nfs4",
+        "9p",
+        "davfs",
+        "fuse.gvfsd-fuse",
+        "fuse.kio-fuse",
+        "fuse.sshfs",
+        "fuse.davfs",
+        "fuse.curlftpfs",
+        "fuse.smbnetfs",
+        "fuse.s3fs",
+        "fuse.gcsfuse",
+        "fuse.fuse-smb",
+        "fuse.rclone",
+    ];
+    let target_dev = format!("{dev_major}:{dev_minor}");
+    mountinfo.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let Some(_id) = fields.next() else { return false };
+        let Some(_parent) = fields.next() else { return false };
+        let Some(dev) = fields.next() else { return false };
+        if dev != target_dev {
+            return false;
+        }
+        let Some((_, after)) = line.split_once(" - ") else { return false };
+        let Some(fstype) = after.split_whitespace().next() else { return false };
+        NETWORK_FS_TYPES.contains(&fstype)
+    })
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "openbsd", target_os = "dragonfly"))]
+fn is_unix_network_volume(path: &Path) -> bool {
+    let Some(file) = open_volume_probe(path) else {
+        return false;
+    };
+    let Ok(stat) = rustix::fs::fstatfs(&file) else {
+        return false;
+    };
+    (stat.f_flags as u64 & libc::MNT_LOCAL as u64) == 0
+}
+
+#[cfg(unix)]
+fn sync_dir(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_unix_private_dir(record_dir: &Path, parent: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let rec_meta = fs::symlink_metadata(record_dir)?;
+    if !rec_meta.is_dir() || rec_meta.file_type().is_symlink() || (rec_meta.mode() & 0o077) != 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "private backup folder has unsafe permissions"));
+    }
+    let p_meta = fs::symlink_metadata(parent)?;
+    if !p_meta.is_dir() || p_meta.file_type().is_symlink() || p_meta.uid() != rec_meta.uid() || (p_meta.mode() & 0o077) != 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "recovery backup parent folder has unsafe permissions"));
+    }
+    Ok(())
+}
+
+fn persistent_recovery_root() -> Option<PathBuf> {
+    persistent_recovery_root_with(|k| std::env::var_os(k))
+}
+
+fn persistent_recovery_root_with(mut env: impl FnMut(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let non_empty_abs = |val: Option<std::ffi::OsString>| {
+        let p = PathBuf::from(val?);
+        (!p.as_os_str().is_empty() && p.is_absolute()).then_some(p)
+    };
+    if let Some(profile) = non_empty_abs(env("WORDCRAFT_PROFILE_DIR")) {
+        return Some(profile.join("recovery"));
+    }
+    if cfg!(target_os = "macos") {
+        return non_empty_abs(env("HOME")).map(|h| h.join("Library/Application Support/WordCraft/recovery"));
+    }
+    if cfg!(windows) {
+        return non_empty_abs(env("APPDATA"))
+            .or_else(|| non_empty_abs(env("LOCALAPPDATA")))
+            .or_else(|| non_empty_abs(env("USERPROFILE")).map(|p| p.join("AppData").join("Local")))
+            .map(|r| r.join("WordCraft").join("recovery"));
+    }
+    non_empty_abs(env("XDG_CONFIG_HOME"))
+        .or_else(|| non_empty_abs(env("HOME")).map(|h| h.join(".config")))
+        .map(|c| c.join("wordcraft").join("recovery"))
+}
+
+fn ensure_private_dir_tree(path: &Path) -> io::Result<()> {
+    if !path.exists() {
+        fs::DirBuilder::new().recursive(true).create(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "recovery backup folder is a symlink"));
+    }
+    Ok(())
+}
+
+fn resolve_private_backup_base(recovery_root: Option<&Path>) -> io::Result<PathBuf> {
+    let owned_root;
+    let root = match recovery_root {
+        Some(r) => r,
+        None => {
+            owned_root = persistent_recovery_root()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "cannot determine a persistent per-user backup folder"))?;
+            &owned_root
+        }
+    };
+    ensure_private_dir_tree(root)?;
+    let base = in_place_dir(root);
+    if !base.exists() {
+        match create_private_dir_mode(&base) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if fs::symlink_metadata(&base)?.file_type().is_symlink() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "in-place backup folder is a symlink"));
+    }
+    Ok(base)
+}
+
+fn create_exclusive_backup_dir(base: &Path) -> io::Result<(String, PathBuf)> {
+    for _ in 0..128 {
+        let id = new_record_id().map_err(io::Error::other)?;
+        let dir = base.join(&id);
+        match create_private_dir_mode(&dir) {
+            Ok(()) => return Ok((id, dir)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not create private backup folder"))
+}
+
+struct PrivateBackup {
+    record_dir: PathBuf,
+    backup_path: PathBuf,
+    manifest_path: PathBuf,
+    staged_path: PathBuf,
+    lock_path: PathBuf,
+    owner_lock: Option<File>,
+}
+
+impl PrivateBackup {
+    fn create_from(dst: &mut File, destination: &Path, recovery_root: Option<&Path>) -> io::Result<Self> {
+        let base = resolve_private_backup_base(recovery_root)?;
+        let dst_len = dst.metadata()?.len();
+        if dst_len > MAX_IN_PLACE_BACKUP_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("existing file exceeds {} MiB in-place recovery limit", MAX_IN_PLACE_BACKUP_BYTES >> 20),
+            ));
+        }
+        let mut reg_lock = Some(lock_in_place_registration(&base)?);
+        let (id, record_dir) = create_exclusive_backup_dir(&base)?;
+        let result = (|| -> io::Result<Self> {
+            #[cfg(unix)]
+            verify_unix_private_dir(&record_dir, &base)?;
+            let lock_path = record_dir.join("owner.lock");
+            let owner_lock = open_private_file_rw(&lock_path, true)?;
+            owner_lock.try_lock().map_err(|e| io::Error::other(format!("cannot lock in-place backup: {e}")))?;
+            drop(reg_lock.take());
+
+            let backup_path = record_dir.join("backup.bin");
+            let mut backup_file = open_private_file_rw(&backup_path, true)?;
+            dst.seek(io::SeekFrom::Start(0))?;
+            let copied = io::copy(&mut io::Read::take(&mut *dst, MAX_IN_PLACE_BACKUP_BYTES + 1), &mut backup_file)?;
+            if copied > MAX_IN_PLACE_BACKUP_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("existing file exceeds {} MiB in-place recovery limit", MAX_IN_PLACE_BACKUP_BYTES >> 20),
+                ));
+            }
+            backup_file.flush()?;
+            sync_file(&backup_file)?;
+            drop(backup_file);
+
+            let manifest_path = record_dir.join("manifest.json");
+            let name = destination.file_name().map_or_else(|| destination.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+            let canonical_dest = fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
+            let manifest = InPlaceBackupManifest {
+                version: 1,
+                id,
+                destination: canonical_dest,
+                name,
+                saved_at: crate::cmd::now_iso(),
+                external_backup: None,
+                expires_at_unix_secs: None,
+                routine_retention: false,
+                backup_fingerprint: None,
+            };
+            // Temp file, fsync, rename (also syncs the folder): a crash never leaves a torn manifest.
+            write_in_place_manifest(&record_dir, &manifest)?;
+
+            let staged_path = record_dir.join("staged.bin");
+            Ok(Self { record_dir: record_dir.clone(), backup_path, manifest_path, staged_path, lock_path, owner_lock: Some(owner_lock) })
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&record_dir);
+        } else {
+            note_recovery_record_event();
+        }
+        result
+    }
+
+    fn persist_staged_bytes(&self, bytes: &[u8]) -> io::Result<PathBuf> {
+        let mut file = open_private_file_rw(&self.staged_path, true)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        sync_file(&file)?;
+        drop(file);
+        let _ = sync_dir(&self.record_dir);
+        Ok(self.staged_path.clone())
+    }
+
+    fn cleanup(mut self, ops: &impl SaveOps) -> io::Result<()> {
+        // The manifest goes first. If it cannot be deleted, move it out of the way (the record folder is
+        // local, so plain `fs::rename`, not the destination's ops) as a pending
+        // temp manifest (`manifest-<id>.tmp`) so the next recovery scan sweeps the record instead
+        // of listing a finished save as interrupted. If that fails too, keep the whole record
+        // intact (backup included) and report the error.
+        let mut first_err: Option<io::Error> = None;
+        if self.manifest_path.exists()
+            && let Err(e) = ops.remove_file(&self.manifest_path)
+        {
+            let id = self.record_dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let pending = self.record_dir.join(format!("manifest-{id}.tmp"));
+            if fs::rename(&self.manifest_path, &pending).is_err() {
+                return Err(e);
+            }
+            first_err = Some(e);
+        }
+        for p in [&self.backup_path, &self.staged_path] {
+            if p.exists()
+                && let Err(e) = ops.remove_file(p)
+            {
+                first_err.get_or_insert(e);
+            }
+        }
+        drop(self.owner_lock.take());
+        if self.lock_path.exists()
+            && let Err(e) = ops.remove_file(&self.lock_path)
+        {
+            first_err.get_or_insert(e);
+        }
+        match ops.remove_dir(&self.record_dir) {
+            Ok(()) => first_err.map_or(Ok(()), Err),
+            Err(e) => Err(first_err.unwrap_or(e)),
+        }
+    }
+
+    fn preserve_for_recovery(mut self) -> PathBuf {
+        drop(self.owner_lock.take());
+        self.backup_path
+    }
+}
+
+fn register_retained_move_aside_backup(
+    recovery_root: Option<&Path>,
+    destination: &Path,
+    backup_file: &Path,
+    routine_retention: bool,
+    backup_fingerprint: Option<String>,
+    ttl: std::time::Duration,
+) {
+    let Some(recovery_root) = recovery_root else {
+        return;
+    };
+    let res = (|| -> io::Result<()> {
+        let base = resolve_private_backup_base(Some(recovery_root))?;
+        let mut reg_lock = Some(lock_in_place_registration(&base)?);
+        let (id, record_dir) = create_exclusive_backup_dir(&base)?;
+        let result = (|| -> io::Result<()> {
+            #[cfg(unix)]
+            verify_unix_private_dir(&record_dir, &base)?;
+            let lock_path = record_dir.join("owner.lock");
+            let owner_lock = open_private_file_rw(&lock_path, true)?;
+            owner_lock.try_lock().map_err(|e| io::Error::other(format!("cannot lock backup registration: {e}")))?;
+            drop(reg_lock.take());
+
+            let name = destination.file_name().map_or_else(|| destination.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+            let canonical_dest = fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
+            let canonical_backup = fs::canonicalize(backup_file).unwrap_or_else(|_| backup_file.to_path_buf());
+            let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let manifest = InPlaceBackupManifest {
+                version: 1,
+                id,
+                destination: canonical_dest,
+                name,
+                saved_at: crate::cmd::now_iso(),
+                external_backup: Some(canonical_backup),
+                expires_at_unix_secs: Some(now_secs.saturating_add(ttl.as_secs())),
+                routine_retention,
+                backup_fingerprint,
+            };
+            // Temp file, fsync, rename (also syncs the folder): a crash never leaves a torn manifest.
+            write_in_place_manifest(&record_dir, &manifest)?;
+            let _ = sync_dir(&base);
+            drop(owner_lock);
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&record_dir);
+        }
+        result
+    })();
+    if res.is_ok() {
+        note_recovery_record_event();
+    }
+    if let Err(e) = res {
+        log::warn!(
+            "saved to {}, and retained backup at {}, but registering it with recovery failed ({e})",
+            destination.display(),
+            backup_file.display()
+        );
+    }
+}
+
+fn retain_move_aside_backup(
+    recovery_root: Option<&Path>,
+    destination: &Path,
+    holder: &BackupHolder,
+    verified_fp: Option<FileFingerprint>,
+    ops: &impl SaveOps,
+) {
+    let routine_retention = verified_fp.is_some();
+    let encoded_fp = verified_fp.map(|fp| fp.encode());
+    if let Some(fp_str) = &encoded_fp
+        && let Ok(mut marker) = OpenOptions::new().write(true).create_new(true).open(holder.dir.join("committed"))
+    {
+        let _ = marker.write_all(fp_str.as_bytes());
+    }
+    register_retained_move_aside_backup(recovery_root, destination, holder.path(), routine_retention, encoded_fp, RETAINED_BACKUP_MAX_AGE);
+    prune_retained_backup_dirs(destination, Some(&holder.dir), ops);
+}
+
+enum WriteNewError {
+    /// Partial or failed I/O while writing the new bytes: safe to restore the pre-save backup.
+    Io(io::Error),
+    /// Post-write content validation detected concurrent modification by another writer:
+    /// do not restore over the external bytes; preserve destination, backup, and staged copy.
+    ConcurrentChange(io::Error),
+}
+
+impl WriteNewError {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Io(e) | Self::ConcurrentChange(e) => e,
+        }
+    }
+}
+
+fn copy_and_sync(src: &mut File, dst: &mut File) -> io::Result<()> {
+    let written = io::copy(src, dst)?;
+    dst.set_len(written)?;
+    sync_file(dst)
+}
+
+fn streams_equal(a: &mut File, b: &mut File) -> Result<(), WriteNewError> {
+    a.seek(io::SeekFrom::Start(0)).map_err(WriteNewError::Io)?;
+    b.seek(io::SeekFrom::Start(0)).map_err(WriteNewError::Io)?;
+    let mut buf_a = [0u8; 16 * 1024];
+    let mut buf_b = [0u8; 16 * 1024];
+    loop {
+        let na = read_full_or_eof(a, &mut buf_a).map_err(WriteNewError::Io)?;
+        let nb = read_full_or_eof(b, &mut buf_b).map_err(WriteNewError::Io)?;
+        if na != nb || buf_a[..na] != buf_b[..nb] {
+            return Err(WriteNewError::ConcurrentChange(io::Error::other("destination was modified concurrently during save")));
+        }
+        if na == 0 {
+            return Ok(());
+        }
+    }
+}
+
+fn file_equals_bytes(file: &mut File, expected: &[u8]) -> Result<(), WriteNewError> {
+    file.seek(io::SeekFrom::Start(0)).map_err(WriteNewError::Io)?;
+    let mut buf = [0u8; 16 * 1024];
+    let mut offset = 0;
+    loop {
+        let n = read_full_or_eof(file, &mut buf).map_err(WriteNewError::Io)?;
+        if n == 0 {
+            if offset != expected.len() {
+                return Err(WriteNewError::ConcurrentChange(io::Error::other("destination was modified concurrently during save")));
+            }
+            return Ok(());
+        }
+        let end = offset.saturating_add(n);
+        if end > expected.len() || buf[..n] != expected[offset..end] {
+            return Err(WriteNewError::ConcurrentChange(io::Error::other("destination was modified concurrently during save")));
+        }
+        offset = end;
+    }
+}
+
+fn default_write_new(src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
+    let mut src = File::open(src_path).map_err(WriteNewError::Io)?;
+    copy_and_sync(&mut src, dst).map_err(WriteNewError::Io)?;
+    streams_equal(&mut src, dst)
+}
+
+fn default_write_new_bytes(bytes: &[u8], dst: &mut File) -> Result<(), WriteNewError> {
+    dst.write_all(bytes).map_err(WriteNewError::Io)?;
+    dst.set_len(bytes.len() as u64).map_err(WriteNewError::Io)?;
+    sync_file(dst).map_err(WriteNewError::Io)?;
+    file_equals_bytes(dst, bytes)
+}
+
+#[cfg(unix)]
+fn try_lock_bounded(file: &File, delays_ms: &[u64]) -> io::Result<()> {
+    let mut delays = delays_ms.iter().copied();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) => match delays.next() {
+                Some(ms) => {
+                    if ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                    }
+                }
+                None => return Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            },
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+fn open_protected_destination_handle(destination: &Path) -> io::Result<(File, fs::Metadata)> {
+    if !eligible_existing_regular_file(destination) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "destination is not a writable regular file"));
+    }
+    let pre_meta = fs::symlink_metadata(destination)?;
+    if pre_meta.permissions().readonly() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "file is read-only"));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        // Exclude concurrent writers and deleters/renamers for the backup-write-restore cycle.
+        options.share_mode(FILE_SHARE_READ);
+    }
+    let file = options.open(destination)?;
+    #[cfg(unix)]
+    try_lock_bounded(&file, &[15, 30, 60, 120])?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "destination is not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        let path_meta = fs::symlink_metadata(destination)?;
+        if !same_unix_file(&meta, &path_meta) {
+            return Err(io::Error::other("destination was replaced while acquiring lock"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let path_meta = fs::symlink_metadata(destination)?;
+        if !path_meta.is_file() || path_meta.file_type().is_symlink() || path_meta.permissions().readonly() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "destination is not a writable regular file"));
+        }
+    }
+    if meta.permissions().readonly() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "file is read-only"));
+    }
+    Ok((file, meta))
+}
+
+fn open_protected_destination(
+    destination: &Path,
+    check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+) -> io::Result<(File, fs::Metadata)> {
+    let (file, meta) = open_protected_destination_handle(destination)?;
+    check(Some(&meta))?;
+    Ok((file, meta))
+}
+
+fn restore_destination_from_backup(
+    dst: &mut File,
+    backup: &PrivateBackup,
+    destination: &Path,
+    original_modified: Option<std::time::SystemTime>,
+) -> io::Result<()> {
+    dst.seek(io::SeekFrom::Start(0))?;
+    let mut bak = File::open(&backup.backup_path)?;
+    copy_and_sync(&mut bak, dst)?;
+    if let Some(modified) = original_modified
+        && let Err(e) = dst.set_modified(modified)
+    {
+        log::warn!("restored {}, but preserving its modification time failed ({e})", destination.display());
+    }
+    #[cfg(unix)]
+    {
+        let dst_meta = dst.metadata()?;
+        let path_meta = fs::symlink_metadata(destination)?;
+        if !same_unix_file(&dst_meta, &path_meta) {
+            return Err(io::Error::other("destination was replaced during restore"));
+        }
+    }
+    streams_equal(&mut bak, dst).map_err(WriteNewError::into_io)?;
+    Ok(())
+}
+
+fn capture_protected_stamp(
+    dst: File,
+    destination: &Path,
+    verify_after_close: bool,
+    verify_content: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<fs::Metadata> {
+    #[cfg(not(windows))]
+    {
+        let mut dst = dst;
+        let meta = dst.metadata()?;
+        if verify_after_close {
+            verify_content(&mut dst)?;
+        }
+        let path_meta = fs::symlink_metadata(destination)?;
+        if !same_unix_file(&meta, &path_meta) {
+            return Err(io::Error::other("destination was replaced during in-place save"));
+        }
+        drop(dst);
+        Ok(meta)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        // Pin the exact saved file against deletion/replacement across drop(dst) so Windows can
+        // settle the last-write time without reopening an unprotected path.
+        let mut guard = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(destination)?;
+        drop(dst);
+        // Re-exclude external writers while verifying content and reading the settled metadata.
+        let _write_lock = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(destination)?;
+        if verify_after_close {
+            verify_content(&mut guard)?;
+        }
+        guard.metadata()
+    }
+}
+
+enum InPlaceBytesError {
+    OpenFailed,
+    Other(io::Error),
+}
+
+fn overwrite_in_place_from_bytes(
+    destination: &Path,
+    bytes: &[u8],
+    save: SavePolicy<'_>,
+    expected: &UndeletableInPlaceRecord,
+    check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+    ops: &mut impl SaveOps,
+) -> Result<fs::Metadata, InPlaceBytesError> {
+    if save.conditional && cfg!(not(windows)) {
+        return Err(InPlaceBytesError::OpenFailed);
+    }
+    let (mut dst, original_meta) = match open_protected_destination_handle(destination) {
+        Ok(pair) => pair,
+        Err(e) if is_windows_sharing_violation(cfg!(windows), &e) => return Err(InPlaceBytesError::Other(e)),
+        Err(_) => return Err(InPlaceBytesError::OpenFailed),
+    };
+    if !opened_destination_matches_record(&dst, destination, &original_meta, expected) {
+        drop(dst);
+        return Err(InPlaceBytesError::OpenFailed);
+    }
+    check(Some(&original_meta)).map_err(InPlaceBytesError::Other)?;
+    let original_modified = original_meta.modified().ok();
+    let backup = PrivateBackup::create_from(&mut dst, destination, save.recovery_root).map_err(InPlaceBytesError::Other)?;
+    match dst.seek(io::SeekFrom::Start(0)).map_err(WriteNewError::Io).and_then(|_| ops.write_new_bytes(bytes, &mut dst)) {
+        Ok(()) => {}
+        Err(WriteNewError::Io(write_err)) => {
+            let restore = restore_destination_from_backup(&mut dst, &backup, destination, original_modified);
+            drop(dst);
+            return match restore {
+                Ok(()) => Err(InPlaceBytesError::Other(match backup.cleanup(ops) {
+                    Ok(()) => write_err,
+                    Err(bak_err) => attach_cleanup_error(write_err, &format!("removing private backup also failed ({bak_err})")),
+                })),
+                Err(restore_err) => {
+                    let staged = backup.persist_staged_bytes(bytes);
+                    let kept_backup = backup.preserve_for_recovery();
+                    Err(InPlaceBytesError::Other(match staged {
+                        Ok(staged_path) => both_copies_left_error(write_err, restore_err, &kept_backup, &staged_path),
+                        Err(stage_err) => io::Error::new(
+                            write_err.kind(),
+                            format!(
+                                "{write_err}; restoring the previous file from {} also failed ({restore_err}); saving the new copy also failed ({stage_err})",
+                                kept_backup.display()
+                            ),
+                        ),
+                    }))
+                }
+            };
+        }
+        Err(WriteNewError::ConcurrentChange(conflict_err)) => {
+            drop(dst);
+            let staged = backup.persist_staged_bytes(bytes);
+            let kept_backup = backup.preserve_for_recovery();
+            return Err(InPlaceBytesError::Other(match staged {
+                Ok(staged_path) => io::Error::new(
+                    conflict_err.kind(),
+                    format!(
+                        "{conflict_err}; {} was left as written, the previous copy was kept at {}, and the new copy is at {}",
+                        destination.display(),
+                        kept_backup.display(),
+                        staged_path.display()
+                    ),
+                ),
+                Err(stage_err) => io::Error::new(
+                    conflict_err.kind(),
+                    format!(
+                        "{conflict_err}; {} was left as written, the previous copy was kept at {}, and saving the new copy failed ({stage_err})",
+                        destination.display(),
+                        kept_backup.display()
+                    ),
+                ),
+            }));
+        }
+    }
+    let meta = match capture_protected_stamp(dst, destination, ops.verify_after_close(), |guard| {
+        file_equals_bytes(guard, bytes).map_err(WriteNewError::into_io)
+    }) {
+        Ok(meta) => meta,
+        Err(stamp_err) => {
+            let staged = backup.persist_staged_bytes(bytes);
+            let kept_backup = backup.preserve_for_recovery();
+            return Err(InPlaceBytesError::Other(match staged {
+                Ok(staged_path) => io::Error::new(
+                    stamp_err.kind(),
+                    format!("{stamp_err}; the previous copy was kept at {} and the new copy is at {}", kept_backup.display(), staged_path.display()),
+                ),
+                Err(stage_err) => io::Error::new(
+                    stamp_err.kind(),
+                    format!("{stamp_err}; the previous copy was kept at {}, and saving the new copy failed ({stage_err})", kept_backup.display()),
+                ),
+            }));
+        }
+    };
+    if let Err(b) = backup.cleanup(ops) {
+        log::warn!("saved to {}, but removing private backup failed ({b})", destination.display());
+    }
+    Ok(meta)
 }
 
 fn retry_on_windows_sharing(mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
@@ -752,6 +1976,66 @@ impl BackupHolder {
 
     fn cleanup_empty_dir(&self, ops: &impl SaveOps) -> io::Result<()> {
         ops.remove_dir(&self.dir)
+    }
+}
+
+enum MovedBackupState {
+    Protected { file: File, meta: fs::Metadata },
+    Unprotected { meta: fs::Metadata },
+}
+
+impl MovedBackupState {
+    fn meta(&self) -> &fs::Metadata {
+        match self {
+            Self::Protected { meta, .. } | Self::Unprotected { meta } => meta,
+        }
+    }
+}
+
+fn open_moved_backup_for_check(path: &Path) -> io::Result<MovedBackupState> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+        match file.try_lock() {
+            Ok(()) => {
+                let meta = file.metadata()?;
+                if !meta.is_file() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "moved backup is not a regular file"));
+                }
+                Ok(MovedBackupState::Protected { file, meta })
+            }
+            Err(_) => {
+                let meta = file.metadata()?;
+                if !meta.is_file() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "moved backup is not a regular file"));
+                }
+                drop(file);
+                Ok(MovedBackupState::Unprotected { meta })
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let sym_meta = fs::symlink_metadata(path)?;
+        if !sym_meta.is_file() || sym_meta.file_type().is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "moved backup is not a regular file"));
+        }
+        match OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path) {
+            Ok(file) => {
+                let meta = file.metadata()?;
+                Ok(MovedBackupState::Protected { file, meta })
+            }
+            Err(e) if is_windows_sharing_violation(true, &e) => Ok(MovedBackupState::Unprotected { meta: sym_meta }),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        Ok(MovedBackupState::Unprotected { meta })
     }
 }
 
@@ -933,23 +2217,24 @@ impl Temporary {
     /// last-write time only once its writing handles close, and a rename keeps it.
     #[cfg(test)]
     fn commit(self, destination: &Path, check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>) -> io::Result<Installed> {
-        self.commit_with_ops(destination, FallbackPolicy::ReplaceOnly, false, check, &mut RealOps)
+        let save = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional: false, recovery_root: None };
+        self.commit_with_ops(destination, save, check, &mut RealOps)
     }
 
     fn commit_with_ops(
         mut self,
         destination: &Path,
-        policy: FallbackPolicy,
-        conditional: bool,
+        save: SavePolicy<'_>,
         check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
         ops: &mut impl SaveOps,
     ) -> io::Result<Installed> {
         drop(self.file.take());
         let meta = fs::metadata(&self.path)?;
         let replacing = fs::symlink_metadata(destination).is_ok();
-        let err = match try_rename(&self.path, destination, replacing, conditional, check, ops) {
+        let err = match try_rename(&self.path, destination, replacing, save.conditional, check, ops) {
             Ok(()) => {
                 self.committed = true;
+                clear_undeletable_in_place_dest(destination);
                 return Ok(Installed::new(meta));
             }
             Err(RenameFailure::Check { err: check_err, attempted_rename }) => {
@@ -987,16 +2272,31 @@ impl Temporary {
             }
             return self.finish_missing_destination(destination, err, meta, ops);
         }
-        if policy == FallbackPolicy::AtomicOnly || !replacing || !should_fallback_replace(&err) || !eligible_existing_regular_file(destination) {
+        if save.fallback == FallbackPolicy::AtomicOnly || !replacing || !should_fallback_replace(&err) || !eligible_existing_regular_file(destination)
+        {
             return Err(self.discard_reporting(err, ops));
         }
-        match self.try_backup_rename(destination, conditional, check, ops) {
-            BackupRename::Committed { kept_previous } => Ok(Installed { meta, kept_previous }),
-            BackupRename::Failed(e) => Err(self.discard_reporting(e, ops)),
-            BackupRename::DestinationUntouched { reason, leftover_dir } => {
-                let err = attach_cleanup_error(err, &format!("moving the existing file aside instead also failed ({reason})"));
-                Err(self.discard_reporting(attach_leftover_dir(err, leftover_dir.as_deref()), ops))
+        let (reason, leftover_dir) = match self.try_backup_rename(destination, save.recovery_root, check, ops) {
+            BackupRename::Committed { kept_previous } => {
+                clear_undeletable_in_place_dest(destination);
+                return Ok(Installed { meta, kept_previous });
             }
+            BackupRename::Failed(e) => return Err(self.discard_reporting(e, ops)),
+            BackupRename::DestinationUntouched { reason, leftover_dir } => (reason, leftover_dir),
+        };
+        let err = attach_cleanup_error(err, &format!("moving the existing file aside instead also failed ({reason})"));
+        if save.fallback != FallbackPolicy::AllowInPlace || !ops.is_network_volume(destination) {
+            let err = attach_leftover_dir(err, leftover_dir.as_deref());
+            return Err(self.discard_reporting(err, ops));
+        }
+        let res = self.overwrite_in_place_with(destination, err, save, leftover_dir.clone(), check, ops);
+        match (res, leftover_dir) {
+            (Ok(meta), Some(dir)) => {
+                log::warn!("saved to {}, but removing the temporary folder {} failed", destination.display(), dir.display());
+                Ok(Installed::new(meta))
+            }
+            (Err(e), Some(dir)) => Err(attach_leftover_dir(e, Some(&dir))),
+            (res, None) => res.map(Installed::new),
         }
     }
 
@@ -1029,7 +2329,7 @@ impl Temporary {
     fn try_backup_rename(
         &mut self,
         destination: &Path,
-        conditional: bool,
+        recovery_root: Option<&Path>,
         check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
         ops: &impl SaveOps,
     ) -> BackupRename {
@@ -1038,82 +2338,108 @@ impl Temporary {
             Err(MoveAside::Untouched { reason, leftover_dir }) => return BackupRename::DestinationUntouched { reason, leftover_dir },
             Err(MoveAside::Failed(e)) => return BackupRename::Failed(e),
         };
-        let bak_meta = match fs::symlink_metadata(holder.path()) {
-            Ok(meta) => meta,
-            Err(meta_err) => return BackupRename::Failed(self.rollback_backup_rename(holder, destination, meta_err, ops)),
+        let mut state = match open_moved_backup_for_check(holder.path()) {
+            Ok(state) => state,
+            Err(open_err) => return BackupRename::Failed(self.rollback_backup_rename(holder, destination, open_err, ops)),
         };
-        if !bak_meta.is_file() || bak_meta.file_type().is_symlink() {
-            let err = io::Error::new(io::ErrorKind::InvalidInput, "destination is not a regular file");
-            return BackupRename::Failed(self.rollback_backup_rename(holder, destination, err, ops));
-        }
-        if let Err(check_err) = check(Some(&bak_meta)) {
+        if let Err(check_err) = check(Some(state.meta())) {
+            drop(state);
             return BackupRename::Failed(self.rollback_backup_rename(holder, destination, check_err, ops));
         }
-        // Narrow the window between `bak_meta` and `fingerprint_file`: if size or mtime already
-        // changed, do not treat the new bytes as the baseline. Writes that preserve both values
-        // still require writer coordination (or skipping the fallback on uncoordinated shares).
-        let bak_fingerprint = match fingerprint_file(holder.path()) {
-            Ok(fp) if fp.len == bak_meta.len() && fp.modified == bak_meta.modified().ok() => Some(fp),
-            Ok(_) => {
-                if conditional {
-                    let fresh_meta = match fs::symlink_metadata(holder.path()) {
-                        Ok(meta) => meta,
-                        Err(meta_err) => return BackupRename::Failed(self.rollback_backup_rename(holder, destination, meta_err, ops)),
-                    };
-                    if let Err(check_err) = check(Some(&fresh_meta)) {
-                        return BackupRename::Failed(self.rollback_backup_rename(holder, destination, check_err, ops));
+        let bak_fingerprint = match &mut state {
+            MovedBackupState::Protected { file, .. } => match fingerprint_open_file(file) {
+                Ok(fp) => match file.metadata() {
+                    Ok(meta_after) => {
+                        if let Err(check_err) = check(Some(&meta_after)) {
+                            drop(state);
+                            return BackupRename::Failed(self.rollback_backup_rename(holder, destination, check_err, ops));
+                        }
+                        Some(fp)
                     }
+                    Err(meta_err) => {
+                        drop(state);
+                        return BackupRename::Failed(self.rollback_backup_rename(holder, destination, meta_err, ops));
+                    }
+                },
+                Err(fp_err) => {
+                    log::warn!("could not read backup {} for verification ({fp_err}); it will be kept after replacement", holder.path().display());
+                    None
                 }
-                log::warn!("backup {} changed before fingerprinting; it will be kept after replacement", holder.path().display());
-                None
-            }
-            Err(fp_err) => {
-                log::warn!("could not read backup {} for verification ({fp_err}); it will be kept after replacement", holder.path().display());
-                None
-            }
+            },
+            MovedBackupState::Unprotected { .. } => None,
         };
         match retry_no_replace_move(&self.path, destination, ops) {
             Ok(()) => {
                 self.committed = true;
-                let unchanged = match bak_fingerprint {
-                    Some(fp) => match verify_backup_unchanged(holder.path(), fp) {
-                        Ok(true) => {
-                            // Uncoordinated edits made through an open handle after this check
-                            // (or without a conflicting lock) are discarded when the backup is removed.
-                            if let Err(rm_err) = holder.cleanup(ops) {
+                let unchanged = match (&mut state, bak_fingerprint) {
+                    (MovedBackupState::Protected { file, .. }, Some(fp)) => {
+                        let verified = fingerprint_open_file(file);
+                        drop(state);
+                        match verified {
+                            Ok(now_fp) if now_fp == fp => {
+                                if cfg!(windows) {
+                                    if let Err(rm_err) = holder.cleanup(ops) {
+                                        log::warn!(
+                                            "saved to {}, but removing the backup at {} failed ({rm_err})",
+                                            destination.display(),
+                                            holder.path().display()
+                                        );
+                                    }
+                                    prune_retained_backup_dirs(destination, None, ops);
+                                } else {
+                                    log::warn!(
+                                        "saved to {}, and preserved the backup at {} for up to {}h because Unix locks cannot exclude writers that already opened the original",
+                                        destination.display(),
+                                        holder.path().display(),
+                                        RETAINED_BACKUP_MAX_AGE.as_secs() / 3600
+                                    );
+                                    retain_move_aside_backup(recovery_root, destination, &holder, Some(now_fp), ops);
+                                }
+                                true
+                            }
+                            Ok(_) => {
                                 log::warn!(
-                                    "saved to {}, but removing the backup at {} failed ({rm_err})",
+                                    "saved to {}, but the previous file at {} changed concurrently, so it was kept",
                                     destination.display(),
                                     holder.path().display()
                                 );
+                                retain_move_aside_backup(recovery_root, destination, &holder, None, ops);
+                                false
                             }
-                            true
+                            Err(verify_err) => {
+                                log::warn!(
+                                    "saved to {}, but verifying the backup at {} failed ({verify_err}), so it was kept",
+                                    destination.display(),
+                                    holder.path().display()
+                                );
+                                retain_move_aside_backup(recovery_root, destination, &holder, None, ops);
+                                false
+                            }
                         }
-                        Ok(false) => {
-                            log::warn!(
-                                "saved to {}, but the previous file at {} changed concurrently, so it was kept",
-                                destination.display(),
-                                holder.path().display()
-                            );
-                            false
-                        }
-                        Err(verify_err) => {
-                            log::warn!(
-                                "saved to {}, but verifying the backup at {} failed ({verify_err}), so it was kept",
-                                destination.display(),
-                                holder.path().display()
-                            );
-                            false
-                        }
-                    },
-                    None => {
+                    }
+                    (MovedBackupState::Unprotected { .. }, _) => {
+                        drop(state);
+                        log::warn!(
+                            "saved to {}, and preserved the backup at {} because exclusive backup protection is unavailable",
+                            destination.display(),
+                            holder.path().display()
+                        );
+                        retain_move_aside_backup(recovery_root, destination, &holder, None, ops);
+                        false
+                    }
+                    (_, None) => {
+                        drop(state);
                         log::warn!("saved to {}, and preserved the unverified backup at {}", destination.display(), holder.path().display());
+                        retain_move_aside_backup(recovery_root, destination, &holder, None, ops);
                         false
                     }
                 };
                 BackupRename::Committed { kept_previous: (!unchanged).then_some(holder.file) }
             }
-            Err(install_err) => BackupRename::Failed(self.rollback_backup_rename(holder, destination, install_err, ops)),
+            Err(install_err) => {
+                drop(state);
+                BackupRename::Failed(self.rollback_backup_rename(holder, destination, install_err, ops))
+            }
         }
     }
 
@@ -1246,6 +2572,114 @@ impl Temporary {
             }
         }
     }
+
+    /// When a confirmed network share refuses both atomic replace and renaming the existing file
+    /// (e.g. an ACL allowing Create + Write without Delete), back up `destination` from the same
+    /// protected handle to the persistent per-user recovery folder, write from the already-synced
+    /// temp file, capture the stamp while protected, and clean up (#10034).
+    fn overwrite_in_place_with(
+        mut self,
+        destination: &Path,
+        original_err: io::Error,
+        save: SavePolicy<'_>,
+        leftover_dir: Option<PathBuf>,
+        check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+        ops: &mut impl SaveOps,
+    ) -> io::Result<fs::Metadata> {
+        if save.conditional && cfg!(not(windows)) {
+            return Err(self.discard_reporting(
+                attach_cleanup_error(original_err, "conditional save cannot exclude concurrent writers for in-place write"),
+                ops,
+            ));
+        }
+        let (mut dst, original_meta) = match open_protected_destination(destination, check) {
+            Ok(pair) => pair,
+            Err(open_err) => return Err(self.discard_reporting(open_err, ops)),
+        };
+        let original_modified = original_meta.modified().ok();
+        let backup = match PrivateBackup::create_from(&mut dst, destination, save.recovery_root) {
+            Ok(backup) => backup,
+            Err(bak_err) => {
+                drop(dst);
+                let err = attach_cleanup_error(original_err, &format!("creating private backup failed ({bak_err})"));
+                return Err(self.discard_reporting(err, ops));
+            }
+        };
+        match dst.seek(io::SeekFrom::Start(0)).map_err(WriteNewError::Io).and_then(|_| ops.write_new(&self.path, &mut dst)) {
+            Ok(()) => {}
+            Err(WriteNewError::Io(write_err)) => {
+                return Err(self.restore_after_in_place_failure(dst, backup, destination, original_modified, write_err, ops));
+            }
+            Err(WriteNewError::ConcurrentChange(conflict_err)) => {
+                drop(dst);
+                self.committed = true;
+                let kept_backup = backup.preserve_for_recovery();
+                return Err(io::Error::new(
+                    conflict_err.kind(),
+                    format!(
+                        "{conflict_err}; {} was left as written, the previous copy was kept at {}, and the new copy is at {}",
+                        destination.display(),
+                        kept_backup.display(),
+                        self.path.display()
+                    ),
+                ));
+            }
+        }
+        let src_path = self.path.clone();
+        let meta = match capture_protected_stamp(dst, destination, ops.verify_after_close(), |guard| {
+            let mut src = File::open(&src_path)?;
+            streams_equal(&mut src, guard).map_err(WriteNewError::into_io)
+        }) {
+            Ok(meta) => meta,
+            Err(stamp_err) => {
+                // Do not restore over a destination that may now belong to another writer, and
+                // preserve both the original backup and the staged replacement.
+                self.committed = true;
+                let kept_backup = backup.preserve_for_recovery();
+                return Err(io::Error::new(
+                    stamp_err.kind(),
+                    format!("{stamp_err}; the previous copy was kept at {} and the new copy is at {}", kept_backup.display(), self.path.display()),
+                ));
+            }
+        };
+        if let Err(b) = backup.cleanup(ops) {
+            log::warn!("saved to {}, but removing private backup failed ({b})", destination.display());
+        }
+        if let Err(t) = self.cleanup_temp(ops) {
+            if t.kind() == io::ErrorKind::PermissionDenied {
+                record_undeletable_in_place_dest_with_dir(destination, &self.path, leftover_dir);
+            }
+            log::warn!("saved to {}, but removing temporary copy at {} failed ({t})", destination.display(), self.path.display());
+        }
+        Ok(meta)
+    }
+
+    fn restore_after_in_place_failure(
+        mut self,
+        mut dst: File,
+        backup: PrivateBackup,
+        destination: &Path,
+        original_modified: Option<std::time::SystemTime>,
+        write_err: io::Error,
+        ops: &impl SaveOps,
+    ) -> io::Error {
+        let restore = restore_destination_from_backup(&mut dst, &backup, destination, original_modified);
+        drop(dst);
+        match restore {
+            Ok(()) => {
+                let err = match backup.cleanup(ops) {
+                    Ok(()) => write_err,
+                    Err(bak_err) => attach_cleanup_error(write_err, &format!("removing private backup also failed ({bak_err})")),
+                };
+                self.discard_reporting(err, ops)
+            }
+            Err(restore_err) => {
+                self.committed = true;
+                let kept_backup = backup.preserve_for_recovery();
+                both_copies_left_error(write_err, restore_err, &kept_backup, &self.path)
+            }
+        }
+    }
 }
 
 impl Drop for Temporary {
@@ -1336,6 +2770,8 @@ mod tests {
 
     /// #3003: a folder that refuses mode changes (a GVFS-mounted NAS share) still takes the
     /// save; a refused mode change for any other reason still stops it and keeps the original.
+    /// The refusal half pins the non-Windows path, since Windows tolerates PermissionDenied (see
+    /// `windows_writable_destination_tolerates_permission_denied_from_set_permissions`).
     #[test]
     fn a_folder_without_unix_modes_still_takes_the_save() {
         let d = Scratch::new();
@@ -1350,35 +2786,14 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"Saved on the share.");
         assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
 
-        #[cfg(not(windows))]
-        {
-            let err = replace_with(&path, true, FallbackPolicy::ReplaceOnly, &mut |_| Ok(()), |file| {
-                file.write_all(b"Refused.")?;
-                keep_permissions(Err(io::Error::from(io::ErrorKind::PermissionDenied)))
-            })
-            .unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-            assert_eq!(fs::read(&path).unwrap(), b"Saved on the share.");
-            assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
-        }
-        #[cfg(windows)]
-        {
-            replace_with(&path, true, FallbackPolicy::ReplaceOnly, &mut |_| Ok(()), |file| {
-                file.write_all(b"Windows tolerated.")?;
-                keep_permissions(Err(io::Error::from(io::ErrorKind::PermissionDenied)))?;
-                file.sync_all()
-            })
-            .unwrap();
-            assert_eq!(fs::read(&path).unwrap(), b"Windows tolerated.");
-            let err = replace_with(&path, true, FallbackPolicy::ReplaceOnly, &mut |_| Ok(()), |file| {
-                file.write_all(b"Refused.")?;
-                keep_permissions(Err(io::Error::other("injected permission-set failure")))
-            })
-            .unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::Other);
-            assert_eq!(fs::read(&path).unwrap(), b"Windows tolerated.");
-            assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
-        }
+        let err = replace_with(&path, true, FallbackPolicy::ReplaceOnly, &mut |_| Ok(()), |file| {
+            file.write_all(b"Refused.")?;
+            keep_permissions_on(false, Err(io::Error::from(io::ErrorKind::PermissionDenied)))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&path).unwrap(), b"Saved on the share.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
     }
 
     /// GVFS reports a refused mode change as ENOTSUP, which std leaves uncategorized; other OS
@@ -1756,8 +3171,7 @@ mod tests {
         let err = temp
             .commit_with_ops(
                 &path,
-                FallbackPolicy::ReplaceOnly,
-                true,
+                SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None },
                 &mut |meta| {
                     let current = match meta {
                         Some(m) if m.is_file() => Some(super::super::FileStamp::of(m)),
@@ -1792,17 +3206,6 @@ mod tests {
         temp.file().unwrap().write_all(bytes).unwrap();
         temp.file().unwrap().sync_all().unwrap();
         temp
-    }
-
-    fn simulated_os_noreplace_rename(from: &Path, to: &Path) -> Option<io::Result<()>> {
-        #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
-        {
-            try_os_noreplace_rename(from, to)
-        }
-        #[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
-        {
-            if fs::symlink_metadata(to).is_ok() { Some(Err(io::Error::from(io::ErrorKind::AlreadyExists))) } else { Some(fs::rename(from, to)) }
-        }
     }
 
     #[test]
@@ -1847,7 +3250,7 @@ mod tests {
         let meta = write_checked_with_ops(
             &path,
             b"Moved replacement.",
-            SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false },
+            SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None },
             |_| Ok(()),
             &mut ops,
         )
@@ -1856,127 +3259,29 @@ mod tests {
         assert_eq!(meta.len(), b"Moved replacement.".len() as u64);
         assert_eq!(fs::read(&path).unwrap(), b"Moved replacement.");
         assert_eq!(fs::read(&alias).unwrap(), b"Original bytes.", "move-aside must preserve hard-link isolation");
-        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 2);
+        #[cfg(windows)]
+        let expected_entries = 2;
+        #[cfg(not(windows))]
+        let expected_entries = {
+            let backup_dir =
+                fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).expect("backup dir should be preserved on Unix");
+            assert_eq!(fs::read(backup_dir.join("backup.orig")).unwrap(), b"Original bytes.");
+            3
+        };
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), expected_entries);
 
         // AtomicOnly (encrypted saves) must not move the destination aside.
         let err = write_checked_with_ops(
             &path,
             b"Encrypted attempt.",
-            SavePolicy { fallback: FallbackPolicy::AtomicOnly, conditional: false },
+            SavePolicy { fallback: FallbackPolicy::AtomicOnly, conditional: false, recovery_root: None },
             |_| Ok(()),
             &mut ops,
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read(&path).unwrap(), b"Moved replacement.");
-        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 2);
-    }
-
-    /// The share from #10034 with this platform's own non-replacing move, not a simulated one:
-    /// without one (as Windows was) the save fails with the share's error.
-    #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
-    #[test]
-    fn the_platform_move_saves_where_overwriting_rename_is_refused() {
-        struct RefusesOverwrite;
-        impl SaveOps for RefusesOverwrite {
-            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-                if to.exists() { Err(io::Error::from(io::ErrorKind::PermissionDenied)) } else { RealOps.rename(from, to) }
-            }
-            fn create_dir(&self, path: &Path) -> io::Result<()> {
-                RealOps.create_dir(path)
-            }
-            fn remove_file(&self, path: &Path) -> io::Result<()> {
-                RealOps.remove_file(path)
-            }
-            fn remove_dir(&self, path: &Path) -> io::Result<()> {
-                RealOps.remove_dir(path)
-            }
-            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
-                RealOps.hard_link(from, to)
-            }
-            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
-                RealOps.restore_no_replace(from, to)
-            }
-        }
-
-        let d = Scratch::new();
-        // The second folder is past Windows's 260-character path limit.
-        let deep = d.0.join("a".repeat(150)).join("b".repeat(150));
-        fs::create_dir_all(&deep).unwrap();
-        for dir in [d.0.join("a".repeat(150)), deep] {
-            let path = dir.join("original.docx");
-            fs::write(&path, b"Original bytes.").unwrap();
-            let before = fs::read_dir(&dir).unwrap().count();
-            let save = SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false };
-            let saved = write_checked_with_ops(&path, b"New bytes.", save, |_| Ok(()), &mut RefusesOverwrite).unwrap();
-            assert_eq!(fs::read(&path).unwrap(), b"New bytes.");
-            assert_eq!(saved.kept_previous, None);
-            assert_eq!(fs::read_dir(&dir).unwrap().count(), before, "no staged copy or backup is left");
-
-            let other = dir.join("other.docx");
-            fs::write(&other, b"Other file.").unwrap();
-            assert_eq!(RealOps.move_live_no_replace(&path, &other).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-            assert_eq!(fs::read(&other).unwrap(), b"Other file.");
-            assert_eq!(fs::read(&path).unwrap(), b"New bytes.");
-        }
-    }
-
-    /// A program that still has the moved file open to write may not be done with it.
-    #[cfg(windows)]
-    #[test]
-    fn a_backup_open_for_writing_is_not_taken_as_unchanged() {
-        let d = Scratch::new();
-        let path = d.target();
-        fs::write(&path, b"Original bytes.").unwrap();
-        let expected = fingerprint_file(&path).unwrap();
-        let writer = OpenOptions::new().write(true).open(&path).unwrap();
-        assert!(!verify_backup_unchanged(&path, expected).unwrap());
-        drop(writer);
-        assert!(verify_backup_unchanged(&path, expected).unwrap());
-    }
-
-    #[test]
-    fn a_failed_look_after_a_failed_move_keeps_the_staged_copy_and_names_both() {
-        struct BlindOps;
-        impl SaveOps for BlindOps {
-            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-                RealOps.rename(from, to)
-            }
-            fn create_dir(&self, path: &Path) -> io::Result<()> {
-                RealOps.create_dir(path)
-            }
-            fn remove_file(&self, path: &Path) -> io::Result<()> {
-                RealOps.remove_file(path)
-            }
-            fn remove_dir(&self, path: &Path) -> io::Result<()> {
-                RealOps.remove_dir(path)
-            }
-            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
-                RealOps.hard_link(from, to)
-            }
-            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
-                RealOps.restore_no_replace(from, to)
-            }
-            fn path_exists(&self, _path: &Path) -> io::Result<bool> {
-                Err(io::Error::from(io::ErrorKind::TimedOut))
-            }
-        }
-
-        let d = Scratch::new();
-        let dst = d.target();
-        let dir = d.0.join("backup-dir");
-        fs::create_dir(&dir).unwrap();
-        let bak = dir.join("backup.orig");
-        fs::write(&bak, b"Original.").unwrap();
-        let mut temp = prepared(&dst, b"Staged.");
-        let staged = temp.path.clone();
-        let outcome = temp.recover_move_aside(dir, &dst, &bak, io::Error::from(io::ErrorKind::PermissionDenied), false, &BlindOps);
-        drop(temp);
-        let MoveAside::Failed(e) = outcome else { panic!("the destination is not known to be untouched") };
-        let msg = e.to_string();
-        assert!(msg.contains(&bak.display().to_string()) && msg.contains(&staged.display().to_string()), "{msg}");
-        assert_eq!(fs::read(&staged).unwrap(), b"Staged.");
-        assert_eq!(fs::read(&bak).unwrap(), b"Original.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), expected_entries);
     }
 
     #[test]
@@ -2019,8 +3324,7 @@ mod tests {
         let err = prepared(&path, b"Stale overwrite.")
             .commit_with_ops(
                 &path,
-                FallbackPolicy::ReplaceOnly,
-                true,
+                SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: true, recovery_root: None },
                 &mut |meta| {
                     if let Some(m) = meta {
                         saw_backup_meta = true;
@@ -2081,15 +3385,14 @@ mod tests {
         let path = d.target();
         fs::write(&path, b"Original intact.").unwrap();
         let mut ops = FailInstallOps { destination: path.clone(), fail_rollback: false };
-        let err = prepared(&path, b"New content.").commit_with_ops(&path, FallbackPolicy::ReplaceOnly, false, &mut |_| Ok(()), &mut ops).unwrap_err();
+        let save = SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None };
+        let err = prepared(&path, b"New content.").commit_with_ops(&path, save, &mut |_| Ok(()), &mut ops).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path).unwrap(), b"Original intact.");
         assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
 
         let mut ops_fail_rb = FailInstallOps { destination: path.clone(), fail_rollback: true };
-        let err_rb = prepared(&path, b"New content.")
-            .commit_with_ops(&path, FallbackPolicy::ReplaceOnly, false, &mut |_| Ok(()), &mut ops_fail_rb)
-            .unwrap_err();
+        let err_rb = prepared(&path, b"New content.").commit_with_ops(&path, save, &mut |_| Ok(()), &mut ops_fail_rb).unwrap_err();
         assert!(err_rb.to_string().contains("restoring the previous file"), "{err_rb}");
         assert!(!path.exists());
     }
@@ -2141,7 +3444,8 @@ mod tests {
         fs::write(&path, b"Original 27 bytes content..").unwrap();
         let handle = OpenOptions::new().write(true).open(&path).unwrap();
         let mut ops = ConcurrentHandleWriteOps { destination: path.clone(), open_handle: Mutex::new(Some(handle)) };
-        let saved = prepared(&path, b"New document.").commit_with_ops(&path, FallbackPolicy::ReplaceOnly, false, &mut |_| Ok(()), &mut ops).unwrap();
+        let save = SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None };
+        let saved = prepared(&path, b"New document.").commit_with_ops(&path, save, &mut |_| Ok(()), &mut ops).unwrap();
         assert_eq!(saved.meta.len(), b"New document.".len() as u64);
         assert_eq!(fs::read(&path).unwrap(), b"New document.");
         let backup_dir = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).expect("backup dir should be retained");
@@ -2187,6 +3491,756 @@ mod tests {
         assert!(!src.exists(), "source must be moved, not left hard-linked");
         assert_eq!(fs::read(&dst).unwrap(), b"Moved atomically.");
         assert_eq!(ops.hard_link_calls.load(Ordering::SeqCst), 0);
+    }
+
+    struct NetworkShareInPlaceOps {
+        destination: PathBuf,
+        fail_writes: bool,
+        verify_after_close: bool,
+    }
+
+    impl SaveOps for NetworkShareInPlaceOps {
+        fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        }
+        fn create_dir(&self, _path: &Path) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        }
+        fn remove_file(&self, path: &Path) -> io::Result<()> {
+            RealOps.remove_file(path)
+        }
+        fn remove_dir(&self, path: &Path) -> io::Result<()> {
+            RealOps.remove_dir(path)
+        }
+        fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+            RealOps.hard_link(from, to)
+        }
+        fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+            RealOps.restore_no_replace(from, to)
+        }
+        fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
+            if self.fail_writes {
+                dst.write_all(b"CORRUPT").map_err(WriteNewError::Io)?;
+                return Err(WriteNewError::Io(io::Error::other("injected network drop")));
+            }
+            default_write_new(src_path, dst)
+        }
+        fn verify_after_close(&self) -> bool {
+            self.verify_after_close
+        }
+        fn is_network_volume(&self, path: &Path) -> bool {
+            path == self.destination
+        }
+    }
+
+    #[test]
+    fn local_disk_never_falls_back_to_in_place_even_with_allow_in_place() {
+        struct LocalDiskBlockedRenameOps;
+        impl SaveOps for LocalDiskBlockedRenameOps {
+            fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+            fn create_dir(&self, _path: &Path) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+            fn is_network_volume(&self, path: &Path) -> bool {
+                RealOps.is_network_volume(path)
+            }
+        }
+
+        let d = Scratch::new();
+        let path = d.target();
+        let alias = d.0.join("alias.docx");
+        fs::write(&path, b"Local original.").unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+
+        let save = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional: false, recovery_root: None };
+        let err = write_checked_with_ops(&path, b"Should fail safely.", save, |_| Ok(()), &mut LocalDiskBlockedRenameOps).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&path).unwrap(), b"Local original.");
+        assert_eq!(fs::read(&alias).unwrap(), b"Local original.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn network_volume_guard_recognizes_unc_and_linux_network_fuse_mounts() {
+        assert!(is_windows_network_path_str(r"\\nas\share\doc.docx"));
+        assert!(is_windows_network_path_str(r"//nas/share/doc.docx"));
+        assert!(is_windows_network_path_str(r"\\?\UNC\nas\share\doc.docx"));
+        assert!(is_windows_network_path_str(r"\\?\unc\nas\share\doc.docx"));
+        assert!(is_windows_network_path_str(r"\??\UNC\nas\share\doc.docx"));
+        assert!(is_windows_network_path_str(r"\\.\UNC\nas\share\doc.docx"));
+        assert!(!is_windows_network_path_str(r"\\?\C:\Users\doc.docx"));
+        assert!(!is_windows_network_path_str(r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\doc.docx"));
+        assert!(!is_windows_network_path_str(r"\\?\GLOBALROOT\Device\HarddiskVolume1\doc.docx"));
+        assert!(!is_windows_network_path_str(r"\\.\PhysicalDrive0"));
+        assert!(!is_windows_network_path_str(r"\??\C:\Users\doc.docx"));
+        assert!(!is_windows_network_path_str(r"\\?"));
+
+        let mountinfo = "\
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+88 22 0:45 / /mnt/local-ntfs rw,relatime - fuseblk /dev/sdb1 rw\n\
+89 22 0:46 / /mnt/rclone-local rw,relatime - fuse.rclone /mnt/local rw\n\
+91 22 0:52 / /run/user/1000/gvfs rw,nosuid,nodev - fuse.gvfsd-fuse gvfsd-fuse rw\n\
+95 22 0:58 / /mnt/nas rw,relatime - cifs //nas/share rw\n";
+        assert!(!is_linux_network_fuse_mount(8, 1, mountinfo));
+        assert!(!is_linux_network_fuse_mount(0, 45, mountinfo));
+        assert!(is_linux_network_fuse_mount(0, 46, mountinfo));
+        assert!(is_linux_network_fuse_mount(0, 52, mountinfo));
+        assert!(is_linux_network_fuse_mount(0, 58, mountinfo));
+    }
+
+    #[test]
+    fn persistent_recovery_root_never_uses_temp_dir() {
+        let tmp = std::env::temp_dir();
+        let profile_dir = if cfg!(windows) { r"C:\var\tmp\wc-profile" } else { "/var/tmp/wc-profile" };
+        let profile = persistent_recovery_root_with(|k| (k == "WORDCRAFT_PROFILE_DIR").then(|| profile_dir.into())).unwrap();
+        assert_eq!(profile, PathBuf::from(profile_dir).join("recovery"));
+
+        let none = persistent_recovery_root_with(|_| None);
+        assert!(none.is_none(), "missing env must fail closed instead of falling back to temp_dir");
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let xdg = persistent_recovery_root_with(|k| (k == "XDG_CONFIG_HOME").then(|| "/home/alice/.config".into())).unwrap();
+            assert_eq!(xdg, PathBuf::from("/home/alice/.config/wordcraft/recovery"));
+            assert_ne!(xdg, tmp);
+        }
+        let _ = tmp;
+    }
+
+    #[test]
+    fn network_in_place_fallback_writes_into_recovery_and_restores_original_on_failure() {
+        let d = Scratch::new();
+        let rec = d.0.join("recovery");
+        let path = d.target();
+        fs::write(&path, b"Original intact bytes.").unwrap();
+        let stamp_before = crate::io::file_stamp(&path).unwrap();
+
+        let save = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional: false, recovery_root: Some(&rec) };
+        let mut fail_ops = NetworkShareInPlaceOps { destination: path.clone(), fail_writes: true, verify_after_close: false };
+        let err = write_checked_with_ops(&path, b"Replacement bytes.", save, |_| Ok(()), &mut fail_ops).unwrap_err();
+        assert!(err.to_string().contains("injected network drop"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), b"Original intact bytes.");
+        assert_eq!(crate::io::file_stamp(&path), Some(stamp_before));
+
+        // Successful in-place write cleans up manifest and backup directory.
+        let mut ok_ops = NetworkShareInPlaceOps { destination: path.clone(), fail_writes: false, verify_after_close: false };
+        let meta = write_checked_with_ops(&path, b"Saved on NAS.", save, |_| Ok(()), &mut ok_ops).unwrap();
+        assert_eq!(meta.meta.len(), b"Saved on NAS.".len() as u64);
+        assert_eq!(fs::read(&path).unwrap(), b"Saved on NAS.");
+        let ip_root = in_place_dir(&rec);
+        assert!(fs::read_dir(&ip_root).unwrap().count() == 0);
+    }
+
+    #[test]
+    fn network_in_place_failure_cleanup_removes_manifest_before_orphaned_backup() {
+        struct KeepBackupFileOps {
+            inner: NetworkShareInPlaceOps,
+        }
+        impl SaveOps for KeepBackupFileOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                self.inner.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                if path.file_name().is_some_and(|n| n == "backup.bin") {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                self.inner.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                self.inner.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                self.inner.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                self.inner.restore_no_replace(from, to)
+            }
+            fn is_network_volume(&self, path: &Path) -> bool {
+                self.inner.is_network_volume(path)
+            }
+            fn verify_after_close(&self) -> bool {
+                false
+            }
+        }
+
+        let d = Scratch::new();
+        let rec = d.0.join("recovery");
+        let path = d.target();
+        fs::write(&path, b"Before save.").unwrap();
+        let save = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional: false, recovery_root: Some(&rec) };
+        let mut ops =
+            KeepBackupFileOps { inner: NetworkShareInPlaceOps { destination: path.clone(), fail_writes: false, verify_after_close: false } };
+        write_checked_with_ops(&path, b"After save.", save, |_| Ok(()), &mut ops).unwrap();
+        let ip_entries: Vec<PathBuf> = fs::read_dir(in_place_dir(&rec)).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(ip_entries.len(), 1);
+        assert!(
+            !ip_entries[0].join("manifest.json").exists(),
+            "manifest.json must be removed first so orphaned backup.bin is swept on recovery scan"
+        );
+        assert!(ip_entries[0].join("backup.bin").exists());
+    }
+
+    #[test]
+    fn failed_manifest_delete_moves_the_manifest_aside_so_the_record_is_swept() {
+        struct KeepManifestOps {
+            inner: NetworkShareInPlaceOps,
+        }
+        impl SaveOps for KeepManifestOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                self.inner.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                if path.file_name().is_some_and(|n| n == "manifest.json") {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                self.inner.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                self.inner.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                self.inner.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                self.inner.restore_no_replace(from, to)
+            }
+            fn is_network_volume(&self, path: &Path) -> bool {
+                self.inner.is_network_volume(path)
+            }
+            fn verify_after_close(&self) -> bool {
+                false
+            }
+        }
+
+        let d = Scratch::new();
+        let rec = d.0.join("recovery");
+        let path = d.target();
+        fs::write(&path, b"Before save.").unwrap();
+        let save = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional: false, recovery_root: Some(&rec) };
+        let mut ops = KeepManifestOps { inner: NetworkShareInPlaceOps { destination: path.clone(), fail_writes: false, verify_after_close: false } };
+        write_checked_with_ops(&path, b"After save.", save, |_| Ok(()), &mut ops).unwrap();
+        let ip_entries: Vec<PathBuf> = fs::read_dir(in_place_dir(&rec)).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(ip_entries.len(), 1);
+        assert!(!ip_entries[0].join("manifest.json").exists(), "a manifest that cannot be deleted must not stay listed as a record");
+        let pending =
+            fs::read_dir(&ip_entries[0]).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("manifest-")).count();
+        assert_eq!(pending, 1, "the manifest is moved to a pending name the recovery scan sweeps");
+        assert!(!ip_entries[0].join("backup.bin").exists(), "the remaining files are still deleted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_conditional_in_place_refusal_preserves_original_os_error() {
+        let d = Scratch::new();
+        let rec = d.0.join("recovery");
+        let path = d.target();
+        fs::write(&path, b"Original.").unwrap();
+        let save = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional: true, recovery_root: Some(&rec) };
+        let mut ops = NetworkShareInPlaceOps { destination: path.clone(), fail_writes: false, verify_after_close: false };
+        let err = prepared(&path, b"AutoSave.").commit_with_ops(&path, save, &mut |_| Ok(()), &mut ops).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "must preserve original OS error kind: {err}");
+        assert!(err.to_string().contains("cannot exclude concurrent writers"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_lock_returns_would_block_instead_of_hanging() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Locked.").unwrap();
+        let holder = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        holder.lock().unwrap();
+        let contender = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let err = try_lock_bounded(&contender, &[0, 0]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn repeated_network_in_place_saves_reuse_undeletable_dest_and_recover_when_deletable() {
+        use std::sync::atomic::AtomicBool;
+        struct ToggleDeleteNetworkOps {
+            destination: PathBuf,
+            allow_delete: AtomicBool,
+        }
+        impl SaveOps for ToggleDeleteNetworkOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.destination && !self.allow_delete.load(Ordering::SeqCst) {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                fs::rename(from, to)
+            }
+            fn create_dir(&self, _path: &Path) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                if !self.allow_delete.load(Ordering::SeqCst) && path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".wordcraft-save-"))
+                {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+            fn is_network_volume(&self, path: &Path) -> bool {
+                path == self.destination
+            }
+            fn verify_after_close(&self) -> bool {
+                false
+            }
+        }
+
+        let d = Scratch::new();
+        let rec = d.0.join("recovery");
+        let path = d.target();
+        let alias = d.0.join("alias.docx");
+        fs::write(&path, b"Original.").unwrap();
+        let save = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional: false, recovery_root: Some(&rec) };
+        let mut ops = ToggleDeleteNetworkOps { destination: path.clone(), allow_delete: AtomicBool::new(false) };
+
+        write_checked_with_ops(&path, b"In-place 1.", save, |_| Ok(()), &mut ops).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"In-place 1.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().filter(|e| e.as_ref().unwrap().path() != rec).count(), 2);
+
+        // Second save reuses direct in-place path without creating another undeletable temp file.
+        write_checked_with_ops(&path, b"In-place 2.", save, |_| Ok(()), &mut ops).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"In-place 2.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().filter(|e| e.as_ref().unwrap().path() != rec).count(), 2);
+
+        // Once deletion becomes available, recheck cleans up old temp and resumes atomic rename.
+        ops.allow_delete.store(true, Ordering::SeqCst);
+        fs::hard_link(&path, &alias).unwrap();
+        write_checked_with_ops(&path, b"Replaced 3.", save, |_| Ok(()), &mut ops).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"Replaced 3.");
+        assert_eq!(fs::read(&alias).unwrap(), b"In-place 2.");
+        clear_undeletable_in_place_dest(&path);
+    }
+
+    #[test]
+    fn undeletable_probe_dir_cleaned_up_when_leftover_temp_removed_externally() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Destination.").unwrap();
+        let temp = d.0.join(".wordcraft-save-ext.tmp");
+        fs::write(&temp, b"Leftover temp.").unwrap();
+        let probe_dir = d.0.join(".wordcraft-save-backup-dir-ext-1.tmp");
+        fs::create_dir(&probe_dir).unwrap();
+        fs::write(probe_dir.join("probe-1"), b"1").unwrap();
+        fs::write(probe_dir.join("probe-2"), b"2").unwrap();
+
+        record_undeletable_in_place_dest_with_dir(&path, &temp, Some(probe_dir.clone()));
+        fs::remove_file(&temp).unwrap();
+
+        assert!(!should_reuse_undeletable_in_place(&path, &RealOps));
+        assert!(!probe_dir.exists(), "probe dir must be cleaned up even when leftover_temp is already gone");
+        clear_undeletable_in_place_dest(&path);
+    }
+
+    #[test]
+    fn private_backup_refuses_file_exceeding_300_mib_limit() {
+        let d = Scratch::new();
+        let rec = d.0.join("recovery");
+        let path = d.target();
+        let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        f.set_len(MAX_IN_PLACE_BACKUP_BYTES + 1).unwrap();
+        let err = match PrivateBackup::create_from(&mut f, &path, Some(&rec)) {
+            Ok(_) => panic!("expected oversized file to be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("300 MiB"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_capture_protected_stamp_verifies_after_capturing_stamp() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Expected bytes.").unwrap();
+        let f = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut saw_same_stamp = false;
+        let meta = capture_protected_stamp(f, &path, true, |guard| {
+            let expected = fs::metadata(&path)?;
+            saw_same_stamp = same_unix_file(&guard.metadata()?, &expected);
+            file_equals_bytes(guard, b"Expected bytes.").map_err(WriteNewError::into_io)
+        })
+        .unwrap();
+        assert!(saw_same_stamp);
+        assert_eq!(meta.len(), b"Expected bytes.".len() as u64);
+
+        let f2 = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let err = capture_protected_stamp(f2, &path, true, |guard| file_equals_bytes(guard, b"Different bytes.").map_err(WriteNewError::into_io))
+            .unwrap_err();
+        assert!(err.to_string().contains("modified concurrently"), "{err}");
+
+        let f3 = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let err_replaced = capture_protected_stamp(f3, &path, true, |guard| {
+            file_equals_bytes(guard, b"Expected bytes.").map_err(WriteNewError::into_io)?;
+            fs::remove_file(&path)?;
+            fs::write(&path, b"Replaced during verify.")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err_replaced.to_string().contains("replaced during in-place save"), "{err_replaced}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_in_place_save_refuses_when_opened_handle_identity_differs() {
+        let d = Scratch::new();
+        let rec = d.0.join("recovery");
+        let path = d.target();
+        fs::write(&path, b"Original.").unwrap();
+        let temp = d.0.join(".wordcraft-save-old.tmp");
+        fs::write(&temp, b"Leftover.").unwrap();
+
+        let original_meta = fs::symlink_metadata(&path).unwrap();
+        let temp_meta = fs::symlink_metadata(&temp).unwrap();
+        let mut stale_record = UndeletableInPlaceRecord {
+            path: dest_key(&path),
+            leftover_temp: temp.clone(),
+            leftover_dir: None,
+            dev_ino: unix_dev_ino(&original_meta),
+            leftover_temp_dev_ino: unix_dev_ino(&temp_meta),
+            leftover_temp_fingerprint: fingerprint_file(&temp).unwrap(),
+        };
+        // Swap the destination to a new inode so the opened handle no longer matches `stale_record`.
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"Swapped file.").unwrap();
+        let swapped_meta = fs::symlink_metadata(&path).unwrap();
+        if unix_dev_ino(&swapped_meta) == stale_record.dev_ino {
+            stale_record.dev_ino.1 = stale_record.dev_ino.1.wrapping_add(1);
+        }
+
+        let save = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional: false, recovery_root: Some(&rec) };
+        let mut ops = NetworkShareInPlaceOps { destination: path.clone(), fail_writes: false, verify_after_close: false };
+        let err = match overwrite_in_place_from_bytes(&path, b"Should not overwrite.", save, &stale_record, &mut |_| Ok(()), &mut ops) {
+            Ok(_) => panic!("expected mismatched handle identity to be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, InPlaceBytesError::OpenFailed));
+        assert_eq!(fs::read(&path).unwrap(), b"Swapped file.");
+        assert!(!in_place_dir(&rec).exists(), "no backup or write should occur on identity mismatch");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_aside_retains_backup_when_lock_protection_is_unavailable() {
+        struct MoveAsideOnlyOps {
+            destination: PathBuf,
+        }
+        impl SaveOps for MoveAsideOnlyOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.destination && to.exists() {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                fs::rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+        }
+
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original locked.").unwrap();
+        let lock_holder = OpenOptions::new().read(true).open(&path).unwrap();
+        lock_holder.lock().unwrap();
+
+        let mut ops = MoveAsideOnlyOps { destination: path.clone() };
+        let save = SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: true, recovery_root: None };
+        let meta = prepared(&path, b"Replacement.").commit_with_ops(&path, save, &mut |_| Ok(()), &mut ops).unwrap();
+        assert_eq!(meta.meta.len(), b"Replacement.".len() as u64);
+        assert_eq!(fs::read(&path).unwrap(), b"Replacement.");
+        let backup_dir = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).expect("backup dir should be kept");
+        assert_eq!(fs::read(backup_dir.join("backup.orig")).unwrap(), b"Original locked.");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_open_protected_destination_handle_rejects_readonly_while_move_aside_allows_it() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Read-only on Unix.").unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).unwrap();
+
+        assert!(eligible_existing_regular_file(&path), "move-aside must remain eligible for read-only files on Unix");
+        let err = open_protected_destination_handle(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("read-only"), "{err}");
+
+        let writable = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+        let _ = fs::set_permissions(&path, writable);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_aside_bounds_retained_unix_backups_by_count_and_age_and_cleans_backup_orig() {
+        struct NoReplaceRenameOps {
+            destination: PathBuf,
+        }
+        impl SaveOps for NoReplaceRenameOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.destination && to.exists() {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                fs::rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+        }
+
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Version 0.").unwrap();
+
+        let expired_dir = d.0.join(".wordcraft-save-backup-dir-old-0.tmp");
+        fs::create_dir(&expired_dir).unwrap();
+        let expired_file = expired_dir.join("backup.orig");
+        fs::write(&expired_file, b"Expired original.").unwrap();
+        let old_time = std::time::SystemTime::now() - RETAINED_BACKUP_MAX_AGE - std::time::Duration::from_secs(60);
+        File::options().write(true).open(&expired_file).unwrap().set_modified(old_time).unwrap();
+        fs::write(expired_dir.join("committed"), fingerprint_file(&expired_file).unwrap().encode()).unwrap();
+        File::open(&expired_dir).unwrap().set_modified(old_time).unwrap();
+
+        let uncommitted_dir = d.0.join(".wordcraft-save-backup-dir-rollback-0.tmp");
+        fs::create_dir(&uncommitted_dir).unwrap();
+        let uncommitted_file = uncommitted_dir.join("backup.orig");
+        fs::write(&uncommitted_file, b"Failed rollback original.").unwrap();
+        File::options().write(true).open(&uncommitted_file).unwrap().set_modified(old_time).unwrap();
+        File::open(&uncommitted_dir).unwrap().set_modified(old_time).unwrap();
+
+        let changed_dir = d.0.join(".wordcraft-save-backup-dir-changed-0.tmp");
+        fs::create_dir(&changed_dir).unwrap();
+        let changed_file = changed_dir.join("backup.orig");
+        fs::write(&changed_file, b"Original before late write.").unwrap();
+        let before_fp = fingerprint_file(&changed_file).unwrap().encode();
+        fs::write(changed_dir.join("committed"), before_fp).unwrap();
+        fs::write(&changed_file, b"Original with late write.").unwrap();
+        File::options().write(true).open(&changed_file).unwrap().set_modified(old_time).unwrap();
+        File::open(&changed_dir).unwrap().set_modified(old_time).unwrap();
+
+        let mut ops = NoReplaceRenameOps { destination: path.clone() };
+        let save = SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None };
+        for i in 1..=5 {
+            let content = format!("Version {i}.");
+            write_checked_with_ops(&path, content.as_bytes(), save, |_| Ok(()), &mut ops).unwrap();
+        }
+        assert!(!expired_dir.exists(), "expired backup dir and backup.orig must be cleaned up");
+        assert!(uncommitted_file.exists(), "uncommitted failed-rollback backup.orig must not be pruned");
+        assert!(changed_file.exists(), "backup.orig modified after verification must not be pruned");
+        let backup_dirs: Vec<PathBuf> =
+            fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir() && p != &uncommitted_dir && p != &changed_dir).collect();
+        assert_eq!(backup_dirs.len(), MAX_RETAINED_BACKUP_DIRS_PER_FOLDER);
+        let retained_contents: Vec<Vec<u8>> = backup_dirs.iter().map(|dir| fs::read(dir.join("backup.orig")).unwrap()).collect();
+        assert!(retained_contents.iter().any(|b| b == b"Version 4."), "latest overwritten version should remain protected");
+
+        let probe_and_orig = d.0.join(".wordcraft-save-backup-dir-mix-9.tmp");
+        fs::create_dir(&probe_and_orig).unwrap();
+        fs::write(probe_and_orig.join("backup.orig"), b"orig").unwrap();
+        fs::write(probe_and_orig.join("probe-1"), b"1").unwrap();
+        fs::write(probe_and_orig.join("probe-2"), b"2").unwrap();
+        assert!(cleanup_backup_dir(&probe_and_orig, &RealOps));
+        assert!(!probe_and_orig.exists());
+    }
+
+    #[test]
+    fn file_fingerprint_decode_rejects_malformed_timestamps_without_panicking() {
+        let valid_time = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_789);
+        let valid_fp = FileFingerprint { len: 42, modified: Some(valid_time), h1: 0xdead_beef, h2: 0xcafe_babe };
+        assert_eq!(FileFingerprint::decode(&valid_fp.encode()), Some(valid_fp));
+
+        let none_fp = FileFingerprint { len: 7, modified: None, h1: 1, h2: 2 };
+        assert_eq!(FileFingerprint::decode(&none_fp.encode()), Some(none_fp));
+
+        assert!(FileFingerprint::decode("10:0000000000000001:0000000000000002:100:1000000000").is_none());
+        assert!(FileFingerprint::decode("10:0000000000000001:0000000000000002:18446744073709551615:1000000000").is_none());
+        assert!(FileFingerprint::decode("10:0000000000000001:0000000000000002:18446744073709551615:0").is_none());
+
+        let d = Scratch::new();
+        let target = d.target();
+        fs::write(&target, b"Current.").unwrap();
+        let malformed_dir = d.0.join(".wordcraft-save-backup-dir-badts-0.tmp");
+        fs::create_dir(&malformed_dir).unwrap();
+        let malformed_orig = malformed_dir.join("backup.orig");
+        fs::write(&malformed_orig, b"Malformed timestamp backup.").unwrap();
+        fs::write(malformed_dir.join("committed"), "10:0000000000000001:0000000000000002:18446744073709551615:1000000000").unwrap();
+
+        prune_retained_backup_dirs(&target, None, &RealOps);
+        assert!(malformed_orig.exists(), "malformed committed record must be skipped without panicking or deleting backup.orig");
+    }
+
+    fn simulated_os_noreplace_rename(from: &Path, to: &Path) -> Option<io::Result<()>> {
+        #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
+        {
+            try_os_noreplace_rename(from, to)
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
+        {
+            if fs::symlink_metadata(to).is_ok() { Some(Err(io::Error::from(io::ErrorKind::AlreadyExists))) } else { Some(fs::rename(from, to)) }
+        }
+    }
+
+    /// The share from #10034 with this platform's own non-replacing move, not a simulated one:
+    /// without one (as Windows was) the save fails with the share's error.
+    #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
+    #[test]
+    fn the_platform_move_saves_where_overwriting_rename_is_refused() {
+        struct RefusesOverwrite;
+        impl SaveOps for RefusesOverwrite {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to.exists() { Err(io::Error::from(io::ErrorKind::PermissionDenied)) } else { RealOps.rename(from, to) }
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+        }
+
+        let d = Scratch::new();
+        // The second folder is past Windows's 260-character path limit.
+        let deep = d.0.join("a".repeat(150)).join("b".repeat(150));
+        fs::create_dir_all(&deep).unwrap();
+        for dir in [d.0.join("a".repeat(150)), deep] {
+            let path = dir.join("original.docx");
+            fs::write(&path, b"Original bytes.").unwrap();
+            let before = fs::read_dir(&dir).unwrap().count();
+            let save = SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None };
+            let saved = write_checked_with_ops(&path, b"New bytes.", save, |_| Ok(()), &mut RefusesOverwrite).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"New bytes.");
+            assert_eq!(saved.kept_previous, None);
+            // Unix keeps the verified backup for a day, since its locks can't exclude a late writer.
+            let retained = usize::from(cfg!(unix));
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), before + retained, "no staged copy is left");
+
+            let other = dir.join("other.docx");
+            fs::write(&other, b"Other file.").unwrap();
+            assert_eq!(RealOps.move_live_no_replace(&path, &other).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&other).unwrap(), b"Other file.");
+            assert_eq!(fs::read(&path).unwrap(), b"New bytes.");
+        }
+    }
+
+    /// A program that still has the moved file open to write may not be done with it, so the
+    /// backup is not taken as protected (and is kept).
+    #[cfg(windows)]
+    #[test]
+    fn a_backup_open_for_writing_is_not_protected() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original bytes.").unwrap();
+        let writer = OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(matches!(open_moved_backup_for_check(&path).unwrap(), MovedBackupState::Unprotected { .. }));
+        drop(writer);
+        assert!(matches!(open_moved_backup_for_check(&path).unwrap(), MovedBackupState::Protected { .. }));
+    }
+
+    #[test]
+    fn a_failed_look_after_a_failed_move_keeps_the_staged_copy_and_names_both() {
+        struct BlindOps;
+        impl SaveOps for BlindOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+            fn path_exists(&self, _path: &Path) -> io::Result<bool> {
+                Err(io::Error::from(io::ErrorKind::TimedOut))
+            }
+        }
+
+        let d = Scratch::new();
+        let dst = d.target();
+        let dir = d.0.join("backup-dir");
+        fs::create_dir(&dir).unwrap();
+        let bak = dir.join("backup.orig");
+        fs::write(&bak, b"Original.").unwrap();
+        let mut temp = prepared(&dst, b"Staged.");
+        let staged = temp.path.clone();
+        let outcome = temp.recover_move_aside(dir, &dst, &bak, io::Error::from(io::ErrorKind::PermissionDenied), false, &BlindOps);
+        drop(temp);
+        let MoveAside::Failed(e) = outcome else { panic!("the destination is not known to be untouched") };
+        let msg = e.to_string();
+        assert!(msg.contains(&bak.display().to_string()) && msg.contains(&staged.display().to_string()), "{msg}");
+        assert_eq!(fs::read(&staged).unwrap(), b"Staged.");
+        assert_eq!(fs::read(&bak).unwrap(), b"Original.");
     }
 
     #[test]
@@ -2250,8 +4304,7 @@ mod tests {
         let err = prepared(&path, b"Replacement.")
             .commit_with_ops(
                 &path,
-                FallbackPolicy::ReplaceOnly,
-                true,
+                SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: true, recovery_root: None },
                 &mut |meta| {
                     if meta.is_some() {
                         saw_check_with_meta = true;
@@ -2326,7 +4379,14 @@ mod tests {
         let path = d.target();
         fs::write(&path, b"Original.").unwrap();
         let mut ops = SwapNonEmptyDirAtMoveOps { destination: path.clone() };
-        let err = prepared(&path, b"Replacement.").commit_with_ops(&path, FallbackPolicy::ReplaceOnly, true, &mut |_| Ok(()), &mut ops).unwrap_err();
+        let err = prepared(&path, b"Replacement.")
+            .commit_with_ops(
+                &path,
+                SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: true, recovery_root: None },
+                &mut |_| Ok(()),
+                &mut ops,
+            )
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         let leftover_dirs: Vec<_> = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).filter(|p| p != &path && p.is_dir()).collect();
         if dir_noreplace_supported {
@@ -2394,7 +4454,14 @@ mod tests {
         let path1 = d1.target();
         fs::write(&path1, b"Original 1.").unwrap();
         let mut ops1 = FailAfterMovingOps { destination: path1.clone(), leave_both: false };
-        let err1 = prepared(&path1, b"New 1.").commit_with_ops(&path1, FallbackPolicy::ReplaceOnly, false, &mut |_| Ok(()), &mut ops1).unwrap_err();
+        let err1 = prepared(&path1, b"New 1.")
+            .commit_with_ops(
+                &path1,
+                SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None },
+                &mut |_| Ok(()),
+                &mut ops1,
+            )
+            .unwrap_err();
         assert_eq!(err1.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read(&path1).unwrap(), b"Original 1.");
         let leftover1: Vec<_> = fs::read_dir(&d1.0).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect();
@@ -2405,45 +4472,20 @@ mod tests {
         let path2 = d2.target();
         fs::write(&path2, b"Original 2.").unwrap();
         let mut ops2 = FailAfterMovingOps { destination: path2.clone(), leave_both: true };
-        let err2 = prepared(&path2, b"New 2.").commit_with_ops(&path2, FallbackPolicy::ReplaceOnly, false, &mut |_| Ok(()), &mut ops2).unwrap_err();
+        let err2 = prepared(&path2, b"New 2.")
+            .commit_with_ops(
+                &path2,
+                SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None },
+                &mut |_| Ok(()),
+                &mut ops2,
+            )
+            .unwrap_err();
         assert_eq!(err2.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read(&path2).unwrap(), b"Concurrent 2.");
         let backup_dir = fs::read_dir(&d2.0).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).expect("backup dir should be preserved");
         assert_eq!(fs::read(backup_dir.join("backup.orig")).unwrap(), b"Original 2.");
         let msg = err2.to_string();
         assert!(msg.contains(&path2.display().to_string()) && msg.contains("backup.orig"), "{msg}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn verify_backup_unchanged_falls_back_to_readonly_open_for_readonly_file() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let d = Scratch::new();
-        let path = d.target();
-        fs::write(&path, b"Readonly original.").unwrap();
-        let fp = fingerprint_file(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
-
-        let writable_blocked = matches!(OpenOptions::new().read(true).write(true).open(&path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied);
-        let readonly_lock_err = if writable_blocked {
-            let ro_file = File::open(&path).unwrap();
-            match ro_file.try_lock() {
-                Ok(()) => None,
-                Err(fs::TryLockError::Error(e)) => Some(e),
-                Err(fs::TryLockError::WouldBlock) => panic!("unexpected lock contention on fresh readonly file"),
-            }
-        } else {
-            None
-        };
-        match readonly_lock_err {
-            None => assert!(verify_backup_unchanged(&path, fp).unwrap()),
-            Some(lock_err) => {
-                let verify_err = verify_backup_unchanged(&path, fp).unwrap_err();
-                assert_eq!(verify_err.kind(), lock_err.kind());
-                assert_eq!(verify_err.raw_os_error(), lock_err.raw_os_error());
-            }
-        }
     }
 
     #[test]
@@ -2490,7 +4532,12 @@ mod tests {
         fs::write(&path, b"Original.").unwrap();
         let mut ops = VanishOnMoveOps { destination: path.clone() };
         let err = prepared(&path, b"Staged replacement.")
-            .commit_with_ops(&path, FallbackPolicy::ReplaceOnly, false, &mut |_| Ok(()), &mut ops)
+            .commit_with_ops(
+                &path,
+                SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None },
+                &mut |_| Ok(()),
+                &mut ops,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         let msg = err.to_string();
@@ -2501,6 +4548,8 @@ mod tests {
         assert!(msg.contains(&staged[0].display().to_string()), "{msg}");
     }
 
+    /// Not on Windows, where the open backup handle keeps other programs from writing to it.
+    #[cfg(not(windows))]
     #[test]
     fn move_aside_conditional_save_rolls_back_when_backup_changes_before_fingerprinting() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -2542,8 +4591,7 @@ mod tests {
         let err = prepared(&path, b"Conditional new.")
             .commit_with_ops(
                 &path,
-                FallbackPolicy::ReplaceOnly,
-                true,
+                SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: true, recovery_root: None },
                 &mut |meta| {
                     if let Some(m) = meta {
                         if !mutated.swap(true, Ordering::SeqCst) {
@@ -2659,8 +4707,7 @@ mod tests {
         let err_a = temp_a
             .commit_with_ops(
                 &path_a,
-                FallbackPolicy::ReplaceOnly,
-                false,
+                SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None },
                 &mut |_| {
                     let n = checks_a.get();
                     checks_a.set(n + 1);
@@ -2691,8 +4738,7 @@ mod tests {
         let err_b = temp_b
             .commit_with_ops(
                 &path_b,
-                FallbackPolicy::ReplaceOnly,
-                false,
+                SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None },
                 &mut |_| {
                     let n = checks_b.get();
                     checks_b.set(n + 1);
@@ -2727,8 +4773,7 @@ mod tests {
         let err_c = temp_c
             .commit_with_ops(
                 &path_c,
-                FallbackPolicy::ReplaceOnly,
-                false,
+                SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None },
                 &mut |_| {
                     let n = checks_c.get();
                     checks_c.set(n + 1);
@@ -2789,7 +4834,14 @@ mod tests {
         let path = d.target();
         fs::write(&path, b"Live original.").unwrap();
         let mut ops = NoOsNoReplaceOps { destination: path.clone(), hard_link_calls: AtomicUsize::new(0) };
-        let err = prepared(&path, b"New staged.").commit_with_ops(&path, FallbackPolicy::ReplaceOnly, false, &mut |_| Ok(()), &mut ops).unwrap_err();
+        let err = prepared(&path, b"New staged.")
+            .commit_with_ops(
+                &path,
+                SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None },
+                &mut |_| Ok(()),
+                &mut ops,
+            )
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("atomic non-replacing rename is not supported"), "says why the fallback stopped: {err}");
         assert_eq!(ops.hard_link_calls.load(Ordering::SeqCst), 0, "must never hard-link-and-unlink the live destination");

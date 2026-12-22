@@ -54,6 +54,7 @@ mod local_time;
 pub mod md_source;
 pub mod mini_toolbar;
 pub mod objects;
+mod open_with;
 pub mod options;
 /// The window identity of the channel this build runs as (stable or Nightly).
 pub mod os_window;
@@ -165,6 +166,9 @@ struct SaveInFlight {
     /// Puts back what a Save stamped (zoom, author, dates, revision), with `dirty_before`, when the
     /// save doesn't reach its destination and nothing was edited since. `None` for an export.
     undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>>,
+    /// An embedded object's file going out as a download (#8823), not the document: closing the
+    /// document never waits on it.
+    embedded_file: bool,
 }
 
 /// File › Options › Advanced › Linux display server (#2184, `ui.displayServer`): how the desktop
@@ -603,6 +607,12 @@ pub struct WordApp {
     pub(crate) windows: windows::Windows,
     /// The document the last print job was for: its window reports how the job went.
     print_document: Option<u64>,
+    /// Each window's name for the system's app chooser to open over, by viewport (`x11:<id>`),
+    /// from the desktop host ([`WordApp::set_chooser_parents`]); empty where it gives none.
+    chooser_parents: Vec<(egui::ViewportId, String)>,
+    /// The Open With… choosers this window started that are still open, each shown off the UI
+    /// thread (#8823): each reports how it went to this window. Per window.
+    open_with: Vec<std::sync::mpsc::Receiver<Result<(), String>>>,
     /// The open state of the Quick Access Toolbar menu, the undo list, the status menus and the missing-fonts box.
     pub(crate) chrome: chrome::ChromeOpen,
     /// The File page's state.

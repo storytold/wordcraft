@@ -17,7 +17,10 @@ craft = { workspace = true, features = [
     "text-find", "web-api", "web-host", "window",
 ] }
 craft-html = { workspace = true }
-craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84" }
+# Open With… checks that an embedded Office file is the kind its name says (`open_with.rs`).
+craft-xml = { workspace = true }
+craft-zip = { workspace = true }
+craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4" }
 wordcraft-geom = { workspace = true, features = ["image"] }
 wordcraft-doc = { workspace = true }
 wordcraft-fonts = { workspace = true }
@@ -60,6 +63,7 @@ js-sys = "0.3"
 
 [dev-dependencies]
 cfb = { workspace = true }
+wordcraft-doc = { workspace = true, features = ["test-support"] }
 # Producer tests simulate a globally exhausted IME revision allocator through the engine's
 # explicit test-support feature; production builds of this crate never enable it.
 wordcraft-engine = { workspace = true, features = ["test-support"] }
@@ -70,7 +74,6 @@ egui_kittest = { workspace = true, features = ["wgpu", "snapshot", "eframe"] }
 # The app-window tests run `WordApp` as an `eframe::App` (`test_harness`), so the runtime gets the app's input before
 # every pass as on the desktop. The desktop app's feature set, so a workspace build shares one eframe.
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "wayland", "x11", "links"] }
-craft-zip = { workspace = true }
 # The window tests' frame driver for child viewports; it is not part of the `craft` facade.
 craft-ui-test-kit = { workspace = true }
 # Shared test-skip helper under `CRAFT_FONTS_REQUIRED`.
@@ -79,7 +82,7 @@ craft-testkit = { workspace = true }
 craft = { workspace = true, features = ["ui-testing"] }
 
 [build-dependencies]
-craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", features = ["subset"] }
+craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", features = ["subset"] }
 serde_json = { workspace = true }
 toml = "1"
 
