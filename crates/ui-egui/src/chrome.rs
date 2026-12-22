@@ -371,6 +371,7 @@ impl WordApp {
             self.session.sel.focus.path.hash(&mut h);
             self.session.can_undo().hash(&mut h);
             self.session.can_redo().hash(&mut h);
+            let _anchor_reads = self.session.reuse_text_box_anchors();
             crate::ribbon::contextual_tabs(&self.session).hash(&mut h);
             std::sync::Arc::as_ptr(&self.session.doc.styles).hash(&mut h);
             self.session.doc.styles.gallery().len().hash(&mut h);
@@ -417,6 +418,7 @@ impl WordApp {
         self.canvas.last_font_color.hash(&mut h);
         self.canvas.last_shading.hash(&mut h);
         self.canvas.last_highlight.hash(&mut h);
+        self.canvas.highlighter.hash(&mut h);
         self.session.doc.settings.track_changes.hash(&mut h);
         let v = &self.session.view;
         std::mem::discriminant(&v.mode).hash(&mut h);
