@@ -60,6 +60,9 @@ pub struct PluginDialog {
     /// it closes when another document is the one on show.
     #[serde(skip)]
     pub document: Option<u64>,
+    /// Join discard consent owned by this dialog's continuation (#8297).
+    #[serde(skip)]
+    pub join_discard: Option<(u64, u64)>,
 }
 
 /// What the user did this frame.
@@ -95,6 +98,7 @@ impl PluginDialog {
             edits,
             error: String::new(),
             document: None,
+            join_discard: None,
         }
     }
 
@@ -301,13 +305,16 @@ fn finish(app: &mut WordApp, mut d: Box<PluginDialog>, action: Action) -> bool {
         }
         Action::Run(command, params) => {
             let plugin = d.plugin.clone();
+            app.collab.join_discard = d.join_discard.take();
             match app.run("plugins.run", json!({"plugin": plugin, "command": command, "params": params})) {
                 Ok(_) => {
+                    app.collab.join_discard = None;
                     if app.dialog.is_none() {
                         app.canvas.focus_pending = true;
                     }
                 }
                 Err(e) => {
+                    d.join_discard = app.collab.join_discard.take();
                     d.error = e;
                     if app.dialog.is_none() {
                         app.dialog = Some(crate::office_dialog::OfficeDialog::Plugin(d));

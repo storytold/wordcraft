@@ -407,6 +407,8 @@ fn show_dialog(app: &mut WordApp, plugin: &str, raw: Value) {
             // Bound to the document open now: another one later takes no command from it (#8297).
             let mut dialog = crate::plugin_dialog::PluginDialog::new(plugin, d);
             dialog.document = Some(app.session.document_id());
+            dialog.join_discard =
+                app.collab.join_discard.take().filter(|(doc, _)| Some(*doc) == dialog.document || *doc == app.session.document_id());
             app.dialog = Some(crate::office_dialog::OfficeDialog::Plugin(Box::new(dialog)));
         }
         Ok(_) => log::info!("add-in {plugin}: its dialog waits for nothing; another dialog is open"),
@@ -509,6 +511,9 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
     }
     if let Some(d) = dialog {
         show_dialog(app, plugin, d);
+    }
+    if app.dialog.is_none() && app.plugin_open.is_none() {
+        app.collab.join_discard = None;
     }
 }
 
