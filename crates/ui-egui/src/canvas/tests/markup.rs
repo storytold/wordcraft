@@ -625,6 +625,7 @@ fn a_host_save_writes_a_pending_comment_draft_first() {
     let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let seen = asked.clone();
     h.state_mut().services.host = Some(Box::new(move |r| seen.borrow_mut().push(r)));
+    h.state_mut().services.host_document = Some(h.state().session.document_id());
     click_balloon(&mut h, id);
     type_in(&mut h, "Typed ");
     h.state_mut().run("file.save", json!({})).unwrap();

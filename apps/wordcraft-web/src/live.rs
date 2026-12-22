@@ -727,6 +727,8 @@ impl Live {
                         self.send_now(&Frame::Control(json!({"type": "bye"})));
                         self.disconnect(1000, "left");
                         self.phase = Phase::Closed;
+                        self.queue.clear();
+                        self.queued_bytes = 0;
                     }
                     None
                 }

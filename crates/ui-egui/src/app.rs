@@ -490,6 +490,9 @@ impl WordApp {
             && !crate::chrome::search::is_open(self);
         // Office add-ins' task panes: their web views follow the panes drawn this frame.
         crate::office_pane::pump(self, ctx.input(|i| i.time));
+        if !self.office.calls.is_empty() {
+            ctx.request_repaint();
+        }
         // A failed Recent open, or a failed Save As, is news only until File closes (#2938).
         if !self.ui.backstage {
             self.backstage_state.clear_errors();

@@ -152,7 +152,10 @@ impl WordApp {
                     return;
                 }
                 // Office add-ins' task panes: their web views follow the panes drawn this frame.
-                crate::office_pane::show(app, ui);
+                // Focus and Full Screen hide them; the later covered() call hides the native view.
+                if app.screen_mode() == craft::ui::shell::ScreenMode::Standard {
+                    crate::office_pane::show(app, ui);
+                }
                 panes::show(app, ui, |ui, _cx, app| {
                     if app.session.md_source.is_some() {
                         crate::md_source::show(app, ui);
