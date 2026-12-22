@@ -1228,8 +1228,12 @@ fn delete(s: &mut Session, a: &Pos, b: &Pos) -> R<()> {
     if a != b {
         if a.story == StoryRef::Body && b.story == StoryRef::Body {
             // A delete may leave markup (Track Changes) or merge paragraphs: reject earlier ids
-            // instead of shifting them to text that still exists or moved (#8297).
+            // instead of shifting them to text that still exists or moved (#8297). The saved
+            // selection still follows a same-paragraph deletion.
             note(Edit::Reset);
+            if a.path == b.path && b.off > a.off {
+                note(Edit::Text(a.path.clone(), a.off, -((b.off - a.off) as isize)));
+            }
         }
         on_range(s, a, b, "text.delete", json!({}))?;
     }

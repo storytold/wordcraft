@@ -315,8 +315,11 @@ impl P {
         self.ctx.borrow_mut().set(&self.path, name, from_js(v));
     }
     fn load(&self, arg: &JsValue) -> Result<(), JsValue> {
-        let props: Vec<String> =
+        let mut props: Vec<String> =
             if arg.is_undefined() || arg.is_null() { self.kind.defaults.iter().map(|s| s.to_string()).collect() } else { load_props(&from_js(arg)) };
+        if props.is_empty() {
+            props = self.kind.defaults.iter().map(|s| s.to_string()).collect();
+        }
         let Some((item_kind, named)) = self.kind.item else {
             return self.ctx.borrow_mut().load(&self.path, &self.kind.expand(props), None).map_err(|e| js_error(&e));
         };

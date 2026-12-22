@@ -515,7 +515,7 @@ fn run_step(s: &mut Session, v: &Value) -> CmdResult {
         if s.document_id() != home {
             let _ = s.switch_document(home);
         }
-        return Err(CmdError::Failed(format!("{plugin} › {command} failed, nothing was changed: {why}")));
+        return Err(CmdError::Failed(format!("{plugin} › {command} failed: {why}")));
     }
     let mut out = json!({"ran": reply.commands.len()});
     if let Some(m) = reply.message {
