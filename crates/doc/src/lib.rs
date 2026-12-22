@@ -231,10 +231,12 @@ impl IdSpace {
         if self.start == 0 {
             let mut id = taken.iter().copied().max().unwrap_or(0).saturating_add(1).max(floor);
             let mut out = Vec::with_capacity(n);
-            for _ in 0..n {
+            for i in 0..n {
                 out.push(id);
                 taken.push(id);
-                id = id.checked_add(1)?;
+                if i + 1 < n {
+                    id = id.checked_add(1)?;
+                }
             }
             return Some(out);
         }

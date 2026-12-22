@@ -1130,6 +1130,7 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
     if let Some(r) = s.doc.control_at(&at_owned)
         && r.control.showing_placeholder
         && r.contains(&at_owned)
+        && r.contains(&to_owned)
     {
         at_owned = r.content_start();
         to_owned = r.end.clone();
@@ -1237,16 +1238,21 @@ fn insert_break(s: &mut Session, at: &Pos, kind: &str) -> R<Value> {
 /// Deletes `a..b`; a whole paragraph goes with its mark.
 fn delete(s: &mut Session, a: &Pos, b: &Pos) -> R<()> {
     if a != b {
-        if a.story == StoryRef::Body && b.story == StoryRef::Body {
-            // A delete may leave markup (Track Changes) or merge paragraphs: reject earlier ids
-            // instead of shifting them to text that still exists or moved (#8297). The saved
-            // selection still follows a same-paragraph deletion.
+        let same_path = a.path == b.path && b.off > a.off;
+        let before_len = same_path.then(|| para_len(s, &a.path)).unwrap_or(0);
+        let body = a.story == StoryRef::Body && b.story == StoryRef::Body;
+        on_range(s, a, b, "text.delete", json!({}))?;
+        if body {
+            // A delete may leave markup (Track Changes) or be a no-op: reject earlier ids and
+            // move the saved selection only by the bytes actually removed (#8297).
             note(Edit::Reset);
-            if a.path == b.path && b.off > a.off {
-                note(Edit::Text(a.path.clone(), a.off, -((b.off - a.off) as isize)));
+            if same_path {
+                let removed = before_len.saturating_sub(para_len(s, &a.path));
+                if removed > 0 {
+                    note(Edit::Text(a.path.clone(), a.off, -(removed as isize)));
+                }
             }
         }
-        on_range(s, a, b, "text.delete", json!({}))?;
     }
     Ok(())
 }

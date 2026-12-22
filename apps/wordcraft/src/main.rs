@@ -197,7 +197,10 @@ fn dropped_files(raw: &egui::RawInput) -> Vec<DroppedFile> {
 fn load_plugins(app: &WordApp, extra: &[std::path::PathBuf]) {
     for dir in extra {
         if !dir.is_dir() {
-            eprintln!("wordcraft: add-in folder {} cannot be scanned (missing or not a directory)", dir.display());
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!("wordcraft: add-in folder {} cannot be scanned (missing or not a directory)\n", dir.display()).as_bytes(),
+            );
         }
     }
     let mut dirs = extra.to_vec();
