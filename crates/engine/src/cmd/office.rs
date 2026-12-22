@@ -344,6 +344,7 @@ pub(crate) fn run_actions(
     };
     EDITS.with(|e| *e.borrow_mut() = (0, Vec::new()));
     let mut reconciled = 0usize;
+    let mut result_bytes = 0usize;
     for (i, a) in actions.iter().enumerate() {
         EDITS.with(|e| e.borrow_mut().0 = i);
         // An object made earlier in the same sync is named by that action's result.
@@ -371,6 +372,10 @@ pub(crate) fn run_actions(
                     s.sel.focus = s.doc.clamp(&s.sel.focus);
                 }
                 reconciled = EDITS.with(|e| e.borrow().1.len());
+                result_bytes = result_bytes.saturating_add(serde_json::to_vec(&v).map_or(0, |b| b.len()));
+                if result_bytes > 32 << 20 {
+                    return Err(json!({"code": "GeneralException", "message": "this sync's results are too large; split the batch"}));
+                }
                 results.push(v);
             }
             Err(OfficeError(code, message)) => {
@@ -1382,6 +1387,7 @@ fn call(s: &mut Session, addin: &str, obj: &Obj, method: &str, args: &[Value]) -
                 before = crate::Selection { anchor: r.content_start(), focus: r.end.clone() };
             }
             let body = before.anchor.story == StoryRef::Body && before.focus.story == StoryRef::Body;
+            let paste_at = if before.anchor == before.focus { s.doc.past_field_ends(&before.anchor) } else { before.anchor.clone() };
             let had_break = text.contains(['\n', '\r', '\u{2029}']);
             run(s, "edit.pasteText", json!({"text": text}))?;
             if body {
@@ -1391,7 +1397,7 @@ fn call(s: &mut Session, addin: &str, obj: &Obj, method: &str, args: &[Value]) -
                     // text; reject it rather than shifting only its endpoints (#8297).
                     note(Edit::Reset);
                 } else if !text.is_empty() {
-                    note(Edit::Text(a.path, a.off, text.len() as isize));
+                    note(Edit::Text(paste_at.path, paste_at.off, text.len() as isize));
                 }
             }
             Ok(Value::Null)

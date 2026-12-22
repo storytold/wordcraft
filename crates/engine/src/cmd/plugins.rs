@@ -500,8 +500,12 @@ fn run_step(s: &mut Session, v: &Value) -> CmdResult {
     let last = s.last_command.clone();
     let home = s.document_id();
     let mut failure = None;
-    for (id, params) in &reply.commands {
-        s.join_next_undo();
+    for (i, (id, params)) in reply.commands.iter().enumerate() {
+        if i == 0 {
+            s.clear_join_next();
+        } else {
+            s.join_next_undo();
+        }
         let params = if params.is_null() { json!({}) } else { params.clone() };
         if let Err(e) = s.run(id, &params) {
             failure = Some(format!("{id}: {e}"));

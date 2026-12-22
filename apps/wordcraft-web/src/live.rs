@@ -273,7 +273,9 @@ fn origin(s: &str) -> String {
     match rest {
         Some((scheme, r)) => {
             let auth = r.split(['/', '?', '#']).next().unwrap_or("");
-            format!("{scheme}://{auth}")
+            let default = if scheme == "https" { ":443" } else { ":80" };
+            let auth = auth.strip_suffix(default).unwrap_or(auth);
+            format!("{scheme}://{}", auth.to_ascii_lowercase())
         }
         None => String::new(),
     }

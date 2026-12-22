@@ -252,6 +252,20 @@ impl IdSpace {
             }
             return Some(out);
         }
+        let end = self.start.saturating_add(Self::BLOCK);
+        let lo = self.start.max(self.floor);
+        let mut start =
+            taken.iter().copied().filter(|id| (self.start..end).contains(id)).max().map(|m| m.saturating_add(1)).unwrap_or(lo).max(lo).max(floor);
+        if u64::from(start).saturating_add(n as u64 - 1) < u64::from(end) {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let id = start + i as u32;
+                out.push(id);
+                taken.push(id);
+                self.take(id);
+            }
+            return Some(out);
+        }
         let mut out = Vec::with_capacity(n);
         let mut cursor = floor;
         for _ in 0..n {

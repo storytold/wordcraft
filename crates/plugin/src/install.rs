@@ -316,7 +316,10 @@ impl Fetched {
     /// Unpacks it into `root/<id>/` (replacing an earlier install) and records where it came from.
     pub fn unpack(&self, root: &Path) -> Result<PathBuf, String> {
         let dir = unpack(&self.bytes, root)?;
-        let _ = std::fs::write(dir.join(SOURCE_FILE), serde_json::to_vec_pretty(&self.source).unwrap_or_default());
+        if let Err(e) = std::fs::write(dir.join(SOURCE_FILE), serde_json::to_vec_pretty(&self.source).unwrap_or_default()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("{}: {e}", dir.display()));
+        }
         Ok(dir)
     }
 }

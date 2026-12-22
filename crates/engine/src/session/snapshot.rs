@@ -12,6 +12,7 @@ pub(crate) struct ReplacementState {
     recovery: crate::recovery::Slot,
     macros_enabled: bool,
     location_label: Option<String>,
+    versions: Vec<(String, String, Document)>,
 }
 
 impl Session {
@@ -26,6 +27,7 @@ impl Session {
             recovery: self.recovery_slot.clone(),
             macros_enabled: self.macros_enabled,
             location_label: self.location_label.clone(),
+            versions: self.versions.clone(),
         }
     }
 
@@ -41,6 +43,7 @@ impl Session {
         }
         self.macros_enabled = state.macros_enabled;
         self.location_label = state.location_label;
+        self.versions = state.versions;
     }
 
     /// Replace the document (open/new).
