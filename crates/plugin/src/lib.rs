@@ -561,7 +561,14 @@ impl Plugin {
         if self.manifest.office.is_some() {
             return Err(format!("{} is an Office add-in: it runs in its task pane", self.manifest.id));
         }
+        let expired = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
+        if expired() {
+            return Err(format!("plugin {}: the request timed out before it could start", self.manifest.id));
+        }
         let mut guard = lock(&self.state);
+        if expired() {
+            return Err(format!("plugin {}: the request timed out while waiting for its lock", self.manifest.id));
+        }
         // Checked under the lock: turning off stores the flag, then stops the process under it.
         if !self.enabled() {
             return Err(format!("plugin {} is turned off", self.manifest.id));
@@ -572,6 +579,9 @@ impl Plugin {
             return Err(why.clone());
         }
         if !matches!(state, State::Running(_)) {
+            if expired() {
+                return Err(format!("plugin {}: the request timed out before starting it", self.manifest.id));
+            }
             match self.start(failures) {
                 Ok(conn) => {
                     *lock(&self.notifier) = conn.sender();
