@@ -218,6 +218,9 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
 fn update_generated_within(s: &mut Session, max: usize) -> Result<(), CmdError> {
     let mut i = 0;
     let mut relocated_index_leader = None;
+    // The lists rebuilt with page numbers, for the pages to be read again once every list has
+    // its new entries (below).
+    let mut rebuilt: Vec<Rebuilt> = Vec::new();
     while i < s.doc.body.len() {
         // A list held as a field around its entries (as Word and ODT files hold them): made the
         // field's own paragraph, as WordCraft inserts one, its old entries rebuilt below.
@@ -296,7 +299,10 @@ fn update_generated_within(s: &mut Session, max: usize) -> Result<(), CmdError> 
             .filter(|instr| figures_label(instr).is_some())
             .and_then(|_| s.doc.body.get(i)?.as_para())
             .filter(|p| p.len() == wordcraft_doc::para::OBJ.len_utf8() && p.section.is_none())
-            .map(|p| p.props.clone());
+            .map(|p| p.props.clone())
+            // Not a list of ours saved and read back (an empty field, its entries after it in
+            // the entry style): that stays as it was made, its entries in their style.
+            .filter(|_| !entry_follows(s, i));
         let kind = converted.or_else(|| s.doc.body.get(i).and_then(|b| b.as_para()).and_then(list_kind));
         let Some(kind) = kind else {
             i += 1;
@@ -412,7 +418,9 @@ fn update_generated_within(s: &mut Session, max: usize) -> Result<(), CmdError> 
             }
             s.doc.insert_block(StoryRef::Body, &Path::top(i + 1 + k), Block::Para(para))?;
         }
-        if range.is_some() && count > 0 {
+        let around = range.is_some() && count > 0;
+        rebuilt.extend(Rebuilt::with_pages(i, count, around, tail, kind));
+        if around {
             field_around_entries(s, i, count, tail)?;
             // Past the entries: the first now opens the field, and is not a list to rebuild.
             i += count - 1;
@@ -421,7 +429,68 @@ fn update_generated_within(s: &mut Session, max: usize) -> Result<(), CmdError> 
         i += 1;
     }
     s.touch();
+    reread_pages(s, &rebuilt)
+}
+
+/// The pages [`update_generated`] listed were read with each list's entries out, and with the
+/// lists after it as they were: the entries now there push what follows them down (or, fewer
+/// than before, let it up), onto other pages. So the pages are read once more, from the document
+/// as it now is, and each entry's text set to them. Once, for every list from the same layout,
+/// and not until nothing changes: that could go on without end (a longer page number wraps an
+/// entry, which moves a caption, which shortens the number again).
+fn reread_pages(s: &mut Session, rebuilt: &[Rebuilt]) -> Result<(), CmdError> {
+    let fresh: Vec<Vec<(String, bool)>> = rebuilt.iter().map(|list| entries_for(s, &list.kind)).collect();
+    let mut changed = false;
+    for (list, lines) in rebuilt.iter().zip(fresh) {
+        if lines.len() != list.count {
+            continue;
+        }
+        let object = wordcraft_doc::para::OBJ.len_utf8();
+        for (k, (text, _)) in lines.into_iter().enumerate() {
+            let Ok(entry) = s.doc.para_mut(StoryRef::Body, &Path::top(list.first + k)) else { continue };
+            // The entry's text is what lies between the field's start and end it may hold.
+            let from = if list.opens && k == 0 { object } else { 0 };
+            let to = entry.len().saturating_sub(if list.closes && k + 1 == list.count { object } else { 0 });
+            if from > to || entry.text.get(from..to) == Some(text.as_str()) {
+                continue;
+            }
+            entry.delete(from, to)?;
+            entry.insert_text(from, &text, &CharProps::default())?;
+            changed = true;
+        }
+    }
+    if changed {
+        s.clamp_selection();
+        s.touch();
+    }
     Ok(())
+}
+
+/// A list [`update_generated`] rebuilt: its `count` entries from body block `first` on, and
+/// whether the first holds the field's start before its text (`opens`) and the last the field's
+/// end after it (`closes`), as a field around its entries has them.
+struct Rebuilt {
+    first: usize,
+    count: usize,
+    opens: bool,
+    closes: bool,
+    kind: String,
+}
+
+impl Rebuilt {
+    /// The list of `kind` whose field is in body block `i`, if its `count` entries list pages:
+    /// `around` its entries the field's own paragraph goes and the first entry takes its place,
+    /// the field ending in the last unless a paragraph after them (`tail`) holds its end. What
+    /// is rebuilt after this list is all further on, so the place holds.
+    fn with_pages(i: usize, count: usize, around: bool, tail: bool, kind: String) -> Option<Self> {
+        let listed = count > 0 && !kind.starts_with("BIBLIOGRAPHY");
+        listed.then(|| Rebuilt { first: if around { i } else { i + 1 }, count, opens: around, closes: around && !tail, kind })
+    }
+}
+
+/// Whether the body block after `i` is a generated list's entry in the entry style.
+fn entry_follows(s: &Session, i: usize) -> bool {
+    s.doc.body.get(i + 1).and_then(|b| b.as_para()).is_some_and(is_list_entry)
 }
 
 /// The list whose field has body block `i` to itself, with its `count` entries after it, becomes
@@ -794,6 +863,74 @@ mod tests {
             for text in ["Kiln", "Vase", "Bowl", "Jug"] {
                 assert_eq!(listed.iter().filter(|(t, _)| t.contains(text)).count(), 1, "span {max}: {listed:?}");
             }
+        }
+    }
+
+    /// The pages a table of figures lists are the ones its captions are on once the list has its
+    /// new entries: the entries push the captions after them down, some onto a later page than
+    /// they had while the old entries were out. Held as a field around its entries or as the
+    /// field's own paragraph, the list says where each caption is; it still does after a save
+    /// and reopen, and a second update changes nothing.
+    #[test]
+    fn a_table_of_figures_lists_the_pages_its_new_entries_leave_the_captions_on() {
+        // What the list says for each caption, and the page each caption is on.
+        let listed = |s: &Session| -> Vec<String> {
+            let paras = s.doc.body.iter().filter_map(|b| b.as_para());
+            paras.filter_map(|p| p.plain_text().rsplit_once('\t').map(|(_, page)| page.to_string())).collect()
+        };
+        let entry_styles = |s: &Session| -> Vec<Option<String>> {
+            let paras = s.doc.body.iter().filter_map(|b| b.as_para());
+            paras.filter(|p| p.plain_text().contains('\t')).map(|p| p.props.style.clone()).collect()
+        };
+        let real = |s: &mut Session| -> Vec<String> {
+            let formats = page_formats(s);
+            let paths: Vec<Path> = s.doc.para_paths(StoryRef::Body);
+            let captions: Vec<Path> =
+                paths.into_iter().filter(|path| s.doc.para(StoryRef::Body, path).is_some_and(|p| captioned_as(&s.doc, p, "Figure"))).collect();
+            captions.into_iter().map(|path| page_of(s, &formats, &Pos { story: StoryRef::Body, path, off: 0 }).1).collect()
+        };
+        for wrapped in [true, false] {
+            // An old list of one entry, then enough captions that listing them all moves some
+            // of them to another page.
+            let names: Vec<String> = (0..70).map(|k| format!("Item{k:02}x")).collect();
+            let mut s = Session::new(Document::from_text(&format!("Old one\t7\n\nBelow\n{}", names.join("\n"))));
+            for name in &names {
+                s.run("select.text", &serde_json::json!({"text": name})).unwrap();
+                s.run("references.caption", &serde_json::json!({"label": "Figure", "text": name})).unwrap();
+            }
+            let props = CharProps::default();
+            let open = if wrapped {
+                s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+                InlineObject::FieldStart { instr: r#"TOC \c "Figure""#.into(), locked: false, dirty: false }
+            } else {
+                let first = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+                first.delete(0, first.len()).unwrap();
+                InlineObject::Field {
+                    instr: r#"TOC \c "Figure""#.into(),
+                    result: String::new(),
+                    locked: false,
+                    dirty: false,
+                    code: false,
+                    form: String::new(),
+                }
+            };
+            s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, open, &props).unwrap();
+            s.touch();
+            let before = real(&mut s);
+            assert_eq!(before.len(), names.len(), "wrapped {wrapped}");
+            s.run("references.updateFields", &serde_json::json!({"all": true})).unwrap();
+            let after = real(&mut s);
+            assert_ne!(after, before, "wrapped {wrapped}: the new entries moved no caption to another page, so this checks nothing");
+            assert_eq!(listed(&s), after, "wrapped {wrapped}: after the update");
+            assert_eq!(wrapped_list(&s, 0).is_some(), wrapped, "wrapped {wrapped}");
+            let bytes = wordcraft_docx::write(&s.doc).unwrap();
+            let mut s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+            assert_eq!(listed(&s), real(&mut s), "wrapped {wrapped}: reopened");
+            let saved = (listed(&s), entry_styles(&s));
+            s.run("references.updateFields", &serde_json::json!({"all": true})).unwrap();
+            assert_eq!((listed(&s), entry_styles(&s)), saved, "wrapped {wrapped}: a second update");
+            assert_eq!(wrapped_list(&s, 0).is_some_and(|(_, _, last, _)| last > 0), wrapped, "wrapped {wrapped}: a second update");
+            assert_eq!(listed(&s), real(&mut s), "wrapped {wrapped}: a second update");
         }
     }
 }
