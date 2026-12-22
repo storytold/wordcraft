@@ -2866,6 +2866,68 @@ fn the_wheel_in_the_font_size_box_steps_the_size_and_keeps_focus() {
     assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard after the second notch");
 }
 
+/// #11735: with the Home tab's Font Size or Font box focused, the wheel over the page scrolls it and changes nothing,
+/// and a typed size stays in the box.
+#[test]
+fn the_wheel_over_the_page_scrolls_it_while_a_ribbon_box_has_focus() {
+    use egui::accesskit::Role;
+
+    for label in ["Font Size", "Font"] {
+        let text = format!("Sample\n{}", "x\n".repeat(150));
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text(&text)), crate::Services::default());
+        app.font_catalog = Some(crate::test_harness::fixed_catalog());
+        app.run("select.text", json!({"text": "Sample"})).unwrap();
+        let mut h = tab_harness(app, "Home");
+        let boxed = |h: &egui_kittest::Harness<'_, WordApp>| {
+            h.get_all(By::new().role(Role::ComboBox).label(label))
+                .min_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
+                .expect("the ribbon box")
+                .is_focused()
+        };
+        h.get_all(By::new().role(Role::ComboBox).label(label))
+            .min_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
+            .expect("the ribbon box")
+            .focus();
+        crate::test_harness::frames(&mut h, 2);
+        assert!(boxed(&h), "the {label} box has the keyboard before the wheel");
+        let state = |h: &egui_kittest::Harness<'_, WordApp>| {
+            let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
+            (st.get("size").cloned(), st.get("font").cloned())
+        };
+        let scroll = |h: &mut egui_kittest::Harness<'_, WordApp>| {
+            let at = h.state().canvas.canvas_rect().expect("the page is shown").center();
+            h.event(egui::Event::PointerMoved(at));
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Wheel,
+            });
+            crate::test_harness::frames(h, 8);
+        };
+        let before = state(&h);
+        for turn in 1..=3 {
+            let offset = h.state().canvas.view.offset.1;
+            scroll(&mut h);
+            assert!(h.state().canvas.view.offset.1 > offset, "{label}: turn {turn} scrolls the page");
+            assert_eq!(state(&h), before, "{label}: turn {turn} changes no format");
+            assert!(boxed(&h), "the {label} box keeps the keyboard after turn {turn}");
+        }
+        if label == "Font Size" {
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            crate::test_harness::frames(&mut h, 2);
+            h.event(egui::Event::Text("15".into()));
+            crate::test_harness::frames(&mut h, 2);
+            scroll(&mut h);
+            assert_eq!(state(&h), before, "the typed size waits for Enter");
+            h.key_press(egui::Key::Enter);
+            crate::test_harness::frames(&mut h, 3);
+            assert_eq!(state(&h).0.and_then(|size| size.as_f64()), Some(15.0), "the typed size survives the scroll");
+        }
+    }
+}
+
 #[test]
 fn table_select_menu_exposes_expand_selection() {
     let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
