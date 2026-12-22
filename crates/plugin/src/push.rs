@@ -68,33 +68,33 @@ pub(crate) fn push_from(plugin: &str, incoming: Incoming, generation: u64) {
 /// Adds one message to a queue under the count and byte budgets.
 fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, p: Pushed) {
     let size = queued_size(&p);
-    let mut lost_collab = None;
-    let mut rotated = false;
+    let mut lost_collab: Vec<(String, u64)> = Vec::new();
     while !q.is_empty() && (q.len() >= MAX_QUEUED || bytes.saturating_add(size) > MAX_QUEUED_BYTES) {
         if q.front().is_some_and(|p| matches!(p.incoming, Incoming::SyncLost)) {
             // The sync-loss marker is the one message that must survive the budget, but keep
             // evicting other messages until the new one fits.
-            if rotated {
+            if q.iter().all(|p| matches!(p.incoming, Incoming::SyncLost)) {
                 break;
             }
             if let Some(p) = q.pop_front() {
                 q.push_back(p);
             }
-            rotated = true;
             continue;
         }
         if let Some(old) = q.pop_front() {
             *bytes = bytes.saturating_sub(queued_size(&old));
             if matches!(&old.incoming, Incoming::Message(v) if v.get("method").and_then(Json::as_str).is_some_and(|m| m.starts_with("collab/"))) {
-                lost_collab = Some(old.generation);
+                let pair = (old.plugin.clone(), old.generation);
+                if !lost_collab.contains(&pair) {
+                    lost_collab.push(pair);
+                }
             }
         }
         log::warn!("plugin {}: the app isn't taking pushed messages; the oldest was dropped", p.plugin);
     }
     q.push_back(p);
     *bytes = bytes.saturating_add(size);
-    if let Some(generation) = lost_collab {
-        let plugin = q.back().map(|p| p.plugin.clone()).unwrap_or_default();
+    for (plugin, generation) in lost_collab {
         q.push_back(Pushed { plugin, incoming: Incoming::SyncLost, generation });
     }
 }

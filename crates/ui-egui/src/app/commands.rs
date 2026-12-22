@@ -216,9 +216,10 @@ impl WordApp {
             return Err(error);
         }
         let forced = params.get("force").and_then(Value::as_bool) == Some(true);
-        if discards_document(id, &params)
-            && !forced
+        if flushes_comment_drafts(id, &params)
             && let Err(e) = panes::flush_comment_drafts(self)
+            && discards_document(id, &params)
+            && !forced
         {
             return Err(e.to_string());
         }

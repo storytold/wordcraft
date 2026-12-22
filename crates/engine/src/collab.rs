@@ -1204,7 +1204,8 @@ fn recovery_name(plugin: &str, room: &str) -> String {
 
 fn read_recovery(s: &Session, plugin: &str, room: &str, lease: u64) -> Option<(Vec<u8>, u64)> {
     let dir = s.collab.recovery_dir.as_ref()?;
-    let text = room_file::read(dir, &recovery_name(plugin, room))?;
+    let name = recovery_name(plugin, room);
+    let text = room_file::read_leased(dir, &name, lease, 120_000)?;
     let v: Json = serde_json::from_str(&text).ok()?;
     if v.get("room").and_then(Json::as_str) != Some(room) || v.get("plugin").and_then(Json::as_str) != Some(plugin) {
         return None;
@@ -1213,8 +1214,6 @@ fn read_recovery(s: &Session, plugin: &str, room: &str, lease: u64) -> Option<(V
     let owner = v.get("owner").and_then(Json::as_u64).unwrap_or(0);
     // Restoring a checkpoint is a live claim on it: renew a lease so a departing writer does
     // not delete the file before this session finishes restoring.
-    let name = recovery_name(plugin, room);
-    let _ = room_file::renew_lease(dir, &name, lease, 120_000);
     Some((state, owner))
 }
 

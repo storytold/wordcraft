@@ -165,6 +165,18 @@ fn drop_lease_inner(dir: &Path, name: &str, owner: u64) -> bool {
     true
 }
 
+/// Reads `name` under the checkpoint lock and renews `lease` before returning, so a writer
+/// leaving concurrently cannot delete the checkpoint between the read and the lease.
+pub fn read_leased(dir: &Path, name: &str, lease: u64, ttl_ms: u64) -> Option<String> {
+    with_lock(dir, name, || {
+        let text = read(dir, name);
+        let _ = renew_lease_locked(dir, name, lease, ttl_ms);
+        text
+    })
+    .ok()
+    .flatten()
+}
+
 /// Reads `name` in `dir` (at most 64 MiB), if it's there.
 pub fn read(dir: &Path, name: &str) -> Option<String> {
     let path = dir.join(name);
