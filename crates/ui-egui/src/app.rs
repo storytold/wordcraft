@@ -52,6 +52,7 @@ impl WordApp {
         }
         // What the window shows starts as a new window's.
         let window_ui::WindowUi {
+            dialog: _,
             canvas,
             restrict,
             spelling_review,
