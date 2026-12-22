@@ -538,6 +538,16 @@ fn resize(s: &mut Session, next: &dyn Fn(f32) -> f32) -> CmdResult {
     // Resolve against one immutable snapshot while formatting splits and normalizes runs.
     let styles = s.doc.styles.clone();
     for (a, b) in ranges {
+        // #10127 review: validate depth before formatting, same as `apply_to`:
+        // `resize` bypasses the depth guard, so a collapsed depth-17 cell would report
+        // success without changing its mark.
+        let depth = a.path.0.len().saturating_sub(1) / 3;
+        if depth > wordcraft_doc::PARA_WALK_DEPTH {
+            return Err(CmdError::Failed(format!(
+                "selection contains a paragraph nested {depth} tables deep (limit {})",
+                wordcraft_doc::PARA_WALK_DEPTH
+            )));
+        }
         for path in s.doc.paths_between(&a, &b) {
             let p = s.doc.para_mut(a.story, &path)?;
             let style = p.props.style.clone();

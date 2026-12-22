@@ -195,6 +195,27 @@ fn is_degree_value_suffix(c: char) -> bool {
     matches!(c, '°')
 }
 
+/// A measurement-unit token (mm, cm, km, m, etc.) after a two-component decimal continues the
+/// measurement (`1.25 mm tolerance` is a measurement, not a `1.25 ` heading prefix to strip).
+/// Only applies when `allow_uncertainty` is true (two-component decimal prefix); chapter tokens
+/// must not be affected (#10126 review).
+fn is_measurement_unit_start(chars: &[char], at: usize) -> bool {
+    const UNITS: &[&str] = &["mm", "cm", "km", "nm", "μm", "um"];
+    for u in UNITS {
+        let bytes = u.as_bytes();
+        if at + bytes.len() <= chars.len() {
+            let matches = bytes.iter().enumerate().all(|(i, &b)| {
+                chars[at + i].to_ascii_lowercase() == (b as char).to_ascii_lowercase()
+            });
+            if matches {
+                let after = at + bytes.len();
+                return after >= chars.len() || chars[after] == ' ' || chars[after] == '\u{3000}' || chars[after] == '\t';
+            }
+        }
+    }
+    false
+}
+
 /// First title character after a prefix's optional trailing spacing, or `None` when the number is
 /// followed by a value suffix. Shared by every prefix form, and uses the same spacing rule as the
 /// title-boundary check so no delimiter can be accepted on one side but stop the suffix scan on
@@ -208,6 +229,12 @@ fn title_after_prefix_spaces(chars: &[char], at: usize, allow_uncertainty: bool)
     // (two dotted components, the same forms the ±/range guard applies to). Chapter/parenthesised
     // tokens pass `allow_uncertainty = false` and keep recognizing `第一章 °C and °F` as a heading.
     if allow_uncertainty && chars.get(at).copied().is_some_and(is_degree_value_suffix) {
+        return None;
+    }
+    // A measurement-unit token (mm, cm, km, …) after a two-component decimal continues the
+    // measurement: `1.25 mm tolerance` is a measurement, not a `1.25 ` heading prefix (#10126
+    // review). Only applies to dotted numeric prefixes (`allow_uncertainty`).
+    if allow_uncertainty && is_measurement_unit_start(chars, at) {
         return None;
     }
     // An uncertainty expression such as `± 0.03` continues the measurement begun by `1.25`:
@@ -1730,6 +1757,20 @@ fn template_literal(text: &str) -> String {
 /// formatting change that adds an earlier paragraph to the same list has the same effect: rejecting
 /// it drops that counter and can leave a later item unnumbered
 /// (#10126 full-review finding 4900897058, review finding 4901352755, finding 4901885772).
+/// The previous body paragraph in the same container as `path`, if any. Used to check
+/// whether a tracked split tail would rejoin into a different list when Reject All
+/// accepts the split (#10126 review).
+fn prev_path_in_same_container(s: &Session, path: &Path) -> Option<Path> {
+    let idx = s.doc.para_paths(StoryRef::Body).iter().position(|p| p == path)?;
+    if idx == 0 { return None; }
+    let prev = &s.doc.para_paths(StoryRef::Body)[idx - 1];
+    if prev.parent() == path.parent() && prev.0.len() == path.0.len() {
+        Some(prev.clone())
+    } else {
+        None
+    }
+}
+
 fn list_paths_with_pending_deletion(s: &Session) -> BTreeSet<Path> {
     let mut affected = BTreeSet::new();
     // Per-`num` "a preceding item of this list has an unresolved revision" flag. A list restarts
@@ -1766,7 +1807,7 @@ fn list_paths_with_pending_deletion(s: &Session) -> BTreeSet<Path> {
                 old.num != n.num && pending.get(&old.num).copied().unwrap_or(false)
             });
         if had_pending {
-            affected.insert(path);
+            affected.insert(path.clone());
         }
         // A tracked formatting change that moves this paragraph into (or out of) the list makes
         // its counter provisional. `fmt_change.old` is the state Reject All restores; resolve it
@@ -1791,6 +1832,22 @@ fn list_paths_with_pending_deletion(s: &Session) -> BTreeSet<Path> {
             // (#10126 review, finding 4903725497). Unrelated lists are untouched.
             if let Some(o) = old_list.filter(|o| o.num != n.num) {
                 pending.insert(o.num, true);
+            }
+            // A tracked split tail (`mark.ins.is_some()`) rejoins the previous paragraph when
+            // Reject All accepts the split. If the previous paragraph is in a different list
+            // (or no list), the tail's list membership changes: rejecting the split drops the
+            // tail from this list and can restart a later item's counter at empty. Mark the
+            // previous paragraph's list as provisional too (#10126 review, finding 4855555221).
+            if p.mark.ins.is_some() {
+                if let Some(prev_path) = prev_path_in_same_container(s, &path) {
+                    if let Some(prev_p) = s.doc.para(StoryRef::Body, &prev_path) {
+                        if let Some(prev_num) = s.doc.styles.resolve_para(&prev_p.props).numbering.filter(|n| n.num != 0) {
+                            if prev_num.num != n.num {
+                                pending.insert(prev_num.num, true);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2024,8 +2081,10 @@ fn clean_manual_numbering(s: &mut Session, _v: &Value) -> CmdResult {
         // A paragraph joined to the previous one through a hidden paragraph mark (Show Hidden off)
         // has its generated list label counted but not drawn (layout `place_para_joined`). The
         // manual prefix is then the only visible number and must be kept (#10126 review, finding
-        // 4854787187).
-        if auto && joined_after_hidden_mark(s, &paths, idx) {
+        // 4854787187). Apply this to eligible headings as well as numbered body paragraphs: an
+        // unnumbered heading on a hidden-mark line (`See ` + `1.1 Scope`) must also be protected
+        // (#10126 review, finding 4855555221).
+        if (auto || is_heading(s, p)) && joined_after_hidden_mark(s, &paths, idx) {
             skipped += 1;
             continue;
         }

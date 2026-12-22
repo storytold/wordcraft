@@ -486,7 +486,11 @@ pub(crate) fn adopt_fragment_styles(
             s.doc.styles.get(id).is_none()
                 && source_styles.get(id).is_some_and(|st| st.para_change.is_some() || st.chr_change.is_some())
         });
-        let carry = (has_tracked_style || frag_has_revisions) && revisions_differ(s, source_revisions);
+        // #10131 review: even when the revision records match, a cross-document paste
+        // must carry revisions so tracked moves are separated from the destination's
+        // existing moves with the same metadata (#10131 review, finding paste.rs:481).
+        let cross_doc = frag.source != Some(s.document_id());
+        let carry = (has_tracked_style || frag_has_revisions || cross_doc) && revisions_differ(s, source_revisions);
         if carry {
             // #10131 review: import only the revision records the pasted content actually
             // references (fragment indices + the tracked changes of the styles being imported)
@@ -1494,6 +1498,12 @@ fn insert_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
     // Cut from this document, a text box comes back linked as it was (#10051); a copy stands alone.
     let link_source = frag.source == Some(s.document_id());
+    // #10122 review: cross-document structural paste must normalize foreign section references
+    // (header/footer IDs) before insertion so the pasted section doesn't display the
+    // destination's unrelated headers/footers.
+    if !link_source && frag.includes_paragraph_boundary {
+        super::paste::unlink_sections(&mut frag.blocks);
+    }
     // Structural heading paste needs break/caret reports; ordinary insertion uses the linked/plain path.
     let (end, structural_breaks, structural, caret) =
         s.doc.insert_fragment_with_breaks(&at, &frag, link_source)?;

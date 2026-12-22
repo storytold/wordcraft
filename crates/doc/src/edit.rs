@@ -1119,6 +1119,15 @@ fn trim_para(para: &Paragraph, from: usize, to: usize, clear_section: bool) -> P
     }
     p
 }
+
+/// Whether a style id looks like a heading (built-in `HeadingN` or localized `标题N`).
+fn is_heading_style_id(id: Option<&str>) -> bool {
+    id.is_some_and(|id| {
+        let lower = id.to_ascii_lowercase();
+        lower.starts_with("heading") || lower.starts_with("标题")
+    })
+}
+
 impl Document {
     /// Convert notes between footnotes and endnotes: footnotes (`foot`) become endnotes and
     /// endnotes (`end`) footnotes, both at once to swap them. Each note's kind changes, as do its
@@ -1592,6 +1601,13 @@ impl Document {
         // the cell paragraph the selection ended in. Fitting may later expand that table and
         // `insert_heading_fragment` would delete a real cell paragraph as a placeholder.
         let copied_endpoint_para = matches!(blocks.last(), Some(Block::Para(_)));
+        // #10131 review: a whole-section copy (`keep_endpoint = true`) that ends in a table
+        // must still report `includes_paragraph_boundary = true` so paste does structural
+        // insertion instead of merging the heading text into the destination paragraph.
+        let structural_section_tail = keep_endpoint
+            && matches!(blocks.last(), Some(Block::Table(_)))
+            && blocks.first().is_some_and(|b| matches!(b, Block::Para(p) if is_heading_style_id(p.props.style.as_deref())));
+        let includes_paragraph_boundary = includes_paragraph_boundary || structural_section_tail;
         let frag = Fragment::new(blocks, parts, media)
             .with_paragraph_boundary(includes_paragraph_boundary)
             .with_trailing_endpoint_placeholder(ends_at_next_start && !keep_endpoint && copied_endpoint_para);

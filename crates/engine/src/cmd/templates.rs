@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use wordcraft_doc::Document;
+use wordcraft_doc::Block;
 use wordcraft_doc::numbering::{AbstractNum, Num};
 use wordcraft_doc::styles::{Style, StyleKind};
 
@@ -221,6 +222,21 @@ fn copy_to(s: &mut Session, v: &Value) -> CmdResult {
         ids.push(st.id.clone());
     }
     let mut report = copy_styles(&mut dst, &s.doc, &ids);
+    // The ODF writer only writes styles used by paragraphs; report only those as added
+    // (#10125 review). A style copied into the in-memory target but unused by any paragraph
+    // is silently dropped by the writer, so it must not appear in the report.
+    if matches!(ext.as_str(), "odt" | "ott") {
+        let used = used_style_ids(&dst);
+        if let Some(o) = report.as_object_mut() {
+            if let Some(added) = o.get_mut("added").and_then(|a| a.as_array_mut()) {
+                added.retain(|name| {
+                    name.as_str().is_some_and(|n| {
+                        dst.styles.styles.iter().any(|st| st.name == *n && used.contains(&st.id))
+                    })
+                });
+            }
+        }
+    }
     save_target(&file, &dst, Some(stamp))?;
     if let Some(o) = report.as_object_mut() {
         o.insert("path".into(), json!(path));
@@ -371,6 +387,55 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The style ids used by paragraphs and runs in `doc` (body and parts), including the
+/// based-on dependencies of used custom styles: what an ODF export actually writes.
+fn used_style_ids(doc: &Document) -> HashSet<String> {
+    fn collect(b: &Block, used: &mut HashSet<String>) {
+        match b {
+            Block::Para(p) => {
+                if let Some(s) = &p.props.style {
+                    used.insert(s.clone());
+                }
+                for r in &p.runs {
+                    if let Some(s) = &r.props.style {
+                        used.insert(s.clone());
+                    }
+                }
+            }
+            Block::Table(t) => {
+                for row in &t.rows {
+                    for cell in &row.cells {
+                        for cb in &cell.blocks {
+                            collect(cb, used);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut used: HashSet<String> = HashSet::new();
+    for b in &doc.body {
+        collect(b, &mut used);
+    }
+    for p in doc.parts.values() {
+        for b in &p.blocks {
+            collect(b, &mut used);
+        }
+    }
+    // Based-on dependencies of used custom styles (the ODF writer writes these too).
+    let mut todo: Vec<String> = used.iter().cloned().collect();
+    while let Some(id) = todo.pop() {
+        if let Some(st) = doc.styles.get(&id) {
+            if let Some(b) = st.based_on.as_deref() {
+                if used.insert(b.to_string()) {
+                    todo.push(b.to_string());
+                }
+            }
+        }
+    }
+    used
+}
+
 /// Copy styles `ids` of `src` into `doc`, Organizer-style: a style replaces the document's style
 /// of the same name (and kind), or is added (under its own id when that is free). The styles they
 /// are based on that the document lacks, their `next` styles and their linked halves, come too;
@@ -455,6 +520,32 @@ pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value 
         }
     }
     let want = want_set;
+    // Remap revision indices in copied style changes: import the referenced revisions
+    // from the source document so the copied para_change/chr_change rev indices point
+    // at the right revisions in the target (#10125 review).
+    let mut rev_map: HashMap<u32, u32> = HashMap::new();
+    {
+        let mut revs: Vec<u32> = Vec::new();
+        for st in sheet.styles.iter().filter(|st| want.contains(&st.id)) {
+            if let Some(c) = st.para_change.as_deref() {
+                revs.push(c.rev);
+            }
+            if let Some(c) = st.chr_change.as_deref() {
+                revs.push(c.rev);
+            }
+        }
+        let mut seen_revs: HashSet<u32> = HashSet::new();
+        for rev in revs {
+            if !seen_revs.insert(rev) {
+                continue;
+            }
+            if let Some(src_rev) = src.revisions.get(rev as usize) {
+                let target_rev = doc.revisions.len() as u32;
+                doc.revisions.push(src_rev.clone());
+                rev_map.insert(rev, target_rev);
+            }
+        }
+    }
     for st in sheet.styles.iter().filter(|st| want.contains(&st.id)) {
         // Prefer a same-name, same-kind destination. A same-name style of a different kind must
         // not hide a later compatible one: report a skip only when no same-kind match exists
@@ -474,7 +565,18 @@ pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value 
             }
         };
         let builtin = doc.styles.get(&target).is_some_and(|d| d.builtin) || st.builtin;
-        Arc::make_mut(&mut doc.styles).upsert(Style { id: target.clone(), builtin, ..st.clone() });
+        let mut st_copy = st.clone();
+        if let Some(ref mut c) = st_copy.para_change {
+            if let Some(&target_rev) = rev_map.get(&c.rev) {
+                c.rev = target_rev;
+            }
+        }
+        if let Some(ref mut c) = st_copy.chr_change {
+            if let Some(&target_rev) = rev_map.get(&c.rev) {
+                c.rev = target_rev;
+            }
+        }
+        Arc::make_mut(&mut doc.styles).upsert(Style { id: target.clone(), builtin, ..st_copy });
         map.insert(st.id.clone(), target.clone());
         order.push((st.id.clone(), target));
     }
