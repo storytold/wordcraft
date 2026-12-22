@@ -412,7 +412,7 @@ fn unwrap_web_font(decode: impl FnOnce() -> Result<Vec<u8>, wuff::WuffErr>) -> R
 
 /// The faces of the font file `bytes` (plain OpenType bytes), each checked as an added font is: the
 /// file parses, has at most [`MAX_FACES_PER_FILE`] faces, and each face parses and maps characters.
-fn check_faces(bytes: FontBytes) -> Result<Vec<super::FontFace>, UserFontError> {
+pub(super) fn check_faces(bytes: FontBytes) -> Result<Vec<super::FontFace>, UserFontError> {
     let sfnt = bytes.data();
     if FileRef::new(sfnt).is_err() {
         return Err(UserFontError::Unusable("not a valid OpenType file".into()));

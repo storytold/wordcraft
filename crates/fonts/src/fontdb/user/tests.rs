@@ -1239,3 +1239,20 @@ fn a_web_font_named_as_a_plain_one_is_a_fallback_before_it_is_first_used() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn a_preview_has_the_coordinates_its_file_gives() {
+    // A whole catalogue that puts a variable font's Light instance elsewhere on its axis: the
+    // preview is the instance as the file has it, and the catalogue is corrected.
+    let dir = temp_dir("preview-unfit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let font = with_named_instances(&renamed("SourceSans3-Regular.ttf", "Userfont Vars"), "Userfont Vars", &[("Black", 900), ("Light", 300)]);
+    std::fs::write(dir.join("vars.ttf"), &font).unwrap();
+    restart(&dir);
+    edit_catalogue(&dir, |json| json.replacen("[[119,103,104,116],300.0]", "[[119,103,104,116],100.0]", 1));
+    catalog::reseal(&dir);
+    let light = [(*b"wght", 300.0_f32)];
+    assert_eq!(restart(&dir).0.preview_face("Userfont Vars").unwrap().coords, light);
+    assert_eq!(restart(&dir).0.find("Userfont Vars", "Light").unwrap().coords, light, "as the next start lists it");
+    let _ = std::fs::remove_dir_all(&dir);
+}

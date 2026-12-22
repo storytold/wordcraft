@@ -4,6 +4,8 @@ use super::fallback_data::read_fallback_file;
 #[cfg(not(target_arch = "wasm32"))]
 use super::names::{CatalogEntry, MAX_FILE_FACES, enumerate_faces};
 use super::names::{base_style, last_resort_face, make_face, norm, style_italic, style_weight};
+#[cfg(not(target_arch = "wasm32"))]
+use super::user::{catalog::FaceRecord, check_faces};
 use super::{Arc, BezPath, FontDb, MetadataProvider};
 
 impl FontDb {
@@ -303,22 +305,16 @@ impl FontDb {
 
 /// `face`, or for an added font's face whose file hasn't been read, a copy read from the file that
 /// the database doesn't keep: a font list preview of an added font it doesn't use then costs no
-/// lasting memory, as with an installed one (#848).
+/// lasting memory, as with an installed one (#848). A file without the face as it is listed gives
+/// no copy: the check of the listed one corrects the list.
 fn unshared_if_unread(face: Arc<FontFace>) -> Arc<FontFace> {
     #[cfg(not(target_arch = "wasm32"))]
     if let FontBytes::File(file) = &face.bytes
         && !file.loaded()
         && let Some(bytes) = file.read_unkept()
-        && let Some(mut copy) = make_face(
-            FontBytes::Owned(Arc::new(bytes)),
-            face.index,
-            face.family.clone(),
-            face.style.clone(),
-            face.legacy_family.clone(),
-            face.coords.clone(),
-        )
+        && let Ok(faces) = check_faces(FontBytes::Owned(Arc::new(bytes)))
+        && let Some(copy) = faces.into_iter().find(|f| FaceRecord::of(f) == FaceRecord::of(&face))
     {
-        copy.local_names = face.local_names.clone();
         return Arc::new(copy);
     }
     face

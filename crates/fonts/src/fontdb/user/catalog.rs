@@ -17,7 +17,7 @@
 //! axis values is made from it, and the fallback searches), so a description that doesn't match
 //! the file never reaches layout: the file's faces are made again from its bytes, and the entry
 //! with them. A font list preview of a font no document uses is drawn from a copy read from the
-//! file.
+//! file, checked in the same way.
 //!
 //! A file's bytes are read only while it has the stamp it was listed with: a font whose file is
 //! replaced, removed or made unreadable during a session, before a document uses it, falls back
@@ -148,7 +148,7 @@ pub(crate) struct FaceRecord {
 
 impl FaceRecord {
     /// The record of `face` (a face made from the whole file, or listed from a record).
-    pub(super) fn of(face: &FontFace) -> FaceRecord {
+    pub(crate) fn of(face: &FontFace) -> FaceRecord {
         FaceRecord {
             index: face.index,
             family: face.family.clone(),
