@@ -130,6 +130,8 @@ Table Sort refuses a table containing vertically merged cells before reordering 
 
 ## Paragraph Sort selection (#5572)
 
+Home › Sort opens the Sort Paragraphs dialog, which asks for the order, Ascending or Descending, and sorts on OK, as in Word. `para.sort` with `descending`, and scripts and agents, sort without it.
+
 Paragraph Sort refuses selected cross-paragraph content-control boundaries before mutation (#5578), preserving the form, selection and Undo/Redo. It still sorts complete single-paragraph controls and selected interior paragraphs when their enclosing control boundaries stay outside the sorted range.
 
 Paragraph Sort refuses a selection containing a section break before its last paragraph, before moving its page setup. A break on the last selected paragraph, as when a list ends its section, stays on whichever paragraph is sorted last. A selection ending at the next paragraph's start leaves that paragraph outside the sort, in either direction. Refusal preserves the document, selection and Undo/Redo. Sorting within one section remains available. Native Word and desktop comparison remain untested.

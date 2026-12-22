@@ -1,6 +1,6 @@
-//! Paragraph dialogs (#320): Tabs, and Borders and Shading. Each ends by running commands
+//! Paragraph dialogs: Tabs, Borders and Shading (#320), and Sort Paragraphs. Each ends by running commands
 //! (`para.tabs`; `para.borders`, `para.shading`, `format.set`, `format.shading`,
-//! `design.pageBorders`) as one undo step, so agents get the same result without the dialog.
+//! `design.pageBorders`; `para.sort`) as one undo step, so agents get the same result without the dialog.
 
 use std::borrow::Cow;
 
@@ -123,10 +123,39 @@ fn radio_set(ui: &mut Ui, label: Label, labels: &[Label], current: usize) -> Opt
     (at != current).then_some(at)
 }
 
-/// Opens the dialog `name` (`tabs`, `borders`, `pageBorders`, `shading`) over the caret's paragraph. `None` for
-/// another name, and while no paragraph holds the caret.
+/// Home › Sort's dialog: the order to sort the selected paragraphs in.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct ParagraphSortForm {
+    descending: bool,
+}
+
+impl WordForm for ParagraphSortForm {
+    fn key(&self) -> &'static str {
+        "paragraphSort"
+    }
+
+    fn title(&self) -> Label {
+        word(tl!("Sort Paragraphs"))
+    }
+
+    fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
+        let orders = [word(tl!("Ascending")), word(tl!("Descending"))];
+        if let Some(at) = radios(ui, word(tl!("Order")), &orders, usize::from(self.descending)) {
+            self.descending = at == 1;
+        }
+        true
+    }
+
+    fn commands(&self) -> Vec<(String, Value)> {
+        vec![("para.sort".to_string(), json!({"descending": self.descending}))]
+    }
+}
+
+/// Opens the dialog `name` (`paragraphSort`, `tabs`, `borders`, `pageBorders`, `shading`) over the caret's paragraph.
+/// `None` for another name, and while no paragraph holds the caret.
 pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     let tab = match name {
+        "paragraphSort" => return Some(open_form(app, parent, ParagraphSortForm::default())),
         "tabs" => {
             let dialog = tabs_dialog(app)?;
             return Some(open_with(app, parent, dialog, DialogHooks { prepare: None, settle: settle_tabs }));
