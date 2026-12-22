@@ -21,6 +21,8 @@ pub struct WindowView {
     page_hint: usize,
     hf_return: Option<Selection>,
     hf_section: Option<usize>,
+    /// Whether the saved selection was in a header or footer, even if its part is later removed.
+    in_header_footer: bool,
     section_ends: Vec<usize>,
     typing_open: bool,
     join_next: bool,
@@ -60,6 +62,7 @@ impl Session {
     /// until [`Session::put_view`] puts a view back.
     pub fn take_view(&mut self) -> WindowView {
         use std::mem::{replace, take};
+        let in_header_footer = self.in_header_footer();
         let start = self.doc.start_of(StoryRef::Body);
         WindowView {
             sel: replace(&mut self.sel, Selection::caret(start)),
@@ -70,6 +73,7 @@ impl Session {
             page_hint: take(&mut self.page_hint),
             hf_return: self.hf_return.take(),
             hf_section: self.hf_section.take(),
+            in_header_footer,
             section_ends: self.doc.sections().into_iter().map(|(end, _)| end).collect(),
             typing_open: take(&mut self.typing_open),
             join_next: take(&mut self.join_next),
@@ -97,6 +101,7 @@ impl Session {
             page_hint: self.page_hint,
             hf_return: self.hf_return.clone(),
             hf_section: self.hf_section,
+            in_header_footer: self.in_header_footer(),
             section_ends: self.doc.sections().into_iter().map(|(end, _)| end).collect(),
             // The new window hasn't typed: its first key starts an undo step of its own.
             typing_open: false,
@@ -130,6 +135,7 @@ impl Session {
             page_hint,
             hf_return,
             hf_section,
+            in_header_footer,
             section_ends,
             typing_open,
             join_next,
@@ -172,6 +178,14 @@ impl Session {
         self.hf_return = hf_return.map(|s| Selection { anchor: self.doc.clamp(&s.anchor), focus: self.doc.clamp(&s.focus) });
         self.hf_section =
             (document_id == self.document_id && self.doc.sections().into_iter().map(|(end, _)| end).eq(section_ends)).then_some(hf_section).flatten();
+        // Another window can close or undo the header while this view is parked. Restore its own
+        // body return before clamping the now-missing story into the body.
+        if document_id == self.document_id && in_header_footer && self.doc.story(self.sel.focus.story).is_none() {
+            self.hf_section = None;
+            if let Some(return_selection) = self.hf_return.take() {
+                self.sel = return_selection;
+            }
+        }
         self.typing_open = false;
         self.join_next = false;
         self.equation_join_next = false;
