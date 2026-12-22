@@ -229,7 +229,7 @@ impl IdSpace {
             return Some(Vec::new());
         }
         if self.start == 0 {
-            let mut id = taken.iter().copied().max().unwrap_or(0).saturating_add(1).max(floor);
+            let mut id = taken.iter().copied().max().unwrap_or(0).checked_add(1)?.max(floor);
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
                 out.push(id);

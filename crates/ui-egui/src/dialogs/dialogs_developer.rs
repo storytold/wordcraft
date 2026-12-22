@@ -310,24 +310,40 @@ fn editor_of(app: &mut WordApp, module: Option<&str>, plugin: Option<&str>) -> E
 /// Commits the open Visual Basic editor's current and parked drafts before a document save.
 pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
     let Some(mut dialog) = app.dialog.take() else { return Ok(()) };
+    let doc = app.session.document_id();
     if let crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(mut e)) = dialog {
-        let mut pending: Vec<(String, String)> = e.parked.drain(..).collect();
-        if e.dirty
-            && let Some(m) = e.modules.get(e.current)
-        {
-            pending.push((m.0.clone(), e.text.clone()));
+        if e.document != Some(doc) {
+            app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
+            return Ok(());
         }
-        for (name, source) in pending {
+        let mut save = |e: &mut Editor, name: String, source: String| -> Result<(), String> {
             let mut params = json!({"name": name, "source": source});
             if let Some(plugin) = &e.plugin {
                 params["plugin"] = json!(plugin);
             }
-            if let Err(err) = app.run("developer.saveModule", params) {
+            app.run("developer.saveModule", params).map(|_| ()).map_err(|err| err.to_string())?;
+            if let Some(m) = e.modules.iter_mut().find(|m| m.0 == name) {
+                m.2 = source;
+            }
+            Ok(())
+        };
+        if e.dirty
+            && let Some(m) = e.modules.get(e.current).cloned()
+        {
+            let text = e.text.clone();
+            if let Err(err) = save(&mut e, m.0.clone(), text) {
                 app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
-                return Err(err.to_string());
+                return Err(err);
+            }
+            e.dirty = false;
+        }
+        while let Some((name, source)) = e.parked.pop() {
+            if let Err(err) = save(&mut e, name.clone(), source.clone()) {
+                e.parked.push((name, source));
+                app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
+                return Err(err);
             }
         }
-        e.dirty = false;
         app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
     } else {
         app.dialog = Some(dialog);

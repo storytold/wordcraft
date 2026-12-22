@@ -459,8 +459,11 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
         ui,
         |ui| {
             ui.horizontal(|ui| {
-                if app.office.open.len() > 1 {
-                    let titles: Vec<(usize, String)> = app.office.open.iter().enumerate().map(|(i, p)| (i, p.title.clone())).collect();
+                let doc = app.session.document_id();
+                let mine = app.office.open.iter().filter(|p| p.document == doc).count();
+                if mine > 1 {
+                    let titles: Vec<(usize, String)> =
+                        app.office.open.iter().enumerate().filter(|(_, p)| p.document == doc).map(|(i, p)| (i, p.title.clone())).collect();
                     for (i, title) in titles {
                         if ui.selectable_label(i == app.office.current, title).clicked() {
                             app.office.current = i;

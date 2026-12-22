@@ -304,7 +304,8 @@ fn https_url(s: &str) -> Option<String> {
     }
     let (host, port, bracketed) = if let Some(rest) = authority.strip_prefix('[') {
         let (h, tail) = rest.split_once(']')?;
-        if h.is_empty() {
+        h.parse::<std::net::Ipv6Addr>().ok()?;
+        if !tail.is_empty() && !tail.starts_with(':') {
             return None;
         }
         (h, tail.strip_prefix(':').unwrap_or(""), true)
