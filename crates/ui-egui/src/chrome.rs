@@ -418,6 +418,7 @@ impl WordApp {
         self.canvas.last_font_color.hash(&mut h);
         self.canvas.last_shading.hash(&mut h);
         self.canvas.last_highlight.hash(&mut h);
+        self.canvas.highlighter.hash(&mut h);
         self.session.doc.settings.track_changes.hash(&mut h);
         let v = &self.session.view;
         std::mem::discriminant(&v.mode).hash(&mut h);
