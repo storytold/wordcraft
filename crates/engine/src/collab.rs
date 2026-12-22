@@ -1281,6 +1281,7 @@ fn send_awareness(s: &mut Session, force: bool) {
 fn handle_transport(s: &mut Session, plugin: &str, incoming: Incoming, generation: u64) -> bool {
     if let Some(running) = wordcraft_plugin::get(plugin)
         && !running.is_current(generation)
+        && !running.recently_exited(generation)
     {
         return false;
     }

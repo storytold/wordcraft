@@ -1124,6 +1124,13 @@ impl Live {
             self.save_result(id, "this client can only upload the file");
             return;
         }
+        // A hostile server can burst distinct save controls; bound snapshots and retained
+        // uploads so its small messages cannot exhaust the editor's memory.
+        const MAX_PENDING_SAVES: usize = 4;
+        if self.pending.len() >= MAX_PENDING_SAVES {
+            self.save_result(id, "too many saves are waiting");
+            return;
+        }
         let format = v.get("format").and_then(Json::as_str).filter(|f| !f.is_empty()).unwrap_or(&self.cfg.format).to_string();
         let request = format!("craft-live-save-{id}");
         self.pending.retain(|p| p.save != id);

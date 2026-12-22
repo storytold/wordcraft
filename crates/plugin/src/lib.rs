@@ -44,7 +44,7 @@ pub mod version;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -414,6 +414,8 @@ pub struct Plugin {
     blocked: Mutex<Vec<requires::Blocker>>,
     /// Stopped after failing too often (mirrors `State::Failed`, readable without the state lock).
     failed: AtomicBool,
+    /// The last generation retired by `exited`, so a late Exited marker can still count a failure.
+    last_exited: AtomicU64,
 }
 
 thread_local! {
@@ -439,6 +441,7 @@ impl Plugin {
             notifier: Mutex::new(None),
             blocked: Mutex::new(Vec::new()),
             failed: AtomicBool::new(false),
+            last_exited: AtomicU64::new(0),
         }
     }
 
@@ -755,8 +758,14 @@ impl Plugin {
         let mut guard = lock(&self.state);
         if matches!(&guard.0, State::Running(conn) if conn.generation() == generation) {
             guard.0 = State::Idle;
+            self.last_exited.store(generation, Ordering::Relaxed);
             *lock(&self.notifier) = None;
         }
+    }
+
+    /// Whether `generation` was the last connection retired by `exited`.
+    pub fn recently_exited(&self, generation: u64) -> bool {
+        generation != 0 && self.last_exited.load(Ordering::Relaxed) == generation
     }
 
     /// Whether `generation` is the currently running connection.
