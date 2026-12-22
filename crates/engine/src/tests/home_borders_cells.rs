@@ -128,6 +128,22 @@ fn a_row_that_skips_grid_columns_has_its_first_cell_on_the_outside() {
     assert_eq!(shown(&s, 1, 0), [true, false, true, true], "Inside leaves the row's outer edge without a line");
 }
 
+/// #5764: a width-0 edge (`w:sz="0"`, or a table border without `w:sz`) is drawn as a hairline, so
+/// toggling that side takes it off instead of putting a thicker line over it.
+#[test]
+fn a_side_drawn_as_a_hairline_toggles_off() {
+    let mut s = doc();
+    select(&mut s, (1, 1), (0, 2));
+    borders(&mut s, "none");
+    for cell in &mut s.doc.table_mut(StoryRef::Body, &Path(vec![0])).unwrap().rows[1].cells {
+        cell.props.borders = Some(Borders { bottom: Some(Border::single(0.0)), ..cell.props.borders.unwrap_or_default() });
+    }
+    let bottom_drawn = |s: &Session, c: usize| cell_borders(s, 1, c).bottom.is_some_and(|b| b.is_drawn());
+    assert!((0..3).all(|c| bottom_drawn(&s, c)));
+    borders(&mut s, "bottom");
+    assert!((0..3).all(|c| !bottom_drawn(&s, c)), "{:?}", cell_borders(&s, 1, 0).bottom);
+}
+
 #[test]
 fn one_side_toggles_along_the_block_edge_and_no_border_clears_the_cells() {
     let mut s = doc();

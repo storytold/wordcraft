@@ -392,9 +392,10 @@ pub(crate) fn cell_block_borders(s: &mut Session, range: &crate::CellRange, kind
             (r, c, [!picked_in(r.checked_sub(1), (a, z)), a <= g0 || c == 0, !picked_in(Some(r + 1), (a, z)), z >= g1 || c >= last])
         })
         .collect();
-    // Whether cell (`r`, `c`) draws a line on side `i`, its own or one the table or its style gives it.
+    // Whether cell (`r`, `c`) draws a line on side `i`, its own or one the table or its style gives
+    // it: a width-0 one too, drawn as a hairline.
     let resolved = wordcraft_layout::CellBorders::new(&s.doc, t);
-    let draws = |r: usize, c: usize, i: usize| side(&resolved.of(r, c), i).is_some_and(|x| x.is_visible());
+    let draws = |r: usize, c: usize, i: usize| side(&resolved.of(r, c), i).is_some_and(|x| x.is_drawn());
     // One side is taken off when a line already shows all along that edge, drawn by the cells
     // there or by cells beyond them that span the whole side, as the button toggles.
     let shown = one_side.is_some_and(|i| {
