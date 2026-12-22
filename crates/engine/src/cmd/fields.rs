@@ -166,15 +166,24 @@ fn set_code(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 /// Ctrl+F11 / Ctrl+Shift+F11: lock or unlock the selected fields (a locked field keeps its result
-/// when fields update).
+/// when fields update). A page number, page total or section number is drawn from the page it
+/// lands on while unlocked, whatever is stored: locking it stores what it shows now, the result
+/// it keeps from then on.
 fn set_locked(s: &mut Session, value: bool) -> CmdResult {
     let fields = selected(s);
     if fields.is_empty() {
         return Err(none_selected());
     }
     for f in &fields {
+        let shown = (value && !f.locked && f.end.is_none() && wordcraft_layout::fields::keeps_locked_result(&f.instr)).then(|| shown_text(s, f));
         with_field(s, &f.at, |o| match o {
-            InlineObject::Field { locked, .. } | InlineObject::FieldStart { locked, .. } => *locked = value,
+            InlineObject::Field { locked, result, .. } => {
+                *locked = value;
+                if let Some(shown) = shown {
+                    *result = shown;
+                }
+            }
+            InlineObject::FieldStart { locked, .. } => *locked = value,
             _ => {}
         })?;
     }
@@ -183,9 +192,12 @@ fn set_locked(s: &mut Session, value: bool) -> CmdResult {
 
 /// The text a simple field shows now (page numbers from the current layout).
 fn shown_text(s: &mut Session, f: &FieldAt) -> String {
-    let Some(InlineObject::Field { instr, result, .. }) = s.doc.para_at(&f.at).and_then(|p| p.object_at(f.at.off)).cloned() else {
+    let Some(InlineObject::Field { instr, result, locked, .. }) = s.doc.para_at(&f.at).and_then(|p| p.object_at(f.at.off)).cloned() else {
         return String::new();
     };
+    if locked && wordcraft_layout::fields::keeps_locked_result(&instr) {
+        return result;
+    }
     let l = s.layout();
     let page = l.caret(&f.at).and_then(|c| l.pages.get(c.page));
     let section = page.map(|p| (p.section + 1) as u32).unwrap_or(1);
@@ -480,5 +492,21 @@ mod tests {
         s.run("fields.unlink", &json!({})).unwrap();
         let text = s.doc.plain_text(wordcraft_doc::StoryRef::Body);
         assert!(text.contains("2 of 1"), "unlinked text should reflect section 2: {text}");
+    }
+
+    /// Locking a section number stores what it shows, and the field keeps that result when its
+    /// section changes: it is drawn from the stored result, and unlinked to it.
+    #[test]
+    fn locking_a_page_field_keeps_what_it_shows() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+        s.run("insert.field", &json!({"instr": "SECTION"})).unwrap();
+        s.run("fields.lock", &json!({})).unwrap();
+        // The break goes: the field is in the first section now.
+        s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = None;
+        assert_eq!(s.doc.sections().len(), 1);
+        s.run("select.all", &json!({})).unwrap();
+        s.run("fields.unlink", &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).trim(), "2");
     }
 }

@@ -187,24 +187,21 @@ fn hyphenation_key(doc: &Document) -> (bool, u32, bool, u32) {
     (s.auto_hyphenation, s.hyphenation_zone.to_bits(), s.hyphenate_caps, s.consecutive_hyphen_limit)
 }
 
+/// Does `p` show a field whose text depends on the page it lands on? A locked one shows its
+/// stored result on any page ([`fields::keeps_locked_result`]).
 pub(crate) fn has_page_fields(p: &Paragraph) -> bool {
-    p.objects.iter().any(|o| match o {
-        InlineObject::Field { instr, .. } => {
-            matches!(fields::field_name(instr).as_str(), "PAGE" | "NUMPAGES" | "SECTIONPAGES" | "SECTION" | "PAGEREF")
-        }
-        _ => false,
-    })
+    p.objects.iter().any(|o| matches!(o, InlineObject::Field { instr, locked: false, .. } if fields::keeps_locked_result(instr)))
 }
 
-/// Does `p` show a PAGE field, whose result is the number of the page it lands on?
+/// Does `p` show an unlocked PAGE field, whose result is the number of the page it lands on?
 pub(crate) fn has_page_number_fields(p: &Paragraph) -> bool {
-    p.objects.iter().any(|o| matches!(o, InlineObject::Field { instr, .. } if fields::field_name(instr) == "PAGE"))
+    p.objects.iter().any(|o| matches!(o, InlineObject::Field { instr, locked: false, .. } if fields::field_name(instr) == "PAGE"))
 }
 
-/// Does `p` show a page total, which depends on how many pages the document has?
+/// Does `p` show an unlocked page total, which depends on how many pages the document has?
 pub(crate) fn has_total_fields(p: &Paragraph) -> bool {
     p.objects.iter().any(|o| match o {
-        InlineObject::Field { instr, .. } => matches!(fields::field_name(instr).as_str(), "NUMPAGES" | "SECTIONPAGES"),
+        InlineObject::Field { instr, locked: false, .. } => matches!(fields::field_name(instr).as_str(), "NUMPAGES" | "SECTIONPAGES"),
         _ => false,
     })
 }

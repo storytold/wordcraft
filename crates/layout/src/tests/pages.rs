@@ -635,6 +635,51 @@ fn output_page_references_that_change_the_page_count_leave_totals_right() {
     assert_eq!(shown_in(&l, 0, StoryRef::Body).first(), Some(&l.pages.len().to_string()));
 }
 
+/// A locked `PAGE`, `NUMPAGES`, `SECTIONPAGES` or `SECTION` field shows its stored result, on
+/// screen and in output, in the body and in a footer: `w:fldLock` says the result is not
+/// calculated again, even when every field is (ECMA-376 Part 1 §17.16.18 and §17.16.19). The
+/// same fields unlocked show the page they land on, and a locked total asks for no second pass.
+#[test]
+fn locked_page_fields_keep_their_stored_result() {
+    const NAMES: [&str; 4] = ["PAGE", "NUMPAGES", "SECTIONPAGES", "SECTION"];
+    let field = |instr: &str, locked: bool| InlineObject::Field {
+        instr: instr.into(),
+        result: "stored".into(),
+        locked,
+        dirty: false,
+        code: false,
+        form: String::new(),
+    };
+    let fields = |locked: bool| {
+        let mut p = Paragraph::new();
+        for name in NAMES {
+            p.insert_object(p.len(), field(name, locked), &Default::default()).unwrap();
+        }
+        p
+    };
+    let mut d = Document::from_text("First\nSecond\nThird");
+    d.body.insert(2, para_block(fields(false)));
+    d.body.insert(2, para_block(fields(true)));
+    for i in [1, 4] {
+        d.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.page_break_before = Some(true);
+    }
+    let mut footer = Paragraph::new();
+    footer.insert_object(0, field("PAGE", true), &Default::default()).unwrap();
+    footer.insert_object(footer.len(), field("PAGE", false), &Default::default()).unwrap();
+    d.last_section.footers.default = Some(d.add_part(PartKind::Footer, vec![para_block(footer)]));
+    for opts in [LayoutOptions::default(), LayoutOptions { output_page_refs: true, ..Default::default() }] {
+        let l = layout(&d, &mut LayoutCache::new(), &opts);
+        assert_eq!(l.pages.len(), 3);
+        let shown = shown_in(&l, 1, StoryRef::Body);
+        assert_eq!(shown[..NAMES.len()], ["stored"; 4], "the locked fields");
+        assert_eq!(shown[NAMES.len()..], ["2", "3", "3", "1"], "the unlocked fields");
+        assert_eq!(footer_shown(&l), ["stored/1", "stored/2", "stored/3"]);
+    }
+    // Only an unlocked total is known after the pages are counted.
+    let totals = |locked: bool| crate::cache::has_total_fields(&fields(locked));
+    assert!(totals(false) && !totals(true));
+}
+
 /// The fields' text in each page's footer, joined with "/".
 fn footer_shown(l: &DocLayout) -> Vec<String> {
     l.pages

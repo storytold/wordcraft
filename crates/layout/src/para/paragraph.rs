@@ -457,8 +457,9 @@ impl<'a> Shaped<'a> {
                 shaded.shading = Some(FIELD_SHADING);
             }
             self.b.shape_atomic(&field_code_text(instr), slot.start, slot.end, &Arc::new(shaded));
-        } else if *locked && crate::fields::field_name(instr) == "PAGEREF" {
-            // A locked page reference keeps its result, as Word prints and exports it.
+        } else if *locked && crate::fields::keeps_locked_result(instr) {
+            // A locked page reference keeps its result, as Word prints and exports it; so does
+            // a locked page number, page total or section number (ECMA-376 Part 1 §17.16.18).
             self.b.shape_atomic(result, slot.start, slot.end, &linked(rc, instr));
         } else {
             self.field_result(cx, (instr, result), slot, rc);
