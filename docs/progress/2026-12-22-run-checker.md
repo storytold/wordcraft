@@ -1,0 +1,1 @@
+- 2026-12-22 · Review › Run Checker asks a checker program connected through the control protocol to check the paragraph, chapter or document, and shows how to connect one when none is.

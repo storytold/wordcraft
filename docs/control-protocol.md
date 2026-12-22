@@ -351,6 +351,24 @@ The preview shows physical sheet sides, before copies, using the same sheet plan
 Explicit `paper` chooses the physical sheet; otherwise the first selected page supplies
 its size. Independent Page Setup multiple-page modes (#2414) are not required.
 
+## Checkers
+
+A checker is a program that reads the document over this protocol and suggests corrections, such as
+one that asks a local AI model. **Review › Run Checker** asks it to start:
+
+- The checker calls `engine.execute {"command": "review.checker", "params": {"name": "My Checker"}}`
+  every few seconds. That tells WordCraft it is there; after 10 seconds without a call it counts as
+  gone.
+- The answer is `{"job": null}`, or, once after each press of the button,
+  `{"job": {"doc": id, "scope": "paragraph"|"chapter"|"document", "caret": Pos}}`. The checker then
+  reads the document (`document.inspect`) and makes its changes with ordinary commands; turn
+  `review.trackChanges` on first so the person can review them.
+- `review.runChecker {"scope"?}` leaves the job. A script gets an error when no checker is
+  connected; a person who presses the button sees the steps to connect one.
+
+WordCraft starts no program and sends no text itself: the checker has only the access its own
+connection gives it.
+
 ## Inspected language
 
 `document.inspect` and `wordcraft-cli inspect` return `defaultLanguage`, the effective

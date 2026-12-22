@@ -25,6 +25,26 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 .icon(crate::icons::spec("wordCount"))
                 .show(ui);
         });
+        SplitButton::<u8>::command(
+            CommandRef::with_params("review.runChecker", json!({"scope": "chapter"})),
+            SplitMenu::Body(Box::new(|ui, _| {
+                MenuItem::command(CommandRef::with_params("review.runChecker", json!({"scope": "paragraph"})))
+                    .label(tl!("Check This Paragraph").to_string())
+                    .show(ui);
+                MenuItem::command(CommandRef::with_params("review.runChecker", json!({"scope": "chapter"})))
+                    .label(tl!("Check This Chapter").to_string())
+                    .show(ui);
+                MenuItem::command(CommandRef::with_params("review.runChecker", json!({"scope": "document"})))
+                    .label(tl!("Check Whole Document").to_string())
+                    .show(ui);
+            })),
+        )
+        .label(tl!("Run\nChecker").to_string())
+        .tooltip(tl!("Check this chapter with your connected checker").to_string())
+        .arrow_label(crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("Run Checker"))]))
+        .icon(IconId::new("checkErrors"))
+        .arrangement(Arrangement::Stacked)
+        .show(ui);
     });
     row.group(RibbonGroup::new("review.speech", tl!("Speech").to_string(), crate::icons::spec("readAloud")), |ui| {
         Button::command(CommandRef::new("review.readAloud"))

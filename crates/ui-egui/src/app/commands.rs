@@ -87,6 +87,14 @@ impl WordApp {
         if id == "insert.object" && !has_value(&params, "path") && command_enabled(self, id) {
             return self.pick_object();
         }
+        // Run Checker with no checker to run shows how to connect one.
+        if id == "review.runChecker" {
+            if self.session.connected_checker().is_some() {
+                return dialogs::run_checker::send(self, params);
+            }
+            let _ = dialogs::open(self, "runChecker", &params);
+            return Ok(json!({"pending": "runChecker"}));
+        }
         // A button whose command needs input the user hasn't given yet opens its dialog (#240).
         if let Some(name) = input_dialog(id, &params)
             && command_enabled(self, id)

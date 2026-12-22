@@ -3802,3 +3802,26 @@ fn modify_style_for_new_documents_with_a_read_only_template() {
     let fields = fields_of(h.state(), "modifyStyle");
     assert_eq!((&fields["italic"], &fields["newDocuments"]), (&json!(true), &json!(true)), "with the user's edits");
 }
+
+/// Run Checker with no checker shows the steps; its button works once a checker connects, and leaves the job.
+#[test]
+fn run_checker_shows_the_steps_until_a_checker_connects() {
+    let mut h = app_harness(app_with("Lanterns"));
+    h.run_steps(2);
+    assert!(h.state_mut().execute("review.runChecker", json!({})).is_err(), "a script gets the error, not the steps");
+    let answer = h.state_mut().run("review.runChecker", json!({"scope": "document"}));
+    h.run_steps(2);
+    assert_eq!(answer, Ok(json!({"pending": "runChecker"})));
+    let id = id_of(h.state(), "runChecker");
+    let ctx = h.ctx.clone();
+    let _ = h.state_mut().dialog_host.confirm_by_id(&ctx, id);
+    h.run_steps(2);
+    assert!(is_open(h.state(), "runChecker"), "there is nothing to run yet");
+
+    let ask = |h: &mut egui_kittest::Harness<'_, WordApp>| h.state_mut().run("review.checker", json!({"name": "Proof"})).unwrap()["job"].clone();
+    assert!(ask(&mut h).is_null());
+    h.run_steps(2);
+    press(&mut h, "Run Checker");
+    assert!(!is_open(h.state(), "runChecker"));
+    assert_eq!(ask(&mut h)["scope"], "document", "it checks what the button asked for");
+}

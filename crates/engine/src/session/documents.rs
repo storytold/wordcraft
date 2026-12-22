@@ -283,6 +283,7 @@ impl Session {
             last_command: _,
             recording: _,
             macros: _,
+            checker: _,
             building_blocks: _,
             ui_requests: _,
             read_aloud: _,

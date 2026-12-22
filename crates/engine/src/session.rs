@@ -228,6 +228,8 @@ pub struct Session {
     /// Macro being recorded: (name, steps).
     pub recording: Option<(String, Vec<(String, Value)>)>,
     pub macros: std::collections::BTreeMap<String, Vec<(String, Value)>>,
+    /// The checker connected for Review › Run Checker, and its waiting job.
+    pub(crate) checker: crate::cmd::review::Checker,
     /// Saved versions: (label, date, document).
     pub versions: Vec<(String, String, Document)>,
     /// Quick Parts / AutoText entries.
