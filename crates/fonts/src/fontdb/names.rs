@@ -173,8 +173,8 @@ pub(super) fn file_face_names(path: &std::path::Path) -> Vec<Found> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct TableReader {
     file: std::fs::File,
-    /// Each face's table records (tag, checksum, offset, length), for the faces whose table
-    /// directory could be read.
+    /// Each face's table records (tag, checksum, offset, length), by its index in the file: none
+    /// for a face whose table directory can't be read.
     pub(super) faces: Vec<Vec<[u8; 16]>>,
 }
 
@@ -200,9 +200,8 @@ impl TableReader {
             vec![0]
         };
         for start in starts {
-            if let Some(records) = reader.directory(start) {
-                reader.faces.push(records);
-            }
+            let records = reader.directory(start).unwrap_or_default();
+            reader.faces.push(records);
         }
         Some(reader)
     }

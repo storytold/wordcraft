@@ -1411,3 +1411,21 @@ fn a_font_read_whole_is_a_fallback_for_what_it_maps() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&before);
 }
+
+#[test]
+fn a_collection_face_is_a_fallback_for_its_own_characters_after_one_that_cannot_be_read() {
+    // The collection puts its first face past the end of the file: the font added has the other
+    // two, whose character maps differ.
+    let dir = temp_dir("cut-collection");
+    std::fs::create_dir_all(&dir).unwrap();
+    let faces = [("SourceSans3-It.ttf", 1), ("SourceSans3-Regular.ttf", 2), ("SourceSans3-Bold.ttf", 1)];
+    let mut collection = super::super::tests::sysfonts::collection(&faces.map(|(f, n)| mapping_apart(&renamed(f, FAMILY), n)));
+    collection[12..16].copy_from_slice(&u32::MAX.to_be_bytes());
+    std::fs::write(dir.join("a.ttc"), collection).unwrap();
+    restart(&dir);
+    let (db, _, _) = restart(&dir);
+    assert_eq!(db.styles(FAMILY), ["Regular", "Bold"]);
+    let fallback = db.fallback_for('\u{50002}', u32::MAX);
+    assert_eq!(fallback.map(|f| f.style.clone()).as_deref(), Some("Regular"), "the one face that maps it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
