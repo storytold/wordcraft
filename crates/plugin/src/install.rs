@@ -256,6 +256,12 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
     let target = root.join(&manifest.id);
     let old = root.join(format!(".replaced-{}-{}", manifest.id, std::process::id()));
     if target.exists() {
+        let existing = std::fs::read_to_string(target.join("plugin.json")).ok().and_then(|t| Manifest::parse(&t).ok());
+        if let Some(existing) = existing
+            && existing.id != manifest.id
+        {
+            return Err(format!("{} already holds plugin {} (not {})", target.display(), existing.id, manifest.id));
+        }
         std::fs::rename(&target, &old).map_err(|e| format!("{}: {e}", target.display()))?;
     }
     if let Err(e) = std::fs::rename(&staging, &target) {

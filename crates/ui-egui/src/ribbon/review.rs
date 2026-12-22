@@ -198,28 +198,32 @@ pub(super) fn developer(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     if crate::dialogs_developer::visible() {
         let recording = app.session.recording.is_some();
         row.group(RibbonGroup::new("Code", tl!("Code").to_string(), crate::icons::spec("macros")), |ui| {
-            Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-                Button::command(CommandRef::with_params("ui.dialog", json!({"name": "visualBasic"})))
-                    .label(tl!("Visual Basic").to_string())
-                    .icon(crate::icons::spec("macros"))
-                    .show(ui);
-                Button::command(CommandRef::with_params("ui.dialog", json!({"name": "vbaMacros"})))
-                    .label(tl!("Macros").to_string())
-                    .icon(crate::icons::spec("macros"))
-                    .show(ui);
-                let label = if recording { tl!("Stop Recording").to_string() } else { tl!("Record Macro").to_string() };
-                Button::command(CommandRef::with_params("developer.recordMacro", json!({"stop": recording})))
-                    .label(label)
-                    .icon(crate::icons::spec("macros"))
-                    .show(ui);
-                Button::command(CommandRef::with_params("ui.dialog", json!({"name": "macroSecurity"})))
-                    .label(tl!("Macro Security").to_string())
-                    .icon(crate::icons::spec("protect"))
-                    .show(ui);
-                Button::command(CommandRef::with_params("ui.dialog", json!({"name": "ribbonButtons"})))
-                    .label(tl!("Ribbon Buttons").to_string())
-                    .icon(crate::icons::spec("plus"))
-                    .show(ui);
+            ui.horizontal(|ui| {
+                Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+                    Button::command(CommandRef::with_params("ui.dialog", json!({"name": "visualBasic"})))
+                        .label(tl!("Visual Basic").to_string())
+                        .icon(crate::icons::spec("macros"))
+                        .show(ui);
+                    Button::command(CommandRef::with_params("ui.dialog", json!({"name": "vbaMacros"})))
+                        .label(tl!("Macros").to_string())
+                        .icon(crate::icons::spec("macros"))
+                        .show(ui);
+                    let label = if recording { tl!("Stop Recording").to_string() } else { tl!("Record Macro").to_string() };
+                    Button::command(CommandRef::with_params("developer.recordMacro", json!({"stop": recording})))
+                        .label(label)
+                        .icon(crate::icons::spec("macros"))
+                        .show(ui);
+                });
+                Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+                    Button::command(CommandRef::with_params("ui.dialog", json!({"name": "macroSecurity"})))
+                        .label(tl!("Macro Security").to_string())
+                        .icon(crate::icons::spec("protect"))
+                        .show(ui);
+                    Button::command(CommandRef::with_params("ui.dialog", json!({"name": "ribbonButtons"})))
+                        .label(tl!("Ribbon Buttons").to_string())
+                        .icon(crate::icons::spec("plus"))
+                        .show(ui);
+                });
             });
         });
     }

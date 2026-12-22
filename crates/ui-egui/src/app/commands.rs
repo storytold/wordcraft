@@ -220,6 +220,7 @@ impl WordApp {
             && let Err(e) = panes::flush_comment_drafts(self)
             && discards_document(id, &params)
             && !forced
+            && !self.closes_only_its_window(id, &params)
         {
             return Err(e.to_string());
         }
