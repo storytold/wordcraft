@@ -659,6 +659,17 @@ impl WordApp {
     /// to write has nowhere to save without asking, so that is an error, not a prompt.
     fn save_for_close(&mut self) -> Result<Option<Value>, String> {
         crate::dialogs::dialogs_developer::save_drafts(self)?;
+        let doc = self.session.document_id();
+        if let Some((wid, dialog)) = self.windows.take_dirty_vba_dialog(doc) {
+            let shown = self.dialog.take();
+            self.dialog = Some(dialog);
+            let res = crate::dialogs::dialogs_developer::save_drafts(self);
+            if let Some(d) = self.dialog.take() {
+                self.windows.put_window_dialog(wid, d);
+            }
+            self.dialog = shown;
+            res?;
+        }
         if !self.document_unsaved() {
             return Ok(None);
         }

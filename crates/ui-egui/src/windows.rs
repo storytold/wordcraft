@@ -123,6 +123,34 @@ pub struct Windows {
 }
 
 impl Windows {
+    /// Removes and returns the dialog of a parked window on `doc` that holds dirty VBA drafts.
+    pub(crate) fn take_dirty_vba_dialog(&mut self, doc: u64) -> Option<(WindowId, crate::office_dialog::OfficeDialog)> {
+        for (id, w) in self.list.iter_mut() {
+            if w.doc != doc {
+                continue;
+            }
+            let Some(ui) = w.ui.as_mut() else { continue };
+            let dirty = matches!(
+                &ui.dialog,
+                Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e)))
+                    if e.dirty || !e.parked.is_empty()
+            );
+            if dirty {
+                return ui.dialog.take().map(|d| (id, d));
+            }
+        }
+        None
+    }
+
+    /// Restores a dialog to the parked window `id`.
+    pub(crate) fn put_window_dialog(&mut self, id: WindowId, dialog: crate::office_dialog::OfficeDialog) {
+        if let Some(w) = self.list.iter_mut().find(|(wid, _)| *wid == id).map(|(_, w)| w)
+            && let Some(ui) = w.ui.as_mut()
+        {
+            ui.dialog = Some(dialog);
+        }
+    }
+
     /// Documents whose parked native window holds unsaved VBA editor drafts.
     pub(crate) fn dirty_vba_documents(&self) -> Vec<u64> {
         self.list
