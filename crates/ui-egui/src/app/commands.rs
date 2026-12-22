@@ -411,6 +411,7 @@ impl WordApp {
                 dirty_before,
                 after_failed: false,
                 written_rev: None,
+                overtaken: false,
                 undo_stamp,
                 embedded_file: false,
             });

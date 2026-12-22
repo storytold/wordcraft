@@ -432,7 +432,8 @@ impl WordApp {
         for ticket in tickets {
             let Some(picked) = self.host.files().take_answer(ticket) else { continue };
             let Some(i) = self.saves_in_flight.iter().position(|s| s.ticket == ticket) else { continue };
-            let mut save = self.saves_in_flight.swap_remove(i);
+            // Kept in the order the saves started: those before `i` are older than this one.
+            let mut save = self.saves_in_flight.remove(i);
             if save.export_copy {
                 self.settle_browser_export(&save.name, picked);
                 continue;
@@ -469,7 +470,8 @@ impl WordApp {
                 // The text is in a file now: a later save of the same text that fails leaves it saved.
                 if save.marked_saved {
                     // An earlier save of other text that fails later finds this text written.
-                    for other in self.saves_in_flight.iter_mut().filter(|s| s.document == save.document) {
+                    for (j, other) in self.saves_in_flight.iter_mut().enumerate().filter(|(_, s)| s.document == save.document) {
+                        other.overtaken |= j < i;
                         if other.rev == save.rev {
                             other.dirty_before = false;
                         } else {
@@ -484,6 +486,23 @@ impl WordApp {
                                 s.dirty = false;
                             }
                         });
+                    }
+                    // Written over what a later save wrote: the file is behind the document again,
+                    // until a save still unanswered writes it. A download overwrites nothing.
+                    if save.overtaken && !matches!(picked, Picked::Downloaded(_)) {
+                        let mut behind = false;
+                        self.on_document(save.document, |s| {
+                            if save_state(s) != save.rev {
+                                s.dirty = true;
+                                behind = true;
+                            }
+                        });
+                        if behind {
+                            for other in self.saves_in_flight.iter_mut().skip(i).filter(|s| s.marked_saved && s.document == save.document) {
+                                other.dirty_before = true;
+                                other.after_failed = true;
+                            }
+                        }
                     }
                 }
                 // The page now holds the document as that file (a hosted Save As or first Save, S-L159):

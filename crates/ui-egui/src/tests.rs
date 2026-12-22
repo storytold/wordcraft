@@ -3223,6 +3223,40 @@ fn web_overlapping_saves_hold_the_replacement() {
     }
 }
 
+/// #11743: an older save written after a newer one leaves the file with the older text, so the
+/// document is unsaved and Close asks. A save still unanswered then settles it.
+#[test]
+fn web_older_save_written_last_leaves_the_document_unsaved() {
+    for third in [None, Some(Ended::Saved), Some(Ended::Failed("the disk is full".into()))] {
+        let (mut a, saves) = web_picker_app();
+        a.execute("file.save", json!({})).unwrap();
+        let older = saves.last();
+        a.run("text.insert", json!({"text": "Later edit "})).unwrap();
+        a.execute("file.save", json!({})).unwrap();
+        let newer = saves.last();
+        let latest = third.map(|ended| {
+            a.run("text.insert", json!({"text": "Latest edit "})).unwrap();
+            a.execute("file.save", json!({})).unwrap();
+            (saves.last(), ended)
+        });
+        for ticket in [newer, older] {
+            saves.finish(ticket, Ended::Saved);
+            a.settle_saves();
+        }
+        assert!(a.session.dirty, "the file holds the older text");
+        if let Some((ticket, ended)) = latest {
+            let written = matches!(ended, Ended::Saved);
+            saves.finish(ticket, ended);
+            a.settle_saves();
+            assert_eq!(a.session.dirty, !written, "written: {written}");
+        }
+        if a.session.dirty {
+            a.run("file.close", json!({})).unwrap();
+            assert_eq!(prompt(&a), Some("saveChanges"));
+        }
+    }
+}
+
 /// Two Saves of the same text, the second before the first is answered: when both fail the
 /// document is still unsaved, whichever answer comes first. When one of them writes the file,
 /// it is saved, whichever answer comes first (#8349 review).

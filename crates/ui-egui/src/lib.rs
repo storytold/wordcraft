@@ -156,13 +156,17 @@ struct SaveInFlight {
     /// Whether the document had unsaved changes before this save, or before an earlier save of
     /// the same text still unanswered when this one began: what a failed save puts back.
     dirty_before: bool,
-    /// An earlier save of the same text failed and marked the document unsaved again: when this
-    /// one writes the file, the document is saved. Otherwise a written save leaves `dirty` as it
-    /// is, since a change that doesn't advance the revision (Markdown Source text) isn't in the file.
+    /// Another save marked the document unsaved again (an earlier one of the same text failed, or
+    /// wrote the file with older text): when this one writes the file, the document is saved.
+    /// Otherwise a written save leaves `dirty` as it is, since a change that doesn't advance the
+    /// revision (Markdown Source text) isn't in the file.
     after_failed: bool,
     /// The revision a later save of this document wrote while this one was unanswered: if this
     /// one fails while the document is still at that revision, its text is in a file.
     written_rev: Option<SaveState>,
+    /// A save of this document that started later was written while this one was unanswered:
+    /// if this one is then written to the file, the file holds its older text.
+    overtaken: bool,
     /// Puts back what a Save stamped (zoom, author, dates, revision), with `dirty_before`, when the
     /// save doesn't reach its destination and nothing was edited since. `None` for an export.
     undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>>,
