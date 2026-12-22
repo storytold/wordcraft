@@ -214,7 +214,6 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) -> bool {
                             Some(MINI_FONT_BOX),
                             Some(ControlSize::Sm),
                         );
-                        crate::ribbon::common::painted_ibeam_over(ui, &picked.edit.response);
                         follow_list(app, preview, &picked.preview, |f| Some(("format.font".to_string(), json!({"name": f}))));
                         if let Some(f) = &picked.picked {
                             let _ = app.run("format.font", json!({"name": f}));
@@ -234,7 +233,6 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) -> bool {
                                 .size(ControlSize::Sm)
                                 .show_at(ui, size_rect)
                         });
-                        crate::ribbon::common::painted_ibeam_over(ui, &combo.edit.response);
                         follow_list(app, preview, &combo.preview, |v| {
                             v.trim().parse::<f64>().ok().map(|x| ("format.size".to_string(), json!({"size": x})))
                         });

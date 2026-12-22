@@ -836,6 +836,9 @@ struct State {
     /// Content was skipped under an `AlternateContent` wrapper whose namespace stayed unresolved and no
     /// markup-compatibility wrapper was open: what the wrapper held was never examined.
     unresolved_alt_content: bool,
+    /// A `w:footnote` / `w:endnote` element was skipped inside an `AlternateContent` subtree of any kind
+    /// (folded by role into `note_loss`): a listing entry or definition there was never examined.
+    alt_skipped_note: (bool, bool),
     /// The `NOTE_*` collections an attribute or parent of unresolved namespace left unestablished.
     note_loss: u8,
     declared: Vec<Vec<String>>,
@@ -1382,6 +1385,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 };
                 let was_suppressed = state.alt_depth > 0;
                 state.unresolved_alt_content |= in_unresolved_alt(&state);
+                note_alt_skipped_note(&mut state, &id, was_suppressed);
                 let decls = declarations(&attrs);
                 state.declared.push(decls);
                 state.binding_entities.push(entity_declarations(&attrs));
@@ -1444,6 +1448,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 };
                 let was_suppressed = state.alt_depth > 0;
                 state.unresolved_alt_content |= in_unresolved_alt(&state);
+                note_alt_skipped_note(&mut state, &id, was_suppressed);
                 let decls = declarations(&attrs);
                 let entity_decls_own = entity_declarations(&attrs);
                 note_unresolved_element(&mut state, &mut id, &decls);
@@ -1878,6 +1883,15 @@ fn in_unresolved_alt(state: &State) -> bool {
     }
 
     state.alt_stack.iter().any(|c| !c.is_mc) && !state.alt_stack.iter().any(|c| c.is_mc)
+}
+
+/// Record a `w:footnote` / `w:endnote` skipped inside an `AlternateContent` subtree, resolved or not: a listing
+/// entry or definition there was never examined, so its collection is unestablished.
+fn note_alt_skipped_note(state: &mut State, id: &ElemId, suppressed: bool) {
+    if suppressed && id.w() {
+        state.alt_skipped_note.0 |= id.local == "footnote";
+        state.alt_skipped_note.1 |= id.local == "endnote";
+    }
 }
 
 /// Handle an `mc:AlternateContent` opening tag: bump the suppression depth, note it once per part,
@@ -4551,7 +4565,7 @@ pub(crate) const NOTE_ALL: u8 = 7;
 /// What an unresolved `footnote` / `endnote` element could be in a part of this role: a listing entry in settings, a
 /// definition in the matching notes part. An unresolved `endnote` is nothing to the footnote listing.
 fn note_loss(state: &State, role: PartRole) -> u8 {
-    let (footnote, endnote) = state.unresolved_note;
+    let (footnote, endnote) = (state.unresolved_note.0 || state.alt_skipped_note.0, state.unresolved_note.1 || state.alt_skipped_note.1);
     let any = role.conflicting();
     let mut loss = state.note_loss | if state.note_capped { NOTE_ALL } else { 0 };
     // A settings listing may sit inside an AlternateContent subtree skipped

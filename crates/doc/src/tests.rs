@@ -128,6 +128,25 @@ fn word_count_keeps_a_cjk_list_label_one_word() {
     assert_eq!(d.word_count(), 1 + 2);
 }
 
+/// #11481: numbered-list labels split at em and en dashes just like paragraph text.
+#[test]
+fn word_count_splits_numbered_list_labels_at_em_and_en_dashes() {
+    for dash in ['\u{2014}', '\u{2013}'] {
+        let mut d = Document::new();
+        let num_id = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+        let aid = d.numbering.num(num_id).expect("list num exists").abstract_id;
+        let a = Arc::make_mut(&mut d.numbering).abstracts.iter_mut().find(|a| a.id == aid).expect("abstract num exists");
+        a.levels[0].text = format!("Chapter %1{dash}Opening");
+        let mut p = Paragraph::with_text("Intro", CharProps::default());
+        p.props.numbering = Some(props::NumRef { num: num_id, level: 0 });
+        d.body = vec![Arc::new(Block::Para(p))];
+
+        let same_as_para = count_words(&format!("Chapter 1{dash}Opening Intro"));
+        assert_eq!(same_as_para, 4);
+        assert_eq!(d.word_count(), same_as_para, "dash U+{:04X}", dash as u32);
+    }
+}
+
 #[test]
 fn sections_and_section_mut() {
     let mut d = Document::from_text("a\nb\nc");

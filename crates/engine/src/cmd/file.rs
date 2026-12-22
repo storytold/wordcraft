@@ -95,7 +95,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure(),
         CommandSpec::new("file.save", "Save", "File", save)
             .key("Mod+S / Shift+F12 / Alt+Shift+F2")
-            .params(r#"{"path"?: string (required with `copy`), "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "metricFontNotices"?: bool (for a native PDF save, include the output's [core family, drawn family] pairs in the result), "copy"?: bool (write a copy at `path`, as File › Export does: the document keeps its own file, unsaved changes and save stamps; not with `password`), "flattenRadioControls"?: bool (a Word package copy only: a document with radio groups, which Word files cannot keep editable, is refused unless this and `copy` are both set; the copy then holds locked labels), "ifUnchanged"?: bool (AutoSave: refuse, writing nothing, if the document's own file was changed or removed by another program since it was opened or saved here)}"#)
+            .params(r#"{"path"?: string (required with `copy`), "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "metricFontNotices"?: bool (for a native PDF save, include the output's [core family, drawn family] pairs in the result), "copy"?: bool (write a copy at `path`, as File › Export does: the document keeps its own file, unsaved changes and save stamps; not with `password`), "flattenRadioControls"?: bool (a Word package copy only: a document with radio groups, which Word and RTF files cannot keep editable, is refused unless this and `copy` are both set; the copy then holds locked labels. An .xml or .rtf file is always refused), "ifUnchanged"?: bool (AutoSave: refuse, writing nothing, if the document's own file was changed or removed by another program since it was opened or saved here)}"#)
             .pure(),
         CommandSpec::new("file.saveAs", "Save As", "File", save_as).key(super::mac_or("F12 / Mod+Shift+S", "F12 / Alt+F2")).params(r#"{"path": string, "password"?: string, "markup"?: bool, "format"?: string (as file.save), "strict"?: bool (as file.save), "copy"?: bool (as file.save), "flattenRadioControls"?: bool (as file.save: needed with `copy` to save radio groups to a Word package as locked labels)}"#).pure(),
         // Pure: the password must not land in Repeat or a recorded macro, and it isn't an edit
@@ -486,17 +486,51 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let rewritten = exact.is_none() && !s.md_file.is_empty() && super::md_source::is_markdown_file(&path);
     let doc = copy.as_ref().unwrap_or(&s.doc);
     let mut metric_font_notices = None;
+    let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
+    // A save in a format that doesn't keep everything (plain text, Markdown, a page image) is a
+    // copy, except over the document's own file: a note.txt opened and saved is saved (#2376).
+    // A Markdown file saved as another one loses nothing its own save wouldn't: it moves there.
+    let own_file = s.path.as_deref() == Some(path.as_path());
+    let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
+    let saves_document =
+        own_file || markdown_to_markdown || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str());
+    #[cfg(not(target_arch = "wasm32"))]
+    let recovery_root = s.recovery_root().map(std::path::Path::to_path_buf);
+    #[cfg(not(target_arch = "wasm32"))]
+    let allow_in_place = allow_in_place_save(as_copy, encrypted, saves_document, &ext, recovery_root.is_some());
+    #[cfg(target_arch = "wasm32")]
+    let allow_in_place = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    let target = crate::io::DocumentSaveTarget { allow_in_place, recovery_root: recovery_root.as_deref() };
+    #[cfg(not(target_arch = "wasm32"))]
+    let recovery_events_before = crate::io::recovery_record_events();
+    #[cfg(not(target_arch = "wasm32"))]
     let written = match &exact {
-        Some(text) => crate::io::save_text_path_checked(&path, text, unchanged),
+        Some(text) => crate::io::save_text_path_checked_for_document(&path, text, unchanged, target),
         None if p::bool(v, "metricFontNotices") == Some(true) && path.to_string_lossy().to_ascii_lowercase().ends_with(".pdf") => {
             crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged).map(|(stamp, notices)| {
                 metric_font_notices = Some(notices);
                 stamp
             })
         }
-        None => crate::io::save_path_checked(&path, doc, password, &opts, unchanged),
+        None => crate::io::save_path_checked_for_document(&path, doc, password, &opts, unchanged, target),
     };
-    let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
+    #[cfg(not(target_arch = "wasm32"))]
+    if recovery_root.is_some() && (written.is_err() || crate::io::recovery_record_events() != recovery_events_before) {
+        // Rescan only when the save kept or registered a recovery record, or failed.
+        s.request_recovery_refresh();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let written = match &exact {
+        Some(text) => crate::io::save_text_path_checked_for_document(&path, text, unchanged, allow_in_place),
+        None if p::bool(v, "metricFontNotices") == Some(true) && path.to_string_lossy().to_ascii_lowercase().ends_with(".pdf") => {
+            crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged).map(|(stamp, notices)| {
+                metric_font_notices = Some(notices);
+                stamp
+            })
+        }
+        None => crate::io::save_path_checked_for_document(&path, doc, password, &opts, unchanged, allow_in_place),
+    };
     if written.is_err() || as_copy {
         (s.doc.settings.zoom, s.doc.core.last_modified_by, s.doc.core.created, s.doc.core.modified, s.doc.core.revision) = before_stamp;
     }
@@ -516,12 +550,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         result["copy"] = json!(true);
         return Ok(result);
     }
-    // A save in a format that doesn't keep everything (plain text, Markdown, a page image) is a
-    // copy, except over the document's own file: a note.txt opened and saved is saved (#2376).
-    // A Markdown file saved as another one loses nothing its own save wouldn't: it moves there.
-    let own_file = s.path.as_deref() == Some(path.as_path());
-    let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
-    if own_file || markdown_to_markdown || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str()) {
+    if saves_document {
         s.path = Some(path.clone());
         // The file this save wrote, not whatever is there by the time it is looked at again.
         s.disk_stamp = Some(stamp);
@@ -547,6 +576,13 @@ fn is_word_2003_file(_path: &std::path::Path) -> bool {
     false
 }
 
+/// Backed-up in-place fallback is only enabled for ordinary unencrypted document saves when a
+/// recovery store is active so headless CLI/MCP runs never write profile backups implicitly.
+#[cfg(not(target_arch = "wasm32"))]
+fn allow_in_place_save(as_copy: bool, encrypted: bool, saves_document: bool, ext: &str, has_recovery: bool) -> bool {
+    !as_copy && !encrypted && saves_document && ext != "pdf" && has_recovery
+}
+
 fn save_as(s: &mut Session, v: &Value) -> CmdResult {
     if p::str(v, "path").is_none() {
         s.push_ui_request(json!({"open": "saveAs"}));
@@ -568,18 +604,25 @@ fn radio_copy_is_open_file(open: &std::path::Path, output: &std::path::Path) -> 
 
 /// Guard a radio conversion before either the native or browser save mutates session state.
 pub fn radio_export_warning(doc: &wordcraft_doc::Document, name: &str, params: &Value) -> Result<Option<&'static str>, String> {
-    let ext = std::path::Path::new(name).extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+    // The writer's reading of the name, so a file named only `.rtf` or `.xml` is refused as it is written.
+    let ext = crate::io::ext_of(name);
     let word_package = crate::io::is_word_package(&ext);
-    if !(word_package || ext == "xml") || !doc.has_radio_controls() {
+    // RTF has no radio groups either, and a save to it adopts the RTF file as the document's own
+    // (#11444): refused like an .xml file, so the loss is never taken for a save.
+    if !(word_package || matches!(ext.as_str(), "xml" | "rtf")) || !doc.has_radio_controls() {
         return Ok(None);
     }
     if !word_package || p::bool(params, "copy") != Some(true) || p::bool(params, "flattenRadioControls") != Some(true) {
         let advice = if word_package {
             "Save as ODT, or use File › Export to make a Word copy with locked radio choices (automation: set `copy` and `flattenRadioControls`)."
+                .to_string()
         } else {
-            "Save as ODT, or use File › Export to make a .docx copy with locked radio choices instead (automation: set `copy` and `flattenRadioControls`); an .xml file cannot hold them."
+            format!(
+                "Save as ODT, or use File › Export to make a .docx copy with locked radio choices instead (automation: set `copy` and `flattenRadioControls`); an .{ext} file cannot hold them."
+            )
         };
-        return Err(format!("Word files cannot keep editable radio groups. {advice}"));
+        let what = if ext == "rtf" { "RTF files" } else { "Word files" };
+        return Err(format!("{what} cannot keep editable radio groups. {advice}"));
     }
     Ok(Some("Radio choices in the Word copy are locked labels. Save as ODT to keep editable groups."))
 }
@@ -1006,4 +1049,21 @@ fn layout_summary(s: &mut Session, _: &Value) -> CmdResult {
         .collect();
     let caret = l.caret_on(&s.sel.focus, s.page_hint).map(|c| json!({"page": c.page, "x": c.x, "y": c.top, "h": c.height}));
     Ok(json!({"pages": pages, "caret": caret, "ms": l.ms}))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_saves_without_recovery_never_enable_in_place_profile_backups() {
+        let s = Session::new(Document::from_text("CLI doc"));
+        assert!(s.recovery_root().is_none());
+        assert!(!allow_in_place_save(false, false, true, "docx", s.recovery_root().is_some()));
+        assert!(allow_in_place_save(false, false, true, "docx", true));
+        assert!(!allow_in_place_save(true, false, true, "docx", true));
+        assert!(!allow_in_place_save(false, true, true, "docx", true));
+        assert!(!allow_in_place_save(false, false, true, "pdf", true));
+        assert!(!allow_in_place_save(false, false, false, "png", true));
+    }
 }
