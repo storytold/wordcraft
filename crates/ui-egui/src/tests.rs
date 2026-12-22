@@ -3477,7 +3477,7 @@ fn web_undo_stays_unsaved_when_the_file_may_hold_something_else() {
             saves.finish(older, Ended::Saved);
         }),
         ("a format that doesn't keep everything", "novel.txt", |a, saves| {
-            a.execute("file.save", json!({})).unwrap();
+            a.execute("file.saveAs", json!({"path": "novel.txt"})).unwrap();
             saves.finish(saves.last(), Ended::Saved);
         }),
         ("another document saved under its name", "novel.docx", |a, saves| {

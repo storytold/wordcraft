@@ -35,7 +35,7 @@ fn undo_and_redo_to_what_the_file_holds_leave_nothing_to_save() {
     assert!(s.dirty);
     // The file holds this once it is saved, and no longer what was opened.
     run(&mut s, "file.save", json!({}));
-    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "para.align", json!({"value": "center"}));
     run(&mut s, "edit.undo", json!({}));
     assert!(!s.dirty, "as it was saved");
     run(&mut s, "edit.undo", json!({}));
