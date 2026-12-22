@@ -1209,24 +1209,40 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
 /// it down.
 pub fn grow_to_floor(row: &mut RowLayout, room: f32) {
     let height = row.floor.min(room);
-    // Also rejects NaN.
-    if !(row.height > 0.0 && height.is_finite() && height > row.height + 0.01) {
+    // `min` returns the other side of a NaN, so both are checked.
+    if !(row.height > 0.0 && row.floor.is_finite() && !room.is_nan() && height > row.height + 0.01) {
         return;
     }
     let (old, grow) = (row.height, height - row.height);
     let to_bottom = |y: f32| y >= old - 0.01;
+    // Only the row's own cells grow: their areas, their shading (as big as an area) and their
+    // borders (across a whole cell or along its side). A table, or a shaded or bordered paragraph,
+    // that ends at the part's bottom keeps its height.
+    let depth = row.items.iter().filter_map(|it| if let Placed::Cell { table, .. } = it { Some(table.0.len()) } else { None }).min();
+    let own: Vec<Rect> = row
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Cell { rect, table, .. } if Some(table.0.len()) == depth => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    let across = |a: f32, b: f32| own.iter().any(|r| a.min(b) <= r.x + 0.01 && a.max(b) >= r.right() - 0.01);
+    let along = |x: f32| own.iter().any(|r| (x - r.x).abs() < 0.01 || (x - r.right()).abs() < 0.01);
     for it in &mut row.items {
         match it {
-            Placed::Fill { rect, .. } | Placed::Cell { rect, .. } if rect.y <= 0.01 && to_bottom(rect.bottom()) => rect.h += grow,
-            Placed::Rule { y0, y1, .. } => {
+            Placed::Fill { rect, .. } | Placed::Cell { rect, .. } if rect.y <= 0.01 && to_bottom(rect.bottom()) && own.contains(rect) => {
+                rect.h += grow;
+            }
+            Placed::Rule { x0, y0, x1, y1, .. } => {
                 if (*y0 - *y1).abs() < 0.01 {
-                    if to_bottom(*y0) {
+                    if to_bottom(*y0) && across(*x0, *x1) {
                         *y0 += grow;
                         *y1 += grow;
                     }
-                } else if *y1 >= *y0 && to_bottom(*y1) {
+                } else if *y1 >= *y0 && to_bottom(*y1) && along(*x0) {
                     *y1 += grow;
-                } else if *y0 > *y1 && to_bottom(*y0) {
+                } else if *y0 > *y1 && to_bottom(*y0) && along(*x0) {
                     *y0 += grow;
                 }
             }
