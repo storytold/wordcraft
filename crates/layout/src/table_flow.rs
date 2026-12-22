@@ -1,4 +1,5 @@
 use super::boxes::{BoxInput, clear_of_float_tables, layout_box};
+use super::cell_feet::{CellFeet, LineRoom, content_top, nested_cells};
 use super::ctx::{Ctx, with_pct_base};
 use super::floats::{AreaKind, WrapArea, align_in, body_wraps, rel_exclusions};
 use super::flow::again;
@@ -172,6 +173,8 @@ fn row_keeps_next(row: &table::RowLayout) -> bool {
 struct NestedKeep<'a> {
     top: f32,
     bottom: f32,
+    /// What the cells around its table keep below their text.
+    around: f32,
     /// The first row below header rows, when they stay with its start (Word 2013 layout).
     body: Option<NestedStart<'a>>,
 }
@@ -183,9 +186,17 @@ struct NestedStart<'a> {
     whole: bool,
     /// Where its least height (at least) ends.
     least: f32,
-    /// The topmost lines of each of its cells: their paragraph, line range and top. Turned text
-    /// isn't among them (see [`NestedStart::starts_above`]).
-    cells: std::collections::BTreeMap<usize, (&'a ParaLayout, (usize, usize), f32)>,
+    /// The topmost lines of each of its cells. Turned text isn't among them (see
+    /// [`NestedStart::starts_above`]).
+    cells: std::collections::BTreeMap<u32, FirstLines<'a>>,
+}
+
+/// The topmost lines of a cell: their paragraph, line range and top, and what they need below them.
+struct FirstLines<'a> {
+    para: &'a ParaLayout,
+    lines: (usize, usize),
+    y: f32,
+    room: LineRoom,
 }
 
 impl NestedStart<'_> {
@@ -203,10 +214,10 @@ impl NestedStart<'_> {
             return false;
         }
         let mut kept = false;
-        for &(para, (l0, l1), y) in self.cells.values() {
-            if table::line_split(para, (l0, l1), y, limit, None, false) > l0 {
+        for &FirstLines { para, lines, y, room } in self.cells.values() {
+            if room.split(para, lines, y, limit, false) > lines.0 {
                 kept = true;
-            } else if y < limit - 0.01 {
+            } else if content_top(para, lines.0, y) < limit - 0.01 {
                 return false;
             }
         }
@@ -217,29 +228,33 @@ impl NestedStart<'_> {
 impl NestedKeep<'_> {
     /// Whether a page ending at `limit` cuts it, or leaves header rows without the row below them.
     fn is_cut(&self, limit: f32) -> bool {
-        self.top < limit && (self.bottom > limit + 0.01 || self.body.as_ref().is_some_and(|b| !b.starts_above(limit)))
+        self.top + self.around < limit && (self.bottom > limit + 0.01 || self.body.as_ref().is_some_and(|b| !b.starts_above(limit)))
     }
 }
 
 /// A row of a nested table in an outer row being split.
 struct NestedRow<'a> {
     top: f32,
-    /// A vertically merged cell runs past its own row, so a row ends where its shortest cell does.
+    /// Where a page must end for the row to stay: what the cells around its table keep below
+    /// their text (`around`) is included. A vertically merged cell runs past its own row, so a row
+    /// ends where its shortest cell does.
     bottom: f32,
+    around: f32,
     row: &'a wordcraft_doc::Row,
     /// One of the header rows its table starts with.
     header: bool,
     /// The row right below them.
     below_headers: bool,
-    /// Where its lowest line ends. Turned text doesn't count: Word wraps it to the height the
-    /// row's other text gives it, so it never makes a header row reach further down (measured
-    /// in modes 14 and 15).
+    /// Where a page must end for all its lines to stay. Turned text doesn't count: Word wraps it
+    /// to the height the row's other text gives it, so it never makes a header row reach further
+    /// down (measured in modes 14 and 15).
     text_bottom: f32,
-    cells: std::collections::BTreeMap<usize, (&'a ParaLayout, (usize, usize), f32)>,
+    cells: std::collections::BTreeMap<u32, FirstLines<'a>>,
 }
 
-/// The rows of the tables nested in the outer row `row`, by story, table and row number, as they
-/// lie when its cells run from their tops (a split runs a cell aligned to the middle or bottom so).
+/// The rows of the tables nested in the outer row `row`, when one of them is a header row or can't
+/// split, by story, table and row number, as they lie when its cells run from their tops (a split
+/// runs a cell aligned to the middle or bottom so).
 fn nested_rows<'a>(
     doc: &'a wordcraft_doc::Document,
     row: &'a table::RowLayout,
@@ -248,14 +263,14 @@ fn nested_rows<'a>(
     let Some(own) = row.items.iter().filter_map(|it| if let Placed::Cell { table, .. } = it { Some(table.0.len()) } else { None }).min() else {
         return rows;
     };
-    let mut shift = vec![0.0f32; row.items.len()];
-    for cell in &row.cells {
-        if let Some(al) = &cell.align {
-            shift.get_mut(cell.content.clone()).into_iter().flatten().for_each(|d| *d = al.dy);
-        }
-    }
+    // The items of a cell, and how far a split moves each up.
+    let items = |c: &'a table::CellPart| {
+        let dy = c.align.as_ref().map_or(0.0, |al| al.dy);
+        let items = row.items.get(c.items.clone()).unwrap_or(&[]);
+        (c.items.start..).zip(items).map(move |(i, it)| (it, if c.content.contains(&i) { dy } else { 0.0 }))
+    };
     let mut headers = std::collections::BTreeMap::new();
-    for (it, &dy) in row.items.iter().zip(&shift) {
+    for (it, dy) in row.cells.iter().flat_map(items) {
         let Placed::Cell { rect, table, row: r, story, .. } = it else { continue };
         if table.0.len() <= own {
             continue;
@@ -267,6 +282,7 @@ fn nested_rows<'a>(
         let nested = rows.entry((*story, table.0.as_slice(), *r)).or_insert_with(|| NestedRow {
             top,
             bottom,
+            around: 0.0,
             row: props,
             header: *r < first_body,
             below_headers: first_body > 0 && *r == first_body,
@@ -276,21 +292,34 @@ fn nested_rows<'a>(
         nested.top = nested.top.min(top);
         nested.bottom = nested.bottom.min(bottom);
     }
-    if !rows.values().any(|r| r.row.props.header) {
+    // Without either, nothing stays whole for the rows' sake.
+    if !rows.values().any(|r| r.row.props.header || r.row.props.cant_split) {
+        rows.clear();
         return rows;
     }
-    // The lines of the header rows and the rows below them, those of tables deeper in included.
-    for (it, &dy) in row.items.iter().zip(&shift) {
+    // What the cells around each row's table keep below it, and the rows' lines, those of tables
+    // deeper in included.
+    let feet: Vec<CellFeet> = row.cells.iter().map(|c| CellFeet::new(row.items.get(c.items.clone()).unwrap_or(&[]), own, c.end)).collect();
+    for (feet, (it, dy)) in row.cells.iter().zip(&feet).flat_map(|(c, feet)| items(c).map(move |it| (feet, it))) {
+        if let Placed::Cell { table, row: r, story, .. } = it
+            && let Some(nested) = rows.get_mut(&(*story, table.0.as_slice(), *r))
+            && nested.around == 0.0
+        {
+            nested.around = feet.below(*story, &table.0);
+            nested.bottom += nested.around;
+        }
         let (Placed::Lines { story, path, .. }, Some((para, l0, l1, y))) = (it, table::text_lines(it)) else { continue };
-        let y = y - dy;
-        // A path goes table, row, cell, table, row, cell, … paragraph.
-        for depth in (own + 3..path.0.len().saturating_sub(2)).step_by(3) {
-            let (Some(table), Some(&r), Some(&c)) = (path.0.get(..depth), path.0.get(depth), path.0.get(depth + 1)) else { break };
+        let (y, room) = (y - dy, feet.room(it).moved_up(dy));
+        for (table, r, c) in nested_cells(&path.0, own) {
             let Some(nested) = rows.get_mut(&(*story, table, r as usize)) else { continue };
-            nested.text_bottom = nested.text_bottom.max(crate::item_bottom(y, para, l0, l1).unwrap_or(y));
-            let first = nested.cells.entry(c as usize).or_insert((para, (l0, l1), y));
-            if y < first.2 {
-                *first = (para, (l0, l1), y);
+            nested.text_bottom = nested.text_bottom.max(room.bottom(para, (l0, l1), y));
+            let lines = FirstLines { para, lines: (l0, l1), y, room };
+            match nested.cells.entry(c) {
+                std::collections::btree_map::Entry::Occupied(mut first) if y < first.get().y => *first.get_mut() = lines,
+                std::collections::btree_map::Entry::Occupied(_) => {}
+                std::collections::btree_map::Entry::Vacant(none) => {
+                    none.insert(lines);
+                }
             }
         }
     }
@@ -309,13 +338,13 @@ fn nested_keeps<'a>(doc: &'a wordcraft_doc::Document, row: &'a table::RowLayout)
     // The header rows of the table being read, and where they are in `keeps`: rows come by table.
     let mut block: Option<((StoryRef, &[u32]), usize)> = None;
     for ((story, table, _), nested) in nested_rows(doc, row) {
-        let NestedRow { top, bottom, .. } = nested;
+        let NestedRow { top, bottom, around, .. } = nested;
         if nested.row.props.cant_split {
-            keeps.push(NestedKeep { top, bottom, body: None });
+            keeps.push(NestedKeep { top, bottom, around, body: None });
         }
         if !modern {
             if nested.row.props.header {
-                keeps.push(NestedKeep { top, bottom: nested.text_bottom.min(bottom), body: None });
+                keeps.push(NestedKeep { top, bottom: nested.text_bottom.min(bottom), around, body: None });
             }
             continue;
         }
@@ -329,7 +358,7 @@ fn nested_keeps<'a>(doc: &'a wordcraft_doc::Document, row: &'a table::RowLayout)
             }
             None if nested.header => {
                 block = Some(((story, table), keeps.len()));
-                keeps.push(NestedKeep { top, bottom, body: None });
+                keeps.push(NestedKeep { top, bottom, around, body: None });
             }
             _ => {}
         }
@@ -359,7 +388,7 @@ fn nested_keep_cut(doc: &wordcraft_doc::Document, row: &table::RowLayout, room: 
     let mut cut = room;
     for keep in keeps {
         if keep.is_cut(cut - below) {
-            cut = keep.top + below;
+            cut = keep.top + keep.around + below;
         }
     }
     cut
