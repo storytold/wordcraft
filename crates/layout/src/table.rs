@@ -131,6 +131,20 @@ fn valign_offset(valign: VAlign, span: f32, align_h: f32) -> f32 {
     }
 }
 
+/// The across-cell reach of a turned cell's laid-out box, cutting at the hidden end-of-cell mark
+/// when `w:hideMark` is set (matching the horizontal cell path).
+fn turned_across(cell: &wordcraft_doc::table::Cell, layout: &BoxLayout) -> f32 {
+    let mut height = layout.height;
+    if cell.props.hide_mark {
+        if cell.blocks.last().and_then(|b| b.as_para()).is_some_and(|p| p.text.is_empty()) {
+            height = layout.last_top;
+        } else if let Some(top) = layout.mark_top {
+            height = top;
+        }
+    }
+    height.max(layout.floats_bottom)
+}
+
 /// Rotate and position `items` inside a turned cell whose lines span `len` vertically and
 /// `across` horizontally.
 fn place_turned(items: &mut [Placed], frame: TurnedFrame, len: f32, across: f32) {
@@ -251,10 +265,19 @@ pub(crate) const MEASURE_WIDE: f32 = 15_840.0;
 /// What an empty cell's text needs (about a paragraph mark), points.
 const EMPTY_TEXT: f32 = 12.0;
 
+/// Paragraph indents alone take no content width in a cell. An empty list item still
+/// has a label, including when its numbering comes from a paragraph style.
+fn empty_unnumbered(p: &Paragraph, doc: &wordcraft_doc::Document) -> bool {
+    p.text.is_empty() && p.props.numbering.or_else(|| doc.styles.resolve_para(&p.props).numbering).is_none_or(|n| n.num == 0)
+}
+
 /// What one paragraph needs: the longest run of text without a break opportunity (`min`) and
 /// its longest line when nothing wraps (`max`), indents included.
 fn measure_para(p: &wordcraft_doc::Paragraph, env: &crate::para::ParaEnv) -> (f32, f32) {
     use crate::para::ClKind;
+    if empty_unnumbered(p, env.doc) {
+        return (0.0, 0.0);
+    }
     let pl = crate::para::layout_para(p, env);
     let rp = &pl.rp;
     let indents = rp.indent_left.max(0.0) + rp.indent_right.max(0.0) + rp.indent_first.max(0.0);
@@ -909,7 +932,7 @@ impl TableLayout {
                         let text = self.cell_text.iter().find(|(r, _)| *r == tn.region).map(|(_, c)| c);
                         let now = (std::mem::replace(&mut ctx.counters, tn.snap.0.clone()), std::mem::replace(&mut ctx.eq_count, tn.snap.1));
                         let mut b = layout_box(ctx, BoxInput::cell(StoryRef::Body, &cell.blocks, &cpath, new_len, text, 1));
-                        let across = b.height.max(b.floats_bottom);
+                        let across = turned_across(cell, &b);
                         (ctx.counters, ctx.eq_count) = now;
                         place_turned(&mut b.items, tn.frame, new_len, across);
                         items.extend(b.items);
@@ -1066,7 +1089,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 let wrapped = preferred.filter(|_| !ctx.boxes.inside() && at_least).filter(|h| {
                     let probe = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, *h, text, depth));
                     (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
-                    probe.height.max(probe.floats_bottom) <= cw + 0.01
+                    turned_across(cell, &probe) <= cw + 0.01
                 });
                 let len = match (row.props.height, row.props.height_rule, wrapped) {
                     (Some(h), HeightRule::Exact, _) if h > 0.0 => (h + row_bottom - insets).clamp(4.0, TURNED_LIMIT),
@@ -1078,7 +1101,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     }
                 };
                 let prev_nums = ctx.num_log.replace(Vec::new());
-                let BoxLayout { items, height, floats_bottom, .. } = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
+                let layout = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
                 let nums = ctx.num_log.take().unwrap_or_default();
                 ctx.num_log = prev_nums.map(|mut prev| {
                     for &num in &nums {
@@ -1088,12 +1111,13 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     }
                     prev
                 });
-                let across = height.max(floats_bottom);
+                let across = turned_across(cell, &layout);
+                let items = layout.items;
                 let snap = (snap.0.subset(&ctx.numbering, &nums), snap.1);
                 turned = Some(Turned { turn, len, across, snap, region, ci, top: margins[0] + band_t });
                 (items, len)
             } else {
-                let BoxLayout { mut items, mut height, floats_bottom, last_top, table_areas, .. } = layout_box(
+                let BoxLayout { mut items, mut height, floats_bottom, last_top, mark_top, table_areas, .. } = layout_box(
                     ctx,
                     BoxInput {
                         context: BoxContext::Cell { text, left: -margins[1], right: x1 - x0 - margins[1], clamp: true },
@@ -1106,7 +1130,11 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     height = last_top;
                 } else {
                     collapsed = false;
-                    if hide_end_mark_below_float(&cell.blocks, &mut items, EndMark { depth: cpath.len(), last_top, areas: &table_areas }) {
+                    // Nor does the mark's own line after a closing line break, with the space
+                    // after (Word: "text<w:br/>¶" rows are as tall as their text, 0 or 12pt after).
+                    if let Some(top) = mark_top.filter(|_| cell.props.hide_mark) {
+                        height = top;
+                    } else if hide_end_mark_below_float(&cell.blocks, &mut items, EndMark { depth: cpath.len(), last_top, areas: &table_areas }) {
                         height = last_top;
                     }
                 }
@@ -1401,7 +1429,8 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     // Same list numbers as the first layout: lay it out from the same counters.
                     let now = (std::mem::replace(&mut ctx.counters, tn.snap.0), std::mem::replace(&mut ctx.eq_count, tn.snap.1));
                     let b = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
-                    (cell_items, across) = (b.items, b.height.max(b.floats_bottom));
+                    across = turned_across(cell, &b);
+                    cell_items = b.items;
                     (ctx.counters, ctx.eq_count) = now;
                     save
                 } else {
@@ -1956,14 +1985,20 @@ fn align_in_part(
     let mut kept = f32::MIN;
     for (((items, splits), _), end) in cells.iter().zip(splits).zip(realign).zip(ends.iter()).filter(|((_, al), _)| al.is_none()) {
         // No further than the cell's content: its last paragraph may have dropped its space after.
-        let end = end.unwrap_or(f32::MAX);
+        let stop = end.unwrap_or(f32::MAX);
         for (it, &split) in items.iter().zip(splits) {
             let bottom = match (it.turned_bounds(), it) {
                 (Some(r), _) => Some(r.bottom()),
+                // A hidden end-of-cell mark kept with its paragraph ends at the cell's content end.
+                (None, Placed::Lines { para, l0, y, .. })
+                    if split > *l0 && split == para.lines.len() && end.is_some_and(|e| hidden_mark(para, (*l0, split - 1), *y, e)) =>
+                {
+                    *end
+                }
                 // A paragraph kept whole ends with its space after.
                 (None, Placed::Lines { para, l0, y, .. }) if split > *l0 => crate::item_bottom(*y, para, *l0, split)
                     .filter(|&b| b <= limit + 0.01)
-                    .map(|b| if split == para.lines.len() { (b + para.rp.space_after).min(end.max(b)).min(limit) } else { b }),
+                    .map(|b| if split == para.lines.len() { (b + para.rp.space_after).min(stop.max(b)).min(limit) } else { b }),
                 (None, Placed::Image { rect, .. } | Placed::Shape { rect, .. } | Placed::Graphic { rect, .. } | Placed::Clip { rect, .. }) => {
                     Some(rect.bottom())
                 }
@@ -2021,7 +2056,11 @@ fn line_split(para: &ParaLayout, (l0, l1): (usize, usize), y: f32, limit: f32, e
     let mut k = l0;
     while k < l1 {
         let Some(bottom) = crate::item_bottom(y, para, l0, k + 1) else { break };
-        let bottom = if k + 1 == n { end.map_or(bottom, |e| e.max(bottom)) } else { bottom };
+        let bottom = match end {
+            Some(e) if hidden_mark(para, (l0, k), y, e) => e,
+            Some(e) if k + 1 == n => e.max(bottom),
+            _ => bottom,
+        };
         if bottom > limit + 0.01 {
             break;
         }
@@ -2089,6 +2128,13 @@ fn cell_picture(pic: &wordcraft_doc::props::CellPicture, rect: Rect, story: Stor
         }
         _ => Vec::new(),
     }
+}
+
+/// Whether line `k` of `para` (placed with line `l0`'s top at `y`) is a hidden end-of-cell mark
+/// alone on its line after a closing break: it starts at or below the cell's content `end`, so it
+/// ends there, above it, and takes no room.
+fn hidden_mark(para: &ParaLayout, (l0, k): (usize, usize), y: f32, end: f32) -> bool {
+    crate::boxes::mark_alone(para, k) && para.lines.get(k).zip(para.lines.get(l0)).is_some_and(|(l, f)| y + l.top - f.top >= end - 0.01)
 }
 
 /// The parts of `r` above `cut` and below it, the latter moved up by `shift` (onto the
@@ -2203,6 +2249,7 @@ fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth
     let (mut lo, mut hi) = (0.0f32, 0.0f32);
     for b in blocks.iter() {
         let (l, h) = match &**b {
+            Block::Para(p) if empty_unnumbered(p, ctx.doc) => (0.0, 0.0),
             Block::Para(p) => {
                 let label = list_level(ctx, p).map(|l| (String::new(), l));
                 ctx.para_measured(p, UNBOUNDED, text, label, para_content)

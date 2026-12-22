@@ -251,6 +251,7 @@ impl Session {
         let ime_caret_before = self.current_ime_caret_state();
         let rev_before = self.rev;
         self.run_depth = self.run_depth.saturating_add(1);
+        let _anchor_command = mutates.then(|| self.suspend_text_box_anchor_reuse_for_command());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match crate::cmd::canvas::member_command(self, id, params) {
             Some(r) => r,
             None => crate::cmd::column::dispatch(self, id, mutates, run, params),

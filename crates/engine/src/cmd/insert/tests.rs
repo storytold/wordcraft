@@ -272,6 +272,23 @@ fn creating_a_header_is_an_undoable_protected_edit() {
     assert_eq!(s.undo_labels().len(), steps);
 }
 
+/// Going into a header or footer that is there and out again leaves a saved document saved, so
+/// closing it asks nothing.
+#[test]
+fn a_visit_to_an_existing_header_or_footer_leaves_no_unsaved_changes() {
+    let mut s = two_pages();
+    for (insert, edit) in [("insert.header", "insert.editHeader"), ("insert.footer", "insert.editFooter")] {
+        let made = s.run(insert, &json!({"text": "Draft"})).unwrap()["story"].as_u64().unwrap();
+        s.run("insert.closeHeader", &json!({})).unwrap();
+        s.dirty = false; // as a save leaves it
+        let entered = s.run(edit, &json!({"page": 1})).unwrap()["story"].as_u64().unwrap();
+        assert_eq!(entered, made, "{edit} enters the story that {insert} made");
+        assert!(s.in_header_footer(), "{edit} goes into the one that is there");
+        s.run("insert.closeHeader", &json!({})).unwrap();
+        assert!(!s.dirty, "{edit} marked the document as edited");
+    }
+}
+
 /// #960 review: a new header still empty isn't saved, even while it is open; and one an Undo
 /// brings back after closing is taken away on the next close.
 #[cfg(not(target_arch = "wasm32"))]

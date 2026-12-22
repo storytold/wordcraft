@@ -750,6 +750,62 @@ fn accepted_two_sided_choice_applies_to_its_submission_over_the_draft_choice() {
     assert!(second.driver_settings.is_none());
 }
 
+#[test]
+fn printing_another_document_keeps_driver_properties_error_and_accepted_settings() {
+    // 1. A driver failure on document A stays active after printing document B in the same window.
+    let rec = Recorder::new(Reply::Sent).with_printers(["Test queue"]);
+    let mut h = print_page_harness(None, &rec);
+    h.state_mut().windows.single();
+    let doc_a = h.state().session.document_id();
+    h.state_mut().services.print_properties = Some(Box::new(|_, _, _| Err("driver unavailable".into())));
+    let ctx = h.ctx.clone();
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    crate::printing::request_properties(h.state_mut(), &ctx);
+    h.state_mut().show_print_properties(&ctx);
+    assert_eq!(h.state_mut().run("ui.printSettings", json!({})).unwrap()["ready"], false);
+
+    h.state_mut().run("file.new", json!({})).unwrap();
+    assert_ne!(h.state().session.document_id(), doc_a);
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+    assert_eq!(rec.sent_count(), 1);
+
+    h.state_mut().session.switch_document(doc_a).unwrap();
+    h.state_mut().run("file.print", json!({})).unwrap();
+    assert_eq!(h.state_mut().run("ui.printSettings", json!({})).unwrap()["ready"], false);
+    assert!(h.state_mut().run("ui.printSubmit", json!({})).is_err(), "document A must stay blocked");
+
+    // 2. Printing document B does not receive document A's accepted driver settings.
+    let rec = Recorder::new(Reply::Sent).with_printers(["Test queue"]);
+    let mut h = print_page_harness(None, &rec);
+    h.state_mut().windows.single();
+    let doc_a = h.state().session.document_id();
+    h.state_mut().services.print_properties = Some(Box::new(|job, _, _| {
+        job.driver_settings = Some(two_sided_settings("Test queue", 2));
+        Ok(true)
+    }));
+    let ctx = h.ctx.clone();
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    crate::printing::request_properties(h.state_mut(), &ctx);
+    h.state_mut().show_print_properties(&ctx);
+
+    // Open document B while staying on the Print page, print B, then switch back to A.
+    h.state_mut().run("file.new", json!({})).unwrap();
+    assert_ne!(h.state().session.document_id(), doc_a);
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+
+    let jobs = rec.job_options.lock().unwrap();
+    let [job_b] = jobs.as_slice() else {
+        panic!("expected one job, got {}", jobs.len());
+    };
+    assert!(job_b.driver_settings.is_none(), "document B must not receive document A's settings");
+}
+
 /// A job message that arrives without the app's own `print_feedback` acting on it (a submitted job
 /// would close the Print page); what the window has said is set by the test.
 fn set_print_message(h: &mut egui_kittest::Harness<'_, WordApp>, message: Option<Feedback>) {

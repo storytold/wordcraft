@@ -8,10 +8,10 @@ use super::{
 use wordcraft_doc::para::OBJ;
 
 /// Parameters for `review.compare`.
-pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}; pre-existing tracked deletions in both inputs are accepted before diffing"#;
+pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables and fields, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}; pre-existing tracked deletions in both inputs are accepted before diffing"#;
 
 /// Parameters for `review.combine`.
-pub(super) const COMBINE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
+pub(super) const COMBINE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables and fields, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
 
 /// What Compare / Combine compares (the More >> settings of Word's dialog).
 struct CompareOptions {
@@ -60,7 +60,8 @@ const MAX_CHAR_DIFF: usize = 2000;
 /// Compare the current document (original, or `original` from a file) with a revised one:
 /// pre-existing tracked deletions in both inputs are accepted before diffing, and the result shows
 /// the differences as tracked insertions, deletions and formatting changes, labelled with `author`. Options Word offers that the comparison can't honour yet (moves, comments,
-/// headers and footers, text boxes, fields) are accepted and listed in the result. Footnotes and
+/// headers and footers, text boxes) are accepted and listed in the result; tables and fields are
+/// always compared. Footnotes and
 /// endnotes are compared by default (`footnotes`: true), tracking edits, insertions, deletions,
 /// and paragraph formatting changes within note stories.
 /// When character-level comparison is requested (`"level": "character"`) but any paragraph exceeds
@@ -110,8 +111,7 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
         word_level_explicit: matches!(level, Some("word")),
     };
     let compare_notes = p::bool(v, "footnotes").unwrap_or(true);
-    let mut not_honoured: Vec<&str> =
-        ["moves", "comments", "headersFooters", "textBoxes", "fields"].into_iter().filter(|k| v.get(*k).is_some()).collect();
+    let mut not_honoured: Vec<&str> = ["moves", "comments", "headersFooters", "textBoxes"].into_iter().filter(|k| v.get(*k).is_some()).collect();
     let author = p::str(v, "author").map(str::trim).filter(|a| !a.is_empty()).map(str::to_string).unwrap_or_else(|| s.author.clone());
     let date = crate::cmd::now_iso();
     let mut budget = MAX_COMPARE_CELLS;
@@ -399,8 +399,7 @@ fn merge_deleted_mark_chain(
         return tail;
     };
 
-    let (tail_revs, tail_section) =
-        chain.get(tail_idx).and_then(|b| b.as_para()).map(|p| ((p.mark.ins, p.mark.del), p.section.clone())).unwrap_or_default();
+    let (tail_mark, tail_section) = chain.get(tail_idx).and_then(|b| b.as_para()).map(|p| (p.mark.clone(), p.section.clone())).unwrap_or_default();
     let slice = chain.get(first_idx..).unwrap_or_default();
     let total_text: usize = slice.iter().filter_map(|b| b.as_para()).map(|p| p.text.len()).sum();
     let total_runs: usize = slice.iter().filter_map(|b| b.as_para()).map(|p| p.runs.len()).sum();
@@ -424,7 +423,7 @@ fn merge_deleted_mark_chain(
             merged.objects.extend(p.objects);
         }
     }
-    (merged.mark.ins, merged.mark.del) = tail_revs;
+    merged.mark = tail_mark;
     merged.section = tail_section;
     for sec in &removed_sections {
         if let Some(dst) = merged.section.as_deref_mut() {
@@ -1202,13 +1201,20 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     if !same_objects(&doc.parts, ctx.opts, pa, pb) {
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
-                        out.push(para_block(word_diff(doc, pa, pb, ctx)));
-                        ctx.changes = ctx.changes.saturating_add(1);
+                        let p = word_diff(doc, pa, pb, ctx);
+                        // Plain revised text that shows every field unchanged leaves the paragraph as it was.
+                        if !(ctx.plain_revised && p == *pa) {
+                            ctx.changes = ctx.changes.saturating_add(1);
+                        }
+                        out.push(para_block(p));
                     } else {
                         let mut p = pb.clone();
                         // `revised.revisions` is not imported into `doc.revisions`, so source
                         // revision marks must be cleared before formatting comparison or output.
                         strip_para_revisions(&mut p, ctx.preserve_del);
+                        if ctx.preserve_del.is_some() && preserve_base_para_pending_deletions(pa, &mut p, ctx.opts) {
+                            ctx.changes = ctx.changes.saturating_add(1);
+                        }
                         if ctx.opts.formatting && pa.text == p.text {
                             if crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date) {
                                 ctx.changes = ctx.changes.saturating_add(1);
@@ -1217,6 +1223,12 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                                 && let Some(ch) = preserve_base_fmt(sb, sa, strip_section_props, |s| &s.fmt_change)
                             {
                                 sa.fmt_change = Some(ch);
+                                p.touch();
+                            }
+                            if p.props.num_change.is_none()
+                                && let Some(nc) = pa.props.num_change.as_ref().filter(|_| pa.props.formatting() == p.props.formatting())
+                            {
+                                p.props.num_change = Some(nc.clone());
                                 p.touch();
                             }
                         }
@@ -2143,6 +2155,13 @@ fn diff_matched_table(
             {
                 preserve_base_table_fmt_changes(ta, t);
             }
+            if ctx.preserve_del.is_some()
+                && table_has_pending_deletions(ta)
+                && let Block::Table(t) = Arc::make_mut(&mut blk)
+            {
+                let kept = preserve_base_table_pending_deletions(ta, t, ctx.opts);
+                ctx.changes = ctx.changes.saturating_add(kept);
+            }
             out.push(blk);
         } else if let Some(x) = a {
             out.push(x.clone());
@@ -2159,15 +2178,16 @@ fn diff_matched_table(
     }
 }
 
-/// Whether `p` carries any formatting revision record (`fmt_change`).
+/// Whether `p` carries any formatting or numbering revision record (`fmt_change` / `num_change`).
 fn para_has_fmt_changes(p: &Paragraph) -> bool {
     p.mark.fmt_change.is_some()
         || p.props.fmt_change.is_some()
+        || p.props.num_change.is_some()
         || p.section.as_ref().is_some_and(|s| s.fmt_change.is_some())
         || p.runs.iter().any(|r| r.props.fmt_change.is_some())
 }
 
-/// Whether `t` (or any nested table or paragraph inside it) carries any formatting revision record.
+/// Whether `t` (or any nested table or paragraph inside it) carries any formatting or merge revision record.
 fn table_has_fmt_changes(t: &wordcraft_doc::table::Table) -> bool {
     let mut stack = vec![t];
     while let Some(tbl) = stack.pop() {
@@ -2179,7 +2199,7 @@ fn table_has_fmt_changes(t: &wordcraft_doc::table::Table) -> bool {
                 return true;
             }
             for cell in &row.cells {
-                if cell.props.fmt_change.is_some() {
+                if cell.props.fmt_change.is_some() || cell.props.merge_change.is_some() {
                     return true;
                 }
                 for blk in &cell.blocks {
@@ -2225,9 +2245,14 @@ fn push_run_segment(runs: &mut Vec<wordcraft_doc::para::Run>, len: usize, props:
     }
 }
 
-/// Walks `base.runs` and `out.runs` in one pass, returning a complete run list for `out` with
-/// matching base `fmt_change` records applied (or `None` if no segment matched).
-fn preserve_base_run_fmt_changes(base: &Paragraph, out: &Paragraph) -> Option<Vec<wordcraft_doc::para::Run>> {
+/// Walks `base.runs` and `out.runs` in one pass (for equal `text`), applying `f` to each
+/// overlapping `(base_run.props, out_run.props)` pair and returning a complete run list for
+/// `out` if at least one segment changed.
+fn map_overlapping_base_runs(
+    base: &Paragraph,
+    out: &Paragraph,
+    mut f: impl FnMut(&CharProps, &CharProps) -> Option<CharProps>,
+) -> Option<Vec<wordcraft_doc::para::Run>> {
     if base.runs.is_empty() || out.runs.is_empty() {
         return None;
     }
@@ -2253,13 +2278,11 @@ fn preserve_base_run_fmt_changes(base: &Paragraph, out: &Paragraph) -> Option<Ve
             let seg_len = seg_end - cursor;
             if seg_len > 0 {
                 let want = (seg_end <= out.text.len() && out.text.is_char_boundary(cursor) && out.text.is_char_boundary(seg_end))
-                    .then(|| preserve_base_fmt(&base_run.props, &out_run.props, CharProps::formatting, |c| &c.fmt_change))
+                    .then(|| f(&base_run.props, &out_run.props))
                     .flatten();
-                if let Some(want) = want {
-                    let mut props = out_run.props.clone();
-                    props.fmt_change = Some(want);
+                if let Some(props) = want {
                     changed = true;
-                    new_runs.push(wordcraft_doc::para::Run { len: seg_len, props });
+                    push_run_segment(&mut new_runs, seg_len, &props);
                 } else {
                     push_run_segment(&mut new_runs, seg_len, &out_run.props);
                 }
@@ -2280,17 +2303,87 @@ fn preserve_base_run_fmt_changes(base: &Paragraph, out: &Paragraph) -> Option<Ve
     changed.then_some(new_runs)
 }
 
+/// Walks `base.runs` and `out.runs` in one pass, returning a complete run list for `out` with
+/// matching base `fmt_change` records applied (or `None` if no segment matched).
+fn preserve_base_run_fmt_changes(base: &Paragraph, out: &Paragraph) -> Option<Vec<wordcraft_doc::para::Run>> {
+    map_overlapping_base_runs(base, out, |base_props, out_props| {
+        preserve_base_fmt(base_props, out_props, CharProps::formatting, |c| &c.fmt_change).map(|want| {
+            let mut props = out_props.clone();
+            props.fmt_change = Some(want);
+            props
+        })
+    })
+}
+
+/// `base`'s run boundaries mapped onto `out.text` (through case folding and white-space
+/// normalization per `opts`) as a paragraph whose runs cover `out.text`, or `None` when the two
+/// texts do not match under `opts.key`.
+fn base_runs_on_out_text(base: &Paragraph, out: &Paragraph, opts: &CompareOptions) -> Option<Paragraph> {
+    if opts.key(&base.text) != opts.key(&out.text) {
+        return None;
+    }
+    let map = map_byte_offsets(&base.text, &out.text, opts);
+    let mut mapped = Paragraph::new();
+    let (mut end_a, mut prev_b) = (0usize, 0usize);
+    for run in &base.runs {
+        end_a = end_a.saturating_add(run.len).min(base.text.len());
+        let end_b = map.get(end_a).copied().unwrap_or(out.text.len()).min(out.text.len()).max(prev_b);
+        if end_b > prev_b {
+            push_run_segment(&mut mapped.runs, end_b - prev_b, &run.props);
+            prev_b = end_b;
+        }
+    }
+    Some(mapped)
+}
+
+/// Carries base-side pending deletion marks (`del`) onto `out` for runs (when `base.text` and
+/// `out.text` are equal, or equal under `opts.key` with the base run boundaries mapped onto
+/// `out.text`) and the paragraph mark wherever `out` has no deletion mark of its own, preserving
+/// the base revision index under `review.combine`.
+fn preserve_base_para_pending_deletions(base: &Paragraph, out: &mut Paragraph, opts: &CompareOptions) -> bool {
+    let mut changed = false;
+    let mapped;
+    let run_base = if base.text == out.text {
+        Some(base)
+    } else {
+        mapped = base_runs_on_out_text(base, out, opts);
+        mapped.as_ref()
+    };
+    if let Some(run_base) = run_base
+        && let Some(runs) = map_overlapping_base_runs(run_base, out, |base_props, out_props| {
+            let del = base_props.del.filter(|_| out_props.del.is_none())?;
+            Some(CharProps { del: Some(del), ..out_props.clone() })
+        })
+    {
+        out.runs = runs;
+        changed = true;
+    }
+    if out.mark.del.is_none()
+        && let Some(del) = base.mark.del
+    {
+        out.mark.del = Some(del);
+        changed = true;
+    }
+    if changed {
+        out.normalize();
+        out.touch();
+    }
+    changed
+}
+
 /// Preserves base-side formatting revision records on `out` (same text as `base`) at run,
-/// paragraph-mark, paragraph, and section levels wherever visible properties match.
+/// paragraph-mark, paragraph (including `num_change`), and section levels wherever visible properties match.
 fn preserve_base_para_fmt_changes(base: &Paragraph, out: &mut Paragraph) {
     let runs = preserve_base_run_fmt_changes(base, out);
     let mark = preserve_base_fmt(&base.mark, &out.mark, CharProps::formatting, |c| &c.fmt_change);
     let props = preserve_base_fmt(&base.props, &out.props, wordcraft_doc::props::ParaProps::formatting, |p| &p.fmt_change);
+    let num_change =
+        base.props.num_change.as_ref().filter(|_| out.props.num_change.is_none() && base.props.formatting() == out.props.formatting()).cloned();
     let section = match (base.section.as_deref(), out.section.as_deref()) {
         (Some(sb), Some(sa)) => preserve_base_fmt(sb, sa, strip_section_props, |s| &s.fmt_change),
         _ => None,
     };
-    if runs.is_none() && mark.is_none() && props.is_none() && section.is_none() {
+    if runs.is_none() && mark.is_none() && props.is_none() && num_change.is_none() && section.is_none() {
         return;
     }
     if let Some(runs) = runs {
@@ -2301,6 +2394,9 @@ fn preserve_base_para_fmt_changes(base: &Paragraph, out: &mut Paragraph) {
     }
     if let Some(p) = props {
         out.props.fmt_change = Some(p);
+    }
+    if let Some(nc) = num_change {
+        out.props.num_change = Some(nc);
     }
     if let Some(s) = section
         && let Some(sa) = out.section.as_deref_mut()
@@ -2357,9 +2453,33 @@ fn vmerge_continue_counts(table: &wordcraft_doc::table::Table) -> Vec<Vec<usize>
     counts
 }
 
-/// Preserves destination-side base `fmt_change` records on a media-identical matched table `out`
-/// wherever structure and visible properties match `base`, across table, row (including row
-/// exceptions), cell, paragraph, paragraph-mark, run, and nested-table levels.
+/// Preserves base-side formatting revision records on equal-count `out_blocks` from `base_blocks`
+/// for matching paragraphs and compatible nested tables.
+fn preserve_base_blocks_fmt_changes(base_blocks: &[Arc<Block>], out_blocks: &mut [Arc<Block>]) {
+    if base_blocks.len() != out_blocks.len() {
+        return;
+    }
+    for (ba, bb) in base_blocks.iter().zip(out_blocks) {
+        match (&**ba, &**bb) {
+            (Block::Para(pa), Block::Para(pb)) if pa.text == pb.text && para_has_fmt_changes(pa) => {
+                if let Block::Para(pb) = Arc::make_mut(bb) {
+                    preserve_base_para_fmt_changes(pa, pb);
+                }
+            }
+            (Block::Table(nested_a), Block::Table(nested_b)) if table_has_fmt_changes(nested_a) && table_shell_compatible(nested_a, nested_b) => {
+                if let Block::Table(nested_b) = Arc::make_mut(bb) {
+                    preserve_base_table_fmt_changes(nested_a, nested_b);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Preserves destination-side base `fmt_change` (and `merge_change`/`num_change`) records on a
+/// media-identical matched table `out` wherever structure and visible properties match `base`,
+/// across table, row (including row exceptions), cell, paragraph, paragraph-mark, run, and
+/// nested-table levels.
 fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut wordcraft_doc::table::Table) {
     let mut stack = vec![(base, out)];
     while let Some((ta, tb)) = stack.pop() {
@@ -2399,6 +2519,9 @@ fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut
                 if let Some(ch) = preserve_base_fmt(&ca.props, &cb.props, strip_cell_props, |c| &c.fmt_change) {
                     cb.props.fmt_change = Some(ch);
                 }
+                if cb.props.merge_change.is_none() && ca.props.merge_change.is_some() {
+                    cb.props.merge_change = ca.props.merge_change;
+                }
                 if ca.blocks.len() != cb.blocks.len() {
                     continue;
                 }
@@ -2422,6 +2545,67 @@ fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut
             }
         }
     }
+}
+
+/// Whether `p` carries a pending deletion mark on a run or its paragraph mark.
+fn para_has_pending_deletions(p: &Paragraph) -> bool {
+    p.mark.del.is_some() || p.runs.iter().any(|r| r.props.del.is_some())
+}
+
+/// Whether `t` (or any nested table) holds a paragraph with a pending deletion mark.
+fn table_has_pending_deletions(t: &wordcraft_doc::table::Table) -> bool {
+    let mut stack = vec![t];
+    while let Some(tbl) = stack.pop() {
+        for blk in tbl.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks) {
+            match &**blk {
+                Block::Para(p) if para_has_pending_deletions(p) => return true,
+                Block::Table(nested) => stack.push(nested),
+                Block::Para(_) => {}
+            }
+        }
+    }
+    false
+}
+
+/// Carries base-side pending deletions onto a media-identical matched table `out` for every
+/// paragraph pair in the same position (same shell, row and cell layout, and block count),
+/// returning how many paragraphs changed.
+fn preserve_base_table_pending_deletions(base: &wordcraft_doc::table::Table, out: &mut wordcraft_doc::table::Table, opts: &CompareOptions) -> usize {
+    let mut kept = 0usize;
+    let mut stack = vec![(base, out)];
+    while let Some((ta, tb)) = stack.pop() {
+        if !table_shell_compatible(ta, tb) {
+            continue;
+        }
+        for (ra, rb) in ta.rows.iter().zip(&mut tb.rows) {
+            if !row_shell_compatible(ra, rb) {
+                continue;
+            }
+            for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
+                if ca.blocks.len() != cb.blocks.len() {
+                    continue;
+                }
+                for (ba, bb) in ca.blocks.iter().zip(&mut cb.blocks) {
+                    match (&**ba, &**bb) {
+                        (Block::Para(pa), Block::Para(_)) if para_has_pending_deletions(pa) => {
+                            if let Block::Para(pb) = Arc::make_mut(bb)
+                                && preserve_base_para_pending_deletions(pa, pb, opts)
+                            {
+                                kept = kept.saturating_add(1);
+                            }
+                        }
+                        (Block::Table(nested_a), Block::Table(_)) if table_has_pending_deletions(nested_a) => {
+                            if let Block::Table(nested_b) = Arc::make_mut(bb) {
+                                stack.push((nested_a, nested_b));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    kept
 }
 
 /// Whether two tables have compatible grid widths, content controls, row counts, cell counts,
@@ -2457,7 +2641,7 @@ fn strip_row_props(r: &wordcraft_doc::props::RowProps) -> wordcraft_doc::props::
 
 /// Strip revision bookkeeping and structural merge fields from cell properties.
 fn strip_cell_props(c: &wordcraft_doc::props::CellProps) -> wordcraft_doc::props::CellProps {
-    wordcraft_doc::props::CellProps { fmt_change: None, span: 0, vmerge: wordcraft_doc::props::VMerge::None, ..c.clone() }
+    wordcraft_doc::props::CellProps { fmt_change: None, merge_change: None, span: 0, vmerge: wordcraft_doc::props::VMerge::None, ..c.clone() }
 }
 
 /// Build a formatting [`wordcraft_doc::props::PropChange`] when formatting tracking is active and
@@ -2498,7 +2682,8 @@ fn record_cell_change(
 }
 
 /// Diff two compatible tables cell by cell, tracking table, row, and cell property differences
-/// alongside cell content edits.
+/// alongside cell content edits, and preserving base-side formatting records where visible
+/// properties match.
 fn diff_table(
     doc: &mut Document,
     a: &wordcraft_doc::table::Table,
@@ -2506,15 +2691,29 @@ fn diff_table(
     ctx: &mut DiffCtx<'_>,
     depth: usize,
 ) -> wordcraft_doc::table::Table {
+    let track_fmt = ctx.opts.formatting && !ctx.plain_revised;
     let mut t = b.clone();
     t.props = strip_table_props(&t.props);
-    t.props.fmt_change = record_prop_change(doc, ctx, strip_table_props(&a.props), &t.props);
+    t.props.fmt_change = record_prop_change(doc, ctx, strip_table_props(&a.props), &t.props)
+        .or_else(|| track_fmt.then(|| preserve_base_fmt(&a.props, &t.props, strip_table_props, |p| &p.fmt_change)).flatten());
     for (ra, rb) in a.rows.iter().zip(&mut t.rows) {
         rb.props = strip_row_props(&rb.props);
-        rb.props.fmt_change = record_prop_change(doc, ctx, strip_row_props(&ra.props), &rb.props);
+        rb.props.fmt_change = record_prop_change(doc, ctx, strip_row_props(&ra.props), &rb.props)
+            .or_else(|| track_fmt.then(|| preserve_base_fmt(&ra.props, &rb.props, strip_row_props, |p| &p.fmt_change)).flatten());
+        if track_fmt
+            && let (Some(ea), Some(eb)) = (ra.props.exceptions.as_deref(), rb.props.exceptions.as_deref_mut())
+            && let Some(ch) = preserve_base_fmt(ea, eb, strip_table_props, |p| &p.fmt_change)
+        {
+            eb.fmt_change = Some(ch);
+        }
         for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
             cb.props.fmt_change = None;
-            cb.props.fmt_change = record_cell_change(doc, ctx, &ca.props, &cb.props);
+            cb.props.merge_change = None;
+            cb.props.fmt_change = record_cell_change(doc, ctx, &ca.props, &cb.props)
+                .or_else(|| track_fmt.then(|| preserve_base_fmt(&ca.props, &cb.props, strip_cell_props, |p| &p.fmt_change)).flatten());
+            if track_fmt && ca.props.vmerge == cb.props.vmerge {
+                cb.props.merge_change = ca.props.merge_change;
+            }
             if ca.blocks != cb.blocks {
                 cb.blocks = diff_blocks(doc, &ca.blocks, &cb.blocks, ctx, depth + 1);
                 if cb.blocks.is_empty() {
@@ -2525,6 +2724,9 @@ fn diff_table(
                     if block_needs_revision_strip(blk, ctx.preserve_del) {
                         strip_block_revisions(Arc::make_mut(blk), ctx.preserve_del);
                     }
+                }
+                if track_fmt {
+                    preserve_base_blocks_fmt_changes(&ca.blocks, &mut cb.blocks);
                 }
             }
         }
@@ -2868,13 +3070,25 @@ enum Kind {
     Fold,
 }
 
-pub(super) fn collapse_noise_matches(ops: &[Op]) -> Vec<Op> {
+/// A match whose revised-side token index satisfies `keep` is never folded (an unchanged field is
+/// one whole token, however short its match).
+pub(super) fn collapse_noise_matches(ops: &[Op], keep: impl Fn(usize) -> bool) -> Vec<Op> {
+    // The revised-side token index each op sits at.
+    let mut at = Vec::with_capacity(ops.len());
+    let mut j = 0usize;
+    for op in ops {
+        at.push(j);
+        if *op != Op::Del {
+            j += 1;
+        }
+    }
     let mut runs: Vec<(Op, usize, Kind)> = Vec::new();
     let mut k = 0;
     while k < ops.len() {
         let op = ops[k];
         let len = ops[k..].iter().take_while(|o| **o == op).count();
-        let kind = if op == Op::Same && k != 0 && k + len != ops.len() && len <= NOISE_MATCH_LEN { Kind::Fold } else { Kind::Keep };
+        let kept = (k..k + len).any(|x| at.get(x).is_some_and(|j| keep(*j)));
+        let kind = if op == Op::Same && k != 0 && k + len != ops.len() && len <= NOISE_MATCH_LEN && !kept { Kind::Fold } else { Kind::Keep };
         runs.push((op, len, kind));
         k += len;
     }
@@ -2941,8 +3155,9 @@ fn emit_tok_runs(p: &mut Paragraph, text: &str, runs: &TokRuns<'_>, map_props: i
     }
 }
 
-/// A token of a changed paragraph: a word (or character), or an inline object without text
-/// of its own (a text box anchor, a picture, a bookmark…), which is compared and kept whole.
+/// A token of a changed paragraph: a word (or character), or an inline object compared and kept
+/// whole: one without text of its own (a text box anchor, a picture, a bookmark…) or a field,
+/// whose text is its result.
 enum Tok<'a> {
     Text { text: Cow<'a, str>, runs: TokRuns<'a> },
     Obj(&'a InlineObject, &'a CharProps),
@@ -3053,12 +3268,38 @@ impl<'a> WordBuilder<'a> {
 enum Key<'a> {
     Text(Cow<'a, str>),
     Obj(Box<(InlineObject, Vec<String>)>),
+    /// A field: its code's words (if it has no result) and the field with its result as the options say (see [`field_key`]).
+    Field(Vec<(String, bool)>, Box<InlineObject>),
+}
+
+/// The comparison key of a field: its code as words (as `field_words` reads them, so spacing
+/// outside quotes does not count) and its result as the options say, with the rest of the field
+/// (form data such as a check box's state, the locked flag…) compared as it is, so a toggled
+/// check box is a changed field. The code counts only when the field has no result, as in
+/// [`obj_key`]. Whether the field shows its code is a view toggle, not content (it is never
+/// saved), so it does not count.
+fn field_key<'a>(o: &InlineObject, opts: &CompareOptions) -> Key<'a> {
+    let mut o = o.clone();
+    let mut words = Vec::new();
+    if let InlineObject::Field { instr, result, code, .. } = &mut o {
+        if result.is_empty() {
+            words = crate::cmd::references::field_words(instr);
+        }
+        instr.clear();
+        *result = opts.key(result);
+        *code = false;
+    }
+    Key::Field(words, Box::new(o))
 }
 
 /// Computes a comparison key for an inline object, taking text box content from `parts` into account.
 fn obj_key<'a>(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> Key<'a> {
     let texts = o.text_boxes().into_iter().map(|id| parts.get(&id).map(part_text).unwrap_or_default()).collect();
     let mut o = o.clone();
+    // A field showing its code is a view toggle, not a difference (see [`field_key`]).
+    if let InlineObject::Field { code, .. } = &mut o {
+        *code = false;
+    }
     for story in o.text_box_slots() {
         *story = None;
     }
@@ -3108,7 +3349,8 @@ fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, op
 }
 
 /// Words with the spaces after them ("The ", "cat "), or single characters, and the objects
-/// between them. Objects with text (fields, equations…) count as their text.
+/// between them. Fields stay whole objects, so the result keeps them live (#6268); other objects
+/// with text (equations…) count as their text.
 fn tokens<'a>(p: &'a Paragraph, characters: bool) -> Vec<Tok<'a>> {
     let mut builder = WordBuilder::new(&p.text, characters);
     let mut objects = p.objects.iter();
@@ -3127,7 +3369,7 @@ fn tokens<'a>(p: &'a Paragraph, characters: bool) -> Vec<Tok<'a>> {
             continue;
         }
         match objects.next() {
-            Some(o) if o.plain_text().is_empty() => builder.push_obj(o, props),
+            Some(o) if o.plain_text().is_empty() || matches!(o, InlineObject::Field { .. }) => builder.push_obj(o, props),
             Some(o) => {
                 for c in o.plain_text().chars() {
                     builder.push_synthetic_char(c, props);
@@ -3141,6 +3383,118 @@ fn tokens<'a>(p: &'a Paragraph, characters: bool) -> Vec<Tok<'a>> {
     }
     builder.finish_word();
     builder.tokens
+}
+
+/// The fields of `a` whose result the revised side, given as plain text (which can hold no field),
+/// shows unchanged: each with the byte range of that text in `b`. A character alignment of the
+/// two paragraphs decides it; a field counts when all of its characters match one unbroken piece
+/// of `b`.
+fn fields_kept_by_plain_text<'a>(
+    a: &'a Paragraph,
+    b: &Paragraph,
+    opts: &CompareOptions,
+    budget: &mut u64,
+) -> Vec<(std::ops::Range<usize>, &'a InlineObject)> {
+    let key = |c: char| opts.key(c.encode_utf8(&mut [0; 4]));
+    let mut ka: Vec<String> = Vec::new();
+    let mut spans: Vec<(std::ops::Range<usize>, &InlineObject)> = Vec::new();
+    let mut objects = a.objects.iter();
+    for c in a.text.chars() {
+        if c != OBJ {
+            ka.push(key(c));
+            continue;
+        }
+        match objects.next() {
+            Some(o) => {
+                let start = ka.len();
+                ka.extend(o.plain_text().chars().map(key));
+                if matches!(o, InlineObject::Field { .. }) && ka.len() > start {
+                    spans.push((start..ka.len(), o));
+                }
+            }
+            None => ka.push(key(char::REPLACEMENT_CHARACTER)),
+        }
+    }
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    let starts: Vec<usize> = b.text.char_indices().map(|(i, _)| i).collect();
+    let kb: Vec<String> = b.text.chars().map(key).collect();
+    // For each character of `a`, the character of `b` it matches.
+    let mut matched: Vec<Option<usize>> = vec![None; ka.len()];
+    let (mut i, mut j) = (0usize, 0usize);
+    for op in lcs_ops(&ka, &kb, budget) {
+        match op {
+            Op::Same => {
+                if let Some(m) = matched.get_mut(i) {
+                    *m = Some(j);
+                }
+                i = i.saturating_add(1);
+                j = j.saturating_add(1);
+            }
+            Op::Del => i = i.saturating_add(1),
+            Op::Ins => j = j.saturating_add(1),
+        }
+    }
+    let mut kept = Vec::new();
+    for (span, o) in spans {
+        let js: Option<Vec<usize>> = span.map(|k| matched.get(k).copied().flatten()).collect();
+        let Some(js) = js else { continue };
+        if !js.iter().zip(js.iter().skip(1)).all(|(x, y)| x.saturating_add(1) == *y) {
+            continue;
+        }
+        let (Some(first), Some(last)) = (js.first(), js.last()) else { continue };
+        let Some(&from) = starts.get(*first) else { continue };
+        let to = starts.get(last.saturating_add(1)).copied().unwrap_or(b.text.len());
+        kept.push((from..to, o));
+    }
+    kept
+}
+
+/// `tb`, the revised side's tokens, with the pieces of text `kept` names (see
+/// [`fields_kept_by_plain_text`]) replaced by the original's field, so the field matches itself
+/// and stays live and unmarked. Tokens are split where such a piece starts or ends. The revised
+/// side is plain text, so its tokens' texts follow each other without gaps (a stray object marker
+/// becomes a replacement character of the same byte length).
+fn with_kept_fields<'a>(tb: Vec<Tok<'a>>, kept: &[(std::ops::Range<usize>, &'a InlineObject)]) -> Vec<Tok<'a>> {
+    fn push_text<'a>(out: &mut Vec<Tok<'a>>, text: &str, base: usize, (from, to): (usize, usize), props: &'a CharProps) {
+        if let Some(piece) = text.get(from.saturating_sub(base)..to.saturating_sub(base)).filter(|t| !t.is_empty()) {
+            out.push(Tok::Text { text: Cow::Owned(piece.to_string()), runs: TokRuns::Single(props) });
+        }
+    }
+    let mut out = Vec::with_capacity(tb.len());
+    let mut next = 0usize;
+    let mut base = 0usize;
+    for t in tb {
+        let Tok::Text { text, runs } = &t else {
+            out.push(t);
+            continue;
+        };
+        let range = base..base.saturating_add(text.len());
+        base = range.end;
+        let touched = kept.get(next).is_some_and(|(r, _)| r.start < range.end);
+        let Some(props) = runs.first_props().filter(|_| touched) else {
+            out.push(t);
+            continue;
+        };
+        let mut at = range.start;
+        while let Some((r, o)) = kept.get(next) {
+            if r.start >= range.end {
+                break;
+            }
+            push_text(&mut out, text, range.start, (at, r.start.max(at)), props);
+            if r.start >= range.start {
+                out.push(Tok::Obj(o, props));
+            }
+            at = r.end.min(range.end);
+            if r.end > range.end {
+                break;
+            }
+            next = next.saturating_add(1);
+        }
+        push_text(&mut out, text, range.start, (at, range.end), props);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3363,17 +3717,25 @@ fn emit_same_multi(
             continue;
         }
         let a0 = map_b_to_a.get(b0).copied().unwrap_or(0);
-        let old_props = strip_char_props(advance_run(runs_a, &mut idx_a, &mut acc_a, a0, fallback));
+        let src_a = advance_run(runs_a, &mut idx_a, &mut acc_a, a0, fallback);
+        let old_props = strip_char_props(src_a);
         let props = if plain_revised {
             old_props
         } else {
             let src = advance_run(runs_b, &mut idx_b, &mut acc_b, b0, fallback_b);
             let mut p_b = strip_char_props(src);
             p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
-            match mode {
+            let mut out_props = match mode {
                 Some(mode) => revised_seg_props(&p_b, src, mode),
                 None => p_b,
+            };
+            if mode.is_some()
+                && out_props.del.is_none()
+                && let Some(base_del) = src_a.del
+            {
+                out_props.del = Some(base_del);
             }
+            out_props
         };
         slices.push((slice, props));
     }
@@ -3440,6 +3802,9 @@ fn revised_seg_props(props: &CharProps, src: &CharProps, mode: RevisedDel) -> Ch
 fn tok_key<'a>(t: &'a Tok<'_>, parts: &BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions) -> Key<'a> {
     match t {
         Tok::Text { text, .. } => Key::Text(if opts.case && opts.white_space { Cow::Borrowed(text.as_ref()) } else { Cow::Owned(opts.key(text)) }),
+        // A field whose result changed, or whose code changed and has no result, is the old field
+        // deleted and the new one inserted.
+        Tok::Obj(o @ InlineObject::Field { .. }, _) => field_key(o, opts),
         Tok::Obj(o, _) => obj_key(parts, o),
     }
 }
@@ -3501,14 +3866,22 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     };
     let plain_revised = ctx.plain_revised;
     let revised_preserve_del = (!plain_revised).then_some(ctx.preserve_del).flatten();
-    let (ta, tb) = (tokens(a, chars), tokens(b, chars));
+    let (ta, mut tb) = (tokens(a, chars), tokens(b, chars));
+    if plain_revised {
+        // The revised text can hold no field, so a field whose result it shows unchanged is kept as it is.
+        let kept = fields_kept_by_plain_text(a, b, ctx.opts, ctx.budget);
+        if !kept.is_empty() {
+            tb = with_kept_fields(tb, &kept);
+        }
+    }
     let (ka, kb): (Vec<_>, Vec<_>) =
         { (ta.iter().map(|t| tok_key(t, &doc.parts, ctx.opts)).collect(), tb.iter().map(|t| tok_key(t, &doc.parts, ctx.opts)).collect()) };
     let ops = lcs_ops(&ka, &kb, ctx.budget);
     // Only at character granularity: a matched whole word almost never happens by coincidence,
     // but a matched single character very often does (digits, punctuation), so only there does
     // a short interior match need folding back into its surrounding edit.
-    let ops = if chars { collapse_noise_matches(&ops) } else { ops };
+    // An unchanged field is never noise, so it is not folded into the edits around it.
+    let ops = if chars { collapse_noise_matches(&ops, |j| matches!(tb.get(j), Some(Tok::Obj(InlineObject::Field { .. }, _)))) } else { ops };
     let mut p = Paragraph::new();
     // The revised paragraph's properties are used with its revision bookkeeping stripped, like runs
     // (`tok_props`) and the mark, because `fmt_change`/`num_change` are indices into the revised
@@ -3525,7 +3898,12 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     p.mark = if plain_revised {
         CharProps { ins: None, del: None, fmt_change: None, ..a.mark.clone() }
     } else {
-        CharProps { ins: None, del: b.mark.del.and(revised_preserve_del), fmt_change: None, ..b.mark.clone() }
+        CharProps {
+            ins: None,
+            del: b.mark.del.and(revised_preserve_del).or_else(|| revised_preserve_del.and(a.mark.del)),
+            fmt_change: None,
+            ..b.mark.clone()
+        }
     };
     p.mark.fmt_change = fmt_prop_change(doc, ctx, a.mark.formatting(), &p.mark.formatting());
     let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
@@ -3548,15 +3926,23 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 // a plain-text revised side has no runs to speak of, so the original run's
                 // formatting is kept instead.
                 let old_props = tok_props(ta.get(i), &fallback);
+                let base_del = tok_source_props(ta.get(i)).and_then(|c| c.del);
                 let props = if plain_revised {
                     old_props
                 } else {
                     let mut p_b = tok_props(tb.get(j), &fallback_b);
                     p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
-                    match (mode, tok_source_props(tb.get(j))) {
+                    let mut out_props = match (mode, tok_source_props(tb.get(j))) {
                         (Some(mode), Some(src)) => revised_seg_props(&p_b, src, mode),
                         _ => p_b,
+                    };
+                    if mode.is_some()
+                        && out_props.del.is_none()
+                        && let Some(del) = base_del
+                    {
+                        out_props.del = Some(del);
                     }
+                    out_props
                 };
                 put(&mut p, tb.get(j), &props);
             }
