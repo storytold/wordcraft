@@ -9430,6 +9430,97 @@ fn a_nested_row_opens_the_part_that_goes_on_with_the_border_of_a_first_row() {
     }
 }
 
+/// A nested table that starts below the cut (here under the space after the paragraph above it)
+/// opens the part that goes on with its first row's opening border once: the border on that
+/// edge in the table doesn't go on as well.
+#[test]
+fn a_nested_row_below_the_cut_opens_the_part_that_goes_on_with_one_border() {
+    crate::test_fonts();
+    use wordcraft_doc::props::LineSpacing;
+    let line = |text: &str, after: f32| {
+        let mut p = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        (p.props.line_spacing, p.props.space_before, p.props.space_after) = (Some(LineSpacing::Exactly(14.0)), Some(0.0), Some(after));
+        wordcraft_doc::para_block(p)
+    };
+    let mut inner = Table::new(2, 1, 400.0);
+    page_top_borders(&mut inner, 3.0, 0.5, None);
+    for (r, row) in inner.rows.iter_mut().enumerate() {
+        row.cells[0].blocks = vec![line(&format!("Row {r}"), 0.0)];
+    }
+    // 40 pt left on the page: a 14 pt line and 30 pt after it put the nested table at 44 pt.
+    let (mut d, at) = at_least_rows_filler(40.0);
+    let mut outer = Table::new(1, 1, 468.0);
+    page_top_borders(&mut outer, 0.0, 0.0, None);
+    outer.rows[0].cells[0].blocks = vec![line("Above", 30.0), Arc::new(Block::Table(inner)), line("", 0.0)];
+    d.insert_block(StoryRef::Body, &Path::top(at), wordcraft_doc::Block::Table(outer)).unwrap();
+    let l = lay(&d);
+    assert!(!l.pages[0].items.iter().any(|it| matches!(it, Placed::Cell { table, .. } if table.0.len() > 1)), "the nested table starts on page 1");
+    let (lines, rules) = page_two_top(&l);
+    let top = l.pages[1].body.y;
+    assert!((lines[0] - (top + 3.0)).abs() < 0.05, "the nested text at {}, page top {top}", lines[0]);
+    assert!(rules.len() == 1 && (rules[0] - 3.0).abs() < 0.01, "borders at the top {rules:?}");
+}
+
+/// Tables side by side in the cells of a nested row, both holding the first thing to move on:
+/// the part that goes on doesn't open with one of them, nor count the room of both. Their text
+/// starts alike, at most one opening band down, and neither gets a border the other lacks.
+#[test]
+fn tables_side_by_side_in_a_nested_row_open_the_part_that_goes_on_alike() {
+    crate::test_fonts();
+    use wordcraft_doc::props::LineSpacing;
+    let line = |text: &str| {
+        let mut p = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        (p.props.line_spacing, p.props.space_before, p.props.space_after) = (Some(LineSpacing::Exactly(14.0)), Some(0.0), Some(0.0));
+        wordcraft_doc::para_block(p)
+    };
+    // Rows of one line move on whole, rows of four go on.
+    for per_row in [1, 4] {
+        let mut inner = Table::new(6, 1, 180.0);
+        page_top_borders(&mut inner, 3.0, 0.5, None);
+        for (r, row) in inner.rows.iter_mut().enumerate() {
+            row.cells[0].blocks = (0..per_row).map(|k| line(&format!("Row {r} line {k}"))).collect();
+        }
+        let mut middle = Table::new(1, 2, 400.0);
+        page_top_borders(&mut middle, 0.0, 0.0, None);
+        for cell in &mut middle.rows[0].cells {
+            cell.blocks = vec![Arc::new(Block::Table(inner.clone())), line("")];
+        }
+        let (l, pages) = at_least_rows(40.0, 1, |t| {
+            page_top_borders(t, 0.0, 0.0, None);
+            t.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(middle.clone())), line("")];
+        });
+        assert_eq!(pages.len(), 2, "{per_row}");
+        let page = &l.pages[1];
+        let top = page.body.y;
+        // Where the middle table's second cell starts.
+        let Some(split) = page.items.iter().find_map(|it| match it {
+            Placed::Cell { table, cell: 1, rect, .. } if table.0.len() == 4 => Some(rect.x),
+            _ => None,
+        }) else {
+            panic!("{per_row}: no middle table on page 2")
+        };
+        let first = |left: bool| {
+            page.items
+                .iter()
+                .filter_map(|it| match it {
+                    Placed::Lines { x, y, .. } if (*x < split) == left => Some(*y),
+                    _ => None,
+                })
+                .fold(f32::MAX, f32::min)
+        };
+        let over = |left: bool| {
+            let below = first(left) - 0.01;
+            page.items
+                .iter()
+                .filter(|it| matches!(it, Placed::Rule { x0, y0, y1, .. } if (*x0 < split) == left && (y0 - y1).abs() < 0.01 && *y0 < below))
+                .count()
+        };
+        let (a, b) = (first(true), first(false));
+        assert!((a - b).abs() < 0.05 && a <= top + 3.05, "{per_row}: the text that goes on at {a} and {b}, page top {top}");
+        assert_eq!(over(true), over(false), "{per_row}: borders over the two tables");
+    }
+}
+
 #[test]
 fn repeated_header_moves_with_a_first_row_that_moves_on_whole() {
     crate::test_fonts();

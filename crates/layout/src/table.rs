@@ -1232,6 +1232,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool, tops: Option<&Ro
                         shift,
                         reopen: under_headers || c.page_top.is_none(),
                         edge: opened.as_ref().and_then(|o| o.edge),
+                        opens: opened.as_ref().and_then(|o| o.opens),
                     };
                     split_rule(it, &at, &mut a, &mut b);
                 }
@@ -1269,6 +1270,8 @@ struct RuleCut {
     reopen: bool,
     /// The top edge of a nested row that opens the continuation with the borders drawn on it.
     edge: Option<f32>,
+    /// The top edge of a nested row that opens the continuation with its opening border instead.
+    opens: Option<f32>,
 }
 
 /// The parts of border `it` of a row split at `at.cut`: for the part left on the page (`a`) and
@@ -1299,7 +1302,7 @@ fn split_rule(it: &Placed, at: &RuleCut, a: &mut Vec<Placed>, b: &mut Vec<Placed
         if at.edge.is_some_and(|top| (y0 - top).abs() < 0.01) {
             b.push(rule(y0 - at.shift, y1 - at.shift));
         }
-    } else {
+    } else if !at.opens.is_some_and(|top| (y0 - top).abs() < 0.01) {
         b.push(rule(y0 - at.shift, y1 - at.shift));
     }
 }
@@ -1309,6 +1312,9 @@ struct NestedTop {
     /// Where the top edge of a row that moves on whole is in the split row, when the border it
     /// opens with isn't known: the borders drawn on that edge go on with it.
     edge: Option<f32>,
+    /// Where it is when that border is known: `rules` draw it, and the borders drawn on that edge
+    /// in its table don't go on.
+    opens: Option<f32>,
     /// The borders they open with: from where to where, how far below the cell's own, and the
     /// border.
     rules: Vec<(f32, f32, f32, Border)>,
@@ -1339,7 +1345,12 @@ fn nested_openers(
         // The nested rows the first thing to move on is in, from the outermost in.
         let mut rows = nested_rows(items, splits, own_depth, *m);
         rows.sort_by_key(|r| r.table.len());
-        let (mut room, mut top, mut edge, mut rules) = (0.0f32, *m, None, Vec::new());
+        // Tables side by side in the cells of a nested row: one shift can't open the part with
+        // each of them, so it starts at the first thing to move on.
+        if rows.windows(2).any(|w| matches!(w, [a, b] if a.table.len() == b.table.len() && a.table != b.table)) {
+            continue;
+        }
+        let (mut room, mut top, mut edge, mut opens, mut rules) = (0.0f32, *m, None, None, Vec::new());
         for r in &rows {
             let known = tops.and_then(|t| t.get(&(r.story, r.table.to_vec(), r.row)));
             for &(ci, x0, x1) in &r.sides {
@@ -1351,6 +1362,7 @@ fn nested_openers(
                 // It starts the part from its top edge; what is in it stays as it is.
                 top = r.top - known.map_or(0.0, |k| k.lift);
                 edge = known.is_none().then_some(r.top);
+                opens = known.is_some().then_some(r.top);
                 break;
             }
             room += known.map_or(0.0, |k| k.top);
@@ -1360,7 +1372,7 @@ fn nested_openers(
         }
         *m = top - room;
         if let Some(o) = opened.last_mut() {
-            *o = Some(NestedTop { edge, rules });
+            *o = Some(NestedTop { edge, opens, rules });
         }
     }
     opened
