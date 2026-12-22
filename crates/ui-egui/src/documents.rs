@@ -72,7 +72,8 @@ impl WordApp {
             let keep = matches!(
                 &self.dialog,
                 Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e)))
-                    if e.dirty || !e.parked.is_empty()
+                    if (e.dirty || !e.parked.is_empty())
+                        && e.document.is_some_and(|d| d == self.session.document_id() || self.session.documents().iter().any(|x| x.id == d))
             );
             let kept = keep.then(|| self.dialog.take()).flatten();
             crate::dialogs::host::close_all(self, &ctx);

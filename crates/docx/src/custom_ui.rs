@@ -182,16 +182,18 @@ pub fn parse_buttons(bytes: &[u8]) -> Ribbon {
     }
     // Unique dispatch ids across all tabs/groups, not just within one group.
     let mut used = std::collections::HashSet::new();
+    let mut next_suffix: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for tab in &mut out.tabs {
         for group in &mut tab.groups {
             for b in &mut group.buttons {
                 if !used.insert(b.id.clone()) {
                     let base = b.id.clone();
-                    let mut n = 2usize;
+                    let n = next_suffix.entry(base.clone()).or_insert(2);
                     while !used.insert(format!("{base}#{n}")) {
-                        n += 1;
+                        *n += 1;
                     }
                     b.id = format!("{base}#{n}");
+                    *n += 1;
                 }
             }
         }
@@ -260,11 +262,12 @@ pub fn write(r: &Ribbon) -> String {
                         let _ = write!(x, " {k}=\"{}\"", esc_attr(v));
                     }
                 }
-                if let Some(provider) = &b.provider {
-                    let _ = write!(x, " craftProvider=\"{}\"", esc_attr(provider));
-                }
-                let action = b.on_action.strip_prefix("craft:").and_then(|r| r.split_once('!')).map(|(_, n)| n).unwrap_or(&b.on_action);
-                let _ = write!(x, " onAction=\"{}\"/>", esc_attr(action));
+                let action = if let Some(provider) = &b.provider {
+                    format!("craft:{provider}!{}", b.on_action.rsplit('!').next().unwrap_or(&b.on_action))
+                } else {
+                    b.on_action.clone()
+                };
+                let _ = write!(x, " onAction=\"{}\"/>", esc_attr(&action));
             }
             x.push_str("</group>");
         }

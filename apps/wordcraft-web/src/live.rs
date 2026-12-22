@@ -1016,7 +1016,8 @@ impl Live {
     }
 
     fn set_modified(&mut self, s: &mut Session, modified: bool) {
-        let modified = modified || (s.dirty && s.active_room().is_some_and(|r| r.refused.is_some()));
+        let modified =
+            modified || self.transport_unsent || !self.queue.is_empty() || (s.dirty && s.active_room().is_some_and(|r| r.refused.is_some()));
         if !modified && self.queue.is_empty() && self.queued_bytes == 0 && s.active_room().is_some_and(|r| r.refused.is_none()) {
             // The file in Nextcloud has every shared edit; a refused room's local-only edits
             // are not there, so keep the document dirty.

@@ -349,7 +349,8 @@ fn book_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, tab: &str) {
                 for b in &g.buttons {
                     let button = Button::command(CommandRef::with_params("developer.pressRibbonButton", json!({"id": b.id})))
                         .icon(crate::icons::spec(crate::dialogs_developer::picture(b.image.as_deref())))
-                        .label(b.label.clone());
+                        .label(b.label.clone())
+                        .tooltip(b.screentip.clone().unwrap_or_else(|| b.on_action.rsplit('!').next().unwrap_or(&b.on_action).to_string()));
                     if b.large {
                         large.push(button.arrangement(Arrangement::Stacked));
                     } else {

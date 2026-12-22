@@ -148,7 +148,6 @@ pub fn start() {
                         events.set_context(cc.egui_ctx.clone());
                         let ev = events.clone();
                         // Save and Close belong to Nextcloud's file.
-                        app.services.host_document = Some(app.session.document_id());
                         app.services.host = Some(Box::new(move |r| {
                             ev.push(match r {
                                 HostRequest::Save => wordcraft_web::live::Event::Save,
@@ -165,6 +164,9 @@ pub fn start() {
                     if !sample && app.session.prefs.region.is_some() {
                         let doc = app.session.blank_document();
                         app.session.set_document(doc);
+                    }
+                    if app.services.host.is_some() {
+                        app.services.host_document = Some(app.session.document_id());
                     }
                     // No document to show: start on File › Home, as the desktop app does (#766). A
                     // live document arrives from the room instead.

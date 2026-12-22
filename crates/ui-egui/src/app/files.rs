@@ -658,6 +658,7 @@ impl WordApp {
     /// the reply when the save finishes later (the browser's picker). A document with no file
     /// to write has nowhere to save without asking, so that is an error, not a prompt.
     fn save_for_close(&mut self) -> Result<Option<Value>, String> {
+        crate::dialogs::dialogs_developer::save_drafts(self)?;
         if !self.document_unsaved() {
             return Ok(None);
         }

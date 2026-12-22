@@ -13,7 +13,11 @@ pub fn key_text(sc: &str, mac: bool) -> String {
     if sc.is_empty() {
         return String::new();
     }
-    if mac { sc.replace("Mod+", "⌘").replace("Shift+", "⇧").replace("Alt+", "⌥").replace("Ctrl+", "⌃") } else { sc.replace("Mod+", "Ctrl+") }
+    if mac {
+        sc.replace("Mod+", "⌘").replace("Cmd+", "⌘").replace("Shift+", "⇧").replace("Alt+", "⌥").replace("Ctrl+", "⌃")
+    } else {
+        sc.replace("Mod+", "Ctrl+").replace("Cmd+", "Ctrl+")
+    }
 }
 
 /// The lines of a control's hover hint: the title (`Name (Ctrl+B)`), then the group it lives in

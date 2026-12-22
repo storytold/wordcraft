@@ -171,8 +171,11 @@ impl Awareness {
     pub fn prune(&mut self, now: u64) -> bool {
         let before = self.peers.len();
         self.peers.retain(|_, p| now.saturating_sub(p.seen) < TIMEOUT_MS);
-        self.state_bytes = self.peers.values().filter_map(|p| p.state.as_ref()).map(|v| v.to_string().len()).sum();
-        self.peers.len() != before
+        let removed = self.peers.len() != before;
+        if removed {
+            self.state_bytes = self.peers.values().filter_map(|p| p.state.as_ref()).map(|v| v.to_string().len()).sum();
+        }
+        removed
     }
 
     /// The peers present now, with their state.
