@@ -308,7 +308,8 @@ fn apply_to(s: &mut Session, target: fn(&Session) -> Option<(Pos, Pos)>, f: &dyn
 }
 
 /// Resolved target formatting, sampled up to a paragraph/column-row boundary after 10,000 runs.
-/// Empty targets use pending caret formatting or the selected text box paragraph mark.
+/// A selection containing only paragraph breaks uses their marks. Empty targets use pending
+/// caret formatting or the selected text box paragraph mark.
 fn resolved(s: &Session) -> Vec<ResolvedChar> {
     let mut out = Vec::new();
     if let Some(rows) = column_rows(s) {
@@ -351,6 +352,15 @@ fn resolved(s: &Session) -> Vec<ResolvedChar> {
         }
         if out.len() > 10_000 {
             break;
+        }
+    }
+    if out.is_empty() && a.path != b.path && selected_text_box(s).is_none() {
+        // A break belongs to the paragraph it ends. The focus can be in the next paragraph,
+        // whose formatting would be unrelated, and several successive breaks can differ.
+        for path in s.doc.para_paths_in(&a, &b).into_iter().take(10_001) {
+            if let Some(p) = s.doc.para(a.story, &path) {
+                out.push(s.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark));
+            }
         }
     }
     if out.is_empty() {
