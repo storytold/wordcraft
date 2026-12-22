@@ -45,6 +45,8 @@ fn gate(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
         None if id.starts_with("ui.zotero.") => (app.zotero.busy.is_none() && !cfg!(target_arch = "wasm32"), None),
         None if id == "ui.linkTextBox" => (command_enabled(app, "shape.link"), None),
         None if id == "ui.crop" => (crate::crop::can_toggle(app), None),
+        // While the mode is on the button stays live, so it can always turn the mode off.
+        None if id == "ui.highlighter" => (app.canvas.highlighter.is_some() || command_enabled(app, "format.highlight"), None),
         None => (id.starts_with("ui."), None),
     }
 }
@@ -59,6 +61,7 @@ pub(crate) fn command_enabled(app: &WordApp, id: &str) -> bool {
 const GATED_UI_COMMANDS: &[(&str, &str)] = &[
     ("ui.crop", "Crop"),
     ("ui.linkTextBox", "Link Text Box"),
+    ("ui.highlighter", "Text Highlight Color"),
     ("ui.citations.provider", "Zotero"),
     ("ui.zotero.addEditCitation", "Add/Edit Citation"),
     ("ui.zotero.addNote", "Add Note"),
@@ -446,7 +449,7 @@ impl WordApp {
             if let Err(error) = result {
                 log::debug!("command {id}: {error}");
             }
-            if !from_key && !id.starts_with("ui.") && !took_comment_focus {
+            if !from_key && (!id.starts_with("ui.") || id == "ui.highlighter") && !took_comment_focus {
                 self.canvas.focus_page(ctx);
             }
             if painter_release.is_some()

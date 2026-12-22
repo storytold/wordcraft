@@ -266,6 +266,22 @@ fn status_bar_controls_hold_still_across_zoom_levels() {
     }
 }
 
+/// The status bar shows the zoom the page is at, also when the zoom was set outside the bar (the Zoom dialog, View ›
+/// Zoom, a script) and nothing touches the window after it.
+#[test]
+fn the_status_bar_shows_a_zoom_set_outside_it() {
+    use egui::accesskit::Role;
+    let mut h = harness(new_app());
+    h.state_mut().run("view.zoom", json!({"value": 75})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+
+    let page = h.state().canvas.zoom();
+    assert!((page - 0.75).abs() < 1e-3, "the page is at {page}");
+    assert!(h.query_by_role_and_label(Role::Button, "75%").is_some(), "the percentage is not the page's");
+    let slider = h.get_by_role_and_label(Role::Slider, "Zoom").accesskit_node().numeric_value().expect("the slider's value");
+    assert!((slider - page).abs() < 1e-3, "the slider is at {slider}, the page at {page}");
+}
+
 /// The status bar's view buttons are icons, as the old app's (Read Mode, Print Layout, Web Layout in that order),
 /// each named by its view and the current view pressed.
 #[test]
