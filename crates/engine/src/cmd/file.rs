@@ -343,7 +343,7 @@ pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
     } else {
         s.add_document(doc);
     }
-    s.invalidate_saved_state();
+    s.dirty = true;
     sel_result(s)
 }
 
@@ -381,7 +381,7 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
             s.clear_recovery_before_password()?;
         }
         s.password = password;
-        s.invalidate_saved_state();
+        s.dirty = true;
     }
     Ok(json!({"encrypted": s.password.is_some()}))
 }
@@ -437,11 +437,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         }
         wordcraft_docx::check_password(pw).map_err(|e| CmdError::Params(e.to_string()))?;
         s.clear_recovery_before_password()?;
-        let next = Some(crate::io::Password::new(pw));
-        if s.password != next {
-            s.password = next;
-            s.invalidate_saved_state();
-        }
+        s.password = Some(crate::io::Password::new(pw));
     }
     if !as_copy {
         check_keeps_password(s, &name()).map_err(CmdError::Params)?;
@@ -509,7 +505,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         s.path = Some(path.clone());
         // The file this save wrote, not whatever is there by the time it is looked at again.
         s.disk_stamp = Some(stamp);
-        s.mark_saved();
+        s.dirty = false;
         s.relayout();
         // What the file holds now.
         s.md_file = super::md_source::FileText::saved(exact.filter(|_| super::md_source::is_markdown_file(&path)));

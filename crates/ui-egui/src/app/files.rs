@@ -437,13 +437,6 @@ impl WordApp {
             // A download the browser accepted is a finished save too: the page holds no file of it.
             if matches!(picked, Picked::Paths(_) | Picked::Saved { .. } | Picked::Downloaded(_)) {
                 log::info!("saved {} through the save picker", save.name);
-                if let Some(pending) = save.pending_save {
-                    if save.document == current {
-                        self.session.confirm_save(pending);
-                    } else {
-                        let _ = self.session.with_document(save.document, |s| s.confirm_save(pending));
-                    }
-                }
                 // The page now holds the document as that file (a hosted Save As or first Save, S-L159):
                 // the next Save goes back to it. A download names nothing the app could reopen.
                 if save.marked_saved
@@ -459,11 +452,11 @@ impl WordApp {
             } else if save.marked_saved && save.document == current {
                 // The undone stamp already put `dirty` back as it was before the save (a clean document stays clean).
                 if !undone {
-                    self.session.invalidate_saved_state();
+                    self.session.dirty = true;
                 }
             } else if save.marked_saved {
                 // Another document is shown: the one saved is unsaved again where it waits.
-                let _ = self.session.with_document(save.document, wordcraft_engine::Session::invalidate_saved_state);
+                let _ = self.session.with_document(save.document, |s| s.dirty = true);
             }
             if let Picked::Failed(error) = &picked {
                 let msg = i18n::fmt(tl!("Couldn't download {name}: {error}"), &[("name", &save.name), ("error", error)]);
