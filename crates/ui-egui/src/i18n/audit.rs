@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
-use craft::i18n::{DateFormat, DateLength, DateStyle, DateTime, TimePrecision, TimeZone};
+use craft::i18n::{DateFormat, DateStyle, DateTime, TimeZone};
 use serde_json::{Value, json};
 
 use crate::WordApp;
@@ -56,14 +56,11 @@ fn unix_seconds(date: &str) -> i64 {
         .unwrap_or(0)
 }
 
-/// The timestamp the comment balloons draw for `comment`, matching craft-review's `date_time_text`
-/// with `DateLength::Medium` and `TimePrecision::Seconds`; `None` when it has no date.
+/// The timestamp the comment balloons draw for `comment`, with the same date parsing and local
+/// minute format as craft-review's `date_time_minutes_text`; `None` when it has no date.
 fn comment_timestamp_text(comment: &wordcraft_doc::Comment, dates: &DateFormat) -> Option<String> {
     let created = comment.date_utc.as_deref().map(unix_seconds).filter(|t| *t > 0).unwrap_or_else(|| unix_seconds(&comment.date));
-    (created != 0).then(|| {
-        let style = DateStyle { date: Some(DateLength::Medium), time: Some(TimePrecision::Seconds) };
-        dates.format(DateTime::from_unix(created, TimeZone::Local), style)
-    })
+    (created != 0).then(|| dates.format(DateTime::from_unix(created, TimeZone::Local), DateStyle::DATE_TIME))
 }
 
 /// Whether `text` is something the Date and Time preview list showed at any second since the audit began.
