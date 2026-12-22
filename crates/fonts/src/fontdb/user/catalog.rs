@@ -300,7 +300,7 @@ struct CatalogIn {
 /// its digest doesn't match (damaged or edited), or an earlier format or WordCraft version wrote it.
 pub(super) fn read(dir: &Path) -> HashMap<OsString, Entry> {
     let mut text = Vec::new();
-    let read = std::fs::File::open(dir.join(CATALOG_FILE)).and_then(|f| f.take(MAX_CATALOG_BYTES).read_to_end(&mut text));
+    let read = open(&dir.join(CATALOG_FILE)).and_then(|f| f.take(MAX_CATALOG_BYTES).read_to_end(&mut text));
     let Ok(_) = read else { return HashMap::new() };
     let parsed = unseal(&text)
         .ok_or_else(|| "its digest doesn't match".to_string())
@@ -390,13 +390,23 @@ pub(super) fn reseal(dir: &Path) {
     std::fs::write(&path, sealed).unwrap();
 }
 
+/// Open the file at `path` to read it, without waiting: opening a named pipe that took its place
+/// would otherwise wait for a writer. A regular file opens and reads as usual.
+fn open(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    options.open(path)
+}
+
 /// The font file at `path` as plain OpenType bytes, and its stamp: read through one handle, so both
 /// are the same file's, whatever takes its name meanwhile. An error when its stamp isn't `listed`
 /// (if there is one), or changes while it is read.
 fn read_font(path: &Path, listed: Option<Stamp>, shared: &FileShared) -> Result<(Vec<u8>, Option<Stamp>), UserFontError> {
     let unusable = |e: std::io::Error| UserFontError::Unusable(e.to_string());
     let changed = || UserFontError::Unusable("the file changed since it was added".into());
-    let file = std::fs::File::open(path).map_err(unusable)?;
+    let file = open(path).map_err(unusable)?;
     let stamp = Stamp::of(&file.metadata().map_err(unusable)?);
     if listed.is_some() && stamp != listed {
         return Err(changed());
