@@ -1186,6 +1186,9 @@ mod room_file {
     }
     pub fn remove(_: &Path, _: &str) {}
     pub fn remove_if(_: &Path, _: &str, _: impl FnOnce(&str) -> bool) {}
+    pub fn drop_lease_and_remove_if(_: &Path, _: &str, _: u64, _: impl FnOnce(&str) -> bool) -> bool {
+        false
+    }
     pub fn renew_lease(_: &Path, _: &str, _: u64, _: u64) -> Result<(), String> {
         Ok(())
     }
