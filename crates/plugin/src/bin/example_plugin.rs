@@ -81,8 +81,12 @@ fn run(command: &str, params: &Json, context: &Json, host: &Json) -> Result<Json
             }))
         }
         "countWords" => {
-            let truncated = context.pointer("/selection/truncated").and_then(Json::as_bool).unwrap_or(false)
-                || context.pointer("/paragraph/truncated").and_then(Json::as_bool).unwrap_or(false);
+            let sel = context.pointer("/selection/text").and_then(Json::as_str).unwrap_or("");
+            let truncated = if sel.is_empty() {
+                context.pointer("/paragraph/truncated").and_then(Json::as_bool).unwrap_or(false)
+            } else {
+                context.pointer("/selection/truncated").and_then(Json::as_bool).unwrap_or(false)
+            };
             if truncated {
                 return Err("The text is too large to count.".into());
             }

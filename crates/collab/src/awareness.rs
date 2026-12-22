@@ -135,33 +135,37 @@ impl Awareness {
         if self.peers.len().saturating_add(new_peers) > MAX_PEERS {
             return Err(CollabError::Corrupt("awareness: too many clients".into()));
         }
+        // Stage the whole batch so a later entry's budget failure cannot discard an earlier
+        // visible change without reporting it.
+        let mut next = self.clone();
         for (id, clock, state) in decoded {
-            if id == self.client_id {
+            if id == next.client_id {
                 continue;
             }
-            if !self.peers.contains_key(&id) && self.peers.len() >= MAX_PEERS {
+            if !next.peers.contains_key(&id) && next.peers.len() >= MAX_PEERS {
                 return Err(CollabError::Corrupt("awareness: too many clients".into()));
             }
-            let newer = match self.peers.get(&id) {
+            let newer = match next.peers.get(&id) {
                 Some(p) => clock > p.clock || (clock == p.clock && state.is_none() && p.state.is_some()),
                 None => true,
             };
             if newer {
-                let old_size = self.peers.get(&id).and_then(|p| p.state.as_ref()).map(|v| v.to_string().len()).unwrap_or(0);
+                let old_size = next.peers.get(&id).and_then(|p| p.state.as_ref()).map(|v| v.to_string().len()).unwrap_or(0);
                 let new_size = state.as_ref().map(|v| v.to_string().len()).unwrap_or(0);
-                if self.state_bytes.saturating_sub(old_size).saturating_add(new_size) > MAX_RETAINED_BYTES {
-                    return Err(CollabError::TooLarge(self.state_bytes));
+                if next.state_bytes.saturating_sub(old_size).saturating_add(new_size) > MAX_RETAINED_BYTES {
+                    return Err(CollabError::TooLarge(next.state_bytes));
                 }
-                self.state_bytes = self.state_bytes.saturating_sub(old_size).saturating_add(new_size);
-                let same = self.peers.get(&id).is_some_and(|p| p.state == state);
-                self.peers.insert(id, Peer { clock, state, seen: now });
+                next.state_bytes = next.state_bytes.saturating_sub(old_size).saturating_add(new_size);
+                let same = next.peers.get(&id).is_some_and(|p| p.state == state);
+                next.peers.insert(id, Peer { clock, state, seen: now });
                 changed |= !same;
-            } else if let Some(p) = self.peers.get_mut(&id)
+            } else if let Some(p) = next.peers.get_mut(&id)
                 && clock == p.clock
             {
                 p.seen = now;
             }
         }
+        *self = next;
         Ok(changed)
     }
 

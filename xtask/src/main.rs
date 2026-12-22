@@ -166,7 +166,8 @@ fn cmd_office_js() -> Result<(), String> {
     if let Ok(entries) = std::fs::read_dir(&target) {
         for e in entries.flatten() {
             let p = e.path();
-            if p.is_dir() && p.file_name().and_then(|n| n.to_str()) != Some("wasm32-unknown-unknown") {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if p.is_dir() && !matches!(name, "wasm32-unknown-unknown" | "office-js" | "debug" | "release") {
                 dirs.push(p);
             }
         }

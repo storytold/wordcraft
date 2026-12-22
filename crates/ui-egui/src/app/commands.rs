@@ -169,7 +169,11 @@ impl WordApp {
         let open_path = (id == "file.open").then(|| params.get("path").and_then(Value::as_str).map(str::to_string)).flatten();
         // A successful open replaces the document, which cancels open dialogs; keep the deferred
         // add-in open alive until finish_pending_open sees the result (#8297).
-        let deferred = (id == "file.open").then(|| self.plugin_open.take()).flatten();
+        let deferred = if id == "file.open" && open_path.as_deref() == self.plugin_open.as_ref().map(|d| d.path.as_str()) {
+            self.plugin_open.take()
+        } else {
+            None
+        };
         let r = self.execute_command(id, params, false);
         if let Some(d) = deferred
             && self.plugin_open.is_none()

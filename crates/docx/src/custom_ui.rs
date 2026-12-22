@@ -93,7 +93,7 @@ pub fn parse_exact(bytes: &[u8]) -> Option<Ribbon> {
                     let mut g =
                         RibbonGroup { id: group.attr("id")?.to_string(), label: group.attr("label").unwrap_or("").to_string(), buttons: Vec::new() };
                     for b in els(group) {
-                        let allowed = ["id", "label", "onAction", "imageMso", "size", "screentip", "supertip", "tag"];
+                        let allowed = ["id", "label", "onAction", "imageMso", "size", "screentip", "supertip", "tag", "craftProvider"];
                         if name(b) != "button" || !only(b, &allowed) || els(b).next().is_some() {
                             return None;
                         }

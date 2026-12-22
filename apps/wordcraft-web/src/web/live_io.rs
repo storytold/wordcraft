@@ -171,9 +171,9 @@ impl LiveIo {
         let message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
             if let Ok(buf) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
                 let len = buf.byte_length() as usize;
-                if len > 16 << 20 || !ev.can_queue(len) {
-                    let _ = ws2.close_with_code(1009);
-                    ev.push(Event::Closed { code: 1009, reason: "inbound queue limit".into() });
+                if len > crate::live::MAX_FRAME || !ev.can_queue(len) {
+                    let _ = ws2.close_with_code(4009);
+                    ev.push(Event::Closed { code: 4009, reason: "inbound queue limit".into() });
                     return;
                 }
                 ev.push(Event::Frame(js_sys::Uint8Array::new(&buf).to_vec()));
