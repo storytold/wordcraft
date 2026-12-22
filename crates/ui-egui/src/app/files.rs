@@ -86,7 +86,7 @@ impl WordApp {
                         self.cancel_closing();
                         return Err(e);
                     }
-                    if let Err(error) = crate::dialogs::dialogs_developer::save_drafts(self) {
+                    if let Err(error) = self.commit_vba_drafts() {
                         self.cancel_closing();
                         return Err(error);
                     }
@@ -657,7 +657,7 @@ impl WordApp {
     /// `file.close` with `save: true`: save the shown document if it has unsaved work. `Some` is
     /// the reply when the save finishes later (the browser's picker). A document with no file
     /// to write has nowhere to save without asking, so that is an error, not a prompt.
-    fn save_for_close(&mut self) -> Result<Option<Value>, String> {
+    fn commit_vba_drafts(&mut self) -> Result<(), String> {
         crate::dialogs::dialogs_developer::save_drafts(self)?;
         let doc = self.session.document_id();
         if let Some((wid, dialog)) = self.windows.take_dirty_vba_dialog(doc) {
@@ -670,6 +670,11 @@ impl WordApp {
             self.dialog = shown;
             res?;
         }
+        Ok(())
+    }
+
+    fn save_for_close(&mut self) -> Result<Option<Value>, String> {
+        self.commit_vba_drafts()?;
         if !self.document_unsaved() {
             return Ok(None);
         }

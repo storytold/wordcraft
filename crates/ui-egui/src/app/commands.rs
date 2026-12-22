@@ -170,7 +170,20 @@ impl WordApp {
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value, String> {
         let open_path = (id == "file.open").then(|| params.get("path").and_then(Value::as_str).map(str::to_string)).flatten();
         let password_retry = id == "file.open" && params.get("password").is_some();
+        let deferred = if password_retry
+            && let Some(path) = open_path.as_deref()
+            && let Some(i) = self.plugin_open.iter().position(|d| d.path == path)
+        {
+            Some(self.plugin_open.remove(i))
+        } else {
+            None
+        };
         let r = self.execute_command(id, params, false);
+        if let Some(d) = deferred
+            && open_path.as_deref() == Some(d.path.as_str())
+        {
+            self.plugin_open.push(d);
+        }
         // Only a password retry completes the deferred add-in open here; ordinary opens of the
         // same path belong to their own caller, while Save Changes completion runs through
         // finish_closing's path (#8297).

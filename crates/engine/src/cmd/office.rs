@@ -1166,10 +1166,10 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
         // The paste path skips a field end before inserting: record the edit where the text
         // actually starts, not before the marker bytes.
         let insert_at = if at == to { s.doc.past_field_ends(&at) } else { at.clone() };
+        let before_len = para_len(s, &insert_at.path);
         run(s, "edit.pasteText", json!({"text": text}))?;
         if !text.contains('\n') && !text.contains('\r') && s.sel.focus.path == insert_at.path {
-            let removed = if at.path == to.path && to.off > at.off { (to.off - at.off) as isize } else { 0 };
-            let delta = (s.sel.focus.off as isize - insert_at.off as isize).max(0) - removed;
+            let delta = para_len(s, &insert_at.path).saturating_sub(before_len) as isize;
             if delta != 0 {
                 note(Edit::Text(insert_at.path.clone(), insert_at.off, delta));
             }

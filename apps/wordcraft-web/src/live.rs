@@ -917,7 +917,9 @@ impl Live {
             }
             "save" => self.save_request(s, v),
             "saved" => {
-                let newer = self.save_rev.take().is_some_and(|r| s.rev() != r);
+                let save_req = self.save_rev.take();
+                let had_save_req = save_req.is_some();
+                let newer = save_req.is_some_and(|r| s.rev() != r);
                 let server_modified = b("modified");
                 let kept = self.transport_unsent || !self.queue.is_empty() || (s.dirty && s.active_room().is_some_and(|r| r.refused.is_some()));
                 let modified = server_modified || newer;
@@ -927,7 +929,7 @@ impl Live {
                 self.out.push(Action::Status(tl!("Saved to Nextcloud").to_string()));
                 self.saved(true);
                 self.set_modified(s, modified);
-                self.saved_rev = (!server_modified && !newer && kept).then(|| s.rev());
+                self.saved_rev = (had_save_req && !server_modified && !newer && kept).then(|| s.rev());
             }
             "saveFailed" => {
                 let msg = i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &text("message"))]);
