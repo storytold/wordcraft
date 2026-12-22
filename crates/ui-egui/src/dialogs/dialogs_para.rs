@@ -630,6 +630,38 @@ mod tests {
         app.session.doc.para_at(&app.session.sel.focus).and_then(|p| p.props.tabs.clone())
     }
 
+    /// Home › Sort asks for the order, and the selected paragraphs move only on OK. The dialog opens on Ascending each
+    /// time, so Enter at once sorts as the button did before it asked.
+    #[test]
+    fn home_sort_sorts_on_ok_in_the_chosen_order() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable as _;
+        use wordcraft_doc::{Pos, StoryRef};
+
+        fn click(h: &mut egui_kittest::Harness<'static, WordApp>, role: Role, name: &str) {
+            h.get_by_role_and_label(role, name).click();
+            h.run_steps(4);
+        }
+        let body = |h: &egui_kittest::Harness<'static, WordApp>| h.state().session.doc.plain_text(StoryRef::Body);
+        let list = "Plums\nApricots\nLemons\nBring two bags";
+        let mut app = app_with(list);
+        app.session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 0), focus: Pos::body(2, 6) });
+        let mut h = harness(app);
+        h.run_steps(2);
+
+        click(&mut h, Role::Button, "Sort");
+        assert_eq!(body(&h), list, "nothing moves before OK");
+        click(&mut h, Role::RadioButton, "Descending");
+        click(&mut h, Role::Button, "OK");
+        assert_eq!(body(&h), "Plums\nLemons\nApricots\nBring two bags");
+
+        click(&mut h, Role::Button, "Sort");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(4);
+        assert_eq!(body(&h), "Apricots\nLemons\nPlums\nBring two bags", "Enter at once sorts ascending");
+        assert!(h.state().canvas.focused(&h.ctx), "the page has the keyboard again");
+    }
+
     /// #320: OK in Borders and Shading applies a box border with the chosen style, colour and
     /// width, and the page border and fill with it — one undo step for all three.
     #[test]
