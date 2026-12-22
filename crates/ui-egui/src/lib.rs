@@ -463,7 +463,7 @@ pub struct WordApp {
     pub plugin_install: plugin_ui::Install,
     /// An add-in's open request waiting for its document (a password prompt) before its dialog
     /// and read-only notice show (#8297).
-    pub(crate) plugin_open: Option<plugin_ui::DeferredOpen>,
+    pub(crate) plugin_open: Vec<plugin_ui::DeferredOpen>,
     /// Office add-ins' task panes.
     pub office: office_pane::Panes,
     /// The document (`document_id`) whose "macros disabled" bar was closed or acted on.

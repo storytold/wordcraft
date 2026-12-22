@@ -106,13 +106,13 @@ pub(crate) fn open_password(app: &mut WordApp, name: &str, then: &str, params: V
 fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
     // A cancelled password box hands back no payload: the deferred open records which prompt it
     // is waiting on, so cancelling an unrelated encrypt prompt never clears it (#8297).
-    let owns_open = app.plugin_open.as_ref().is_some_and(|d| d.prompt == Some(id));
+    let owns_open = app.plugin_open.iter().any(|d| d.prompt == Some(id));
     let Some(result) = app.dialog_host.take_by_id::<PasswordPrompt>(id) else {
         return Settle::Keep;
     };
     let DialogResult::Ok(PasswordReply { secret, ask }) = result else {
         if owns_open {
-            crate::plugin_ui::open_cancelled(app);
+            crate::plugin_ui::open_cancelled_prompt(app, id);
         }
         return Settle::Done;
     };
@@ -133,7 +133,7 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
                         e
                     };
                     let prompt = open_prompt(app, None, Ask::Open { name, then, params }, Some(error));
-                    if owns_open && let Some(d) = app.plugin_open.as_mut() {
+                    if owns_open && let Some(d) = app.plugin_open.iter_mut().find(|d| d.prompt == Some(id)) {
                         d.prompt = Some(prompt);
                     }
                 }

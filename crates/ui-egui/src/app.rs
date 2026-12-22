@@ -117,7 +117,7 @@ impl WordApp {
             print_feedback_seen: None,
             print_gen: 0,
             plugin_install: Default::default(),
-            plugin_open: None,
+            plugin_open: Vec::new(),
             collab: Default::default(),
             office: crate::office_pane::Panes::default(),
             macro_bar_done: None,

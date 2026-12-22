@@ -419,15 +419,11 @@ fn show_dialog(app: &mut WordApp, plugin: &str, raw: Value) {
 /// A deferred `open` finished opening `path` (a later action or the password prompt answered);
 /// show its dialog and read-only notice now, or keep waiting while another step is pending.
 pub(crate) fn finish_pending_open(app: &mut WordApp, path: &str, result: &Value) {
-    let Some(d) = app.plugin_open.take() else { return };
-    if d.path != path {
-        app.plugin_open = Some(d);
-        return;
-    }
+    let Some(i) = app.plugin_open.iter().position(|d| d.path == path) else { return };
     if result.get("pending").is_some() {
-        app.plugin_open = Some(d);
         return;
     }
+    let d = app.plugin_open.remove(i);
     if result.get("done").and_then(Value::as_bool) == Some(false) || result.get("cancelled").and_then(Value::as_bool) == Some(true) {
         return;
     }
@@ -437,7 +433,12 @@ pub(crate) fn finish_pending_open(app: &mut WordApp, path: &str, result: &Value)
 /// The pending open was cancelled (password prompt cancelled, open refused): discard its dialog
 /// and notice rather than letting them run over the document that is still open (#8297).
 pub(crate) fn open_cancelled(app: &mut WordApp) {
-    app.plugin_open = None;
+    app.plugin_open.clear();
+}
+
+/// Cancels only the deferred open waiting on password prompt `prompt`.
+pub(crate) fn open_cancelled_prompt(app: &mut WordApp, prompt: craft::ui::dialog::DialogId) {
+    app.plugin_open.retain(|d| d.prompt != Some(prompt));
 }
 
 /// After an add-in command the user ran (a ribbon button, a menu item, a dialog's OK): opens the
@@ -486,11 +487,7 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
                                 app.dialog_host.open_dialogs().into_iter().rev().find(|d| d.key.as_deref() == Some("password")).map(|d| d.id);
                             // The first open still waiting owns the slot: do not replace it with
                             // a second window's pending open (#8297).
-                            if app.plugin_open.is_none() {
-                                app.plugin_open = Some(deferred);
-                            } else {
-                                log::info!("add-in {plugin}: another add-in's open still waits for its document");
-                            }
+                            app.plugin_open.push(deferred);
                         }
                         return;
                     }
@@ -512,7 +509,7 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
     if let Some(d) = dialog {
         show_dialog(app, plugin, d);
     }
-    if app.dialog.is_none() && app.plugin_open.is_none() {
+    if app.dialog.is_none() && app.plugin_open.is_empty() {
         app.collab.join_discard = None;
     }
 }
@@ -987,10 +984,10 @@ mod tests {
         let (dir, path) = locked_doc("cancel");
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Open")), crate::Services::default());
         after_run(&mut app, "org.wordcraft.pending-open", &open_request(&path));
-        assert!(app.plugin_open.is_some(), "the open waits for the password prompt");
+        assert!(!app.plugin_open.is_empty(), "the open waits for the password prompt");
         let ctx = crate::test_harness::context();
         crate::dialogs::host::close_all(&mut app, &ctx);
-        assert!(app.plugin_open.is_none(), "cancelling the password prompt drops the pending dialog");
+        assert!(app.plugin_open.is_empty(), "cancelling the password prompt drops the pending dialog");
         app.execute("file.open", json!({"path": path.to_string_lossy(), "password": "sesame"})).unwrap();
         assert!(app.dialog.is_none(), "the cancelled request brings no dialog back");
         assert!(
