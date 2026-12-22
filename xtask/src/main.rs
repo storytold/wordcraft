@@ -341,6 +341,30 @@ fn make_dirs_writable(dir: &Path) {
 #[cfg(not(unix))]
 fn make_dirs_writable(_dir: &Path) {}
 
+/// Moves every file under `src` to the same relative path under `dst`, creating directories as
+/// needed and replacing a file already there (a symlink is replaced, not followed). Files of `dst`
+/// that `src` doesn't have are left alone. A file where the other side has a directory is an error.
+fn merge_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        let existing_is_dir = std::fs::symlink_metadata(&target).map(|m| m.is_dir());
+        if entry.file_type()?.is_dir() {
+            if existing_is_dir.is_ok_and(|d| !d) {
+                return Err(std::io::Error::other(format!("{} is not a directory", target.display())));
+            }
+            merge_tree(&entry.path(), &target)?;
+        } else {
+            if existing_is_dir.unwrap_or(false) {
+                return Err(std::io::Error::other(format!("{} is a directory", target.display())));
+            }
+            std::fs::rename(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
 /// Removes the tree at `path` (nothing to do when it is absent), first making its directories writable.
 fn remove_tree(path: &Path) -> std::io::Result<()> {
     if std::fs::symlink_metadata(path).is_err() {
@@ -481,11 +505,10 @@ Tests that use a corpus skip cleanly when it is absent.
     std::fs::create_dir_all(&corpus).map_err(|e| format!("create {}: {e}", corpus.display()))?;
     // Every path this attempt writes carries its process id, so a second download in the same
     // checkout can't swap the archive between the checks and the extraction, and a failed or refused
-    // attempt only ever removes what it made: `corpus/pngsuite` is replaced only by a checked copy.
+    // attempt only ever removes what it made: files reach `corpus/pngsuite` only from a checked copy.
     let pid = std::process::id();
     let tgz = corpus.join(format!("PngSuite-2017jul19.{pid}.tgz"));
     let staging = corpus.join(format!(".pngsuite-staging-{pid}"));
-    let backup = corpus.join(format!(".pngsuite-old-{pid}"));
     let refuse = |why: String| {
         let _ = std::fs::remove_file(&tgz);
         Err(why)
@@ -541,26 +564,14 @@ Tests that use a corpus skip cleanly when it is absent.
     if n == 0 {
         return discard(format!("no PNG files extracted; {} is unchanged", dest.display()));
     }
-    // Swap the checked copy in; the old one is put back if that fails.
-    if let Err(e) = remove_tree(&backup) {
-        return discard(format!("remove the stale {}: {e}", backup.display()));
+    // Move the checked files into place one by one: `dest` is never moved aside, so it is always
+    // there for the tests, and files in it that the archive doesn't carry stay.
+    make_dirs_writable(&staging);
+    if let Err(e) = merge_tree(&staging, &dest) {
+        return discard(format!("install the extracted PngSuite into {}: {e}; files already moved stay in place", dest.display()));
     }
-    let had_old = dest.exists();
-    if had_old && let Err(e) = std::fs::rename(&dest, &backup) {
-        return discard(format!("move {} aside: {e}", dest.display()));
-    }
-    if let Err(e) = std::fs::rename(&staging, &dest) {
-        if had_old && let Err(re) = std::fs::rename(&backup, &dest) {
-            return discard(format!(
-                "move the extracted PngSuite into {}: {e}; the prior corpus remains at {} ({re})",
-                dest.display(),
-                backup.display()
-            ));
-        }
-        return discard(format!("move the extracted PngSuite into {}: {e}", dest.display()));
-    }
-    if let Err(e) = remove_tree(&backup) {
-        eprintln!("warning: could not remove the old corpus at {}: {e}", backup.display());
+    if let Err(e) = remove_tree(&staging) {
+        eprintln!("warning: could not remove {}: {e}", staging.display());
     }
     println!("PngSuite: {n} PNG files in {}", dest.display());
     Ok(())
@@ -642,6 +653,28 @@ mod corpus_tests {
         assert!(remove_tree(&dir).is_ok());
         assert!(!dir.exists());
         assert!(remove_tree(&dir).is_ok(), "an absent tree is not an error");
+    }
+
+    #[test]
+    fn merging_replaces_archive_files_and_keeps_the_others() {
+        let dir = std::env::temp_dir().join(format!("wc-xtask-merge-{}", std::process::id()));
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(dst.join("sub")).unwrap();
+        std::fs::write(src.join("a.png"), b"new").unwrap();
+        std::fs::write(src.join("sub/b.png"), b"new").unwrap();
+        std::fs::write(dst.join("a.png"), b"old").unwrap();
+        std::fs::write(dst.join("sub/local.png"), b"mine").unwrap();
+        merge_tree(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(dst.join("a.png")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dst.join("sub/b.png")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dst.join("sub/local.png")).unwrap(), b"mine");
+        // A file against a directory is refused rather than replaced.
+        std::fs::create_dir_all(src.join("clash")).unwrap();
+        std::fs::write(dst.join("clash"), b"file").unwrap();
+        assert!(merge_tree(&src, &dst).is_err());
+        assert_eq!(std::fs::read(dst.join("clash")).unwrap(), b"file");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
