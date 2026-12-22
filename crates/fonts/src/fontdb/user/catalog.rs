@@ -355,12 +355,14 @@ fn own_temporary(dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     Err(taken.unwrap_or_else(|| std::io::Error::other("no free temporary name")))
 }
 
-/// Is `path` a temporary catalogue whose write never finished (left for [`ABANDONED`])?
+/// Is `path` a temporary catalogue, named as [`own_temporary`] names them, whose write never
+/// finished (left for [`ABANDONED`])?
 pub(super) fn abandoned(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(OsStr::to_str) else { return false };
-    name.starts_with(CATALOG_FILE)
-        && name.len() > CATALOG_FILE.len()
-        && name.ends_with(".part")
+    let number = |s: &str| s.parse::<u64>().is_ok();
+    name.strip_prefix(CATALOG_FILE)
+        .and_then(|end| end.strip_prefix('.')?.strip_suffix(".part")?.split_once('-'))
+        .is_some_and(|(process, n)| number(process) && number(n))
         && std::fs::symlink_metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > ABANDONED)
 }
 
