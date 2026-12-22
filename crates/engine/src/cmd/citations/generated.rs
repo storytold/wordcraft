@@ -115,6 +115,31 @@ fn wrapped_list_within(s: &Session, i: usize, max: usize) -> Option<(String, usi
     None
 }
 
+/// The body blocks every list held as a field around its entries runs over, first to last: what
+/// is in them is the field's result, written by an update and replaced by the next, whatever
+/// style it is in. So it is nothing a list or a contents table is made from: an entry in a
+/// caption style is not a caption, nor one in a style a contents table lists a heading.
+pub(in crate::cmd) fn list_results(s: &Session) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < s.doc.body.len() {
+        match wrapped_list(s, i) {
+            // The paragraph a list ends in can open the next one.
+            Some((_, _, last, _)) => {
+                found.push((i, last));
+                i = last.max(i + 1);
+            }
+            None => i += 1,
+        }
+    }
+    found
+}
+
+/// Whether the paragraph at `path` is in one of `results` ([`list_results`]).
+pub(in crate::cmd) fn in_list_result(results: &[(usize, usize)], path: &Path) -> bool {
+    path.0.first().is_some_and(|top| results.iter().any(|(first, last)| (*first..=*last).contains(&(*top as usize))))
+}
+
 pub(super) fn list_kind(p: &Paragraph) -> Option<String> {
     p.objects.iter().find_map(list_field)
 }
@@ -210,12 +235,12 @@ pub(in crate::cmd) fn is_list_entry(p: &Paragraph) -> bool {
 
 /// Rebuild every generated list.
 pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
-    update_generated_within(s, MAX_WRAPPED)
+    update_generated_within(s, MAX_WRAPPED, REREAD_PASSES)
 }
 
 /// [`update_generated`] with a list held as a field around its entries spanning `max` blocks at
-/// most, when read and when rebuilt.
-fn update_generated_within(s: &mut Session, max: usize) -> Result<(), CmdError> {
+/// most, when read and when rebuilt, and its pages read again `passes` times at most.
+fn update_generated_within(s: &mut Session, max: usize, passes: usize) -> Result<(), CmdError> {
     let mut i = 0;
     let mut relocated_index_leader = None;
     // The lists rebuilt with page numbers, for the pages to be read again once every list has
@@ -436,16 +461,33 @@ fn update_generated_within(s: &mut Session, max: usize) -> Result<(), CmdError> 
         i += 1;
     }
     s.touch();
-    reread_pages(s, &rebuilt)
+    reread_pages(s, &rebuilt, passes)
 }
+
+/// Most times a list's pages are read again after they were written ([`reread_pages`]).
+const REREAD_PASSES: usize = 3;
 
 /// The pages [`update_generated`] listed were read with each list's entries out, and with the
 /// lists after it as they were: the entries now there push what follows them down (or, fewer
-/// than before, let it up), onto other pages. So the pages are read once more, from the document
-/// as it now is, and each entry's text set to them. Once, for every list from the same layout,
-/// and not until nothing changes: that could go on without end (a longer page number wraps an
-/// entry, which moves a caption, which shortens the number again).
-fn reread_pages(s: &mut Session, rebuilt: &[Rebuilt]) -> Result<(), CmdError> {
+/// than before, let it up), onto other pages. So the pages are read again, from the document as
+/// it now is, and each entry's text set to them. A page number written here can itself move a
+/// caption (one digit more wraps an entry whose text reaches the page number's stop, and the
+/// line added pushes what follows down), so they are read again after that, until a reading
+/// changes nothing. `passes` times at most, not for as long as something changes: that can go
+/// on without end (the longer number wraps the entry, which moves the caption to a page whose
+/// number is shorter, `viii` to `ix`, which unwraps it). A list that has not settled by then
+/// says the pages of the layout before the last one written, and the next update reads on.
+fn reread_pages(s: &mut Session, rebuilt: &[Rebuilt], passes: usize) -> Result<(), CmdError> {
+    for _ in 0..passes {
+        if !reread_pages_once(s, rebuilt)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// One reading of [`reread_pages`], every list from the same layout: whether an entry changed.
+fn reread_pages_once(s: &mut Session, rebuilt: &[Rebuilt]) -> Result<bool, CmdError> {
     let fresh: Vec<Vec<(String, bool)>> = rebuilt.iter().map(|list| entries_for(s, &list.kind)).collect();
     let mut changed = false;
     for (list, lines) in rebuilt.iter().zip(fresh) {
@@ -470,13 +512,15 @@ fn reread_pages(s: &mut Session, rebuilt: &[Rebuilt]) -> Result<(), CmdError> {
         s.clamp_selection();
         s.touch();
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// The pages every table of figures and table of authorities lists, read again from the document
 /// as it now is: for a caller that changes the pages after [`update_generated`] read them (Update
 /// Field rebuilds the contents table after the lists, and a table that got longer or shorter
-/// moves the captions to other pages). Once, as [`reread_pages`] does it. The lists are found
+/// moves the captions to other pages). As [`reread_pages`] does it; the contents table is not read
+/// again after it, so a page number here that wraps its entry leaves the headings after the list
+/// a line lower than the table read them. The lists are found
 /// again by their shape, the blocks before them having changed; one whose entries are not what
 /// it would list now is left as it is, for the next update.
 pub(in crate::cmd) fn reread_list_pages(s: &mut Session) -> Result<(), CmdError> {
@@ -491,7 +535,7 @@ pub(in crate::cmd) fn reread_list_pages(s: &mut Session) -> Result<(), CmdError>
             None => i += 1,
         }
     }
-    reread_pages(s, &lists)
+    reread_pages(s, &lists, REREAD_PASSES)
 }
 
 /// A list [`update_generated`] rebuilt: its `count` entries from body block `first` on, and
@@ -604,10 +648,13 @@ fn entries_for(s: &mut Session, kind: &str) -> Vec<(String, bool)> {
     let mut marks: Vec<(String, Pos)> = Vec::new();
     let figures = figures_label(kind);
     let bare = FieldCode::parse(kind).has('a');
+    // A list's entries are no captions, in whatever style: one read as a field around entries in
+    // a caption style keeps them in it, and they still say `Figure 1`.
+    let results = if figures.is_some() { list_results(s) } else { Vec::new() };
     for path in s.doc.para_paths(StoryRef::Body) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
         if let Some(ident) = &figures {
-            if captioned_as(&s.doc, p, ident) {
+            if captioned_as(&s.doc, p, ident) && !in_list_result(&results, &path) {
                 let text = if bare { caption_body(p, &ident.replace('_', " ")) } else { p.plain_text() };
                 marks.push((text, Pos { story: StoryRef::Body, path: path.clone(), off: 0 }));
             }
@@ -631,7 +678,7 @@ fn entries_for(s: &mut Session, kind: &str) -> Vec<(String, bool)> {
         for path in s.doc.para_paths(StoryRef::Body) {
             let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
             if let Some(ident) = &figures {
-                if captioned_as(&s.doc, p, ident) {
+                if captioned_as(&s.doc, p, ident) && !in_list_result(&results, &path) {
                     v.push(Pos { story: StoryRef::Body, path: path.clone(), off: 0 });
                 }
                 continue;
@@ -893,7 +940,7 @@ mod tests {
             first.insert_object(0, InlineObject::FieldStart { instr: r#"TOC \c "Figure""#.into(), locked: false, dirty: false }, &props).unwrap();
             first.props.tabs = Some(vec![TabStop { pos: 400.0, align: TabAlign::Right, leader: TabLeader::Hyphen }]);
             s.touch();
-            update_generated_within(&mut s, max).unwrap();
+            update_generated_within(&mut s, max, REREAD_PASSES).unwrap();
             s
         };
         for (max, wrapped) in [(3, false), (4, true)] {
@@ -905,7 +952,7 @@ mod tests {
             assert_eq!(listed.len(), 3, "span {max}: {listed:?}");
             assert!(listed.iter().all(|(_, leader)| *leader == Some(TabLeader::Hyphen)), "span {max}: {listed:?}");
             caption(&mut s, "Jug");
-            update_generated_within(&mut s, max.max(5)).unwrap();
+            update_generated_within(&mut s, max.max(5), REREAD_PASSES).unwrap();
             let listed = entries(&s);
             assert_eq!(listed.len(), 4, "span {max}: {listed:?}");
             for text in ["Kiln", "Vase", "Bowl", "Jug"] {
@@ -1053,5 +1100,101 @@ mod tests {
             assert_eq!(listed(&s), real(&mut s), "wrapped {wrapped}: a second update");
             assert_eq!(list_at(&s).and_then(|i| wrapped_list(&s, i)).is_some(), wrapped, "wrapped {wrapped}: a second update");
         }
+    }
+
+    /// A page number written when the pages are read again can itself move a caption: with one
+    /// digit more it no longer fits beside an entry whose text reaches the page number's stop,
+    /// the entry takes a second line, and a caption at the foot of a page goes to the next. The
+    /// pages are read again after that, so the list says where each caption is, which one
+    /// reading leaves a layout behind; it still does after a save and reopen, and a second
+    /// update changes nothing.
+    #[test]
+    fn a_table_of_figures_reads_its_pages_again_when_a_longer_number_wraps_an_entry() {
+        const CAPTIONS: usize = 100;
+        let listed = |s: &Session| -> Vec<String> {
+            let paras = s.doc.body.iter().filter_map(|b| b.as_para());
+            paras.filter_map(|p| p.plain_text().rsplit_once('\t').map(|(_, page)| page.to_string())).collect()
+        };
+        let real = |s: &mut Session| -> Vec<String> {
+            let formats = page_formats(s);
+            let paths: Vec<Path> = s.doc.para_paths(StoryRef::Body);
+            let captions: Vec<Path> =
+                paths.into_iter().filter(|path| s.doc.para(StoryRef::Body, path).is_some_and(|p| captioned_as(&s.doc, p, "Figure"))).collect();
+            captions.into_iter().map(|path| page_of(s, &formats, &Pos { story: StoryRef::Body, path, off: 0 }).1).collect()
+        };
+        let caption = |k: usize, fill: usize| format!("Figure {} {}", k + 1, "i".repeat(fill));
+        // A list of one old entry with its end in the next paragraph, `pad` lines, then captions
+        // typed by hand, a line each, on pages of a few lines (so the pages reach two digits);
+        // caption `long` has `fill` letters.
+        let build = |pad: usize, long: usize, fill: usize| -> Session {
+            let captions: Vec<String> = (0..CAPTIONS).map(|k| caption(k, if k == long { fill } else { 1 })).collect();
+            let mut d = Document::from_text(&format!("Old one\t7\n\n{}{}", "Below\n".repeat(pad), captions.join("\n")));
+            d.last_section.page_h = d.last_section.margin_top.abs() + d.last_section.margin_bottom.abs() + 200.0;
+            let props = CharProps::default();
+            for i in 0..CAPTIONS {
+                d.para_mut(StoryRef::Body, &Path::top(2 + pad + i)).unwrap().props.style = Some("Caption".into());
+            }
+            d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+            let open = InlineObject::FieldStart { instr: r#"TOC \c "Figure""#.into(), locked: false, dirty: false };
+            d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, open, &props).unwrap();
+            Session::new(d)
+        };
+        // Whether an entry of that text takes more than one line.
+        let wraps = |text: &str| -> bool {
+            let mut s = build(0, 0, 1);
+            let width = crate::cmd::page::sect(&s).text_width();
+            let entry = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            *entry = Paragraph::with_text(text, CharProps::default());
+            entry.props.tabs = Some(vec![TabStop { pos: width - 0.5, align: TabAlign::Right, leader: TabLeader::Dot }]);
+            s.touch();
+            let l = s.page_layout();
+            let at = |off: usize| l.caret(&Pos { story: StoryRef::Body, path: Path::top(0), off }).map(|c| (c.page, c.top));
+            at(0) != at(text.len())
+        };
+        let mut checked = false;
+        for pad in 0..12 {
+            // With short captions nothing wraps: the page each caption is on before the update
+            // and after it. The long caption is one whose page gains a digit, away from the
+            // ends of its page both times (a line more or less above leaves it where it is).
+            let mut s = build(pad, 0, 1);
+            let before = real(&mut s);
+            update_generated_within(&mut s, MAX_WRAPPED, REREAD_PASSES).unwrap();
+            let after = real(&mut s);
+            assert_eq!(listed(&s), after, "pad {pad}: short captions");
+            let inside = |pages: &[String], k: usize| k > 0 && pages.get(k - 1) == pages.get(k) && pages.get(k + 1) == pages.get(k);
+            let digits = |pages: &[String], k: usize| pages.get(k).map_or(0, String::len);
+            let long = (0..CAPTIONS).find(|k| inside(&before, *k) && inside(&after, *k) && digits(&before, *k) == 1 && digits(&after, *k) == 2);
+            let long = long.unwrap_or_else(|| panic!("pad {pad}: no caption goes from a one-digit page to a two-digit one: {before:?} {after:?}"));
+            // The fewest letters that wrap its entry with the longer number.
+            let entry = |fill: usize, page: &str| format!("{}\t{page}", caption(long, fill));
+            let (mut fits, mut wrapped) = (1, 4000);
+            assert!(!wraps(&entry(fits, &after[long])) && wraps(&entry(wrapped, &after[long])));
+            while wrapped - fits > 1 {
+                let mid = fits + (wrapped - fits) / 2;
+                if wraps(&entry(mid, &after[long])) { wrapped = mid } else { fits = mid }
+            }
+            if wraps(&entry(wrapped, &before[long])) {
+                continue;
+            }
+            // One reading writes the longer number and stops: is a caption elsewhere now?
+            let mut s = build(pad, long, wrapped);
+            update_generated_within(&mut s, MAX_WRAPPED, 1).unwrap();
+            if listed(&s) == real(&mut s) {
+                continue;
+            }
+            checked = true;
+            let mut s = build(pad, long, wrapped);
+            update_generated_within(&mut s, MAX_WRAPPED, REREAD_PASSES).unwrap();
+            assert_eq!(listed(&s), real(&mut s), "pad {pad}: after the update");
+            let bytes = wordcraft_docx::write(&s.doc).unwrap();
+            let mut s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+            assert_eq!(listed(&s), real(&mut s), "pad {pad}: reopened");
+            let saved = listed(&s);
+            s.run("references.updateFields", &serde_json::json!({"all": true})).unwrap();
+            assert_eq!(listed(&s), saved, "pad {pad}: a second update");
+            assert_eq!(listed(&s), real(&mut s), "pad {pad}: a second update");
+            break;
+        }
+        assert!(checked, "no entry wrapped by a longer page number moved a caption to another page, so this checks nothing");
     }
 }

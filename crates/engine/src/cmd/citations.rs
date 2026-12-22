@@ -24,9 +24,9 @@ pub use cross_refs::{caption_labels, ref_targets};
 #[cfg(test)]
 use generated::ENTRY_STYLE;
 pub(crate) use generated::generated_list;
-pub(in crate::cmd) use generated::reread_list_pages;
 use generated::table_of_figures;
 pub use generated::{figures_instr, update_generated};
+pub(in crate::cmd) use generated::{in_list_result, list_results, reread_list_pages};
 pub(super) use generated::{is_list_entry, wrapped_list};
 pub use render::{cite, entry};
 pub use sources::update_citations;
