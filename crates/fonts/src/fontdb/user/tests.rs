@@ -1169,7 +1169,8 @@ fn a_catalogue_write_that_never_finished_is_cleared_away_later() {
     std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
     let old = dir.join(format!("{}.1-0.part", catalog::CATALOG_FILE));
     let young = dir.join(format!("{}.2-0.part", catalog::CATALOG_FILE));
-    let others = ["-notes.part", ".part", ".1-b.part", ".a-0.part"].map(|end| dir.join(format!("{}{end}", catalog::CATALOG_FILE)));
+    let others =
+        ["-notes.part", ".part", ".1-b.part", ".a-0.part", ".+1-0.part", ".1-00.part"].map(|end| dir.join(format!("{}{end}", catalog::CATALOG_FILE)));
     for path in [&old, &young].into_iter().chain(&others) {
         std::fs::write(path, b"{\"format\"").unwrap();
     }

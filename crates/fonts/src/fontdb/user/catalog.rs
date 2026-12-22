@@ -359,7 +359,8 @@ fn own_temporary(dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
 /// finished (left for [`ABANDONED`])?
 pub(super) fn abandoned(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(OsStr::to_str) else { return false };
-    let number = |s: &str| s.parse::<u64>().is_ok();
+    // As `own_temporary` writes them: no sign, no zero in front.
+    let number = |s: &str| s.parse::<u64>().is_ok_and(|n| n.to_string() == s);
     name.strip_prefix(CATALOG_FILE)
         .and_then(|end| end.strip_prefix('.')?.strip_suffix(".part")?.split_once('-'))
         .is_some_and(|(process, n)| number(process) && number(n))
