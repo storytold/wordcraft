@@ -13,6 +13,7 @@ use craft::ui::display::{Divider, Icon, Text};
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::Row;
 use craft::ui::menu::{Menu, MenuIcon, MenuIconRow, MenuItem, MenuItemOutput};
+use craft::ui::runtime::commands::ClipboardHandle;
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::FocusPolicy;
 use craft::ui::style::{ComponentStyle, StyleCx, SurfaceKind};
@@ -59,10 +60,14 @@ struct PreviewTracker {
     last_pointer: Option<Pos2>,
     last_hovered: Option<PasteChoice>,
     last_focused: Option<PasteChoice>,
+    /// A key was pressed in this menu. The focus an opening menu gives its first row is not a choice.
+    keyed: bool,
 }
 
 impl PreviewTracker {
-    fn pick(&mut self, pointer: Option<Pos2>, hovered: Option<PasteChoice>, focused: Option<PasteChoice>) -> Option<PasteChoice> {
+    fn pick(&mut self, pointer: Option<Pos2>, hovered: Option<PasteChoice>, focused: Option<PasteChoice>, key: bool) -> Option<PasteChoice> {
+        self.keyed |= key;
+        let focused = focused.filter(|_| self.keyed);
         let pointer_moved = pointer != self.last_pointer || hovered != self.last_hovered;
         let focus_moved = focused != self.last_focused;
         if focus_moved && !pointer_moved {
@@ -88,9 +93,16 @@ pub(crate) struct ContextPasteState {
     pub(crate) snapshot: crate::system_clipboard::ClipboardMenuSnapshot,
     /// Whether the captured clipboard payload contains a table (for table-specific Paste Options).
     pub(crate) has_table: bool,
-    /// Cached base64 PNG for the "Picture" paste option (either from clipboard bitmap or lazily
-    /// rasterized from the copied rich fragment on first hover/click).
+    /// The clipboard's own picture as a base64 PNG, read when first needed (inner `None`: there is
+    /// none to read).
+    clipboard_b64: Option<Option<String>>,
+    /// Cached base64 PNG for the "Picture" paste option (the clipboard's picture, or the copied rich
+    /// fragment rasterized) from the first hover or click (inner `None`: it couldn't be made).
     pub(crate) picture_b64: Option<Option<String>>,
+    /// Which capture this is ([`super::CanvasState::context_paste_serial`]).
+    serial: u64,
+    /// The option previewed last, for [`paste_preview`].
+    previewed: Option<PasteChoice>,
     /// Most-recent-input state for hover vs. keyboard focus live preview.
     preview: PreviewTracker,
 }
@@ -98,8 +110,15 @@ pub(crate) struct ContextPasteState {
 impl ContextPasteState {
     fn capture(app: &WordApp) -> Self {
         let snapshot = crate::system_clipboard::snapshot_for_menu(app);
-        let picture_b64 = snapshot.picture_png.as_ref().map(|png| Some(wordcraft_engine::cmd::insert::base64_encode(png)));
-        let mut state = Self { snapshot, has_table: false, picture_b64, preview: PreviewTracker::default() };
+        let mut state = Self {
+            snapshot,
+            has_table: false,
+            clipboard_b64: None,
+            picture_b64: None,
+            serial: app.canvas.context_paste_serial,
+            previewed: None,
+            preview: PreviewTracker::default(),
+        };
         // Table detection parses the rich payload, so run it only when the menu can offer Paste as Nested Table.
         let in_table_cell = app.session.sel.focus.path.cell().is_some() && app.session.math.is_none();
         if in_table_cell && state.has_rich() {
@@ -120,7 +139,7 @@ impl ContextPasteState {
 
     /// Whether the clipboard holds a native bitmap/image file.
     pub(crate) fn has_picture(&self) -> bool {
-        self.snapshot.picture_png.is_some() || !self.snapshot.picture_files.is_empty()
+        self.snapshot.has_bitmap || !self.snapshot.picture_files.is_empty()
     }
 
     /// Whether the clipboard has anything pasteable.
@@ -158,25 +177,34 @@ impl ContextPasteState {
     }
 
     /// Params for committing a paste command using strictly the captured clipboard payload.
-    fn paste_commit_params(&self, id: &str) -> Value {
+    fn paste_commit_params(&mut self, id: &str, clip: Option<&ClipboardHandle>) -> Value {
         let mut val = self.paste_preview_params(id);
         if let Some(obj) = val.as_object_mut() {
             obj.insert(crate::system_clipboard::CAPTURED_CLIPBOARD.into(), Value::Bool(true));
             if id == "edit.paste" {
-                self.insert_captured_pictures(obj);
+                self.insert_captured_pictures(obj, clip);
             }
         }
         val
     }
 
-    /// Adds the picture data captured on open, so Paste never rereads the live clipboard for it.
-    fn insert_captured_pictures(&self, obj: &mut serde_json::Map<String, Value>) {
+    /// The clipboard's own picture as a base64 PNG, read and encoded once.
+    fn clipboard_picture(&mut self, clip: Option<&ClipboardHandle>) -> Option<&String> {
+        let Self { snapshot, clipboard_b64, .. } = self;
+        clipboard_b64.get_or_insert_with(|| Some(wordcraft_engine::cmd::insert::base64_encode(&snapshot.read_picture(clip?)?))).as_ref()
+    }
+
+    /// Adds the captured picture files, and the bitmap when the paste would use it: a copied web
+    /// picture whose HTML only names it.
+    fn insert_captured_pictures(&mut self, obj: &mut serde_json::Map<String, Value>, clip: Option<&ClipboardHandle>) {
         if !self.snapshot.picture_files.is_empty() {
             let files = self.snapshot.picture_files.iter().map(|p| Value::String(p.to_string_lossy().into_owned()));
             obj.insert(crate::system_clipboard::CAPTURED_FILES.into(), Value::Array(files.collect()));
         }
-        if let Some(png) = &self.snapshot.picture_png {
-            obj.insert(crate::system_clipboard::CAPTURED_BITMAP.into(), Value::String(wordcraft_engine::cmd::insert::base64_encode(png)));
+        let names_picture = !self.snapshot.owned
+            && self.snapshot.html.as_deref().is_some_and(|html| crate::system_clipboard::single_image_offer(html, self.snapshot.text.as_deref()));
+        if names_picture && let Some(data) = self.clipboard_picture(clip) {
+            obj.insert(crate::system_clipboard::CAPTURED_BITMAP.into(), Value::String(data.clone()));
         }
     }
 
@@ -195,15 +223,12 @@ impl ContextPasteState {
     }
 
     /// Params for opening Paste Special from the captured clipboard payload, including a captured picture.
-    fn paste_special_params(&self) -> Value {
-        let mut val = self.paste_commit_params("edit.pasteSpecial");
+    fn paste_special_params(&mut self, clip: Option<&ClipboardHandle>) -> Value {
+        let mut val = self.paste_commit_params("edit.pasteSpecial", clip);
         if let Some(obj) = val.as_object_mut()
-            && let Some(png) = &self.snapshot.picture_png
+            && let Some(data) = self.clipboard_picture(clip).filter(|d| d.len() <= wordcraft_engine::cmd::paste::MAX_PICTURE_BYTES)
         {
-            let data = wordcraft_engine::cmd::insert::base64_encode(png);
-            if data.len() <= wordcraft_engine::cmd::paste::MAX_PICTURE_BYTES {
-                obj.insert("picture".into(), Value::String(data));
-            }
+            obj.insert("picture".into(), Value::String(data.clone()));
         }
         val
     }
@@ -216,22 +241,53 @@ impl ContextPasteState {
             PasteChoice::KeepTextOnly => {
                 can_paste && self.has_text() && craft::ui::runtime::commands::resolve(ctx, CommandRef::new("edit.pasteText")).enabled
             }
-            PasteChoice::Picture => can_paste && !in_math,
+            // Off once the copy turned out not to make a picture.
+            PasteChoice::Picture => can_paste && !in_math && !matches!(self.picture_b64, Some(None)),
         }
     }
 
     /// Lazily resolves a base64 PNG for the "Picture" paste option: uses the native clipboard image
     /// when present, or rasterizes the copied rich content to a tightly cropped PNG once and caches
     /// it for the lifetime of the open menu.
-    fn ensure_picture_b64(&mut self, session: &wordcraft_engine::Session) -> Option<String> {
+    fn ensure_picture_b64(&mut self, session: &wordcraft_engine::Session, clip: Option<&ClipboardHandle>) -> Option<String> {
         if let Some(cached) = &self.picture_b64 {
             return cached.clone();
         }
-        let encoded = rasterize_clipboard_as_png(session, &self.paste_preview_params("edit.paste"))
-            .map(|png| wordcraft_engine::cmd::insert::base64_encode(&png));
+        let encoded = self.clipboard_picture(clip).cloned().or_else(|| {
+            let png = rasterize_clipboard_as_png(session, &self.paste_preview_params("edit.paste"))?;
+            Some(wordcraft_engine::cmd::insert::base64_encode(&png))
+        });
         self.picture_b64 = Some(encoded.clone());
         encoded
     }
+}
+
+/// The key of a paste option's preview params: they name the capture and the option, and the
+/// clipboard's content is looked up only when the preview is laid out, not on every frame.
+const PASTE_PREVIEW: &str = "contextPaste";
+
+/// Whether `params` stand for a hovered paste option ([`paste_preview`] has the real ones).
+pub(super) fn is_paste_preview(params: &Value) -> bool {
+    params.get(PASTE_PREVIEW).is_some()
+}
+
+/// The params that preview the paste option hovered in the open context menu.
+pub(super) fn paste_preview(app: &mut WordApp) -> Option<Value> {
+    let clip = crate::system_clipboard::handle(app);
+    let state = app.canvas.context_paste.as_mut()?;
+    match state.previewed? {
+        PasteChoice::KeepTextOnly => state.paste_text_preview_params(),
+        PasteChoice::Picture => {
+            state.picture_files_commit_params().or_else(|| state.ensure_picture_b64(&app.session, clip.as_ref()).map(|data| json!({"data": data})))
+        }
+        choice => Some(state.paste_preview_params(choice.command())),
+    }
+}
+
+/// Captures the clipboard for a menu being opened. The equation's menu has no paste rows.
+fn capture_paste(app: &mut WordApp) {
+    app.canvas.context_paste_serial = app.canvas.context_paste_serial.wrapping_add(1);
+    app.canvas.context_paste = app.session.math.is_none().then(|| ContextPasteState::capture(app));
 }
 
 /// Renders the clipboard's pasted content into a tightly cropped PNG image for the Word 365
@@ -246,9 +302,7 @@ fn rasterize_clipboard_as_png(session: &wordcraft_engine::Session, paste_params:
     base.last_section.margin_right = 8.0;
     base.last_section.margin_top = 8.0;
     base.last_section.margin_bottom = 8.0;
-    let mut temp = wordcraft_engine::Session::new(base);
-    temp.clipboard = session.clipboard.clone();
-    temp.clipboard_text = session.clipboard_text.clone();
+    let mut temp = session.for_clipboard(base, paste_params);
     if temp.run("edit.paste", paste_params).is_err() {
         return None;
     }
@@ -327,8 +381,14 @@ fn placed_bounds(it: &wordcraft_layout::Placed) -> Option<wordcraft_geom::Rect> 
         Placed::Lines { para, l0, l1, x, y, .. } => {
             let first = para.lines.get(*l0)?;
             let last = para.lines.get(l1.checked_sub(1)?)?;
-            let right = para.lines.get(*l0..*l1).unwrap_or(&[]).iter().map(|l| l.right).fold(0.0f32, f32::max);
-            Some(GRect::new(*x, *y, right, last.top + last.height - first.top))
+            // Where the text is, not the room the lines have (`Line::left` and `right`).
+            let text = para.lines.get(*l0..*l1).unwrap_or(&[]).iter().filter(|l| l.c1 > l.c0).flat_map(|l| {
+                let clusters = (l.c0..l.c1).flat_map(|k| [l.cl_left(k), l.cl_right(k)]).flatten();
+                clusters.chain(std::iter::once(l.end_x()))
+            });
+            let label = para.label.as_ref().filter(|_| *l0 == 0).map(|l| [l.x, l.x + l.width]);
+            let (left, right) = text.chain(label.into_iter().flatten()).fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
+            (left <= right).then(|| GRect::new(*x + left, *y, right - left, last.top + last.height - first.top))
         }
         Placed::Fill { rect, .. }
         | Placed::Image { rect, .. }
@@ -420,7 +480,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
     match ask {
         Some(ContextAsk::AtCaret) => {
             context_suggestions(app);
-            app.canvas.context_paste = Some(ContextPasteState::capture(app));
+            capture_paste(app);
             if let Some((p, h)) = super::cursor::caret_screen(app) {
                 app.canvas.context_menu_at = Some(p + vec2(0.0, h));
             }
@@ -428,7 +488,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         }
         Some(ContextAsk::AtPointer(p)) => {
             app.canvas.context_menu_at = Some(p);
-            app.canvas.context_paste = Some(ContextPasteState::capture(app));
+            capture_paste(app);
             // The equation strip's menu is the equation's own: it has no proofing rows.
             if app.session.math.is_none() {
                 if wordcraft_engine::cmd::objects::selected(&app.session).is_some() {
@@ -460,8 +520,8 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         app.canvas.command_preview = None;
         app.canvas.context_preview_owned = false;
     }
-    if app.canvas.context_paste.is_none() {
-        app.canvas.context_paste = Some(ContextPasteState::capture(app));
+    if app.canvas.context_paste.is_none() && app.session.math.is_none() {
+        capture_paste(app);
     }
     let at = app.canvas.context_menu_at.unwrap_or(opener.rect.left_top());
     let menu = Menu::new(tl!("Context Menu").to_string()).opened_by(opener, Trigger::Manual).anchor(Anchor::Point(at)).open(Bind::bound(&mut open));
@@ -656,13 +716,11 @@ fn item(app: &mut WordApp, ui: &mut Ui, label: &str, icon: &'static str, id: &st
     }
 }
 
-/// A submenu row carrying an icon in the menu's lead column.
+/// `Menu::submenu_row` with an icon in the menu's lead column: the framework opens and tracks the submenu.
 fn submenu(ui: &mut Ui, label: &str, icon: &'static str, body: impl FnMut(&mut Ui, &mut BodyCx<'_>)) -> MenuItemOutput {
     let text = Label::from(tl!(label).to_string());
     let head = MenuItem::submenu(text.clone()).icon(crate::icons::spec(icon)).show(ui);
-    let mut open = head.submenu_open;
-    let _ = Menu::submenu(text, &head.response).id(head.response.id.with("submenu")).open(Bind::bound(&mut open)).show(ui, body);
-    head
+    Menu::show_submenu_for(ui, text, head, body)
 }
 
 fn rule(ui: &mut Ui) {
@@ -680,6 +738,18 @@ enum PasteChoice {
     PlainPaste,
 }
 
+impl PasteChoice {
+    /// The command that pastes this way; for `Picture`, the one that pastes copied picture files.
+    fn command(self) -> &'static str {
+        match self {
+            PasteChoice::KeepSource | PasteChoice::PlainPaste | PasteChoice::Picture => "edit.paste",
+            PasteChoice::MergeFormatting => "edit.pasteMerge",
+            PasteChoice::NestedTable => "edit.pasteNestedTable",
+            PasteChoice::KeepTextOnly => "edit.pasteText",
+        }
+    }
+}
+
 /// Menu row for `edit.pasteSpecial` that constructs its captured clipboard payload only when
 /// activated, avoiding per-frame snapshot cloning.
 fn paste_special_menu_item(app: &mut WordApp, ui: &mut Ui) {
@@ -694,10 +764,11 @@ fn paste_special_menu_item(app: &mut WordApp, ui: &mut Ui) {
         row = row.tooltip(TooltipSpec::new(hint.clone()).disabled_text(hint.clone()));
     }
     if row.show(ui).ran {
+        let clip = crate::system_clipboard::handle(app);
         if std::mem::take(&mut app.canvas.context_preview_owned) {
             app.canvas.command_preview = None;
         }
-        let params = app.canvas.context_paste.as_ref().map_or_else(|| json!({}), ContextPasteState::paste_special_params);
+        let params = app.canvas.context_paste.as_mut().map_or_else(|| json!({}), |st| st.paste_special_params(clip.as_ref()));
         let _ = app.run("edit.pasteSpecial", params);
         ui.ctx().request_repaint();
     }
@@ -791,75 +862,43 @@ fn paste_options_section(app: &mut WordApp, ui: &mut Ui, exiting: bool) -> bool 
 
     let clicked: Option<PasteChoice> = row_out.picked.and_then(|i| choices.get(i).map(|(c, _, _, _)| *c));
 
+    let key = craft::ui::runtime::keys::pass_events(ui.ctx()).iter().any(|(_, event)| matches!(event, egui::Event::Key { pressed: true, .. }));
     // Live hover or keyboard-focus preview directly on the document page without mutating undo history.
     if !exiting
         && clicked.is_none()
-        && let Some(choice) = app.canvas.context_paste.as_mut().and_then(|st| st.preview.pick(pointer, hovered, focused))
+        && let Some(state) = app.canvas.context_paste.as_mut()
+        && let Some(choice) = state.preview.pick(pointer, hovered, focused, key)
     {
-        let preview = match choice {
-            PasteChoice::KeepSource | PasteChoice::PlainPaste => {
-                app.canvas.context_paste.as_ref().map(|st| ("edit.paste".to_string(), st.paste_preview_params("edit.paste")))
-            }
-            PasteChoice::MergeFormatting => {
-                app.canvas.context_paste.as_ref().map(|st| ("edit.pasteMerge".to_string(), st.paste_preview_params("edit.pasteMerge")))
-            }
-            PasteChoice::NestedTable => {
-                app.canvas.context_paste.as_ref().map(|st| ("edit.pasteNestedTable".to_string(), st.paste_preview_params("edit.pasteNestedTable")))
-            }
-            PasteChoice::KeepTextOnly => {
-                app.canvas.context_paste.as_ref().and_then(|st| st.paste_text_preview_params()).map(|p| ("edit.pasteText".to_string(), p))
-            }
-            PasteChoice::Picture => app
-                .canvas
-                .context_paste
-                .as_ref()
-                .and_then(ContextPasteState::picture_files_commit_params)
-                .map(|params| ("edit.paste".to_string(), params))
-                .or_else(|| {
-                    app.canvas
-                        .context_paste
-                        .as_mut()
-                        .and_then(|st| st.ensure_picture_b64(&app.session))
-                        .map(|data| ("insert.picture".to_string(), json!({"data": data})))
-                }),
-        };
-        if let Some(p) = preview {
-            app.canvas.command_preview = Some(p);
-            app.canvas.context_preview_owned = true;
-        }
+        state.previewed = Some(choice);
+        let id = if choice == PasteChoice::Picture && state.snapshot.picture_files.is_empty() { "insert.picture" } else { choice.command() };
+        app.canvas.command_preview = Some((id.to_string(), json!({PASTE_PREVIEW: state.serial, "option": format!("{choice:?}")})));
+        app.canvas.context_preview_owned = true;
     }
 
     if let Some(choice) = clicked {
         if std::mem::take(&mut app.canvas.context_preview_owned) {
             app.canvas.command_preview = None;
         }
+        let clip = crate::system_clipboard::handle(app);
+        let Some(state) = app.canvas.context_paste.as_mut() else { return true };
+        let files = state.picture_files_commit_params().filter(|_| choice == PasteChoice::Picture);
         match choice {
-            PasteChoice::KeepSource | PasteChoice::PlainPaste => {
-                if let Some(params) = app.canvas.context_paste.as_ref().map(|st| st.paste_commit_params("edit.paste")) {
-                    let _ = app.run("edit.paste", params);
-                }
-            }
-            PasteChoice::MergeFormatting => {
-                if let Some(params) = app.canvas.context_paste.as_ref().map(|st| st.paste_commit_params("edit.pasteMerge")) {
-                    let _ = app.run("edit.pasteMerge", params);
-                }
-            }
-            PasteChoice::NestedTable => {
-                if let Some(params) = app.canvas.context_paste.as_ref().map(|st| st.paste_commit_params("edit.pasteNestedTable")) {
-                    let _ = app.run("edit.pasteNestedTable", params);
-                }
-            }
-            PasteChoice::KeepTextOnly => {
-                if let Some(params) = app.canvas.context_paste.as_ref().and_then(|st| st.paste_text_commit_params()) {
-                    let _ = app.run("edit.pasteText", params);
-                }
-            }
-            PasteChoice::Picture => {
-                if let Some(params) = app.canvas.context_paste.as_ref().and_then(ContextPasteState::picture_files_commit_params) {
-                    let _ = app.run("edit.paste", params);
-                } else if let Some(data) = app.canvas.context_paste.as_mut().and_then(|st| st.ensure_picture_b64(&app.session)) {
+            PasteChoice::Picture if files.is_none() => {
+                if let Some(data) = state.ensure_picture_b64(&app.session, clip.as_ref()) {
                     let r = app.execute("insert.picture", json!({"data": data}));
                     app.select_inserted_picture(&r);
+                } else {
+                    app.status(tl!("The clipboard couldn't be pasted as a picture."));
+                }
+            }
+            _ => {
+                let params = match choice {
+                    PasteChoice::Picture => files,
+                    PasteChoice::KeepTextOnly => state.paste_text_commit_params(),
+                    _ => Some(state.paste_commit_params(choice.command(), clip.as_ref())),
+                };
+                if let Some(params) = params {
+                    let _ = app.run(choice.command(), params);
                 }
             }
         }
@@ -1127,6 +1166,38 @@ mod tests {
         assert!(img.width() <= wordcraft_render::MAX_SIDE && img.height() <= wordcraft_render::MAX_SIDE);
     }
 
+    fn picture_of_copy(session: &mut Session) -> image::DynamicImage {
+        session.run("select.all", &json!({})).unwrap();
+        session.run("edit.copy", &json!({})).unwrap();
+        let png = rasterize_clipboard_as_png(session, &json!({"privateClipboard": true})).expect("the copy renders");
+        image::load_from_memory(&png).expect("valid PNG")
+    }
+
+    /// The picture of a copy is as wide as its text, list label included, not as its page's column.
+    #[test]
+    fn a_copy_pasted_as_a_picture_is_cropped_to_its_text() {
+        let word = picture_of_copy(&mut Session::new(Document::from_text("Hi")));
+        let line = picture_of_copy(&mut Session::new(Document::from_text(&"many words ".repeat(30))));
+        assert!(word.width() * 4 < line.width(), "{} vs {}", word.width(), line.width());
+        let mut list = Session::new(Document::from_text("Hi\nHi"));
+        list.run("select.all", &json!({})).unwrap();
+        list.run("para.numbering", &json!({})).unwrap();
+        assert!(picture_of_copy(&mut list).width() > word.width(), "the number is in the picture");
+    }
+
+    /// A copy keeps the look of the document it came from when another document is open.
+    #[test]
+    fn a_copy_pasted_as_a_picture_keeps_its_own_styles() {
+        let mut session = Session::new(Document::from_text("Hi"));
+        let plain = picture_of_copy(&mut session);
+        session.run("styles.modify", &json!({"style": "Normal", "chr": {"size": 60.0}})).unwrap();
+        let large = picture_of_copy(&mut session);
+        assert!(large.height() > plain.height());
+        session.doc = Document::from_text("Other");
+        let png = rasterize_clipboard_as_png(&session, &json!({"privateClipboard": true})).unwrap();
+        assert_eq!(image::load_from_memory(&png).unwrap().height(), large.height());
+    }
+
     #[test]
     fn context_paste_state_counts_picture_files_without_bitmap_as_pasteable_picture() {
         let state = ContextPasteState {
@@ -1135,7 +1206,10 @@ mod tests {
                 ..Default::default()
             },
             has_table: false,
+            clipboard_b64: None,
             picture_b64: None,
+            serial: 0,
+            previewed: None,
             preview: PreviewTracker::default(),
         };
         assert!(state.has_picture());

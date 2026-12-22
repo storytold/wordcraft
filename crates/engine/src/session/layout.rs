@@ -209,6 +209,22 @@ impl Session {
         layout.map(|l| (copy.doc, copy.sel, l))
     }
 
+    /// A session on `base` holding what this one copied, to draw the paste `params` describe apart
+    /// from this document (paste as a picture). When that is this session's own copy, `base` takes
+    /// the styles it was copied with: a paste itself takes those of the document it lands in.
+    pub fn for_clipboard(&self, mut base: Document, params: &Value) -> Session {
+        if crate::cmd::paste::matches_session_clipboard(self, params)
+            && let Some(styles) = &self.clipboard_styles
+        {
+            base.styles = styles.clone();
+        }
+        let mut other = Session::with_registry(base, self.registry.clone());
+        other.clipboard = self.clipboard.clone();
+        other.clipboard_styles = self.clipboard_styles.clone();
+        other.clipboard_text = self.clipboard_text.clone();
+        other
+    }
+
     /// A layout for output (PDF, images, print): no proofing marks, print view, and page
     /// references in the body showing their bookmarks' pages, as Word prints them.
     pub fn export_layout(&self) -> Arc<DocLayout> {

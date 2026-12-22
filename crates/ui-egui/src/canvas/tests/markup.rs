@@ -1639,6 +1639,103 @@ fn context_menu_paste_options_adapt_to_clipboard_and_live_preview_on_hover() {
     assert_eq!(crate::canvas::page_doc(h.state()), &before_doc, "moving off restores original document");
 }
 
+/// A paste that adds pages is previewed too, and its request doesn't carry the clipboard's content.
+#[test]
+fn context_menu_previews_a_paste_that_adds_pages() {
+    let (mut h, at) = paste_target();
+    let long = "A long line of text.\n".repeat(200);
+    crate::system_clipboard::handle(h.state()).unwrap().put(&[craft::ui::runtime::commands::ClipItem::Text(long.as_str().into())]);
+    h.state_mut().clipboard_published = false;
+    let pages = h.state_mut().session.layout().pages.len();
+    right_click(&mut h, at);
+    let paste = menu_entry(&h, "Paste").expect("Paste icon");
+    h.event(egui::Event::PointerMoved(paste));
+    steps(&mut h, 3);
+    let (_, _, shown) = h.state().canvas.shown_preview().expect("the paste is previewed");
+    assert!(shown.pages.len() > pages);
+    let (_, params) = h.state().canvas.command_previewed.as_ref().unwrap();
+    assert!(params.to_string().len() < long.len());
+}
+
+/// Opening the menu doesn't read the clipboard's bitmap; the first hover over Picture does, once.
+#[test]
+fn context_menu_reads_the_clipboard_picture_only_when_it_is_wanted() {
+    use craft::platform::clipboard::{Clipboard, ClipboardBackend, ClipboardError, ClipboardImage, Flavor, MemoryClipboard, RGBA8};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counting(MemoryClipboard, Arc<AtomicUsize>);
+    impl ClipboardBackend for Counting {
+        fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+            self.0.write(flavors)
+        }
+        fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
+            self.0.read(mimes, limit)
+        }
+        fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.read_image(limit)
+        }
+        fn read_files(&mut self, limit: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+            self.0.read_files(limit)
+        }
+        fn has(&mut self, mimes: &[&str]) -> bool {
+            self.0.has(mimes)
+        }
+        fn formats(&mut self) -> Vec<String> {
+            self.0.formats()
+        }
+    }
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut pixels = [4u32.to_le_bytes(), 4u32.to_le_bytes()].concat();
+    pixels.extend([200u8; 64]);
+    // Written to the backend, as another program would: `Clipboard::write` would make it ours.
+    let mut backend = Counting(MemoryClipboard::default(), reads.clone());
+    let _ = backend.write(&[Flavor::new(RGBA8, pixels)]).unwrap();
+    let clipboard = Clipboard::new(backend);
+    let mut h = crate::test_harness::builder_with(move || crate::test_harness::install_spec().clipboard(clipboard))
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello ")), Default::default()),
+        );
+    steps(&mut h, 6);
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    let before = reads.load(Ordering::Relaxed);
+    right_click(&mut h, at);
+    assert_menu(&h, &["Paste"], true);
+    assert_eq!(reads.load(Ordering::Relaxed), before, "opening the menu reads no pixels");
+    let paste = menu_entry(&h, "Paste").expect("Paste icon");
+    h.event(egui::Event::PointerMoved(paste));
+    steps(&mut h, 6);
+    assert_eq!(reads.load(Ordering::Relaxed), before + 1, "the hover reads them once");
+    click_at(&mut h, paste);
+    steps(&mut h, 3);
+    assert_eq!(h.state().session.doc.media.len(), 1);
+}
+
+/// Escape inside a table submenu closes it and it stays closed, with the menu still open.
+#[test]
+fn a_context_submenu_closed_by_escape_stays_closed() {
+    let (mut h, at) = cell_target();
+    right_click(&mut h, at);
+    let insert = menu_entry(&h, "Insert").expect("Insert submenu row");
+    h.event(egui::Event::PointerMoved(insert));
+    steps(&mut h, 40);
+    let rows = menu_entry(&h, "Insert Rows Above").expect("the submenu opens on hover");
+    h.event(egui::Event::PointerMoved(rows));
+    steps(&mut h, 3);
+    assert!(menu_entry(&h, "Insert Rows Above").is_some(), "it stays open with the pointer in it");
+    h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+    steps(&mut h, 20);
+    assert!(menu_entry(&h, "Insert Rows Above").is_none(), "it stays closed");
+}
+
 /// #10925: Clicking a Paste Options icon commits the captured clipboard snapshot rather than
 /// reading or supplementing from a later clipboard value.
 #[test]
@@ -2012,9 +2109,9 @@ fn context_menu_paste_snapshot_parity_and_toolbar_preview_regressions() {
     steps(&mut ps_h, 3);
     assert_eq!(ps_h.state().session.doc.body[0].as_para().unwrap().plain_text(), "Hi captured special");
 
-    // And when a picture is on the clipboard at menu open, Paste Special preserves it through OK even if clipboard changes.
+    // A picture is read when Paste Special opens, and kept through OK even if the clipboard changes.
     let mut pic_clip = Clipboard::new(MemoryClipboard::default());
-    let _ = pic_clip.write(&[Flavor::new(RGBA8, rgba_bytes)]).unwrap();
+    let _ = pic_clip.write(&[Flavor::new(RGBA8, rgba_bytes.clone())]).unwrap();
     let mut pic_h = crate::test_harness::builder_with(move || crate::test_harness::install_spec().clipboard(pic_clip))
         .with_size(egui::vec2(1440.0, 900.0))
         .build_ui_state(
@@ -2029,14 +2126,27 @@ fn context_menu_paste_snapshot_parity_and_toolbar_preview_regressions() {
     let pic_at = caret_point(&mut pic_h, &Pos::body(0, 4));
     right_click(&mut pic_h, pic_at);
     let pic_handle = craft::ui::runtime::commands::ClipboardHandle::of(&pic_h.ctx);
-    pic_handle.put(&[ClipItem::Text("LATER_TEXT".into())]);
     pick(&mut pic_h, &["Paste Special…"]);
     steps(&mut pic_h, 3);
+    pic_handle.put(&[ClipItem::Text("LATER_TEXT".into())]);
     assert!(pic_h.query_all_by_label("Picture").next().is_some(), "Paste Special lists captured Picture");
     pic_h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").click();
     steps(&mut pic_h, 3);
     assert_eq!(pic_h.state().session.doc.media.len(), 1, "confirming Paste Special inserts captured Picture");
     assert!(!pic_h.state().session.doc.body[0].as_para().unwrap().plain_text().contains("LATER_TEXT"));
+
+    // Replaced while the menu is open, before anything read it, the picture is gone: nothing newer is pasted for it.
+    pic_handle.put(&[ClipItem::custom(RGBA8, rgba_bytes)]);
+    pic_h.state_mut().run("caret.set", json!({"pos": Pos::body(0, 0)})).unwrap();
+    steps(&mut pic_h, 3);
+    let before = pic_h.state().session.doc.clone();
+    let pic_at = caret_point(&mut pic_h, &Pos::body(0, 0));
+    right_click(&mut pic_h, pic_at);
+    let paste = menu_entry(&pic_h, "Paste").expect("Paste icon");
+    pic_handle.put(&[ClipItem::Text("LATER_TEXT".into())]);
+    click_at(&mut pic_h, paste);
+    steps(&mut pic_h, 3);
+    assert_eq!(pic_h.state().session.doc, before);
 }
 
 /// #10939: Context-menu Picture paste preview for copied picture files (without text) must match

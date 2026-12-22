@@ -162,8 +162,7 @@ pub(crate) fn insert_bitmap(app: &mut WordApp, png: &[u8]) -> Result<Value, Stri
 
 /// The picture on the system clipboard as PNG (or the first copied picture file's bytes), for
 /// Paste Special to offer. `None` when there is none, or it is too large or unreadable.
-pub(crate) fn clipboard_png(app: &WordApp) -> Option<Vec<u8>> {
-    let clip = system_clipboard::handle(app)?;
+pub(crate) fn clipboard_png(clip: &ClipboardHandle) -> Option<Vec<u8>> {
     if let Some(image) = clip.read_image().ok().flatten() {
         return png_from_rgba(image.width as usize, image.height as usize, image.rgba).ok();
     }

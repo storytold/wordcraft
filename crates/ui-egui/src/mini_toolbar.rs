@@ -33,6 +33,10 @@ const MINI_LOOK: RibbonLook = RibbonLook::new(20, 15).arrow(8).row(22);
 const MINI_FONT_BOX: egui::Vec2 = egui::vec2(108.0, 22.0);
 const MINI_SIZE_BOX: egui::Vec2 = egui::vec2(44.0, 22.0);
 
+/// The window width (points) under which the bar puts Styles and New Comment below its formatting
+/// rows instead of beside them, so that it still fits (#7482).
+const WRAP_BELOW: f32 = 480.0;
+
 /// Distance from the selection's start (its left edge, or right in a right-to-left paragraph) at which the bar is centred.
 const ANCHOR_INSET: f32 = 4.0;
 /// Least height of a selection rectangle (screen points) that counts as visible for anchoring.
@@ -201,7 +205,9 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) -> bool {
             overrides.values.set(MINI_LOOK);
         },
         |ui| {
-            Row::new().gap(Gap::Tight).align(RowAlign::Center).show(ui, |ui, _| {
+            // In a window narrower than the bar, Styles and New Comment go under the formatting rows.
+            let narrow = ui.ctx().content_rect().width() < WRAP_BELOW;
+            let mut bar = |ui: &mut Ui| {
                 Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
                     Row::new().gap(Gap::None).align(RowAlign::Center).show(ui, |ui, _| {
                         let family = st.get("font").and_then(Value::as_str).unwrap_or("").to_string();
@@ -338,10 +344,8 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) -> bool {
                     });
                 });
 
-                let _ = Divider::vertical().show(ui);
-
                 // Compact stacked Styles dropdown button & New Comment button (matching Word 365 2026).
-                crate::ribbon::common::labelled(ui, |ui| {
+                let mut actions = |ui: &mut Ui| {
                     let styles_face = Button::new(tl!("Styles").to_string())
                         .variant(Variant::GHOST)
                         .size(ControlSize::Sm)
@@ -384,8 +388,19 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) -> bool {
                     if comment.clicks > 0 {
                         close_menu = true;
                     }
-                });
-            });
+                };
+                if narrow {
+                    Row::new().gap(Gap::Tight).align(RowAlign::Center).show(ui, |ui, _| crate::ribbon::common::labelled(ui, &mut actions));
+                } else {
+                    let _ = Divider::vertical().show(ui);
+                    crate::ribbon::common::labelled(ui, &mut actions);
+                }
+            };
+            if narrow {
+                Stack::new().gap(Gap::Tight).show(ui, |ui, _| bar(ui));
+            } else {
+                Row::new().gap(Gap::Tight).align(RowAlign::Center).show(ui, |ui, _| bar(ui));
+            }
         },
     );
     close_menu

@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use craft::platform::clipboard::{ClipboardError, HTML, RTF, Written};
+use craft::platform::clipboard::{BITMAP, ClipboardError, HTML, RTF, Written};
 use craft::platform::clock::monotonic_ms;
 // PLAN(app-hub): craft facade path of the framework's clipboard handle, and the craft-platform dependency
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
@@ -43,9 +43,24 @@ pub(crate) struct ClipboardMenuSnapshot {
     pub(crate) text: Option<String>,
     pub(crate) html: Option<String>,
     pub(crate) rtf: Option<String>,
-    pub(crate) picture_png: Option<Vec<u8>>,
+    /// Whether the clipboard held a bitmap. Its pixels are read only when they are needed
+    /// ([`Self::read_picture`]): opening the menu must not wait for a screenshot to be encoded.
+    pub(crate) has_bitmap: bool,
+    /// The names of the formats on the clipboard, to tell a later copy from the one captured.
+    pub(crate) formats: Vec<String>,
     /// The copied picture files, captured on open so Paste inserts these and not a later clipboard.
     pub(crate) picture_files: Vec<std::path::PathBuf>,
+}
+
+impl ClipboardMenuSnapshot {
+    /// The captured clipboard's picture as PNG: its bitmap, or its first picture file. `None` when
+    /// it has none, or another copy with other formats took its place since the menu opened.
+    pub(crate) fn read_picture(&self, clip: &ClipboardHandle) -> Option<Vec<u8>> {
+        if !(self.has_bitmap || !self.picture_files.is_empty()) || clip.formats() != self.formats {
+            return None;
+        }
+        paste_picture::clipboard_png(clip)
+    }
 }
 
 /// Captures the current clipboard state for the context menu's dynamic Paste Options and previews.
@@ -53,18 +68,18 @@ pub(crate) fn snapshot_for_menu(app: &WordApp) -> ClipboardMenuSnapshot {
     let Some(clip) = handle(app) else {
         let owned = app.session.clipboard.is_some();
         let text = owned.then(|| app.session.clipboard_text.clone()).filter(|t| !t.is_empty());
-        return ClipboardMenuSnapshot { owned, text, html: None, rtf: None, picture_png: None, picture_files: Vec::new() };
+        return ClipboardMenuSnapshot { owned, text, ..Default::default() };
     };
     let holds_ours = app.clipboard_published && clip.holds_ours();
     let sys_text = if holds_ours { None } else { clip.read_text().ok().flatten().filter(|t| !t.is_empty()) };
     let sys_html = if holds_ours { None } else { read_markup(&clip, HTML) };
     let sys_rtf = if holds_ours { None } else { read_markup(&clip, RTF) };
-    let picture_png = paste_picture::clipboard_png(app);
+    let has_bitmap = clip.has(&[BITMAP]);
     let picture_files = if holds_ours { Vec::new() } else { paste_picture::clipboard_picture_files(app) };
     let owned = app.session.clipboard.is_some() && holds_ours;
     let text = if owned { (!app.session.clipboard_text.is_empty()).then(|| app.session.clipboard_text.clone()) } else { sys_text };
     let (html, rtf) = if owned { (None, None) } else { (sys_html, sys_rtf) };
-    ClipboardMenuSnapshot { owned, text, html, rtf, picture_png, picture_files }
+    ClipboardMenuSnapshot { owned, text, html, rtf, has_bitmap, formats: clip.formats(), picture_files }
 }
 
 /// The clipboard of the app's window; `None` before the app has a context.
@@ -83,7 +98,7 @@ fn read_markup(clip: &ClipboardHandle, mime: &str) -> Option<String> {
 }
 
 /// A browser image copy can carry a source address or the image's alt text alongside the bitmap.
-fn single_image_offer(html: &str, text: Option<&str>) -> bool {
+pub(crate) fn single_image_offer(html: &str, text: Option<&str>) -> bool {
     use craft_html::{Lexer, Token, srcset_urls, unescape};
     use wordcraft_engine::cmd::paste::html_fragment;
 
@@ -292,7 +307,7 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
         o.insert("text".into(), Value::String(app.session.clipboard_text.clone()));
     }
     if id == "edit.pasteSpecial"
-        && let Some(png) = paste_picture::clipboard_png(app)
+        && let Some(png) = paste_picture::clipboard_png(&clip)
     {
         let data = wordcraft_engine::cmd::insert::base64_encode(&png);
         if data.len() <= MAX_PICTURE_BYTES {
@@ -1457,7 +1472,7 @@ mod tests {
         assert_eq!(ext_snap.text, None);
         assert_eq!(ext_snap.html, None);
         assert_eq!(ext_snap.rtf, None);
-        assert_eq!(ext_snap.picture_png, None);
+        assert!(!ext_snap.has_bitmap);
     }
 
     #[test]

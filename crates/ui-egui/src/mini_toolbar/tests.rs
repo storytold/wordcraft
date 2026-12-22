@@ -256,7 +256,8 @@ fn every_control_fits_inside_the_bar() {
         .map(|n| n.rect())
         .find(|r| c.contains_rect(*r))
         .expect("the selection bar lies inside the document area");
-    assert!(bar.width() < 500.0, "bar width {} must stay compact", bar.width());
+    let window = h.ctx.content_rect();
+    assert!(bar.width() < window.width() / 3.0, "bar {bar:?} must stay compact in {window:?}");
     for (name, r) in &rects {
         assert!(bar.contains_rect(*r), "{name} {r:?} must stay inside the bar {bar:?}");
     }
@@ -625,23 +626,36 @@ fn context_menu_toolbar_respects_read_mode_and_the_toolbar_preference() {
     }
 }
 
-/// #7482 / #10925: The companion toolbar fits within window bounds even in a narrow window.
+/// #7482 / #10925: The companion toolbar fits within window bounds even in a narrow window (~380 pt).
 #[test]
 fn context_menu_toolbar_fits_near_the_bottom_right_of_a_narrow_window() {
     let mut h = bar_over("brown fox");
-    h.set_size(Vec2::new(480.0, 650.0));
+    h.set_size(Vec2::new(380.0, 650.0));
     steps(&mut h);
     h.state_mut().run("ui.contextMenu", json!({})).unwrap();
     steps(&mut h);
-    h.state_mut().canvas.context_menu_at = Some(pos2(470.0, 640.0));
+    h.state_mut().canvas.context_menu_at = Some(pos2(370.0, 640.0));
     steps(&mut h);
     let screen = h.ctx.content_rect();
-    let bold = h.query_all_by_label("Bold").map(|n| n.rect()).find(|r| r.min.y > 160.0).expect("the context toolbar is shown");
+    let bold = h.query_all_by_label("Bold").map(|n| n.rect()).find(|r| r.min.y > 200.0).expect("the context toolbar is shown");
     assert!(screen.contains_rect(bold), "the toolbar stays inside the window: {bold:?} in {screen:?}");
-    let copy = h.query_all_by_label_contains("Copy").map(|n| n.rect()).find(|r| r.min.y > 160.0).expect("the menu has Copy");
+    let copy = h.query_all_by_label_contains("Copy").map(|n| n.rect()).find(|r| r.min.y > 200.0).expect("the menu has Copy");
     assert!(screen.contains_rect(copy), "the menu stays inside the window: {copy:?} in {screen:?}");
-    let comment = h.query_all_by_label("New Comment").map(|n| n.rect()).find(|r| r.min.y > 160.0).expect("the last toolbar control is shown");
+    // The button of the bar, not the menu's row of the same name.
+    let comment = h
+        .query_all_by_role(Role::Button)
+        .filter(|n| n.accesskit_node().label().as_deref() == Some("New Comment"))
+        .map(|n| n.rect())
+        .find(|r| r.min.y > 200.0)
+        .expect("the last toolbar control is shown");
     assert!(screen.contains_rect(comment), "all controls fit: {comment:?} in {screen:?}");
+    let bar = h
+        .query_all_by_role(Role::Group)
+        .filter(|n| n.accesskit_node().label().as_deref() == Some("Formatting"))
+        .map(|n| n.rect())
+        .find(|r| r.contains_rect(bold))
+        .expect("the companion bar");
+    assert!(screen.contains_rect(bar) && bar.contains_rect(comment), "the whole bar fits: {bar:?} in {screen:?}");
 }
 
 /// #7482: The command panel under the context toolbar keeps its own width, not stretched by the toolbar.
