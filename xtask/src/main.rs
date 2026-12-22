@@ -336,6 +336,53 @@ fn dir_bytes(dir: &std::path::Path) -> u64 {
     total
 }
 
+/// The most bytes of a tar listing read before the archive is refused: far above the real
+/// archive's, so a long-named member can't make the listing itself the memory cost.
+const PNGSUITE_MAX_LISTING: u64 = 1 << 20;
+
+/// The member listing of the tar.gz at `tgz` (`tar -tzf`, or `-tvzf` when `verbose`), read line by
+/// line: tar is killed and the archive refused as soon as the listing passes `PNGSUITE_MAX_ENTRIES`
+/// lines or `PNGSUITE_MAX_LISTING` bytes, so the whole listing is never held in memory.
+fn tar_listing(tgz: &Path, verbose: bool) -> Result<String, String> {
+    use std::io::{BufRead, Read};
+    let flags = if verbose { "-tvzf" } else { "-tzf" };
+    let mut child = Command::new("tar")
+        .arg(flags)
+        .arg(tgz)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("tar {flags}: failed to spawn: {e}"))?;
+    let Some(out) = child.stdout.take() else { return Err(format!("tar {flags}: no stdout")) };
+    let mut reader = std::io::BufReader::new(out.take(PNGSUITE_MAX_LISTING + 1));
+    let mut text = Vec::new();
+    let mut lines = 0usize;
+    let mut stop = None;
+    loop {
+        match reader.read_until(b'\n', &mut text) {
+            Ok(0) => break,
+            Ok(_) => {
+                lines += 1;
+                if lines > PNGSUITE_MAX_ENTRIES || text.len() as u64 > PNGSUITE_MAX_LISTING {
+                    stop = Some("the listing is too long".to_string());
+                    break;
+                }
+            }
+            Err(e) => {
+                stop = Some(format!("tar {flags}: {e}"));
+                break;
+            }
+        }
+    }
+    if let Some(why) = stop {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(why);
+    }
+    let status = child.wait().map_err(|e| format!("tar {flags}: {e}"))?;
+    if status.success() { Ok(String::from_utf8_lossy(&text).into_owned()) } else { Err(format!("tar {flags} failed ({status})")) }
+}
+
 /// Whether the file bytes of the tar.gz at `tgz` add up to at most `max`, found by streaming them
 /// through `tar -xzOf` and counting: nothing is written to disk, and a decompression bomb is cut
 /// off (the child is killed) as soon as it passes `max`.
@@ -399,27 +446,35 @@ Tests that use a corpus skip cleanly when it is absent.
         return Ok(());
     }
     let dest = corpus.join("pngsuite");
-    std::fs::create_dir_all(&dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
-    let tgz = corpus.join("PngSuite-2017jul19.tgz");
-    let mut curl = Command::new("curl");
-    curl.args(["-fsSL", "--max-filesize"]).arg(PNGSUITE_MAX_ARCHIVE.to_string()).arg("-o").arg(&tgz).arg(PNGSUITE_URL);
-    run(curl, &format!("curl {PNGSUITE_URL}"))?;
+    std::fs::create_dir_all(&corpus).map_err(|e| format!("create {}: {e}", corpus.display()))?;
+    // Every path this attempt writes carries its process id, so a second download in the same
+    // checkout can't swap the archive between the checks and the extraction, and a failed or refused
+    // attempt only ever removes what it made: `corpus/pngsuite` is replaced only by a checked copy.
+    let pid = std::process::id();
+    let tgz = corpus.join(format!("PngSuite-2017jul19.{pid}.tgz"));
+    let staging = corpus.join(format!(".pngsuite-staging-{pid}"));
+    let backup = corpus.join(format!(".pngsuite-old-{pid}"));
     let refuse = |why: String| {
         let _ = std::fs::remove_file(&tgz);
         Err(why)
     };
+    let mut curl = Command::new("curl");
+    curl.args(["-fsSL", "--max-filesize"]).arg(PNGSUITE_MAX_ARCHIVE.to_string()).arg("-o").arg(&tgz).arg(PNGSUITE_URL);
+    if let Err(e) = run(curl, &format!("curl {PNGSUITE_URL}")) {
+        return refuse(e);
+    }
     if std::fs::metadata(&tgz).map_or(true, |m| m.len() > PNGSUITE_MAX_ARCHIVE) {
         return refuse(format!("the PngSuite download is larger than {PNGSUITE_MAX_ARCHIVE} bytes"));
     }
-    let listing = Command::new("tar").arg("-tzf").arg(&tgz).output().map_err(|e| format!("tar -tzf: failed to spawn: {e}"))?;
-    if !listing.status.success() || listing.stdout.iter().filter(|b| **b == b'\n').count() > PNGSUITE_MAX_ENTRIES {
-        return refuse(format!("the PngSuite download isn't a tar.gz of at most {PNGSUITE_MAX_ENTRIES} entries"));
-    }
-    let verbose = Command::new("tar").arg("-tvzf").arg(&tgz).output().map_err(|e| format!("tar -tvzf: failed to spawn: {e}"))?;
-    if !verbose.status.success() {
-        return refuse("the PngSuite download isn't a readable tar.gz".into());
-    }
-    if let Some(why) = unsafe_tar_member(&String::from_utf8_lossy(&listing.stdout), &String::from_utf8_lossy(&verbose.stdout)) {
+    let names = match tar_listing(&tgz, false) {
+        Ok(l) => l,
+        Err(e) => return refuse(format!("the PngSuite download isn't a tar.gz of at most {PNGSUITE_MAX_ENTRIES} entries ({e})")),
+    };
+    let verbose = match tar_listing(&tgz, true) {
+        Ok(l) => l,
+        Err(e) => return refuse(format!("the PngSuite download isn't a readable tar.gz ({e})")),
+    };
+    if let Some(why) = unsafe_tar_member(&names, &verbose) {
         return refuse(format!("the PngSuite archive has an unsafe member ({why}); nothing was extracted"));
     }
     match expands_within(&tgz, PNGSUITE_MAX_EXTRACTED) {
@@ -427,20 +482,42 @@ Tests that use a corpus skip cleanly when it is absent.
         Ok(false) => return refuse(format!("the PngSuite archive expands to more than {PNGSUITE_MAX_EXTRACTED} bytes; nothing was extracted")),
         Err(e) => return refuse(e),
     }
+    let _ = std::fs::remove_dir_all(&staging);
+    let discard = |why: String| {
+        let _ = std::fs::remove_dir_all(&staging);
+        refuse(why)
+    };
+    if let Err(e) = std::fs::create_dir_all(&staging) {
+        return discard(format!("create {}: {e}", staging.display()));
+    }
     let mut tar = Command::new("tar");
-    tar.arg("-xzf").arg(&tgz).arg("-C").arg(&dest);
+    tar.arg("-xzf").arg(&tgz).arg("-C").arg(&staging);
     if let Err(e) = run(tar, "tar -xzf PngSuite-2017jul19.tgz") {
-        let _ = std::fs::remove_dir_all(&dest);
-        return refuse(e);
+        return discard(e);
     }
     let _ = std::fs::remove_file(&tgz);
-    if dir_bytes(&dest) > PNGSUITE_MAX_EXTRACTED {
-        let _ = std::fs::remove_dir_all(&dest);
-        return Err(format!("the PngSuite archive expanded to more than {PNGSUITE_MAX_EXTRACTED} bytes; removed {}", dest.display()));
+    if dir_bytes(&staging) > PNGSUITE_MAX_EXTRACTED {
+        return discard(format!("the PngSuite archive expanded to more than {PNGSUITE_MAX_EXTRACTED} bytes; {} is unchanged", dest.display()));
     }
-    let n = std::fs::read_dir(&dest).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "png")).count()).unwrap_or(0);
+    let n = std::fs::read_dir(&staging).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "png")).count()).unwrap_or(0);
+    if n == 0 {
+        return discard(format!("no PNG files extracted; {} is unchanged", dest.display()));
+    }
+    // Swap the checked copy in; the old one is put back if that fails.
+    let _ = std::fs::remove_dir_all(&backup);
+    let had_old = dest.exists();
+    if had_old && let Err(e) = std::fs::rename(&dest, &backup) {
+        return discard(format!("move {} aside: {e}", dest.display()));
+    }
+    if let Err(e) = std::fs::rename(&staging, &dest) {
+        if had_old {
+            let _ = std::fs::rename(&backup, &dest);
+        }
+        return discard(format!("move the extracted PngSuite into {}: {e}", dest.display()));
+    }
+    let _ = std::fs::remove_dir_all(&backup);
     println!("PngSuite: {n} PNG files in {}", dest.display());
-    if n == 0 { Err("no PNG files extracted".into()) } else { Ok(()) }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -481,14 +558,29 @@ mod corpus_tests {
         std::fs::write(dir.join("big"), vec![0u8; 100_000]).unwrap();
         let tgz = dir.join("a.tgz");
         let made = Command::new("tar").arg("-czf").arg(&tgz).arg("-C").arg(&dir).arg("big").status();
-        if made.is_ok_and(|s| s.success()) {
-            assert_eq!(expands_within(&tgz, 100_000), Ok(true));
-            assert_eq!(expands_within(&tgz, 99_999), Ok(false));
-            // A truncated archive makes tar fail: not a within-cap answer.
-            let bytes = std::fs::read(&tgz).unwrap();
-            std::fs::write(&tgz, &bytes[..bytes.len() / 2]).unwrap();
-            assert!(expands_within(&tgz, 1 << 20).is_err());
+        assert!(made.is_ok_and(|s| s.success()), "tar could not create the test archive");
+        assert_eq!(expands_within(&tgz, 100_000), Ok(true));
+        assert_eq!(expands_within(&tgz, 99_999), Ok(false));
+        // A truncated archive makes tar fail: not a within-cap answer.
+        let bytes = std::fs::read(&tgz).unwrap();
+        std::fs::write(&tgz, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(expands_within(&tgz, 1 << 20).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_listing_past_the_entry_limit_is_refused_while_read() {
+        let dir = std::env::temp_dir().join(format!("wc-xtask-listing-{}", std::process::id()));
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for i in 0..=PNGSUITE_MAX_ENTRIES {
+            std::fs::write(src.join(format!("f{i}")), b"").unwrap();
         }
+        let tgz = dir.join("many.tgz");
+        let made = Command::new("tar").arg("-czf").arg(&tgz).arg("-C").arg(&src).arg(".").status();
+        assert!(made.is_ok_and(|s| s.success()), "tar could not create the test archive");
+        assert!(tar_listing(&tgz, false).is_err());
+        assert!(tar_listing(&tgz, true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
