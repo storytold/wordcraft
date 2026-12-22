@@ -231,15 +231,10 @@ fn title_above_break(s: &Session, start: usize) -> Option<usize> {
 /// too, as Word's Remove Table of Contents takes everything in its control (#4041): the text
 /// before then belongs to the section after.
 pub(super) fn remove_toc(s: &mut Session, start: usize, end: usize) -> Result<usize, CmdError> {
-    remove_toc_from(s, start, end, 0)
-}
-
-/// [`remove_toc`] that removes no block above body block `floor`: a heading up there stays.
-fn remove_toc_from(s: &mut Session, start: usize, end: usize, floor: usize) -> Result<usize, CmdError> {
     for i in (start + 1..=end).rev() {
         s.doc.remove_block(StoryRef::Body, &Path::top(i))?;
     }
-    if let Some(title) = title_above_break(s, start).filter(|title| *title >= floor) {
+    if let Some(title) = title_above_break(s, start) {
         s.doc.remove_block(StoryRef::Body, &Path::top(start))?;
         s.doc.remove_block(StoryRef::Body, &Path::top(title))?;
         return Ok(title);
@@ -256,7 +251,6 @@ fn remove_toc_from(s: &mut Session, start: usize, end: usize, floor: usize) -> R
     };
     let titled = start
         .checked_sub(1)
-        .filter(|i| *i >= floor)
         .and_then(|i| s.doc.body.get(i))
         .and_then(|b| b.as_para())
         .is_some_and(|p| p.props.style.as_deref() == Some("TOCHeading") && p.section.is_none() && toc_field(p).is_none());
@@ -315,12 +309,12 @@ fn control_straddles(s: &Session, a: &Pos, b: &Pos) -> bool {
 struct Closing {
     props: wordcraft_doc::ParaProps,
     mark: CharProps,
-    /// It holds nothing but the field's end (as Word lays a TOC out) and ends no section.
+    /// It holds nothing but the field's end (as Word lays a TOC out).
+    bare: bool,
+    /// It is `bare` and ends no section.
     alone: bool,
     /// It starts a page.
     breaks: bool,
-    /// The section it ends.
-    section: Option<Box<wordcraft_doc::SectionProps>>,
 }
 
 fn closing_paragraph(s: &Session, r: &wordcraft_doc::FieldRange) -> Option<Closing> {
@@ -328,9 +322,9 @@ fn closing_paragraph(s: &Session, r: &wordcraft_doc::FieldRange) -> Option<Closi
     Some(Closing {
         props: p.props.clone(),
         mark: p.mark.clone(),
+        bare: p.len() == OBJ.len_utf8(),
         alone: p.section.is_none() && p.len() == OBJ.len_utf8(),
         breaks: s.doc.styles.resolve_para(&p.props).page_break_before,
-        section: p.section.clone(),
     })
 }
 
@@ -480,9 +474,9 @@ fn field_to_range_toc(s: &mut Session, range: RangeToc, start: usize, entries: u
 }
 
 /// The first body block that goes with a range TOC filling its paragraphs from block `i`: what
-/// [`range_toc_to_field`] and [`remove_toc`] take above it. A TOC heading right above goes with
-/// the table; so does the blank paragraph a writer leaves where the field was, and a TOC heading
-/// of its own above that one. Nothing further up does.
+/// [`range_toc_to_field`] takes above it, and [`remove_toc`] with the engine's TOC. A TOC heading
+/// right above goes with the table; so does the blank paragraph a writer leaves where the field
+/// was, and a TOC heading of its own above that one. Nothing further up does.
 fn range_toc_top(s: &Session, i: usize) -> usize {
     let para = |j: usize| s.doc.body.get(j).and_then(|b| b.as_para());
     let Some((prev, p)) = i.checked_sub(1).and_then(|j| Some((j, para(j)?))) else { return i };
@@ -510,7 +504,13 @@ const TRACKED_REMOVAL_REFUSED: &str = "The table of contents can't be removed wh
 /// it refuses Delete: what is checked is what goes, the blocks above the range included
 /// ([`range_toc_top`]), and no heading further up goes with it. So does a control that can't be
 /// deleted, kept on a table among the entries, or on its rows or cells: it would go with the
-/// table. A closing paragraph that ends a section stays as well, emptied, with its break.
+/// table. And so does a control that the table going would leave with one end (one that opens on
+/// the table and closes in a paragraph, or the other way): nothing is removed then.
+///
+/// A section break is the document's where it is on a mark the TOC doesn't hold: the closing
+/// paragraph's stays, once, on that paragraph emptied, and so does one on a paragraph above that
+/// goes with the table (but the blank one under a TOC heading, [`title_above_break`]). A break
+/// among the entries goes with them, as when they are selected and deleted.
 ///
 /// Under Track Changes the command is refused, before anything changes, and the error says why
 /// and that the document is as it was. The removal can't be recorded there as a change that is
@@ -530,54 +530,68 @@ pub(super) fn remove_range_toc(s: &mut Session) -> Result<bool, CmdError> {
     let closing = closing_paragraph(s, &r);
     let fills = r.start.off == 0 && s.doc.para_at(&r.end).is_some_and(|p| after_end >= p.len());
     // Whole paragraphs go when the range fills its own: from `top`, with what is above it.
-    let top = range_toc_top(s, r.start.path.last());
+    let first = r.start.path.last();
+    let top = range_toc_top(s, first);
     let from = Pos { story: StoryRef::Body, path: Path::top(top), off: 0 };
+    let whole = fills && !control_straddles(s, &r.start, &end) && !control_straddles(s, &from, &end);
     // The check is of what the chosen way deletes, before anything changes.
-    if fills && !control_straddles(s, &r.start, &end) && !control_straddles(s, &from, &end) {
-        crate::cmd::controls::check_delete(s, &from, &end)?;
-        crate::cmd::controls::check_delete_wraps(s, &from, &end, true)?;
-        // The closing paragraph stays, emptied, when it starts a page or ends a section: both
-        // are the document's. Its section break comes through the removal on a paragraph of the
-        // table's, unless the field moved up into the heading: then it is put back.
-        let ended = |s: &Session| s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.section.is_some()).count();
-        let sections = ended(s);
-        let closing = closing.map(|c| (c.alone && c.breaks, Paragraph { props: c.props, mark: c.mark, section: c.section, ..Paragraph::new() }));
-        let blocks = s.doc.body.len();
-        let most = r.end.path.last().saturating_sub(top).saturating_add(1);
-        range_toc_to_field(s)?;
-        // The old result went with the range: nothing after the field's paragraph is the TOC's.
-        if let Some((start, _)) = toc_range(s) {
-            let at = if start >= top { remove_toc_from(s, start, start, top)? } else { start };
-            // Nothing but the checked blocks went. Otherwise the command fails, and the session
-            // puts the document back as it was.
-            if start < top || blocks.saturating_sub(s.doc.body.len()) > most {
-                return Err(CmdError::Failed("The table of contents couldn't be removed.".into()));
-            }
-            let lost = ended(s) < sections;
-            if let Some((_, kept)) = closing.filter(|(breaks, kept)| *breaks || (lost && kept.section.is_some())) {
-                s.doc.insert_block(StoryRef::Body, &Path::top(at), Block::Para(kept))?;
+    let checked = if whole { &from } else { &r.start };
+    crate::cmd::controls::check_delete(s, checked, &end)?;
+    crate::cmd::controls::check_delete_wraps(s, checked, &end, true)?;
+    let balanced = !s.doc.has_unbalanced_controls();
+    // The paragraphs of the range become one, at block `first`: what is left of the first, then
+    // of the closing one, with the closing one's section break.
+    let at = s.doc.delete_range(&r.start, &end)?;
+    // A control with one end on a table among the entries and the other in a paragraph, or on
+    // another table, lost the first with that table. The command fails, and the session puts the
+    // document back as it was.
+    if balanced && s.doc.has_unbalanced_controls() {
+        let msg = "This table of contents can't be removed: a content control on a table in it would lose one of its ends.";
+        s.status = msg.to_string();
+        return Err(CmdError::Failed(msg.to_string()));
+    }
+    // Nothing is left in that paragraph but a control marker the deletion kept, if any: then it
+    // stays as it is.
+    if whole && s.doc.para_at(&at).is_some_and(|p| p.is_empty() && p.objects.is_empty()) {
+        // The closing paragraph stays, emptied, when it ends a section or starts a page: both
+        // are the document's. With its own formatting when it held nothing but the field's end;
+        // a last entry's would have it taken for an entry, and removed at the next update.
+        let bare = closing.filter(|c| c.bare);
+        let starts_page = bare.as_ref().is_some_and(|c| c.breaks);
+        let left = s.doc.para_mut(StoryRef::Body, &Path::top(first))?;
+        let section = left.section.take();
+        if section.is_some() || starts_page {
+            let (props, mark) = bare.map(|c| (c.props, c.mark)).unwrap_or_default();
+            *left = Paragraph { props, mark, section, ..Paragraph::new() };
+        } else {
+            s.doc.remove_block(StoryRef::Body, &Path::top(first))?;
+        }
+        // What goes above it: a paragraph that ends a section stays, emptied, with its break,
+        // unless it is the blank one under the table's own heading.
+        let under_title = top.checked_add(2) == Some(first);
+        for i in (top..first).rev() {
+            let p = s.doc.para_mut(StoryRef::Body, &Path::top(i))?;
+            if p.section.is_some() && !under_title {
+                *p = Paragraph { section: p.section.take(), ..Paragraph::new() };
+            } else {
+                s.doc.remove_block(StoryRef::Body, &Path::top(i))?;
             }
         }
-    } else {
-        crate::cmd::controls::check_delete(s, &r.start, &end)?;
-        crate::cmd::controls::check_delete_wraps(s, &r.start, &end, true)?;
-        let at = s.doc.delete_range(&r.start, &end)?;
-        if let Some(c) = closing {
-            // The join kept the first paragraph's formatting. Nothing of that paragraph is left
-            // when the field opened it; otherwise the two stay apart at a page break.
-            let rest = if r.start.off == 0 {
-                Some(at.path)
-            } else if c.breaks {
-                Some(s.doc.split_paragraph(&at)?.path)
-            } else {
-                None
-            };
-            if let Some(path) = rest {
-                let p = s.doc.para_mut(StoryRef::Body, &path)?;
-                p.props = c.props;
-                p.mark = c.mark;
-                p.touch();
-            }
+    } else if let Some(c) = closing {
+        // The join kept the first paragraph's formatting. Nothing of that paragraph is left
+        // when the field opened it; otherwise the two stay apart at a page break.
+        let rest = if r.start.off == 0 {
+            Some(at.path)
+        } else if c.breaks {
+            Some(s.doc.split_paragraph(&at)?.path)
+        } else {
+            None
+        };
+        if let Some(path) = rest {
+            let p = s.doc.para_mut(StoryRef::Body, &path)?;
+            p.props = c.props;
+            p.mark = c.mark;
+            p.touch();
         }
     }
     s.clamp_selection();
