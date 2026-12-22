@@ -405,6 +405,40 @@ fn a_release_off_the_page_area_leaves_the_text() {
     assert_eq!(selection(&h), (Pos::body(0, 4), Pos::body(0, 10)));
 }
 
+/// Let go beside the page, in the grey around it, the text stays too, and no drop caret shows
+/// there; back over the page it does again, and in the page's margin the drop still lands.
+#[test]
+fn a_release_beside_the_page_leaves_the_text() {
+    let mut h = window();
+    let (from, to) = (at_off(&mut h, 6), at_off(&mut h, 16));
+    let page = page_to_screen(h.state_mut(), 0, 0.0, 0.0).expect("on screen");
+    let view = h.state().canvas.shown.view;
+    let grey = egui::pos2((view.min.x + page.x) / 2.0, to.y);
+    assert!(view.contains(grey) && grey.x < page.x - 2.0, "there is grey beside the page");
+    press_drag_release(&mut h, from, to, grey, egui::Modifiers::NONE, |h| {
+        assert!(h.state().canvas.text_drop.as_ref().is_some_and(|d| d.to.is_some()), "a drop caret over the text");
+        h.event(egui::Event::PointerMoved(grey));
+        h.app_frame();
+        assert!(h.state().canvas.text_drop.as_ref().is_some_and(|d| d.to.is_none()), "none beside the page");
+    });
+    assert_eq!(body(&h), "The quick brown fox jumps");
+    assert_eq!(selection(&h), (Pos::body(0, 4), Pos::body(0, 10)));
+    // The pointer let go there at once, with no move in between.
+    press_drag_release(&mut h, from, to, grey, egui::Modifiers::NONE, |_| {});
+    assert_eq!(body(&h), "The quick brown fox jumps");
+    // Out and back, then dropped in the left margin: the start of the line.
+    let margin = egui::pos2(page.x + 12.0, to.y);
+    press_drag(&mut h, from, grey, egui::Modifiers::NONE, |h| {
+        h.event(egui::Event::PointerMoved(margin));
+        h.app_frame();
+        assert!(h.state().canvas.text_drop.as_ref().is_some_and(|d| d.to.is_some()), "the drop caret is back");
+        h.key_press(egui::Key::Escape);
+        steps(h, 2);
+    });
+    press_drag(&mut h, from, margin, egui::Modifiers::NONE, |_| {});
+    assert_eq!(body(&h), "quick The brown fox jumps");
+}
+
 /// Escape during a drag in Focus mode cancels the drag and stays in Focus.
 #[test]
 fn escape_in_focus_mode_cancels_the_drag() {

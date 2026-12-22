@@ -136,7 +136,8 @@ pub(super) fn drag(app: &mut WordApp, layout: &DocLayout, pages: &[PlacedPage], 
         Some(wordcraft_engine::cmd::drag_drop::carried_stories(&app.session.doc, &a, &b))
     };
     let carried_now = carried.as_ref().unwrap_or(&d.carried);
-    let to = page_of(pages, p).and_then(|(page, x, y)| Some((drop_point(app, layout, carried_now, page, x, y)?, page)));
+    let on_page = page_of(pages, p);
+    let to = on_page.and_then(|(page, x, y)| Some((drop_point(app, layout, carried_now, page, x, y)?, page)));
     let mac = mac(app);
     let Some(d) = app.canvas.text_drop.as_mut() else { return };
     if let Some(c) = carried {
@@ -144,16 +145,17 @@ pub(super) fn drag(app: &mut WordApp, layout: &DocLayout, pages: &[PlacedPage], 
         d.carried = c;
     }
     d.copy = copy_key(mods, mac);
-    // Over a margin with no text to hit, the caret stays where it last was.
-    if to.is_some() {
+    // Over a margin with no text to hit, the caret stays where it last was; off the pages, in the
+    // grey around them, there is none, as a release there drops nothing.
+    if to.is_some() || on_page.is_none() {
         d.to_at = Some((app.session.document_id(), app.session.rev()));
         d.to = to;
     }
 }
 
-/// The release of the held text at `p` (screen) with `mods` held; `view` is the area the pages show
+/// The release of the held text at `p` (screen) with `mods` held; `view` is the area the `pages` show
 /// in. Returns whether there was held text.
-pub(super) fn release(app: &mut WordApp, p: Pos2, mods: egui::Modifiers, view: egui::Rect) -> bool {
+pub(super) fn release(app: &mut WordApp, pages: &[PlacedPage], p: Pos2, mods: egui::Modifiers, view: egui::Rect) -> bool {
     let Some(d) = app.canvas.text_drop.take() else { return false };
     let click = |app: &mut WordApp, at: &Pos, page: usize| {
         let _ = app.run("caret.set", json!({ "pos": at }));
@@ -166,10 +168,14 @@ pub(super) fn release(app: &mut WordApp, p: Pos2, mods: egui::Modifiers, view: e
         }
         return true;
     }
-    // Let go over the ruler, the ribbon, a pane or outside the window: nothing moves. Nor does it
+    // Let go over the ruler, the ribbon, a pane, the grey around the pages or outside the window: nothing moves. Nor does it
     // when the selection changed during the drag (Shift+arrow), or what it holds did: the text
     // picked up is not selected any more.
-    if !view.contains(p) || app.session.sel.ordered() != d.held || app.session.doc.copy_range(&d.held.0, &d.held.1) != d.picked {
+    if !view.contains(p)
+        || page_of(pages, p).is_none()
+        || app.session.sel.ordered() != d.held
+        || app.session.doc.copy_range(&d.held.0, &d.held.1) != d.picked
+    {
         return true;
     }
     match d.to {

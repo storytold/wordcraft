@@ -337,7 +337,7 @@ impl CanvasTool for PageTextTool<'_> {
             }
         }
         let mods = egui_mods(pointer.mods);
-        if super::text_drop::release(self.app, pointer.pos, mods, self.body.view.rect) {
+        if super::text_drop::release(self.app, self.body.pages, pointer.pos, mods, self.body.view.rect) {
             return;
         }
         if let Some((page, x, y, clicks)) = self.pointer_at(pointer.pos, pointer.clicks) {

@@ -31,6 +31,9 @@ pub fn why_not(s: &Session) -> Option<&'static str> {
     let (a, b) = s.sel.ordered();
     if a == b {
         Some("nothing is selected")
+    } else if super::canvas::selected_member(s).is_some() {
+        // The selection is the whole canvas then, not the shape picked (#2637).
+        Some("a shape inside a drawing canvas is selected")
     } else if s.cell_range().is_some() || s.column_segments().is_some() {
         Some("whole table cells and column selections can't be dragged")
     } else if a.story != b.story || a.path.parent() != b.path.parent() {
@@ -376,6 +379,29 @@ mod tests {
         drop_at(&mut s, 0, 0, false).unwrap();
         let k = kinds(&mut s);
         assert!(!k.is_empty() && k.iter().all(|k| k.starts_with("move")), "{k:?}");
+    }
+
+    /// With a shape picked inside a drawing canvas the selection is the whole canvas (#2637), so
+    /// neither a move nor a copy takes it; with the canvas itself selected both still do.
+    #[test]
+    fn a_shape_picked_in_a_drawing_canvas_is_not_dropped_as_the_whole_canvas() {
+        let mut s = session("One.\nTwo.");
+        s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+        s.run("insert.canvas", &json!({})).unwrap();
+        s.run("insert.shape", &json!({"kind": "ellipse", "width": 100, "height": 50})).unwrap();
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("select.member", &json!({"index": 0})).unwrap();
+        let end = s.doc.end_of(StoryRef::Body);
+        let before = s.doc.clone();
+        for copy in [true, false] {
+            let e = s.run("edit.moveText", &json!({"to": end, "copy": copy})).unwrap_err();
+            assert!(e.to_string().contains("drawing canvas"), "copy: {copy}: {e}");
+            assert!(s.doc == before, "copy: {copy}: nothing changed");
+        }
+        s.run("select.member", &json!({"index": null})).unwrap();
+        s.run("edit.moveText", &json!({"to": end, "copy": true})).unwrap();
+        let canvases: usize = s.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.objects.len()).sum();
+        assert_eq!(canvases, 2, "the whole canvas is copied when it is what is selected");
     }
 
     /// Three linked text boxes, each in a paragraph of its own (#10051, #11477): dragging any of
