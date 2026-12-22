@@ -605,6 +605,10 @@ impl WordApp {
         // ignored (the file is read from disk).
         if id == "file.open" && params.get("path").and_then(Value::as_str).is_some() && v.get("alreadyOpen").and_then(Value::as_bool) == Some(false) {
             self.read_from = if params.get("data").and_then(Value::as_str).is_some() { None } else { self.session.path.clone() };
+            // The browser may be writing over the file that was just read.
+            if !self.saves_in_flight.is_empty() {
+                self.session.forget_saved();
+            }
         }
     }
 

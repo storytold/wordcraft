@@ -3423,10 +3423,14 @@ fn web_picker_save_ending_after_the_document_changed_leaves_the_new_one_alone() 
 fn web_file(name: &str) -> (WordApp, WebSaves) {
     let files = Arc::new(ScriptedFiles::held().in_browser());
     let mut a = app_with_files(files.clone());
+    open_web_file(&mut a, name);
+    (a, WebSaves(files))
+}
+
+fn open_web_file(a: &mut WordApp, name: &str) {
     let doc = wordcraft_doc::Document::from_text("Opened");
     let bytes = wordcraft_engine::io::save_bytes_with(name, &doc, None, &Default::default()).unwrap();
     a.execute("file.open", json!({"path": name, "data": wordcraft_engine::cmd::insert::base64_encode(&bytes)})).unwrap();
-    (a, WebSaves(files))
 }
 
 /// #10653 in the browser: Undo back to the file that was opened, or to what a save wrote there.
@@ -3467,7 +3471,13 @@ fn web_undo_to_what_the_file_holds_leaves_nothing_to_save() {
 /// had at a step of its history, no step counts as saved.
 #[test]
 fn web_undo_stays_unsaved_when_the_file_may_hold_something_else() {
-    let cases: [(&str, &str, fn(&mut WordApp, &WebSaves)); 5] = [
+    let cases: [(&str, &str, fn(&mut WordApp, &WebSaves)); 6] = [
+        ("opened while a save over it was being written", "novel.docx", |a, saves| {
+            a.execute("file.save", json!({})).unwrap();
+            open_web_file(a, "novel.docx");
+            a.execute("text.insert", json!({"text": "New "})).unwrap();
+            saves.finish(saves.last(), Ended::Saved);
+        }),
         ("a cancelled save", "novel.docx", |a, saves| {
             a.execute("file.save", json!({})).unwrap();
             saves.finish(saves.last(), Ended::Cancelled);
