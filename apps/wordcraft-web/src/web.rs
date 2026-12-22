@@ -298,6 +298,7 @@ impl LiveShell {
         if live.phase == Phase::Idle {
             live.start(&mut app.session, now);
         }
+        live.set_transport_unsent(self.io.events.has_unsent() || self.io.buffered());
         live.handle_all(&mut app.session, events, now);
         live.tick(&mut app.session, now);
         let actions = live.take_actions();

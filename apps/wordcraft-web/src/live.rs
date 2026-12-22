@@ -493,6 +493,8 @@ pub struct Live {
     inflight: usize,
     /// The local revision at which the server asked for a save, to keep newer edits dirty.
     save_rev: Option<u64>,
+    /// Whether the browser transport still buffers or requeues outbound frames.
+    transport_unsent: bool,
     loaded: bool,
     /// The reason in a permission-denied message, for the close that follows it.
     denied: Option<String>,
@@ -525,6 +527,7 @@ impl Live {
             pending: Vec::new(),
             inflight: 0,
             save_rev: None,
+            transport_unsent: false,
             loaded: false,
             denied: None,
             close_warned: false,
@@ -623,7 +626,10 @@ impl Live {
             Event::Save => self.save_now(),
             // Leaving the room drops edits that haven't reached it: the first Close says so and
             // keeps the room, a second one is the person's say-so to discard them.
-            Event::Close if (self.has_unsent() || (s.dirty && s.active_room().is_some_and(|r| r.refused.is_some()))) && !self.close_warned => {
+            Event::Close
+                if (self.has_unsent() || self.transport_unsent || (s.dirty && s.active_room().is_some_and(|r| r.refused.is_some())))
+                    && !self.close_warned =>
+            {
                 self.close_warned = true;
                 self.out.push(Action::Status(
                     tl!("Your latest changes haven't reached the others yet. Wait for the connection, or close again to discard them.").to_string(),
@@ -643,7 +649,7 @@ impl Live {
         self.now = now;
         // Everything went out: a later Close with new unsent edits warns again. A dirty refused
         // room still holds local-only work, so the warning stays until a second Close confirms it.
-        if !self.has_unsent() && !(s.dirty && s.active_room().is_some_and(|r| r.refused.is_some())) {
+        if !self.has_unsent() && !self.transport_unsent && !(s.dirty && s.active_room().is_some_and(|r| r.refused.is_some())) {
             self.close_warned = false;
         }
         if self.socket == Socket::Down
@@ -1002,6 +1008,11 @@ impl Live {
         self.engine_status(s, "online");
         // The drained frames still count as local work until the server acknowledges them.
         self.set_modified(s, (modified && seeded) || had_unsent);
+    }
+
+    /// Records whether the browser transport still has unsent frames for the Close guard.
+    pub fn set_transport_unsent(&mut self, unsent: bool) {
+        self.transport_unsent = unsent;
     }
 
     fn set_modified(&mut self, s: &mut Session, modified: bool) {
