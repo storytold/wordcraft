@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::{Ui, WordApp, json};
 
 /// The proofing languages the Language menu offers: tag and English name (translated when drawn).
-pub(crate) const PROOFING_LANGUAGES: [(&str, &str); 16] = [
+pub(crate) const PROOFING_LANGUAGES: [(&str, &str); 17] = [
     ("en-US", "English (United States)"),
     ("en-GB", "English (United Kingdom)"),
     ("en-AU", "English (Australia)"),
@@ -21,6 +21,7 @@ pub(crate) const PROOFING_LANGUAGES: [(&str, &str); 16] = [
     ("ru-RU", "Russian"),
     ("cs-CZ", "Czech"),
     ("id-ID", "Indonesian"),
+    ("hi-IN", "Hindi"),
     ("es-ES", "Spanish (Spain)"),
     ("es-MX", "Spanish (Mexico)"),
     ("es-419", "Spanish (Latin America)"),
@@ -383,7 +384,7 @@ pub(crate) fn caret_unreadable_dictionary(app: &WordApp) -> Option<(std::path::P
 /// with every language and Set As Default, and Language Preferences… opens Options › Language
 /// (#860: the short list alone left no way to pick French).
 pub(crate) fn language_menu(ui: &mut Ui, app: &mut WordApp) {
-    let st = wordcraft_engine::cmd::format::state(&app.session);
+    let st = wordcraft_engine::cmd::format::cached_state(&app.session);
     // The selection's own language; else (nothing set on the text) the one it gets from its
     // style or the document default, as the status bar shows.
     let current = match st.get("lang") {

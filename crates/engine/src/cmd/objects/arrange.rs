@@ -24,8 +24,22 @@ pub(super) fn bounds(s: &mut Session, v: &Value) -> CmdResult {
     // A size not given stays as it is: a move must not give a level line (0 high) a height.
     let w = p::f32(v, "width").map_or(w0, |w| w.clamp(min, MAX_OFFSET));
     let h = p::f32(v, "height").map_or(h0, |h| h.clamp(min, MAX_OFFSET));
-    if (w, h) != (w0, h0) {
-        with_obj(s, |o| o.set_size(w, h))?;
+    // A size given sets that side outright, in place of a share of the page or a margin (#6770),
+    // even one equal to the object's own size, which the share hid.
+    let shared = obj.frame().map_or((false, false), |(_, _, f)| (f.rel_w.is_some(), f.rel_h.is_some()));
+    let (set_w, set_h) = (p::f32(v, "width").is_some() && shared.0, p::f32(v, "height").is_some() && shared.1);
+    if (w, h) != (w0, h0) || set_w || set_h {
+        with_obj(s, |o| {
+            o.set_size(w, h);
+            if let Some(f) = o.float_mut() {
+                if set_w {
+                    f.rel_w = None;
+                }
+                if set_h {
+                    f.rel_h = None;
+                }
+            }
+        })?;
     }
     let pos = match (to, in_text) {
         (Some((x, y)), _) => move_object(s, pos, p::u64(v, "page"), x, y, (w, h))?,
@@ -212,7 +226,27 @@ fn move_object_once(s: &mut Session, pos: &Pos, page: usize, x: f32, y: f32, (w,
         f.x = (x - origin.x).clamp(-MAX_OFFSET, MAX_OFFSET);
         f.y = (y - origin.y).clamp(-MAX_OFFSET, MAX_OFFSET);
     })?;
+    if let Some(offset) = shifted_float_offset(s, &at, page, y, origin.y) {
+        edit_float(s, &at, |f| f.y = offset.clamp(-MAX_OFFSET, MAX_OFFSET))?;
+    }
     Ok(at)
+}
+
+/// A page-to-paragraph conversion can make a float move from the unpushed paragraph top to
+/// the pushed first line. Once layout has resolved that choice, offset from the origin it used.
+/// Leave other layout effects, such as wrapping settlement or a change of page, to the caller.
+pub(crate) fn shifted_float_offset(s: &mut Session, at: &Pos, page: usize, y: f32, old_origin: f32) -> Option<f32> {
+    let offset = y - old_origin;
+    if offset >= 0.0
+        || at.story != StoryRef::Body
+        || at.path.depth() != 0
+        || (!s.view.read_mode && !matches!(s.view.mode, wordcraft_layout::ViewMode::Print | wordcraft_layout::ViewMode::Read))
+    {
+        return None;
+    }
+    s.touch();
+    let hit = s.layout().object(at, page)?;
+    (hit.page == page && hit.origin.y > old_origin + 0.01 && (hit.rect.y - hit.origin.y - offset).abs() < 0.01).then_some(y - hit.origin.y)
 }
 
 /// Turn the selected floating object's alignment (left, centred, …) into an offset from its
@@ -245,6 +279,12 @@ pub(super) fn unalign(s: &mut Session) -> Result<(), CmdError> {
             f.y = oy.clamp(-MAX_OFFSET, MAX_OFFSET);
         }
     })?;
+    if float.v_align.is_some()
+        && float.v_rel != Anchor::Page
+        && let Some(offset) = shifted_float_offset(s, &pos, hit.page, hit.rect.y, hit.origin.y)
+    {
+        edit_float(s, &pos, |f| f.y = offset.clamp(-MAX_OFFSET, MAX_OFFSET))?;
+    }
     Ok(())
 }
 
@@ -268,11 +308,14 @@ pub(super) fn move_with_text(s: &mut Session, with_text: bool) -> CmdResult {
     let hit = s.layout().object(&pos, s.page_hint).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?;
     // Paragraph offsets start at the paragraph's top (the hit's origin), page offsets at the page's.
     let y = if with_text { hit.rect.y - hit.origin.y } else { hit.rect.y };
-    let o = edit_float(s, &pos, |f| {
+    let mut o = edit_float(s, &pos, |f| {
         f.v_rel = if with_text { Anchor::Paragraph } else { Anchor::Page };
         f.v_align = None;
         f.y = y.clamp(-MAX_OFFSET, MAX_OFFSET);
     })?;
+    if with_text && let Some(offset) = shifted_float_offset(s, &pos, hit.page, hit.rect.y, hit.origin.y) {
+        o = edit_float(s, &pos, |f| f.y = offset.clamp(-MAX_OFFSET, MAX_OFFSET))?;
+    }
     Ok(json!({"object": serde_json::to_value(o).unwrap_or(Value::Null)}))
 }
 

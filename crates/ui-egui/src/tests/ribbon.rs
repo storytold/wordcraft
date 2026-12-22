@@ -135,6 +135,19 @@ fn ribbon_tab_click_does_not_follow_the_caret() {
     assert!(a.canvas.scroll_to_caret, "typing still brings the caret into view");
 }
 
+/// A ribbon tab pressed by a screen reader keeps the focus, as one reached with the keys does, so the reader goes on to
+/// the tab's groups. Only a click hands the keyboard back to the page (#1093).
+#[test]
+fn a_ribbon_tab_pressed_by_a_screen_reader_keeps_the_focus() {
+    use egui::accesskit::Role;
+    let mut h = harness(typed());
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Tab, "View").click_accesskit();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.tab, "View", "the press opens the tab");
+    assert!(h.get_by_role_and_label(Role::Tab, "View").is_focused(), "the focus stays on the tab");
+}
+
 /// Citations › Provider: the command takes only "zotero"; anything else is an error, never a
 /// panic; it changes nothing and adds no undo step. The tab's Provider menu has one item, Zotero,
 /// marked as chosen.
@@ -159,4 +172,40 @@ fn citations_provider_menu_has_zotero_checked() {
     assert_eq!(items.len(), 1, "the menu has exactly one item, Zotero");
     let checked = items.first().map(|n| n.accesskit_node().toggled().is_some() || n.accesskit_node().is_selected().is_some());
     assert_eq!(checked, Some(true), "and it is marked as the chosen one");
+}
+
+/// A size picked on Insert › Table's grid, with the pointer or the keys, hands the keyboard to the new table, so
+/// what is typed next goes into its first cell. The menu's close gave focus back to the Table button, and the typing
+/// was lost.
+#[test]
+fn typing_after_a_table_grid_pick_goes_into_the_new_table() {
+    use egui::accesskit::Role;
+    for by_keys in [false, true] {
+        let how = if by_keys { "keys" } else { "pointer" };
+        let mut a = app();
+        a.ui.mini_toolbar = false;
+        a.run("ui.tab", json!({"tab": "Insert"})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1920.0, 900.0)).build_eframe(|_| a);
+        h.run_steps(2);
+        if by_keys {
+            // Enter on the focused Table button opens the grid on 1 × 1; the arrows move to 2 × 2 and Enter picks it.
+            h.get_by_role_and_label(Role::Button, "Table").focus();
+            h.run_steps(3);
+            for key in [egui::Key::Enter, egui::Key::ArrowRight, egui::Key::ArrowDown, egui::Key::Enter] {
+                h.key_press(key);
+                h.run_steps(3);
+            }
+        } else {
+            h.get_by_role_and_label(Role::Button, "Table").click();
+            h.run_steps(3);
+            h.get_by_role_and_label(Role::GridCell, "2x2 Table").click();
+            h.run_steps(3);
+        }
+        assert!(h.state().session.sel.focus.path.cell().is_some(), "{how}: the caret is in the new table");
+        assert!(h.state().canvas.focused(&h.ctx), "{how}: the page has the keyboard after the pick");
+        h.event(egui::Event::Text("Copper".into()));
+        h.run_steps(2);
+        let s = &h.state().session;
+        assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, "Copper", "{how}: the typing went into the first cell");
+    }
 }

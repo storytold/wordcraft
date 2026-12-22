@@ -136,6 +136,30 @@ fn a_selected_column_is_edited_cell_by_cell() {
     assert_eq!(s.cell_range().map(|r| r.cols), Some((1, 1)), "undo brings the column selection back");
 }
 
+/// Toggling a format on a selected table column follows the first character in document order (#8589).
+#[test]
+fn toggle_on_a_selected_table_column_follows_first_character() {
+    let toggled = |bold_row: usize| -> Vec<bool> {
+        let mut s = table_session(3, 3);
+        fill(&mut s);
+        let p = cell_pos(&s, bold_row, 1);
+        s.sel = Selection { anchor: p.clone(), focus: Pos { off: 4, ..p } };
+        s.run("format.bold", &json!({"value": true})).unwrap();
+        // Start from the bottom row so the caret is not on row 0.
+        s.sel = Selection::caret(cell_pos(&s, 2, 1));
+        s.run("table.selectColumn", &json!({})).unwrap();
+        s.run("format.bold", &json!({})).unwrap();
+        for r in 0..3 {
+            assert!(!bold(&s, r, 0) && !bold(&s, r, 2), "row {r}'s other cells stay plain");
+        }
+        (0..3).map(|r| bold(&s, r, 1)).collect()
+    };
+    // First row bold, later rows plain: Bold turns off across the column.
+    assert_eq!(toggled(0), vec![false, false, false]);
+    // First row plain, middle row bold: Bold turns on across the column.
+    assert_eq!(toggled(1), vec![true, true, true]);
+}
+
 /// Numbering a column numbers its cells as one list, like Word.
 #[test]
 fn numbering_a_column_makes_one_list() {
@@ -508,6 +532,84 @@ fn a_nested_tables_column_fits_within_its_cell() {
     assert!((b1.right() - text_right).abs() < 0.5, "the table fills its cell's text: {b1:?}, {text_right}");
     let host1 = rect(&mut s, &outer, 0);
     assert_eq!((host1.x, host1.w), (host.x, host.w), "the table around it keeps its columns");
+}
+
+/// #8441: a right-to-left table keeps its cells' right margins on their right (#6941), so a
+/// nested table in such a cell fits up to that cell's right margin, not its left one, when the
+/// two differ.
+#[test]
+fn a_nested_tables_column_fits_within_a_right_to_left_cell() {
+    let mut s = rtl_table_session(1, 2);
+    s.sel = Selection::caret(cell_pos(&s, 0, 0));
+    s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+    let (inner, _, _) = s.sel.focus.path.cell().unwrap();
+    let outer = table_path(&s);
+    // A left margin of 20 pt and a right one of 2 pt; the nested table itself left to right.
+    s.doc.table_mut(StoryRef::Body, &outer).unwrap().rows[0].cells[0].props.margins = Some([0.0, 20.0, 0.0, 2.0]);
+    s.doc.table_mut(StoryRef::Body, &inner).unwrap().props.bidi_visual = false;
+    s.touch();
+    let rect = |s: &mut Session, table: &Path, cell: usize| {
+        s.layout().pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Cell { rect, table: t, row: 0, cell: c, .. } if t == table && *c == cell => Some(*rect),
+                _ => None,
+            })
+            .unwrap()
+    };
+    for col in [1, 0] {
+        let r = rect(&mut s, &inner, col);
+        s.run("table.fitColumn", &json!({"page": 0, "x": r.right(), "y": mid_y(r)})).unwrap();
+    }
+    s.run("text.insert", &json!({"text": "word ".repeat(40)})).unwrap();
+    let host = rect(&mut s, &outer, 0);
+    let (a, b) = (rect(&mut s, &inner, 0), rect(&mut s, &inner, 1));
+    assert!(b.right() < host.right() - 40.0, "{b:?} in {host:?}");
+    s.run("table.fitColumn", &json!({"page": 0, "x": a.right(), "y": mid_y(a)})).unwrap();
+    let b1 = rect(&mut s, &inner, 1);
+    let text_right = host.right() - 2.0;
+    assert!((b1.right() - text_right).abs() < 0.5, "the table fills its cell's text up to its right margin: {b1:?}, {text_right}");
+    let host1 = rect(&mut s, &outer, 0);
+    assert_eq!((host1.x, host1.w), (host.x, host.w), "the table around it keeps its columns");
+}
+
+/// A right-to-left table's resize handle sits past its bottom-left corner, by the insert button
+/// below its last row: the button keeps its height there, and the handle the rest of its square.
+#[test]
+fn a_right_to_left_tables_handle_leaves_the_last_rows_insert_button() {
+    let mut s = rtl_table_session(2, 3);
+    let g = table_resize::tables_on(&s.layout(), &s.doc, 0)[0].clone();
+    let (x, y) = (g.left() - BUTTON_OUT, g.bottom());
+    assert_eq!(spot_at(&mut s, x, y), Some(Spot::InsertRow(2)));
+    s.run("table.insertAt", &json!({"page": 0, "x": x, "y": y})).unwrap();
+    assert_eq!(first_table(&s).rows.len(), 3, "a row is added");
+    let g = table_resize::tables_on(&s.layout(), &s.doc, 0)[0].clone();
+    let h = g.handle();
+    let hit = table_resize::resize_target(&s.layout(), &s.doc, 0, h.x + h.w / 2.0, h.bottom() - 1.0, REACH);
+    assert_eq!(hit.map(|t| t.edge), Some(Edge::Corner), "the handle still resizes");
+}
+
+/// A right-to-left table floating at an offset keeps its right edge, where it starts, when a
+/// column fits to its text, though the offset places its left edge: the columns after it move
+/// along, as with a border drag.
+#[test]
+fn fitting_a_floating_right_to_left_tables_column_keeps_its_right_edge() {
+    let mut s = rtl_table_session(1, 3);
+    let tp = table_path(&s);
+    s.doc.table_mut(StoryRef::Body, &tp).unwrap().props.float = Some(wordcraft_doc::props::TableFloat {
+        h_rel: wordcraft_doc::para::Anchor::Margin,
+        v_rel: wordcraft_doc::para::Anchor::Paragraph,
+        x: 20.0,
+        ..Default::default()
+    });
+    s.touch();
+    let (a, c) = (cell_rect(&mut s, 0, 0), cell_rect(&mut s, 0, 2));
+    s.run("table.fitColumn", &json!({"page": 0, "x": a.x, "y": mid_y(a)})).unwrap();
+    let (a1, c1) = (cell_rect(&mut s, 0, 0), cell_rect(&mut s, 0, 2));
+    assert!(a1.w < a.w - 30.0, "the empty column narrows: {a:?} → {a1:?}");
+    assert!((a1.right() - a.right()).abs() < 0.5, "its right edge stays: {a:?} → {a1:?}");
+    assert!((c1.x - (c.x + a.w - a1.w)).abs() < 0.5 && (c1.w - c.w).abs() < 0.5, "the columns after it move along: {c:?} → {c1:?}");
 }
 
 /// Pasting formatting onto a selected column leaves its text (it used to clear it).
