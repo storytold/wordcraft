@@ -23,7 +23,10 @@ pub(super) fn merge_fields(doc: &Document) -> Vec<String> {
         if let Some(p) = doc.para(story, &path) {
             for o in &p.objects {
                 if let InlineObject::Field { instr, .. } = o
-                    && let Some(name) = mergefield_name(instr)
+                    && let Some(name) = mergefield_name(instr).or_else(|| match keyword(instr).as_str() {
+                        "IF" | "NEXTIF" | "SKIPIF" => rule_field(instr),
+                        _ => None,
+                    })
                     && !v.contains(&name)
                 {
                     v.push(name);
@@ -109,6 +112,28 @@ fn rule_field(t: &str) -> Option<String> {
     mergefield_name(t.split_once('{').and_then(|(_, r)| r.split('}').next())?)
 }
 
+/// The text merge field `instr`, named `name`, shows for `row`: the record's value under the
+/// field's numeric picture when the value is a number, then its capitalization switches. Also
+/// says whether the picture was applied.
+fn merge_field_text(s: &Session, instr: &str, name: &str, row: usize) -> (String, bool) {
+    let raw = value(s, row, name);
+    let picture = crate::cmd::table_formula::merge_field_picture(instr);
+    // Currency signs and digit grouping are read; a `%` value stays as it is, not losing its sign.
+    let number = picture.as_ref().filter(|_| !raw.contains('%')).and_then(|_| crate::cmd::table_formula::parse_number(&raw, None));
+    let (text, formatted) = match (&picture, number) {
+        (Some((picture, _)), Some(number)) => (crate::cmd::table_formula::format_picture(number, picture), true),
+        _ => (raw, false),
+    };
+    let apply_case_switch = wordcraft_layout::fields::apply_case_switch;
+    let text = if let Some((_, Some(span))) = picture {
+        // The picture sits between complete switches. Apply both sides in field order.
+        apply_case_switch(&instr[span.end..], apply_case_switch(&instr[..span.start], text))
+    } else {
+        apply_case_switch(instr, text)
+    };
+    (text, formatted)
+}
+
 /// Comparison of a rule condition `{ MERGEFIELD X } op "value" …` (IF, SKIPIF, NEXTIF) for
 /// `row`: whether it holds, and the quoted texts after the value (IF's true / false text).
 fn condition(s: &Session, t: &str, row: usize) -> (bool, Vec<String>) {
@@ -121,10 +146,12 @@ fn condition(s: &Session, t: &str, row: usize) -> (bool, Vec<String>) {
     let cmp = words.next().map(|(w, _)| w).unwrap_or_default();
     let texts = words.filter(|(_, q)| *q).map(|(w, _)| w);
     let tested = t.split_once('{').and_then(|(_, r)| r.split('}').next()).unwrap_or("");
-    let v = wordcraft_layout::fields::apply_case_switch(tested, value(s, row, &field));
-    // Numbers compare as numbers (Word: "7" = "7.0"), everything else as text.
-    let ord = match (v.trim().parse::<f64>(), cmp.trim().parse::<f64>()) {
-        (Ok(a), Ok(b)) => a.partial_cmp(&b),
+    let (v, formatted) = merge_field_text(s, tested, &field, row);
+    // Numbers compare as numbers (Word: "7" = "7.0"), everything else as text. A numeric picture
+    // may add currency signs, grouping or `%`, which don't make its result text.
+    let number = |x: &str| if formatted { crate::cmd::table_formula::parse_number(x, None) } else { x.trim().parse::<f64>().ok() };
+    let ord = match (number(&v), number(&cmp)) {
+        (Some(a), Some(b)) => a.partial_cmp(&b),
         _ => Some(v.as_str().cmp(cmp.as_str())),
     };
     use std::cmp::Ordering::{Equal, Greater, Less};
@@ -148,15 +175,16 @@ fn keyword(instr: &str) -> String {
 fn act(s: &Session, instr: &str, row: usize) -> Option<Act> {
     let t = instr.trim();
     if let Some(n) = mergefield_name(t) {
-        return Some(Act::Text(wordcraft_layout::fields::apply_case_switch(t, value(s, row, &n))));
+        return Some(Act::Text(merge_field_text(s, t, &n, row).0));
     }
     Some(match keyword(t).as_str() {
         "ADDRESSBLOCK" => Act::Text(address_block(s, row)),
         "GREETINGLINE" => Act::Text(greeting(s, row)),
         "MERGEREC" => Act::Text(row.saturating_add(1).to_string()),
         "NEXT" => Act::Next,
-        "NEXTIF" if condition(s, t, row).0 => Act::Next,
-        "SKIPIF" if condition(s, t, row).0 => Act::Skip,
+        // Without a merge field to test (e.g. a flattened nested field) a rule never fires.
+        "NEXTIF" if rule_field(t).is_some() && condition(s, t, row).0 => Act::Next,
+        "SKIPIF" if rule_field(t).is_some() && condition(s, t, row).0 => Act::Skip,
         "NEXTIF" | "SKIPIF" => Act::Text(String::new()),
         // IF { MERGEFIELD X } = "v" "then" "else" (an IF on other fields isn't ours to touch).
         "IF" if rule_field(t).is_some() => {
@@ -244,11 +272,15 @@ pub fn refresh(s: &mut Session) {
 /// all or current, or `from` and `to` by record number. A range with none is an error.
 pub fn merge_range(s: &Session, v: &Value) -> Result<(usize, usize), CmdError> {
     let n = s.merge.rows.len();
-    let (from, to) = match p::str(v, "records").map(str::trim) {
+    let given = |key: &str| v.get(key).filter(|x| !x.is_null());
+    let bound = |key: &str, default: usize| -> Result<usize, CmdError> {
+        let Some(value) = given(key) else { return Ok(default) };
+        let number = value.as_u64().filter(|&x| x > 0).ok_or_else(|| CmdError::Params(format!("`{key}` must be a positive record number")))?;
+        Ok(usize::try_from(number).unwrap_or(usize::MAX))
+    };
+    let (from, to) = match given("records").map(|x| x.as_str().unwrap_or_default().trim()) {
         Some("current") => (s.merge.record.min(n.saturating_sub(1)), s.merge.record.saturating_add(1).min(n)),
-        None | Some("all") => {
-            ((p::u64(v, "from").unwrap_or(1).max(1) as usize).saturating_sub(1), (p::u64(v, "to").unwrap_or(n as u64).min(n as u64)) as usize)
-        }
+        None | Some("all") => (bound("from", 1)?.saturating_sub(1), bound("to", n)?.min(n)),
         Some(_) => return Err(CmdError::Params("`records` must be all or current".into())),
     };
     if from >= to {

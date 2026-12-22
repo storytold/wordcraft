@@ -338,7 +338,11 @@ fn equation_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &E
             true
         }
         EditorInput::Edit(EditCommand::Paste) => {
-            if let Ok(Some(t)) = ClipboardHandle::of(ctx).read_text()
+            // Prefer the paste event's text over the live clipboard, which an external tool may
+            // have already restored (#10991).
+            let text =
+                pass.pasted.as_deref().filter(|t| !t.is_empty()).map(str::to_owned).or_else(|| ClipboardHandle::of(ctx).read_text().ok().flatten());
+            if let Some(t) = text
                 && app.run("equation.type", json!({"text": t})).is_err()
             {
                 app.canvas.ime_interrupt_now = true;
@@ -661,8 +665,8 @@ fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand, pasted
     }
 }
 
-/// Escape: the nearest thing that takes it first (a painter, a pen, a table pen, an object, a text
-/// box, a header), then Focus or Full Screen.
+/// Escape: the nearest thing that takes it first (a painter, highlighter mode, a pen, a table pen,
+/// an object, a text box, a header), then Focus or Full Screen.
 fn cancel(app: &mut WordApp, ctx: &egui::Context) {
     // The text menu stays open while its bar's commands hand the keyboard back to the page (Bold, then type): its
     // Escape then reaches the page, and dismisses the menu before anything on the page.
@@ -673,6 +677,17 @@ fn cancel(app: &mut WordApp, ctx: &egui::Context) {
     }
     if app.session.painter.is_some() {
         app.session.painter = None;
+        // The painter and highlighter mode can both be on; one Escape puts both down (#6461).
+        if app.canvas.highlighter.take().is_some() {
+            crate::announce::say(app, crate::tl!("Highlighter off").to_string());
+        }
+        return;
+    }
+    // Escape turns highlighter mode off (#6461).
+    if app.canvas.highlighter.is_some() {
+        app.canvas.highlighter = None;
+        // The only other sign is the ribbon button, away from the focus.
+        crate::announce::say(app, crate::tl!("Highlighter off").to_string());
         return;
     }
     // Escape puts the pen or eraser down (back to selecting).
