@@ -1768,6 +1768,51 @@ fn compare_keeps_a_ref_field_whose_result_changed_live() {
 }
 
 #[test]
+fn compare_keeps_a_field_whose_result_the_revised_text_shows_unchanged() {
+    // A revised side given as plain text holds no field. A field whose result that text shows
+    // unchanged stays one unmarked live field, whether or not the text differs elsewhere.
+    fn with_ref() -> Session {
+        let mut s = Session::new(Document::from_text("See "));
+        s.run("caret.set", &json!({"pos": Pos::body(0, "See ".len())})).unwrap();
+        s.run("insert.field", &json!({"instr": "REF h1 \\h", "result": "Title"})).unwrap();
+        s.run("text.insert", &json!({"text": " for."})).unwrap();
+        s
+    }
+    fn fields(d: &Document) -> Vec<(String, bool, bool)> {
+        let p = d.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.objects_with_offsets()
+            .filter_map(|(off, o)| match o {
+                InlineObject::Field { result, .. } => {
+                    let c = p.props_of_char(off);
+                    Some((result.clone(), c.del.is_some(), c.ins.is_some()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    for level in ["word", "character"] {
+        let mut s = with_ref();
+        let r = s.run("review.compare", &json!({"text": "See Title for.", "level": level})).unwrap();
+        assert_eq!(r["changes"], 0, "{level}");
+        assert_eq!(fields(&s.doc), [("Title".to_string(), false, false)], "{level}");
+        assert_eq!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().plain_text(), "See Title for.", "{level}");
+
+        let mut s = with_ref();
+        s.run("review.compare", &json!({"text": "Read Title for.", "level": level})).unwrap();
+        assert_eq!(fields(&s.doc), [("Title".to_string(), false, false)], "{level} edit elsewhere");
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().plain_text(), "See Title for.", "{level}");
+        assert_eq!(fields(&s.doc), [("Title".to_string(), false, false)], "{level} rejected");
+    }
+    // A field whose result the text changes is still the field deleted and its text inserted.
+    let mut s = with_ref();
+    s.run("review.compare", &json!({"text": "See Other for."})).unwrap();
+    assert_eq!(fields(&s.doc), [("Title".to_string(), true, false)]);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(fields(&s.doc), [("Title".to_string(), false, false)]);
+}
+
+#[test]
 fn compare_character_level_keeps_an_unchanged_field_between_edits() {
     // Edits on both sides of an unchanged field: the field is one matched token, which the
     // character-level noise folding must not turn into a deletion and an insertion.

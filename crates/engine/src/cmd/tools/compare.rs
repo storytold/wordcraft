@@ -410,8 +410,12 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     if !same_objects(&doc.parts, ctx.opts, pa, pb) {
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
-                        out.push(para_block(word_diff(doc, pa, pb, ctx)));
-                        ctx.changes = ctx.changes.saturating_add(1);
+                        let p = word_diff(doc, pa, pb, ctx);
+                        // Plain revised text that shows every field unchanged leaves the paragraph as it was.
+                        if !(ctx.plain_revised && p == *pa) {
+                            ctx.changes = ctx.changes.saturating_add(1);
+                        }
+                        out.push(para_block(p));
                     } else {
                         let mut p = pb.clone();
                         if ctx.opts.formatting && pa.text == pb.text {
@@ -1975,6 +1979,108 @@ fn tokens(p: &Paragraph, characters: bool) -> Vec<Tok<'_>> {
     v
 }
 
+/// The fields of `a` whose result the revised side, given as plain text (which can hold no field),
+/// shows unchanged: each with the byte range of that text in `b`. A character alignment of the
+/// two paragraphs decides it; a field counts when all of its characters match one unbroken piece
+/// of `b`.
+fn fields_kept_by_plain_text<'a>(
+    a: &'a Paragraph,
+    b: &Paragraph,
+    opts: &CompareOptions,
+    budget: &mut u64,
+) -> Vec<(std::ops::Range<usize>, &'a InlineObject)> {
+    let key = |c: char| opts.key(c.encode_utf8(&mut [0; 4]));
+    let mut ka: Vec<String> = Vec::new();
+    let mut spans: Vec<(std::ops::Range<usize>, &InlineObject)> = Vec::new();
+    let mut objects = a.objects.iter();
+    for c in a.text.chars() {
+        if c != OBJ {
+            ka.push(key(c));
+            continue;
+        }
+        match objects.next() {
+            Some(o) => {
+                let start = ka.len();
+                ka.extend(o.plain_text().chars().map(key));
+                if matches!(o, InlineObject::Field { .. }) && ka.len() > start {
+                    spans.push((start..ka.len(), o));
+                }
+            }
+            None => ka.push(key(char::REPLACEMENT_CHARACTER)),
+        }
+    }
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    let starts: Vec<usize> = b.text.char_indices().map(|(i, _)| i).collect();
+    let kb: Vec<String> = b.text.chars().map(key).collect();
+    // For each character of `a`, the character of `b` it matches.
+    let mut matched: Vec<Option<usize>> = vec![None; ka.len()];
+    let (mut i, mut j) = (0usize, 0usize);
+    for op in lcs_ops(&ka, &kb, budget) {
+        match op {
+            Op::Same => {
+                if let Some(m) = matched.get_mut(i) {
+                    *m = Some(j);
+                }
+                i = i.saturating_add(1);
+                j = j.saturating_add(1);
+            }
+            Op::Del => i = i.saturating_add(1),
+            Op::Ins => j = j.saturating_add(1),
+        }
+    }
+    let mut kept = Vec::new();
+    for (span, o) in spans {
+        let js: Option<Vec<usize>> = span.map(|k| matched.get(k).copied().flatten()).collect();
+        let Some(js) = js else { continue };
+        if !js.iter().zip(js.iter().skip(1)).all(|(x, y)| x.saturating_add(1) == *y) {
+            continue;
+        }
+        let (Some(first), Some(last)) = (js.first(), js.last()) else { continue };
+        let Some(&from) = starts.get(*first) else { continue };
+        let to = starts.get(last.saturating_add(1)).copied().unwrap_or(b.text.len());
+        kept.push((from..to, o));
+    }
+    kept
+}
+
+/// `tb`, the revised side's tokens, with the pieces of text `kept` names (see
+/// [`fields_kept_by_plain_text`]) replaced by the original's field, so the field matches itself
+/// and stays live and unmarked. Tokens are split where such a piece starts or ends.
+fn with_kept_fields<'a>(tb: Vec<Tok<'a>>, kept: &[(std::ops::Range<usize>, &'a InlineObject)]) -> Vec<Tok<'a>> {
+    fn push_text(out: &mut Vec<Tok<'_>>, text: &str, base: usize, from: usize, to: usize) {
+        if let Some(piece) = text.get(from.saturating_sub(base)..to.saturating_sub(base)).filter(|t| !t.is_empty()) {
+            out.push(Tok::Text(piece.to_string(), from..to));
+        }
+    }
+    let mut out = Vec::with_capacity(tb.len());
+    let mut next = 0usize;
+    for t in tb {
+        let Tok::Text(text, range) = t else {
+            out.push(t);
+            continue;
+        };
+        let mut at = range.start;
+        while let Some((r, o)) = kept.get(next) {
+            if r.start >= range.end {
+                break;
+            }
+            push_text(&mut out, &text, range.start, at, r.start.max(at));
+            if r.start >= range.start {
+                out.push(Tok::Obj(o, r.clone()));
+            }
+            at = r.end.min(range.end);
+            if r.end > range.end {
+                break;
+            }
+            next = next.saturating_add(1);
+        }
+        push_text(&mut out, &text, range.start, at, range.end);
+    }
+    out
+}
+
 /// One side's run formatting for `word_diff`: the paragraph's run ranges (from
 /// [`Paragraph::run_ranges`]), walked with a forward cursor. `word_diff` consumes each side's
 /// tokens in increasing offset order, so the cursor makes a token's lookup amortised O(1)
@@ -2078,7 +2184,14 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         false
     };
     let plain_revised = ctx.plain_revised;
-    let (ta, tb) = (tokens(a, chars), tokens(b, chars));
+    let (ta, mut tb) = (tokens(a, chars), tokens(b, chars));
+    if plain_revised {
+        // The revised text can hold no field, so a field whose result it shows unchanged is kept as it is.
+        let kept = fields_kept_by_plain_text(a, b, ctx.opts, ctx.budget);
+        if !kept.is_empty() {
+            tb = with_kept_fields(tb, &kept);
+        }
+    }
     let (mut a_props, mut b_props) = (SideProps::new(a), SideProps::new(b));
     let (ka, kb): (Vec<_>, Vec<_>) = {
         let key = |t: &Tok<'_>| match t {
