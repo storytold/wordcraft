@@ -502,9 +502,14 @@ fn fragment_extracts_text_box_stories_in_object_order() {
             body: Default::default(),
         },
     );
-    let f = Fragment { blocks: vec![Block::Para(p)], parts, ..Default::default() };
+    let mut f = Fragment { blocks: vec![Block::Para(p.clone())], parts, ..Default::default() };
     assert_eq!(f.plain_text(), "First\nSecond");
     assert_eq!(f.clipboard_text(), "First\nSecond");
+    assert_eq!(f.counted_text(), "First\nSecond");
+    // The counts leave out a box that only a tracked deletion shows.
+    p.format(0, OBJ.len_utf8(), &|c| c.del = Some(0)).unwrap();
+    f.blocks = vec![Block::Para(p)];
+    assert_eq!(f.counted_text(), "Second");
 }
 
 #[test]

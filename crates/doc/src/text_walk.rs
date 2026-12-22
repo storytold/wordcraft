@@ -193,10 +193,12 @@ pub(crate) fn story_word_count_of(
                 if let Some(n) = n
                     && let Some((label, def)) = counters.next_label(numbering, n.num, n.level)
                     && !matches!(def.format, section::NumFormat::Bullet | section::NumFormat::None)
+                    // The number stays while the item's mark or any of its text does, as on the page.
+                    && (p.mark.del.is_none() || p.runs.iter().any(|r| r.len > 0 && r.props.del.is_none()))
                 {
                     total = total.saturating_add(count_label_words(&label));
                 }
-                total = total.saturating_add(count_words(&p.plain_text()));
+                total = total.saturating_add(count_words(&p.final_text()));
                 if p.section.is_some() {
                     counters.section_break(numbering);
                 }

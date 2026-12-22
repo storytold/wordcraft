@@ -111,6 +111,22 @@ fn word_count_includes_numbered_labels_with_nothing_suffix() {
     assert_eq!(d.word_count(), 5);
 }
 
+/// #4828: a list item's number goes only with an item deleted whole. A deleted mark alone joins the
+/// item to the next paragraph, and an item without its text is an empty item.
+#[test]
+fn word_count_leaves_out_the_number_of_an_item_deleted_whole() {
+    let mut d = Document::new();
+    let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+    let (kept, deleted) = (CharProps::default(), CharProps { del: Some(0), ..Default::default() });
+    for (text, mark, words) in [(&kept, &deleted, 2), (&deleted, &kept, 1), (&deleted, &deleted, 0)] {
+        let mut p = Paragraph::with_text("Apple", text.clone());
+        p.mark = mark.clone();
+        p.props.numbering = Some(props::NumRef { num, level: 0 });
+        d.body = vec![Arc::new(Block::Para(p))];
+        assert_eq!(d.word_count(), words);
+    }
+}
+
 /// #4547: a generated CJK list label such as 第十二章 still counts as one word.
 #[test]
 fn word_count_keeps_a_cjk_list_label_one_word() {

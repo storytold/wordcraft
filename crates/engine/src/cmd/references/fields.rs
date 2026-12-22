@@ -602,7 +602,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
                 }
                 "NUMWORDS" => updates.push((k, count_text(instr, s.doc.word_count()))),
                 "NUMCHARS" => {
-                    let chars = s.doc.plain_text(StoryRef::Body).chars().filter(|c| !c.is_whitespace()).count();
+                    let chars = s.doc.final_text(StoryRef::Body).chars().filter(|c| !c.is_whitespace()).count();
                     updates.push((k, count_text(instr, chars)));
                 }
                 "REVNUM" => updates.push((k, count_text(instr, core.revision as usize))),

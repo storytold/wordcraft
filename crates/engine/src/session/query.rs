@@ -452,9 +452,10 @@ impl Session {
     }
 
     /// The whole document's text the counts cover (#2797): the stories [`Session::counted_stories`]
-    /// names, joined with paragraph breaks, as the Word Count dialog counts them.
+    /// names, joined with paragraph breaks and without tracked deletions, as the Word Count dialog
+    /// counts them.
     pub fn counted_text(&self) -> String {
-        self.counted_stories().iter().map(|st| self.doc.plain_text(*st)).collect::<Vec<_>>().join("\n")
+        self.counted_stories().iter().map(|st| self.doc.final_text(*st)).collect::<Vec<_>>().join("\n")
     }
 
     /// Selected plain text.
@@ -477,6 +478,14 @@ impl Session {
         }
         let (a, b) = self.sel.ordered();
         self.doc.copy_range(&a, &b).clipboard_text()
+    }
+
+    /// The selected text the counts cover: [`Session::selected_text`]'s pieces without tracked
+    /// deletions ([`wordcraft_doc::Fragment::counted_text`]).
+    pub fn selected_counted_text(&self) -> String {
+        let whole = [self.sel.ordered()];
+        let pieces = self.column_segments().unwrap_or(&whole);
+        pieces.iter().map(|(a, b)| self.doc.copy_range(a.min(b), a.max(b)).counted_text()).collect::<Vec<_>>().join("\n")
     }
 }
 
