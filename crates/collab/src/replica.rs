@@ -892,6 +892,12 @@ impl Replica {
 
     /// An upper bound on the encoded room state, used to keep every `sync2` within
     /// [`crate::MAX_UPDATE`].
+    /// Re-bases the accounted size on the current full state after merging a checkpoint that is
+    /// already contained in this replica.
+    pub fn reset_state_bytes(&mut self) {
+        self.state_bytes = self.full_state().len();
+    }
+
     pub fn state_bytes(&self) -> usize {
         self.state_bytes
     }

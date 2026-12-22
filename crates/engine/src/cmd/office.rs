@@ -1233,11 +1233,10 @@ fn delete(s: &mut Session, a: &Pos, b: &Pos) -> R<()> {
 fn delete_paragraph(s: &mut Session, path: &Path) -> R<()> {
     let len = para_len(s, path);
     if s.doc.next_para(StoryRef::Body, path).is_some() || s.doc.prev_para(StoryRef::Body, path).is_some() {
-        if s.doc.settings.track_changes {
-            note(Edit::Reset);
-        } else {
-            note(Edit::RemovePara(path.clone()));
-        }
+        // Deleting next to a paragraph in another container can leave this paragraph in place
+        // (the cross-container branch clears it without removing it), so ids must be rejected
+        // rather than shifted (#8297).
+        note(Edit::Reset);
     }
     if let Some(next) = s.doc.next_para(StoryRef::Body, path) {
         let (a, b) = (Pos::new(StoryRef::Body, path.clone(), 0), Pos::new(StoryRef::Body, next, 0));

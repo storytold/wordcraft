@@ -1142,6 +1142,7 @@ impl Session {
                     return Err("can't merge the stored checkpoint".into());
                 }
                 state = r.replica.full_state();
+                r.replica.reset_state_bytes();
                 merged = true;
             }
             let body = json!({"room": room, "plugin": plugin, "owner": owner, "update": wordcraft_collab::b64_encode(&state)});
