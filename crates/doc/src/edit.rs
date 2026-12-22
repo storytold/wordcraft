@@ -350,6 +350,23 @@ fn fit_tables(b: Block, room: usize, out: &mut Vec<Block>) {
     }
 }
 
+/// Give a copied body paragraph a new cache identity. `Paragraph::rev` is skipped by serde and is
+/// process-unique, but a clipboard fragment cloned from this document carries the source
+/// paragraph's rev into the inserted block; an untracked interior block was inserted without
+/// touching it. That makes a copy indistinguishable from the original on a later identity check
+/// (e.g. Repeat's Apply-product provenance). A paste is a new paragraph, while a path-shift move
+/// inside the document keeps its rev. Only the top-level body paragraphs are refreshed: blocks
+/// without text boxes are intentionally shared with the fragment's text-box stories, and cloning
+/// them just to bump a cache rev would break that paste-time sharing (#10126 review, finding
+/// 4901569350 follow-up).
+fn fresh_rev_blocks(blocks: &mut [Block]) {
+    for b in blocks {
+        if let Block::Para(p) = b {
+            p.touch();
+        }
+    }
+}
+
 /// Nesting limit when following text boxes inside text boxes.
 const MAX_BOX_DEPTH: usize = 8;
 /// Most text box stories one paste may create (hostile documents can fan out).
@@ -2357,6 +2374,7 @@ impl Document {
         let mut budget = BoxBudget { local: false, ..BoxBudget::new() };
         budget.alloc.merge(frag.box_alloc.take());
         self.adopt_text_boxes_with(&mut blocks, parts, 0, &mut budget, add_part);
+        fresh_rev_blocks(&mut blocks);
         if budget.skipped > 0 {
             log::warn!(
                 "{} text boxes are left empty; their stories are past what one copy brings ({MAX_PASTED_BOXES} stories, {MAX_PASTED_BOX_BYTES} bytes)",
@@ -2425,6 +2443,7 @@ impl Document {
         if let Some(links) = budget.links.take() {
             links.finish(self);
         }
+        fresh_rev_blocks(&mut blocks);
         if budget.skipped > 0 {
             // Once per paste, not once per box (review of #3874).
             log::warn!(

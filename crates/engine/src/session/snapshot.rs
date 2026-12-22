@@ -7,6 +7,10 @@ impl Session {
     pub fn set_document(&mut self, doc: Document) {
         self.autocap = None;
         let replaced = self.document_id;
+        // The replaced document is gone for good; `note_body_replaced()` below clears the new
+        // id's entry, so drop the old id's map record here or it leaks for the session's life
+        // (#10126 full-review finding 4898989743).
+        self.heading_applied.remove(&replaced);
         self.md_source = None;
         self.md_file = Default::default();
         self.document_id = next_document_id();
@@ -58,7 +62,7 @@ impl Session {
     /// Covered: `doc`, `sel`, `pending` with `pending_at`, the undo stack (its length, and its oldest steps when it is near
     /// the limit), `redo`, the open typing group, the pending `join_next_undo`,
     /// `join_next_equation_edit` and body replacement promises, whether the typing group has a
-    /// step of its own, and `dirty`. `rev`,
+    /// step of its own, the active document's heading-map provenance, and `dirty`. `rev`,
     /// `cache` and `layout` are derived (`restore` bumps `rev`). The other fields are not
     /// covered: a caller that lets the command change them (the view, the find state, the
     /// clipboard, macros, the file path…) saves and puts them back itself.
@@ -137,6 +141,8 @@ impl Session {
             md_file: _,
             picture_looks: _,
             last_command: _,
+            replaying: _,
+            heading_applied,
             recording: _,
             macros: _,
             versions: _,
@@ -145,7 +151,7 @@ impl Session {
             bib_style: _,
             merge: _,
             ui_requests: _,
-            document_id: _,
+            document_id,
             // The untitled name and when the document was made: not edits.
             untitled: _,
             made_rev: _,
@@ -218,6 +224,9 @@ impl Session {
             dirty: *dirty,
             ime_body_epoch: *ime_body_epoch,
             find: find.clone(),
+            // Only the active document's provenance: like `others`, a snapshot covers this
+            // document, and a heading apply cannot write into another document.
+            heading_applied: heading_applied.get(document_id).cloned(),
         }
     }
 
@@ -243,6 +252,7 @@ impl Session {
             dirty,
             ime_body_epoch,
             find,
+            heading_applied,
         } = snap;
         let gone = usize::try_from(self.undo_evicted.saturating_sub(evicted)).unwrap_or(usize::MAX);
         if gone > 0 {
@@ -271,6 +281,15 @@ impl Session {
         self.ime_body_epoch = ime_body_epoch;
         self.find = find;
         self.join_anchor = join_anchor;
+        // The apply's recorded paths belong to the document being restored: put the exact
+        // pre-snapshot entry back (or remove the entry the preview added) so `edit.repeat`
+        // cannot skip a write that `restore` took away (#10126 round-7b review).
+        let doc = self.document_id;
+        if let Some(applied) = heading_applied {
+            self.heading_applied.insert(doc, applied);
+        } else {
+            self.heading_applied.remove(&doc);
+        }
         self.touch();
         self.dirty = dirty;
     }
