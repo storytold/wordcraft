@@ -28,7 +28,8 @@ fn edit_and_undo(s: &mut Session) {
 
 #[test]
 fn undo_and_redo_to_what_the_file_holds_leave_nothing_to_save() {
-    let mut s = opened(&scratch_dir("saved-undo").join("a.docx"), OPENED);
+    let dir = scratch_dir("saved-undo");
+    let mut s = opened(&dir.join("a.docx"), OPENED);
     edit_and_undo(&mut s);
     assert!(!s.dirty, "as it was opened");
     run(&mut s, "edit.redo", json!({}));
@@ -43,6 +44,7 @@ fn undo_and_redo_to_what_the_file_holds_leave_nothing_to_save() {
     assert!(s.dirty, "saved over since");
     run(&mut s, "edit.redo", json!({}));
     assert!(s.run("file.closeDocument", &json!({})).is_ok(), "closes without asking");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The file can be written by something other than the document's own save. Undo back to the words
@@ -81,6 +83,7 @@ fn undo_stays_unsaved_once_something_else_wrote_the_file() {
         assert!(s.dirty, "{what}");
         assert!(s.run("file.closeDocument", &json!({})).is_err(), "{what}: Close asks");
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -100,6 +103,7 @@ fn writing_elsewhere_or_failing_to_write_keeps_what_the_file_holds() {
     assert!(s.dirty, "the words that no save wrote to the file");
     run(&mut s, "edit.undo", json!({}));
     assert!(!s.dirty, "the words that it still holds");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -117,13 +121,15 @@ fn undo_does_not_hide_a_change_made_outside_the_history() {
     run(&mut s, "file.save", json!({}));
     edit_and_undo(&mut s);
     assert!(!s.dirty, "now it has");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A code block's language is only in a Markdown file's own text. Undo brings the document back, not
 /// that text, which a save would write.
 #[test]
 fn markdown_text_that_undo_leaves_changed_is_unsaved() {
-    let path = scratch_dir("saved-markdown").join("a.md");
+    let dir = scratch_dir("saved-markdown");
+    let path = dir.join("a.md");
     std::fs::write(&path, "```rust\nsample\n```\n").unwrap();
     let open = || {
         let mut s = Session::new(Document::new());
@@ -145,23 +151,27 @@ fn markdown_text_that_undo_leaves_changed_is_unsaved() {
     run(&mut s, "view.markdownSourceText", json!({"text": "waiting"}));
     s.undo();
     assert!(s.dirty);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A header made and left empty is not written (#960), so the file does not hold it.
 #[test]
 fn a_part_that_a_save_left_out_is_unsaved() {
-    let mut s = opened(&scratch_dir("saved-header").join("a.docx"), OPENED);
+    let dir = scratch_dir("saved-header");
+    let mut s = opened(&dir.join("a.docx"), OPENED);
     run(&mut s, "insert.createHeader", json!({}));
     run(&mut s, "file.save", json!({}));
     run(&mut s, "insert.closeHeader", json!({}));
     run(&mut s, "insert.header", json!({"text": ""}));
     edit_and_undo(&mut s);
     assert!(s.dirty);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn undo_in_a_document_that_was_never_saved_stays_unsaved() {
-    let path = scratch_dir("saved-never").join("a.dotx");
+    let dir = scratch_dir("saved-never");
+    let path = dir.join("a.dotx");
     let mut s = opened(&path, OPENED);
     run(&mut s, "file.newFromTemplate", json!({"path": path.to_string_lossy()}));
     edit_and_undo(&mut s);
@@ -185,6 +195,7 @@ fn undo_in_a_document_that_was_never_saved_stays_unsaved() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(text(&s), OPENED);
     assert!(s.dirty, "untitled");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -204,4 +215,5 @@ fn each_open_document_knows_what_its_own_file_holds() {
     s.activate(second).unwrap();
     run(&mut s, "edit.undo", json!({}));
     assert!(!s.dirty);
+    let _ = std::fs::remove_dir_all(&dir);
 }
