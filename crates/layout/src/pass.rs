@@ -239,6 +239,7 @@ fn new_page_builder<'p>(
         prev_at_top: false,
         joint: None,
         next_starts_page: false,
+        section_notes: false,
         restart_at: None,
         excl: Vec::new(),
         float_tables: Vec::new(),
@@ -707,6 +708,8 @@ pub(crate) fn layout_pass(
         pb.foot_top = sec.tops.foot;
         let last = (*end).min(doc.body.len().saturating_sub(1));
         let balance = prepare_section_end(&mut pb, sections, (si, mode.web));
+        pb.section_notes =
+            ctx.doc.note_options(sect, true).pos == wordcraft_doc::section::NotePos::SectEnd && endnotes.front().is_some_and(|(_, s)| *s <= si);
         let (next, discarded) = place_section_blocks(&mut ctx, &mut pb, &outline, (block, last), (balance, sec.tops.body));
         (block, boxes_discarded) = (next, boxes_discarded + discarded);
         noted = section_endnotes(&mut ctx, &mut pb, &mut endnotes, (sect, si, block));

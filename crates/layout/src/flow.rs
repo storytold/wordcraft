@@ -21,8 +21,10 @@ use wordcraft_doc::props::TextFrame;
 /// Whether the body block after `block` is an empty paragraph closing its section: the section
 /// break's mark alone (measured in Word for Mac's PDFs of public documents: after a paragraph of
 /// only a page break, such a mark before a next-page section starts no page of its own).
+/// Bookmarks and other markers take no room; a list label does show.
 fn empty_section_mark_next(ctx: &Ctx, block: usize) -> bool {
-    matches!(ctx.doc.body.get(block + 1).map(|b| &**b), Some(Block::Para(q)) if q.section.is_some() && q.text.is_empty())
+    let Some(Block::Para(q)) = ctx.doc.body.get(block + 1).map(|b| &**b) else { return false };
+    q.section.is_some() && only_markers(q, 0..q.text.len()) && !ctx.has_label(q)
 }
 
 /// A body paragraph. One after a paragraph whose mark is hidden goes on from that one's last line,
@@ -1060,8 +1062,10 @@ impl<'a> Flow<'a> {
         match forced {
             // The section's empty closing mark comes next and a page starts after it anyway:
             // Word keeps that mark on this page, behind the break, and the break and the next
-            // section make one new page, not a blank one between them.
-            Some(LineEnd::PageBreak) if mark_with_break && pb.next_starts_page && !pb.web && empty_section_mark_next(ctx, block) => {}
+            // section make one new page, not a blank one between them. Endnotes printed at the
+            // section's end go on the break's page, which then isn't blank.
+            Some(LineEnd::PageBreak)
+                if mark_with_break && pb.next_starts_page && !pb.section_notes && !pb.web && empty_section_mark_next(ctx, block) => {}
             Some(LineEnd::PageBreak) if mark_with_break => {
                 pb.new_page(block, body_top);
                 pb.after_break_mark = true;

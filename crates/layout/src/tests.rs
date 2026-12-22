@@ -13017,16 +13017,17 @@ fn a_paragraph_of_only_a_page_break_moves_when_it_does_not_fit() {
 
 /// A paragraph of only a page break, then an empty paragraph closing the section before a
 /// next-page section: Word starts one page, with the next section's text at its top. Measured in
-/// Word for Mac's PDFs of public documents (15 of 18 with this ending added a page per break).
+/// Word for Mac's PDFs of public documents (12 of 18 with this ending added a page per break).
 /// WordCraft put the section's empty mark alone on the break's new page, then started the
-/// section on another. A closing paragraph with text still goes on the break's page.
+/// section on another. A closing paragraph with text or a list label still goes on the break's
+/// page, and so do endnotes printed at the section's end.
 #[test]
 fn a_page_break_before_an_empty_section_mark_starts_one_page() {
     use wordcraft_doc::section::{SectionProps, SectionStart};
     let para = |text: &str| wordcraft_doc::Paragraph::with_text(text, Default::default());
-    let doc = |closing: &str| {
+    let doc = |closing: wordcraft_doc::Paragraph| {
         let mut d = Document::new();
-        let mut mark = para(closing);
+        let mut mark = closing;
         mark.section = Some(Box::new(SectionProps::default()));
         d.body = vec![para("Before"), para("\u{000C}"), mark, para("After")].into_iter().map(wordcraft_doc::para_block).collect();
         d.last_section.start = SectionStart::NextPage;
@@ -13035,11 +13036,28 @@ fn a_page_break_before_an_empty_section_mark_starts_one_page() {
     let page_of = |l: &DocLayout, block: u32| {
         l.pages.iter().position(|p| p.items.iter().any(|it| matches!(it, Placed::Lines { path, .. } if path.0 == [block])))
     };
-    let l = lay(&doc(""));
+    let l = lay(&doc(para("")));
     assert_eq!(l.pages.len(), 2, "one page for the break and the section");
     assert_eq!((page_of(&l, 2), page_of(&l, 3)), (Some(0), Some(1)), "the mark stays behind the break");
-    let l = lay(&doc("Closing"));
+    let mut marked = para("");
+    marked.insert_object(0, InlineObject::BookmarkEnd { name: "Mark".into() }, &Default::default()).unwrap();
+    assert_eq!(lay(&doc(marked)).pages.len(), 2, "a bookmark in the mark takes no room");
+    let l = lay(&doc(para("Closing")));
     assert_eq!(l.pages.len(), 3, "a closing paragraph with text takes the break's page");
+
+    let mut d = doc(para(""));
+    let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    d.para_mut(StoryRef::Body, &Path::top(2)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+    assert_eq!(page_of(&lay(&d), 2), Some(1), "a numbered mark shows its label on the break's page");
+
+    let mut d = doc(para(""));
+    d.settings.endnote_pr = wordcraft_doc::section::NoteProps { pos: Some(wordcraft_doc::section::NotePos::SectEnd), ..Default::default() };
+    let note = d.add_part(wordcraft_doc::PartKind::Endnote, vec![wordcraft_doc::para_block(para("An endnote."))]);
+    let reference = InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Endnote, id: note, custom: String::new() };
+    d.insert_object(&Pos::body(0, 6), reference, &Default::default()).unwrap();
+    let l = lay(&d);
+    let on = l.pages.iter().position(|p| p.items.iter().any(|i| matches!(i, Placed::Lines { story: StoryRef::Part(id), .. } if *id == note)));
+    assert_eq!((on, page_of(&l, 3)), (Some(1), Some(2)), "the section's endnotes are on the break's page");
 }
 
 /// #534: indents in characters (`w:firstLineChars`) are measured in the paragraph mark's font
