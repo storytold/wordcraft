@@ -75,6 +75,8 @@ pub struct Editor {
     /// The add-in whose modules are open; writes must go back to that provider.
     pub plugin: Option<String>,
     pub error: Option<String>,
+    /// Whether `developer.modules` succeeded; insertion would otherwise show a partial list.
+    pub loaded: bool,
     pub new_module: String,
 }
 
@@ -615,7 +617,7 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
         }
         ui.separator();
         ui.add(egui::TextEdit::singleline(&mut e.new_module).hint_text("Module2").desired_width(110.0));
-        let valid = !e.new_module.trim().is_empty() && !e.modules.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(e.new_module.trim()));
+        let valid = e.loaded && !e.new_module.trim().is_empty() && !e.modules.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(e.new_module.trim()));
         if ui.add_enabled(valid, egui::Button::new(tl!("Insert Module"))).clicked() {
             let name = e.new_module.trim().to_string();
             let source = format!("Attribute VB_Name = \"{name}\"\r\n");

@@ -108,6 +108,9 @@ pub(crate) fn settle(app: &mut WordApp, ctx: &Context) {
 /// Cancels every open dialog, the top one first, lets their hooks take the cancelled results and forgets the ribbon's
 /// More Colors targets, so none outlives its dialog.
 pub(crate) fn close_all(app: &mut WordApp, ctx: &Context) {
+    // A pending join confirmation belonged to the dialog being dropped; a later join must ask
+    // again (#8297).
+    app.collab.join_discard = None;
     let ids: Vec<DialogId> = app.dialog_host.open_dialogs().into_iter().rev().map(|dialog| dialog.id).collect();
     let had_dialogs = !ids.is_empty() || app.dialog.is_some();
     for id in ids {
