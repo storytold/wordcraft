@@ -102,8 +102,8 @@ fn is_special(c: char) -> bool {
 /// one that ends its group instead ([`ParaEnv::format_from`]); its space before and line spacing
 /// stay its own, and so does its list number, which is drawn only where that paragraph is in a
 /// list too.
-/// shortcut: a group that ends centred or right-aligned keeps the alignment of each of its
-/// paragraphs. Word sets the line two of them share as one line, which takes laying the next
+/// shortcut: a group that ends centred, right-aligned or distributed keeps the alignment of each
+/// of its paragraphs. Word sets the line two of them share as one line, which takes laying the next
 /// paragraph's first line out before this one's last is placed; upgrade with the shared line
 /// placed as a whole in `Joint::fit`.
 fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {

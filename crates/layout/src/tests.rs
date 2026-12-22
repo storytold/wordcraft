@@ -2508,6 +2508,40 @@ fn a_group_is_in_the_list_of_the_paragraph_that_ends_it() {
     }
 }
 
+/// A paragraph of right-to-left text is not joined to the next one (`Joint::after`), so a hidden
+/// mark gives it no group (#6664): before a left-to-right paragraph it keeps its own indents and
+/// its list number.
+#[test]
+fn a_right_to_left_paragraph_with_a_hidden_mark_keeps_its_own_formatting() {
+    use wordcraft_doc::props::NumRef;
+    for in_cell in [false, true] {
+        let mut d = Document::from_text("alpha\nbravo two\ntail");
+        d.settings.compat_mode = 15;
+        let list = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.bidi = Some(true);
+        p.props.numbering = Some(NumRef { num: list, level: 0 });
+        p.mark.hidden = Some(true);
+        d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.indent_left = Some(40.0);
+        if in_cell {
+            let mut table = Table::new(1, 1, 400.0);
+            table.rows[0].cells[0].blocks = std::mem::take(&mut d.body);
+            d.body = vec![Arc::new(Block::Table(table))];
+        }
+        let l = lay(&d);
+        let alpha = l.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Lines { para, .. } if para.text_len == 5 => Some(para.clone()),
+                _ => None,
+            })
+            .expect("alpha is laid out");
+        assert_eq!(alpha.label.as_ref().map(|l| l.text.as_str()), Some("1."), "in a cell: {in_cell}: alpha's number");
+        assert!((alpha.rp.indent_left - 36.0).abs() < 0.01, "in a cell: {in_cell}: alpha is {} pt in", alpha.rp.indent_left);
+    }
+}
+
 #[test]
 fn text_going_on_from_a_larger_heading_sits_on_its_baseline() {
     // A heading with a hidden mark followed by body text (a style separator in Word, #3986): the

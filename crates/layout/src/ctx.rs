@@ -316,6 +316,10 @@ impl Ctx<'_> {
         if self.doc.settings.compat_mode < 15 {
             return None;
         }
+        // Right-to-left text isn't joined to the next paragraph (`Joint::after`): no group.
+        if blocks.get(i).and_then(|b| b.as_para()).is_some_and(|p| self.doc.styles.resolve_para(&p.props).bidi) {
+            return None;
+        }
         // A chain of paragraphs with hidden marks is walked once for each of them.
         blocks.iter().skip(i + 1).take(MAX_GROUP).find_map(|b| {
             let Block::Para(q) = &**b else { return Some(None) };
