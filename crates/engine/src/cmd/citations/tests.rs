@@ -1090,3 +1090,32 @@ fn an_updated_table_of_figures_is_still_a_field_around_its_entries() {
         check(&s, &format!("reopen {round}"));
     }
 }
+
+/// The paragraph a table of figures' field opens in starts the list: its page break and its own
+/// list number are the first rebuilt entry's alone (on every entry, each would start a page and
+/// take a number), while every entry keeps its style and leader.
+#[test]
+fn only_the_first_rebuilt_figure_entry_keeps_the_page_break_and_list_number() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Old one\t7\n\nBelow\nKiln\nVase"));
+    for text in ["Kiln", "Vase"] {
+        s.run("select.text", &json!({"text": text})).unwrap();
+        s.run("references.caption", &json!({"label": "Figure", "text": text})).unwrap();
+    }
+    let props = CharProps::default();
+    s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+    let first = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    first.insert_object(0, InlineObject::FieldStart { instr: r#"TOC \c "Figure""#.into(), locked: false, dirty: false }, &props).unwrap();
+    first.props.style = Some("TableofFigures".into());
+    first.props.tabs = Some(vec![TabStop { pos: 400.0, align: TabAlign::Right, leader: TabLeader::Hyphen }]);
+    first.props.page_break_before = Some(true);
+    first.props.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 0 });
+    s.touch();
+    s.run("references.updateFields", &json!({"all": true})).unwrap();
+    let entries: Vec<&Paragraph> = s.doc.body.iter().filter_map(|b| b.as_para()).take_while(|p| p.plain_text().contains('\t')).collect();
+    let starts: Vec<(bool, bool)> = entries.iter().map(|p| (p.props.page_break_before.is_some(), p.props.numbering.is_some())).collect();
+    assert_eq!(starts, [(true, true), (false, false)]);
+    for p in &entries {
+        let leader = p.props.tabs.as_ref().and_then(|t| t.last()).map(|t| t.leader);
+        assert_eq!((p.props.style.as_deref(), leader), (Some("TableofFigures"), Some(TabLeader::Hyphen)), "{:?}", p.plain_text());
+    }
+}

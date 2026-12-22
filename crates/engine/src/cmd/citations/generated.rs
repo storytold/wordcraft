@@ -76,6 +76,11 @@ const MAX_WRAPPED: usize = 10_000;
 /// field that starts at body block `i` and runs over its entries: its field code and the block
 /// it ends in. `None` for anything else (a TOC has its own update).
 pub(in crate::cmd) fn wrapped_list(s: &Session, i: usize) -> Option<(String, usize, usize, usize)> {
+    wrapped_list_within(s, i, MAX_WRAPPED)
+}
+
+/// [`wrapped_list`] looking for the field's end in `max` blocks from its start.
+fn wrapped_list_within(s: &Session, i: usize, max: usize) -> Option<(String, usize, usize, usize)> {
     let p = s.doc.body.get(i)?.as_para()?;
     let (k, off, instr) = p.objects_with_offsets().enumerate().find_map(|(k, (off, o))| match o {
         InlineObject::FieldStart { instr, .. } => {
@@ -92,7 +97,7 @@ pub(in crate::cmd) fn wrapped_list(s: &Session, i: usize) -> Option<(String, usi
     // Where it ends: the field end that closes it, nested fields counted from its own start (a
     // field before it in its paragraph, an empty `PAGE`…, closes before it and isn't it).
     let mut depth = 0usize;
-    for (j, b) in s.doc.body.iter().enumerate().skip(i).take(MAX_WRAPPED) {
+    for (j, b) in s.doc.body.iter().enumerate().skip(i).take(max) {
         let Some(q) = b.as_para() else { continue };
         for (at, o) in q.objects_with_offsets().skip(if j == i { k } else { 0 }) {
             match o {
@@ -205,6 +210,12 @@ pub(in crate::cmd) fn is_list_entry(p: &Paragraph) -> bool {
 
 /// Rebuild every generated list.
 pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
+    update_generated_within(s, MAX_WRAPPED)
+}
+
+/// [`update_generated`] with a list held as a field around its entries spanning `max` blocks at
+/// most, when read and when rebuilt.
+fn update_generated_within(s: &mut Session, max: usize) -> Result<(), CmdError> {
     let mut i = 0;
     let mut relocated_index_leader = None;
     while i < s.doc.body.len() {
@@ -218,7 +229,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
         // The paragraph after the entries that held nothing but the field's end (as Word lays
         // such a list out): its mark is after the end, so it is the document's.
         let mut tail = None;
-        if let Some((instr, start, last, end)) = wrapped_list(s, i) {
+        if let Some((instr, start, last, end)) = wrapped_list_within(s, i, max) {
             if instr.starts_with("INDEX") {
                 index_leader = crate::cmd::index::wrapped_entry_leader(s, i, start, last, end);
             }
@@ -280,7 +291,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
         // A table of figures read as a field around its entries stays one (below), its entries
         // formatted as the first was: the paragraph left holding only the field keeps that
         // entry's style and tab stops.
-        let range = converted
+        let mut range = converted
             .as_deref()
             .filter(|instr| figures_label(instr).is_some())
             .and_then(|_| s.doc.body.get(i)?.as_para())
@@ -333,8 +344,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             .and_then(|b| b.as_para())
             .filter(|p| is_list_entry(p))
             .and_then(|p| p.props.tabs.as_ref()?.last().map(|t| t.leader))
-            .or(saved_leader)
-            .unwrap_or(TabLeader::Dot);
+            .or(saved_leader);
         while s.doc.body.get(i + 1).and_then(|b| b.as_para()).is_some_and(is_list_entry) {
             s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
         }
@@ -344,6 +354,18 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
         let lines = entries_for(s, &kind);
         let width = crate::cmd::page::sect(s).text_width();
         let count = lines.len();
+        // A field around more entries than its end is looked for over would not be found again,
+        // and the list never updated after this: such a list is left the field's own paragraph
+        // and entries in the entry style, which an update finds however many there are. They
+        // keep the old entries' leader.
+        let mut leader = leader;
+        if count.saturating_add(usize::from(tail.is_some())) > max
+            && let Some(props) = range.take()
+        {
+            leader = leader.or_else(|| props.tabs.as_ref()?.last().map(|t| t.leader));
+            add_entry_style(s);
+        }
+        let leader = leader.unwrap_or(TabLeader::Dot);
         for (k, (text, hanging)) in lines.into_iter().enumerate() {
             let mut para = Paragraph::with_text(&text, CharProps::default()).styled(ENTRY_STYLE);
             if hanging {
@@ -356,6 +378,17 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             if let Some(props) = &range {
                 let tabs = para.props.tabs.take();
                 para.props = props.clone();
+                // What the field's paragraph had as the place the list starts is the first
+                // entry's alone: a page break before every entry would give each a page, and
+                // its own list number would be repeated down the entries (one from the style,
+                // or the style's turned off, is every entry's).
+                if k > 0 {
+                    para.props.page_break_before = None;
+                    if para.props.numbering.is_some_and(|n| n.num != 0) {
+                        para.props.numbering = None;
+                        para.props.num_change = None;
+                    }
+                }
                 if para.props.tabs.is_none() {
                     para.props.tabs = tabs;
                 }
@@ -699,6 +732,54 @@ mod tests {
                 assert_eq!(list_kind(paras[header]).as_deref(), Some(instr));
                 assert_eq!(paras[header + 1].plain_text(), "Kilns\t1");
                 assert_eq!(paras[header + 1].props.tabs.as_ref().unwrap()[0].leader, leader);
+            }
+        }
+    }
+
+    /// A table of figures read as a field around its entries that is rebuilt with more entries
+    /// than a field's end is looked for over is left a list an update still finds: a caption
+    /// added later is listed, each caption once, and the entries keep the old ones' leader. With
+    /// as many entries as fit it stays a field around them, and that is found again too.
+    #[test]
+    fn a_table_of_figures_rebuilt_past_the_wrapped_span_still_updates() {
+        let caption = |s: &mut Session, text: &str| {
+            s.run("select.text", &serde_json::json!({"text": text})).unwrap();
+            s.run("references.caption", &serde_json::json!({"label": "Figure", "text": text})).unwrap();
+        };
+        let entries = |s: &Session| -> Vec<(String, Option<TabLeader>)> {
+            let paras = s.doc.body.iter().filter_map(|b| b.as_para());
+            let listed = paras.filter(|p| p.plain_text().contains('\t'));
+            listed.map(|p| (p.plain_text(), p.props.tabs.as_ref().and_then(|t| t.last()).map(|t| t.leader))).collect()
+        };
+        // One old entry, the paragraph holding only the field's end, and three captions to list.
+        let updated = |max: usize| {
+            let mut s = Session::new(Document::from_text("Old one\t7\n\nBelow\nKiln\nVase\nBowl\nJug"));
+            for text in ["Kiln", "Vase", "Bowl"] {
+                caption(&mut s, text);
+            }
+            let props = CharProps::default();
+            s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+            let first = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            first.insert_object(0, InlineObject::FieldStart { instr: r#"TOC \c "Figure""#.into(), locked: false, dirty: false }, &props).unwrap();
+            first.props.tabs = Some(vec![TabStop { pos: 400.0, align: TabAlign::Right, leader: TabLeader::Hyphen }]);
+            s.touch();
+            update_generated_within(&mut s, max).unwrap();
+            s
+        };
+        for (max, wrapped) in [(3, false), (4, true)] {
+            let mut s = updated(max);
+            assert_eq!(wrapped_list_within(&s, 0, max).is_some(), wrapped, "span {max}");
+            let first = s.doc.body.first().and_then(|b| b.as_para());
+            assert_eq!(first.and_then(list_kind).is_some(), !wrapped, "span {max}: {first:?}");
+            let listed = entries(&s);
+            assert_eq!(listed.len(), 3, "span {max}: {listed:?}");
+            assert!(listed.iter().all(|(_, leader)| *leader == Some(TabLeader::Hyphen)), "span {max}: {listed:?}");
+            caption(&mut s, "Jug");
+            update_generated_within(&mut s, max.max(5)).unwrap();
+            let listed = entries(&s);
+            assert_eq!(listed.len(), 4, "span {max}: {listed:?}");
+            for text in ["Kiln", "Vase", "Bowl", "Jug"] {
+                assert_eq!(listed.iter().filter(|(t, _)| t.contains(text)).count(), 1, "span {max}: {listed:?}");
             }
         }
     }
