@@ -6979,6 +6979,162 @@ fn remove_toc_is_refused_in_a_control_with_locked_content() {
     }
 }
 
+/// Remove Table of Contents on a range TOC with a table among its entries respects the locks of
+/// the content controls kept on that table, its rows and its cells, as it does those of controls
+/// around text. Without Track Changes the table goes, and its controls with it: one that can't
+/// be deleted refuses the command, and one that reaches out of the TOC also refuses losing
+/// content that can't be edited. Under Track Changes the table stays with its controls, emptied:
+/// only content that can't be edited refuses, and a control that can't be deleted is still
+/// there, in the saved file too, whether the deletion is accepted or rejected.
+#[test]
+fn remove_toc_respects_the_locks_of_controls_kept_on_a_table() {
+    use wordcraft_doc::{ControlLock, InlineObject, Paragraph, Table};
+    let sdt = |lock: ControlLock, inner: &str| {
+        let lock = lock.ooxml().map(|v| format!(r#"<w:lock w:val="{v}"/>"#)).unwrap_or_default();
+        format!(r#"<w:sdt><w:sdtPr><w:id w:val="77"/>{lock}</w:sdtPr><w:sdtContent>{inner}</w:sdtContent></w:sdt>"#)
+    };
+    let cell = |inner: &str| format!(r#"<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>{inner}</w:tc>"#);
+    let row = |cells: &str| format!("<w:tr>{cells}</w:tr>");
+    let tbl = |rows: &str| format!(r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>{rows}</w:tbl>"#);
+    let words = r#"<w:p><w:r><w:t>Cell text</w:t></w:r></w:p>"#;
+    let tail = r#"<w:p><w:r><w:t>Tail</w:t></w:r></w:p>"#;
+    let [heading, first, second, closing] = range_toc_paragraphs("SectionTitle", "", "", "", "");
+    // The locks of the controls that open on a table, a row or a cell, or in a body paragraph.
+    fn locks(s: &Session) -> Vec<ControlLock> {
+        let on = |t: &Table| -> Vec<ControlLock> {
+            let rows = t.rows.iter().flat_map(|r| r.controls.open.iter().chain(r.cells.iter().flat_map(|c| &c.controls.open)));
+            t.controls.open.iter().chain(rows).map(|c| c.lock).collect()
+        };
+        let within = |p: &Paragraph| -> Vec<ControlLock> {
+            let lock = |o: &InlineObject| match o {
+                InlineObject::ControlStart { control } => Some(control.lock),
+                _ => None,
+            };
+            p.objects.iter().filter_map(lock).collect()
+        };
+        s.doc.body.iter().flat_map(|b| b.as_table().map(on).or_else(|| b.as_para().map(within)).unwrap_or_default()).collect()
+    }
+    for lock in [ControlLock::Unlocked, ControlLock::SdtLocked, ControlLock::ContentLocked, ControlLock::SdtContentLocked] {
+        let plain = tbl(&row(&cell(words)));
+        // Each with whether the control is whole in the TOC.
+        let layouts = [
+            ("around the table", true, [heading.as_str(), &first, &sdt(lock, &plain), &second, &closing].concat()),
+            ("around a row", true, [heading.as_str(), &first, &tbl(&sdt(lock, &row(&cell(words)))), &second, &closing].concat()),
+            ("around a cell", true, [heading.as_str(), &first, &tbl(&row(&sdt(lock, &cell(words)))), &second, &closing].concat()),
+            (
+                "from the first entry to the table",
+                false,
+                [heading.as_str(), &sdt(lock, &[first.as_str(), &plain].concat()), &second, &closing].concat(),
+            ),
+            (
+                "from the table to past the TOC",
+                false,
+                [heading.as_str(), &first, &second, &sdt(lock, &[plain.as_str(), &closing, tail].concat())].concat(),
+            ),
+        ];
+        for (layout, whole, toc) in &layouts {
+            for track_changes in [false, true] {
+                let what = format!("{lock:?}, a control {layout}, track changes {track_changes}");
+                let mut s = range_toc_session(toc);
+                s.doc.settings.track_changes = track_changes;
+                let (before, kept) = (text(&s), locks(&s));
+                assert_eq!(kept, [lock], "{what}: read with its control");
+                let refused = if track_changes { !lock.can_edit() } else { !lock.can_delete() || (!whole && !lock.can_edit()) };
+                if refused {
+                    assert!(s.run("references.removeToc", &json!({})).is_err(), "{what}: refused");
+                    assert_eq!((text(&s), locks(&s)), (before, kept), "{what}: nothing changed");
+                    assert!(s.doc.revisions.is_empty(), "{what}: no revision");
+                    assert_eq!(s.doc.field_ranges(StoryRef::Body).len(), 1, "{what}: the field stays");
+                    continue;
+                }
+                if !track_changes {
+                    run(&mut s, "references.removeToc", json!({}));
+                    assert!(
+                        !text(&s).contains("ld entry") && !text(&s).contains("Cell text"),
+                        "{what}: the table goes with the entries: {}",
+                        text(&s)
+                    );
+                    continue;
+                }
+                for resolve in ["review.acceptAll", "review.rejectAll"] {
+                    let mut s = range_toc_session(toc);
+                    s.doc.settings.track_changes = true;
+                    run(&mut s, "references.removeToc", json!({}));
+                    run(&mut s, resolve, json!({}));
+                    if resolve == "review.rejectAll" {
+                        assert_eq!(text(&s), before, "{what}, {resolve}: the table of contents is back");
+                    } else {
+                        assert!(!text(&s).contains("ld entry"), "{what}, {resolve}: the entries go: {}", text(&s));
+                    }
+                    assert_eq!(locks(&s), kept, "{what}, {resolve}: the control is still there");
+                    assert!(!s.doc.has_unbalanced_controls(), "{what}, {resolve}: with both its ends");
+                    let saved = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+                    assert_eq!(locks(&saved), kept, "{what}, {resolve}: and in the saved file");
+                }
+            }
+        }
+    }
+}
+
+/// A content control that can't be deleted, around a range TOC and its title, lets Remove Table
+/// of Contents take the table out of it (its content can be edited) and stays whole: with both
+/// its markers and its lock, with and without Track Changes, also in the saved file.
+#[test]
+fn remove_toc_empties_a_control_that_cant_be_deleted_and_keeps_it() {
+    use wordcraft_doc::ControlLock;
+    let toc = format!(
+        r#"<w:sdt><w:sdtPr><w:id w:val="77"/><w:lock w:val="sdtLocked"/></w:sdtPr><w:sdtContent>{}</w:sdtContent></w:sdt>"#,
+        range_toc_paragraphs("SectionTitle", "", "", "", "").concat()
+    );
+    for track_changes in [false, true] {
+        let mut s = range_toc_session(&toc);
+        s.doc.settings.track_changes = track_changes;
+        run(&mut s, "references.removeToc", json!({}));
+        if track_changes {
+            run(&mut s, "review.acceptAll", json!({}));
+        }
+        for saved in [false, true] {
+            if saved {
+                s = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+            }
+            let what = format!("track changes {track_changes}, saved {saved}: {}", text(&s));
+            assert!(!text(&s).contains("ld entry") && text(&s).contains("Contents"), "the table goes, the title stays; {what}");
+            let controls = s.doc.control_ranges(StoryRef::Body);
+            assert_eq!(controls.iter().map(|c| c.control.lock).collect::<Vec<_>>(), [ControlLock::SdtLocked], "the control stays, locked; {what}");
+            assert!(!s.doc.has_unbalanced_controls(), "with both its markers; {what}");
+        }
+    }
+}
+
+/// Remove Table of Contents on a range TOC whose closing paragraph ends a section keeps that
+/// section break: it is on the mark after the field's end, so it is the document's. Under a TOC
+/// heading too, where the table goes with its heading, and with or without Track Changes.
+#[test]
+fn remove_toc_keeps_the_section_break_of_a_range_tocs_closing_paragraph() {
+    let sect = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:cols w:num="2"/></w:sectPr>"#;
+    let breaks = |s: &Session| s.doc.body.iter().filter_map(|b| b.as_para()).filter_map(|p| p.section.clone()).collect::<Vec<_>>();
+    for title in ["TOCHeading", "SectionTitle"] {
+        for track_changes in [false, true] {
+            let what = format!("{title}, track changes {track_changes}");
+            let mut s = range_toc_session(&range_toc_paragraphs(title, "", "", sect, "").concat());
+            s.doc.settings.track_changes = track_changes;
+            let before = breaks(&s);
+            assert_eq!(before.len(), 1, "{what}: read with its section break");
+            run(&mut s, "references.removeToc", json!({}));
+            if track_changes {
+                run(&mut s, "review.acceptAll", json!({}));
+            }
+            assert!(!text(&s).contains("ld entry"), "{what}: the entries go: {}", text(&s));
+            assert_eq!(breaks(&s), before, "{what}: the section break stays: {}", text(&s));
+            let harbour = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text() == "Harbour")).unwrap();
+            assert!(
+                s.doc.body.get(harbour - 1).and_then(|b| b.as_para()).is_some_and(|p| p.section.is_some()),
+                "{what}: right above the text after the table"
+            );
+        }
+    }
+}
+
 /// Remove Table of Contents on a range TOC under two TOC headings takes the one right above it,
 /// as it does for any range TOC, and leaves the one further up: that is the document's.
 #[test]

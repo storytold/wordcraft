@@ -8,11 +8,13 @@
 
 use serde_json::{Value, json};
 use std::sync::Arc;
-use wordcraft_doc::control::{ContentControl, ControlKind, ControlLock, ControlRange, ListItem, MAX_CONTROL_TEXT, MAX_LIST_ITEMS};
+use wordcraft_doc::control::{
+    ContentControl, ControlEvent, ControlKind, ControlLock, ControlRange, ListItem, MAX_CONTROL_TEXT, MAX_LIST_ITEMS, control_events, pair_events,
+};
 use wordcraft_doc::para::OBJ;
 use wordcraft_doc::props::{CharProps, Rgb, TextColor};
 use wordcraft_doc::styles::{Style, StyleKind};
-use wordcraft_doc::{InlineObject, Pos, StoryRef};
+use wordcraft_doc::{InlineObject, Path, Pos, StoryRef};
 
 use super::{delete_selection, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -388,6 +390,131 @@ pub fn check_deletions<'a>(s: &mut Session, story: StoryRef, deletions: impl Int
             if !whole && touches && !r.control.lock.can_edit() {
                 return Err(locked(s, CANT_EDIT));
             }
+        }
+    }
+    Ok(())
+}
+
+/// A content control kept on a table, a row or a cell, or one with a marker in a paragraph and
+/// its other end on a table ([`wordcraft_doc::ControlWrap`]): `Document::control_ranges` lists
+/// none of these. Its ends are keys in document order, as `(path, offset)`.
+struct WrapSpan {
+    lock: ControlLock,
+    /// Where it opens, and where its content starts.
+    start: (Path, usize),
+    content: (Path, usize),
+    /// Where its content ends, and where the control does.
+    end: (Path, usize),
+    after: (Path, usize),
+    /// The tables it is kept on: it goes with any of them.
+    tables: Vec<Path>,
+}
+
+/// A key before everything in the table, row or cell at `path`, and one after everything in it.
+fn wrap_keys(path: &[u32]) -> ((Path, usize), (Path, usize)) {
+    let mut last = path.to_vec();
+    last.push(u32::MAX);
+    ((Path(path.to_vec()), 0), (Path(last), 0))
+}
+
+/// The controls of a block list that `Document::control_ranges` leaves out, cells included.
+fn wrap_spans(bl: &wordcraft_doc::Blocks, prefix: &[u32], depth: usize, out: &mut Vec<WrapSpan>) {
+    // As deep as the document's own walk of nested tables goes.
+    if depth > 16 {
+        return;
+    }
+    let index = |i: usize| u32::try_from(i).unwrap_or(u32::MAX);
+    let under = |prefix: &[u32], rest: &[usize]| prefix.iter().copied().chain(rest.iter().map(|i| index(*i))).collect::<Vec<u32>>();
+    let w = OBJ.len_utf8();
+    let events = control_events(bl);
+    for (o, c, _) in pair_events(&events).0 {
+        let (Some(ControlEvent::Open { block: ob, off: oo, control }), Some(ControlEvent::Close { block: cb, off: co })) =
+            (events.get(o), events.get(c))
+        else {
+            continue;
+        };
+        if oo.is_some() && co.is_some() {
+            continue;
+        }
+        let (open, close) = (under(prefix, &[*ob]), under(prefix, &[*cb]));
+        let mut tables = Vec::new();
+        let (start, content) = match oo {
+            Some(off) => ((Path(open.clone()), *off), (Path(open), off.saturating_add(w))),
+            None => {
+                tables.push(Path(open.clone()));
+                let (before, _) = wrap_keys(&open);
+                (before.clone(), before)
+            }
+        };
+        let (end, after) = match co {
+            Some(off) => ((Path(close.clone()), *off), (Path(close), off.saturating_add(w))),
+            None => {
+                tables.push(Path(close.clone()));
+                let (_, after) = wrap_keys(&close);
+                (after.clone(), after)
+            }
+        };
+        out.push(WrapSpan { lock: control.lock, start, content, end, after, tables });
+    }
+    for (i, b) in bl.iter().enumerate() {
+        let Some(t) = b.as_table() else { continue };
+        let table = under(prefix, &[i]);
+        // Row and cell controls pair like brackets too, over the rows and over a row's cells.
+        let mut span = |lock: ControlLock, from: Vec<u32>, to: Vec<u32>| {
+            let ((start, _), (_, after)) = (wrap_keys(&from), wrap_keys(&to));
+            out.push(WrapSpan { lock, content: start.clone(), start, end: after.clone(), after, tables: vec![Path(table.clone())] });
+        };
+        let mut rows: Vec<(ControlLock, usize)> = Vec::new();
+        for (r, row) in t.rows.iter().enumerate() {
+            rows.extend(row.controls.open.iter().map(|c| (c.lock, r)));
+            for _ in 0..row.controls.close.min(10_000) {
+                let Some((lock, from)) = rows.pop() else { break };
+                span(lock, under(&table, &[from]), under(&table, &[r]));
+            }
+            let mut cells: Vec<(ControlLock, usize)> = Vec::new();
+            for (c, cell) in row.cells.iter().enumerate() {
+                cells.extend(cell.controls.open.iter().map(|k| (k.lock, c)));
+                for _ in 0..cell.controls.close.min(10_000) {
+                    let Some((lock, from)) = cells.pop() else { break };
+                    span(lock, under(&table, &[r, from]), under(&table, &[r, c]));
+                }
+            }
+        }
+        for (r, row) in t.rows.iter().enumerate() {
+            for (c, cell) in row.cells.iter().enumerate() {
+                let inner = under(&table, &[r, c]);
+                wrap_spans(&cell.blocks, &inner, depth + 1, out);
+            }
+        }
+    }
+}
+
+/// [`check_delete`] for the controls kept on tables, rows and cells, which it doesn't see: call
+/// both before a deletion of `a..b` that can go over a table. `tables_go` says whether the
+/// deletion removes the tables between `a` and `b` (a tracked deletion marks their text and
+/// leaves them). A control goes with a table it is kept on, so one that can't be deleted refuses
+/// that; a control that stays refuses losing content that can't be edited.
+pub fn check_delete_wraps(s: &mut Session, a: &Pos, b: &Pos, tables_go: bool) -> Result<(), CmdError> {
+    if a.story != b.story {
+        return Ok(());
+    }
+    let mut spans = Vec::new();
+    if let Some(bl) = s.doc.story(a.story) {
+        wrap_spans(bl, &[], 0, &mut spans);
+    }
+    let (from, to) = ((a.path.clone(), a.off), (b.path.clone(), b.off));
+    for span in &spans {
+        let gone = tables_go
+            && span.tables.iter().any(|t| {
+                let (before, after) = wrap_keys(&t.0);
+                from <= before && after <= to
+            });
+        if gone && !span.lock.can_delete() {
+            return Err(locked(s, CANT_DELETE));
+        }
+        let whole = gone && from <= span.start && span.after <= to;
+        if !whole && from < span.end && to > span.content && !span.lock.can_edit() {
+            return Err(locked(s, CANT_EDIT));
         }
     }
     Ok(())

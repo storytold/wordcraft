@@ -319,6 +319,8 @@ struct Closing {
     alone: bool,
     /// It starts a page.
     breaks: bool,
+    /// The section it ends.
+    section: Option<Box<wordcraft_doc::SectionProps>>,
 }
 
 fn closing_paragraph(s: &Session, r: &wordcraft_doc::FieldRange) -> Option<Closing> {
@@ -328,6 +330,7 @@ fn closing_paragraph(s: &Session, r: &wordcraft_doc::FieldRange) -> Option<Closi
         mark: p.mark.clone(),
         alone: p.section.is_none() && p.len() == OBJ.len_utf8(),
         breaks: s.doc.styles.resolve_para(&p.props).page_break_before,
+        section: p.section.clone(),
     })
 }
 
@@ -567,7 +570,9 @@ fn tracked_removal(s: &mut Session, r: &wordcraft_doc::FieldRange, end: &Pos) ->
 /// stays on its page. A content control with one marker in the TOC and one outside keeps both:
 /// then no paragraph is removed whole. A control that can't be edited refuses the command, as
 /// it refuses Delete: what is checked is what goes, the blocks above the range included
-/// ([`range_toc_top`]), and no heading further up goes with it.
+/// ([`range_toc_top`]), and no heading further up goes with it. So does a control that can't be
+/// deleted, kept on a table among the entries, or on its rows or cells: it would go with the
+/// table. A closing paragraph that ends a section stays as well, emptied, with its break.
 ///
 /// Under Track Changes the field and its result are marked deleted, as Delete marks a
 /// selection, for a reviewer to accept or reject ([`tracked_removal`]); the TOC heading above
@@ -580,6 +585,7 @@ pub(super) fn remove_range_toc(s: &mut Session) -> Result<bool, CmdError> {
     let end = Pos { off: after_end, ..r.end.clone() };
     if s.doc.settings.track_changes {
         crate::cmd::controls::check_delete(s, &r.start, &end)?;
+        crate::cmd::controls::check_delete_wraps(s, &r.start, &end, false)?;
         let parts = tracked_removal(s, &r, &end)?;
         crate::cmd::track_delete_parts(s, &parts)?;
         s.clamp_selection();
@@ -593,7 +599,13 @@ pub(super) fn remove_range_toc(s: &mut Session) -> Result<bool, CmdError> {
     // The check is of what the chosen way deletes, before anything changes.
     if fills && !control_straddles(s, &r.start, &end) && !control_straddles(s, &from, &end) {
         crate::cmd::controls::check_delete(s, &from, &end)?;
-        let kept = closing.filter(|c| c.alone && c.breaks).map(|c| Paragraph { props: c.props, mark: c.mark, ..Paragraph::new() });
+        crate::cmd::controls::check_delete_wraps(s, &from, &end, true)?;
+        // The closing paragraph stays, emptied, when it starts a page or ends a section: both
+        // are the document's. Its section break comes through the removal on a paragraph of the
+        // table's, unless the field moved up into the heading: then it is put back.
+        let ended = |s: &Session| s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.section.is_some()).count();
+        let sections = ended(s);
+        let closing = closing.map(|c| (c.alone && c.breaks, Paragraph { props: c.props, mark: c.mark, section: c.section, ..Paragraph::new() }));
         let blocks = s.doc.body.len();
         let most = r.end.path.last().saturating_sub(top).saturating_add(1);
         range_toc_to_field(s)?;
@@ -605,12 +617,14 @@ pub(super) fn remove_range_toc(s: &mut Session) -> Result<bool, CmdError> {
             if start < top || blocks.saturating_sub(s.doc.body.len()) > most {
                 return Err(CmdError::Failed("The table of contents couldn't be removed.".into()));
             }
-            if let Some(kept) = kept {
+            let lost = ended(s) < sections;
+            if let Some((_, kept)) = closing.filter(|(breaks, kept)| *breaks || (lost && kept.section.is_some())) {
                 s.doc.insert_block(StoryRef::Body, &Path::top(at), Block::Para(kept))?;
             }
         }
     } else {
         crate::cmd::controls::check_delete(s, &r.start, &end)?;
+        crate::cmd::controls::check_delete_wraps(s, &r.start, &end, true)?;
         let at = s.doc.delete_range(&r.start, &end)?;
         if let Some(c) = closing {
             // The join kept the first paragraph's formatting. Nothing of that paragraph is left
