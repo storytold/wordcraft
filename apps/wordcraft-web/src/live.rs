@@ -477,6 +477,8 @@ pub struct Live {
     pending: Vec<PendingSave>,
     /// Save slots held until their upload settles.
     inflight: usize,
+    /// The local revision at which the server asked for a save, to keep newer edits dirty.
+    save_rev: Option<u64>,
     loaded: bool,
     /// The reason in a permission-denied message, for the close that follows it.
     denied: Option<String>,
@@ -508,6 +510,7 @@ impl Live {
             copied: false,
             pending: Vec::new(),
             inflight: 0,
+            save_rev: None,
             loaded: false,
             denied: None,
             close_warned: false,
@@ -878,7 +881,8 @@ impl Live {
             }
             "save" => self.save_request(s, v),
             "saved" => {
-                let modified = b("modified");
+                let newer = self.save_rev.take().is_some_and(|r| s.rev() != r);
+                let modified = b("modified") || newer;
                 if self.message.take().is_some() {
                     self.engine_status(s, "online");
                 }
@@ -1138,6 +1142,7 @@ impl Live {
             self.save_result(id, "too many saves are waiting");
             return;
         }
+        self.save_rev = Some(s.rev());
         let format = v.get("format").and_then(Json::as_str).filter(|f| !f.is_empty()).unwrap_or(&self.cfg.format).to_string();
         let request = format!("craft-live-save-{id}");
         if self.pending.iter().any(|p| p.save == id) {

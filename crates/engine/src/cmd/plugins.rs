@@ -491,7 +491,7 @@ fn run_step(s: &mut Session, v: &Value) -> CmdResult {
     // A reply that opens another document and then runs more commands could leave those edits
     // in the other document if a later command fails; only a document switch as the last command
     // is safe to roll back (#8297).
-    let switches = |id: &str| matches!(id, "file.open" | "file.new" | "file.close");
+    let switches = |id: &str| matches!(id, "file.open" | "file.new" | "file.close" | "file.closeDocument");
     if reply.commands.iter().enumerate().any(|(i, (id, _))| switches(id) && i + 1 != reply.commands.len()) {
         return Err(CmdError::Failed(format!("{plugin} › {command} can't switch documents before its last command")));
     }
