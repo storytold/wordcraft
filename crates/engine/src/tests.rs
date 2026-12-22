@@ -6684,6 +6684,138 @@ fn update_field_leaves_no_empty_paragraph_above_a_range_toc_under_a_plain_title(
     assert_eq!(left.first().map(|(_, t)| t.as_str()), Some("Contents"), "the title is the document's: {left:?}");
 }
 
+/// Remove Table of Contents takes a range TOC's field and nothing else: text before the field's
+/// start in its paragraph, text after its end in the paragraph that closes it, and a paragraph
+/// after the field that merely has an entry's style are the document's, and stay.
+#[test]
+fn remove_toc_keeps_the_text_around_a_range_toc() {
+    use wordcraft_doc::InlineObject;
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let p = |st: &str, inner: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{st}"/></w:pPr>{inner}</w:p>"#);
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let end = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+    let styles = [style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""), style_xml("TOC1", "toc 1", "", "")].concat();
+    for (before, after) in [("Important notice: ", ""), ("", " trailing words"), ("Important notice: ", " trailing words"), ("", "")] {
+        let body = [
+            p("Normal", &t("Opening.")),
+            p("TOC1", &format!("{}{begin}{}", if before.is_empty() { String::new() } else { t(before) }, t("Old entry\t9"))),
+            p("TOC1", &t("Another old entry\t9")),
+            p("Normal", &format!("{end}{}", if after.is_empty() { String::new() } else { t(after) })),
+            p("TOC1", &t("Styled as an entry")),
+            p("Heading1", &t("Harbour")),
+            p("Normal", &t("Text.")),
+        ]
+        .concat();
+        let what = format!("before {before:?}, after {after:?}");
+        let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+        let paragraphs = s.doc.body.len();
+        run(&mut s, "references.removeToc", json!({}));
+        let left = text(&s);
+        assert!(!left.contains("old entry") && !left.contains("Old entry"), "{what}: the entries go: {left}");
+        assert!(s.doc.field_ranges(StoryRef::Body).is_empty(), "{what}: the field goes: {left}");
+        let fields =
+            s.doc.body.iter().filter_map(|b| b.as_para()).flat_map(|p| &p.objects).filter(|o| matches!(o, InlineObject::Field { .. })).count();
+        assert_eq!(fields, 0, "{what}: no field is left in its place: {left}");
+        for kept in ["Opening.", before, after, "Styled as an entry", "Harbour", "Text."] {
+            assert_eq!(left.matches(kept).count().min(1), 1, "{what}: {kept:?} is the document's: {left}");
+        }
+        assert!(s.doc.body.len() < paragraphs, "{what}: the entries' paragraphs go: {left}");
+        // Nothing is left for a second Remove, and a save and reopen has the same text.
+        run(&mut s, "references.removeToc", json!({}));
+        assert_eq!(text(&s), left, "{what}: a second Remove changes nothing");
+        let reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+        assert_eq!(text(&reopened), left, "{what}: saved as shown");
+    }
+}
+
+/// Update Field on a range TOC whose closing paragraph (the one holding only the field's end)
+/// starts a new page: the entries carry the pages their headings are on with that paragraph
+/// back in place, as literal text and as `PAGEREF` results, and a second update, and one after
+/// a save and reopen, change nothing.
+#[test]
+fn range_toc_page_numbers_count_the_page_break_in_its_closing_paragraph() {
+    use wordcraft_doc::{InlineObject, Path};
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let p = |st: &str, inner: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{st}"/></w:pPr>{inner}</w:p>"#);
+    let styles = [
+        style_xml("SectionTitle", "Section Title", "", "<w:b/>"),
+        style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""),
+        style_xml("TOC1", "toc 1", "", ""),
+    ]
+    .concat();
+    for switches in [r#"\o "1-3""#, r#"\o "1-3" \h \z \u"#] {
+        let begin = format!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC {switches} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#
+        );
+        let body = [
+            p("SectionTitle", &t("Contents")),
+            p("TOC1", &format!("{begin}{}", t("Old entry\t9"))),
+            r#"<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#.to_string(),
+            p("Heading1", &t("Harbour")),
+            p("Normal", &t("Text.")),
+            p("Heading1", &t("Lighthouse")),
+        ]
+        .concat();
+        let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+        // Each entry's heading text, the page it gives, and the page its heading is on.
+        let entries = |s: &mut Session| -> Vec<(String, String, String)> {
+            let headings: Vec<(String, usize)> = s
+                .doc
+                .body
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| Some((b.as_para().filter(|p| p.props.style.as_deref() == Some("Heading1"))?.plain_text(), i)))
+                .collect();
+            let pages: Vec<(String, String)> = headings
+                .into_iter()
+                .map(|(name, i)| (name, crate::cmd::references::page_label(s, &Pos { story: StoryRef::Body, path: Path::top(i), off: 0 })))
+                .collect();
+            let page_of = |name: &str| pages.iter().find(|(heading, _)| heading.contains(name)).map(|(_, page)| page.clone());
+            s.doc
+                .body
+                .iter()
+                .filter_map(|b| b.as_para())
+                .filter(|p| p.props.style.as_deref() == Some("TOC1"))
+                .map(|p| {
+                    let plain = p.plain_text();
+                    let name = plain.split('\t').next().unwrap_or("").trim_matches(wordcraft_doc::para::OBJ).to_string();
+                    let shown = p
+                        .objects
+                        .iter()
+                        .find_map(|o| match o {
+                            InlineObject::Field { instr, result, .. } if instr.starts_with("PAGEREF") => Some(result.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| plain.rsplit('\t').next().unwrap_or("").trim_matches(wordcraft_doc::para::OBJ).to_string());
+                    let on = page_of(&name).unwrap_or_default();
+                    (name, shown, on)
+                })
+                .collect()
+        };
+        let mut first = None;
+        for round in 0..3 {
+            run(&mut s, "references.updateFields", json!({}));
+            let got = entries(&mut s);
+            assert_eq!(got.iter().map(|(name, ..)| name.as_str()).collect::<Vec<_>>(), ["Harbour", "Lighthouse"], "{switches}, round {round}");
+            for (name, shown, on) in &got {
+                assert_eq!(shown, on, "{switches}, round {round}: {name} is on page {on}");
+            }
+            let closing = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.objects.iter().any(|o| matches!(o, InlineObject::FieldEnd)));
+            assert!(
+                closing.is_some_and(|p| p.props.page_break_before == Some(true)),
+                "{switches}, round {round}: the closing paragraph keeps its break"
+            );
+            let shape = (text(&s), s.doc.body.len());
+            assert_eq!(first.get_or_insert_with(|| shape.clone()), &shape, "{switches}, round {round}: the same table again");
+            s = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+            assert_eq!(entries(&mut s), got, "{switches}, round {round}: reopened as saved");
+        }
+        // The break is what puts the headings on a later page than the table's.
+        let l = s.page_layout();
+        assert!(l.pages.len() > 1, "{switches}: the closing paragraph starts a page");
+    }
+}
+
 /// Word's own TOC layout (#2427): its Table of Contents control around a `TOCHeading`, the entries
 /// with the field opening in the first, and the field's end alone in a paragraph after them. Update
 /// Table and a save keep one control around the heading and the new entries, and repeating them

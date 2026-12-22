@@ -304,7 +304,7 @@ fn convertible_toc_range(s: &Session, r: &wordcraft_doc::FieldRange) -> bool {
 /// Returns the range's shape when the field got a paragraph to itself (no heading or blank
 /// paragraph above took it), for [`field_to_range_toc`] to put the range back around the new
 /// entries: that paragraph would show as a blank line above them.
-pub(super) fn range_toc_to_field(s: &mut Session) -> Result<Option<RangeToc>, CmdError> {
+fn range_toc_to_field(s: &mut Session) -> Result<Option<RangeToc>, CmdError> {
     if toc_range(s).is_some() {
         return Ok(None);
     }
@@ -370,7 +370,7 @@ pub(super) fn range_toc_to_field(s: &mut Session) -> Result<Option<RangeToc>, Cm
 
 /// A range TOC that [`range_toc_to_field`] gave a paragraph of its own: the paragraph that held
 /// only its end, if it had one.
-pub(super) struct RangeToc {
+struct RangeToc {
     tail: Option<Paragraph>,
 }
 
@@ -380,12 +380,18 @@ pub(super) struct RangeToc {
 /// paragraph, which would show as a blank line above the entries, goes. It is saved as it was
 /// read, without the content control and the empty paragraph an engine TOC under a title that
 /// isn't a TOC heading is written with. A TOC without entries keeps its field as it is.
-fn field_to_range_toc(s: &mut Session, range: RangeToc) -> Result<(), CmdError> {
-    let Some((start, end)) = toc_range(s).filter(|(start, end)| end > start) else { return Ok(()) };
+///
+/// The field's paragraph is body block `start` and its `entries` new entries follow it. Returns
+/// whether the TOC is a range now: its entries are then blocks `start..start + entries`.
+fn field_to_range_toc(s: &mut Session, range: RangeToc, start: usize, entries: usize) -> Result<bool, CmdError> {
+    if entries == 0 {
+        return Ok(false);
+    }
+    let Some(end) = start.checked_add(entries) else { return Ok(false) };
     let Some(holder) = s.doc.body.get(start).and_then(|b| b.as_para()).filter(|p| p.len() == OBJ.len_utf8() && p.section.is_none()) else {
-        return Ok(());
+        return Ok(false);
     };
-    let Some(InlineObject::Field { instr, locked, dirty, .. }) = holder.object_at(0) else { return Ok(()) };
+    let Some(InlineObject::Field { instr, locked, dirty, .. }) = holder.object_at(0) else { return Ok(false) };
     let open = InlineObject::FieldStart { instr: instr.clone(), locked: *locked, dirty: *dirty };
     let props = holder.props_of_char(0).clone();
     // The end first: it leaves the blocks before it where they are.
@@ -402,6 +408,54 @@ fn field_to_range_toc(s: &mut Session, range: RangeToc) -> Result<(), CmdError> 
     s.doc.para_mut(StoryRef::Body, &Path::top(start + 1))?.insert_object(0, open, &props)?;
     s.doc.remove_block(StoryRef::Body, &Path::top(start))?;
     s.clamp_selection();
+    Ok(true)
+}
+
+/// Removes the TOC held as a range field (the one [`range_toc_to_field`] converts), and returns
+/// whether there was one. Only what is between the field's markers goes: text before its start
+/// in the first paragraph and after its end in the last is the document's, and so is a paragraph
+/// after the end that merely has an entry's style. A range that fills its paragraphs goes as the
+/// engine's TOC does, with the paragraph it leaves empty and a TOC heading above it.
+pub(super) fn remove_range_toc(s: &mut Session) -> Result<bool, CmdError> {
+    let Some(r) = s.doc.field_ranges(StoryRef::Body).into_iter().find(|r| convertible_toc_range(s, r)) else {
+        return Ok(false);
+    };
+    let Some(after_end) = r.end.off.checked_add(OBJ.len_utf8()) else { return Ok(false) };
+    if r.start.off == 0 && s.doc.para_at(&r.end).is_some_and(|p| after_end >= p.len()) {
+        range_toc_to_field(s)?;
+        // The old result went with the range: nothing after the field's paragraph is the TOC's.
+        if let Some((start, _)) = toc_range(s) {
+            remove_toc(s, start, start)?;
+        }
+    } else {
+        s.doc.delete_range(&r.start, &Pos { off: after_end, ..r.end.clone() })?;
+    }
+    s.clamp_selection();
+    Ok(true)
+}
+
+/// The page number `page` in place of `old` in the entry at body block `i`, where
+/// [`regenerate_toc`] wrote it: the result of the entry's `PAGEREF` field, or the text at its
+/// end (before the end of a range field closing in that entry).
+fn renumber_entry(s: &mut Session, i: usize, old: &str, page: &str) -> Result<(), CmdError> {
+    if old == page {
+        return Ok(());
+    }
+    let p = s.doc.para_mut(StoryRef::Body, &Path::top(i))?;
+    if let Some(result) = p.objects.iter_mut().find_map(|o| match o {
+        InlineObject::Field { instr, result, .. } if FieldCode::parse(instr).name == "PAGEREF" => Some(result),
+        _ => None,
+    }) {
+        *result = page.to_string();
+        p.touch();
+        return Ok(());
+    }
+    let closed = p.len().checked_sub(OBJ.len_utf8()).is_some_and(|off| matches!(p.object_at(off), Some(InlineObject::FieldEnd)));
+    let to = p.len() - if closed { OBJ.len_utf8() } else { 0 };
+    let Some(from) = to.checked_sub(old.len()).filter(|from| p.text.get(*from..to) == Some(old)) else { return Ok(()) };
+    let props = p.props_of_char(from).clone();
+    p.delete(from, to)?;
+    p.insert_text(from, page, &props)?;
     Ok(())
 }
 
@@ -614,7 +668,7 @@ pub fn update_toc(s: &mut Session) -> Result<(), CmdError> {
 /// Rebuild the entries the TOC field's switches ask for. The tab leader is `leader`, or the one
 /// the entries had (Word keeps it in the entries' tab stops, not in the field).
 fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, Vec<TabStop>)]) -> Result<(), CmdError> {
-    let range = range_toc_to_field(s)?;
+    let mut range = range_toc_to_field(s)?;
     let Some((start, end)) = toc_range(s) else { return Ok(()) };
     let Some(instr) = s.doc.body.get(start).and_then(|b| b.as_para()).and_then(toc_field) else { return Ok(()) };
     // A TOC field imported with an inline placeholder/cached result must have its result cleared so
@@ -667,18 +721,31 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     let no_pages = f.has('n').then(|| f.arg('n').and_then(level_range).unwrap_or((1, 9)));
     let sep = f.arg('p').map(str::to_string).unwrap_or_else(|| "\t".into());
     let formats = page_formats(s);
+    let blocks = s.doc.body.len();
+    // Pass 0's numbers, which pass 1 replaces in place in a range.
+    let mut pages: Vec<String> = Vec::new();
+    let mut ranged = false;
     for pass in 0..2 {
-        // Pass 1 lays out with the entries in place, so headings below the TOC sit `entries.len()`
-        // blocks further down and their pages account for the TOC's own length.
+        // A range TOC is a range again before pass 1, which numbers it as it will stay: the
+        // field's own paragraph gone and the one closing the range back, which moves the
+        // headings below when it starts a page.
+        if pass == 1
+            && let Some(range) = range.take()
+        {
+            ranged = field_to_range_toc(s, range, start, entries.len())?;
+        }
+        // Pass 1 lays out with the entries in place, so headings below the TOC sit further down
+        // (by `entries.len()` blocks in the engine's TOC) and their pages account for the TOC's
+        // own length.
         s.touch();
         let l = s.page_layout();
-        if pass == 1 {
+        let shift = s.doc.body.len().saturating_sub(blocks);
+        if pass == 1 && !ranged {
             // Replace the page numbers now that the entries exist.
             for _ in 0..entries.len() {
                 s.doc.remove_block(StoryRef::Body, &Path::top(start + 1))?;
             }
         }
-        let shift = if pass == 0 { 0 } else { entries.len() };
         for (k, e) in entries.iter().enumerate() {
             let mut target = e.path.clone();
             if let Some(top) = target.0.first_mut()
@@ -689,6 +756,12 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
             let page = page_at(&l, &formats, &Pos { story: StoryRef::Body, path: target, off: e.lead })
                 .map_or_else(|| "1".into(), |(_, n, fmt)| page_text(n, fmt));
             let show_page = no_pages.is_none_or(|(a, b)| !(a..=b).contains(&(e.level + 1)));
+            if ranged {
+                if let Some(old) = pages.get(k).filter(|_| show_page) {
+                    renumber_entry(s, start + k, old, &page)?;
+                }
+                continue;
+            }
             let link = links.get(k).cloned().flatten();
             // With a bookmark to point at, the page number is a `PAGEREF` field, as Word writes
             // it, so updating it in Word follows the heading to its new page.
@@ -714,10 +787,10 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
                 para.props.tabs = Some(entry_tabs(s, &para.props, &e.text, right));
             }
             s.doc.insert_block(StoryRef::Body, &Path::top(start + 1 + k), Block::Para(para))?;
+            if pass == 0 {
+                pages.push(page);
+            }
         }
-    }
-    if let Some(range) = range {
-        field_to_range_toc(s, range)?;
     }
     s.touch();
     Ok(())

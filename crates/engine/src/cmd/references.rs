@@ -43,8 +43,11 @@ pub fn specs() -> Vec<CommandSpec> {
             sel_result(s)
         }),
         CommandSpec::new("references.removeToc", "Remove Table of Contents", "References › Table of Contents", |s, _| {
-            // A TOC held as a range field (read from a file, or updated as one) goes too.
-            toc::range_toc_to_field(s)?;
+            // A TOC held as a range field (read from a file, or updated as one) goes too, and
+            // nothing outside its markers with it.
+            if toc::remove_range_toc(s)? {
+                return sel_result(s);
+            }
             if let Some((start, end)) = toc_range(s) {
                 remove_toc(s, start, end)?;
                 s.clamp_selection();
