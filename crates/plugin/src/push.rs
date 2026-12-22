@@ -101,11 +101,24 @@ fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, p: Pushed) {
             continue;
         }
         let marker_size = queued_size(&marker);
-        if q.len() >= MAX_QUEUED || bytes.saturating_add(marker_size) > MAX_QUEUED_BYTES {
-            continue;
+        while q.len() >= MAX_QUEUED || bytes.saturating_add(marker_size) > MAX_QUEUED_BYTES {
+            let non_markers = q.iter().filter(|p| !matches!(p.incoming, Incoming::SyncLost)).count();
+            let Some(pos) = q.iter().position(|p| !matches!(p.incoming, Incoming::SyncLost)) else {
+                break;
+            };
+            // Never evict the message that just arrived merely to make room for its own loss
+            // marker; there is nowhere else for the signal to go.
+            if non_markers == 1 && pos + 1 == q.len() {
+                break;
+            }
+            if let Some(old) = q.remove(pos) {
+                *bytes = bytes.saturating_sub(queued_size(&old));
+            }
         }
-        q.push_back(marker);
-        *bytes = bytes.saturating_add(marker_size);
+        if q.len() < MAX_QUEUED && bytes.saturating_add(marker_size) <= MAX_QUEUED_BYTES {
+            q.push_back(marker);
+            *bytes = bytes.saturating_add(marker_size);
+        }
     }
 }
 
