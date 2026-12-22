@@ -241,8 +241,16 @@ pub fn pieces<'a>(line: &'a str, names: &[String]) -> Vec<Piece<'a>> {
         let mut take: Option<(usize, bool)> = None;
         if at_word && (rest.starts_with("http://") || rest.starts_with("https://")) {
             let mut end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            while end > 0 && rest.get(..end).and_then(|s| s.chars().next_back()).is_some_and(|c| ".,;:!?)]}'\"".contains(c)) {
-                end -= rest.get(..end).and_then(|s| s.chars().next_back()).map_or(1, char::len_utf8);
+            while end > 0 {
+                let Some(c) = rest.get(..end).and_then(|s| s.chars().next_back()) else { break };
+                if !".,;:!?)]}'\"".contains(c) {
+                    break;
+                }
+                // A closing parenthesis that balances one inside the URL belongs to it.
+                if c == ')' && rest.get(..end).is_some_and(|s| s.matches('(').count() >= s.matches(')').count()) {
+                    break;
+                }
+                end -= c.len_utf8();
             }
             // Text after the scheme that matched: `http://a` is a link, a bare `http://` is not.
             let scheme_len = if rest.starts_with("https://") { "https://".len() } else { "http://".len() };

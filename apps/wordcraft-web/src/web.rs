@@ -56,7 +56,8 @@ pub fn start() {
         let refused = Rc::new(Cell::new(false));
         let guarded: Box<dyn Fn() -> bool> = if live.is_some() {
             let (unsent, in_room, refused, dirty) = (unsent.clone(), in_room.clone(), refused.clone(), dirty.clone());
-            Box::new(move || unsent.get() || (dirty.get() && (!in_room.get() || refused.get())))
+            let _ = (&in_room, &refused);
+            Box::new(move || unsent.get() || dirty.get())
         } else {
             let dirty = dirty.clone();
             Box::new(move || dirty.get())
