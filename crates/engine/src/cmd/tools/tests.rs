@@ -1994,12 +1994,13 @@ fn compare_ignores_whether_a_field_shows_its_code() {
 
 #[test]
 fn compare_reads_field_codes_the_way_field_words_does() {
-    // `REF "a"b` and `REF "a" b` are the same words, so the field is unchanged; and `fields`,
-    // always compared, is not reported as not honoured.
+    // `REF "a"b` and `REF "a" b` are the same words, so the field is unchanged (it has no result:
+    // only then is its code compared); and `fields`, always compared, is not reported as not
+    // honoured.
     fn with_ref(instr: &str, text: &str) -> Session {
         let mut s = Session::new(Document::from_text(text));
         s.run("caret.set", &json!({"pos": Pos::body(0, text.len())})).unwrap();
-        s.run("insert.field", &json!({"instr": instr, "result": "Same"})).unwrap();
+        s.run("insert.field", &json!({"instr": instr, "result": ""})).unwrap();
         s
     }
     let rev_path = std::env::temp_dir().join(format!("wc-compare-field-words-{}.docx", std::process::id()));
@@ -2067,6 +2068,45 @@ fn compare_keeps_the_revised_instruction_of_a_field_whose_result_is_unchanged() 
     let reopened = crate::io::open_path(&out).unwrap();
     let _ = std::fs::remove_file(&out);
     assert_eq!(fields(&reopened), want);
+}
+
+#[test]
+fn compare_keeps_a_revised_field_code_unmarked_beside_a_word_edit() {
+    // Only the IF field's condition changed and it still shows "Done", so an edit elsewhere in the
+    // paragraph is the only tracked change, and the field has the revised code (#11715).
+    fn with_if(instr: &str, text: &str) -> Document {
+        let mut d = Document::from_text(text);
+        let field = InlineObject::Field { instr: instr.into(), result: "Done".into(), locked: false, dirty: false, code: false, form: String::new() };
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object("Status: ".len(), field, &Default::default()).unwrap();
+        d
+    }
+    /// The body's fields: code, deleted, inserted.
+    fn fields(d: &Document) -> Vec<(String, bool, bool)> {
+        let p = d.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.objects_with_offsets()
+            .filter_map(|(off, o)| match o {
+                InlineObject::Field { instr, .. } => {
+                    let c = p.props_of_char(off);
+                    Some((instr.trim().to_string(), c.del.is_some(), c.ins.is_some()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    let revised = r#"IF 2 = 2 "Done" "Open""#;
+    let path = std::env::temp_dir().join(format!("wc-compare-if-edit-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &with_if(revised, "Status:  tomorrow.")).unwrap();
+    let mut s = Session::new(with_if(r#"IF 1 = 1 "Done" "Open""#, "Status:  today."));
+    let r = s.run("review.compare", &json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(r.unwrap()["changes"], 1);
+    assert_eq!(fields(&s.doc), [(revised.to_string(), false, false)]);
+    for (then, text) in [("review.acceptAll", "Status: Done tomorrow."), ("review.rejectAll", "Status: Done today.")] {
+        let mut s = Session::new(s.doc.clone());
+        s.run(then, &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), text, "{then}");
+        assert_eq!(fields(&s.doc), [(revised.to_string(), false, false)], "{then}");
+    }
 }
 
 #[test]

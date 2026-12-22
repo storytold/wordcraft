@@ -3268,20 +3268,23 @@ impl<'a> WordBuilder<'a> {
 enum Key<'a> {
     Text(Cow<'a, str>),
     Obj(Box<(InlineObject, Vec<String>)>),
-    /// A field: its code's words and the field with its result as the options say (see [`field_key`]).
+    /// A field: its code's words (if it has no result) and the field with its result as the options say (see [`field_key`]).
     Field(Vec<(String, bool)>, Box<InlineObject>),
 }
 
 /// The comparison key of a field: its code as words (as `field_words` reads them, so spacing
 /// outside quotes does not count) and its result as the options say, with the rest of the field
 /// (form data such as a check box's state, the locked flag…) compared as it is, so a toggled
-/// check box is a changed field. Whether the field shows its code is a view toggle, not content
-/// (it is never saved), so it does not count.
+/// check box is a changed field. The code counts only when the field has no result, as in
+/// [`obj_key`]. Whether the field shows its code is a view toggle, not content (it is never
+/// saved), so it does not count.
 fn field_key<'a>(o: &InlineObject, opts: &CompareOptions) -> Key<'a> {
     let mut o = o.clone();
     let mut words = Vec::new();
     if let InlineObject::Field { instr, result, code, .. } = &mut o {
-        words = crate::cmd::references::field_words(instr);
+        if result.is_empty() {
+            words = crate::cmd::references::field_words(instr);
+        }
         instr.clear();
         *result = opts.key(result);
         *code = false;
@@ -3799,7 +3802,8 @@ fn revised_seg_props(props: &CharProps, src: &CharProps, mode: RevisedDel) -> Ch
 fn tok_key<'a>(t: &'a Tok<'_>, parts: &BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions) -> Key<'a> {
     match t {
         Tok::Text { text, .. } => Key::Text(if opts.case && opts.white_space { Cow::Borrowed(text.as_ref()) } else { Cow::Owned(opts.key(text)) }),
-        // A field whose code or result changed is the old field deleted and the new one inserted.
+        // A field whose result changed, or whose code changed and has no result, is the old field
+        // deleted and the new one inserted.
         Tok::Obj(o @ InlineObject::Field { .. }, _) => field_key(o, opts),
         Tok::Obj(o, _) => obj_key(parts, o),
     }
