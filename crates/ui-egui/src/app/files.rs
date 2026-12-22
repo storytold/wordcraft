@@ -422,6 +422,24 @@ impl WordApp {
         }
     }
 
+    /// `save` was written over what a later save wrote: the file is behind the document again,
+    /// until a save still unanswered (from `i` in the list on) writes it (#11743).
+    fn reopen_overtaken(&mut self, save: &crate::SaveInFlight, i: usize) {
+        let mut behind = false;
+        self.on_document(save.document, |s| {
+            if save_state(s) != save.rev {
+                s.dirty = true;
+                behind = true;
+            }
+        });
+        if behind {
+            for other in self.saves_in_flight.iter_mut().skip(i).filter(|s| s.marked_saved && s.document == save.document) {
+                other.dirty_before = true;
+                other.after_failed = true;
+            }
+        }
+    }
+
     /// Read how the saves that finished later ended (#1315). Called every frame.
     /// A save that didn't write the file leaves the document it was for unsaved again (only that
     /// document: one that has replaced it since is left alone). A close operation waiting on the
@@ -476,6 +494,7 @@ impl WordApp {
                     // An earlier save of other text that fails later finds this text written.
                     for (j, other) in self.saves_in_flight.iter_mut().enumerate().filter(|(_, s)| s.document == save.document) {
                         other.overtaken |= j < i;
+                        other.path_superseded |= j < i && picked.records_file();
                         if other.rev == save.rev {
                             other.dirty_before = false;
                         } else {
@@ -491,35 +510,19 @@ impl WordApp {
                             }
                         });
                     }
-                    // Written over what a later save wrote: the file is behind the document again,
-                    // until a save still unanswered writes it. A download overwrites nothing.
                     if save.overtaken && !matches!(picked, Picked::Downloaded(_)) {
-                        let mut behind = false;
-                        self.on_document(save.document, |s| {
-                            if save_state(s) != save.rev {
-                                s.dirty = true;
-                                behind = true;
-                            }
-                        });
-                        if behind {
-                            for other in self.saves_in_flight.iter_mut().skip(i).filter(|s| s.marked_saved && s.document == save.document) {
-                                other.dirty_before = true;
-                                other.after_failed = true;
-                            }
-                        }
+                        self.reopen_overtaken(&save, i);
                     }
                 }
                 // The page now holds the document as that file (a hosted Save As or first Save, S-L159):
-                // the next Save goes back to it. A download names nothing the app could reopen.
+                // the next Save goes back to it. A download names nothing the app could reopen, and an
+                // older Save As doesn't replace the file of a newer one (#11743).
                 if save.marked_saved
+                    && !save.path_superseded
                     && picked.records_file()
                     && let Some(path) = picked.first_path()
                 {
-                    if save.document == current {
-                        self.session.path = Some(path);
-                    } else {
-                        let _ = self.session.with_document(save.document, |s| s.path = Some(path));
-                    }
+                    self.on_document(save.document, |s| s.path = Some(path));
                 }
             } else if save.marked_saved {
                 // Text edited since this save is a later save's to settle, when one of it wrote the

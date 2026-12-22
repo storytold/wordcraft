@@ -167,6 +167,9 @@ struct SaveInFlight {
     /// A save of this document that started later was written while this one was unanswered:
     /// if this one is then written to the file, the file holds its older text.
     overtaken: bool,
+    /// A save of this document that started later made its own file the document's: this one's
+    /// answer doesn't change where the next Save goes.
+    path_superseded: bool,
     /// Puts back what a Save stamped (zoom, author, dates, revision), with `dirty_before`, when the
     /// save doesn't reach its destination and nothing was edited since. `None` for an export.
     undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>>,

@@ -2897,6 +2897,19 @@ fn host_saves_go_back_to_the_opened_file() {
     assert!(got.iter().all(|(_, _, len)| *len > 0));
 }
 
+/// Two Save As answered in one pass: the next Save goes to the file of the later one (#11743).
+#[test]
+fn host_later_save_as_stays_the_file_when_both_answer_in_one_pass() {
+    let (mut a, got) = host_app(false);
+    host_open(&mut a, "report.docx");
+    a.execute("file.saveAs", json!({"path": "first.docx"})).unwrap();
+    a.execute("file.saveAs", json!({"path": "second.docx"})).unwrap();
+    a.settle_saves();
+    assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("second.docx")));
+    a.execute("file.save", json!({})).unwrap();
+    assert_eq!(got.borrow().last().map(|(n, s, _)| (n.as_str(), *s)), Some(("second.docx", false)));
+}
+
 /// Save of a file in a format that doesn't keep everything never goes back over the opened
 /// file with a lossy export: it is Save As to a new .docx, which the document then is (#8349).
 /// A .docx still saves in place.
