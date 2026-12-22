@@ -1,0 +1,1 @@
+- 2026-12-14 · A page with a picture in view no longer keeps the window drawing 60 frames a second at rest: the shell's measuring run leaves the page as the window shows it (part of #7674).
