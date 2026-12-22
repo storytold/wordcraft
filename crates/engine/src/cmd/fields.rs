@@ -168,7 +168,9 @@ fn set_code(s: &mut Session, v: &Value) -> CmdResult {
 /// Ctrl+F11 / Ctrl+Shift+F11: lock or unlock the selected fields (a locked field keeps its result
 /// when fields update). A page number, page total or section number is drawn from the page it
 /// lands on while unlocked, whatever is stored: locking it stores what it shows now, the result
-/// it keeps from then on.
+/// it keeps from then on. Storing a result that differs from the one in the file changes the
+/// field's content, so it is refused in a content control whose contents can't be edited; with
+/// the lock alone the field would show the stored result, changing what the control shows.
 fn set_locked(s: &mut Session, value: bool) -> CmdResult {
     let fields = selected(s);
     if fields.is_empty() {
@@ -176,7 +178,16 @@ fn set_locked(s: &mut Session, value: bool) -> CmdResult {
     }
     let page_field = |f: &&FieldAt| value && !f.locked && f.end.is_none() && wordcraft_layout::fields::keeps_locked_result(&f.instr);
     let kept: Vec<FieldAt> = fields.iter().filter(page_field).cloned().collect();
-    let mut texts = kept.iter().map(|f| f.at.clone()).zip(shown_texts(s, &kept)?).peekable();
+    let texts: Vec<(Pos, String)> = kept.iter().map(|f| f.at.clone()).zip(shown_texts(s, &kept)?).collect();
+    // Every result to store is checked before any field changes: all of them lock, or none.
+    let width = OBJ.len_utf8();
+    for (at, shown) in &texts {
+        let stored = matches!(s.doc.para_at(at).and_then(|p| p.object_at(at.off)), Some(InlineObject::Field { result, .. }) if result == shown);
+        if !stored {
+            super::controls::check_edit(s, at, &Pos { off: at.off.saturating_add(width), ..at.clone() })?;
+        }
+    }
+    let mut texts = texts.into_iter().peekable();
     for f in &fields {
         let shown = texts.next_if(|(at, _)| *at == f.at).map(|(_, text)| text);
         with_field(s, &f.at, |o| match o {
@@ -233,8 +244,8 @@ fn shown_texts(s: &mut Session, fields: &[FieldAt]) -> Result<Vec<String>, CmdEr
 }
 
 /// The text a simple field shows as its result: `drawn`, what layout draws for it, when it has
-/// that; else worked out here (a page field that is not laid out, as in hidden text, takes the
-/// page its paragraph is on).
+/// that; else worked out here from where the field is in the document (a page field in hidden
+/// text is not drawn): the page its place in its paragraph is on, and its own section.
 fn field_text(s: &mut Session, f: &FieldAt, drawn: Option<&str>) -> String {
     let Some(InlineObject::Field { instr, result, locked, .. }) = s.doc.para_at(&f.at).and_then(|p| p.object_at(f.at.off)).cloned() else {
         return String::new();
@@ -248,18 +259,21 @@ fn field_text(s: &mut Session, f: &FieldAt, drawn: Option<&str>) -> String {
     let hint = s.page_hint;
     let l = s.page_layout();
     let page = l.caret_on(&f.at, hint).and_then(|c| l.pages.get(c.page));
-    let section = page.map(|p| (p.section + 1) as u32).unwrap_or(1);
-    let section_pages = page
-        .map(|p| l.pages.iter().filter(|pg| pg.section == p.section).count() as u32)
-        .unwrap_or_else(|| u32::try_from(l.pages.len()).unwrap_or(u32::MAX));
+    // A body field is in the section its paragraph is in, whichever section the page starts in;
+    // a header's, footer's or note's goes with the page it is shown on.
+    let section = match (f.at.story, f.at.path.0.first()) {
+        (StoryRef::Body, Some(&block)) => Some(s.doc.section_index_of(block as usize)),
+        _ => page.map(|p| p.section),
+    };
+    let pages = u32::try_from(l.pages.len()).unwrap_or(u32::MAX);
     let page_format = page.and_then(|p| s.doc.sections().get(p.section).map(|(_, sec)| sec.page_num_format)).unwrap_or_default();
     let (fn_name, fn_path) = s.resolved_filenames();
     let ctx = wordcraft_layout::fields::FieldCtx {
         page: page.map(|p| p.number).unwrap_or(1),
         page_format,
-        pages: u32::try_from(l.pages.len()).unwrap_or(u32::MAX),
-        section_pages,
-        section,
+        pages,
+        section_pages: section.map_or(pages, |si| l.section_pages(&s.doc, si)),
+        section: section.map_or(1, |si| u32::try_from(si + 1).unwrap_or(u32::MAX)),
         title: s.doc.core.title.as_str().into(),
         author: s.doc.core.creator.as_str().into(),
         filename: fn_name.into(),
@@ -627,5 +641,74 @@ mod tests {
         s.run("fields.lock", &json!({})).unwrap();
         assert_eq!(results(&s, wordcraft_doc::StoryRef::Body), ["2", "2"]);
         assert!(s.view.field_codes, "the view is as it was");
+    }
+
+    /// Hidden text is left out of the layout, so no page draws a field in it: it locks to what
+    /// its place in the document gives it. In a section that starts on the page of the one before
+    /// it and runs onto a second page, that is the section's own number and both of its pages,
+    /// not the shared page's owner's.
+    #[test]
+    fn locking_a_hidden_page_field_keeps_its_own_section() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("text.insert", &json!({"text": "One"})).unwrap();
+        s.run("layout.break", &json!({"kind": "continuous"})).unwrap();
+        s.run("text.insert", &json!({"text": "Two"})).unwrap();
+        let from = s.sel.focus.clone();
+        for instr in ["SECTION", "PAGE", "SECTIONPAGES"] {
+            s.run("insert.field", &json!({"instr": instr})).unwrap();
+        }
+        let fields = crate::Selection { anchor: from.clone(), focus: s.sel.focus.clone() };
+        s.run("layout.break", &json!({"kind": "page"})).unwrap();
+        s.run("text.insert", &json!({"text": "Three"})).unwrap();
+        s.sel = fields;
+        s.run("format.hidden", &json!({})).unwrap();
+        let l = s.page_layout();
+        assert_eq!((l.pages.len(), l.pages.first().map(|p| p.section)), (2, Some(0)), "the second section starts on the first one's page");
+        assert_eq!(l.shown_at(&from, 0), None, "the hidden field is not drawn");
+        s.run("fields.lock", &json!({})).unwrap();
+        assert_eq!(results(&s, wordcraft_doc::StoryRef::Body), ["2", "1", "2"]);
+    }
+
+    /// A content control whose contents can't be edited keeps its fields' stored results: Lock
+    /// Fields is refused where it would store another one, and changes nothing, not even the
+    /// field outside the control it was asked to lock with it. A field already storing what it
+    /// shows locks there, as a field of any other kind does.
+    #[test]
+    fn locking_does_not_rewrite_a_result_in_a_control_that_cant_be_edited() {
+        let second = wordcraft_doc::Path::top(1);
+        let fields = |s: &Session| {
+            let field = |o: &InlineObject| if let InlineObject::Field { result, locked, .. } = o { Some((result.clone(), *locked)) } else { None };
+            s.doc.para(wordcraft_doc::StoryRef::Body, &second).map(|p| p.objects.iter().filter_map(field).collect::<Vec<_>>()).unwrap_or_default()
+        };
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("text.insert", &json!({"text": "One"})).unwrap();
+        s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+        s.run("text.insert", &json!({"text": "Two"})).unwrap();
+        let from = s.sel.focus.clone();
+        s.run("insert.field", &json!({"instr": "SECTION"})).unwrap();
+        s.sel = crate::Selection { anchor: from, focus: s.sel.focus.clone() };
+        s.run("developer.richText", &json!({"tag": "kept"})).unwrap();
+        s.run("developer.properties", &json!({"control": "kept", "lockEdit": true})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("insert.field", &json!({"instr": "PAGE"})).unwrap();
+        s.run("select.all", &json!({})).unwrap();
+        let before = fields(&s);
+        assert!(
+            matches!(before.as_slice(), [(section, false), (_, false)] if section != "2"),
+            "two unlocked fields, the first not storing what it shows: {before:?}"
+        );
+        assert!(s.run("fields.lock", &json!({})).is_err());
+        assert_eq!(fields(&s), before, "nothing changed, in the control or outside it");
+        // Storing what it shows already, the field locks: only its lock changes.
+        for o in &mut s.doc.para_mut(wordcraft_doc::StoryRef::Body, &second).unwrap().objects {
+            if let InlineObject::Field { instr, result, .. } = o
+                && instr == "SECTION"
+            {
+                *result = "2".into();
+            }
+        }
+        s.touch();
+        s.run("fields.lock", &json!({})).unwrap();
+        assert_eq!(fields(&s).first(), Some(&("2".to_string(), true)));
     }
 }

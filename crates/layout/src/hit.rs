@@ -760,6 +760,12 @@ impl DocLayout {
         })
     }
 
+    /// How many pages show the body of section `section` (an index into `doc.sections()`), a
+    /// page two sections share counting for both: what `SECTIONPAGES` shows in that section.
+    pub fn section_pages(&self, doc: &Document, section: usize) -> u32 {
+        crate::cache::Totals::of(&self.pages, &doc.sections()).section(section)
+    }
+
     /// Caret geometry for a position.
     pub fn caret(&self, pos: &Pos) -> Option<Caret> {
         self.caret_on(pos, 0)
