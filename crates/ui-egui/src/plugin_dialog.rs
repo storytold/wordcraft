@@ -191,6 +191,10 @@ impl PluginDialog {
         Ok(Value::Object(out))
     }
 
+    fn secret_fields(&self) -> Vec<String> {
+        self.dialog.fields.iter().filter(|f| f.kind == FieldKind::Secret).map(|f| f.id.clone()).collect()
+    }
+
     /// What OK does: run the command with the dialog's params plus the selection or the fields;
     /// close (a message without a command); or nothing yet (a list with nothing selected, a
     /// number that isn't one).
@@ -202,7 +206,17 @@ impl PluginDialog {
                 None => Action::None,
             },
             DialogKind::Form => match self.fields() {
-                Ok(fields) => Action::Run(command, with(&self.dialog.params, [("fields", fields)])),
+                Ok(fields) => {
+                    let mut params = self.dialog.params.clone();
+                    if let Some(o) = params.as_object_mut() {
+                        o.insert("fields".into(), fields);
+                        let secrets = self.secret_fields();
+                        if !secrets.is_empty() {
+                            o.insert("secretFields".into(), json!(secrets));
+                        }
+                    }
+                    Action::Run(command, params)
+                }
                 Err(label) => {
                     self.error = crate::i18n::fmt(tl!("{label} must be a number."), &[("label", &label)]);
                     Action::None
@@ -219,7 +233,13 @@ impl PluginDialog {
         match self.dialog.kind {
             DialogKind::List => extra.extend(self.selection()),
             DialogKind::Form => match self.fields() {
-                Ok(f) => extra.push(("fields", f)),
+                Ok(f) => {
+                    extra.push(("fields", f));
+                    let secrets = self.secret_fields();
+                    if !secrets.is_empty() {
+                        extra.push(("secretFields", json!(secrets)));
+                    }
+                }
                 Err(label) => {
                     self.error = crate::i18n::fmt(tl!("{label} must be a number."), &[("label", &label)]);
                     return Action::None;

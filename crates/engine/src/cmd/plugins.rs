@@ -440,18 +440,39 @@ fn run(s: &mut Session, v: &Value) -> CmdResult {
     let rev = s.rev();
     let r = s.one_step("Run Add-in Command", |s| run_step(s, v));
     if r.is_ok() && s.rev() != rev {
-        s.last_command = Some(("plugins.run".to_string(), v.clone()));
+        let stored = redact_secret_fields(v);
+        s.last_command = Some(("plugins.run".to_string(), stored.clone()));
         if let Some((_, steps)) = s.recording.as_mut() {
-            steps.push(("plugins.run".to_string(), v.clone()));
+            steps.push(("plugins.run".to_string(), stored));
         }
     }
     r
 }
 
+fn redact_secret_fields(v: &Value) -> Value {
+    let Some(params) = v.get("params").and_then(Value::as_object) else { return v.clone() };
+    let Some(secrets) = params.get("secretFields").and_then(Value::as_array) else { return v.clone() };
+    let mut out = v.clone();
+    if let Some(p) = out.get_mut("params").and_then(Value::as_object_mut) {
+        p.remove("secretFields");
+        if let Some(fields) = p.get_mut("fields").and_then(Value::as_object_mut) {
+            for id in secrets.iter().filter_map(Value::as_str) {
+                if let Some(slot) = fields.get_mut(id) {
+                    *slot = Value::String(String::new());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn run_step(s: &mut Session, v: &Value) -> CmdResult {
     let plugin = p::req_str(v, "plugin")?;
     let command = p::req_str(v, "command")?;
-    let params = v.get("params").cloned().filter(|x| !x.is_null()).unwrap_or_else(|| json!({}));
+    let mut params = v.get("params").cloned().filter(|x| !x.is_null()).unwrap_or_else(|| json!({}));
+    if let Some(o) = params.as_object_mut() {
+        o.remove("secretFields");
+    }
     // The add-in may read and write the document while it works (`host/sync`, protocol 1.1): that
     // and its answer's commands are this command's one step.
     let ctx = context(s);
