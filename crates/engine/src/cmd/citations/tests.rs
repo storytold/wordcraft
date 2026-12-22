@@ -1042,3 +1042,51 @@ fn update_fields_keeps_a_table_of_figures_pages_beside_a_table_of_contents() {
     s.run("references.updateFields", &json!({"all": true})).unwrap();
     assert_eq!(list_entries(&s), inserted);
 }
+
+/// A table of figures read as a field around its entries (as a Word file holds one) is still
+/// that after Update Field: the new entries are inside the field, in the old entries' style and
+/// with their leader, with no empty paragraph above them, and the paragraph after them that held
+/// only the field's end stays. It is the same after a save and reopen, and after another update.
+/// (#11705; #8005 reports what Word's update does with a list saved as an empty field before its
+/// entries: it adds a second copy.)
+#[test]
+fn an_updated_table_of_figures_is_still_a_field_around_its_entries() {
+    let mut d = wordcraft_doc::Document::from_text("Old one\t7\nOld two\t8\n\nBelow\nKiln");
+    std::sync::Arc::make_mut(&mut d.styles).upsert(wordcraft_doc::Style {
+        id: "TableofFigures".into(),
+        name: "table of figures".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        ..Default::default()
+    });
+    let props = CharProps::default();
+    for i in 0..2 {
+        let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+        p.props.style = Some("TableofFigures".into());
+        p.props.tabs = Some(vec![TabStop { pos: 400.0, align: TabAlign::Right, leader: TabLeader::Hyphen }]);
+    }
+    d.para_mut(StoryRef::Body, &Path::top(2)).unwrap().insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+    let open = InlineObject::FieldStart { instr: r#"TOC \h \z \c "Figure""#.into(), locked: false, dirty: false };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, open, &props).unwrap();
+    let mut s = Session::new(d);
+    s.run("select.text", &json!({"text": "Kiln"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+    let check = |s: &Session, what: &str| {
+        let paras: Vec<&Paragraph> = s.doc.body.iter().filter_map(|b| b.as_para()).collect();
+        let texts: Vec<String> = paras.iter().take(3).map(|p| p.plain_text()).collect();
+        assert_eq!(texts, ["Figure 1: Kiln\t1", "", "Below"], "{what}");
+        let ranges = s.doc.field_ranges(StoryRef::Body);
+        let list = ranges.iter().find(|r| r.instr.contains(r"\c")).unwrap_or_else(|| panic!("{what}: the list is no field around its entries"));
+        assert_eq!((list.start.path.last(), list.start.off, list.end.path.last()), (0, 0, 1), "{what}");
+        let entry = paras.first().map(|p| (p.props.style.as_deref(), p.props.tabs.as_ref().and_then(|t| t.last()).map(|t| t.leader)));
+        assert_eq!(entry, Some((Some("TableofFigures"), Some(TabLeader::Hyphen))), "{what}");
+        assert!(s.doc.styles.get(ENTRY_STYLE).is_none(), "{what}: a style nothing uses was added");
+    };
+    for round in 0..2 {
+        s.run("references.updateFields", &json!({"all": true})).unwrap();
+        check(&s, &format!("update {round}"));
+        let bytes = wordcraft_docx::write(&s.doc).unwrap();
+        s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+        check(&s, &format!("reopen {round}"));
+    }
+}

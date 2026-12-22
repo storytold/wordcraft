@@ -215,10 +215,20 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
         // (The field it is made: what comes before it in its paragraph may hold other fields.)
         let mut converted = None;
         let mut index_leader = None;
+        // The paragraph after the entries that held nothing but the field's end (as Word lays
+        // such a list out): its mark is after the end, so it is the document's.
+        let mut tail = None;
         if let Some((instr, start, last, end)) = wrapped_list(s, i) {
             if instr.starts_with("INDEX") {
                 index_leader = crate::cmd::index::wrapped_entry_leader(s, i, start, last, end);
             }
+            tail = s
+                .doc
+                .body
+                .get(last)
+                .and_then(|b| b.as_para())
+                .filter(|q| last > i && q.section.is_none() && q.len() == end && end == wordcraft_doc::para::OBJ.len_utf8())
+                .map(|q| Paragraph { props: q.props.clone(), mark: q.mark.clone(), ..Paragraph::new() });
             // The entries between its first and last paragraphs go.
             for _ in i.saturating_add(1)..last {
                 s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
@@ -267,12 +277,23 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             }
             s.touch();
         }
+        // A table of figures read as a field around its entries stays one (below), its entries
+        // formatted as the first was: the paragraph left holding only the field keeps that
+        // entry's style and tab stops.
+        let range = converted
+            .as_deref()
+            .filter(|instr| figures_label(instr).is_some())
+            .and_then(|_| s.doc.body.get(i)?.as_para())
+            .filter(|p| p.len() == wordcraft_doc::para::OBJ.len_utf8() && p.section.is_none())
+            .map(|p| p.props.clone());
         let kind = converted.or_else(|| s.doc.body.get(i).and_then(|b| b.as_para()).and_then(list_kind));
         let Some(kind) = kind else {
             i += 1;
             continue;
         };
-        add_entry_style(s);
+        if range.is_none() {
+            add_entry_style(s);
+        }
         if kind.starts_with("INDEX") {
             let index_leader = index_leader.or_else(|| {
                 let rev = s.doc.body.get(i)?.as_para()?.rev;
@@ -322,6 +343,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
         s.touch();
         let lines = entries_for(s, &kind);
         let width = crate::cmd::page::sect(s).text_width();
+        let count = lines.len();
         for (k, (text, hanging)) in lines.into_iter().enumerate() {
             let mut para = Paragraph::with_text(&text, CharProps::default()).styled(ENTRY_STYLE);
             if hanging {
@@ -331,12 +353,53 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             if text.contains('\t') {
                 para.props.tabs = Some(vec![TabStop { pos: width - 0.5, align: TabAlign::Right, leader }]);
             }
+            if let Some(props) = &range {
+                let tabs = para.props.tabs.take();
+                para.props = props.clone();
+                if para.props.tabs.is_none() {
+                    para.props.tabs = tabs;
+                }
+            }
             s.doc.insert_block(StoryRef::Body, &Path::top(i + 1 + k), Block::Para(para))?;
+        }
+        if range.is_some() && count > 0 {
+            field_around_entries(s, i, count, tail)?;
+            // Past the entries: the first now opens the field, and is not a list to rebuild.
+            i += count - 1;
         }
         s.touch();
         i += 1;
     }
     s.touch();
+    Ok(())
+}
+
+/// The list whose field has body block `i` to itself, with its `count` entries after it, becomes
+/// the field around its entries it was read as: the field opens in the first entry and ends after
+/// the last (in `tail`, the paragraph that held only its end, when it had one), and the field's
+/// own paragraph, which would show as a blank line above the entries, goes. A field's result is
+/// what lies between its separator and its end (ECMA-376 §17.16.18): saved as an empty field
+/// before its entries, the list is left as plain paragraphs that an update elsewhere adds to
+/// instead of replacing.
+fn field_around_entries(s: &mut Session, i: usize, count: usize, tail: Option<Paragraph>) -> Result<(), CmdError> {
+    let Some(holder) = s.doc.body.get(i).and_then(|b| b.as_para()) else { return Ok(()) };
+    let Some(InlineObject::Field { instr, locked, dirty, .. }) = holder.object_at(0) else { return Ok(()) };
+    let open = InlineObject::FieldStart { instr: instr.clone(), locked: *locked, dirty: *dirty };
+    let props = holder.props_of_char(0).clone();
+    // The end first: it leaves the blocks before it where they are.
+    match tail {
+        Some(mut tail) => {
+            tail.insert_object(0, InlineObject::FieldEnd, &props)?;
+            s.doc.insert_block(StoryRef::Body, &Path::top(i + count + 1), Block::Para(tail))?;
+        }
+        None => {
+            let last = s.doc.para_mut(StoryRef::Body, &Path::top(i + count))?;
+            last.insert_object(last.len(), InlineObject::FieldEnd, &props)?;
+        }
+    }
+    s.doc.para_mut(StoryRef::Body, &Path::top(i + 1))?.insert_object(0, open, &props)?;
+    s.doc.remove_block(StoryRef::Body, &Path::top(i))?;
+    s.clamp_selection();
     Ok(())
 }
 
