@@ -101,6 +101,7 @@ pub fn track(app: &mut WordApp) {
         st.seen = (doc, last, cleared);
         st.seen_ids = app.session.doc.chat.messages.iter().map(|m| m.id.clone()).collect();
         st.unread = 0;
+        st.flash_until = 0.0;
         if seen_doc != doc {
             let old = (std::mem::take(&mut st.draft), st.reply_to.take(), st.editing.take());
             if seen_doc != 0 {

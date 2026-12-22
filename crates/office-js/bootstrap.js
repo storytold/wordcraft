@@ -60,18 +60,21 @@
     // document.write parses synchronously, before MutationObserver runs: rewrite matching
     // Office.js script tags in the written markup first.
     var realWrite = document.write, realWriteln = document.writeln;
-    function rewriteMarkup(markup) {
-      return String(markup).replace(/<script\b[^>]*\bsrc\s*=\s*(["'])([^"']*)\1[^>]*>/gi, function (tag, q, src) {
+    function rewriteMarkup(text) {
+      return text.replace(/<script\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>/gi, function (tag, a, b, c) {
+        var src = a !== undefined ? a : (b !== undefined ? b : c);
         return isOfficeJs(src) ? tag.split(src).join(EMPTY) : tag;
       });
     }
     document.write = function () {
-      var args = Array.prototype.map.call(arguments, rewriteMarkup);
-      return realWrite.apply(document, args);
+      var joined = Array.prototype.join.call(arguments, "");
+      var rewritten = rewriteMarkup(String(joined));
+      return rewritten === String(joined) ? realWrite.apply(document, arguments) : realWrite.call(document, rewritten);
     };
     document.writeln = function () {
-      var args = Array.prototype.map.call(arguments, rewriteMarkup);
-      return realWriteln.apply(document, args);
+      var joined = Array.prototype.join.call(arguments, "");
+      var rewritten = rewriteMarkup(String(joined));
+      return rewritten === String(joined) ? realWriteln.apply(document, arguments) : realWriteln.call(document, rewritten);
     };
     // Scripts in the page's HTML: the parser inserts the element, and observers run before it
     // runs the script (at the end tag), so the source can still change.

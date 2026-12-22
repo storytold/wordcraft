@@ -160,6 +160,8 @@ impl Session {
                     }
                 }
                 self.sel = sel;
+                self.pending = pending.clone();
+                self.pending_at = pending_at.clone();
                 self.column = column;
                 self.history = history;
                 self.redo = redo;

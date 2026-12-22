@@ -431,7 +431,7 @@ pub fn show_dialog(app: &mut WordApp, ctx: &egui::Context) {
     let Some(crate::office_dialog::OfficeDialog::Share(mut d)) = app.dialog.take() else { return };
     let mut open = true;
     let mut action = Action::None;
-    let dirty = app.session.dirty;
+    let dirty = app.session.dirty || crate::panes::has_comment_drafts(app);
     let in_room = app.session.active_room().is_some();
     let id = egui::Id::unique("collab-share-dialog");
     let window = egui::Window::new(tl!("Live Session")).id(id).collapsible(false).resizable(false);

@@ -298,7 +298,7 @@ fn field(v: &Json) -> Result<Field, String> {
         },
         // An unknown option picks the first.
         FieldKind::Choice => {
-            let want = raw.as_str().unwrap_or("");
+            let want: String = raw.as_str().unwrap_or("").chars().take(MAX_ITEM_ID).collect();
             let pick = options.iter().find(|o| o.id == want).or(options.first()).map(|o| o.id.clone()).unwrap_or_default();
             Json::String(pick)
         }

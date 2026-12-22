@@ -224,8 +224,8 @@ nextcloud-live transport add-in. The web build implements craft-live's embed con
 `index.html#craft-live=1&ws=…&room=…&token=…&user=…&role=…&seed=…&file=…&name=…&format=…&api=…&lang=…`.
 With that fragment the app posts `craft-live:hello` to the page around it (the shell, same
 origin) as soon as it runs, and takes `craft-live:config` when the fragment can't be used. It
-starts on the document, not on File › Home, with no leave-page prompt (the room keeps every
-edit), in Nextcloud's language when WordCraft has it (`lang`, `pt_BR` → `pt-br`).
+starts on the document, not on File › Home, and asks before leaving only while queued edits or
+local dirty changes remain, in Nextcloud's language when WordCraft has it (`lang`, `pt_BR` → `pt-br`).
 
 **Seeding and joining.** The document is read-only ("Joining…") until it's there.
 

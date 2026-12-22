@@ -263,6 +263,7 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(format!("{} already holds plugin {} (not {})", target.display(), existing.id, manifest.id));
         }
+        let _ = std::fs::remove_dir_all(&old);
         std::fs::rename(&target, &old).map_err(|e| format!("{}: {e}", target.display()))?;
     }
     if let Err(e) = std::fs::rename(&staging, &target) {

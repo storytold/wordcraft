@@ -441,6 +441,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
             recovery_owned = true;
             recovery_owner = owner;
             s.doc = r.doc;
+            s.bib_style = crate::doc_state::doc_bib_style(&s.doc);
             s.touch();
             s.clamp_selection();
             joining = false;
@@ -485,6 +486,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
             }
             if s.document_id() == previous_id || path.is_none() {
                 s.doc = previous_doc;
+                s.bib_style = crate::doc_state::doc_bib_style(&s.doc);
                 s.path = previous_path;
                 s.file_name = previous_name;
                 s.dirty = previous_dirty;
@@ -784,7 +786,9 @@ fn read_only_room(r: &Room) -> Option<String> {
 /// new room edit and then undo that instead (#8297).
 pub fn after_restore(s: &mut Session) {
     let rev = s.rev();
+    let doc = s.document_id();
     if let Some(r) = s.collab.room.as_mut()
+        && r.document == doc
         && r.replica.base().is_some_and(|b| b == &s.doc)
     {
         r.synced_rev = rev;
@@ -897,6 +901,7 @@ fn pin(r: &mut Room, s: &Session) {
 /// went.
 fn apply_refreshed(s: &mut Session, r: &mut Room, out: wordcraft_collab::Refreshed, remote: bool) {
     s.doc = out.doc;
+    s.bib_style = crate::doc_state::doc_bib_style(&s.doc);
     // Others' changes (and an undo) aren't in the saved file yet.
     s.touch();
     match r.pinned.take() {

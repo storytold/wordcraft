@@ -117,7 +117,7 @@ pub fn show(app: &mut WordApp, ctx: &Context) {
     // The window's own close button (✕), and Escape as a Word dialog takes it -- unless Escape
     // is closing a popup (a combo box's list, a colour picker) inside the dialog.
     close |= !open;
-    close |= ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx);
+    close |= ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx) && app.dialog_host.is_empty();
     if let Some(shown) = &shown {
         count_dialog_frame(ctx, id);
         // Modal: the window under it keeps the pointer until this one closes, as Word's dialogs do.
