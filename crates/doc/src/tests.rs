@@ -53,9 +53,14 @@ fn word_count_splits_into_non_asian_and_asian_korean() {
     let reserved = count_words_split("A\u{FFBF}");
     assert_eq!((reserved.non_asian, reserved.asian_korean), (1, 0));
     assert_eq!(count_words_split(""), WordCountSplit::default());
-    // A document's split is per story, and adds up to its word count.
+    // A document's split is per story: Latin text is all non-Asian, CJK text is not.
     let d = Document::from_text("Hello, world!\nThis is — a test 42.\n\n");
-    assert_eq!(d.story_word_count_split(StoryRef::Body).words(), d.word_count());
+    let latin = d.story_word_count_split(StoryRef::Body);
+    assert_eq!(latin.asian_korean, 0, "Latin-only text has no Asian words");
+    assert_eq!(latin.non_asian, d.word_count(), "every word is non-Asian");
+    let cjk = Document::from_text("Hello 漢字 world\n");
+    let body = cjk.story_word_count_split(StoryRef::Body);
+    assert_eq!((body.non_asian, body.asian_korean), (2, 2));
 }
 
 /// #2797: the status bar's character counts, worded like the Word Count dialog's: characters
