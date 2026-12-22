@@ -433,6 +433,10 @@ impl WordApp {
             let Some(picked) = self.host.files().take_answer(ticket) else { continue };
             let Some(i) = self.saves_in_flight.iter().position(|s| s.ticket == ticket) else { continue };
             let mut save = self.saves_in_flight.swap_remove(i);
+            if save.export_copy {
+                self.settle_browser_export(&save.name, picked);
+                continue;
+            }
             let current = self.session.document_id();
             // What a later save of this document has, when one of it wrote the file or is still
             // unanswered: a failure of this one leaves that save's marks alone (#8349 review).
@@ -527,8 +531,8 @@ impl WordApp {
                 self.status(msg);
             }
             // The guard waits on this save when it asks about no one and its front document is
-            // the one saved.
-            let waits = self.closing.as_ref().is_some_and(|c| c.prompt.is_none() && c.guard.current() == Some(&save.document));
+            // the one saved. An embedded object's file is no save of the document (#8823).
+            let waits = !save.embedded_file && self.closing.as_ref().is_some_and(|c| c.prompt.is_none() && c.guard.current() == Some(&save.document));
             if !waits {
                 continue;
             }

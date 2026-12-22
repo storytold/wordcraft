@@ -121,11 +121,15 @@ impl WordApp {
     pub(crate) fn save_prefs_step(&mut self, ctx: &egui::Context) {
         let Some(settings) = self.settings.clone() else { return };
         let current = self.prefs();
-        let result = {
+        let (result, merged) = {
             let mut store = settings.lock();
             store.set(current);
-            store.tick(craft::ui::runtime::motion::now())
+            let result = store.tick(craft::ui::runtime::motion::now());
+            (result, store.take_merged_change().then(|| store.get().clone()))
         };
+        if let Some(merged) = merged {
+            self.take_merged_lists(merged);
+        }
         if let Some(at) = result.next_deadline {
             ctx.request_repaint_after(at.saturating_duration_since(craft::ui::runtime::motion::now()));
         }
@@ -142,17 +146,51 @@ impl WordApp {
     pub(crate) fn flush_prefs(&mut self) -> Option<Result<(), String>> {
         let settings = self.settings.clone()?;
         let current = self.prefs();
-        let mut store = settings.lock();
-        store.set(current);
-        match store.flush() {
+        let (flushed, merged) = {
+            let mut store = settings.lock();
+            store.set(current);
+            let flushed = store.flush();
+            (flushed, store.take_merged_change().then(|| store.get().clone()))
+        };
+        if let Some(merged) = merged {
+            self.take_merged_lists(merged);
+        }
+        match flushed {
             Ok(()) => Some(Ok(())),
             Err(e) => {
-                drop(store);
                 let e = e.to_string();
                 self.status(crate::i18n::fmt(tl!("Could not save the preferences: {error}"), &[("error", e.as_str())]));
                 Some(Err(e))
             }
         }
+    }
+
+    /// Takes the lists that a save merged with another WordCraft process's changes
+    /// ([`craft::settings::SettingsStore::take_merged_change`]): those that [`Prefs`]' merge rule
+    /// merges entry by entry, each as [`WordApp::apply_prefs`] takes it. Without them, the next save
+    /// would write this process's lists over the merged ones and undo the other process's additions
+    /// and removals. Every other setting keeps this process's value. So does the dictionary: its words
+    /// are the spell checker's, one set for the whole process, which Add to Dictionary merges with the
+    /// dictionary file.
+    fn take_merged_lists(&mut self, merged: Prefs) {
+        let mut seen_recent = std::collections::HashSet::with_capacity(merged.recent.len());
+        self.ui.recent = merged.recent.iter().map(|p| crate::prefs::expand_recent_path(p)).filter(|p| seen_recent.insert(p.clone())).collect();
+        self.ui.recent_symbols = merged.recent_symbols;
+        self.ui.recent_colors = merged.recent_colors;
+        self.ui.font_picker.recent = recent_fonts_from(merged.font_picker.recent.iter().map(String::as_str));
+        self.ui.font_picker.favorites = merged.font_picker.favorites;
+        self.ui.caption_labels = merged.caption_labels;
+        let (ours, theirs) = (&mut self.session.prefs.autocorrect, merged.editing.autocorrect);
+        ours.entries = theirs.entries;
+        ours.removed = theirs.removed;
+        ours.exceptions = theirs.exceptions;
+        ours.exceptions_removed = theirs.exceptions_removed;
+        ours.initial_caps_exceptions = theirs.initial_caps_exceptions;
+        self.session.ribbon.tabs = merged.ribbon.tabs;
+        self.session.ribbon.qat = merged.ribbon.qat;
+        let reg = self.session.registry.clone();
+        self.session.ribbon.retain_known(&reg);
+        self.session.view.draw.pens = merged.ink_pens;
     }
 
     /// The screen mode the document window is in: the one mapping of the view's Full Screen,

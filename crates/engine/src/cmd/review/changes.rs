@@ -1239,14 +1239,15 @@ fn changes(s: &Session) -> Vec<Change> {
     out
 }
 
-/// The formatting changes in the body, for balloons: (position, author, properties set).
-pub fn format_changes(s: &Session) -> Vec<(Pos, String, Vec<Value>)> {
+/// The formatting changes in the body, for balloons: (position, author, properties set, style id).
+/// Style identity is presentation metadata; the serialized revision properties remain unchanged.
+pub fn format_changes(s: &Session) -> Vec<(Pos, String, Vec<Value>, Option<String>)> {
     changes(s)
         .into_iter()
         .filter(|c| c.kind == "format")
         .map(|c| {
             let author = c.rev.and_then(|r| s.doc.revisions.get(r as usize)).map(|r| r.author.clone()).unwrap_or_default();
-            (c.a, author, c.props)
+            (c.a, author, c.props, c.style)
         })
         .collect()
 }

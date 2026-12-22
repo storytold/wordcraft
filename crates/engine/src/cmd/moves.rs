@@ -71,7 +71,12 @@ pub fn cut_tracked(s: &mut Session) -> Result<bool, CmdError> {
 /// returns the revision for the pasted text (the destination). `None` = an ordinary insertion.
 pub fn take_paste(s: &mut Session, frag: &Fragment) -> Option<u32> {
     let m = s.pending_move.take()?;
-    if !s.doc.settings.track_moves || m.author != s.author || frag.plain_text() != m.text || !in_use(s, m.rev) {
+    if !s.doc.settings.track_moves
+        || m.author != s.author
+        || frag.is_foreign_radio_copy(s.document_id())
+        || frag.plain_text() != m.text
+        || !in_use(s, m.rev)
+    {
         return None;
     }
     let src = s.doc.revisions.get(m.rev as usize).filter(|r| r.kind == RevisionKind::Delete && r.move_name.is_none())?;
