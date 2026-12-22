@@ -10955,7 +10955,8 @@ fn reading_layout_shows_the_printed_pages() {
     run(&mut s, "text.insert", json!({"text": "A long paragraph for reading. ".repeat(200)}));
     let original = s.doc.clone();
     let print = s.export_layout();
-    let dirty = s.dirty;
+    // The text above left it unsaved: start clean, so a view command that marks it changed shows.
+    s.dirty = false;
     run(&mut s, "view.readMode", json!({}));
     s.view.read_width = 240.0;
     s.view.read_height = 420.0;
@@ -10990,7 +10991,7 @@ fn reading_layout_shows_the_printed_pages() {
     run(&mut s, "view.immersive", json!({}));
     assert!(!s.view.read_pages, "Immersive Reader opens in columns too");
     assert_eq!(s.doc, original);
-    assert_eq!(s.dirty, dirty);
+    assert!(!s.dirty, "a view setting leaves the document unchanged");
 }
 
 #[test]
