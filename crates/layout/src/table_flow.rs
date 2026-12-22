@@ -349,10 +349,11 @@ fn hides_text_under_headers(doc: &wordcraft_doc::Document, row: &wordcraft_doc::
     (if is_exact_height(row) { lowest.min(laid.height) } else { lowest }) > paper + 0.01
 }
 
-/// Where the lowest text or picture of a row ends.
+/// Where the lowest text or picture of a row ends, a turned picture as it is drawn.
 fn content_bottom(laid: &table::RowLayout) -> f32 {
     let ends = |it: &Placed| match it {
-        Placed::Lines { .. } | Placed::Image { .. } | Placed::Shape { .. } | Placed::Graphic { .. } => Some(it.vertical_span().1),
+        Placed::Lines { .. } => Some(it.vertical_span().1),
+        Placed::Image { rect, spin, .. } | Placed::Shape { rect, spin, .. } | Placed::Graphic { rect, spin, .. } => Some(spin.bounds(*rect).bottom()),
         _ => None,
     };
     laid.items.iter().filter_map(ends).fold(0.0, f32::max)
@@ -792,9 +793,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                         }
                     })
             };
-            let next_room = pb.next_room(body_top);
+            let mut next_room = pb.next_room(body_top);
             let mut repeat = repeats_in(next_room, pb.sect.page_h - body_top);
-            let headers = if repeat { repeated_height } else { 0.0 };
             // In columns, Word 2013 layout goes to a new page rather than to the next column where
             // header rows break, where they don't repeat, and after such a page. Before it, only
             // where a row that never splits doesn't fit the next column.
@@ -803,8 +803,17 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 && if modern {
                     ri < header_rows.len() || without_headers.get() || (wanted && !repeat)
                 } else {
+                    let headers = if repeat { repeated_height } else { 0.0 };
                     !splits(ri) && rest.is_none() && row.height > next_room - headers + 0.01
                 };
+            // The rows skip the other columns: whether the header rows repeat is up to the new
+            // page, which can be taller than the next column (Word measured: in a section that
+            // starts lower on the page they repeat there).
+            if new_page && pb.balance.is_none() && !pb.web {
+                next_room = pb.page_room(body_top);
+                repeat = repeats_in(next_room, pb.sect.page_h - body_top);
+            }
+            let headers = if repeat { repeated_height } else { 0.0 };
             // Size and position the next fragment with its repeated headers, before drawing them.
             (x, fragment_bottom) = advance_fragment(ctx, pb, (ri, next), height, headers, new_page);
             // The page can have less room than looked for (notes carried on to it).

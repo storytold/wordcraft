@@ -6,6 +6,7 @@
 use crate::*;
 use wordcraft_doc::para::LINE_BREAK;
 use wordcraft_doc::props::{HeightRule, LineSpacing};
+use wordcraft_doc::section::SectionStart;
 use wordcraft_doc::{Pos, Row, Table, para_block};
 
 fn line(text: &str, height: f32) -> Arc<Block> {
@@ -96,12 +97,14 @@ fn pages(d: &Document) -> String {
     let page = |pg: &Page| {
         let mut on: Vec<(usize, f32, f32, String)> = Vec::new();
         for it in &pg.items {
-            let Placed::Lines { story: StoryRef::Body, path, x, y, l0, l1, .. } = it else { continue };
+            let Placed::Lines { story: StoryRef::Body, path, x, y, l0, l1, para, .. } = it else { continue };
             let Some(p) = d.para(StoryRef::Body, path) else { continue };
             let from = x - d.last_section.margin_left;
             let col = columns.iter().filter(|(left, _)| *left > 0.0 && from >= left - 10.0).count();
             for (i, text) in p.text.split(LINE_BREAK).enumerate().take(*l1).skip(*l0) {
-                assert!(*y <= pg.h, "{text} is off the page");
+                // Into the bottom margin, as Word, but not off the paper.
+                let bottom = crate::page::item_bottom(*y, para, *l0, i + 1).unwrap_or(f32::INFINITY);
+                assert!(bottom <= pg.h + 0.01, "{text} runs off the page to {bottom}");
                 on.push((col, *y + i as f32, *x, text.to_string()));
             }
         }
@@ -340,6 +343,81 @@ fn header_rows_that_break_in_columns_go_on_to_a_new_page() {
     // Where the rows go on under them, the next column is used as before.
     let fits = then(vec![header("H", 10)], "BCDE", 9);
     assert_eq!(columns(fits, 648.0, 15), "H1-10 B1-9 C1-9 D1-4 / H1-10 D5-9 E1-9 Z1");
+}
+
+/// Two columns in a section that starts lower on the page, so the next column is shorter than a
+/// page. Where the row after the header rows can't go on under them in that column, Word 2013
+/// layout goes on to a new page, and repeats them there where the row goes on under them on it
+/// (Word measured, modes 15 and 14).
+#[test]
+fn header_rows_repeat_on_the_new_page_after_a_column_too_short_for_them() {
+    let columns = |rows: Vec<Row>, mode| {
+        let mut d = document(rows, 348.0, mode);
+        let mut one = d.last_section.clone();
+        one.columns.count = 1;
+        if let Some(Block::Para(p)) = d.body.first_mut().map(Arc::make_mut) {
+            p.section = Some(Box::new(one));
+        }
+        d.last_section.columns.count = 2;
+        d.last_section.start = SectionStart::Continuous;
+        pages(&d)
+    };
+    let rows = |c: usize, more: &str| {
+        let mut rows = vec![header("H", 5), cant_split(body("B", 10)), cant_split(body("C", c)), body("D", 2)];
+        rows.extend(more.chars().map(|l| cant_split(body(&l.to_string(), 9))));
+        rows
+    };
+    for mode in [15, 14] {
+        assert_eq!(columns(rows(13, ""), mode), "X1 H1-5 B1-10 | H1-5 C1-13 D1-2 Z1", "mode {mode}");
+        assert_eq!(columns(rows(13, "EFG"), mode), "X1 H1-5 B1-10 | H1-5 C1-13 D1-2 E1-9 / H1-5 F1-9 G1-9 Z1", "mode {mode}");
+        let two = vec![header("H", 3), header("I", 2), cant_split(body("B", 10)), cant_split(body("C", 13)), body("D", 2)];
+        assert_eq!(columns(two, mode), "X1 H1-3 I1-2 B1-10 | H1-3 I1-2 C1-13 D1-2 Z1", "mode {mode}");
+        // Room for the row under them in the next column, as before.
+        assert_eq!(columns(rows(12, ""), mode), "X1 H1-5 B1-10 / H1-5 C1-12 | H1-5 D1-2 Z1", "mode {mode}");
+    }
+    // Where the row doesn't go on under them on the new page either, they are left off it.
+    assert_eq!(columns(rows(30, ""), 15), "X1 H1-5 B1-10 | C1-30 D1-2 | Z1");
+    assert_eq!(columns(rows(30, ""), 14), "X1 H1-5 B1-10 | H1-5 C1-30 / H1-5 D1-2 Z1");
+}
+
+/// A drawing turned in a row that can't split, below the header rows: it can run into the bottom
+/// margin before Word 2013 layout like text, but where it would run off the paper turned, the row
+/// breaks.
+#[test]
+fn a_turned_drawing_in_a_row_that_cant_split_stays_on_the_paper() {
+    use wordcraft_doc::para::{Anchor, Float, InlineObject, ShapeKind, Wrap};
+    // 560 pt of text, more than the 548 pt under the header row, all of it on the paper (620 pt).
+    let mut d = document(vec![header("H", 5), cant_split(body("B", 28)), body("C", 2)], 648.0, 14);
+    // In front of the text 540 pt down, 150 × 50 turned a quarter: its box ends at 590 pt, turned
+    // it ends at 640 pt, off the paper.
+    let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: 540.0, rot: 90.0, ..Default::default() };
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w: 150.0,
+        h: 50.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float,
+        story: None,
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    let at = Pos { story: StoryRef::Body, path: Path(vec![0, 1, 0, 0]), off: 0 };
+    d.insert_object(&at, shape, &Default::default()).unwrap();
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let mut shapes = 0;
+    for pg in &l.pages {
+        for it in &pg.items {
+            if let Placed::Shape { rect, spin, .. } = it {
+                shapes += 1;
+                let turned = spin.bounds(*rect);
+                assert!(turned.bottom() <= pg.h + 0.01, "the turned shape ends at {} on a {} page (box to {})", turned.bottom(), pg.h, rect.bottom());
+            }
+        }
+    }
+    assert_eq!(shapes, 1);
 }
 
 /// Nothing fits on any page, or almost nothing: layout ends, with every row on a page.

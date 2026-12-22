@@ -77,6 +77,9 @@ struct RowNode {
     /// It holds a paragraph's lines that an earlier page has too: the row is drawn again, as
     /// header rows are. A row going on from the page before holds what comes after those.
     again: bool,
+    /// It holds lines no earlier page has: the row's own, where it starts or goes on. A part read
+    /// over several pages can hold both, a header row going on and its copy on a later page.
+    own: bool,
     cells: Vec<CellNode>,
 }
 
@@ -112,7 +115,7 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
         if let Some((story, path)) = e.source
             && path.0.len() >= 4
         {
-            let again = e.line.is_some_and(|line| !seen.insert((story, path.clone(), line)));
+            let again = e.line.map(|line| !seen.insert((story, path.clone(), line)));
             insert_into_nodes(nodes, story, &path, (e.at.0, again), group);
         } else if let Some(group) = group {
             nodes.push(StructNode::Leaf(group));
@@ -148,6 +151,12 @@ fn header_rows(table: Option<&wordcraft_doc::Table>, rows: &[RowNode]) -> (usize
     (count, rows.iter().any(|r| r.again && r.index < count))
 }
 
+/// Whether `row` is only a copy of a header row, in a part whose header rows are drawn again
+/// ([`header_rows`]): not one that starts or goes on there, which has lines of its own.
+fn is_copy(row: &RowNode, (header_rows, repeated): (usize, bool)) -> bool {
+    repeated && row.index < header_rows && !row.own
+}
+
 /// `copy`: inside a repeated header row, drawn whole again on a later page, so not a part.
 fn part_starts(doc: &Document, nodes: &[StructNode], copy: bool, parts: &mut Parts) {
     for node in nodes {
@@ -160,15 +169,14 @@ fn part_starts(doc: &Document, nodes: &[StructNode], copy: bool, parts: &mut Par
             StructNode::Table(t) => t,
         };
         let key = (t.story, t.path.clone());
-        let (header_rows, repeated) = header_rows(doc.table(t.story, &t.path), &t.rows);
-        // A part starts at its first body row where header rows repeat at the top of the page.
+        let headers = header_rows(doc.table(t.story, &t.path), &t.rows);
+        // A part starts at its first row that isn't a copy of the header rows.
         if !copy {
-            let first =
-                t.rows.iter().map(|r| r.index).find(|&i| !repeated || i >= header_rows).or_else(|| t.rows.first().map(|r| r.index)).unwrap_or(0);
+            let first = t.rows.iter().find(|r| !is_copy(r, headers)).or_else(|| t.rows.first()).map_or(0, |r| r.index);
             parts.starts.entry(key).or_default().push_back(first);
         }
         for r in &t.rows {
-            let copy = copy || (repeated && r.index < header_rows);
+            let copy = copy || is_copy(r, headers);
             for c in &r.cells {
                 part_starts(doc, &c.children, copy, parts);
             }
@@ -176,7 +184,14 @@ fn part_starts(doc: &Document, nodes: &[StructNode], copy: bool, parts: &mut Par
     }
 }
 
-fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &DocPath, (page, again): (usize, bool), group: Option<TagGroup>) {
+/// `again`: whether the lines of the entry were read on an earlier page (`None` for no lines).
+fn insert_into_nodes(
+    mut nodes: &mut Vec<StructNode>,
+    story: StoryRef,
+    path: &DocPath,
+    (page, again): (usize, Option<bool>),
+    group: Option<TagGroup>,
+) {
     let mut k = 0usize;
     while k.saturating_add(3) < path.0.len() {
         let Some(prefix) = path.0.get(..=k) else { break };
@@ -206,12 +221,13 @@ fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &Do
         let row_pos = match table.rows.binary_search_by_key(&row_idx, |r| r.index) {
             Ok(pos) => pos,
             Err(pos) => {
-                table.rows.insert(pos, RowNode { index: row_idx, again: false, cells: Vec::new() });
+                table.rows.insert(pos, RowNode { index: row_idx, again: false, own: false, cells: Vec::new() });
                 pos
             }
         };
         let Some(row) = table.rows.get_mut(row_pos) else { return };
-        row.again |= again;
+        row.again |= again == Some(true);
+        row.own |= again == Some(false);
 
         let cell_pos = match row.cells.binary_search_by_key(&cell_idx, |c| c.index) {
             Ok(pos) => pos,
@@ -243,7 +259,7 @@ fn into_tag_group(doc: &Document, node: StructNode, copy: bool, parts: &mut Part
             // Only the unbroken run of header rows at the top of the table are headers, as layout
             // counts them (`take_while(|r| r.props.header)`); a row marked as a header further down
             // is a body row, so its cells get TD and not TH.
-            let (header_rows, repeated) = header_rows(doc_table, &t.rows);
+            let headers = header_rows(doc_table, &t.rows);
             // A table continued on a later page is split (`insert_into_nodes`): a row span stops
             // where the table's next part starts, but still reaches this part's last row, which the
             // next part holds too when that row breaks across the page.
@@ -255,9 +271,9 @@ fn into_tag_group(doc: &Document, node: StructNode, copy: bool, parts: &mut Part
                 .rows
                 .into_iter()
                 .map(|r| {
-                    let is_header = r.index < header_rows;
+                    let is_header = r.index < headers.0;
                     let room = until.map_or(u32::MAX, |u| u32::try_from(u.saturating_sub(r.index).max(1)).unwrap_or(u32::MAX));
-                    let cx = RowContext { doc, table: doc_table, index: r.index, is_header, room, copy: copy || (repeated && is_header) };
+                    let cx = RowContext { doc, table: doc_table, index: r.index, is_header, room, copy: copy || is_copy(&r, headers) };
                     let cell_nodes = build_row_cells(&cx, r, parts, &mut covered);
                     Node::Group(TagGroup::with_children(Tag::TR, cell_nodes))
                 })

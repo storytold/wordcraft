@@ -5170,6 +5170,49 @@ fn header_rows_alone_on_a_page_repeat_or_go_on_in_the_next_parts() {
     assert_eq!(got, ["Table[TR[TH TH] TR[TD(2) TD] TR[TD]]", "Table[TR[TH TH] TR[TD TD]]"]);
 }
 
+/// Only the first page's footer holds a link, so the parts of the next pages are read as one: it
+/// holds the second header row, which goes on there alone from the page before, and on the page
+/// after the copies of both. The second is not taken for a copy: the first part ends above it,
+/// so the merge down the two header rows doesn't span out of that part.
+#[test]
+fn a_header_row_going_on_is_told_from_the_copies_read_in_the_same_part() {
+    use wordcraft_doc::props::{HeightRule, LineSpacing, RowProps, VMerge};
+    use wordcraft_doc::{Cell, Row};
+
+    let merged = |vmerge, text| {
+        let mut c = Cell::with_text(text);
+        c.props.vmerge = vmerge;
+        c
+    };
+    let high = |height: f32, header, cells| Row {
+        props: RowProps { height: Some(height), height_rule: HeightRule::Exact, header, ..Default::default() },
+        cells,
+        ..Default::default()
+    };
+    let one = |h| high(h, false, vec![Cell::with_text("a"), Cell::with_text("b")]);
+    let mut d = Document::new();
+    d.settings.compat_mode = Some(14);
+    let link = CharProps { link: Some("https://footer.example.com".into()), ..Default::default() };
+    let footer = d.add_part(wordcraft_doc::PartKind::Footer, vec![para_block(Paragraph::with_text("Footer site", link))]);
+    d.last_section.title_page = true;
+    d.last_section.footers.first = Some(footer);
+    let mut before = Paragraph::with_text("Before", CharProps::default());
+    before.props.line_spacing = Some(LineSpacing::Exactly(300.0));
+    before.props.space_before = Some(0.0);
+    before.props.space_after = Some(0.0);
+    let rows = vec![
+        high(200.0, true, vec![merged(VMerge::Restart, "m"), Cell::with_text("1")]),
+        high(200.0, true, vec![merged(VMerge::Continue, ""), Cell::with_text("2")]),
+        one(400.0),
+        one(200.0),
+    ];
+    let table = Table { grid: vec![200.0, 200.0], rows, ..Default::default() };
+    d.body = vec![para_block(before), Arc::new(Block::Table(table))];
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+    assert_eq!(hayro_syntax::Pdf::new(bytes).unwrap().pages().len(), 3, "the first header row alone on page 1, both repeat on page 3");
+    assert_eq!(table_tags(&d), ["Table[TR[TH TH]]", "Table[TR[TH(2) TH] TR[TH] TR[TD TD] TR[TD TD]]"]);
+}
+
 /// When a row breaks across pages and header or footer links split the table into parts, the
 /// second Table part's TR still emits empty TD cells for columns that finished on page 1 so the
 /// continuing cells stay in their columns (#10164).
