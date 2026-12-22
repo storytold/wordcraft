@@ -115,7 +115,7 @@ pub struct CanvasState {
     /// Whether the page had the keyboard when the window's last pass ended: another window's menu reads it, since egui's
     /// focus is per viewport ([`WordApp::page_has_keys`]).
     pub(crate) page_has_keys: bool,
-    /// The page asks for the keyboard between this pass and the next ([`CanvasState::focus_page_after_pass`]): always
+    /// The page asks for the keyboard as the window's next pass starts ([`CanvasState::focus_page_after_pass`]): always
     /// (no ids), or only while focus is still on one of the ids.
     focus_after_pass: Option<Vec<egui::Id>>,
     /// Where the page view put its pages (page, place in screen points) the last time two passes running put
@@ -385,10 +385,15 @@ impl CanvasState {
         }
     }
 
-    /// Makes the request [`focus_page_after_pass`](Self::focus_page_after_pass) kept, between passes: the framework
-    /// takes it at the next pass's begin.
+    /// Makes the request [`focus_page_after_pass`](Self::focus_page_after_pass) kept, as the window's next pass starts.
+    /// Not between frames: focus is kept per viewport, and the one current then is the root's, which on most desktops
+    /// shows no document (docs/adr/0001-hidden-root-window.md).
     pub(crate) fn take_focus_after_pass(&mut self, ctx: &egui::Context) {
         let Some(ids) = self.focus_after_pass.take() else { return };
+        // Inside a pass a request outranks the pass's press. This press is newer: a field it is on takes the focus.
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            return;
+        }
         let focused = ctx.memory(|m| m.focused());
         if ids.is_empty() || ids.iter().any(|id| focused == Some(*id) || focus::has(ctx, *id)) {
             self.focus_page(ctx);

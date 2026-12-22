@@ -1594,6 +1594,38 @@ fn windowless_root_draws_every_document_in_a_child_and_closes_exactly_the_reques
     assert_eq!(a.window_count(), 1);
 }
 
+/// With the windowless root (macOS, Windows, Wayland) a document's page is in a child viewport, and focus is kept per
+/// viewport. A click on a ribbon tab gives the page the keyboard back there too, so typing goes on in the document: in
+/// the body, then in the footnote the tab's button makes.
+#[test]
+fn typing_after_a_ribbon_tab_click_goes_into_a_child_windows_document() {
+    let mut rig = Rig::windowless();
+    let mut a = app("Body");
+    // The size the first window opens at has room for the tab's buttons.
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 920.0));
+    rig.kit.child_info(ViewportInfo { focused: Some(true), inner_rect: Some(rect), outer_rect: Some(rect), ..Default::default() });
+    let mut frame = |a: &mut WordApp, events| rig.frame_with_reported_info(a, Vec::new(), events);
+    frame(&mut a, vec![]);
+    frame(&mut a, vec![]);
+    assert_ne!(a.active_viewport(), ViewportId::ROOT);
+    let mut click_and_type = |a: &mut WordApp, name: &str, typed: &str| {
+        let controls = a.chrome.last_ribbon.as_ref().and_then(|ribbon| ribbon.controls.clone()).expect("the window shows a ribbon");
+        let called = |said: &str| said.split_whitespace().eq(name.split_whitespace());
+        let shown = controls.elements.iter().find(|e| e.facts.as_ref().and_then(|f| f.name.as_deref()).is_some_and(called));
+        let pos = shown.unwrap_or_else(|| panic!("the ribbon shows {name}")).rect.center();
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        for events in [vec![egui::Event::PointerMoved(pos), button(true)], vec![button(false)], vec![], vec![egui::Event::Text(typed.into())]] {
+            frame(a, events);
+        }
+    };
+    click_and_type(&mut a, "References", " text");
+    assert_eq!(text(&a), "Body text", "the typing after the tab click goes on in the body");
+    click_and_type(&mut a, "Insert Footnote", "A note");
+    let note = a.session.sel.focus.story;
+    assert_ne!(note, StoryRef::Body, "the caret is in the new note");
+    assert!(a.session.doc.plain_text(note).contains("A note"), "and the typing goes there");
+}
+
 /// #10142: releases from separate ribbon passes can share a single app command drain.
 #[test]
 fn queued_format_painter_clicks_keep_their_originating_windows() {
