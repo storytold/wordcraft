@@ -1139,12 +1139,40 @@ fn table_shading_split_keeps_palette_and_apply_separate() {
     assert_eq!(first_cell_shading(h.state()), Some(red), "No Color is undone in one step");
 }
 
+/// Red and green: the name that Highlight takes, the hex that the other colour commands take, and the painted colour.
+const RED_AND_GREEN: [(&str, &str, [u8; 3]); 2] = [("red", "FF0000", [255, 0, 0]), ("green", "00FF00", [0, 255, 0])];
+
+/// The bars on the button named `name`, by colour: its strongly coloured rectangles, each of one exact colour. The icon's
+/// ink and its soft tint count as no colour, and a coloured drawing as many. Read from the rendered window, since a part
+/// of the icon's file is only pixels of its texture.
+fn bars(h: &mut Harness, name: &str) -> Vec<[u8; 3]> {
+    let image = h.render().unwrap();
+    let at = named_rect(h, name) * h.ctx.pixels_per_point();
+    let (mut bars, mut above) = (Vec::new(), Vec::new());
+    for y in at.top() as u32..at.bottom() as u32 {
+        // The row's stretches of one strong colour: the colour, the first and the last column.
+        let mut row: Vec<([u8; 3], u32, u32)> = Vec::new();
+        for x in at.left() as u32..at.right() as u32 {
+            let [r, g, b, _] = image.get_pixel(x, y).0;
+            if r.max(g).max(b) - r.min(g).min(b) <= 96 {
+                continue;
+            }
+            match row.last_mut() {
+                Some((color, _, last)) if *color == [r, g, b] && *last + 1 == x => *last = x,
+                _ => row.push(([r, g, b], x, x)),
+            }
+        }
+        // A stretch that is not the same as one in the row above starts a new rectangle.
+        bars.extend(row.iter().filter(|stretch| !above.contains(*stretch)).map(|stretch| stretch.0));
+        above = row;
+    }
+    bars
+}
+
 /// #1282: Highlight, Shading, Shape Fill and Draw › Highlighter show one bar, in the colour the button has now. The
-/// icon's file draws no bar of its own beside it, which would keep its colour whatever is chosen. Read from the rendered
-/// window, since a part of the icon's file is only pixels of its texture.
+/// icon's file draws no bar of its own beside it, which would keep its colour whatever is chosen.
 #[test]
 fn a_colour_buttons_bar_is_the_only_colour_on_it_and_follows_a_change() {
-    use std::collections::BTreeSet;
     type Choose = fn(&mut WordApp, &str, &str);
     let buttons: [(&str, &str, Choose); 4] = [
         ("Home", "Text Highlight Color", |app, name, _| app.canvas.last_highlight = name.into()),
@@ -1157,12 +1185,6 @@ fn a_colour_buttons_bar_is_the_only_colour_on_it_and_follows_a_change() {
             app.run("draw.select", json!({})).unwrap();
         }),
     ];
-    // The channels that lead in a strong colour, so that a bar's soft edge counts as the bar's colour; `None` for the
-    // icon's ink and its soft tint.
-    let hue = |[r, g, b]: [u8; 3]| {
-        let (low, high) = (r.min(g).min(b), r.max(g).max(b));
-        (high - low > 96).then(|| [r, g, b].map(|channel| channel > low.midpoint(high)))
-    };
     let _gpu = crate::table_resize::tests::gpu_turn();
     let mut wrong = Vec::new();
     for (tab, button, choose) in buttons {
@@ -1171,21 +1193,12 @@ fn a_colour_buttons_bar_is_the_only_colour_on_it_and_follows_a_change() {
             app.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
         }
         let mut h = tab_harness(app, tab);
-        for name in ["red", "green"] {
-            let colour = wordcraft_doc::props::Highlight::from_ooxml(name).rgb().unwrap();
-            choose(h.state_mut(), name, &colour.hex());
+        for (name, hex, color) in RED_AND_GREEN {
+            choose(h.state_mut(), name, hex);
             crate::test_harness::frames(&mut h, 3);
-            let image = h.render().unwrap();
-            let at = named_rect(&h, button) * h.ctx.pixels_per_point();
-            let painted: BTreeSet<_> = (at.top() as u32..at.bottom() as u32)
-                .flat_map(|y| (at.left() as u32..at.right() as u32).map(move |x| (x, y)))
-                .filter_map(|(x, y)| {
-                    let [r, g, b, _] = image.get_pixel(x, y).0;
-                    hue([r, g, b])
-                })
-                .collect();
-            if painted != BTreeSet::from_iter(hue([colour.0, colour.1, colour.2])) {
-                wrong.push(format!("{button} in {name} paints strong colours led by [r, g, b]: {painted:?}"));
+            let painted = bars(&mut h, button);
+            if painted != [color] {
+                wrong.push(format!("{button} in {name} has bars in {painted:?}"));
             }
         }
     }
