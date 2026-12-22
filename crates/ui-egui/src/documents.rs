@@ -217,8 +217,12 @@ impl WordApp {
         if self.has_document() && (self.document_unsaved_by_id(active) || self.document_has_comment_drafts(active)) {
             out.push(active);
         }
+        let parked_vba = self.windows.dirty_vba_documents();
         for d in self.session.documents() {
-            if d.id != active && Some(d.id) != self.no_document && (self.document_unsaved_by_id(d.id) || self.document_has_comment_drafts(d.id)) {
+            if d.id != active
+                && Some(d.id) != self.no_document
+                && (self.document_unsaved_by_id(d.id) || self.document_has_comment_drafts(d.id) || parked_vba.contains(&d.id))
+            {
                 out.push(d.id);
             }
         }

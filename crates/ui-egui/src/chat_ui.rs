@@ -37,6 +37,8 @@ pub struct ChatUi {
     seen: (u64, Option<String>, Option<i64>),
     /// Every message id counted as seen in the current document.
     seen_ids: std::collections::HashSet<String>,
+    /// Per-document (seen, seen_ids, unread, flash_until) restored on switch.
+    states: std::collections::HashMap<u64, ((u64, Option<String>, Option<i64>), std::collections::HashSet<String>, usize, f64)>,
     /// Draft, reply and edit targets per document, so a window switch does not mix them.
     compositions: std::collections::HashMap<u64, (String, Option<String>, Option<String>)>,
     /// New messages from others since the panel was last open.
@@ -97,12 +99,24 @@ pub fn track(app: &mut WordApp) {
     let st = &mut app.collab.chat;
     let (seen_doc, seen_last, seen_cleared) = st.seen.clone();
     if seen_doc != doc || seen_cleared != cleared {
-        // Another document, or the chat was cleared: start counting from here.
-        st.seen = (doc, last, cleared);
-        st.seen_ids = app.session.doc.chat.messages.iter().map(|m| m.id.clone()).collect();
-        st.unread = 0;
-        st.flash_until = 0.0;
-        if seen_doc != doc {
+        let switching = seen_doc != doc;
+        if switching && seen_doc != 0 && seen_cleared == cleared {
+            st.states.insert(seen_doc, (st.seen.clone(), st.seen_ids.clone(), st.unread, st.flash_until));
+        }
+        // Another document, or the chat was cleared: restore that document's state or start
+        // counting from here.
+        if switching && let Some((seen, ids, unread, flash)) = st.states.remove(&doc) {
+            st.seen = seen;
+            st.seen_ids = ids;
+            st.unread = unread;
+            st.flash_until = flash;
+        } else {
+            st.seen = (doc, last, cleared);
+            st.seen_ids = app.session.doc.chat.messages.iter().map(|m| m.id.clone()).collect();
+            st.unread = 0;
+            st.flash_until = 0.0;
+        }
+        if switching {
             let old = (std::mem::take(&mut st.draft), st.reply_to.take(), st.editing.take());
             if seen_doc != 0 {
                 st.compositions.insert(seen_doc, old);

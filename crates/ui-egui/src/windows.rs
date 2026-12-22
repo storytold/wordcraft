@@ -123,6 +123,24 @@ pub struct Windows {
 }
 
 impl Windows {
+    /// Documents whose parked native window holds unsaved VBA editor drafts.
+    pub(crate) fn dirty_vba_documents(&self) -> Vec<u64> {
+        self.list
+            .iter()
+            .filter_map(|(_, w)| {
+                let ui = w.ui.as_ref()?;
+                match &ui.dialog {
+                    Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e)))
+                        if e.dirty || !e.parked.is_empty() =>
+                    {
+                        Some(w.doc)
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     /// One window, showing document `doc`.
     pub(crate) fn new(doc: u64) -> Windows {
         let mut list = WindowList::new();
