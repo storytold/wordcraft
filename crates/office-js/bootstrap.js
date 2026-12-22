@@ -57,6 +57,22 @@
       }
       return setAttribute.call(this, name, value);
     };
+    // document.write parses synchronously, before MutationObserver runs: rewrite matching
+    // Office.js script tags in the written markup first.
+    var realWrite = document.write, realWriteln = document.writeln;
+    function rewriteMarkup(markup) {
+      return String(markup).replace(/<script\b[^>]*\bsrc\s*=\s*(["'])([^"']*)\1[^>]*>/gi, function (tag, q, src) {
+        return isOfficeJs(src) ? tag.split(src).join(EMPTY) : tag;
+      });
+    }
+    document.write = function () {
+      var args = Array.prototype.map.call(arguments, rewriteMarkup);
+      return realWrite.apply(document, args);
+    };
+    document.writeln = function () {
+      var args = Array.prototype.map.call(arguments, rewriteMarkup);
+      return realWriteln.apply(document, args);
+    };
     // Scripts in the page's HTML: the parser inserts the element, and observers run before it
     // runs the script (at the end tag), so the source can still change.
     if (typeof MutationObserver === "function") {

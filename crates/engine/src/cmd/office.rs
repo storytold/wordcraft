@@ -1379,7 +1379,7 @@ fn call(s: &mut Session, addin: &str, obj: &Obj, method: &str, args: &[Value]) -
                 && r.contains(&before.anchor)
                 && r.contains(&before.focus)
             {
-                before = Selection { anchor: r.content_start(), focus: r.end.clone() };
+                before = crate::Selection { anchor: r.content_start(), focus: r.end.clone() };
             }
             let body = before.anchor.story == StoryRef::Body && before.focus.story == StoryRef::Body;
             let had_break = text.contains(['\n', '\r', '\u{2029}']);

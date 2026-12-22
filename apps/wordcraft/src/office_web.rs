@@ -191,8 +191,10 @@ impl Host {
                             Ok(g) => g,
                             Err(p) => p.into_inner(),
                         };
-                        if q.len() < 10_000 {
-                            q.push((k.clone(), req.into_body()));
+                        let body = req.into_body();
+                        let queued: usize = q.iter().map(|(_, m)| m.len()).sum();
+                        if q.len() < 10_000 && queued.saturating_add(body.len()) <= 32 << 20 {
+                            q.push((k.clone(), body));
                         }
                     });
                 if let Some(lib) = &library {
