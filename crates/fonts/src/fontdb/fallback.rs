@@ -9,6 +9,10 @@ use super::{Arc, FontDb};
 #[cfg(not(target_arch = "wasm32"))]
 use super::{HashMap, Ordering};
 
+fn only_ballot_boxes(chars: &[char]) -> bool {
+    !chars.is_empty() && chars.iter().all(|c| BALLOT_BOXES.contains(c))
+}
+
 impl FontDb {
     /// First face (fallback family first, then load order) that covers `c`; on native, system
     /// fonts are cataloged and loaded lazily the first time no loaded face covers a character.
@@ -29,11 +33,7 @@ impl FontDb {
             _ => "Italic",
         };
         let styled = self.face(&base.family, style);
-        Some(if styled.family.eq_ignore_ascii_case(&base.family) && styled_covers(&styled, &base, &[c]) && styled.id != exclude {
-            styled
-        } else {
-            base
-        })
+        Some(if styled.id != exclude && styled.can_style_fallback(&base, &[c]) { styled } else { base })
     }
 
     /// The fallback search, cached per (character, excluded face) until loaded faces or font
@@ -75,7 +75,7 @@ impl FontDb {
         if let Some(face) = self.circle_fallback(c, exclude) {
             return (Some(face), self.read_faces().len());
         }
-        if let Some((face, n)) = self.ballot_box_fallback(c, exclude) {
+        if let Some((face, n)) = self.ballot_box_fallback(&[c], exclude) {
             return (Some(face), n);
         }
         let (found, n) = self.loaded_fallback(c, exclude);
@@ -105,15 +105,15 @@ impl FontDb {
         find()
     }
 
-    /// A ballot box (☐ ☑ ☒, a check box's symbols) the face lacks: the first of the symbol faces
+    /// For a set of only ballot boxes (☐ ☑ ☒), use the first of the symbol faces
     /// ([`crate::word::SYMBOL`], in that order) that has all three, so a check box looks the same
     /// ticked and unticked (#7863). The UI fallback has ☐, drawn with a drop shadow, and ☑ but no
     /// ☒, which put a box's two states in different fonts. `None` when no listed face has all
     /// three: the ordinary fallback then. With the face, the number of loaded faces before the
     /// search: a face loaded during it (by it, or by another thread for a family it had passed)
     /// leaves that number behind, so the answer isn't cached for the new face list.
-    fn ballot_box_fallback(&self, c: char, exclude: u32) -> Option<(Arc<FontFace>, usize)> {
-        if !BALLOT_BOXES.contains(&c) {
+    fn ballot_box_fallback(&self, chars: &[char], exclude: u32) -> Option<(Arc<FontFace>, usize)> {
+        if !only_ballot_boxes(chars) {
             return None;
         }
         let n = self.read_faces().len();
@@ -240,9 +240,8 @@ impl FontDb {
     /// The face for a run, and the number of loaded faces the search last chose from.
     fn search_run(&self, chars: &[char], exclude: u32, bold: bool, italic: bool) -> (Option<Arc<FontFace>>, usize) {
         // A run of ballot boxes draws in their one face, as each of them alone does (#7863).
-        let ballot = chars.first().filter(|_| chars.iter().all(|c| BALLOT_BOXES.contains(c))).and_then(|c| self.ballot_box_fallback(*c, exclude));
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-        let (mut base, mut checked) = match ballot {
+        let (mut base, mut checked) = match self.ballot_box_fallback(chars, exclude) {
             Some((face, n)) => (Some(face), n),
             None => self.loaded_covering(chars, exclude),
         };
@@ -289,11 +288,7 @@ impl FontDb {
         if let Some(hook) = self.run_style_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             hook(self);
         }
-        let face = if styled.family.eq_ignore_ascii_case(&base.family) && styled_covers(&styled, &base, chars) && styled.id != exclude {
-            styled
-        } else {
-            base
-        };
+        let face = if styled.id != exclude && styled.can_style_fallback(&base, chars) { styled } else { base };
         (Some(face), checked)
     }
 
@@ -309,7 +304,8 @@ impl FontDb {
         (found, faces.len())
     }
 
-    /// First face covering all characters in `chars`, preferring faces matching `prefer_serif`
+    /// When only ballot boxes are missing, use the same symbol face as body text (#8506).
+    /// Otherwise pick the first face covering all characters in `chars`, preferring faces matching `prefer_serif`
     /// (so a diagram maintains a consistent fallback face across its nodes matching the
     /// diagram's primary style, #5672). Does not alter body text fallback ordering. Cached until
     /// the loaded faces or font database generation changes, so page redraws do not repeat system scans.
@@ -369,6 +365,9 @@ impl FontDb {
     fn search_diagram(&self, chars: &[char], exclude: u32, prefer_serif: bool) -> (Option<Arc<FontFace>>, usize) {
         #[cfg(test)]
         self.diagram_searches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some((face, n)) = self.ballot_box_fallback(chars, exclude) {
+            return (Some(face), n);
+        }
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let (mut base, mut checked) = self.loaded_diagram_covering(chars, exclude, prefer_serif);
         #[cfg(not(target_arch = "wasm32"))]
@@ -594,6 +593,11 @@ impl FontDb {
             if !maps_all(file.ranges(reads)) {
                 continue;
             }
+            // A character loads one file of the family: its most regular style that maps them too,
+            // not the file path order reaches first (`NotoSansSinhala-Black.ttf` sorts before
+            // `NotoSansSinhala-Regular.ttf`, #7065).
+            let i = if whole_family { i } else { self.most_regular_sibling(files, reads, i, &maps_all) };
+            let Some(file) = files.get_mut(i) else { continue };
             // The file maps them: load it (once; its faces are loaded fonts from now on).
             file.used = true;
             if whole_family && let Some(name) = self.read_catalog().iter().find(|e| e.path == file.path).map(|e| e.family.clone()) {
@@ -621,12 +625,52 @@ impl FontDb {
         }
         false
     }
+
+    /// The index of the not yet loaded file of `files[i]`'s family that maps the characters
+    /// (`maps_all`) in the style nearest an upright regular of normal width; `i` when none is
+    /// nearer. Only the family's files' character maps are read.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn most_regular_sibling(&self, files: &mut [IndexedFile], reads: &mut usize, i: usize, maps_all: &dyn Fn(&[(u32, u32)]) -> bool) -> usize {
+        let Some(path) = files.get(i).map(|f| f.path.clone()) else { return i };
+        // The family's files and their distance from Regular, read before any character map.
+        let styles: HashMap<std::path::PathBuf, f32> = {
+            let catalog = self.read_catalog();
+            let Some(family) = catalog.iter().find(|e| e.path == path).map(|e| e.family.clone()) else { return i };
+            catalog.iter().filter(|e| e.family.eq_ignore_ascii_case(&family)).map(|e| (e.path.clone(), distance_from_regular(&e.style))).collect()
+        };
+        let Some(&first) = styles.get(&path) else { return i };
+        let mut best = (i, first);
+        for (j, f) in files.iter_mut().enumerate() {
+            let Some(&d) = styles.get(&f.path).filter(|d| **d < best.1) else { continue };
+            if j != i && !f.used && maps_all(f.ranges(reads)) {
+                best = (j, d);
+            }
+        }
+        best.0
+    }
 }
 
-/// Can `styled`, a bold or italic face of `base`'s family, draw `chars` in its place? It must map
-/// them all, and all three ballot boxes when they are ballot boxes and `base` has all three, so a
-/// check box's states stay in one face in bold or italic text too (#7863).
-fn styled_covers(styled: &FontFace, base: &FontFace, chars: &[char]) -> bool {
-    let boxes = chars.iter().all(|c| BALLOT_BOXES.contains(c)) && BALLOT_BOXES.iter().all(|b| base.covers(*b));
-    chars.iter().chain(BALLOT_BOXES.iter().filter(|_| boxes)).all(|c| styled.covers(*c))
+/// How far a style name is from an upright regular of normal width: weight first, a width
+/// (Condensed, Expanded…) and a slant further.
+#[cfg(not(target_arch = "wasm32"))]
+fn distance_from_regular(style: &str) -> f32 {
+    let s = super::names::norm(style);
+    let width = ["condensed", "narrow", "compressed", "expanded", "extended", "wide"].iter().any(|w| s.contains(w));
+    (super::names::style_weight(style) - 400.0).abs()
+        + if width { 1000.0 } else { 0.0 }
+        + if super::names::style_italic(style) { 2000.0 } else { 0.0 }
+}
+
+impl FontFace {
+    /// Can this style of the fallback family draw the run? When the base covers all three
+    /// check box states, keep them in one face in bold and italic text too (#7863).
+    pub fn can_style_fallback(&self, base: &Self, chars: &[char]) -> bool {
+        if !self.family.eq_ignore_ascii_case(&base.family) {
+            return false;
+        }
+        if only_ballot_boxes(chars) && BALLOT_BOXES.iter().all(|b| base.covers(*b)) {
+            return BALLOT_BOXES.iter().all(|b| self.covers(*b));
+        }
+        chars.iter().all(|c| self.covers(*c))
+    }
 }
