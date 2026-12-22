@@ -31,9 +31,15 @@ pub(super) fn draw(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             ("pencil", "Pencil", "draw.pencil", mode == DrawMode::Pen(InkTool::Pencil) && custom.is_none()),
             ("highlight", "Highlighter", "draw.highlighter", mode == DrawMode::Pen(InkTool::Highlighter) && custom.is_none()),
         ] {
+            let mut icon = crate::icons::spec(key);
+            // The Highlighter shows the colour it draws in, as a pen of the gallery does.
+            if key == "highlight" {
+                let pen = app.session.view.draw.highlighter;
+                icon = icon.with_mark(pen_bar(pen.color, pen.width));
+            }
             ToggleButton::command(CommandRef::with_params(id, json!({})))
                 .label(crate::tl!(label))
-                .icon(crate::icons::spec(key))
+                .icon(icon)
                 .arrangement(Arrangement::Stacked)
                 .selected(on)
                 .show(ui);
@@ -155,6 +161,11 @@ fn update_gallery_pen(app: &mut WordApp, custom: Option<usize>, tool: wordcraft_
     }
 }
 
+/// The bar under a pen's icon: the pen's colour, as thick as the pen up to a limit.
+fn pen_bar(color: wordcraft_doc::Rgb, width: f32) -> IconMark {
+    IconMark::weighted_bar(DataColor::new(egui::Color32::from_rgb(color.0, color.1, color.2)), (width * 0.6).clamp(1.5, 8.0))
+}
+
 /// A pen of the gallery: its kind's icon over a bar of its colour and thickness; a click picks it
 /// up, right-click offers Remove Pen.
 fn gallery_pen(ui: &mut egui::Ui, i: usize, pen: wordcraft_engine::cmd::draw::CustomPen, active: bool) {
@@ -163,17 +174,16 @@ fn gallery_pen(ui: &mut egui::Ui, i: usize, pen: wordcraft_engine::cmd::draw::Cu
         InkTool::Pencil => ("pencil", crate::tl!("Pencil")),
         InkTool::Highlighter => ("highlight", crate::tl!("Highlighter")),
     };
-    let color = egui::Color32::from_rgb(pen.color.0, pen.color.1, pen.color.2);
-    let bar = (pen.width * 0.6).clamp(1.5, 8.0);
     let size = crate::i18n::fmt(crate::tl!("{n} pt"), &[("n", &pen.width.to_string())]);
     let tip = format!("{kind}: {size}, #{}", pen.color.hex());
     let response = ToggleButton::command(CommandRef::with_params(pen_command(pen.kind), json!({"color": pen.color.hex(), "width": pen.width})))
         .label(kind)
-        .icon(crate::icons::spec(glyph).with_mark(IconMark::weighted_bar(DataColor::new(color), bar)))
+        .icon(crate::icons::spec(glyph).with_mark(pen_bar(pen.color, pen.width)))
         .arrangement(Arrangement::Stacked)
         .tooltip(tip)
         .selected(active)
         .show(ui)
+        .edit
         .response;
     Menu::context(crate::tl!("Remove Pen"), &response).show(ui, |ui, _| {
         MenuItem::command(CommandRef::with_params("draw.removePen", json!({"index": i}))).label(crate::tl!("Remove Pen")).show(ui);

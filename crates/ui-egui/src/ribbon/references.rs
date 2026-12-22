@@ -139,7 +139,12 @@ pub(super) fn references(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             for (key, label, tip, id) in [
                 ("tableOfFigures", "Insert Table of Figures", "Insert Table of Figures", "references.tableOfFigures"),
-                ("update", "Update Table", "Update Table of Figures", "references.updateFigures"),
+                (
+                    "update",
+                    "Update Generated Lists",
+                    "Refreshes generated caption lists for Figures, Tables, and Equations, plus the Bibliography, Index, and Table of Authorities. Heading-based Tables of Contents are updated separately.",
+                    "references.updateFigures",
+                ),
                 ("crossRef", "Cross-reference", "Cross-reference", "insert.crossReference"),
             ] {
                 Button::command(CommandRef::with_params(id, json!({})))
