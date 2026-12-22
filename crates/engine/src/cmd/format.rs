@@ -308,7 +308,8 @@ fn apply_to(s: &mut Session, target: fn(&Session) -> Option<(Pos, Pos)>, f: &dyn
 }
 
 /// Resolved target formatting, sampled up to a paragraph/column-row boundary after 10,000 runs.
-/// Empty targets use pending caret formatting or the selected text box paragraph mark.
+/// A selection containing only paragraph breaks uses their marks. Empty targets use pending
+/// caret formatting or the selected text box paragraph mark.
 fn resolved(s: &Session) -> Vec<ResolvedChar> {
     let mut out = Vec::new();
     if let Some(rows) = column_rows(s) {
@@ -351,6 +352,15 @@ fn resolved(s: &Session) -> Vec<ResolvedChar> {
         }
         if out.len() > 10_000 {
             break;
+        }
+    }
+    if out.is_empty() && a.path != b.path && selected_text_box(s).is_none() {
+        // A break belongs to the paragraph it ends. The focus can be in the next paragraph,
+        // whose formatting would be unrelated, and several successive breaks can differ.
+        for path in s.doc.para_paths_in(&a, &b).into_iter().take(10_001) {
+            if let Some(p) = s.doc.para(a.story, &path) {
+                out.push(s.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark));
+            }
         }
     }
     if out.is_empty() {
@@ -929,7 +939,21 @@ fn reset_char(s: &mut Session, _: &Value) -> CmdResult {
 
 fn char_style(s: &mut Session, v: &Value) -> CmdResult {
     let st = p::req_str(v, "style")?;
-    let id = s.doc.styles.find(st).map(|x| x.id.clone()).ok_or_else(|| CmdError::Params(format!("no style `{st}`")))?;
+    use wordcraft_doc::styles::StyleKind;
+    let style = s.doc.styles.find(st).ok_or_else(|| CmdError::Params(format!("no style `{st}`")))?;
+    // A run's style must be a character style (ECMA-376 §17.3.2.29); a linked paragraph style
+    // gives its character half, as Apply Styles does on part of a paragraph.
+    let linked = || style.linked.as_deref().and_then(|l| s.doc.styles.get(l)).filter(|l| l.kind == StyleKind::Character);
+    let id = match style.kind {
+        StyleKind::Character => style.id.clone(),
+        StyleKind::Paragraph if let Some(l) = linked() => {
+            let id = l.id.clone();
+            // The outer command checks the requested style; check the one applied as well.
+            crate::cmd::protect::check_before(s, "format.charStyle", &json!({"style": id}))?;
+            id
+        }
+        _ => return Err(CmdError::Params(format!("`{st}` is not a character style"))),
+    };
     apply(s, &|c| c.style = Some(id.clone()))
 }
 
