@@ -177,6 +177,14 @@ fn undo_in_a_document_that_was_never_saved_stays_unsaved() {
     s.dirty = true;
     edit_and_undo(&mut s);
     assert!(s.dirty);
+
+    // Compare's new document takes the place of the one compared, and has no file either.
+    let mut s = Session::new(Document::new());
+    run(&mut s, "file.open", json!({"path": "a host's name.dotx", "data": bytes}));
+    run(&mut s, "review.compare", json!({"text": "Revised", "showIn": "new"}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text(&s), OPENED);
+    assert!(s.dirty, "untitled");
 }
 
 #[test]
