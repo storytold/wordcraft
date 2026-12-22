@@ -338,7 +338,7 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
     if not decl:
         errors.append(f'{name}::{func}: bounded consumption has no observation contract: {uses}')
         return record()
-    data=dict(re.findall(r'(\w+)\s*:\s*"((?:\\.|[^"\\])*)"\s*;',declaration))
+    data=dict(re.findall(r'\b(\w+)\s*:\s*"((?:\\.|[^"\\])*)"\s*;',declaration))
     required={'rules','collections','scope','loss','fallback','package_loss'}
     if set(data)!=required or any(not data.get(k,'').strip() for k in required):
         errors.append(f'{name}::{func}: missing contract field/fallback')
