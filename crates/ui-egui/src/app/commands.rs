@@ -180,7 +180,6 @@ impl WordApp {
         let r = self.execute_command(id, params, false);
         if let Some(d) = deferred
             && open_path.as_deref() == Some(d.path.as_str())
-            && !self.plugin_open.iter().any(|x| x.path == d.path)
         {
             self.plugin_open.push(d);
         }

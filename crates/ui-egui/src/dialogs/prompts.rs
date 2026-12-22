@@ -47,6 +47,7 @@ pub(super) struct PasswordReply {
 pub(super) struct PasswordPrompt {
     ask: Ask,
     error: Option<String>,
+    token: u64,
 }
 
 impl PasswordPrompt {
@@ -62,7 +63,7 @@ impl StackDialog for PasswordPrompt {
     type Result = PasswordReply;
 
     fn id(&self) -> DialogId {
-        dialog_id(self.key_name())
+        dialog_id(&format!("{}-{}", self.key_name(), self.token))
     }
 
     fn key(&self) -> Option<&str> {
@@ -95,7 +96,9 @@ impl StackDialog for PasswordPrompt {
 }
 
 fn open_prompt(app: &mut WordApp, parent: Option<DialogId>, ask: Ask, error: Option<String>) -> DialogId {
-    open_with(app, parent, PasswordPrompt { ask, error }, DialogHooks { prepare: None, settle: settle_password })
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    open_with(app, parent, PasswordPrompt { ask, error, token }, DialogHooks { prepare: None, settle: settle_password })
 }
 
 /// Asks for the password of `name`; once given, `then` runs again with `params` and the password.
