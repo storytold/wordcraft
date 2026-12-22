@@ -390,8 +390,10 @@ impl CanvasState {
     /// shows no document (docs/adr/0001-hidden-root-window.md).
     pub(crate) fn take_focus_after_pass(&mut self, ctx: &egui::Context) {
         let Some(ids) = self.focus_after_pass.take() else { return };
-        // Inside a pass a request outranks the pass's press. This press is newer: a field it is on takes the focus.
+        // Inside a pass a request outranks the pass's press. This press is newer: a field it is on takes the focus, so
+        // the retry a dialog's close kept beside the request goes too (`show_pages` would make it in this pass).
         if ctx.input(|i| i.pointer.any_pressed()) {
+            self.focus_pending = false;
             return;
         }
         let focused = ctx.memory(|m| m.focused());
