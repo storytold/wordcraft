@@ -609,9 +609,12 @@ impl FontDb {
     }
 
     /// Remove the user fonts that added `family` (a typographic or legacy family name): their
-    /// faces leave the font list and their stored files are deleted. Text set in the family falls
-    /// back as for any font that isn't installed. Bundled and system fonts can't be removed.
+    /// faces leave the font list and their stored files are deleted, once checked to hold them. Text
+    /// set in the family falls back as for any font that isn't installed. Bundled and system fonts
+    /// can't be removed.
     pub fn remove_user_font(&self, family: &str) -> Result<Vec<UserFont>, UserFontError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check_named(family);
         let mut user = self.write_user();
         let ids: Vec<u32> = {
             let faces = self.read_faces();
@@ -646,6 +649,20 @@ impl FontDb {
         }
         self.fonts_changed();
         Ok(gone)
+    }
+
+    /// Check the added fonts listed as `family` against their files as on first use
+    /// ([`FontDb::checked`]), looking again after each correction: it can list another file by that
+    /// name. A file that is gone has nothing to check.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_named(&self, family: &str) {
+        let unfit = |f: &super::FontFace| matches!(&f.bytes, FontBytes::File(file) if file.path().exists()) && !self.checked(f);
+        loop {
+            let named: Vec<Arc<super::FontFace>> = self.read_faces().iter().filter(|f| f.named(family)).cloned().collect();
+            if !named.iter().any(|f| unfit(f)) {
+                return;
+            }
+        }
     }
 
     /// Use `dir` as the user font folder: list the fonts stored there, and store fonts added later

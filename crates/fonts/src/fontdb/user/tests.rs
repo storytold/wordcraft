@@ -1270,10 +1270,11 @@ fn a_font_removed_while_its_file_is_checked_stays_removed() {
     std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
     restart(&dir);
     let (db, _, _) = restart(&dir);
-    // A lookup has chosen the face and read its file; the font is removed before it has compared
-    // the two.
+    // A lookup has chosen the face and read its file. Before it has compared the two, the file is
+    // deleted and the font removed (with the file there, the removal would wait for that).
     let face = db.find("Userfont 00001", "Italic").unwrap();
     assert!(!face.data().is_empty());
+    std::fs::remove_file(dir.join("a.ttf")).unwrap();
     db.remove_user_font("Userfont 00001").unwrap();
     assert!(!db.checked(&face));
     assert!(!db.is_loaded("Userfont 00001"));
@@ -1343,5 +1344,30 @@ fn a_font_rewritten_before_a_start_reads_it_is_listed_as_it_was_read() {
     assert_eq!(db.load_user_fonts(&dir).0.len(), 2);
     assert_eq!(db.face("Replaced Sans", "Bold").family, "Replaced Sans");
     assert_eq!(reads(&restart(&dir).0), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn removing_a_family_deletes_no_file_that_holds_another() {
+    // A whole catalogue that gives the fonts of two files the names of a third font, as files
+    // rewritten in place can leave it on Windows: asked to remove that font, the database finds
+    // what the files hold and deletes neither.
+    let dir = temp_dir("removed-unfit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = [1, 2].map(|n| dir.join(format!("u{n}.ttf")));
+    for (path, n) in paths.iter().zip([1, 2]) {
+        std::fs::write(path, numbered(n)).unwrap();
+    }
+    restart(&dir);
+    edit_catalogue(&dir, |json| json.replace("Userfont 00001", "Userfont 00003").replace("Userfont 00002", "Userfont 00003"));
+    catalog::reseal(&dir);
+    let (db, _, _) = restart(&dir);
+    assert!(db.has_family("Userfont 00003"), "a whole catalogue is believed at start");
+    let removed = db.remove_user_font("Userfont 00003");
+    assert!(paths.iter().all(|p| p.exists()), "{removed:?}");
+    assert_eq!(removed, Err(UserFontError::NotUserFont("Userfont 00003".into())));
+    // A file goes with the font it holds.
+    db.remove_user_font("Userfont 00001").unwrap();
+    assert!(!paths[0].exists() && paths[1].exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

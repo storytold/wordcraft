@@ -17,7 +17,7 @@
 //! axis values is made from it, and the fallback searches), so a description that doesn't match
 //! the file never reaches layout: the file's faces are made again from its bytes, and the entry
 //! with them. A font list preview of a font no document uses is drawn from a copy read from the
-//! file, checked in the same way.
+//! file, checked in the same way, and so is a font before its file is deleted.
 //!
 //! A file's bytes are read only while it has the stamp it was listed with: a font whose file is
 //! replaced, removed or made unreadable during a session, before a document uses it, falls back
