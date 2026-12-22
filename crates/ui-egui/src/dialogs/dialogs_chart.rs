@@ -27,7 +27,7 @@ use craft::ui::tile_grid::{GridZoom, Tile, TileGrid};
 use egui::{Color32, Ui, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use wordcraft_doc::chart::{ChartSpec, ChartType, MAX_POINTS, MAX_SERIES};
+use wordcraft_doc::chart::{ChartSpec, ChartType, MAX_POINTS, MAX_SERIES, clean_fmt};
 
 use crate::WordApp;
 use crate::dialogs::dialogs_insert::{text_field, word};
@@ -233,7 +233,8 @@ impl ChartAxisForm {
         if !self.categorical {
             params["min"] = bound(&self.min)?.unwrap_or(Value::Null);
             params["max"] = bound(&self.max)?.unwrap_or(Value::Null);
-            params["format"] = json!(self.fmt.trim());
+            // Not `trim`: a space after `_`, `*` or `\` is part of the code.
+            params["format"] = json!(clean_fmt(&self.fmt));
         }
         Ok(params)
     }
@@ -286,6 +287,9 @@ pub struct ChartSeriesForm {
     pub fill: String,
     pub no_fill: bool,
     pub width: String,
+    /// The width the form opened with; emptying it sends the automatic width.
+    #[serde(default)]
+    opened_width: String,
     pub markers: bool,
     pub smooth: bool,
     pub labels: bool,
@@ -308,11 +312,13 @@ impl ChartSeriesForm {
         let markers = s.markers.unwrap_or(c.kind == wordcraft_doc::chart::ChartType::Scatter);
         let labels = s.labels.unwrap_or(c.data_labels);
         let fmt = s.fmt.clone().unwrap_or_default();
+        let width = s.line_w.filter(|_| !s.no_line).map(|w| number_text(w as f64)).unwrap_or_default();
         Some(ChartSeriesForm {
             index: 0,
             fill: s.fill.map(|c| c.hex()).unwrap_or_default(),
             no_fill: s.no_fill,
-            width: s.line_w.filter(|_| !s.no_line).map(|w| number_text(w as f64)).unwrap_or_default(),
+            width: width.clone(),
+            opened_width: width,
             markers,
             smooth: s.smooth,
             labels,
@@ -341,8 +347,8 @@ impl ChartSeriesForm {
         if self.labels != self.opened_labels {
             v.insert("labels".into(), json!(self.labels));
         }
-        let fmt = self.fmt.trim();
-        if fmt != self.opened_fmt.trim() {
+        let fmt = clean_fmt(&self.fmt);
+        if fmt != clean_fmt(&self.opened_fmt) {
             v.insert("format".into(), json!((!fmt.is_empty()).then_some(fmt)));
         }
         Ok(Value::Object(v))
@@ -367,6 +373,8 @@ impl ChartSeriesForm {
             v.insert("line".into(), json!(w));
         } else if !self.width.trim().is_empty() {
             return Err(crate::i18n::fmt(tl!("“{text}” isn't a width in points."), &[("text", self.width.trim())]));
+        } else if !self.opened_width.is_empty() {
+            v.insert("line".into(), json!("auto"));
         }
         Ok(())
     }

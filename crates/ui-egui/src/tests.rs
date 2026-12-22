@@ -5321,6 +5321,22 @@ fn chart_format_dialogs_clear_and_leave_alone() {
     a.run("chart.series", f.params().unwrap()).unwrap();
     let s0 = chart(&a).series[0].clone();
     assert!(!s0.no_fill && !s0.no_line && s0.line_w == Some(2.5) && s0.fill.map(|c| c.hex()).as_deref() == Some("FF8000"), "{s0:?}");
+    // An emptied width is the automatic one again, not No line.
+    let mut f = ChartSeriesForm::new(&a).unwrap();
+    f.width.clear();
+    a.run("chart.series", f.params().unwrap()).unwrap();
+    let s0 = chart(&a).series[0].clone();
+    assert!(s0.line_w.is_none() && !s0.no_line, "{s0:?}");
+
+    // The space after `_` is part of a number format: both dialogs keep it.
+    a.run("chart.axis", json!({"format": "0_ "})).unwrap();
+    let f = ChartAxisForm::new(&a, false).unwrap();
+    a.run("chart.axis", f.params().unwrap()).unwrap();
+    assert_eq!(chart(&a).val_axis.fmt.as_deref(), Some("0_ "));
+    let mut f = ChartSeriesForm::new(&a).unwrap();
+    f.fmt = "0_ ".into();
+    a.run("chart.series", f.params().unwrap()).unwrap();
+    assert_eq!(chart(&a).series[0].fmt.as_deref(), Some("0_ "));
 }
 
 /// #5580: selecting font or font size from the ribbon returns keyboard focus to the document

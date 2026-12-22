@@ -170,9 +170,16 @@ pub fn specs() -> Vec<CommandSpec> {
             has_chart(s).or_else(|| selected_chart(s).filter(|c| c.kind.is_round()).map(|_| "pie and doughnut charts have no axes"))
         }),
         CommandSpec::new("chart.series", "Format Series", "Chart Design › Current Selection › Format Series", |s, v| {
-            let i = p::u64(v, "index").unwrap_or(0) as usize;
+            let i = match v.get("index") {
+                None | Some(Value::Null) => 0,
+                Some(x) => p::u64(v, "index")
+                    .filter(|_| x.as_f64().is_some_and(|f| f.fract() == 0.0))
+                    .and_then(|i| usize::try_from(i).ok())
+                    .ok_or_else(|| CmdError::Params(format!("`index`: a series number from 0, not `{x}`")))?,
+            };
             let mut set = ChartSeries::default();
             let mut fill_auto = false;
+            let mut line_auto = false;
             if let Some(x) = v.get("fill") {
                 match x {
                     Value::String(t) if t.eq_ignore_ascii_case("none") => set.no_fill = true,
@@ -185,9 +192,10 @@ pub fn specs() -> Vec<CommandSpec> {
             if let Some(x) = v.get("line") {
                 match x {
                     Value::String(t) if t.eq_ignore_ascii_case("none") => set.no_line = true,
+                    Value::String(t) if t.eq_ignore_ascii_case("auto") => line_auto = true,
                     Value::Null => set.no_line = true,
                     Value::Number(n) => set.line_w = n.as_f64().filter(|w| w.is_finite()).map(|w| w.clamp(0.0, 20.0) as f32),
-                    other => return Err(CmdError::Params(format!("`line`: a width in points, \"none\" or null, not `{other}`"))),
+                    other => return Err(CmdError::Params(format!("`line`: a width in points, \"auto\", \"none\" or null, not `{other}`"))),
                 }
             }
             set.markers = p::bool(v, "markers").or_else(|| p::bool(v, "marker"));
@@ -220,6 +228,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     s.no_fill = true;
                     s.fill = None;
                 }
+                if line_auto {
+                    s.line_w = None;
+                    s.no_line = false;
+                }
                 if let Some(w) = set.line_w {
                     s.line_w = Some(w);
                     s.no_line = false;
@@ -242,7 +254,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(())
             })
         })
-        .params(r#"{"index"?: 0-based series (default 0), "fill"?: "RRGGBB"|"auto" (the chart's accent colour, clears No fill)|null|"none", "line"?: number (pt)|null|"none", "markers"?: bool, "smooth"?: bool, "labels"?: bool, "format"?: string|null (null: use the chart default)} (markers and smoothing: line or scatter; fill and line: unavailable for pie or doughnut)"#)
+        .params(r#"{"index"?: 0-based series (default 0), "fill"?: "RRGGBB"|"auto" (the chart's accent colour, clears No fill)|null|"none", "line"?: number (pt)|"auto" (the automatic width, clears No line)|null|"none", "markers"?: bool, "smooth"?: bool, "labels"?: bool, "format"?: string|null (null: use the chart default)} (markers and smoothing: line or scatter; fill and line: unavailable for pie or doughnut)"#)
         .when(has_chart),
     ]
 }
@@ -262,13 +274,14 @@ impl Side {
 }
 
 fn side(v: &Value) -> Result<Side, CmdError> {
-    match p::str(v, "side") {
-        Some(id) => match id.to_ascii_lowercase().as_str() {
+    match v.get("side") {
+        None | Some(Value::Null) => Ok(Side(1)),
+        Some(Value::String(id)) => match id.to_ascii_lowercase().as_str() {
             "category" | "cat" | "x" => Ok(Side(0)),
             "value" | "val" | "y" => Ok(Side(1)),
             other => Err(CmdError::Params(format!("`side`: category|value, not `{other}`"))),
         },
-        None => Ok(Side(1)),
+        Some(other) => Err(CmdError::Params(format!("`side`: category|value, not `{other}`"))),
     }
 }
 
@@ -307,7 +320,11 @@ fn axis_of(v: &Value) -> Result<AxisSet, CmdError> {
         title,
         min: number_field(v, "min")?,
         max: number_field(v, "max")?,
-        fmt: v.get("format").and_then(|f| f.as_str()).map(str::to_string),
+        fmt: match v.get("format") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(code)) => Some(code.clone()),
+            Some(other) => return Err(CmdError::Params(format!("`format`: a number format string, not `{other}`"))),
+        },
         gridlines: p::bool(v, "gridlines"),
         labels: p::bool(v, "labels").or_else(|| p::bool(v, "tickLabels")),
         line: p::bool(v, "line"),

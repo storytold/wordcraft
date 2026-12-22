@@ -11458,6 +11458,22 @@ fn scatter_marker_commands_keep_unset_and_explicit_markers_distinct_in_docx() {
 }
 
 #[test]
+fn chart_format_commands_refuse_a_value_they_cannot_read() {
+    let mut s = s();
+    run(&mut s, "insert.chart", json!({"type": "line"}));
+    let before = first_chart(&s.doc).unwrap();
+    for (id, params) in [
+        ("chart.series", json!({"index": -1, "labels": true})),
+        ("chart.series", json!({"index": 0.5, "labels": true})),
+        ("chart.axis", json!({"side": true, "format": "0%"})),
+        ("chart.axis", json!({"format": 5})),
+    ] {
+        assert!(s.run(id, &params).is_err(), "{id} {params}");
+    }
+    assert_eq!(first_chart(&s.doc).unwrap(), before);
+}
+
+#[test]
 fn chart_axis_and_series_settings_can_be_turned_off_again() {
     let mut s = s();
     run(&mut s, "insert.chart", json!({"type": "line"}));
