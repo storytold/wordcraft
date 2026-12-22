@@ -84,6 +84,8 @@ pub const SYMBOLS: &[(&str, char)] = &[
     ("sqcap", '⊓'),
     ("vee", '∨'),
     ("wedge", '∧'),
+    ("lor", '∨'),
+    ("land", '∧'),
     ("setminus", '∖'),
     ("backslash", '\\'),
     ("wr", '≀'),
@@ -380,6 +382,9 @@ mod tests {
         assert_eq!(symbol("scriptL"), Some('ℒ'));
         assert_eq!(symbol("nonesuch"), None);
         assert_eq!(name_of('≤'), Some("le"));
+        // Aliases resolve, but LaTeX output keeps the first name.
+        assert_eq!((symbol("land"), symbol("lor")), (Some('∧'), Some('∨')));
+        assert_eq!((name_of('∧'), name_of('∨')), (Some("wedge"), Some("vee")));
         // No name is listed twice.
         let mut names: Vec<&str> = SYMBOLS.iter().map(|(n, _)| *n).collect();
         names.sort_unstable();
