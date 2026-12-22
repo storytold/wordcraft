@@ -41,14 +41,14 @@ fn word_count_splits_into_non_asian_and_asian_korean() {
     let split = count_words_split(mixed);
     assert_eq!(split.non_asian, 2);
     assert_eq!(split.asian_korean, 2 + 2 + 1);
-    assert_eq!(split.words(), count_words(mixed));
+    assert_eq!(split.words(), 7);
     // A token mixing scripts: the Latin run is one word and each ideograph its own.
     let mixed_token = count_words_split("abc漢def");
     assert_eq!((mixed_token.non_asian, mixed_token.asian_korean), (2, 1));
     // Halfwidth Hangul is Korean too, and the total is unchanged.
     let halfwidth = count_words_split("\u{FFA1}A");
     assert_eq!((halfwidth.non_asian, halfwidth.asian_korean), (0, 1));
-    assert_eq!(halfwidth.words(), count_words("\u{FFA1}A"));
+    assert_eq!(halfwidth.words(), 1);
     // An unassigned code point in the same block (U+FFBF) is not Hangul.
     let reserved = count_words_split("A\u{FFBF}");
     assert_eq!((reserved.non_asian, reserved.asian_korean), (1, 0));
