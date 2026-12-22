@@ -2408,6 +2408,11 @@ fn word_count_shows_label_and_count_on_a_line_over_close_and_cancel() {
     let label = h.get_by_label("Characters (with spaces)").rect();
     let count = h.get_by_label("16").rect();
     assert!((label.center().y - count.center().y).abs() < 1.0 && label.max.x < count.min.x, "the count stands right of its label");
+    // The Asian split rows follow the main counts; this all-Latin text is all non-Asian.
+    let lines = h.get_by_label("Lines").rect();
+    let non_asian = h.get_by_label("Non-Asian Words").rect();
+    let asian = h.get_by_label("Asian Characters and Korean Words").rect();
+    assert!(lines.max.y < non_asian.min.y && non_asian.max.y < asian.min.y, "the split rows follow the main counts");
     let button = egui::accesskit::Role::Button;
     // The title bar's × carries the name Close too; the footer's is the lower of the two.
     let closes: Vec<_> = h.query_all_by_role_and_label(button, "Close").filter(|n| !n.accesskit_node().is_hidden()).collect();

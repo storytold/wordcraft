@@ -9,19 +9,72 @@ use super::{InlineObject, Numbering, numbering, para, section, styles};
 /// separate), plus each Han ideograph and kana as a word of its own (Chinese and Japanese
 /// are written without spaces, #4547; Korean is spaced, so Hangul counts by tokens).
 pub fn count_words(s: &str) -> usize {
-    // The half-width voiced sound marks belong to the kana before them, not a word of their own.
-    let word_char = |c: char| c.is_alphanumeric() && !matches!(c, '\u{FF9E}' | '\u{FF9F}');
-    let tokens = s
-        .split(|c: char| c.is_whitespace() || matches!(c, '\u{2014}' | '\u{2013}') || c == para::OBJ || is_cjk_word(c))
-        .filter(|w| w.chars().any(word_char))
-        .count();
-    tokens.saturating_add(s.chars().filter(|c| is_cjk_word(*c)).count())
+    count_words_split(s).words()
 }
 
-/// Words in a generated list label: whitespace- or em/en-dash-separated tokens holding a letter
-/// or digit, so a CJK label such as 第十二章 stays one word (how Word counts those is unverified).
-fn count_label_words(s: &str) -> usize {
-    s.split(|c: char| c.is_whitespace() || matches!(c, '\u{2014}' | '\u{2013}')).filter(|w| w.chars().any(char::is_alphanumeric)).count()
+/// Word's split of the word count for its Word Count dialog: "Non-Asian Words" and "Asian
+/// Characters and Korean Words". The two always add up to [`count_words`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WordCountSplit {
+    /// Tokens without Han, kana or Hangul, as [`count_words`] counts tokens.
+    pub non_asian: usize,
+    /// Each Han ideograph and kana as one, plus each token holding Hangul (Korean words are
+    /// spaced) as one.
+    pub asian_korean: usize,
+}
+
+impl WordCountSplit {
+    /// The two counts added: [`count_words`].
+    pub fn words(&self) -> usize {
+        self.non_asian.saturating_add(self.asian_korean)
+    }
+}
+
+impl std::ops::Add for WordCountSplit {
+    type Output = Self;
+    fn add(self, o: Self) -> Self {
+        Self { non_asian: self.non_asian.saturating_add(o.non_asian), asian_korean: self.asian_korean.saturating_add(o.asian_korean) }
+    }
+}
+
+impl std::ops::AddAssign for WordCountSplit {
+    fn add_assign(&mut self, o: Self) {
+        *self = *self + o;
+    }
+}
+
+/// [`count_words`] split as Word's Word Count dialog reports it (#11672).
+pub fn count_words_split(s: &str) -> WordCountSplit {
+    // The half-width voiced sound marks belong to the kana before them, not a word of their own.
+    let word_char = |c: char| c.is_alphanumeric() && !matches!(c, '\u{FF9E}' | '\u{FF9F}');
+    let mut split = WordCountSplit::default();
+    for w in s
+        .split(|c: char| c.is_whitespace() || matches!(c, '\u{2014}' | '\u{2013}') || c == para::OBJ || is_cjk_word(c))
+        .filter(|w| w.chars().any(word_char))
+    {
+        if w.chars().any(is_hangul) {
+            split.asian_korean = split.asian_korean.saturating_add(1);
+        } else {
+            split.non_asian = split.non_asian.saturating_add(1);
+        }
+    }
+    split.asian_korean = split.asian_korean.saturating_add(s.chars().filter(|c| is_cjk_word(*c)).count());
+    split
+}
+
+/// Words in a generated list label split like [`count_words_split`]: whitespace- or em/en-dash-
+/// separated tokens holding a letter or digit, so a CJK label such as 第十二章 is one Asian word
+/// (how Word counts those is unverified); a token with a CJK or Hangul character is Asian.
+fn count_label_words_split(s: &str) -> WordCountSplit {
+    let mut split = WordCountSplit::default();
+    for w in s.split(|c: char| c.is_whitespace() || matches!(c, '\u{2014}' | '\u{2013}')).filter(|w| w.chars().any(char::is_alphanumeric)) {
+        if w.chars().any(|c| is_cjk_word(c) || is_hangul(c)) {
+            split.asian_korean = split.asian_korean.saturating_add(1);
+        } else {
+            split.non_asian = split.non_asian.saturating_add(1);
+        }
+    }
+    split
 }
 
 /// A Han ideograph or kana letter (not CJK punctuation), which Word counts as one word.
@@ -37,6 +90,18 @@ fn is_cjk_word(c: char) -> bool {
         | '\u{FF66}'..='\u{FF9D}' // half-width katakana
         | '\u{1B000}'..='\u{1B16F}' // kana supplement and extended
         | '\u{20000}'..='\u{3FFFF}' // extensions B and later
+    ) && c.is_alphanumeric()
+}
+
+/// A Hangul letter or syllable (Korean), which Word counts as a Korean word by token. The
+/// alphanumeric guard leaves out the unassigned code points inside the block ranges.
+fn is_hangul(c: char) -> bool {
+    matches!(c,
+        '\u{1100}'..='\u{11FF}' // Jamo
+        | '\u{3130}'..='\u{318F}' // compatibility Jamo
+        | '\u{A960}'..='\u{A97F}' // Jamo extended-A
+        | '\u{AC00}'..='\u{D7FF}' // syllables and Jamo extended-B
+        | '\u{FFA0}'..='\u{FFDC}' // halfwidth Jamo
     ) && c.is_alphanumeric()
 }
 
@@ -181,11 +246,11 @@ pub(crate) fn story_word_count_of(
     styles: &styles::StyleSheet,
     counters: &mut numbering::Counters,
     depth: usize,
-) -> usize {
+) -> WordCountSplit {
     if depth > 16 {
-        return 0;
+        return WordCountSplit::default();
     }
-    let mut total = 0usize;
+    let mut total = WordCountSplit::default();
     for b in bl {
         match &**b {
             Block::Para(p) => {
@@ -194,9 +259,9 @@ pub(crate) fn story_word_count_of(
                     && let Some((label, def)) = counters.next_label(numbering, n.num, n.level)
                     && !matches!(def.format, section::NumFormat::Bullet | section::NumFormat::None)
                 {
-                    total = total.saturating_add(count_label_words(&label));
+                    total += count_label_words_split(&label);
                 }
-                total = total.saturating_add(count_words(&p.plain_text()));
+                total += count_words_split(&p.plain_text());
                 if p.section.is_some() {
                     counters.section_break(numbering);
                 }
@@ -204,7 +269,7 @@ pub(crate) fn story_word_count_of(
             Block::Table(t) => {
                 for row in &t.rows {
                     for c in &row.cells {
-                        total = total.saturating_add(story_word_count_of(&c.blocks, numbering, styles, counters, depth + 1));
+                        total += story_word_count_of(&c.blocks, numbering, styles, counters, depth + 1);
                     }
                 }
             }
