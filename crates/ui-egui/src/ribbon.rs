@@ -210,10 +210,16 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
     {
         let _ = app.run("ui.tab", json!({"tab": tab}));
         // A click on a tab name keeps typing in the document (#1093): the press moves focus off the page when the pass
-        // ends, so the page takes the keyboard back after it. A tab reached with the keys keeps it, and File's page has
-        // its own focus.
-        let by_key = ui.ctx().input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
-        if !by_key && !app.ui.backstage {
+        // ends, so the page takes the keyboard back after it. A tab reached with the keys or pressed by a screen reader
+        // keeps it, and File's page has its own focus. Only a request for this tab's own node counts as its press: a
+        // screen reader's request for another node, in the pass of a click, does not.
+        let node = out.tab_ids.iter().find(|(key, _)| *key == tab).map(|(_, id)| id.accesskit_id());
+        let without_click = |e: &egui::Event| match e {
+            egui::Event::Key { pressed: true, .. } => true,
+            egui::Event::AccessKitActionRequest(request) => Some(request.target_node) == node,
+            _ => false,
+        };
+        if !ui.ctx().input(|i| i.events.iter().any(without_click)) && !app.ui.backstage {
             app.canvas.focus_page_after_pass();
         }
     }
