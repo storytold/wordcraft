@@ -3054,14 +3054,18 @@ fn copy_exports_style_inherited_paragraph_shading_to_clipboard_html() {
     assert_eq!(p.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)));
 }
 
-/// Pasting a single inline-highlighted word into the middle of an unshaded paragraph keeps run
-/// shading on that word alone and leaves the destination paragraph unshaded (#6157).
+/// Pasting a single inline-highlighted word into the middle of an unshaded paragraph keeps its
+/// colour on that word alone and leaves the destination paragraph unshaded (#6157). A CSS
+/// background stays run shading; a `<mark>` is a highlighter mark, so it comes in as a yellow
+/// highlight, as Word pastes it.
 #[test]
 fn pasting_inline_highlighted_word_mid_paragraph_keeps_run_shading_only() {
-    for (html, want) in [
-        (r#"<span style="background-color:yellow">word</span>"#, wordcraft_doc::Rgb(0xff, 0xff, 0x00)),
-        (r"<mark>word</mark>", wordcraft_doc::Rgb(0xff, 0xff, 0x00)),
-        (r#"<code style="background-color:#eeeeee">word</code>"#, wordcraft_doc::Rgb(0xee, 0xee, 0xee)),
+    use wordcraft_doc::props::Highlight;
+    let yellow = wordcraft_doc::Rgb(0xff, 0xff, 0x00);
+    for (html, want, want_highlight) in [
+        (r#"<span style="background-color:yellow">word</span>"#, Some(yellow), None),
+        (r"<mark>word</mark>", None, Some(Highlight::Yellow)),
+        (r#"<code style="background-color:#eeeeee">word</code>"#, Some(wordcraft_doc::Rgb(0xee, 0xee, 0xee)), None),
     ] {
         let mut s = self::s();
         run(&mut s, "document.setText", json!({"text": "before  after"}));
@@ -3071,8 +3075,11 @@ fn pasting_inline_highlighted_word_mid_paragraph_keeps_run_shading_only() {
         let p = s.doc.body.first().and_then(|b| b.as_para()).unwrap();
         assert_eq!(p.props.shading, None, "destination paragraph stays unshaded: {html}");
         assert_eq!(p.props_of_char(0).shading, None, "{html}");
-        assert_eq!(p.props_of_char(7).shading, Some(want), "pasted word keeps run shading: {html}");
+        assert_eq!(p.props_of_char(7).shading, want, "pasted word keeps run shading: {html}");
+        assert_eq!(p.props_of_char(7).highlight, want_highlight, "pasted word keeps its highlight: {html}");
+        assert_eq!(p.props_of_char(0).highlight, None, "{html}");
         assert_eq!(p.props_of_char(12).shading, None, "{html}");
+        assert_eq!(p.props_of_char(12).highlight, None, "{html}");
     }
 }
 
@@ -13213,6 +13220,102 @@ fn convert_to_text_keeps_formatting_and_nested_tables() {
 
 fn table_cell_text(t: &wordcraft_doc::Table) -> String {
     t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).filter_map(|b| b.as_para()).map(|p| p.text.clone()).collect()
+}
+
+#[test]
+fn column_edits_follow_the_grid_across_rows_with_skipped_cells() {
+    let mut s = table_from("A\tB\tC\tD\n-\tX\tY\t-");
+    let wordcraft_doc::Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) else { panic!("no table") };
+    let row = &mut t.rows[1];
+    row.cells.remove(0);
+    row.cells.pop();
+    row.props.grid_before = 1;
+    row.props.w_before = t.grid.first().copied();
+    row.props.grid_after = 1;
+    row.props.w_after = t.grid.last().copied();
+    let original = t.clone();
+
+    // B and X share a grid column even though X is the first cell of its row.
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 1, 0], "off": 0}}));
+    run(&mut s, "table.deleteColumn", json!({}));
+    let texts = table_texts(&s);
+    assert_eq!(texts[0], ["A", "C", "D"]);
+    assert_eq!(texts[1], ["Y"]);
+    let reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+    assert_eq!(table_texts(&reopened), texts);
+    let sparse = &reopened.doc.body[0].as_table().unwrap().rows[1];
+    assert_eq!((sparse.first_grid(), sparse.grid_after()), (1, 1));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body[0].as_table(), Some(&original));
+
+    // At either edge, the caret lands in the new cell between the old text and the gap.
+    let edges = [("table.insertColumnLeft", 0, 0, ["", "X", "Y"]), ("table.insertColumnRight", 1, 2, ["X", "Y", ""])];
+    for (command, from, to, expected) in edges {
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 1, from, 0], "off": 0}}));
+        run(&mut s, command, json!({}));
+        assert_eq!(table_texts(&s)[1], expected);
+        assert_eq!(s.sel.focus.path.0, [0, 1, to, 0]);
+        let t = s.doc.body[0].as_table().unwrap();
+        assert_eq!(t.rows[1].props.w_before, t.grid.first().copied());
+        assert_eq!(t.rows[1].props.w_after, t.grid.last().copied());
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body[0].as_table(), Some(&original));
+    }
+}
+
+#[test]
+fn column_edits_reach_cells_beyond_the_explicit_grid() {
+    let mut s = table_from("A\tB\nX\tY");
+    let wordcraft_doc::Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) else { panic!("no table") };
+    t.rows[1].props.grid_before = 3;
+    let original = t.clone();
+    let caret = json!({"pos": {"story": "body", "path": [0, 1, 0, 0], "off": 0}});
+    for (command, to, expected) in [("table.insertColumnLeft", 0, ["", "X", "Y"]), ("table.insertColumnRight", 1, ["X", "", "Y"])] {
+        run(&mut s, "caret.set", caret.clone());
+        run(&mut s, command, json!({}));
+        let texts = table_texts(&s);
+        assert_eq!(texts[0], ["A", "B"]);
+        assert_eq!(texts[1], expected);
+        assert_eq!(s.sel.focus.path.0, [0, 1, to, 0]);
+        let t = s.doc.body[0].as_table().unwrap();
+        let g = t.grid_col(1, to as usize);
+        assert_eq!(g, 3 + to as usize);
+        assert!(g < t.grid.len());
+        assert!((t.total_width() - original.total_width()).abs() < 0.01);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body[0].as_table(), Some(&original));
+    }
+
+    // Deleting X needs no new grid widths and must leave both explicit columns alone.
+    run(&mut s, "caret.set", caret);
+    run(&mut s, "table.deleteColumn", json!({}));
+    let texts = table_texts(&s);
+    assert_eq!(texts[0], ["A", "B"]);
+    assert_eq!(texts[1], ["Y"]);
+    assert_eq!(s.doc.body[0].as_table().unwrap().grid, original.grid);
+}
+
+#[test]
+fn deleting_the_only_explicit_column_keeps_cells_in_implicit_columns() {
+    let mut s = table_from("A\tB");
+    let wordcraft_doc::Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) else { panic!("no table") };
+    t.grid.truncate(1);
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
+    run(&mut s, "table.deleteColumn", json!({}));
+    assert_eq!(table_texts(&s), [["B"]]);
+}
+
+#[test]
+fn a_saturated_gap_refuses_column_insertion_without_moving_the_caret_or_rescaling() {
+    let mut s = table_from("A\tB\nX\tY");
+    let wordcraft_doc::Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) else { panic!("no table") };
+    t.rows[1].props.grid_before = wordcraft_doc::table::MAX_COLS as u32;
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
+    let before = s.doc.body[0].clone();
+    let caret = s.sel.focus.clone();
+    assert!(s.run("table.insertColumnRight", &json!({})).is_err());
+    assert_eq!(s.doc.body[0], before);
+    assert_eq!(s.sel.focus, caret);
 }
 
 #[test]
