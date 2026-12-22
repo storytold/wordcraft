@@ -185,7 +185,7 @@ impl TableReader {
 
     /// Open the font file at `path` and read its table directories; `None` when it can't be read.
     pub(super) fn open(path: &std::path::Path) -> Option<TableReader> {
-        let file = std::fs::File::open(path).ok()?;
+        let file = super::user::catalog::open(path).ok()?;
         let mut reader = TableReader { file, faces: Vec::new() };
         let head = reader.read_at(0, 12)?;
         // WOFF and WOFF2 have a directory of their own, which would be misread below.

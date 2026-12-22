@@ -1463,29 +1463,35 @@ fn faces_left_out_for_one_described_wrongly_are_listed_once_that_is_corrected() 
 #[test]
 fn a_named_pipe_in_a_files_place_is_not_waited_on() {
     // Opening a named pipe waits until something opens it for writing. Here that comes after 10 s,
-    // so that a font lookup or a start that waits for it fails the test and doesn't hang it.
+    // so that a fallback search, a font lookup or a start that waits for it fails the test and
+    // doesn't hang it.
     let dir = temp_dir("pipe");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
     restart(&dir);
-    let (db, _, _) = restart(&dir);
+    let [(searching, ..), (db, ..)] = [restart(&dir), restart(&dir)];
     let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let pipe_at = |file: &str| {
-        let (path, written) = (dir.join(file), written.clone());
+    let (at, writing) = (dir.clone(), written.clone());
+    let pipe_at = move |file: &str| {
+        let (path, written) = (at.join(file), writing.clone());
         std::fs::remove_file(&path).unwrap();
-        let made = std::process::Command::new("mkfifo").arg(&path).status().is_ok_and(|s| s.success());
+        let _ = std::process::Command::new("mkfifo").arg(&path).status();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(10));
             written.store(true, Ordering::Release);
             let _ = std::fs::OpenOptions::new().write(true).open(path);
         });
-        made
     };
-    if !pipe_at("a.ttf") {
+    // It comes when a search has just found the file's stamp to be the one listed.
+    let meanwhile = pipe_at.clone();
+    *searching.files.read_hook.lock().unwrap() = Some(Box::new(move || meanwhile("a.ttf")));
+    assert!(searching.fallback_for('\u{50000}', u32::MAX).is_none());
+    if !dir.join("a.ttf").exists() {
         let _ = std::fs::remove_dir_all(&dir);
         eprintln!("mkfifo unavailable; skipping");
         return;
     }
+    assert!(!written.load(Ordering::Acquire), "the search waited");
     assert_eq!(db.face("Userfont 00001", "Italic").family, super::super::FALLBACK_FAMILY);
     assert!(!written.load(Ordering::Acquire), "the lookup waited");
     pipe_at(catalog::CATALOG_FILE);

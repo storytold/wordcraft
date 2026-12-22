@@ -393,7 +393,7 @@ pub(super) fn reseal(dir: &Path) {
 
 /// Open the file at `path` to read it, without waiting: opening a named pipe that took its place
 /// would otherwise wait for a writer. A regular file opens and reads as usual.
-fn open(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
