@@ -352,7 +352,7 @@ impl Ctx<'_> {
     ) -> Arc<ParaLayout> {
         let fitted = self.fitted_boxes(p);
         // Where a linked text box goes on with `p` (see `textbox::flow`).
-        let break_at = self.chains.break_in(p);
+        let break_at = self.chains.break_in(p).filter(|&byte| byte > 0);
         let (key, eq_number) = self.para_key(p, (width, break_at), table, WrapAreas { exclusions, space_before }, label.as_ref(), &fitted);
         self.cache.used.insert(key.clone());
         if let Some(pl) = self.cache.paras.get(&key) {

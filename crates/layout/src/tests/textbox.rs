@@ -601,10 +601,13 @@ fn a_linked_box_stopping_on_a_shared_row_beside_a_floating_object_leaves_the_nex
     };
     tall.insert_object(text.len(), super::rect_shape(30.0, 120.0, float), &Default::default()).unwrap();
     let story = vec![para_block(Paragraph::with_text("top", Default::default())), para_block(small), para_block(tall)];
-    let mut d = Document::from_text("one\ntwo");
-    let a = linked_blocks(&mut d, story, (160.0 + 2.0 * BOX_INSET_X, 44.0 + 2.0 * BOX_INSET_Y), (300.0 + 2.0 * BOX_INSET_X, 300.0));
-    let l = lay(&d);
-    assert_each_once(&l, &d, a, &[Path::top(0), Path::top(1), Path::top(2)]);
+    // The narrow ones have no room for both paragraphs on a row: the small one is above.
+    for w in [300.0, 70.0, 50.0, 40.0] {
+        let mut d = Document::from_text("one\ntwo");
+        let a = linked_blocks(&mut d, story.clone(), (160.0 + 2.0 * BOX_INSET_X, 44.0 + 2.0 * BOX_INSET_Y), (w + 2.0 * BOX_INSET_X, 480.0));
+        let l = lay(&d);
+        assert_each_once(&l, &d, a, &[Path::top(0), Path::top(1), Path::top(2)]);
+    }
 }
 
 /// #4400: a linked box goes on where the box before stopped when, at its own width, a floating
@@ -688,6 +691,248 @@ fn what_follows_a_table_with_text_turned_up_goes_on_at_the_next_linked_boxs_widt
     assert_eq!(after_lines, 1, "the paragraph after the table is one line, at the second box's width");
 }
 
+/// A paragraph holding `text`, then an inline text box `w` × `h` showing the paragraphs `lines`;
+/// the box's story id.
+fn para_with_box(d: &mut Document, text: &str, lines: &[&str], (w, h): (f32, f32), float: wordcraft_doc::para::Float) -> (Arc<Block>, u32) {
+    let id = d.add_part(PartKind::TextBox, lines.iter().map(|t| para_block(Paragraph::with_text(t, Default::default()))).collect());
+    let mut shape = super::rect_shape(w, h, float);
+    if let InlineObject::Shape { kind, story, .. } = &mut shape {
+        *kind = wordcraft_doc::para::ShapeKind::TextBox;
+        *story = Some(id);
+    }
+    let mut p = Paragraph::with_text(text, Default::default());
+    p.insert_object(text.len(), shape, &Default::default()).unwrap();
+    (para_block(p), id)
+}
+
+/// #4400: the rest of a table a linked box cut keeps the text of a text box in one of its cells:
+/// that text's paragraphs are counted in the text box's own story, not the table's.
+#[test]
+fn a_text_box_in_the_rest_of_a_cut_table_keeps_its_text_in_the_next_linked_box() {
+    crate::test_fonts();
+    let mut d = Document::from_text("one\ntwo");
+    let mut t = wordcraft_doc::Table::new(2, 1, 105.0);
+    t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("alpha beta gamma delta epsilon zeta eta theta", Default::default()))];
+    let (cell, inner) = para_with_box(&mut d, "x", &["inside", "more"], (80.0, 50.0), Default::default());
+    t.rows[1].cells[0].blocks = vec![cell];
+    let story = vec![para_block(Paragraph::with_text("top", Default::default())), Arc::new(Block::Table(t))];
+    let a = linked_blocks(&mut d, story, (120.0, 60.0), (300.0, 300.0));
+    let l = lay(&d);
+    let shown = shown_text(&l, &d, a);
+    assert!(shown.iter().any(|(_, s)| s.starts_with("alpha") && s.len() < 44), "the first box cuts the table's first row: {shown:?}");
+    assert_eq!(frames_of(&l, inner).len(), 1, "the text box in the cell shows once");
+    assert_each_once(&l, &d, a, &[Path::top(0), Path(vec![1, 0, 0, 0])]);
+    assert_each_once(&l, &d, inner, &[Path::top(0), Path::top(1)]);
+}
+
+/// #4400: a linked box stops at a line of its chain's own story: a line of a text box in that
+/// story, numbered in a story of its own, doesn't say where the next box goes on from.
+#[test]
+fn a_line_of_a_text_box_inside_doesnt_say_where_the_next_linked_box_goes_on() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    crate::test_fonts();
+    let float =
+        Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 60.0, y: 0.0, dist: 0.0, ..Default::default() };
+    let mut d = Document::from_text("one\ntwo");
+    let (first, _) = para_with_box(&mut d, "p0", &["i0", "i1", "i2", "i3", "i4", "i5"], (60.0, 120.0), float);
+    let mut story = vec![first];
+    // Taller lines than the inner box's: its line is the topmost that doesn't fit.
+    let big = wordcraft_doc::props::CharProps { size: Some(20.0), ..Default::default() };
+    story.extend((1..6).map(|k| para_block(Paragraph::with_text(&format!("p{k}"), big.clone()))));
+    for h in [40.0, 50.0, 60.0, 70.0, 80.0] {
+        for w in [150.0, 300.0] {
+            let mut d = d.clone();
+            let a = linked_blocks(&mut d, story.clone(), (150.0, h), (w, 300.0));
+            let l = lay(&d);
+            assert_each_once(&l, &d, a, &(0..6).map(Path::top).collect::<Vec<_>>());
+        }
+    }
+}
+
+/// #4400: a second table right below the one a linked box cut keeps its first row's cells and
+/// top border in the next box: the ones at that place left out are the cut table's.
+#[test]
+fn a_table_right_below_a_cut_one_keeps_its_first_rows_cells_and_borders_in_the_next_linked_box() {
+    crate::test_fonts();
+    let table = |cols: usize, width: f32, text: &str| {
+        let mut t = wordcraft_doc::Table::new(1, cols, width);
+        t.props.fixed = true;
+        for c in &mut t.rows[0].cells {
+            c.blocks = vec![para_block(Paragraph::with_text(text, Default::default()))];
+        }
+        Arc::new(Block::Table(t))
+    };
+    let mut d = Document::from_text("one\ntwo");
+    let story = vec![table(1, 100.0, "alpha beta gamma delta epsilon zeta eta theta"), table(3, 240.0, "next")];
+    let a = linked_blocks(&mut d, story, (120.0, 40.0), (300.0, 300.0));
+    let l = lay(&d);
+    let second = frames_of(&l, a)[1];
+    let mut cells: Vec<Rect> = Vec::new();
+    for it in &l.pages[0].items {
+        if let Placed::Cell { story: StoryRef::Part(s), table, rect, .. } = it
+            && *s == a
+            && table.0 == [1]
+            && rect.y >= second.y
+        {
+            cells.push(*rect);
+        }
+    }
+    assert_eq!(cells.len(), 3, "the second table's cells in the second box: {cells:?}");
+    // Its top border runs over the three cells, wider than the table above.
+    let top = cells[0].y;
+    let (left, right) = (cells[0].x, cells[2].right());
+    let rules: Vec<(f32, f32)> = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Rule { x0, y0, x1, y1, .. } if (y0 - top).abs() < 0.6 && (y1 - top).abs() < 0.6 && x1 > x0 => Some((*x0, *x1)),
+            _ => None,
+        })
+        .collect();
+    let covered = |x: f32| rules.iter().any(|&(a, b)| a <= x && x <= b);
+    assert!(
+        (1..12).all(|k| covered(left + (right - left) * k as f32 / 12.0)),
+        "the second table's top border at {top}: {rules:?} over {left}..{right}"
+    );
+    assert_each_once(&l, &d, a, &[Path(vec![0, 0, 0, 0]), Path(vec![1, 0, 0, 0]), Path(vec![1, 0, 1, 0]), Path(vec![1, 0, 2, 0])]);
+}
+
+/// A paragraph of `size` pt text, its mark hidden or not (one with a hidden mark goes on in the
+/// next paragraph's first line, #3986).
+fn sized(text: &str, size: f32, hidden_mark: bool) -> Arc<Block> {
+    let mut p = Paragraph::with_text(text, wordcraft_doc::props::CharProps { size: Some(size), ..Default::default() });
+    if hidden_mark {
+        p.mark = wordcraft_doc::props::CharProps { hidden: Some(true), ..Default::default() };
+        p.touch();
+    }
+    para_block(p)
+}
+
+/// The size of a box with `w` × `h` inside its margins.
+fn with_margins(w: f32, h: f32) -> (f32, f32) {
+    (w + 2.0 * BOX_INSET_X, h + 2.0 * BOX_INSET_Y)
+}
+
+/// #4400: a paragraph whose first line has no room beside the one before it, whose mark is
+/// hidden, starts the next linked box alone: a wider box, with room for both on a row, doesn't
+/// show the first paragraph again. Nor with a paragraph that shows nothing between the two.
+#[test]
+fn a_wider_linked_box_doesnt_show_a_paragraph_with_a_hidden_mark_again() {
+    crate::test_fonts();
+    for empties in 0..3 {
+        let mut story = vec![sized("top", 11.0, false), sized("a01", 11.0, true)];
+        story.extend((0..empties).map(|_| sized("", 11.0, true)));
+        story.push(sized("B1 B2 B3 B4 B5", 28.0, false));
+        let last = Path::top(story.len() - 1);
+        for w in [50.0, 100.0, 300.0] {
+            let mut d = Document::from_text("one\ntwo");
+            let (first, second) = (with_margins(40.0, 44.0), with_margins(w, 400.0));
+            let a = linked_blocks(&mut d, story.clone(), first, second);
+            let l = lay(&d);
+            let in_first = paths_in(&l, a, frames_of(&l, a)[0]);
+            assert!(in_first.contains(&Path::top(1)) && !in_first.contains(&last), "the first box ends between the two paragraphs: {in_first:?}");
+            assert_each_once(&l, &d, a, &[Path::top(0), Path::top(1), last.clone()]);
+        }
+    }
+}
+
+/// #4400: three linked boxes of many sizes show each word once, whichever row they stop on: of
+/// paragraphs that share rows (hidden marks), in a table cell or not, also past the work cap.
+#[test]
+fn linked_boxes_of_any_size_show_each_word_of_rows_paragraphs_share_once() {
+    crate::test_fonts();
+    let mut cases = Vec::new();
+    for cap in [crate::textbox::MAX_FLOW_WORK, 1] {
+        for in_cell in [false, true] {
+            for (empties, sizes) in [(0, (11.0, 24.0)), (1, (11.0, 11.0)), (2, (24.0, 11.0))] {
+                for first in [(60.0, 16.0), (120.0, 34.0), (220.0, 50.0)] {
+                    cases.extend([60.0, 110.0, 160.0, 300.0].map(|w| (cap, in_cell, (empties, sizes), first, w)));
+                }
+            }
+        }
+    }
+    for (cap, in_cell, (empties, (s1, s2)), (w1, h1), w2) in cases {
+        let mut story = vec![sized("a1 a2 a3 a4", s1, true)];
+        story.extend((0..empties).map(|_| sized("", 11.0, true)));
+        story.extend([sized("B1 B2 B3 B4", s2, true), sized("c1 c2 c3", 11.0, false), sized("d1", 11.0, false)]);
+        let mut paths: Vec<Path> = (0..story.len()).map(Path::top).collect();
+        if in_cell {
+            let mut t = wordcraft_doc::Table::new(1, 1, 90.0);
+            t.rows[0].cells[0].blocks = story;
+            story = vec![Arc::new(Block::Table(t)), sized("after it", 11.0, false)];
+            paths = (0..paths.len() as u32).map(|k| Path(vec![0, 0, 0, k])).chain([Path::top(1)]).collect();
+        }
+        let mut d = Document::from_text("one\ntwo\nthree");
+        let a = linked_blocks(&mut d, story, with_margins(w1, h1), with_margins(w2, 16.0));
+        let c = text_box(&mut d, 2, "", 150.0, 420.0, TextBody::default());
+        let b = d.parts[&a].body.next.unwrap();
+        d.parts.get_mut(&b).unwrap().body.next = Some(c);
+        crate::textbox::FLOW_WORK_CAP.with(|k| k.set(cap));
+        let l = lay(&d);
+        crate::textbox::FLOW_WORK_CAP.with(|k| k.set(crate::textbox::MAX_FLOW_WORK));
+        println!("cap {cap}, in a cell {in_cell}, {empties} empty between, {s1} and {s2} pt, {w1} x {h1} then {w2} wide");
+        assert_each_once(&l, &d, a, &paths);
+    }
+}
+
+/// #4400: text beside a floating table goes on in the next linked box, of another width, where
+/// the box before stopped, and so do the table's rows, whichever of the two it stopped in.
+#[test]
+fn text_beside_a_floating_table_goes_on_with_it_in_the_next_linked_box() {
+    crate::test_fonts();
+    let mut t = wordcraft_doc::Table::new(3, 1, 70.0);
+    t.props.fixed = true;
+    for (r, row) in t.rows.iter_mut().enumerate() {
+        row.cells[0].blocks = vec![sized(&format!("r{r} aa bb cc dd"), 11.0, false)];
+    }
+    t.props.float = Some(wordcraft_doc::props::TableFloat { v_rel: wordcraft_doc::para::Anchor::Paragraph, ..Default::default() });
+    let long = (1..=30).map(|k| format!("w{k:02}")).collect::<Vec<_>>().join(" ");
+    let story = vec![Arc::new(Block::Table(t)), sized(&long, 11.0, false), sized("last one", 11.0, false)];
+    let paths = [Path(vec![0, 0, 0, 0]), Path(vec![0, 1, 0, 0]), Path(vec![0, 2, 0, 0]), Path::top(1), Path::top(2)];
+    for h in [16.0, 44.0, 80.0, 100.0] {
+        for (w1, w2) in [(160.0, 120.0), (160.0, 300.0), (260.0, 160.0)] {
+            let mut d = Document::from_text("one\ntwo\nthree");
+            let a = linked_blocks(&mut d, story.clone(), with_margins(w1, h), with_margins(w2, 30.0));
+            let (w3, h3) = with_margins(w1, 400.0);
+            let c = text_box(&mut d, 2, "", w3, h3, TextBody::default());
+            let b = d.parts[&a].body.next.unwrap();
+            d.parts.get_mut(&b).unwrap().body.next = Some(c);
+            println!("{w1} x {h}, then {w2} wide");
+            assert_each_once(&lay(&d), &d, a, &paths);
+        }
+    }
+}
+
+/// #4400: a linked box's first row is its own story's: a text box in it whose text starts higher
+/// doesn't keep a line taller than the linked box from showing. Nor does one whose text is cut
+/// off come between two paragraphs that share a row: the second stays on it with the first.
+#[test]
+fn the_text_of_a_text_box_inside_is_no_row_of_a_linked_box() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    crate::test_fonts();
+    let at =
+        |y: f32| Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 80.0, y, dist: 0.0, ..Default::default() };
+    let mut d = Document::from_text("one\ntwo");
+    let (inside, _) = para_with_box(&mut d, "", &["i0"], (60.0, 30.0), at(-12.0));
+    let mut tall = inside.as_para().unwrap().clone();
+    tall.insert_text(0, "p0", &wordcraft_doc::props::CharProps { size: Some(28.0), ..Default::default() }).unwrap();
+    let a = linked_blocks(&mut d, vec![para_block(tall), sized("p1", 11.0, false)], with_margins(150.0, 12.0), with_margins(300.0, 300.0));
+    let l = lay(&d);
+    assert!(paths_in(&l, a, frames_of(&l, a)[0]).contains(&Path::top(0)), "the box shows its first line: {:?}", shown_text(&l, &d, a));
+    assert_each_once(&l, &d, a, &[Path::top(0), Path::top(1)]);
+
+    let mut d = Document::from_text("one\ntwo");
+    let (small, _) = para_with_box(&mut d, "a01", &["i0", "i1", "i2", "i3", "i4", "i5"], (60.0, 120.0), at(0.0));
+    let mut small = small.as_para().unwrap().clone();
+    small.mark = wordcraft_doc::props::CharProps { hidden: Some(true), ..Default::default() };
+    small.touch();
+    let story = vec![sized("top", 11.0, false), para_block(small), sized("B1", 28.0, false)];
+    let a = linked_blocks(&mut d, story, with_margins(200.0, 44.0), with_margins(300.0, 300.0));
+    let l = lay(&d);
+    let first = paths_in(&l, a, frames_of(&l, a)[0]);
+    assert!(first.contains(&Path::top(1)) && first.contains(&Path::top(2)), "the shared row stays whole: {first:?}");
+    assert_each_once(&l, &d, a, &[Path::top(0), Path::top(1), Path::top(2)]);
+}
 /// #6770: a linked box sized as a share of the page or a margin takes its share of the chain's
 /// text at the size it is drawn, as a box drawn that size by its own width does.
 #[test]
