@@ -21,7 +21,7 @@ mod design;
 mod draw;
 mod galleries;
 mod home;
-mod insert;
+pub(crate) mod insert;
 mod language;
 mod layout;
 mod mailings;
@@ -70,7 +70,7 @@ use view::{outlining, view};
 /// What a pass with no ribbon reports.
 pub(crate) fn no_ribbon() -> RibbonOutput<String> {
     // PLAN: assumed `RibbonOutput::tab_ids` (S-L361) has a `Default` value; the field replaces `menu`.
-    RibbonOutput { shown: None, picked: None, controls: None, tabs: None, tab_ids: Default::default() }
+    RibbonOutput { shown: None, picked: None, controls: None, tabs: None, tab_ids: Default::default(), row: None }
 }
 
 /// How the ribbon buttons look, in points: large icons 36 points square, so a large button (its
@@ -81,16 +81,20 @@ pub(crate) fn no_ribbon() -> RibbonOutput<String> {
 /// target size the accessibility standard asks for (and the old ribbon's 24-point-wide icon
 /// buttons), a tight gap apart; tabs in the text colour over a 3-point underline; the body on its
 /// own lighter fill, ruled above and below.
-pub(crate) const RIBBON_LOOK: RibbonLook = RibbonLook::new(36, 20).arrow(10).row(24).tabs(3).body();
+pub(crate) const RIBBON_LOOK: RibbonLook = RibbonLook::new(36, 20).arrow(10).row(24).tabs(3).body(craft::menu::ribbon::RibbonBody::Band);
 
 /// Draws the Read toolbar or the full ribbon, switching to and from the contextual Equation and
 /// Outlining tabs and showing the available tab strip. The output carries the record of the ribbon's
 /// controls for the keytips.
 pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
     if app.session.view.read_mode {
+        if !ui.is_sizing_pass() {
+            app.chrome.ribbon_context_menu = false;
+        }
         reading_toolbar(app, ui);
         return no_ribbon();
     }
+    let _anchor_reads = app.session.reuse_text_box_anchors();
     // Editing an equation brings up the Equation tab; leaving it goes back.
     if app.session.math.is_some() {
         if app.equation_prev_tab.is_none() {
@@ -170,10 +174,14 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
     let qat_shown = app.ui.quick_access_toolbar;
     // The collapse state is written through `ui.collapseRibbon`, the one write path, when the strip toggles it.
     let mut collapsed = app.ui.ribbon_collapsed;
+    let context_open = std::cell::Cell::new(false);
     let out = Ribbon::new(tl!("Ribbon").to_string(), &tabs, Bind::given(app.ui.tab.clone()))
         .trailing(&ends)
         .minimised(Bind::bound(&mut collapsed))
-        .context_menu(&mut |ui, request, _| context_menu::rows(ui, request, &qat, qat_shown))
+        .context_menu(&mut |ui, request, _| {
+            context_open.set(true);
+            context_menu::rows(ui, request, &qat, qat_shown);
+        })
         // Large icons 36 points square and every other icon 20 (`RIBBON_LOOK`), and the dialog
         // launcher as a small corner arrow, as the old ribbon drew it.
         .look(RIBBON_LOOK)
@@ -191,6 +199,9 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
                 custom_groups(row, app, &e.groups);
             }
         });
+    if !ui.is_sizing_pass() {
+        app.chrome.ribbon_context_menu = context_open.get();
+    }
     if collapsed != app.ui.ribbon_collapsed {
         let _ = app.run("ui.collapseRibbon", json!({}));
     }

@@ -12,6 +12,7 @@ use craft::ui::text::TextField;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wordcraft_doc::Block;
+use wordcraft_engine::Selection;
 
 use super::labels::{BUILT_IN_LABELS, NUMBER_FORMATS, SEPARATORS, own_labels};
 use crate::WordApp;
@@ -19,7 +20,7 @@ use crate::dialogs::host::{Asks, ChildAnswer, Filed, WordForm, open_form};
 use egui::Ui;
 
 /// The body action that deletes the form's label from the preferences.
-const DELETE_LABEL: u32 = 1;
+pub(super) const DELETE_LABEL: u32 = 1;
 
 /// The Caption dialog's fields.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -39,6 +40,20 @@ pub struct CaptionForm {
     /// Heading level that starts a chapter (1–9).
     pub chapter_level: u8,
     pub separator: String,
+    #[serde(skip)]
+    preview: Option<CaptionPreview>,
+    /// Custom labels that Delete Label took off the form and that the preferences have yet to drop.
+    #[serde(skip)]
+    pub(super) deleted: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CaptionPreview {
+    document: u64,
+    revision: u64,
+    selection: Selection,
+    number_options: Value,
+    prefix: String,
 }
 
 impl CaptionForm {
@@ -65,11 +80,16 @@ impl CaptionForm {
             chapter: false,
             chapter_level: 1,
             separator: "-".into(),
+            preview: None,
+            deleted: Vec::new(),
         }
     }
 
     /// The number as it will show (`Figure 1-A`).
     pub fn preview(&self) -> String {
+        if let Some(preview) = &self.preview {
+            return preview.prefix.clone();
+        }
         let n = match self.format.as_str() {
             "alphabetic" => "a",
             "ALPHABETIC" => "A",
@@ -82,11 +102,9 @@ impl CaptionForm {
         format!("{label}{chapter}{n}")
     }
 
-    /// `references.caption` parameters.
-    pub fn params(&self) -> Value {
+    fn number_options(&self) -> Value {
         let mut v = json!({
             "label": self.label,
-            "text": self.text.trim(),
             "position": self.position,
             "excludeLabel": self.exclude_label,
             "format": self.format,
@@ -96,6 +114,13 @@ impl CaptionForm {
             v["separator"] = json!(self.separator);
         }
         v
+    }
+
+    /// `references.caption` parameters.
+    pub fn params(&self) -> Value {
+        let mut options = self.number_options();
+        options["text"] = json!(self.text.trim());
+        options
     }
 }
 
@@ -112,12 +137,27 @@ impl WordForm for CaptionForm {
         vec![("references.caption".to_string(), self.params())]
     }
 
+    fn prepare(&mut self, app: &WordApp) {
+        let session = &app.session;
+        let options = self.number_options();
+        let document = session.document_id();
+        let revision = session.rev();
+        if self.preview.as_ref().is_some_and(|cached| {
+            cached.document == document && cached.revision == revision && cached.selection == session.sel && cached.number_options == options
+        }) {
+            return;
+        }
+        let prefix = wordcraft_engine::cmd::references::caption_preview(session, &options).unwrap_or_default();
+        self.preview = Some(CaptionPreview { document, revision, selection: session.sel.clone(), number_options: options, prefix });
+    }
+
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, asks: &mut Vec<Asks>) -> bool {
         let caption = Label::from(tl!("Caption:").to_string());
         if let Some(text) = Field::new(caption.clone())
             .show(ui, |ui, _| {
+                // The preview gets its own row: a long custom label must not take the field's width.
+                Text::new(Label::from(self.preview())).show(ui);
                 TextField::new(caption.clone(), Bind::given(self.text.clone()))
-                    .prefix(Label::from(self.preview()))
                     .placeholder(Label::from(tl!("Caption text").to_string()))
                     .show(ui)
                     .value()
@@ -134,8 +174,10 @@ impl WordForm for CaptionForm {
             .show(ui, |ui, _| Select::new(label_title.clone(), Bind::given(Mixed::Same(self.label.clone())), &labels).show(ui).value().cloned())
             .inner
             .flatten()
+            && label != self.label
         {
             self.label = label;
+            ui.ctx().request_repaint();
         }
         let position_title = Label::from(tl!("Position:").to_string());
         let positions = [
@@ -148,12 +190,17 @@ impl WordForm for CaptionForm {
             })
             .inner
             .flatten()
+            && position != self.position
         {
             self.position = position;
+            ui.ctx().request_repaint();
         }
         let exclude = Label::from(tl!("Leave the label out of the caption").to_string());
-        if let Some(on) = Checkbox::new(Bind::given(self.exclude_label)).label(exclude).show(ui).value().copied() {
+        if let Some(on) = Checkbox::new(Bind::given(self.exclude_label)).label(exclude).show(ui).value().copied()
+            && on != self.exclude_label
+        {
             self.exclude_label = on;
+            ui.ctx().request_repaint();
         }
         if Button::new(Label::from(tl!("New Label…").to_string())).show(ui).clicked() {
             asks.push(Asks::Open("newLabel".to_string(), Value::Null));
@@ -161,7 +208,7 @@ impl WordForm for CaptionForm {
         let custom = !BUILT_IN_LABELS.contains(&self.label.as_str());
         if Button::new(Label::from(tl!("Delete Label").to_string())).enabled(custom).show(ui).clicked() {
             self.labels.retain(|l| *l != self.label);
-            self.label = "Figure".into();
+            self.deleted.push(std::mem::replace(&mut self.label, "Figure".into()));
             asks.push(Asks::Act(DELETE_LABEL));
         }
         if Button::new(Label::from(tl!("Numbering…").to_string())).show(ui).clicked() {
@@ -194,11 +241,15 @@ impl WordForm for CaptionForm {
     }
 
     /// Every preference write of the Caption dialog: the last label after OK, and the custom labels
-    /// the form no longer lists after Delete Label.
+    /// the form deleted with Delete Label (a label another WordCraft process added since the form
+    /// opened stays).
     fn applied(&mut self, app: &mut WordApp, filed: Filed, _outcome: Result<&[Value], &str>) {
         match filed {
             Filed::Ok => app.ui.last_caption_label = self.label.clone(),
-            Filed::Act(DELETE_LABEL) => app.ui.caption_labels.retain(|l| self.labels.contains(l)),
+            Filed::Act(DELETE_LABEL) => {
+                let gone = std::mem::take(&mut self.deleted);
+                app.ui.caption_labels.retain(|l| !gone.contains(l));
+            }
             _ => {}
         }
     }
@@ -279,6 +330,10 @@ impl WordForm for NumberingForm {
 
     fn commands(&self) -> Vec<(String, Value)> {
         Vec::new()
+    }
+
+    fn prepare(&mut self, app: &WordApp) {
+        self.0.prepare(app);
     }
 
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {

@@ -1,5 +1,9 @@
+mod comment_anchors;
 mod comment_ids;
+mod content_controls;
 mod date_fields;
+mod drop_cap;
+mod find_validation;
 mod macro_packages;
 mod odt_charts;
 mod odt_fields;
