@@ -1866,14 +1866,16 @@ enum Key {
 /// The comparison key of a field: its code as words (as `field_words` reads them, so spacing
 /// outside quotes does not count) and its result as the options say, with the rest of the field
 /// (form data such as a check box's state, the locked flag…) compared as it is, so a toggled
-/// check box is a changed field.
+/// check box is a changed field. Whether the field shows its code is a view toggle, not content
+/// (it is never saved), so it does not count.
 fn field_key(o: &InlineObject, opts: &CompareOptions) -> Key {
     let mut o = o.clone();
     let mut words = Vec::new();
-    if let InlineObject::Field { instr, result, .. } = &mut o {
+    if let InlineObject::Field { instr, result, code, .. } = &mut o {
         words = crate::cmd::references::field_words(instr);
         instr.clear();
         *result = opts.key(result);
+        *code = false;
     }
     Key::Field(words, Box::new(o))
 }
@@ -1882,6 +1884,10 @@ fn field_key(o: &InlineObject, opts: &CompareOptions) -> Key {
 fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> Key {
     let texts = o.text_boxes().into_iter().map(|id| parts.get(&id).map(part_text).unwrap_or_default()).collect();
     let mut o = o.clone();
+    // A field showing its code is a view toggle, not a difference (see [`field_key`]).
+    if let InlineObject::Field { code, .. } = &mut o {
+        *code = false;
+    }
     for story in o.text_box_slots() {
         *story = None;
     }

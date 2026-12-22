@@ -1948,6 +1948,42 @@ fn compare_tracks_a_toggled_check_box_and_reject_all_restores_it() {
 }
 
 #[test]
+fn compare_ignores_whether_a_field_shows_its_code() {
+    // Shift+F9 is a view toggle that is never saved, so a field showing its code is the same
+    // field as the revised file's copy: one unmarked field, whether or not the text around it
+    // changed.
+    fn with_ref(text: &str, show_code: bool) -> Session {
+        let mut s = Session::new(Document::from_text(text));
+        s.run("caret.set", &json!({"pos": Pos::body(0, text.len())})).unwrap();
+        s.run("insert.field", &json!({"instr": "REF h1 \\h", "result": "Same"})).unwrap();
+        if show_code {
+            s.run("fields.toggleCode", &json!({})).unwrap();
+            let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+            assert!(p.objects.iter().any(|o| matches!(o, InlineObject::Field { code: true, .. })), "the field shows its code");
+        }
+        s
+    }
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-field-code-{}.docx", std::process::id()));
+    for (original, revised, changes) in [("See ", "See ", 0), ("Old ", "New ", 1)] {
+        crate::io::save_path(&rev_path, &with_ref(revised, false).doc).unwrap();
+        let mut s = with_ref(original, true);
+        let r = s.run("review.compare", &json!({"path": rev_path.to_string_lossy()})).unwrap();
+        let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let fields: Vec<(bool, bool)> = p
+            .objects_with_offsets()
+            .filter(|(_, o)| matches!(o, InlineObject::Field { .. }))
+            .map(|(off, _)| {
+                let c = p.props_of_char(off);
+                (c.del.is_some(), c.ins.is_some())
+            })
+            .collect();
+        assert_eq!(fields, [(false, false)], "{original:?}: one unmarked field");
+        assert_eq!(r["changes"], changes, "{original:?}");
+    }
+    let _ = std::fs::remove_file(&rev_path);
+}
+
+#[test]
 fn compare_reads_field_codes_the_way_field_words_does() {
     // `REF "a"b` and `REF "a" b` are the same words, so the field is unchanged; and `fields`,
     // always compared, is not reported as not honoured.
