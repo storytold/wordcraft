@@ -12,6 +12,9 @@ use super::{
 const LINE_NUMBER_STYLE: &str = "LineNumber";
 const LINE_NUMBER_STYLE_NAME: &str = "line number";
 
+/// The page-field state a page-dependent layout depends on ([`FieldCtx::page_key`]).
+pub(crate) type PageKey = (u32, u32, u32, u32, u64, wordcraft_doc::section::NumFormat);
+
 /// A layout pass: finished, or to be done again with the page totals it found, or with the
 /// floats placed above their anchors it found ([`EarlyFloats`]).
 pub(crate) enum Pass {
@@ -27,6 +30,14 @@ pub(crate) struct Ctx<'a> {
     pub(crate) cache: &'a mut LayoutCache,
     pub(crate) opts: &'a LayoutOptions,
     pub(crate) counters: Counters,
+    /// The body block that starts the latest keep-with-next chain, with the list counters as
+    /// they stood before it was counted: measuring the chain again from its start gives its
+    /// paragraphs the labels they were placed with (#6593).
+    pub(crate) chain_start: Option<(usize, Counters)>,
+    /// The room the table ending that chain needs to start, measured once for all its paragraphs:
+    /// the table's block, the width, the look-ahead's list counters, and the equation count and
+    /// page-field state it was measured with, and the room.
+    pub(crate) chain_table: Option<(usize, u32, Counters, (u32, PageKey), f32)>,
     /// List `num` ids touched while laying out a turned cell, to keep only their counter state.
     pub(crate) num_log: Option<Vec<u32>>,
     pub(crate) fields: FieldCtx,
@@ -521,7 +532,7 @@ impl Ctx<'_> {
             eq: if eq_here > 0 { eq_number } else { 0 },
             read_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing.map(f32::to_bits) } else { None },
             grid: self.grid.key(),
-            fit: self.boxes.inside(),
+            fit: self.fit_inline_objects(),
             fitted: if fitted.is_empty() { 0 } else { hash_of(&format!("{fitted:?}")) },
             hide_deleted: self.hide_deleted,
             section_end: p.section.is_some(),
@@ -566,10 +577,16 @@ impl Ctx<'_> {
             eq_number,
             read_line_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing } else { None },
             grid: self.grid,
-            fit_objects: self.boxes.inside(),
+            fit_objects: self.fit_inline_objects(),
             fitted,
             joined,
         }
+    }
+
+    /// Text boxes and reading columns fit oversized inline drawings to their available width.
+    /// Keep the same choice in the paragraph cache key and layout environment.
+    fn fit_inline_objects(&self) -> bool {
+        self.boxes.inside() || self.opts.view == ViewMode::Read
     }
 }
 
@@ -629,6 +646,8 @@ mod tests {
             cache: &mut cache,
             opts: &opts,
             counters: Default::default(),
+            chain_start: None,
+            chain_table: None,
             num_log: None,
             fields: FieldCtx::default(),
             notes_hash: 0,
