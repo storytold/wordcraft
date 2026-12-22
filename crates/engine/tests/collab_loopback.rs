@@ -65,14 +65,9 @@ fn main() {
 /// `--skip <name>`, and a positional test name (#8297).
 fn selected(test: &str) -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--list") {
-        if !args.iter().any(|a| a == "--ignored") {
-            println!("{test}: test");
-        }
-        return false;
-    }
+    let list = args.iter().any(|a| a == "--list");
     let exact = args.iter().any(|a| a == "--exact");
-    if args.iter().any(|a| a == "--ignored") && !args.iter().any(|a| a == "--include-ignored") {
+    if args.iter().any(|a| a == "--ignored") && !args.iter().any(|a| a == "--include-ignored") && !list {
         return false;
     }
     let mut wants = Vec::new();
@@ -94,7 +89,14 @@ fn selected(test: &str) -> bool {
         }
     }
     let hit = |w: &str| if exact { w == test } else { test.contains(w) };
-    !skips.iter().any(|s| hit(s)) && (wants.is_empty() || wants.iter().any(|w| hit(w)))
+    let selected = !skips.iter().any(|s| hit(s)) && (wants.is_empty() || wants.iter().any(|w| hit(w)));
+    if list {
+        if !args.iter().any(|a| a == "--ignored") && selected {
+            println!("{test}: test");
+        }
+        return false;
+    }
+    selected
 }
 
 fn text(s: &Session) -> String {

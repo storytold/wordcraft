@@ -40,6 +40,8 @@ fn main() {
             if opt == "--skip" {
                 skips.push(a);
             }
+        } else if let Some(name) = a.strip_prefix("--skip=") {
+            skips.push(name.to_string());
         } else if a.starts_with('-') {
             if matches!(a.as_str(), "--test-threads" | "--skip" | "--format" | "--color" | "--logfile") {
                 option = Some(a);
@@ -53,7 +55,9 @@ fn main() {
     if std::env::args().any(|a| a == "--list") {
         if !std::env::args().any(|a| a == "--ignored") {
             for (name, _) in tests {
-                println!("{name}: test");
+                if selected(name) {
+                    println!("{name}: test");
+                }
             }
         }
         return;
