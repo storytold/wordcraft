@@ -8,6 +8,7 @@ use super::{
 use craft::platform::clock::monotonic_ms;
 use craft::theme::ComponentSet;
 use craft::ui::runtime::commands::CommandInput;
+use craft::ui::runtime::cursor::WindowsTextCursor;
 use craft::ui::runtime::env::{AltCodePages, ResolvedRoot, RootEnv, WheelSpeed};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::runtime::windows::WindowHost;
@@ -240,6 +241,8 @@ impl WordApp {
             .set(ComponentSet::Productivity);
         env.motion = self.ui.animations.motion_drawn(self.software_drawing);
         env.sizes = std::sync::Arc::clone(&APP_SIZES);
+        // Windows can show its own I-beam white over a light field (#7757, #8983); other platforms ignore this.
+        env.values.set(WindowsTextCursor::Painted);
         env
     }
 
