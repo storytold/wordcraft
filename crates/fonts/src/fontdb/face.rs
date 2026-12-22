@@ -13,6 +13,16 @@ pub fn bundled() -> &'static [&'static [u8]] {
     BUNDLED
 }
 
+/// The bundled Inter Regular and SemiBold, each with its style name: the same bytes as in [`bundled`], so a caller
+/// adds no second copy to the binary. The interface draws with them behind the suite's Inter, which is cut to Latin,
+/// Greek and Cyrillic.
+pub fn bundled_inter() -> [(&'static str, &'static [u8]); 2] {
+    [("Regular", INTER_REGULAR), ("SemiBold", INTER_SEMIBOLD)]
+}
+
+static INTER_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+static INTER_SEMIBOLD: &[u8] = include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf");
+
 pub(super) static BUNDLED: &[&[u8]] = &[
     include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf"),
     include_bytes!("../../../../assets/fonts/SourceSans3-Semibold.ttf"),
@@ -23,9 +33,12 @@ pub(super) static BUNDLED: &[&[u8]] = &[
     include_bytes!("../../../../assets/fonts/SourceSerif4-Semibold.ttf"),
     include_bytes!("../../../../assets/fonts/SourceSerif4-Bold.ttf"),
     include_bytes!("../../../../assets/fonts/SourceSerif4-BoldIt.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-Regular.ttf"),
+    INTER_REGULAR,
     include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf"),
+    INTER_SEMIBOLD,
+    include_bytes!("../../../../assets/fonts/Inter-Bold.ttf"),
+    include_bytes!("../../../../assets/fonts/Inter-Italic.ttf"),
+    include_bytes!("../../../../assets/fonts/Inter-BoldItalic.ttf"),
     include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
 ];
 
@@ -47,6 +60,18 @@ impl FontBytes {
             #[cfg(not(target_arch = "wasm32"))]
             FontBytes::File(f) => f.data(),
         }
+    }
+
+    /// The shaper's view of the file's face `index`, at the location `coords` for variable fonts.
+    pub(super) fn hb(&self, index: u32, coords: &[([u8; 4], f32)]) -> Option<harfrust::Font> {
+        let source: harfrust::font::Source = match self {
+            FontBytes::Static(b) => (*b).into(),
+            FontBytes::Owned(v) => (v.clone() as Arc<dyn AsRef<[u8]> + Send + Sync>).into(),
+            #[cfg(not(target_arch = "wasm32"))]
+            FontBytes::File(f) => (f.clone() as Arc<dyn AsRef<[u8]> + Send + Sync>).into(),
+        };
+        let hb = harfrust::Font::new(source, index)?;
+        Some(if coords.is_empty() { hb } else { hb.instance_builder().variations(coords.iter().map(|(t, v)| (harfrust::Tag::new(t), *v))).build() })
     }
 }
 
@@ -87,14 +112,14 @@ pub struct FontFace {
     /// than the full-width figure in the table. Word's automatic spacing between East Asian and
     /// Latin text is half of it (see `wordcraft_layout::para::grid::auto_space`).
     pub avg_char_width: f64,
-    /// The shaper's data for the face, made the first time it is shaped.
-    pub(super) shaper: std::sync::OnceLock<harfrust::ShaperData>,
-    /// Variable fonts: the named instance's axis settings (user units; empty = default instance),
-    /// the normalised location (read from the font when it is first used, for an added font's
-    /// face) and the shaper's view of it (made the first time it is shaped).
+    /// The shaper's view of the face, at the named instance's location for variable fonts: made with
+    /// the face, or when it is first shaped for an added font's face ([`FontFace::hb`]).
+    pub(super) hb: std::sync::OnceLock<Option<harfrust::Font>>,
+    /// Variable fonts: the named instance's axis settings (user units; empty = default instance)
+    /// and the normalised location (read from the font when it is first used, for an added font's
+    /// face).
     pub coords: Vec<([u8; 4], f32)>,
     pub(super) location: std::sync::OnceLock<Location>,
-    pub(super) instance: std::sync::OnceLock<Option<harfrust::ShaperInstance>>,
     /// An added font's face whose file is read on first use: what fallback searches and font lists
     /// ask of it, from the added fonts' catalogue, so asking never reads the file.
     #[cfg(not(target_arch = "wasm32"))]
@@ -220,8 +245,10 @@ impl FontFace {
     pub fn skrifa(&self) -> Option<skrifa::FontRef<'_>> {
         skrifa::FontRef::from_index(self.data(), self.index).ok()
     }
-    pub fn hb(&self) -> Option<harfrust::FontRef<'_>> {
-        harfrust::FontRef::from_index(self.data(), self.index).ok()
+    /// The shaper's view of the face, at the named instance's location for variable fonts (`None` for
+    /// an added font's face whose file can't be read any more).
+    pub fn hb(&self) -> Option<&harfrust::Font> {
+        self.hb.get_or_init(|| self.bytes.hb(self.index, &self.coords)).as_ref()
     }
     /// False for an added font's face whose file couldn't be read when it was first used: lookups
     /// pass over it, so its text falls back as for a font that isn't installed.
@@ -231,24 +258,6 @@ impl FontFace {
             return !f.failed();
         }
         true
-    }
-    /// The shaper's data for the face, made the first time it is asked.
-    pub(crate) fn shaper_data(&self, hb: &harfrust::FontRef<'_>) -> &harfrust::ShaperData {
-        self.shaper.get_or_init(|| harfrust::ShaperData::new(hb))
-    }
-    /// The shaper's view of a variable font's named instance (`None` for the default instance),
-    /// made the first time it is asked.
-    pub(crate) fn shaper_instance(&self) -> Option<&harfrust::ShaperInstance> {
-        self.instance
-            .get_or_init(|| {
-                if self.coords.is_empty() {
-                    return None;
-                }
-                let hb = self.hb()?;
-                let variations = self.coords.iter().map(|(t, v)| harfrust::Variation { tag: skrifa::Tag::new(t), value: *v });
-                Some(harfrust::ShaperInstance::from_variations(&hb, variations))
-            })
-            .as_ref()
     }
     /// Where in the design space glyphs, metrics and outlines come from.
     pub fn location(&self) -> LocationRef<'_> {
@@ -448,12 +457,13 @@ impl FontFace {
         v.dedup_by_key(|x| x.0);
         v
     }
+    /// Unscaled glyph metrics for repeated advance lookups on this face.
+    pub fn unscaled_metrics(&self) -> UnscaledMetrics<'_> {
+        UnscaledMetrics { metrics: self.skrifa().map(|f| f.glyph_metrics(Size::unscaled(), self.location())), fallback: self.upem * 0.5 }
+    }
     /// Advance width of glyph `gid` in font units.
     pub fn advance(&self, gid: u32) -> f64 {
-        self.skrifa()
-            .and_then(|f| f.glyph_metrics(Size::unscaled(), self.location()).advance_width(GlyphId::new(gid)))
-            .map(|a| a as f64)
-            .unwrap_or(self.upem * 0.5)
+        self.unscaled_metrics().advance(gid)
     }
     /// Glyph id for `c` (0 = .notdef).
     pub fn glyph_for(&self, c: char) -> u32 {
@@ -505,6 +515,19 @@ impl FontFace {
             }
         }
         false
+    }
+}
+
+/// Unscaled glyph metrics for a [`FontFace`], built once and reused across glyph lookups.
+pub struct UnscaledMetrics<'a> {
+    metrics: Option<skrifa::metrics::GlyphMetrics<'a>>,
+    fallback: f64,
+}
+
+impl UnscaledMetrics<'_> {
+    /// Advance width of glyph `gid` in font units.
+    pub fn advance(&self, gid: u32) -> f64 {
+        self.metrics.as_ref().and_then(|gm| gm.advance_width(GlyphId::new(gid))).map(|a| a as f64).unwrap_or(self.fallback)
     }
 }
 
@@ -618,9 +641,13 @@ fn is_explicit_serif(name: &str) -> bool {
 
 pub(super) static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
-pub(super) const OUTLINE_CACHE_MAX: usize = 50_000;
+/// Unhinted glyph outlines kept per (face, glyph).
+pub(super) const OUTLINE_CACHE_MAX: usize = 16_384;
+/// Screen-hinted outlines kept per (face, glyph, ppem bits); narrower than [`OUTLINE_CACHE_MAX`]
+/// because zoom changes create entries per size.
+pub(super) const HINTED_CACHE_MAX: usize = 8_192;
 /// Hinting instances kept (one per face and text size on screen).
-pub(super) const HINTER_CACHE_MAX: usize = 256;
+pub(super) const HINTER_CACHE_MAX: usize = 128;
 /// Sizes hinted, in device pixels per em: below, text is too small to read anyway; above, the
 /// half-pixel hinting moves is invisible (and each size would cost a cache entry).
 pub(super) const HINT_PPEM: std::ops::RangeInclusive<f32> = 4.0..=96.0;

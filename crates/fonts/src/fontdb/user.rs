@@ -60,6 +60,11 @@ pub enum UserFontError {
     TooMany,
     /// The family isn't one the user added (bundled and system fonts can't be removed).
     NotUserFont(String),
+    /// At least one file couldn't be deleted. `removed` contains only committed removals.
+    RemoveFailed {
+        removed: Vec<UserFont>,
+        warning: String,
+    },
 }
 
 impl std::fmt::Display for UserFontError {
@@ -81,6 +86,7 @@ impl std::fmt::Display for UserFontError {
             UserFontError::AlreadyAvailable(families) => write!(f, "already available: {}", families.join(", ")),
             UserFontError::TooMany => write!(f, "too many added fonts (at most {MAX_USER_FONTS}); remove some first"),
             UserFontError::NotUserFont(family) => write!(f, "{family:?} isn't a font you added"),
+            UserFontError::RemoveFailed { warning, .. } => f.write_str(warning),
         }
     }
 }
@@ -88,7 +94,7 @@ impl std::fmt::Display for UserFontError {
 impl std::error::Error for UserFontError {}
 
 /// A font file the user added.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserFont {
     /// Its file name in the user font folder (unique among the user fonts), also the key the web
     /// shell stores it under.
@@ -457,8 +463,8 @@ fn stored_name(name: &str, sfnt: &[u8]) -> String {
 }
 
 impl FontDb {
-    /// A counter that changes whenever user fonts are added or removed: a UI caching the font
-    /// list or a layout redraws when it moves.
+    /// Changes when user fonts are added or removed, installed fonts are rescanned, or
+    /// system fallback is toggled. Font lists and layouts can refresh when it moves.
     pub fn generation(&self) -> u64 {
         let generation = self.generation.load(Ordering::Acquire);
         // An added font whose file couldn't be read when first used is passed over from then on.
@@ -605,16 +611,18 @@ impl FontDb {
     /// Forget cached fallback choices and tell watchers ([`FontDb::generation`]).
     fn fonts_changed(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        *self.fallbacks.write().unwrap_or_else(|e| e.into_inner()) = super::FallbackCache::default();
-        *self.run_fallbacks.write().unwrap_or_else(|e| e.into_inner()) = super::RunFallbackCache::default();
-        *self.diagram_fallbacks.write().unwrap_or_else(std::sync::PoisonError::into_inner) = super::DiagramFallbackCache::default();
+        self.clear_fallback_caches();
     }
 
-    /// Remove the user fonts that added `family` (a typographic or legacy family name): their
-    /// faces leave the font list and their stored files are deleted, once checked to hold them. Text
-    /// set in the family falls back as for any font that isn't installed. Bundled and system fonts
-    /// can't be removed.
+    /// Remove the user fonts that added `family` (a typographic or legacy family name), once their
+    /// files are checked to hold them. A file that can't be deleted keeps all its faces and can be
+    /// retried. An error can carry removals that already succeeded. Bundled and system fonts can't be
+    /// removed.
     pub fn remove_user_font(&self, family: &str) -> Result<Vec<UserFont>, UserFontError> {
+        self.remove_user_font_with(family, |path| std::fs::remove_file(path))
+    }
+
+    fn remove_user_font_with(&self, family: &str, mut remove_file: impl FnMut(&Path) -> std::io::Result<()>) -> Result<Vec<UserFont>, UserFontError> {
         // A file that is gone has nothing to check.
         #[cfg(not(target_arch = "wasm32"))]
         self.check_listed(|f| f.named(family) && matches!(&f.bytes, FontBytes::File(file) if file.path().exists()));
@@ -623,39 +631,47 @@ impl FontDb {
             let faces = self.read_faces();
             faces.iter().filter(|f| f.named(family)).map(|f| f.id).collect()
         };
-        let (gone, kept): (Vec<UserFont>, Vec<UserFont>) = std::mem::take(&mut user.fonts)
-            .into_iter()
-            .partition(|u| u.faces.iter().any(|(f, _)| f.eq_ignore_ascii_case(family)) || u.face_ids.iter().any(|i| ids.contains(i)));
-        user.fonts = kept;
-        if gone.is_empty() {
+        let mut gone = Vec::new();
+        let mut failed = Vec::new();
+        user.fonts.retain(|u| {
+            if !u.faces.iter().any(|(f, _)| f.eq_ignore_ascii_case(family)) && !u.face_ids.iter().any(|i| ids.contains(i)) {
+                return true;
+            }
+            if let Some(path) = &u.path
+                && let Err(error) = remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                failed.push(format!("{:?}: {error}", u.file));
+                return true;
+            }
+            gone.push(u.clone());
+            false
+        });
+        if gone.is_empty() && failed.is_empty() {
             return Err(UserFontError::NotUserFont(family.to_string()));
         }
-        let drop_ids: Vec<u32> = gone.iter().flat_map(|u| u.face_ids.iter().copied()).collect();
-        self.faces.write().unwrap_or_else(|e| e.into_inner()).retain(|f| !drop_ids.contains(&f.id));
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            // Before another thread's correction can list them again from their entries. By the files'
-            // exact names: two names can read the same once made text.
-            let stored: Vec<&OsStr> = gone.iter().filter_map(|u| u.path.as_ref()?.file_name()).collect();
-            user.entries.retain(|e| e.name().is_none_or(|name| !stored.contains(&name.as_os_str())));
-        }
-        drop(user);
-        #[cfg(test)]
-        self.files.run_hook();
-        for u in &gone {
-            if let Some(p) = &u.path
-                && let Err(e) = std::fs::remove_file(p)
-                && e.kind() != std::io::ErrorKind::NotFound
+        if !gone.is_empty() {
+            let drop_ids: Vec<u32> = gone.iter().flat_map(|u| u.face_ids.iter().copied()).collect();
+            self.faces.write().unwrap_or_else(|e| e.into_inner()).retain(|f| !drop_ids.contains(&f.id));
+            #[cfg(not(target_arch = "wasm32"))]
             {
-                log::warn!("couldn't delete the font file {}: {e}", p.display());
+                // Before another thread's correction can list them again from their entries. By the files'
+                // exact names: two names can read the same once made text.
+                let stored: Vec<&OsStr> = gone.iter().filter_map(|u| u.path.as_ref()?.file_name()).collect();
+                user.entries.retain(|e| e.name().is_none_or(|name| !stored.contains(&name.as_os_str())));
             }
+            drop(user);
+            #[cfg(not(target_arch = "wasm32"))]
+            if gone.iter().any(|u| u.path.is_some()) {
+                self.save_catalog();
+            }
+            self.fonts_changed();
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        if gone.iter().any(|u| u.path.is_some()) {
-            self.save_catalog();
+        if failed.is_empty() {
+            Ok(gone)
+        } else {
+            Err(UserFontError::RemoveFailed { removed: gone, warning: format!("couldn't delete {}", failed.join("; ")) })
         }
-        self.fonts_changed();
-        Ok(gone)
     }
 
     /// Check the added fonts' faces that `which` picks against their files as on first use

@@ -127,7 +127,7 @@ pub(crate) fn face_names(f: &skrifa::FontRef<'_>) -> Option<(String, String, Opt
 /// variable font's named instance: the family plus the style's words other than Regular, Bold and
 /// Italic, which stay styles within it (OpenType `name` table, IDs 1/2 vs 16/17). "Roboto" +
 /// "Light Italic" → "Roboto Light"; "Roboto" + "Bold Italic" → "Roboto".
-pub(crate) fn legacy_family(family: &str, style: &str) -> String {
+pub fn legacy_family(family: &str, style: &str) -> String {
     const RIBBI: &[&str] = &["regular", "normal", "bold", "italic", "oblique"];
     let extra: Vec<&str> = base_style(style).split_whitespace().filter(|w| !RIBBI.iter().any(|r| w.eq_ignore_ascii_case(r))).collect();
     if extra.is_empty() { family.to_string() } else { format!("{family} {}", extra.join(" ")) }
@@ -418,10 +418,7 @@ pub(super) fn make_face(
     let location = if coords.is_empty() { Location::default() } else { f.axes().location(settings.iter().copied()) };
     let m = f.metrics(Size::unscaled(), &location);
     let a = f.attributes();
-    let hb = harfrust::FontRef::from_index(data, index).ok()?;
-    let shaper = harfrust::ShaperData::new(&hb);
-    let instance = (!coords.is_empty())
-        .then(|| harfrust::ShaperInstance::from_variations(&hb, settings.iter().map(|(t, v)| harfrust::Variation { tag: *t, value: *v })));
+    let hb = bytes.hb(index, &coords)?;
     let axis = |tag: &[u8; 4]| coords.iter().find(|(t, _)| t == tag).map(|(_, v)| *v);
     // Old releases of heavy faces (Arial Black in the core fonts) claim weight 400 where current
     // ones say 900, which Word doesn't embolden: a family named for its weight is that heavy.
@@ -447,10 +444,9 @@ pub(super) fn make_face(
         cap_height: m.cap_height.map(|v| v as f64).filter(|v| *v > 0.0).unwrap_or(m.ascent as f64 * 0.72),
         x_height: m.x_height.map(|v| v as f64).filter(|v| *v > 0.0).unwrap_or(m.ascent as f64 * 0.5),
         avg_char_width: avg_char_width(&f, upem),
-        shaper: shaper.into(),
+        hb: Some(hb).into(),
         coords,
         location: location.into(),
-        instance: instance.into(),
         #[cfg(not(target_arch = "wasm32"))]
         described: None,
         bytes,

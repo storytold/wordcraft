@@ -194,10 +194,9 @@ impl FaceRecord {
             cap_height: self.cap_height,
             x_height: self.x_height,
             avg_char_width: self.avg_char_width,
-            shaper: OnceLock::new(),
+            hb: OnceLock::new(),
             coords: self.coords.clone(),
             location: OnceLock::new(),
-            instance: OnceLock::new(),
             described: (!checked).then_some(self.described),
             bytes,
             index: self.index,
@@ -446,8 +445,7 @@ pub(crate) struct FileShared {
     /// Font files read, whole or in part (tests).
     #[cfg(test)]
     pub(super) reads: std::sync::atomic::AtomicUsize,
-    /// Run once, as the next read of a font file begins, or as a removal is about to delete its files
-    /// (tests).
+    /// Run once, as the next read of a font file begins (tests).
     #[cfg(test)]
     pub(super) read_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -462,7 +460,7 @@ impl FileShared {
     }
 
     #[cfg(test)]
-    pub(super) fn run_hook(&self) {
+    fn run_hook(&self) {
         // Taken out first: a font file may be read while it runs.
         let hook = self.read_hook.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(hook) = hook {
@@ -575,6 +573,13 @@ impl FontFile {
         }
         self.shared.count_read();
         face_coverage(&self.path, index).or_else(|| whole(&self.read().ok()?))
+    }
+}
+
+/// The shaper's font holds the file and reads its bytes through this.
+impl AsRef<[u8]> for FontFile {
+    fn as_ref(&self) -> &[u8] {
+        self.data()
     }
 }
 
