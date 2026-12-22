@@ -276,47 +276,47 @@ pub(super) fn is_real_dir(path: &std::path::Path) -> bool {
 
 /// Open the font file at `path`. A font cache's file (`cache` is the folder its catalog entry
 /// names) is opened only while it is still the cache's own: a regular file, not a link, in real
-/// folders from `cache` down. The scan found it so, but whoever can write to the cache can make
-/// the path lead elsewhere before the file is read, so each read checks again, on the opened file.
+/// folders from `cache` down. The scan found it so, but whoever can write to the cache can change
+/// the path before the file is read, so each read walks it again, and by opened folders rather
+/// than by names: each folder below `cache` is opened from the one before it, as itself and never
+/// through a link, and the file from the last of them, where no link leads out of that folder.
+/// So the file returned was reached below the folder `cache` named, whatever the path names by
+/// then. `cache` itself is found by its path: a link put in its place is told only by name.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn open_font_file(path: &std::path::Path, cache: Option<&std::path::Path>) -> Option<std::fs::File> {
+    use cap_primitives::fs::{FollowSymlinks, OpenOptions, open, open_ambient_dir, open_dir_nofollow, stat};
     let Some(cache) = cache else { return std::fs::File::open(path).ok() };
     let below = path.strip_prefix(cache).ok()?;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    // Windows opens a link itself rather than its target when asked to, so what is opened can
-    // be told from a file.
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path).ok()?;
-    let opened = file.metadata().ok()?;
-    let named = std::fs::symlink_metadata(path).ok()?;
-    if !opened.file_type().is_file() || !named.file_type().is_file() {
+    if !is_real_dir(cache) {
         return None;
     }
-    // Elsewhere the path's own file (never a link's target) has to be the one opened.
+    // What was opened, not what its name leads to now.
+    let is_dir = |f: &std::fs::File| f.metadata().is_ok_and(|m| m.is_dir());
+    let mut folder = open_ambient_dir(cache, cap_primitives::ambient_authority()).ok().filter(is_dir)?;
+    let mut parts = below.components().peekable();
+    let name: &std::path::Path = loop {
+        let std::path::Component::Normal(part) = parts.next()? else { return None };
+        if parts.peek().is_none() {
+            break part.as_ref();
+        }
+        folder = open_dir_nofollow(&folder, part.as_ref()).ok().filter(is_dir)?;
+    };
+    // The name has to be a file's own, not a link's, and a file is what has to open.
+    let named = stat(&folder, name, FollowSymlinks::No).ok().filter(|m| m.is_file())?;
+    let file = open(&folder, name, OpenOptions::new().read(true)).ok()?;
+    let opened = file.metadata().ok().filter(|m| m.is_file())?;
+    // Where files can be told apart, the one opened is the one the name was: not a link's
+    // target, had the name become a link in between.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
+        use cap_primitives::fs::MetadataExt as _;
+        use std::os::unix::fs::MetadataExt as _;
         if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
             return None;
         }
     }
-    let mut folder = cache.to_path_buf();
-    if !is_real_dir(&folder) {
-        return None;
-    }
-    for part in below.parent()?.components() {
-        let std::path::Component::Normal(part) = part else { return None };
-        folder.push(part);
-        if !is_real_dir(&folder) {
-            return None;
-        }
-    }
+    #[cfg(not(unix))]
+    let _ = (named, opened);
     Some(file)
 }
 
