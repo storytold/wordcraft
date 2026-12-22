@@ -1124,6 +1124,17 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
         // changes, and let the add-in insert each paragraph with `insertParagraph` (#8297).
         return Err(invalid("text with line breaks isn't supported in one insert; insert each paragraph with insertParagraph"));
     }
+    // Typing inside a control showing its placeholder replaces the placeholder from its content
+    // start; record and return ids from that actual insertion point (#8297).
+    let (mut at_owned, mut to_owned) = (at.clone(), to.clone());
+    if let Some(r) = s.doc.control_at(&at_owned)
+        && r.control.showing_placeholder
+        && r.contains(&at_owned)
+    {
+        at_owned = r.content_start();
+        to_owned = r.end.clone();
+    }
+    let (at, to) = (&at_owned, &to_owned);
     select(s, at, to)?;
     if at.path != to.path {
         // Replacing across paragraphs can merge their topology: reject ids handed out before it
