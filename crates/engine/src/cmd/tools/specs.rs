@@ -261,7 +261,13 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"linked": true}))
         })
         .key(crate::cmd::non_mac("Alt+Shift+R"))
-        .when(|s| (s.doc.sections().len() < 2).then_some(FIRST_SECTION_HAS_NO_PREVIOUS))
+        // Greyed out (and refused before Repeat or a macro records it) in a one-section document and
+        // with the caret in the first section's body. In a header or footer the section depends on
+        // the page layout, so the command itself decides there.
+        .when(|s| {
+            let in_first_body = s.sel.focus.story == StoryRef::Body && crate::cmd::page::section_index_of_focus(s) == 0;
+            (s.doc.sections().len() < 2 || in_first_body).then_some(FIRST_SECTION_HAS_NO_PREVIOUS)
+        })
         .params(r#"{"footer"?: bool} (refused in the first section, which has none before it)"#),
         CommandSpec::new("hf.next", "Next Section", "Header & Footer › Navigation", |s, _| hf_nav(s, 1)).pure(),
         CommandSpec::new("hf.previous", "Previous Section", "Header & Footer › Navigation", |s, _| hf_nav(s, -1)).pure(),

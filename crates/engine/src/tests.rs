@@ -5216,7 +5216,10 @@ fn link_to_previous_keeps_the_first_sections_header_and_footer() {
     run(&mut s, "layout.break", json!({"kind": "nextPage"}));
     for footer_too in [false, true] {
         s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+        assert!(s.why_disabled("layout.linkToPrevious").is_some(), "greyed out in the first of two sections");
+        let last_before = s.last_command.clone();
         assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err(), "refused in the first section");
+        assert_eq!(s.last_command, last_before, "a refused Link to Previous is not what Repeat repeats");
         s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Part(header.unwrap_or_default())));
         s.page_hint = 0;
         assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err(), "refused in the first section's header");
@@ -5226,6 +5229,7 @@ fn link_to_previous_keeps_the_first_sections_header_and_footer() {
     assert!(s.layout().pages.first().is_some_and(|pg| pg.header_story.is_some() && pg.footer_story.is_some()), "page 1 still shows them");
     // A later section still links.
     s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    assert!(s.why_disabled("layout.linkToPrevious").is_none(), "available in a later section");
     run(&mut s, "layout.linkToPrevious", json!({}));
 }
 
