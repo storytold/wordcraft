@@ -1181,6 +1181,9 @@ mod room_file {
     pub fn read(_: &Path, _: &str) -> Option<String> {
         None
     }
+    pub fn read_leased(_: &Path, _: &str, _: u64, _: u64) -> Option<String> {
+        None
+    }
     pub fn remove(_: &Path, _: &str) {}
     pub fn remove_if(_: &Path, _: &str, _: impl FnOnce(&str) -> bool) {}
     pub fn renew_lease(_: &Path, _: &str, _: u64, _: u64) -> Result<(), String> {
@@ -1220,13 +1223,9 @@ fn read_recovery(s: &Session, plugin: &str, room: &str, lease: u64) -> Option<(V
 fn remove_recovery(s: &Session, plugin: &str, room: &str, owner: u64, lease: u64) {
     let Some(dir) = &s.collab.recovery_dir else { return };
     let name = recovery_name(plugin, room);
-    // Another session's lease means it may still restore this checkpoint: keep it.
-    if !room_file::drop_lease(dir, &name, lease) {
-        return;
-    }
-    // The owner comparison and removal happen under the same cross-process lock as the write:
-    // a replacement written after a stale read is not removed (#8297).
-    room_file::remove_if(dir, &name, |text| {
+    // The lease check, owner check and removal happen under the same checkpoint lock used by
+    // restoration, so a restorer cannot renew between the check and the removal (#8297).
+    room_file::drop_lease_and_remove_if(dir, &name, lease, |text| {
         serde_json::from_str::<Json>(text).ok().and_then(|v| v.get("owner").and_then(Json::as_u64)) == Some(owner)
     });
 }
