@@ -12669,6 +12669,32 @@ fn space_after_stays_clear_before_a_numbered_paragraph_without_a_label() {
     );
 }
 
+/// A style the document lacks compares as Normal (`known_style`), as in `merge_gap`: with
+/// contextual spacing its space after is dropped before the Normal paragraph after it, so the last
+/// line needs no room for it above the footnote separator.
+#[test]
+fn space_after_dropped_beside_an_undefined_style_need_not_stay_clear() {
+    crate::test_fonts();
+    let mut closer = 0;
+    for before in 0..=300 {
+        let (mut d, t, id) = space_after_doc(before as f32, true);
+        let p = para_props(&mut d, t);
+        p.style = Some("NoSuchStyle".into());
+        p.contextual_spacing = Some(true);
+        let l = lay(&d);
+        let (pieces, _) = para_pieces(&l, t);
+        let &(page, _, _, bottom) = pieces.last().unwrap();
+        let note = note_pieces(&l, id.unwrap());
+        assert_eq!(note.first().map(|p| p.0), Some(page), "before {before}: the note is on its reference's page");
+        let sep_top = note[0].3 - NOTE_SEP;
+        assert!(sep_top - bottom >= -0.01, "before {before}: last line ends at {bottom}, the separator starts at {sep_top}");
+        if sep_top - bottom < 6.0 - 0.01 {
+            closer += 1;
+        }
+    }
+    assert!(closer > 0, "the dropped space after keeps the last line 6 pt clear of the separator at every step");
+}
+
 /// #1500: how shape fills paint a frame: linear gradients across it at their angle, path
 /// gradients out from their focus to the farthest corner, transparency as opacity.
 #[test]

@@ -1054,7 +1054,9 @@ fn space_after_kept(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::Resolv
     match ctx.doc.body.get(block + 1).map(|b| &**b) {
         Some(Block::Para(next)) => {
             let nrp = ctx.doc.styles.resolve_para(&next.props);
-            if nrp.style == rp.style && rp.contextual_spacing {
+            // A style the document lacks is Normal, as in `merge_gap`.
+            let same = crate::table::known_style(ctx.doc, &nrp.style) == crate::table::known_style(ctx.doc, &rp.style);
+            if same && rp.contextual_spacing {
                 return 0.0;
             }
             if listed && rp.after_auto && ctx.has_label(next) {
