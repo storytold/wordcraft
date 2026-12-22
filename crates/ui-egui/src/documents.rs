@@ -195,7 +195,7 @@ impl WordApp {
             Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e)))
                 if e.document == Some(id) && (e.dirty || !e.parked.is_empty())
         );
-        dirty || unconfirmed || vba_dirty
+        dirty || unconfirmed || vba_dirty || self.windows.dirty_vba_documents().contains(&id)
     }
 
     /// Whether the open document `id` has comment or reply text typed but not yet written to

@@ -1152,12 +1152,8 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
         if s.doc.settings.track_changes || !text.is_empty() {
             // Removed bytes may remain as deletion markup, and a replacement consumes the
             // ranges that named them: shifting ids would name text that is gone or newly
-            // inserted there (#8297). The saved selection still follows the replacement.
+            // inserted there (#8297).
             note(Edit::Reset);
-            let delta = text.len() as isize - (to.off - at.off) as isize;
-            if delta != 0 {
-                note(Edit::Text(at.path.clone(), at.off, delta));
-            }
         } else {
             note(Edit::Text(at.path.clone(), at.off, -((to.off - at.off) as isize)));
         }
@@ -1172,7 +1168,11 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
         let insert_at = if at == to { s.doc.past_field_ends(&at) } else { at.clone() };
         run(s, "edit.pasteText", json!({"text": text}))?;
         if !text.contains('\n') && !text.contains('\r') && s.sel.focus.path == insert_at.path {
-            note(Edit::Text(insert_at.path.clone(), insert_at.off, (s.sel.focus.off as isize - insert_at.off as isize).max(0)));
+            let removed = if at.path == to.path && to.off > at.off { (to.off - at.off) as isize } else { 0 };
+            let delta = (s.sel.focus.off as isize - insert_at.off as isize).max(0) - removed;
+            if delta != 0 {
+                note(Edit::Text(insert_at.path.clone(), insert_at.off, delta));
+            }
         }
         let end = s.sel.focus.clone();
         return Ok(json!({"id": range_id(&insert_at, &end), "text": text}));

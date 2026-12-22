@@ -105,7 +105,8 @@ pub fn track(app: &mut WordApp) {
         }
         // Another document, or the chat was cleared: restore that document's state or start
         // counting from here.
-        if switching && let Some((seen, ids, unread, flash)) = st.states.remove(&doc) {
+        let restored = if switching { st.states.remove(&doc).filter(|(seen, _, _, _)| seen.2 == cleared) } else { None };
+        if let Some((seen, ids, unread, flash)) = restored {
             st.seen = seen;
             st.seen_ids = ids;
             st.unread = unread;
