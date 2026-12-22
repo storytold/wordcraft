@@ -2515,3 +2515,67 @@ fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
     inline.run("review.newComment", &json!({})).unwrap();
     assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
 }
+
+/// #10943: `review.showComments` toggles visibility while remembering Contextual vs. List mode,
+/// and `review.newComment` brings comments back when they were hidden.
+#[test]
+fn show_comments_toggles_visibility_and_switches_between_contextual_and_list() {
+    let mut s = Session::new(Document::from_text("Hello world."));
+    assert!(s.view.show_comments);
+    assert_eq!(s.view.comments_mode, crate::CommentViewMode::Contextual);
+    assert!(!s.view.comments_pane);
+
+    // Toggle off hides comments while remembering Contextual.
+    let off = s.run("review.showComments", &json!({})).unwrap();
+    assert_eq!(off, json!({"shown": false, "mode": "contextual", "commentsPane": false}));
+    assert!(!s.view.show_comments);
+
+    // Picking List mode turns visibility on and opens the Comments pane.
+    let list = s.run("review.showComments", &json!({"mode": "list"})).unwrap();
+    assert_eq!(list, json!({"shown": true, "mode": "list", "commentsPane": true}));
+    assert!(s.view.comments_pane);
+
+    // Toggling off hides the Comments pane while remembering List mode.
+    let list_off = s.run("review.showComments", &json!({})).unwrap();
+    assert_eq!(list_off, json!({"shown": false, "mode": "list", "commentsPane": false}));
+    assert!(!s.view.comments_pane);
+
+    // Toggling back on restores List mode and reopens the Comments pane.
+    let list_on = s.run("review.showComments", &json!({})).unwrap();
+    assert_eq!(list_on, json!({"shown": true, "mode": "list", "commentsPane": true}));
+
+    // Picking Contextual switches back to balloons (pane closed).
+    let ctx = s.run("review.showComments", &json!({"mode": "contextual"})).unwrap();
+    assert_eq!(ctx, json!({"shown": true, "mode": "contextual", "commentsPane": false}));
+    assert!(!s.view.comments_pane);
+
+    // Invalid mode is rejected.
+    assert!(s.run("review.showComments", &json!({"mode": "popup"})).is_err());
+
+    // Creating a new comment while hidden turns comments back on.
+    s.run("review.showComments", &json!({"value": false})).unwrap();
+    s.run("review.newComment", &json!({"text": "Note"})).unwrap();
+    assert!(s.view.show_comments);
+    assert!(!s.view.comments_pane);
+}
+
+#[test]
+fn show_comments_falls_back_to_pane_when_balloons_unavailable() {
+    let mut s = Session::new(Document::from_text("Hello world."));
+    s.run("review.trackingOptions", &json!({"balloons": "inline"})).unwrap();
+    s.run("review.showComments", &json!({"value": false})).unwrap();
+    assert!(!s.view.comments_pane);
+
+    // Showing comments in Contextual mode when balloons are unavailable opens the pane
+    // without overwriting the preferred Contextual mode.
+    let res = s.run("review.showComments", &json!({"value": true})).unwrap();
+    assert_eq!(res, json!({"shown": true, "mode": "contextual", "commentsPane": true}));
+    assert_eq!(s.view.comments_mode, crate::CommentViewMode::Contextual);
+    assert!(s.view.comments_pane);
+
+    // Once balloons are available again in Print Layout, Contextual mode closes the pane.
+    s.run("review.trackingOptions", &json!({"balloons": "revisions"})).unwrap();
+    let res = s.run("review.showComments", &json!({"mode": "contextual"})).unwrap();
+    assert_eq!(res, json!({"shown": true, "mode": "contextual", "commentsPane": false}));
+    assert!(!s.view.comments_pane);
+}

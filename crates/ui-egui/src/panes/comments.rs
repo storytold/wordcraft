@@ -34,13 +34,26 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
         for c in list.as_array().cloned().unwrap_or_default() {
             let id = c.get("id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).unwrap_or(0);
             let author = c.get("author").and_then(Value::as_str).unwrap_or("").to_owned();
-            GroupBox::new(author, None).show(ui, |ui, _| card(app, ui, &ctx, document, id, &c, kept_draft));
+            let reveal = app.canvas.pending_comment_card == Some((document, id));
+            let mut card_focus = None;
+            let box_out = GroupBox::new(author, None)
+                .id_salt(("comment_card", document, id))
+                .show(ui, |ui, _| card_focus = card(app, ui, &ctx, document, id, &c, kept_draft));
+            if reveal {
+                box_out.response.scroll_to_me(Some(egui::Align::Center));
+                if let Some(target) = card_focus
+                    && focus::request(&ctx, FocusTarget::Id(target))
+                {
+                    app.canvas.pending_comment_card = None;
+                }
+            }
         }
     });
 }
 
-/// One comment's card: its time and state, its text, and its actions.
-fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: u32, c: &Value, kept_draft: Option<u32>) {
+/// One comment's card: its time and state, its text, and its actions. Returns a focusable control id
+/// for the card so callers can focus read-only cards without requiring edit mode.
+fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: u32, c: &Value, kept_draft: Option<u32>) -> Option<egui::Id> {
     let when = app.session.doc.comments.get(&id).map(crate::local_time::comment_time).unwrap_or_default();
     let resolved = c.get("resolved").and_then(Value::as_bool).unwrap_or(false);
     Row::new().wrap(true).show(ui, |ui, _| {
@@ -55,8 +68,11 @@ fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: 
     comment_field(app, ui, document, id, resolved, kept_draft.is_some());
     let open_key = reply_open_key(document, id);
     let mut replying = ui.data(|d| d.get_temp::<bool>(open_key)).unwrap_or(false);
+    let mut goto_id = None;
     Row::new().wrap(true).show(ui, |ui, _| {
-        if Button::new(tl!("Go to").to_owned()).show(ui).clicked() {
+        let goto = Button::new(tl!("Go to").to_owned()).show(ui);
+        goto_id = Some(goto.id);
+        if goto.clicked() {
             // A reply without its own markers goes to the text of the comment it answers.
             if let Some(pos) = crate::canvas::go_to_anchor(&app.session, id) {
                 let _ = app.run("caret.set", json!({"pos": wordcraft_engine::cmd::pos_json(&pos)}));
@@ -79,6 +95,7 @@ fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: 
     if replying && reply_field(app, ui, document, id) {
         ui.data_mut(|d| d.remove::<bool>(open_key));
     }
+    goto_id
 }
 
 /// What has been typed in the pane's comment and reply fields but not yet written to the document (#1348).
@@ -168,6 +185,9 @@ pub(crate) fn after_comment_command(app: &mut WordApp, command: &str, succeeded:
     let doc_id = app.session.document_id();
     if app.canvas.pending_comment_focus.is_some_and(|(d, c)| d == doc_id && !app.session.doc.comments.contains_key(&c)) {
         app.canvas.pending_comment_focus = None;
+    }
+    if app.canvas.pending_comment_card.is_some_and(|(d, c)| d == doc_id && !app.session.doc.comments.contains_key(&c)) {
+        app.canvas.pending_comment_card = None;
     }
     reconcile_active_comment_draft(app);
     if matches!(command, "edit.undo" | "edit.undoTo" | "edit.redo")
