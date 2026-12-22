@@ -702,7 +702,9 @@ impl Replica {
 
     /// Some updates wait for others that haven't arrived: ask the peers for them (sync step 1).
     pub fn has_gaps(&self) -> bool {
-        !self.held.is_empty() || self.doc.transact().store().pending_ds().is_some()
+        let txn = self.doc.transact();
+        let store = txn.store();
+        !self.held.is_empty() || store.pending_ds().is_some() || store.pending_update().is_some()
     }
 
     /// Whether remote changes (or an undo) are waiting for [`Replica::refresh`].

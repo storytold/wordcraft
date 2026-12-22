@@ -638,8 +638,10 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
                 app.collab.chat.draft.clear();
                 app.collab.chat.reply_to = None;
                 app.collab.chat.editing = None;
-                app.collab.chat.typed_at = 0.0;
-                let _ = app.session.run("chat.typing", &json!({"typing": false}));
+                if app.session.collab.room.as_ref().is_some_and(|r| r.document == app.session.document_id()) {
+                    app.collab.chat.typed_at = 0.0;
+                    let _ = app.session.run("chat.typing", &json!({"typing": false}));
+                }
                 app.collab.chat.focus_input = true;
             }
             Err(e) => app.status(e),

@@ -175,6 +175,10 @@ impl Session {
     /// Make the next mutating command part of the previous undo step instead of a new one, so a
     /// drag that runs a command every frame is a single Undo. Call it on every frame of the drag
     /// except the first; it is consumed by the next `run`.
+    pub fn clear_join_next(&mut self) {
+        self.join_next = false;
+    }
+
     pub fn join_next_undo(&mut self) {
         self.join_next = true;
     }

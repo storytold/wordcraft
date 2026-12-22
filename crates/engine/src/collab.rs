@@ -1251,7 +1251,8 @@ fn story_name(s: StoryRef) -> String {
 /// This person's selection to the room (at most 20 a second, renewed every 15 s).
 fn send_awareness(s: &mut Session, force: bool) {
     let now = s.collab.now;
-    let Some(r) = s.collab.room.as_mut() else { return };
+    let doc = s.document_id();
+    let Some(r) = s.collab.room.as_mut().filter(|r| r.document == doc) else { return };
     if !r.replica.is_ready() || r.refused.is_some() || r.replica.has_changes() {
         return;
     }

@@ -463,6 +463,7 @@ fn run_step(s: &mut Session, v: &Value) -> CmdResult {
             super::developer_vba::host_call(s, &plugin_id, m, p)
         });
         s.recording = recording;
+        s.clear_join_next();
         s.last_command = last;
         r.map_err(CmdError::Failed)?
     };

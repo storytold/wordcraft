@@ -8,8 +8,9 @@ co-authoring. It's **native**: WordCraft merges the edits itself (a CRDT, Yjs th
 [`yrs`](https://crates.io/crates/yrs) crate), so two people typing in one paragraph merge
 character by character; it shows who's there and keeps a per-person undo. Moving the bytes
 between people is a **transport add-in**'s job (MQTT, a local relay, a y-websocket server,
-Nextcloud…), which never needs to understand a document. With a room key the content is
-encrypted end to end, so the transport only ever sees ciphertext.
+Nextcloud…), which never needs to understand a document. With a room key the
+document content and awareness are encrypted end to end; the transport still sees the room id and
+each participant's user id, name and colour in plaintext session metadata.
 
 The protocol is shared with GridCraft and DeckCraft:
 [craft plugin protocol 2](https://github.com/sirmmo/craft-collab/blob/main/docs/protocol-2.md)

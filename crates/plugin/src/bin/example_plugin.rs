@@ -68,6 +68,9 @@ fn text_of(context: &Json) -> String {
 fn run(command: &str, params: &Json, context: &Json, host: &Json) -> Result<Json, String> {
     match command {
         "upperCase" => {
+            if context.pointer("/selection/truncated").and_then(Json::as_bool) == Some(true) {
+                return Err("The selection is too large to change.".into());
+            }
             let sel = context.pointer("/selection/text").and_then(Json::as_str).unwrap_or("");
             if sel.is_empty() {
                 return Err("Select some text first.".into());
@@ -78,6 +81,11 @@ fn run(command: &str, params: &Json, context: &Json, host: &Json) -> Result<Json
             }))
         }
         "countWords" => {
+            let truncated = context.pointer("/selection/truncated").and_then(Json::as_bool).unwrap_or(false)
+                || context.pointer("/paragraph/truncated").and_then(Json::as_bool).unwrap_or(false);
+            if truncated {
+                return Err("The text is too large to count.".into());
+            }
             let text = text_of(context);
             let words = text.split_whitespace().count();
             let chars = text.chars().filter(|c| !c.is_control()).count();

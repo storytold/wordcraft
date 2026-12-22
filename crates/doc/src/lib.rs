@@ -229,8 +229,10 @@ impl IdSpace {
             return Some(Vec::new());
         }
         if self.start == 0 {
-            let start = taken.iter().copied().max().unwrap_or(0).saturating_add(1).max(floor);
-            if u64::from(start).saturating_add(n as u64 - 1) <= u64::from(u32::MAX) {
+            let start = taken.iter().copied().max().unwrap_or(0).checked_add(1).map(|v| v.max(floor));
+            if let Some(start) = start
+                && u64::from(start).saturating_add(n as u64 - 1) <= u64::from(u32::MAX)
+            {
                 let mut out = Vec::with_capacity(n);
                 for i in 0..n {
                     let id = start + i as u32;
