@@ -1,5 +1,6 @@
 //! Which part of a split table row its drawings go to ([`crate::table::split_row`]).
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use wordcraft_doc::StoryRef;
 use wordcraft_doc::para::Wrap;
@@ -44,31 +45,68 @@ impl Room {
     }
 }
 
-/// Where each of a cell's `items` goes that a drawing decides, `None` for the others: pictures,
-/// shapes and their areas, and everything in a turned text box or group, which goes with it (the
-/// text is drawn turned with its box, so it can't be on another page). A turned drawing in line
-/// with the text goes with its line; `splits` has the first line of each paragraph that moves on.
-pub(crate) fn drawing_fates(items: &[Placed], splits: &[usize], room: Room) -> Vec<Option<Fate>> {
-    let turned = Turned::new(items);
-    let owners = turned.as_ref().map(Turned::owners);
-    let own = |it: &Placed| match it {
+/// Where the drawings of a cell go, and all they hold.
+#[derive(Default)]
+pub(crate) struct Fates {
+    /// By item, `None` for those no drawing decides (the text, shading and borders of the cell).
+    pub(crate) items: Vec<Option<Fate>>,
+    /// The areas of the groups with members on both sides of the cut, by item: they are on both
+    /// pages, each with the text boxes there. Whether each text box of the group stays.
+    pub(crate) parted: BTreeMap<usize, Vec<bool>>,
+}
+
+/// Where each of a cell's `items` goes that a drawing decides: pictures, shapes and their areas, and
+/// everything in a text box, which goes with its box. A turned group and a Drawing Canvas go as a
+/// whole, the members of another group each by itself. What is in line with the text goes with
+/// its line; `splits` has the first line of each paragraph that moves on. `content` is the range
+/// of the cell's content in `items`: after it come the cell's own borders.
+pub(crate) fn drawing_fates(items: &[Placed], content: Range<usize>, splits: &[usize], room: Room) -> Fates {
+    let Some(objects) = Objects::new(items) else {
+        return Fates { items: items.iter().map(|it| own_fate(it, room)).collect(), parted: BTreeMap::new() };
+    };
+    let held = objects.held(content);
+    let lines = objects.inline_lines(splits, room.limit);
+    let mut fates: Vec<Option<Fate>> = items
+        .iter()
+        .zip(&held)
+        .map(|(it, held)| {
+            let Some(held) = held else { return own_fate(it, room) };
+            let object = items.get(held.object)?;
+            if let Some(line) = object_key(object).and_then(|key| lines.get(&key)) {
+                return Some(*line);
+            }
+            if objects.whole(held.object) {
+                return own_fate(object, room);
+            }
+            match held.frame {
+                Some(frame) => Some(room.fate(frame, objects.member_spin(held.object, &frame))),
+                None => own_fate(it, room),
+            }
+        })
+        .collect();
+    let parted = objects.areas(&held, &mut fates, room);
+    Fates { items: fates, parted }
+}
+
+/// Which of a cell's `items` are in a text box: they say nothing about the cell's own text. Empty
+/// when none are.
+pub(crate) fn in_text_boxes(items: &[Placed]) -> Vec<bool> {
+    match Objects::new(items) {
+        Some(objects) if !objects.boxes.is_empty() => (0..items.len()).map(|k| objects.holder(k).is_some_and(|held| held.frame.is_some())).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Where a drawing or its area goes by its own frame.
+fn own_fate(it: &Placed, room: Room) -> Option<Fate> {
+    match it {
         Placed::Image { rect, spin, .. }
         | Placed::Shape { rect, spin, .. }
         | Placed::Graphic { rect, spin, .. }
         | Placed::Clip { rect, spin, .. }
         | Placed::Object { rect, spin, .. } => Some(room.fate(*rect, *spin)),
         _ => None,
-    };
-    let lines = turned.as_ref().map(|t| t.inline_lines(splits, room.limit)).unwrap_or_default();
-    items
-        .iter()
-        .enumerate()
-        .map(|(k, it)| {
-            let owner = owners.as_ref().and_then(|o| o.get(k)).copied().flatten();
-            let decides = owner.and_then(|o| items.get(o)).unwrap_or(it);
-            object_key(decides).and_then(|key| lines.get(&key)).copied().or_else(|| own(decides))
-        })
-        .collect()
+    }
 }
 
 /// An object: its story, paragraph and offset.
@@ -97,98 +135,169 @@ fn place_of(it: &Placed) -> Option<(StoryRef, f32, f32)> {
     }
 }
 
-/// A cell's turned objects.
-struct Turned<'a> {
-    items: &'a [Placed],
-    /// The turned objects' items.
-    objects: BTreeMap<ObjectKey<'a>, usize>,
-    /// The text boxes by the story they show: the object's item and the box's frame.
-    boxes: BTreeMap<u32, Vec<(usize, Rect)>>,
+/// What an item of a cell is part of.
+#[derive(Clone, Copy)]
+struct Held {
+    /// The item of the object's area: the outermost one, in the cell's own text.
+    object: usize,
+    /// The frame of that object's text box the item is in, `None` for what the object draws itself.
+    frame: Option<Rect>,
 }
 
-impl<'a> Turned<'a> {
-    /// `None` when nothing is turned.
+/// A cell's objects.
+struct Objects<'a> {
+    items: &'a [Placed],
+    /// The items of the objects' areas.
+    areas: BTreeMap<ObjectKey<'a>, usize>,
+    /// The text boxes by the story they show: the item of the object's area and the box's frame.
+    boxes: BTreeMap<u32, Vec<(usize, Rect)>>,
+    /// The Drawing Canvases.
+    canvases: BTreeSet<ObjectKey<'a>>,
+    /// The turned members of groups that aren't turned themselves.
+    turned_members: BTreeMap<ObjectKey<'a>, Vec<(Rect, Spin)>>,
+}
+
+impl<'a> Objects<'a> {
+    /// `None` when there are none.
     fn new(items: &'a [Placed]) -> Option<Self> {
-        let mut turned = Turned { items, objects: BTreeMap::new(), boxes: BTreeMap::new() };
+        let mut objects =
+            Objects { items, areas: BTreeMap::new(), boxes: BTreeMap::new(), canvases: BTreeSet::new(), turned_members: BTreeMap::new() };
         for (k, it) in items.iter().enumerate() {
-            let Placed::Object { rect, spin, text_box, group_boxes, .. } = it else { continue };
-            if !spin.is_identity()
-                && let Some(key) = object_key(it)
-            {
-                turned.objects.insert(key, k);
-            }
-            let frames = group_boxes.iter().map(|(r, id)| (*id, Rect::new(rect.x + r.x, rect.y + r.y, r.w, r.h)));
-            for (id, frame) in text_box.map(|id| (id, *rect)).into_iter().chain(frames) {
-                turned.boxes.entry(id).or_default().push((k, frame));
+            let key = object_key(it);
+            match it {
+                Placed::Object { rect, text_box, group_boxes, .. } => {
+                    objects.areas.extend(key.map(|key| (key, k)));
+                    let frames = group_boxes.iter().map(|(r, id)| (*id, Rect::new(rect.x + r.x, rect.y + r.y, r.w, r.h)));
+                    for (id, frame) in text_box.map(|id| (id, *rect)).into_iter().chain(frames) {
+                        objects.boxes.entry(id).or_default().push((k, frame));
+                    }
+                }
+                // Its members come clipped to its frame, after its background.
+                Placed::Clip { .. } if objects.is_canvas(k) => {
+                    objects.canvases.extend(k.checked_sub(1).and_then(|b| object_key(items.get(b)?)));
+                }
+                Placed::Shape { rect, spin, .. } if !spin.is_identity() => {
+                    if let Some(key) = key {
+                        objects.turned_members.entry(key).or_default().push((*rect, *spin));
+                    }
+                }
+                _ => {}
             }
         }
-        (!turned.objects.is_empty()).then_some(turned)
+        (!objects.areas.is_empty()).then_some(objects)
     }
 
-    /// The turned object each item goes with (its item).
-    fn owners(&self) -> Vec<Option<usize>> {
-        let mut owners: Vec<Option<usize>> = (0..self.items.len()).map(|k| self.owner(k)).collect();
-        // Shading and borders of a box's text stand beside it and name no story.
-        let mut last = None;
-        for k in 0..self.items.len() {
-            last = self.beside(k, last, &mut owners);
-        }
-        for k in (0..self.items.len()).rev() {
-            last = self.beside(k, last, &mut owners);
-        }
-        owners
-    }
-
-    /// Give item `k` to `next`, the owner of the item beside it, when it is shading or a border
-    /// in that object's frame. Returns the owner for the item after it.
-    fn beside(&self, k: usize, next: Option<usize>, owners: &mut [Option<usize>]) -> Option<usize> {
-        let owner = owners.get_mut(k)?;
-        let (x0, y0, x1, y1) = match self.items.get(k)? {
-            Placed::Fill { rect, .. } => (rect.x, rect.y, rect.right(), rect.bottom()),
-            Placed::Rule { x0, y0, x1, y1, .. } => (x0.min(*x1), y0.min(*y1), x0.max(*x1), y0.max(*y1)),
-            _ => return *owner,
+    /// Whether item `k` clips a Drawing Canvas's members, not a cell's background picture: it comes
+    /// after the canvas's background, as big and turned as that.
+    fn is_canvas(&self, k: usize) -> bool {
+        let (Some(Placed::Shape { rect: back, spin: turn, .. }), Some(Placed::Clip { rect, spin, .. })) =
+            (k.checked_sub(1).and_then(|b| self.items.get(b)), self.items.get(k))
+        else {
+            return false;
         };
-        if owner.is_none()
-            && let Some(Placed::Object { rect, .. }) = next.and_then(|o| self.items.get(o))
-        {
-            let frame = rect.expand(1.0);
-            if x0 >= frame.x && x1 <= frame.right() && y0 >= frame.y && y1 <= frame.bottom() {
-                *owner = next;
-            }
-        }
-        *owner
+        back == rect && turn == spin
     }
 
-    /// The outermost turned object item `k` is part of.
-    fn owner(&self, k: usize) -> Option<usize> {
-        let mut found = None;
-        let mut at = k;
-        for _ in 0..MAX_BOX_DEPTH {
-            let it = self.items.get(at)?;
-            if let Some(&own) = object_key(it).and_then(|key| self.objects.get(&key)) {
-                found = Some(own);
+    /// Whether the object at item `k` goes to one page as a whole: a turned one, a canvas.
+    fn whole(&self, k: usize) -> bool {
+        let Some(it @ Placed::Object { spin, .. }) = self.items.get(k) else { return false };
+        !spin.is_identity() || object_key(it).is_some_and(|key| self.canvases.contains(&key))
+    }
+
+    /// How the text box in `frame` of the object at item `k` is turned in it.
+    fn member_spin(&self, k: usize, frame: &Rect) -> Spin {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.05;
+        self.items
+            .get(k)
+            .and_then(object_key)
+            .and_then(|key| self.turned_members.get(&key))
+            .and_then(|m| m.iter().find(|(r, _)| near(r.x, frame.x) && near(r.y, frame.y) && near(r.w, frame.w) && near(r.h, frame.h)))
+            .map(|(_, spin)| *spin)
+            .unwrap_or_default()
+    }
+
+    /// What each item is part of. `content`: as for [`drawing_fates`].
+    fn held(&self, content: Range<usize>) -> Vec<Option<Held>> {
+        let mut held: Vec<Option<Held>> = (0..self.items.len()).map(|k| self.holder(k)).collect();
+        // A canvas's members, and the borders and shading of a box's text, name no story. The
+        // members come after the canvas's background, the borders of a paragraph after its lines
+        // and its shading before them.
+        let mut last: Option<Held> = None;
+        for k in content.clone() {
+            let (Some(it), Some(own)) = (self.items.get(k), held.get_mut(k)) else { break };
+            let follows = match it {
+                Placed::Clip { .. } => self.is_canvas(k),
+                Placed::Rule { .. } => last.is_some_and(|h| h.frame.is_some()),
+                _ => false,
+            };
+            if own.is_none() && follows {
+                *own = last;
             }
-            let Some((StoryRef::Part(id), x, y)) = place_of(it) else { break };
+            last = *own;
+        }
+        last = None;
+        for k in content.rev() {
+            let (Some(it), Some(own)) = (self.items.get(k), held.get_mut(k)) else { continue };
+            if own.is_none() && matches!(it, Placed::Fill { .. } | Placed::Rule { .. }) {
+                *own = last.filter(|h| h.frame.is_some());
+            }
+            last = *own;
+        }
+        held
+    }
+
+    /// What item `k` is part of, by the story and paragraph it names.
+    fn holder(&self, k: usize) -> Option<Held> {
+        let (mut at, mut frame) = (k, None);
+        for _ in 0..MAX_BOX_DEPTH {
+            let Some((StoryRef::Part(id), x, y)) = self.items.get(at).and_then(place_of) else { break };
             // Linked boxes show one story: the box it is in, or the nearest one.
             let away = |r: &Rect| {
                 let dx = (r.x - x).max(x - r.right()).max(0.0);
                 let dy = (r.y - y).max(y - r.bottom()).max(0.0);
                 dx * dx + dy * dy
             };
-            let Some((outer, _)) = self.boxes.get(&id).and_then(|b| b.iter().min_by(|a, b| away(&a.1).total_cmp(&away(&b.1)))) else { break };
-            if *outer == at {
-                break;
+            match self.boxes.get(&id).and_then(|b| b.iter().min_by(|a, b| away(&a.1).total_cmp(&away(&b.1)))) {
+                Some((outer, around)) if *outer != at => (at, frame) = (*outer, Some(*around)),
+                _ => break,
             }
-            at = *outer;
         }
-        found
+        let object = if frame.is_some() { at } else { *self.areas.get(&object_key(self.items.get(k)?)?)? };
+        Some(Held { object, frame })
     }
 
-    /// The turned objects in line with the text, each with where its line goes.
+    /// Put each object's area where what it draws goes. Returns the groups that are parted (see
+    /// [`Fates::parted`]).
+    fn areas(&self, held: &[Option<Held>], fates: &mut [Option<Fate>], room: Room) -> BTreeMap<usize, Vec<bool>> {
+        let mut drawn: BTreeMap<usize, (Option<Fate>, Option<Fate>)> = BTreeMap::new();
+        for ((it, held), fate) in self.items.iter().zip(held).zip(fates.iter()) {
+            if let (Some(Held { object, frame: None }), Some(fate)) = (held, fate)
+                && !matches!(it, Placed::Object { .. })
+            {
+                let (stay, go) = drawn.entry(*object).or_default();
+                *(if fate.stays { stay } else { go }) = Some(*fate);
+            }
+        }
+        let mut parted = BTreeMap::new();
+        for (k, sides) in drawn {
+            let (Some(Placed::Object { rect, group_boxes, .. }), Some(fate)) = (self.items.get(k), fates.get_mut(k)) else { continue };
+            *fate = sides.0.or(sides.1);
+            if sides.0.is_some() && sides.1.is_some() {
+                let stays = |(r, _): &(Rect, u32)| {
+                    let frame = Rect::new(rect.x + r.x, rect.y + r.y, r.w, r.h);
+                    room.fate(frame, self.member_spin(k, &frame)).stays
+                };
+                parted.insert(k, group_boxes.iter().map(stays).collect());
+            }
+        }
+        parted
+    }
+
+    /// The objects in line with the text, each with where its line goes.
     fn inline_lines(&self, splits: &[usize], limit: f32) -> BTreeMap<ObjectKey<'a>, Fate> {
         let mut fates = BTreeMap::new();
         let inline = |k: &usize| matches!(self.items.get(*k), Some(Placed::Object { wrap: Wrap::Inline, .. }));
-        if !self.objects.values().any(inline) {
+        if !self.areas.values().any(inline) {
             return fates;
         }
         for (it, &split) in self.items.iter().zip(splits) {
@@ -197,7 +306,7 @@ impl<'a> Turned<'a> {
             for (li, line) in para.lines.iter().enumerate().take(*l1).skip(*l0) {
                 for c in para.clusters.get(line.c0..line.c1).unwrap_or(&[]).iter().filter(|c| matches!(c.kind, ClKind::Object(_))) {
                     let key = (*story, path.0.as_slice(), c.start);
-                    if !self.objects.get(&key).is_some_and(inline) {
+                    if !self.areas.get(&key).is_some_and(inline) {
                         continue;
                     }
                     let fate = match it.turned_bounds() {

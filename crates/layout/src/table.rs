@@ -10,7 +10,7 @@ use wordcraft_geom::Rect;
 
 use crate::boxes::BoxContext;
 use crate::para::{CellText, ClKind, ParaLayout};
-use crate::table_drawings::{Fate, Room, drawing_fates};
+use crate::table_drawings::{Fates, Room, drawing_fates, in_text_boxes};
 use crate::{BoxInput, BoxLayout, Ctx, Placed, ViewMode, layout_box};
 
 /// Largest preferred table width, as a share of the text column, that a file can ask for.
@@ -1591,8 +1591,16 @@ pub(crate) fn row_goes_on(row: &RowLayout, cut: f32) -> bool {
     let lone = |(it, &split): (&Placed, &usize)| {
         text_lines(it).is_some_and(|(para, l0, _, _)| para.rp.widow_control && l0 > 0 && split == l0 + 1 && split < para.lines.len())
     };
-    plan_split(row, cut, true, f32::INFINITY)
-        .is_some_and(|plan| !plan.cells.iter().zip(&plan.splits).any(|(items, splits)| items.iter().zip(splits).any(lone)))
+    plan_split(row, cut, true, f32::INFINITY).is_some_and(|plan| {
+        // Text in a text box goes with its box.
+        let own = |fates: &Fates, k: usize| fates.items.get(k).is_none_or(Option::is_none);
+        !plan
+            .cells
+            .iter()
+            .zip(&plan.splits)
+            .zip(&plan.fates)
+            .any(|((items, splits), fates)| items.iter().zip(splits).enumerate().any(|(k, line)| own(fates, k) && lone(line)))
+    })
 }
 
 /// Where a split of a row cuts it.
@@ -1608,7 +1616,7 @@ struct SplitPlan<'a> {
     /// The first line of each paragraph that moves on, by cell and item.
     splits: Vec<Vec<usize>>,
     /// Where the drawings go, by cell and item.
-    fates: Vec<Vec<Option<Fate>>>,
+    fates: Vec<Fates>,
     /// The top of the first thing that moves on in each cell (`f32::MAX` where nothing does).
     moved: Vec<f32>,
 }
@@ -1648,17 +1656,20 @@ fn plan_split(row: &RowLayout, cut: f32, whole_cells: bool, paper: f32) -> Optio
         }
         it.turned_bounds().map(|r| r.y)
     };
+    // Text in a text box goes with its box ([`drawing_fates`]), not by where it is in the cell.
+    let boxed: Vec<Vec<bool>> = cells.iter().map(|items| in_text_boxes(items)).collect();
     let splits: Vec<Vec<usize>> = cells
         .iter()
+        .zip(&boxed)
         .zip(&ends)
-        .map(|(items, end)| {
+        .map(|((items, boxed), end)| {
+            let own = || own_items(items, boxed);
             // Where the cell's text ends: the paragraph ending lowest is the cell's last.
-            let lowest =
-                items.iter().filter_map(|it| text_lines(it).and_then(|(p, l0, l1, y)| crate::item_bottom(y, p, l0, l1))).fold(f32::MIN, f32::max);
+            let lowest = own().filter_map(|it| text_lines(it).and_then(|(p, l0, l1, y)| crate::item_bottom(y, p, l0, l1))).fold(f32::MIN, f32::max);
             // The top of what the cell holds on this page: a paragraph there starts the cell's
             // part of the page, so a row that doesn't start below other content has nowhere to
             // move it to (see `line_split`).
-            let cell_top = items.iter().filter_map(&content_top).fold(f32::MAX, f32::min);
+            let cell_top = own().filter_map(&content_top).fold(f32::MAX, f32::min);
             items
                 .iter()
                 .map(|it| {
@@ -1675,8 +1686,9 @@ fn plan_split(row: &RowLayout, cut: f32, whole_cells: bool, paper: f32) -> Optio
     // would fit there, takes the whole row on with it: Word doesn't leave the other cells behind
     // beside an empty one (observed with synthetic documents). Trailing space alone can move
     // the last paragraph without deferring the whole row.
-    for (items, splits) in cells.iter().zip(&splits) {
-        let first = items.iter().zip(splits).find_map(|(it, &split)| text_lines(it).map(|t| (t, split)));
+    for ((items, splits), boxed) in cells.iter().zip(&splits).zip(&boxed) {
+        let boxed = boxed.iter().copied().chain(std::iter::repeat(false));
+        let first = items.iter().zip(splits).zip(boxed).filter(|(_, b)| !b).find_map(|((it, &split), _)| text_lines(it).map(|t| (t, split)));
         if let Some(((para, l0, l1, y), split)) = first
             && split == l0
             && para.rp.widow_control
@@ -1687,9 +1699,16 @@ fn plan_split(row: &RowLayout, cut: f32, whole_cells: bool, paper: f32) -> Optio
             return None;
         }
     }
-    align_in_part(row, &mut cells, &splits, &realign, &mut ends, cut);
-    let fates: Vec<Vec<Option<Fate>>> =
-        cells.iter().zip(&splits).map(|(items, splits)| drawing_fates(items, splits, Room { limit, paper })).collect();
+    align_in_part(row, &mut cells, (&splits, &boxed), &realign, &mut ends, cut);
+    let fates: Vec<Fates> = cells
+        .iter()
+        .zip(&splits)
+        .zip(&row.cells)
+        .map(|((items, splits), c)| {
+            let content = c.content.start.saturating_sub(c.items.start)..c.content.end.saturating_sub(c.items.start);
+            drawing_fates(items, content, splits, Room { limit, paper })
+        })
+        .collect();
     // The top of the first thing that moves on in each cell.
     let mut moved = vec![f32::MAX; cells.len()];
     // Whether each cell keeps anything on this page, and whether a line or picture of it that
@@ -1699,7 +1718,7 @@ fn plan_split(row: &RowLayout, cut: f32, whole_cells: bool, paper: f32) -> Optio
     for (((((items, splits), fates), m), kept), through) in
         cells.iter().zip(&splits).zip(&fates).zip(&mut moved).zip(&mut kept_cells).zip(&mut cut_through)
     {
-        for ((it, &split), fate) in items.iter().zip(splits).zip(fates) {
+        for ((it, &split), fate) in items.iter().zip(splits).zip(&fates.items) {
             // An object's area goes with what it draws.
             if background(it) || matches!(it, Placed::Object { .. }) {
                 continue;
@@ -1757,6 +1776,21 @@ fn plan_split(row: &RowLayout, cut: f32, whole_cells: bool, paper: f32) -> Optio
     Some(SplitPlan { limit, areas, cells, ends, splits, fates, moved })
 }
 
+/// The items of a cell that aren't in a text box (`boxed`, see [`in_text_boxes`]).
+fn own_items<'a>(items: &'a [Placed], boxed: &'a [bool]) -> impl Iterator<Item = &'a Placed> {
+    items.iter().zip(boxed.iter().copied().chain(std::iter::repeat(false))).filter(|(_, b)| !b).map(|(it, _)| it)
+}
+
+/// A group's area with those of its text boxes whose entry in `stay` is `kept`.
+fn with_boxes(it: &Placed, stay: &[bool], kept: bool) -> Placed {
+    let mut it = it.clone();
+    if let Placed::Object { group_boxes, .. } = &mut it {
+        let mut stay = stay.iter();
+        group_boxes.retain(|_| stay.next() == Some(&kept));
+    }
+    it
+}
+
 fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool, paper: f32) -> Option<(RowLayout, RowLayout)> {
     let SplitPlan { limit, areas, cells, ends, splits, fates, moved } = plan_split(row, cut, whole_cells, paper)?;
     let fits = |bottom: f32| bottom <= limit + 0.01;
@@ -1783,7 +1817,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool, paper: f32) -> O
     for (((((c, items), splits), fates), &shift), end) in row.cells.iter().zip(&cells).zip(&splits).zip(&fates).zip(&shifts).zip(&ends) {
         let start = b.len();
         let mut content = start..start;
-        for (index, ((it, &split), fate)) in (c.items.start..).zip(items.iter().zip(splits).zip(fates)) {
+        for (index, ((it, &split), fate)) in (c.items.start..).zip(items.iter().zip(splits).zip(&fates.items)) {
             record_split_content_boundary(&c.content, &mut content, index, b.len());
             // A background picture: the part above the cut stays, and the continuation's area
             // shows the rest of it, from the cut down.
@@ -1799,6 +1833,14 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool, paper: f32) -> O
                     }
                     Placed::Clip { rect: r, spin: *spin, items: pictures }
                 }));
+                continue;
+            }
+            // A group drawn on both pages can be clicked on both.
+            if let Some(boxes_stay) = index.checked_sub(c.items.start).and_then(|k| fates.parted.get(&k)) {
+                a.push(with_boxes(it, boxes_stay, true));
+                let mut below = with_boxes(it, boxes_stay, false);
+                below.translate(0.0, -shift);
+                b.push(below);
                 continue;
             }
             // Turned text moves as a whole, like a drawing.
@@ -2012,11 +2054,12 @@ fn cells_from_top(row: &RowLayout, limit: f32) -> (CellItems<'_>, Vec<Option<f32
 }
 
 /// Line up the middle and bottom cells marked in `realign` within the part of the row left on the
-/// page: as tall as the other cells' text kept there (by `splits`) and the bottom margin.
+/// page: as tall as the other cells' text kept there (by `splits`; not that in text boxes, `boxed`)
+/// and the bottom margin.
 fn align_in_part(
     row: &RowLayout,
     cells: &mut [std::borrow::Cow<[Placed]>],
-    splits: &[Vec<usize>],
+    (splits, boxed): (&[Vec<usize>], &[Vec<bool>]),
     realign: &[Option<&CellAlign>],
     ends: &mut [Option<f32>],
     cut: f32,
@@ -2026,10 +2069,12 @@ fn align_in_part(
     }
     let limit = cut - row.bottom.clamp(0.0, cut);
     let mut kept = f32::MIN;
-    for (((items, splits), _), end) in cells.iter().zip(splits).zip(realign).zip(ends.iter()).filter(|((_, al), _)| al.is_none()) {
+    for ((((items, splits), boxed), _), end) in cells.iter().zip(splits).zip(boxed).zip(realign).zip(ends.iter()).filter(|((_, al), _)| al.is_none())
+    {
         // No further than the cell's content: its last paragraph may have dropped its space after.
         let stop = end.unwrap_or(f32::MAX);
-        for (it, &split) in items.iter().zip(splits) {
+        let boxed = boxed.iter().copied().chain(std::iter::repeat(false));
+        for ((it, &split), _) in items.iter().zip(splits).zip(boxed).filter(|(_, b)| !b) {
             let bottom = match (it.turned_bounds(), it) {
                 (Some(r), _) => Some(r.bottom()),
                 // A hidden end-of-cell mark kept with its paragraph ends at the cell's content end.

@@ -7,6 +7,7 @@ use wordcraft_doc::{Pos, Table};
 mod autospace;
 mod balanced_tail;
 mod bidi;
+mod boxes_in_rows;
 mod budget;
 mod cell_floats;
 mod cell_para_shading;
@@ -20291,6 +20292,10 @@ fn split_cell_moves_image_frame() {
         };
         let mut kept = image.clone();
         kept.translate(0.0, top - 150.0);
+        // Another picture than the one that moves on.
+        if let Placed::Image { path, .. } = &mut kept {
+            *path = Path::top(1);
+        }
         let row = RowLayout {
             height: 200.0,
             bottom: 4.0,

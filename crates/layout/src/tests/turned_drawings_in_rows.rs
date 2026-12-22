@@ -7,7 +7,7 @@ use wordcraft_doc::props::{LineSpacing, Rgb};
 use wordcraft_doc::{Row, para_block};
 
 /// A row of `n` lines of exactly 20 pt, a paragraph each.
-fn row(label: &str, n: usize) -> Row {
+pub(super) fn row(label: &str, n: usize) -> Row {
     let mut t = Table::new(1, 1, 400.0);
     t.rows[0].cells[0].blocks = (1..=n)
         .map(|i| {
@@ -23,7 +23,7 @@ fn row(label: &str, n: usize) -> Row {
 }
 
 /// A table that starts the page (648 pt of text on 792 pt paper, the body 72 pt down).
-fn table(mode: u32, rows: Vec<Row>) -> Document {
+pub(super) fn table(mode: u32, rows: Vec<Row>) -> Document {
     let mut d = Document::from_text("");
     d.settings.compat_mode = Some(mode);
     let mut t = Table::new(1, 1, 400.0);
@@ -34,7 +34,7 @@ fn table(mode: u32, rows: Vec<Row>) -> Document {
 
 /// Five header lines above a "can't split" row of 28 lines, 12 pt more than fits under them.
 /// Before Word 2013 layout Word lets such a row run into the bottom margin.
-fn under_header(mode: u32) -> Document {
+pub(super) fn under_header(mode: u32) -> Document {
     let mut header = row("H", 5);
     header.props.header = true;
     let mut body = row("B", 28);
@@ -43,13 +43,13 @@ fn under_header(mode: u32) -> Document {
 }
 
 /// Line `line` of the table's last row.
-fn at(d: &Document, line: u32) -> Pos {
+pub(super) fn at(d: &Document, line: u32) -> Pos {
     let Some(Block::Table(t)) = d.body.first().map(|b| &**b) else { panic!() };
     Pos { story: StoryRef::Body, path: Path(vec![0, t.rows.len() as u32 - 1, 0, line]), off: 0 }
 }
 
 /// In front of the text, `y` below its paragraph's top.
-fn turned(y: f32, rot: f32) -> Float {
+pub(super) fn turned(y: f32, rot: f32) -> Float {
     Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 40.0, y, rot, ..Default::default() }
 }
 
@@ -88,7 +88,7 @@ fn page_of(d: &Document, l: &DocLayout, text: &str) -> usize {
     l.pages.iter().position(on).unwrap()
 }
 
-fn image(w: f32, h: f32, float: Float) -> InlineObject {
+pub(super) fn image(w: f32, h: f32, float: Float) -> InlineObject {
     InlineObject::Image { media: "m".into(), w, h, alt: String::new(), float, crop: [0.0; 4], ole: None, fx: Default::default() }
 }
 
