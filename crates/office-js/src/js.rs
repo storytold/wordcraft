@@ -342,10 +342,10 @@ impl P {
     fn load_listed(&self, props: &[String]) -> Result<(), JsValue> {
         let wanted: Vec<String> = props.iter().filter_map(|p| p.strip_prefix("items/")).map(str::to_string).collect();
         let extra = wanted.iter().any(|p| p != "text");
-        if !extra {
-            return Ok(());
-        }
         let Ok(ids) = self.item_ids() else {
+            if !extra {
+                return Ok(());
+            }
             return Err(not_implemented(
                 "loading the found ranges' properties (other than text) in the sync that runs the search: load them after it",
             ));

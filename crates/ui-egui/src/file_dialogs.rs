@@ -347,9 +347,10 @@ impl WordApp {
                     self.run("file.saveAs", json!({"path": path, "copy": true}))
                 };
                 match &r {
-                    Ok(_) => {
+                    Ok(v) => {
                         self.clear_export_error();
-                        self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &interface_path(&path))]));
+                        let shown = v.get("path").and_then(serde_json::Value::as_str).map(str::to_string).unwrap_or_else(|| path.clone());
+                        self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &interface_path(&shown))]));
                     }
                     Err(e) => {
                         self.fail_export(e.clone());

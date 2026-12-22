@@ -548,6 +548,8 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
             s.disk_stamp = Some(stamp);
         }
         result["copy"] = json!(true);
+        result["rewritten"] = json!(rewritten);
+        result["renamedFrom"] = json!(renamed);
         return Ok(result);
     }
     // A save in a format that doesn't keep everything (plain text, Markdown, a page image) is a

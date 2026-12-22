@@ -1152,8 +1152,12 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
         if s.doc.settings.track_changes || !text.is_empty() {
             // Removed bytes may remain as deletion markup, and a replacement consumes the
             // ranges that named them: shifting ids would name text that is gone or newly
-            // inserted there (#8297).
+            // inserted there (#8297). The saved selection still follows the replacement.
             note(Edit::Reset);
+            let delta = text.len() as isize - (to.off - at.off) as isize;
+            if delta != 0 {
+                note(Edit::Text(at.path.clone(), at.off, delta));
+            }
         } else {
             note(Edit::Text(at.path.clone(), at.off, -((to.off - at.off) as isize)));
         }

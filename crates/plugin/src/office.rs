@@ -325,6 +325,19 @@ fn https_url(s: &str) -> Option<String> {
     Some(s.to_string())
 }
 
+/// Whether a VersionOverrides' additional requirement sets are supported by this host.
+fn override_requirements_ok(vo: &Node) -> bool {
+    let Some(sets) = vo.child("Requirements").and_then(|r| r.child("Sets")) else { return true };
+    sets.children("Set").all(|s| {
+        let name = s.attr("Name").unwrap_or("").trim();
+        let min = s.attr("MinVersion").unwrap_or("1.1").trim();
+        let Some((maj, minv)) = min.split_once('.').and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))) else {
+            return false;
+        };
+        API_SETS.iter().any(|(n, (hmaj, hmin))| *n == name && (maj, minv) <= (*hmaj, *hmin))
+    })
+}
+
 /// One `<AppDomain>`: an `https` origin, or a domain (`example.com`, `*.example.com`) as Office
 /// also allows. Anything else is dropped: it would only widen where the page may go.
 fn app_domain(value: &str) -> Option<String> {
@@ -477,7 +490,7 @@ pub fn parse_manifest(text: &str, host: &str) -> Result<Manifest, String> {
     }
     let mut ui = UiDecl::default();
     // Add-in commands: <VersionOverrides><Hosts><Host xsi:type="Document"><DesktopFormFactor>.
-    if let Some(vo) = app.child("VersionOverrides") {
+    if let Some(vo) = app.child("VersionOverrides").filter(|vo| override_requirements_ok(vo)) {
         let res = Resources::read(vo);
         let form = vo
             .child("Hosts")

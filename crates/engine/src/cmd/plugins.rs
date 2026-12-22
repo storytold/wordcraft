@@ -208,6 +208,7 @@ pub fn install_requirements(s: &mut Session, plugin: &str, root: &std::path::Pat
             match outcome {
                 Ok(done) => {
                     installed.push(done);
+                    walked.retain(|w| w != &m.id);
                     if depth + 1 < MAX_DEPTH {
                         queue.push_back((m.id.clone(), depth + 1));
                     }

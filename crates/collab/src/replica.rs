@@ -620,7 +620,8 @@ impl Replica {
         update.hash(&mut hasher);
         // A re-delivery (or a full state that repeats an earlier one byte-for-byte) adds no room
         // state; do not count it against the 16 MiB budget.
-        if !self.seen.insert(hasher.finish()) {
+        let hash = hasher.finish();
+        if self.seen.contains(&hash) {
             return Ok(());
         }
         if self.gap(&u) {
@@ -636,12 +637,14 @@ impl Replica {
             }
             self.held_bytes = self.held_bytes.saturating_add(update.len());
             self.held.push((update.to_vec(), charge));
+            self.seen.insert(hash);
             return Ok(());
         }
         if charge {
             self.account(update.len())?;
         }
         self.integrate(u)?;
+        self.seen.insert(hash);
         loop {
             let ready = self.held.iter().position(|(h, _)| Update::decode_v1(h).is_ok_and(|u| !self.gap(&u)));
             let Some(i) = ready else { break };
