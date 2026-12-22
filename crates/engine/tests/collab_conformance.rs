@@ -260,14 +260,15 @@ fn replay(path: &PathBuf) -> Result<(), String> {
                 let cmd = l["command"].as_str().unwrap_or("");
                 let params = substitute(&l["params"], &r.vars);
                 let fails = l.get("fails").and_then(Json::as_bool) == Some(true);
-                if cmd == "collab.join" {
-                    r.room = params["room"].as_str().unwrap_or("").to_string();
-                    r.key = params.get("key").and_then(Json::as_str).and_then(|k| Key::from_base64(k).ok());
-                }
                 match r.s.run(cmd, &params) {
                     Ok(out) if fails => return Err(format!("line {n}: {cmd} should have been refused, gave {out}")),
                     Ok(_) | Err(_) if fails => {}
-                    Ok(_) => {}
+                    Ok(_) => {
+                        if cmd == "collab.join" {
+                            r.room = params["room"].as_str().unwrap_or("").to_string();
+                            r.key = params.get("key").and_then(Json::as_str).and_then(|k| Key::from_base64(k).ok());
+                        }
+                    }
                     Err(e) => return Err(format!("line {n}: {cmd}: {e}")),
                 }
                 r.collect();
