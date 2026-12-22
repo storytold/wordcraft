@@ -156,6 +156,23 @@ fn word_count_keeps_a_cjk_list_label_one_word() {
     d.body = vec![Arc::new(Block::Para(p))];
     // The label 第十二章 stays one word (#4547 changed only document text); 总结 is two.
     assert_eq!(d.word_count(), 1 + 2);
+    // The split puts the Han label and the Han text in the Asian count, none in the other.
+    let split = d.story_word_count_split(StoryRef::Body);
+    assert_eq!((split.non_asian, split.asian_korean), (0, 1 + 2));
+
+    // A Hangul label (가나다 order) is a Korean word too, as is Hangul text.
+    let mut d = Document::new();
+    let num_id = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+    let aid = d.numbering.num(num_id).expect("list num exists").abstract_id;
+    let a = Arc::make_mut(&mut d.numbering).abstracts.iter_mut().find(|a| a.id == aid).expect("abstract num exists");
+    a.levels[0].format = section::NumFormat::Ganada;
+    a.levels[0].text = "%1".into();
+    let mut p = Paragraph::with_text("안녕", CharProps::default());
+    p.props.numbering = Some(props::NumRef { num: num_id, level: 0 });
+    d.body = vec![Arc::new(Block::Para(p))];
+    assert_eq!(d.word_count(), 1 + 1);
+    let split = d.story_word_count_split(StoryRef::Body);
+    assert_eq!((split.non_asian, split.asian_korean), (0, 1 + 1));
 }
 
 /// #11481: numbered-list labels split at em and en dashes just like paragraph text.
