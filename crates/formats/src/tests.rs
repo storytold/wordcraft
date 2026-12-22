@@ -1461,7 +1461,9 @@ fn unnamed_default_font_exports_as_times_new_roman_in_rtf_and_odt() {
 /// WordCraft's two document conversions, including a direction reset in the same file.
 #[test]
 fn rtf_paragraph_direction_survives_the_wordcraft_round_trip() {
-    let source = br#"{\rtf1\ansi\pard\rtlpar RTL\par\pard\ltrpar LTR\par\pard plain\par}"#;
+    // No `\pard` before `\ltrpar`: paragraph settings carry over `\par`, so only that word turns
+    // the second paragraph back. Only `\pard` turns the fourth one back.
+    let source = br#"{\rtf1\ansi\pard\rtlpar RTL\par\ltrpar LTR\par\rtlpar RTL\par\pard plain\par}"#;
     let directions = |doc: &Document| {
         doc.body
             .iter()
@@ -1472,9 +1474,9 @@ fn rtf_paragraph_direction_survives_the_wordcraft_round_trip() {
             .collect::<Vec<_>>()
     };
     let doc = import("rtf", source).unwrap().unwrap();
-    assert_eq!(directions(&doc), [true, false, false]);
+    assert_eq!(directions(&doc), [true, false, true, false]);
     let bytes = export("rtf", &doc).unwrap().unwrap();
-    assert_eq!(String::from_utf8_lossy(&bytes).matches(r"\rtlpar").count(), 1);
+    assert_eq!(String::from_utf8_lossy(&bytes).matches(r"\rtlpar").count(), 2);
     let reopened = import("rtf", &bytes).unwrap().unwrap();
     assert_eq!(directions(&reopened), directions(&doc));
 }
