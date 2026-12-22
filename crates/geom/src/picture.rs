@@ -119,7 +119,6 @@ fn cmyk_peak_bytes(width: u32, height: u32, held: u64) -> Option<u64> {
 fn cmyk_jpeg_to_rgba(img: CodecImage, budget: u64, held: u64) -> Result<DynamicImage, Refusal> {
     let (width, height) = (img.width(), img.height());
     let too_large = || Refusal::TooLarge { width, height };
-    let budget = budget.min(crate::MAX_DECODED_BYTES);
     if !cmyk_peak_bytes(width, height, held).is_some_and(|bytes| bytes <= budget) {
         return Err(too_large());
     }
@@ -178,7 +177,7 @@ pub fn encode_format(img: &DynamicImage, format: ImageFormat) -> Result<Vec<u8>,
     codec_encode(&codec_img, codec_fmt, &EncodeOptions::default()).map_err(|e| e.to_string())
 }
 
-/// Decode a raster image from memory using `craft-image-codecs` with default limits.
+/// Decode a raster image from memory using `craft-image-codecs` with default limits, which also bound a CMYK JPEG's conversion to RGBA.
 pub fn decode_memory(bytes: &[u8]) -> Result<DynamicImage, Refusal> {
     let codec_fmt = detect(bytes).ok_or(Refusal::NotAPicture)?;
     let limits = CodecLimits::default();
