@@ -753,8 +753,12 @@ impl FontDb {
             let real = check_faces(FontBytes::File(file.clone()));
             let records: Option<Vec<catalog::FaceRecord>> = real.as_ref().ok().map(|faces| faces.iter().map(catalog::FaceRecord::of).collect());
             let name = file.path().file_name().map(OsStr::to_os_string);
-            let maps_fit = |f: &super::FontFace| match (&f.bytes, f.ranges.get()) {
-                (FontBytes::File(of), Some(read)) if Arc::ptr_eq(of, file) => *read == file.coverage(f.index),
+            // Waits for a map that a search is still reading, maybe of what the file held before.
+            let maps_fit = |f: &super::FontFace| match &f.bytes {
+                FontBytes::File(of) if Arc::ptr_eq(of, file) => {
+                    let map = file.coverage(f.index);
+                    *f.ranges.get_or_init(|| map.clone()) == map
+                }
                 _ => true,
             };
             let fits = records.as_ref().is_some_and(|r| self.read_user().entries.iter().any(|e| e.name() == name && e.faces == *r))

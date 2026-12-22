@@ -1381,19 +1381,26 @@ fn exchange(a: &Path, b: &Path) {
     }
 }
 
+/// The font folder `name` and another, each with a Regular and a Bold in one file: they differ in
+/// that the other's Bold maps U+50002 too.
+fn with_another_map(name: &str) -> (PathBuf, PathBuf) {
+    let (dir, other) = (temp_dir(name), temp_dir(&format!("{name}-other")));
+    for (folder, n) in [(&dir, 1), (&other, 2)] {
+        std::fs::create_dir_all(folder).unwrap();
+        let faces = [("SourceSans3-Regular.ttf", 1), ("SourceSans3-Bold.ttf", n)].map(|(f, n)| mapping_apart(&renamed(f, FAMILY), n));
+        std::fs::write(folder.join("a.ttc"), super::super::tests::sysfonts::collection(&faces)).unwrap();
+    }
+    restart(&dir);
+    (dir, other)
+}
+
 #[test]
 fn a_font_read_whole_is_a_fallback_for_what_it_maps() {
     // A fallback search reads a face's character map before the font's file is read whole, and
     // finds other contents there under the same stamp, as before a rewrite in place that Windows
     // can't tell (here another folder is in the font folder's place meanwhile). Once a face of the
     // file is used, each is a fallback for the characters that it maps in the file as read.
-    let (dir, before) = (temp_dir("map"), temp_dir("map-before"));
-    for (folder, n) in [(&dir, 1), (&before, 2)] {
-        std::fs::create_dir_all(folder).unwrap();
-        let faces = [("SourceSans3-Regular.ttf", 1), ("SourceSans3-Bold.ttf", n)].map(|(f, n)| mapping_apart(&renamed(f, FAMILY), n));
-        std::fs::write(folder.join("a.ttc"), super::super::tests::sysfonts::collection(&faces)).unwrap();
-    }
-    restart(&dir);
+    let (dir, before) = with_another_map("map");
     for changed in [false, true] {
         let (db, _, _) = restart(&dir);
         let bold = db.find(FAMILY, "Bold").unwrap();
@@ -1409,6 +1416,35 @@ fn a_font_read_whole_is_a_fallback_for_what_it_maps() {
         assert!(db.fallback_for('\u{50002}', u32::MAX).is_none(), "the file read maps no such character");
         assert_eq!(db.find(FAMILY, "Bold").unwrap().id() == bold.id(), !changed, "faces that fit stay");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&before);
+}
+
+#[test]
+fn a_font_read_whole_during_a_search_is_a_fallback_for_what_it_maps() {
+    // As above, but the font's file is read whole and checked while the search, which has found the
+    // stamp to be the one listed, has yet to read the map. The search goes on 200 ms after the file
+    // was read, or once the check has ended: one that waits for the search is still at it then.
+    let (dir, before) = with_another_map("map-meanwhile");
+    let (db, _, _) = restart(&dir);
+    let bold = db.find(FAMILY, "Bold").unwrap();
+    let (searching, begun) = std::sync::mpsc::channel();
+    let (checked, ended) = std::sync::mpsc::channel();
+    let (face, from, to) = (bold.clone(), dir.clone(), before.clone());
+    *db.files.read_hook.lock().unwrap() = Some(Box::new(move || {
+        searching.send(()).unwrap();
+        let ended_in = |ms| ended.recv_timeout(std::time::Duration::from_millis(ms)).is_ok();
+        while !matches!(&face.bytes, FontBytes::File(file) if file.loaded()) && !ended_in(1) {}
+        ended_in(200);
+        exchange(&from, &to);
+    }));
+    let search = std::thread::spawn(move || bold.covers('\u{50002}'));
+    begun.recv().unwrap();
+    db.face(FAMILY, "Regular");
+    let _ = checked.send(());
+    assert!(search.join().unwrap(), "it has read the other map");
+    exchange(&dir, &before);
+    assert!(db.fallback_for('\u{50002}', u32::MAX).is_none(), "the file read maps no such character");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&before);
 }

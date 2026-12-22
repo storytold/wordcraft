@@ -450,7 +450,9 @@ impl FileShared {
         #[cfg(test)]
         {
             self.reads.fetch_add(1, Ordering::Relaxed);
-            if let Some(hook) = self.read_hook.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            // Taken out first: a font file may be read while it runs.
+            let hook = self.read_hook.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(hook) = hook {
                 hook();
             }
         }
