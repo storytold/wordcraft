@@ -58,7 +58,7 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     // First author takes the app's accent blue, followed by the theme's categorical data colours.
     let color_tokens = &Env::of(ui).tokens.color;
     let rgb = |c: craft::theme::Rgba| Color32::from_rgb(c.0[0], c.0[1], c.0[2]);
-    let mut palette: Vec<Color32> = vec![rgb(color_tokens.accent.solid)];
+    let mut palette: Vec<Color32> = vec![rgb(color_tokens.accent.indicator)];
     palette.extend(color_tokens.data.series.iter().copied().map(rgb));
     let BalloonItems { cards } = collect_items(app, layout, only_shown, shown, &palette);
     let items: Vec<BalloonItem<'_>> = cards
@@ -79,6 +79,7 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     // draft off the cards until Reopen, even when selection changes to another balloon.
     crate::panes::reconcile_active_comment_draft(app);
     let blocked_edit = if crate::panes::resolved_comment_draft(app).is_some() { app.canvas.comments.editing.take() } else { None };
+    let editing_before = app.canvas.comments.editing.is_some();
     // `PageView` already consumed `ui`'s vertical flow; scope the balloons to the canvas viewport so
     // `CommentBalloons` sizes its `Leaders` clip to `view` instead of a 0-height strip at the bottom.
     let shown = ui
@@ -99,6 +100,14 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
         app.canvas.comments.editing = Some(edit);
     } else {
         crate::panes::bind_balloon_comment_draft(app);
+        // `CommentBalloons` handles Escape/Cancel/Post after painting the card: rerun the pass so the
+        // closed inline editor is not left painted or in the accessibility tree for one extra frame.
+        if editing_before && app.canvas.comments.editing.is_none() {
+            ui.ctx().request_discard("comment balloon edit closed");
+            if !ui.ctx().will_discard() {
+                ui.ctx().request_repaint();
+            }
+        }
     }
     app.canvas.balloon_rects = shown.cards.iter().filter_map(|(t, r)| Some((app_id(*t)?, *r))).collect();
     let edits: Vec<_> = shown

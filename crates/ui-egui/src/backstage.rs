@@ -242,7 +242,7 @@ fn page_body(ui: &mut Ui, app: &mut WordApp, page: &str) {
 // SideMenu would paint a hover band across the whole target, beyond the arrow's outline.
 const BACK: CustomVariant = CustomVariant::new::<IconButtonStyleKey>("wordcraft.file-back", |tokens: &Tokens| {
     let clear = Rgba::TRANSPARENT;
-    let ink = tokens.color.text.on_strong;
+    let ink = tokens.color.text.on_accent_fill;
     VariantLook::new(States::new(clear, clear, clear, clear), States::new(ink, ink, ink, ink.with_alpha(110))).radius(RadiusStep::Full)
 });
 
@@ -278,7 +278,7 @@ fn back_button(ui: &mut Ui) {
     let back = IconButton::command(IconSpec::glyph(&BackArrow), BackstagePageCommand::Back).variant(Variant::Custom(BACK)).show_at(ui, hit);
     if back.enabled() && back.hovered() {
         // The side menu's 10% hover and 18% press layers, confined to the inside of the ring.
-        let ink = env.tokens.color.text.on_strong.with_alpha(if back.held { 46 } else { 26 });
+        let ink = env.tokens.color.text.on_accent_fill.with_alpha(if back.held { 46 } else { 26 });
         ui.painter().circle_filled(hit.center(), icon * 0.72, rgba_color(ink));
     }
 }

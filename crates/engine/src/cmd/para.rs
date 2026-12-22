@@ -210,7 +210,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     return if c.is_none() { fmt(s, &|p| p.shading = None) } else { sel_result(s) };
                 }
             }
-            fmt(s, &|p| p.shading = c)
+            fmt(s, &|p| {
+                p.shading = c;
+                // A fill replaces an explicit no-fill; No Color leaves it as it is.
+                p.shading_auto &= c.is_none();
+            })
         })
         .params(
             r#"{"color": "RRGGBB" | null, "paragraph"?: bool} (text selected inside one paragraph is shaded itself, as in Word; otherwise in a table the selected cells are shaded; `paragraph: true` shades the paragraphs instead, as Borders and Shading › Apply to: Paragraph)"#,

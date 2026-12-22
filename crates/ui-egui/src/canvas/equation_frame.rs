@@ -121,7 +121,7 @@ impl Component for EquationFrameControl<'_> {
             chevron: t.size.handle.sm,
             dot: t.stroke.medium,
             line: cx.color(t.color.overlay.line),
-            accent: cx.color(t.color.accent.solid),
+            accent: cx.color(t.color.accent.indicator),
             soft: cx.color(t.color.accent.soft),
             shade: cx.color(t.color.state.text_selection),
             handle_fill: cx.color(t.color.overlay.handle_fill),

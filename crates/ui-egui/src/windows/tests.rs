@@ -958,14 +958,32 @@ fn new_window_shows_the_document_twice_each_with_its_own_caret_and_zoom() {
     assert_eq!(a.session.documents().len(), 1);
 }
 
-/// #8983: a text field in a second document window on Windows also asks for the painted I-beam, so that window's system
-/// cursor is off over it. Other shells keep the system text cursor.
+/// Records whether each window's last pass handed the OS a cursor image, read after the runtime has settled the
+/// cursor: the kit's frame reports only the system cursor, which beside an image is the fallback.
+struct CursorProbe(Arc<std::sync::Mutex<std::collections::HashMap<ViewportId, bool>>>);
+
+impl egui::Plugin for CursorProbe {
+    fn debug_name(&self) -> &'static str {
+        "cursor probe"
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx();
+        let image = ctx.output(|o| o.cursor_image.is_some());
+        self.0.lock().unwrap().insert(ctx.viewport_id(), image);
+    }
+}
+
+/// #8983: a text field in a second document window on Windows also asks for the painted I-beam, which that window hands
+/// to the OS as its cursor image in place of the system one. Other shells keep the system text cursor.
 #[test]
 fn a_second_windows_text_field_hides_the_windows_system_ibeam() {
     use craft::host::target::{Caps, Os, Runtime, ShellInfo};
     let cursor_over_field = |os: Os| {
         let shell = ShellInfo::default().os(os).runtime(Runtime::Native).caps(Caps::native(os));
         let mut rig = Rig::of(Kit::with(craft::ui::InstallSpec::new(shell, Arc::new(craft::ui::testing::windows::FakeSystem::new()))));
+        let settled = Arc::default();
+        rig.kit.ctx.add_plugin(CursorProbe(Arc::clone(&settled)));
         let mut a = app("Hello");
         rig.frames(&mut a, 2);
         a.run("view.newWindow", json!({})).unwrap();
@@ -983,14 +1001,19 @@ fn a_second_windows_text_field_hides_the_windows_system_ibeam() {
         let (_, tree) = rig.trees.iter().find(|(v, _)| *v == child).expect("the second window draws");
         let address = |k: &_| tree.role_of(*k) == Some(craft::ui::contract::Role::TEXT_INPUT) && tree.name_of(*k) == Some("Address:");
         let field = tree.keys().into_iter().find(address).and_then(|k| tree.bounds_of(k)).expect("the dialog's field is in the second window");
+        let image = || settled.lock().unwrap().get(&child).copied().expect("the second window ran");
+        assert!(!image(), "no cursor image before the pointer is over the field");
         for _ in 0..2 {
             rig.kit.send(child, vec![egui::Event::PointerMoved(field.center())]);
             rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
         }
-        rig.cursors.iter().find(|(v, _)| *v == child).map(|(_, icon)| *icon)
+        let system = rig.cursors.iter().find(|(v, _)| *v == child).map(|(_, icon)| *icon);
+        (image(), system)
     };
-    assert_eq!(cursor_over_field(Os::Windows), Some(egui::CursorIcon::None), "the painted I-beam replaces the system one");
-    assert_eq!(cursor_over_field(Os::Linux), Some(egui::CursorIcon::Text), "other shells keep the system text cursor");
+    let (image, system) = cursor_over_field(Os::Windows);
+    assert!(image, "the second window hands the painted I-beam to the OS as its cursor image");
+    assert_ne!(system, Some(egui::CursorIcon::Text), "the system I-beam does not show");
+    assert_eq!(cursor_over_field(Os::Linux), (false, Some(egui::CursorIcon::Text)), "other shells keep the system text cursor");
 }
 
 /// Closing one of two windows on a document asks nothing, even with unsaved changes, and the

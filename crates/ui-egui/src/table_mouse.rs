@@ -412,7 +412,7 @@ impl Component for TableMouse<'_> {
             face: cx.color(colors.overlay.handle_fill),
             edge: cx.color(colors.overlay.handle_stroke),
             glyph: cx.color(colors.text.normal),
-            accent: cx.color(colors.accent.solid),
+            accent: cx.color(colors.accent.indicator),
             preview: cx.color(colors.overlay.stroke),
             // PLAN: assumed `tokens.size.icon.glyph_sm` is an `f32` in points; the button is a glyph-sized disc.
             button: cx.tokens.size.icon.glyph_sm / 2.0,

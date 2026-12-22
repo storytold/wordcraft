@@ -162,8 +162,11 @@ mod tests {
                 let mut with_sep = args(form);
                 with_sep.push("--".into());
                 with_sep.push(flag.into());
+                let had_sep = had_launcher_separator(&with_sep);
+                assert!(had_sep);
                 let separated = parse_startup(BuildFlavor::NightlyV1, &spec, with_sep, &StartupOptions::new()).unwrap();
-                assert!(separated.is_version_query());
+                assert!(!separated.is_version_query());
+                assert_eq!(passthrough_args(separated.passthrough_args, had_sep), args(&["--", flag]));
             }
         }
     }

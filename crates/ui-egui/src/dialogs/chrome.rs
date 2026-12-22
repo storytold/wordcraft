@@ -153,7 +153,7 @@ pub(crate) fn apply_modal_nudge(app: &mut WordApp, ui: &mut Ui) {
     } else if ((t * 4.0) as u32).is_multiple_of(2) {
         let env = Env::of(ui);
         let radius = CornerRadius::from(env.tokens.shape.radius.window);
-        let stroke = Stroke::new(2.0, rgba_color(env.tokens.color.accent.solid));
+        let stroke = Stroke::new(2.0, rgba_color(env.tokens.color.accent.indicator));
         if let Some(area_layer) = area_layer_id {
             ctx.layer_painter(area_layer).rect_stroke(rect, radius, stroke, StrokeKind::Inside);
         }

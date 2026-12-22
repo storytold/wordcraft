@@ -22,7 +22,7 @@ pub(super) fn draw(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     let custom =
         app.session.view.draw.pens.iter().position(|p| mode == DrawMode::Pen(p.kind) && p.color == set.color && (p.width - set.width).abs() < 0.01);
     let lasso_on = lasso_selection(&app.session).is_some();
-    row.group(RibbonGroup::new("Drawing Tools", crate::tl!("Drawing Tools"), IconId::new("pen").into()), |ui| {
+    row.group(RibbonGroup::new("Drawing Tools", crate::tl!("Drawing Tools"), crate::icons::id("pen").into()), |ui| {
         for (key, label, id, on) in [
             ("select", "Select", "draw.select", mode == DrawMode::Select),
             ("lasso", "Lasso", "draw.lasso", mode == DrawMode::Lasso),

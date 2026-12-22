@@ -336,7 +336,12 @@ impl<'a, 'o> Walk<'a, 'o> {
                         } else {
                             Vec::new()
                         };
-                        let Some(node) = self.out.line(parent, &seg.text, &chars, line_rect, RunDirection::LeftToRight) else { return false };
+                        let direction = match at.turn {
+                            TextDirection::Horizontal => RunDirection::horizontal(line.rtl),
+                            TextDirection::Down => RunDirection::TopToBottom,
+                            TextDirection::Up => RunDirection::BottomToTop,
+                        };
+                        let Some(node) = self.out.line(parent, &seg.text, &chars, line_rect, direction) else { return false };
                         nodes.push((node, seg.chars.len()));
                     }
                 }
@@ -591,6 +596,42 @@ mod tests {
             b.width() > 0.0 && (b.min.x - caret.x).abs() < 0.5 && b.min.y <= caret.y + 0.5 && caret.y + height <= b.max.y + 0.5
         });
         assert!(found, "{step}: an end mark with room starts at the caret {caret:?}");
+    }
+
+    /// Every `TextRun` carries its paragraph or turned-cell direction, not hardcoded LTR.
+    #[test]
+    fn text_runs_report_paragraph_and_vertical_directions() {
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        for (cmd, p) in [
+            ("text.insert", json!({"text": "Ltr"})),
+            ("text.newParagraph", json!({})),
+            ("para.rtl", json!({})),
+            ("text.insert", json!({"text": "שלום"})),
+            ("text.newParagraph", json!({})),
+            ("para.ltr", json!({})),
+            ("insert.table", json!({"rows": 1, "cols": 2})),
+            ("text.insert", json!({"text": "Down"})),
+            ("table.textDirection", json!({"value": "tbRl"})),
+            ("text.tab", json!({})),
+            ("text.insert", json!({"text": "Up"})),
+            ("table.textDirection", json!({"value": "btLr"})),
+        ] {
+            app.run(cmd, p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+        let app = Rc::new(RefCell::new(app));
+        let f = shown(&app, None);
+        let tree = f.tree();
+        let direction_of = |needle: &str| {
+            tree.with_role(role(accesskit::Role::TextRun))
+                .into_iter()
+                .find(|k| tree.value_of(*k).is_some_and(|v| v.contains(needle)))
+                .and_then(|k| tree.run_of(k))
+                .map(|(dir, _, _)| dir)
+        };
+        assert_eq!(direction_of("Ltr"), Some(craft::ui::contract::RunDirection::LeftToRight));
+        assert_eq!(direction_of("שלום"), Some(craft::ui::contract::RunDirection::RightToLeft));
+        assert_eq!(direction_of("Down"), Some(craft::ui::contract::RunDirection::TopToBottom));
+        assert_eq!(direction_of("Up"), Some(craft::ui::contract::RunDirection::BottomToTop));
     }
 
     /// Hostile layouts and junk geometry don't panic and the description stays bounded.

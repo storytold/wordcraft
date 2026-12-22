@@ -195,6 +195,20 @@ fn multi_block_paste_keeps_destination_default_shading() {
     assert_eq!(d.styles.resolve_para(&p.props).shading, Some(crate::Rgb(0x22, 0x22, 0x22)));
 }
 
+/// An explicit no-fill on the first pasted paragraph does not take off the destination's inherited shading (#6157).
+#[test]
+fn multi_block_paste_keeps_destination_inherited_shading_over_source_no_fill() {
+    let mut d = doc(&["plain"]);
+    Arc::make_mut(&mut d.styles).default_para.shading = Some(crate::Rgb(0x22, 0x22, 0x22));
+    let mut a = Paragraph::with_text("A", CharProps::default());
+    a.props.shading_auto = true;
+    let b = Paragraph::with_text("B", CharProps::default());
+    let frag = Fragment { blocks: vec![Block::Para(a), Block::Para(b)], ..Default::default() };
+    d.insert_fragment(&Pos::body(0, 5), &frag).unwrap();
+    let p = d.para(StoryRef::Body, &Path::top(0)).unwrap();
+    assert_eq!(d.styles.resolve_para(&p.props).shading, Some(crate::Rgb(0x22, 0x22, 0x22)));
+}
+
 /// An empty destination with inherited shading keeps its shading when pasting a differently shaded source style (#6157).
 #[test]
 fn multi_block_paste_keeps_destination_inherited_shading_over_source_style() {

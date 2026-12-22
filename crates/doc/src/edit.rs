@@ -2455,6 +2455,7 @@ impl Document {
             // destination paragraph's formatting unchanged (#6157).
             if is_dest_empty && destination_shading.is_none() {
                 target.props.shading = src_shading;
+                target.props.shading_auto &= src_shading.is_none();
             }
             target.section = sect;
             return Ok(Pos { off: pos.off + added, ..pos.clone() });
@@ -2471,13 +2472,15 @@ impl Document {
                 let l = self.para_mut(pos.story, &left)?;
                 let keep = l.props.clone();
                 let keep_empty = keep.is_empty();
-                let keep_shading = keep.shading;
+                let (keep_shading, keep_auto) = (keep.shading, keep.shading_auto);
                 let mut p2 = p;
                 let pprops = p2.props.clone();
                 p2.section = None;
                 l.append(p2);
                 l.props = if keep_empty { pprops } else { keep };
                 if destination_shading.is_some() {
+                    // The source's explicit no-fill does not take off the destination background either.
+                    l.props.shading_auto = keep_auto;
                     // When adopting a source paragraph style into an empty destination,
                     // preserve the destination background as a direct override so the
                     // source style's shading does not win over it (#6157).
@@ -2488,6 +2491,7 @@ impl Document {
                     }
                 } else if is_dest_empty && !keep_empty && l.props.shading.is_none() {
                     l.props.shading = src_shading;
+                    l.props.shading_auto &= src_shading.is_none();
                 }
             }
             t @ Block::Table(_) => {

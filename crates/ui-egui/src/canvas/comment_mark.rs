@@ -139,7 +139,7 @@ impl Component for CommentMark<'_> {
     type Output = Response;
 
     fn style(cx: &StyleCx<'_>, _: CommentMarkStyleKey) -> CommentMarkStyle {
-        CommentMarkStyle { metrics: Metrics::new(), outline: cx.color(cx.tokens.color.accent.solid) }
+        CommentMarkStyle { metrics: Metrics::new(), outline: cx.color(cx.tokens.color.accent.indicator) }
     }
 
     fn measure(&mut self, _: &MeasureCx<'_, Self>) -> egui::Vec2 {

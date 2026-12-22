@@ -597,7 +597,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
             report_launch_profile_error(&error.to_string());
             std::process::exit(2)
         });
-    // Launcher `--launch-profile nightly-v1 --profile-root <dir> [--] --version` / `-V`:
+    // Launcher `--launch-profile nightly-v1 --profile-root <dir> --version` / `-V`:
     // `craft_nightly::prepare_launch` skips root validation and profile installation for
     // version queries, so answer and exit before any startup side effect.
     if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && early.is_version_query() {

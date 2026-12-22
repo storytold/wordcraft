@@ -10410,6 +10410,23 @@ fn style_inspector_reports_and_clears_levels() {
     assert_eq!(text(&s), "Chapter one");
 }
 
+/// Colouring a paragraph with an explicit no-fill replaces the no-fill, so the Style Inspector lists one shading.
+#[test]
+fn shading_a_paragraph_replaces_its_explicit_no_fill() {
+    let mut s = s();
+    std::sync::Arc::make_mut(&mut s.doc.styles).default_para.shading = Some(wordcraft_doc::Rgb(0x22, 0x22, 0x22));
+    run(&mut s, "text.insert", json!({"text": "Clear"}));
+    let direct = |s: &mut Session| -> Vec<String> {
+        let r = run(s, "styles.inspect", json!({}));
+        r["paragraph"]["direct"].as_array().unwrap().iter().map(|d| d["prop"].as_str().unwrap().to_owned()).collect()
+    };
+    let at = s.sel.focus.clone();
+    s.doc.para_mut(at.story, &at.path).unwrap().props.shading_auto = true;
+    assert_eq!(direct(&mut s), ["shadingAuto"]);
+    run(&mut s, "para.shading", json!({"color": "FFA500"}));
+    assert_eq!(direct(&mut s), ["shading"]);
+}
+
 #[test]
 fn style_inspector_pane_and_hostile_params() {
     let mut s = Session::new(crate::sample::sample_document());

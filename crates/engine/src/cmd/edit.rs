@@ -1245,7 +1245,7 @@ mod shortcut_tests {
         let chord = Chord::parse("Mod+Alt+Shift+C").unwrap();
         let binding = Binding::parse("Mod+Alt+Shift+C").unwrap();
 
-        assert!(keymap.bindings(&copy_cmd).iter().any(|b| b.trigger.chord == chord));
+        assert!(keymap.bindings(&copy_cmd).iter().any(|b| b.trigger.chord() == Some(chord)));
         assert!(keymap.remove(&copy_cmd, &binding));
         assert_eq!(keymap.holder(&chord), None);
 
