@@ -222,6 +222,34 @@ impl IdSpace {
         free_id(taken.clone().max(), taken, floor)
     }
 
+    /// Allocates `n` ids not in `taken` in one pass where possible. For a plain document the
+    /// maximum is computed once, so importing a large numbering list is linear.
+    pub fn next_many(&mut self, taken: &mut Vec<u32>, floor: u32, n: usize) -> Option<Vec<u32>> {
+        if n == 0 {
+            return Some(Vec::new());
+        }
+        if self.start == 0 {
+            let mut id = taken.iter().copied().max().unwrap_or(0).saturating_add(1).max(floor);
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                out.push(id);
+                taken.push(id);
+                id = id.checked_add(1)?;
+            }
+            return Some(out);
+        }
+        let mut out = Vec::with_capacity(n);
+        let mut cursor = floor;
+        for _ in 0..n {
+            let id = self.next(taken.iter().copied(), cursor)?;
+            self.take(id);
+            taken.push(id);
+            out.push(id);
+            cursor = id.saturating_add(1);
+        }
+        Some(out)
+    }
+
     /// Records that `id` was made, so it isn't made again.
     pub fn take(&mut self, id: u32) {
         if self.contains(id) {
