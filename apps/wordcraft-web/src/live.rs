@@ -1136,7 +1136,10 @@ impl Live {
         }
         let format = v.get("format").and_then(Json::as_str).filter(|f| !f.is_empty()).unwrap_or(&self.cfg.format).to_string();
         let request = format!("craft-live-save-{id}");
-        self.pending.retain(|p| p.save != id);
+        if self.pending.iter().any(|p| p.save == id) {
+            self.save_result(id, "a save with this id is already waiting");
+            return;
+        }
         self.pending.push(PendingSave { request: request.clone(), save: id, url });
         self.inflight = self.inflight.saturating_add(1);
         let req =

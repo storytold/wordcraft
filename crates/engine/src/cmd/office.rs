@@ -1239,10 +1239,13 @@ fn delete(s: &mut Session, a: &Pos, b: &Pos) -> R<()> {
 fn delete_paragraph(s: &mut Session, path: &Path) -> R<()> {
     let len = para_len(s, path);
     if s.doc.next_para(StoryRef::Body, path).is_some() || s.doc.prev_para(StoryRef::Body, path).is_some() {
-        // Deleting next to a paragraph in another container can leave this paragraph in place
-        // (the cross-container branch clears it without removing it), so ids must be rejected
-        // while the saved selection still follows the removed paragraph (#8297).
-        note(Edit::DeletePara(path.clone()));
+        // Deleting with Track Changes keeps the paragraph mark, so the saved selection must not
+        // move; an ordinary deletion removes the paragraph and the selection follows it (#8297).
+        if s.doc.settings.track_changes {
+            note(Edit::Reset);
+        } else {
+            note(Edit::DeletePara(path.clone()));
+        }
     }
     if let Some(next) = s.doc.next_para(StoryRef::Body, path) {
         let (a, b) = (Pos::new(StoryRef::Body, path.clone(), 0), Pos::new(StoryRef::Body, next, 0));
