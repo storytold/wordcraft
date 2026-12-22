@@ -1431,7 +1431,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, prev: PrevGap, new_p
         counters.section_break(&ctx.doc.numbering);
     }
     match ctx.doc.body.get(block + 1).map(|b| &**b) {
-        Some(Block::Para(p)) if ctx.doc.styles.resolve_para(&p.props).page_break_before => 0.0,
+        Some(Block::Para(p)) if !in_page_frame(ctx, p) && ctx.doc.styles.resolve_para(&p.props).page_break_before => 0.0,
         _ => chain_room(ctx, block + 1, width, Some(prev), new_page, counters, room).unwrap_or(room),
     }
 }
@@ -1513,8 +1513,8 @@ fn chain_room(
                 if kept && ends_in_break_mark(p, &pl) {
                     return Some(total + gap + top + pl.height);
                 }
+                let bottom = if joined(ctx.doc, &ctx.doc.body, block, Some(block + 1), None) { 0.0 } else { own.bottom };
                 if kept && n < MAX_CHAIN {
-                    let bottom = if joined(ctx.doc, &ctx.doc.body, block, Some(block + 1), None) { 0.0 } else { own.bottom };
                     total += gap + top + pl.height + bottom;
                     if total > limit {
                         return Some(total);
@@ -1540,7 +1540,9 @@ fn chain_room(
                         + gap
                         + top
                         + if pl.rp.keep_lines {
-                            pl.height
+                            // All of it, with its bottom border room, as `Flow::keep_together`
+                            // takes it.
+                            pl.height + bottom
                         } else if pl.rp.widow_control && pl.lines.len() >= 2 {
                             // Neither split of three lines is allowed (`settled_end`).
                             to(if pl.lines.len() == 3 { 2 } else { 1 })
@@ -1602,10 +1604,13 @@ fn chain_overflows(ctx: &mut Ctx, block: usize, width: f32, new_page: bool, room
 /// Whether a keep-with-next chain that body block `block` is in starts there: it starts a new
 /// page, or the paragraph before it is not kept with the next or ends in a page break (where
 /// [`chain_room`] ends the chain before it). A paragraph in a frame placed at its page position
-/// is not in the chain ([`chain_room`] passes over it): the one before that frame counts.
+/// is not in the chain ([`chain_room`] passes over it), and its page break before starts no page:
+/// the one before that frame counts.
 fn chain_starts_at(ctx: &Ctx, block: usize) -> bool {
     let body = &ctx.doc.body;
-    let starts_page = body.get(block).and_then(|b| b.as_para()).is_some_and(|p| ctx.doc.styles.resolve_para(&p.props).page_break_before);
+    // A frame placed at its page position starts no page, whatever its page break before says.
+    let starts_page =
+        body.get(block).and_then(|b| b.as_para()).is_some_and(|p| !in_page_frame(ctx, p) && ctx.doc.styles.resolve_para(&p.props).page_break_before);
     let kept_before = body[..block.min(body.len())]
         .iter()
         .rev()

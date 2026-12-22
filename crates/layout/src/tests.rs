@@ -22194,6 +22194,67 @@ fn a_kept_page_positioned_frame_takes_no_room_in_a_keep_with_next_chain() {
     assert_eq!(pages(true), unkept, "the frame's keep with next doesn't count it in the chain");
 }
 
+/// #6593 review: a page break before on a paragraph in a frame placed at its page position
+/// breaks nothing, so it doesn't start a keep-with-next chain: the kept paragraph before the frame
+/// is still in the chain, which is too long for a page.
+#[test]
+fn a_page_break_before_on_a_page_positioned_frame_does_not_start_a_chain() {
+    use wordcraft_doc::props::{LineSpacing, TextFrame};
+    crate::test_fonts();
+    let pages = |break_before: bool| -> Vec<usize> {
+        let mut d = Document::new();
+        d.last_section.margin_top = 50.0;
+        d.last_section.margin_bottom = 50.0;
+        d.last_section.page_h = 200.0; // 100 pt of room: five of the 20 pt paragraphs
+        let para = |text: &str, props: ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = props;
+            wordcraft_doc::para_block(x)
+        };
+        let plain =
+            |h: f32| ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(h)), ..Default::default() };
+        let kept = ParaProps { keep_next: Some(true), ..plain(20.0) };
+        let frame = TextFrame { y: 5.0, w: Some(40.0), h_anchor: "page".into(), v_anchor: "page".into(), wrap: "none".into(), ..Default::default() };
+        let framed = ParaProps { frame: Some(frame), keep_next: Some(true), page_break_before: Some(break_before), ..plain(20.0) };
+        // The kept paragraph, the frame and four more kept ones, then the last: 120 pt in all, but
+        // only 100 pt from the frame on.
+        d.body = vec![para("Filler", plain(60.0)), para("Kept", kept.clone()), para("Frame", framed)];
+        d.body.extend((0..4).map(|k| para(&format!("Kept {k}"), kept.clone())));
+        d.body.push(para("Last", plain(20.0)));
+        let l = lay(&d);
+        (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect()
+    };
+    assert_eq!(pages(true), pages(false), "the frame's page break before changes nothing");
+}
+
+/// #6593 review: a kept-together paragraph ending a keep-with-next chain counts its bottom border
+/// room, as it does when it is placed: the chain, which fits a page, moves whole instead of
+/// leaving its first paragraph behind.
+#[test]
+fn a_chain_ending_in_a_kept_paragraph_with_a_bottom_border_moves_whole() {
+    use wordcraft_doc::props::{Border, Borders, LineSpacing};
+    crate::test_fonts();
+    let mut d = Document::new();
+    d.last_section.margin_top = 50.0;
+    d.last_section.margin_bottom = 50.0;
+    d.last_section.page_h = 200.0; // 100 pt of room
+    let para = |text: &str, props: ParaProps| {
+        let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        x.props = props;
+        wordcraft_doc::para_block(x)
+    };
+    let plain =
+        |h: f32| ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(h)), ..Default::default() };
+    let border = Border { space: 10.0, ..Border::single(1.0) };
+    let tail = ParaProps { keep_lines: Some(true), borders: Some(Borders { bottom: Some(border), ..Default::default() }), ..plain(40.0) };
+    // 35 pt used: the 70 pt chain (20 + 40 + the border's room) fits a page but not the 65 pt left.
+    d.body = vec![para("Filler", plain(35.0)), para("A", ParaProps { keep_next: Some(true), ..plain(20.0) }), para("B", tail)];
+    let l = lay(&d);
+    let page = |k: usize| l.caret(&Pos::body(k, 0)).unwrap().page;
+    assert_eq!(page(1), page(2), "the chain stays together");
+    assert!(page(1) > page(0), "and moves over whole");
+}
+
 /// #6593 review: a page break in hidden text doesn't break the page, so it doesn't end a
 /// keep-with-next chain either: a chain too long for a page breaks at the page bottom, as it does
 /// without the break, instead of leaving its first paragraph alone there.
