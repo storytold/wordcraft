@@ -3437,21 +3437,26 @@ fn web_undo_to_what_the_file_holds_leaves_nothing_to_save() {
     a.execute("text.insert", json!({"text": "New "})).unwrap();
     a.execute("edit.undo", json!({})).unwrap();
     assert!(!a.session.dirty, "as it was opened");
-    // Written while the user edits on, then while another document is shown.
-    for elsewhere in [false, true] {
+    // Written while the user edits on, while another document is shown, and once Undo is back at it.
+    for (elsewhere, undone) in [(false, false), (true, false), (false, true)] {
         a.execute("text.newParagraph", json!({})).unwrap();
         a.execute("file.save", json!({})).unwrap();
         a.execute("text.newParagraph", json!({})).unwrap();
         a.execute("edit.undo", json!({})).unwrap();
         assert!(a.session.dirty, "the browser hasn't written it yet");
-        a.execute("edit.redo", json!({})).unwrap();
+        if !undone {
+            a.execute("edit.redo", json!({})).unwrap();
+        }
         if elsewhere {
             a.execute("file.new", json!({})).unwrap();
         }
         saves.finish(saves.last(), Ended::Saved);
         a.settle_saves();
         a.run("view.switchWindows", json!({"id": id})).unwrap();
-        a.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(a.session.dirty, !undone, "written, elsewhere: {elsewhere}");
+        if !undone {
+            a.execute("edit.undo", json!({})).unwrap();
+        }
         assert!(!a.session.dirty, "as it was saved, elsewhere: {elsewhere}");
     }
     a.execute("edit.undo", json!({})).unwrap();

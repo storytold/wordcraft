@@ -188,12 +188,17 @@ impl Session {
         self.saved = ticket.map(|t| super::SavedFile { doc: self.doc.clone(), password: self.password.clone(), unconfirmed: Some(t) });
     }
 
-    /// The browser wrote the file of the save `ticket` ([`Self::save_handed_over`]).
+    /// The browser wrote the file of the save `ticket` ([`Self::save_handed_over`]). The active
+    /// document has nothing to save if Undo or Redo had already gone back to what was written.
     pub fn save_written(&mut self, ticket: u64) {
+        let own = self.saved.as_ref().is_some_and(|f| f.unconfirmed == Some(ticket));
         for file in self.saved.iter_mut().chain(self.others.iter_mut().filter_map(|d| d.saved.as_mut())) {
             if file.unconfirmed == Some(ticket) {
                 file.unconfirmed = None;
             }
+        }
+        if own && self.is_saved() {
+            self.dirty = false;
         }
     }
 
