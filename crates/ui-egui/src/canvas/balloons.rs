@@ -85,7 +85,6 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
             CommentBalloons::new(tl!("Comments"), &out.pages, &items, &mut app.canvas.comments)
                 .place(place)
                 .width(width)
-                .now(Some(now_unix_seconds()))
                 .read_only(!editable)
                 .show(ui)
         })
@@ -209,18 +208,6 @@ fn message_ids(app: &WordApp, id: u32) -> Vec<u32> {
 /// The comment id of message `index` of thread `id`.
 fn message_id(app: &WordApp, id: u32, index: usize) -> Option<u32> {
     message_ids(app, id).get(index).copied()
-}
-
-/// Current Unix timestamp in seconds, used for relative comment ages.
-fn now_unix_seconds() -> i64 {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        chrono::Utc::now().timestamp()
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        (js_sys::Date::now() / 1000.0) as i64
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, ComponentStyle)]
