@@ -361,10 +361,29 @@ const MAX_PAGE_RELAYS: usize = 64;
 /// with that part: going on with another line would draw text twice or leave some out.
 fn resumed_line(laid: &ParaLayout, l0: usize, relaid: &ParaLayout) -> Option<usize> {
     let line = laid.lines.get(l0)?;
-    // How many of the clusters that start at the line's offset are on the lines before `c0`.
-    let placed = |pl: &ParaLayout, c0: usize| pl.clusters.get(..c0).map(|cs| cs.iter().rev().take_while(|c| c.start == line.start).count());
-    let before = placed(laid, line.c0)?;
-    relaid.lines.iter().position(|l| l.start == line.start && placed(relaid, l.c0) == Some(before))
+    // How many of the clusters that start at the line's offset are on the lines before it: the
+    // length of the run of them that ends at its first cluster.
+    let run = |cs: &[para::Cluster]| cs.iter().rev().take_while(|c| c.start == line.start).count();
+    let before = run(laid.clusters.get(..line.c0)?);
+    // The run that ends at `end` begins at `begin`. Each line's run is found from the one of the
+    // line before that starts there, so the clusters of a long result are read once, not once a
+    // line.
+    let (mut begin, mut end) = (0, 0);
+    relaid.lines.iter().position(|l| {
+        if l.start != line.start {
+            return false;
+        }
+        if l.c0 < end {
+            (begin, end) = (0, 0);
+        }
+        let Some(new) = relaid.clusters.get(end..l.c0) else { return false };
+        let n = run(new);
+        if n < new.len() {
+            begin = l.c0 - n;
+        }
+        end = l.c0;
+        end - begin == before
+    })
 }
 
 /// Run `f`, a layout of a paragraph again, with the automatic equation numbers it counted from
