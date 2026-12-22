@@ -1,6 +1,6 @@
 use super::face::{FALLBACK_FAMILY, FontFace};
 #[cfg(not(target_arch = "wasm32"))]
-use super::fallback_data::{CoverageIndex, IndexedFile, SYS_MISSES_MAX, SYSTEM_FALLBACKS, file_stamp, ranges_hold, read_fallback_file};
+use super::fallback_data::{CoverageIndex, IndexedFile, SYS_MISSES_MAX, SYSTEM_FALLBACKS, file_stamp, ranges_hold};
 use super::fallback_data::{
     DiagramFallbackKey, FALLBACK_CACHE_MAX, RTL_FALLBACKS, RUN_FALLBACK_CACHE_CHARS, RUN_FALLBACK_CACHE_MAX, arabic_block, fallback_order,
 };
@@ -463,18 +463,19 @@ impl FontDb {
             // unless a file was replaced since its character maps were read.
             let mut known: HashMap<std::path::PathBuf, IndexedFile> =
                 std::mem::take(&mut index.files).into_iter().map(|f| (f.path.clone(), f)).collect();
-            let mut paths: Vec<std::path::PathBuf> =
-                self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|e| e.path.clone()).collect();
+            let mut paths: Vec<_> =
+                self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|e| (e.path.clone(), e.cache.clone())).collect();
             paths.sort();
-            paths.dedup();
-            let files = paths.into_iter().map(|path| match known.remove(&path) {
+            paths.dedup_by(|a, b| a.0 == b.0);
+            let files = paths.into_iter().map(|(path, cache)| match known.remove(&path) {
                 Some(mut file) => {
                     if file.ranges.is_some() && file.stamp != file_stamp(&file.path) {
                         file.ranges = None;
                     }
+                    file.cache = cache;
                     file
                 }
-                None => IndexedFile { used: index.loaded.contains(&path), path, ranges: None, stamp: None },
+                None => IndexedFile { used: index.loaded.contains(&path), path, cache, ranges: None, stamp: None },
             });
             index.files = files.collect();
             index.generation = Some(generation);
@@ -511,8 +512,9 @@ impl FontDb {
     /// Load the cataloged font files (in path order) that map every char of `chars`, reading the
     /// character maps of each file not yet indexed as the search reaches it, until a loaded face
     /// covers them all; with `whole_family`, each such file's family is loaded with it (whatever
-    /// of it isn't loaded yet). A collection's faces only together may map them: the search then
-    /// goes on. Returns whether a loaded face now covers them all.
+    /// of it isn't loaded yet), and so are the families a font cache's file holds faces of
+    /// ([`Self::with_cache_companions`]). A collection's faces only together may map them: the
+    /// search then goes on. Returns whether a loaded face now covers them all.
     #[cfg(not(target_arch = "wasm32"))]
     fn load_indexed_matching(&self, chars: &[char], whole_family: bool, style: Option<(u32, bool)>) -> bool {
         let covered = |db: &FontDb| {
@@ -531,26 +533,21 @@ impl FontDb {
             }
             // The file maps them: load it (once; its faces are loaded fonts from now on).
             file.used = true;
-            if whole_family && let Some(name) = self.read_catalog().iter().find(|e| e.path == file.path).map(|e| e.family.clone()) {
+            let this = file.path.clone();
+            let mut with = vec![this.clone()];
+            if whole_family && let Some(name) = self.read_catalog().iter().find(|e| e.path == this).map(|e| e.family.clone()) {
                 // With the rest of its family not loaded yet: path order may reach the Bold file
                 // before the Regular, and a single-character fallback may have loaded one style.
-                let this = file.path.clone();
-                let family = self.family_paths(&name);
-                let mut load = Vec::new();
-                for f in files.iter_mut().filter(|f| f.path == this || !f.used && family.contains(&f.path)) {
-                    f.used = true;
-                    load.push(f.path.clone());
-                }
-                let fonts: Vec<(Vec<u8>, Option<String>)> = load.iter().filter_map(|p| read_fallback_file(p)).map(|b| (b, None)).collect();
-                if self.add_fonts(fonts) > 0 && covered(self) {
-                    return true;
-                }
-                continue;
+                with.extend(self.family_paths(&name));
             }
-            if let Some(data) = read_fallback_file(&file.path)
-                && self.add_font(data) > 0
-                && covered(self)
-            {
+            let with = self.with_cache_companions(with);
+            let mut load = Vec::new();
+            for f in files.iter_mut().filter(|f| f.path == this || !f.used && with.contains(&f.path)) {
+                f.used = true;
+                load.push(f.path.clone());
+            }
+            let fonts = load.iter().filter_map(|p| self.read_cataloged(p, true)).collect();
+            if self.add_files(fonts) > 0 && covered(self) {
                 return true;
             }
         }
