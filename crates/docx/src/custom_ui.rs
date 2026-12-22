@@ -172,6 +172,22 @@ pub fn parse_buttons(bytes: &[u8]) -> Ribbon {
             out.tabs.push(t);
         }
     }
+    // Unique dispatch ids across all tabs/groups, not just within one group.
+    let mut used = std::collections::HashSet::new();
+    for tab in &mut out.tabs {
+        for group in &mut tab.groups {
+            for b in &mut group.buttons {
+                if !used.insert(b.id.clone()) {
+                    let base = b.id.clone();
+                    let mut n = 2usize;
+                    while !used.insert(format!("{base}#{n}")) {
+                        n += 1;
+                    }
+                    b.id = format!("{base}#{n}");
+                }
+            }
+        }
+    }
     out
 }
 

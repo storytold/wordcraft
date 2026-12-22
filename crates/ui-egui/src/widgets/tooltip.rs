@@ -5,7 +5,7 @@ use super::{Response, Ui, WordApp};
 /// custom keys included (Customize Keyboard).
 pub fn shortcut_text(app: &WordApp, id: &str) -> String {
     let mac = app.ctx.as_ref().map_or(cfg!(target_os = "macos"), |ctx| craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac);
-    app.session.keymap().get(id).and_then(|keys| keys.first()).map(|k| key_text(k, mac)).unwrap_or_default()
+    app.session.key_binding(id).map(|k| key_text(&k, mac)).unwrap_or_default()
 }
 
 /// A key as the platform writes it (`⌘⇧K` on macOS, `Ctrl+Shift+K` elsewhere).

@@ -314,6 +314,13 @@ impl Session {
         &self.keymap
     }
 
+    /// The effective shortcut text for `id`, including registry defaults and explicit removals.
+    pub fn key_binding(&self, id: &str) -> Option<String> {
+        let keymap = crate::keymap::registry_keymap(&self.registry, &self.keymap);
+        let command = craft_keymap::CommandRef::new(id);
+        keymap.bindings(&command).first().map(|b| b.trigger.to_string())
+    }
+
     /// The user's keyboard shortcut changes, to replace or edit (the saved preferences).
     pub fn keymap_mut(&mut self) -> &mut craft_keymap::Overrides {
         &mut self.keymap

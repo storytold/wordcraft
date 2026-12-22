@@ -85,6 +85,11 @@ impl Session {
         if self.depth > 0 && room_document == Some(self.document_id()) && matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
             return Err(CmdError::Disabled(format!("{id}: Undo and Redo can't run inside another command in a live session")));
         }
+        if self.md_source.is_some()
+            && let Some(mutates) = self.registry.get(id).map(|spec| spec.mutates)
+        {
+            crate::cmd::md_source::before_command(self, id, mutates)?;
+        }
         if self.collab.room.is_some() {
             if self.depth == 0
                 && let Some(r) = crate::collab::intercept(self, id, params)
@@ -96,11 +101,6 @@ impl Session {
             {
                 return Err(CmdError::Disabled(format!("{id}: {why}")));
             }
-        }
-        if self.md_source.is_some()
-            && let Some(mutates) = self.registry.get(id).map(|spec| spec.mutates)
-        {
-            crate::cmd::md_source::before_command(self, id, mutates)?;
         }
         // Formatting Backspace carried over is for typing where the character was deleted: a
         // caret the front end moved itself (a click elsewhere) has left it behind (#6518).
