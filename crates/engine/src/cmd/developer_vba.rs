@@ -491,6 +491,14 @@ fn record_macro(s: &mut Session, v: &Value) -> CmdResult {
         .get("modules")
         .and_then(Value::as_array)
         .and_then(|m| m.iter().find(|x| x.get("name").and_then(Value::as_str) == Some(module.as_str())));
+    if let Some(m) = known
+        && m.get("source").and_then(Value::as_str).is_some_and(|t| t.trim_end().ends_with(source.trim_end()))
+    {
+        // A previous call committed the project but failed only on the deferred disk save:
+        // finalize without appending the same procedure twice.
+        s.recording = None;
+        return Ok(json!({"recording": false, "module": module, "source": source, "steps": steps.len()}));
+    }
     let before = match known {
         Some(m) => m
             .get("source")

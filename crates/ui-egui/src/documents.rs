@@ -69,7 +69,16 @@ impl WordApp {
 
         self.canvas.show_other_document(seen);
         if let Some(ctx) = self.ctx.clone() {
+            let keep = matches!(
+                &self.dialog,
+                Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e)))
+                    if e.dirty || !e.parked.is_empty()
+            );
+            let kept = keep.then(|| self.dialog.take()).flatten();
             crate::dialogs::host::close_all(self, &ctx);
+            if kept.is_some() {
+                self.dialog = kept;
+            }
         }
         self.spelling_review = None;
         self.restrict = crate::restrict_pane::RestrictPane { open: self.restrict.open, ..Default::default() };
