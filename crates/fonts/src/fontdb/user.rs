@@ -773,8 +773,8 @@ impl FontDb {
 
     /// Replace the faces listed for `file` with `real`, the faces its bytes hold (in the same
     /// place in the face list, leaving out those already available), or drop them when it can't be
-    /// used; describe it afresh in the catalogue (with `records`), and forget lookups made with the
-    /// old faces ([`FontDb::generation`]).
+    /// used; describe it afresh in the catalogue (with `records`), list what was left out for the old
+    /// faces, and forget lookups made with them ([`FontDb::generation`]).
     #[cfg(not(target_arch = "wasm32"))]
     fn refresh(&self, file: &Arc<catalog::FontFile>, real: Result<Vec<super::FontFace>, UserFontError>, records: Option<Vec<catalog::FaceRecord>>) {
         match &real {
@@ -783,12 +783,12 @@ impl FontDb {
         }
         let ours = |f: &super::FontFace| matches!(&f.bytes, FontBytes::File(g) if Arc::ptr_eq(g, file));
         let key = |f: &super::FontFace| (f.family.to_ascii_lowercase(), f.style.to_ascii_lowercase());
-        {
+        let stale: Vec<Arc<super::FontFace>> = {
             let mut user = self.write_user();
             let mut faces = self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let stale: Vec<u32> = faces.iter().filter(|f| ours(f)).map(|f| f.id).collect();
+            let stale: Vec<_> = faces.iter().filter(|f| ours(f)).cloned().collect();
             // Removed while its file was being checked: it stays so.
-            let Some(i) = user.fonts.iter().position(|u| u.face_ids.iter().any(|id| stale.contains(id))) else { return };
+            let Some(i) = user.fonts.iter().position(|u| stale.iter().any(|f| u.face_ids.contains(&f.id))) else { return };
             let at = faces.iter().position(|f| ours(f)).unwrap_or(faces.len());
             faces.retain(|f| !ours(f));
             let present: std::collections::HashSet<(String, String)> = faces.iter().map(|f| key(f)).collect();
@@ -808,9 +808,36 @@ impl FontDb {
             {
                 user.entries.push(entry);
             }
-        }
+            stale
+        };
+        self.list_left_out(&stale);
         self.save_catalog();
         self.fonts_changed();
+    }
+
+    /// List again, whole, the catalogued files with a face that was left out as a duplicate of one in
+    /// `stale` (faces replaced or dropped now) and whose family and style nothing has any more.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn list_left_out(&self, stale: &[Arc<super::FontFace>]) {
+        let mut user = self.write_user();
+        let Some(dir) = user.dir.clone() else { return };
+        let mut faces = self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let has = |among: &[Arc<super::FontFace>], r: &catalog::FaceRecord| {
+            among.iter().any(|f| f.family.eq_ignore_ascii_case(&r.family) && f.style.eq_ignore_ascii_case(&r.style))
+        };
+        let again: Vec<Listed> = user
+            .entries
+            .iter()
+            .filter(|e| e.faces.iter().any(|r| has(stale, r) && !has(&faces, r)))
+            .filter_map(|e| Some(Listed { file: e.file.clone(), path: dir.join(e.name()?), stamp: Some(e.stamp), faces: Ok(e.faces.clone()) }))
+            .collect();
+        // One whose other faces are listed starts over, so that it stays one font.
+        let listed = user.fonts.extract_if(.., |u| again.iter().any(|l| u.path.as_ref() == Some(&l.path)));
+        let ids: Vec<u32> = listed.flat_map(|u| u.face_ids).collect();
+        faces.retain(|f| !ids.contains(&f.id));
+        drop(faces);
+        drop(user);
+        self.add_catalogued(&again);
     }
 
     /// The web has no font folder: its shell keeps added fonts in the browser itself.

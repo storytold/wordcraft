@@ -1429,3 +1429,31 @@ fn a_collection_face_is_a_fallback_for_its_own_characters_after_one_that_cannot_
     assert_eq!(fallback.map(|f| f.style.clone()).as_deref(), Some("Regular"), "the one face that maps it");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn faces_left_out_for_one_described_wrongly_are_listed_once_that_is_corrected() {
+    // A whole catalogue gives a.ttf's font the names of a face in another file, alone there or
+    // beside a Bold, which is left out as a duplicate. Once a.ttf is found to hold another font,
+    // those names find the face left out, and its file is one font with all its faces.
+    let [regular, bold] = ["SourceSans3-Regular.ttf", "SourceSans3-Bold.ttf"].map(|f| renamed(f, FAMILY));
+    for (file, bytes, faces) in [("b.ttf", regular.clone(), 1), ("b.ttc", super::super::tests::sysfonts::collection(&[regular, bold]), 2)] {
+        let dir = temp_dir(&format!("left-out-{faces}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+        std::fs::write(dir.join(file), bytes).unwrap();
+        // Two files of one font: removing it takes the first, and the second stays left out.
+        for twin in ["c.ttf", "d.ttf"] {
+            std::fs::write(dir.join(twin), numbered(2)).unwrap();
+        }
+        restart(&dir);
+        edit_catalogue(&dir, |json| json.replace("Userfont 00001", FAMILY).replacen("\"Italic\"", "\"Regular\"", 1));
+        catalog::reseal(&dir);
+        let (db, _, _) = restart(&dir);
+        db.remove_user_font("Userfont 00002").unwrap();
+        let face = db.face(FAMILY, "Regular");
+        assert_eq!((face.family.as_str(), face.style.as_str()), (FAMILY, "Regular"), "{file}");
+        let listed: Vec<(String, usize)> = db.user_fonts().into_iter().map(|u| (u.file, u.faces.len())).collect();
+        assert_eq!(listed, [("a.ttf".to_string(), 1), (file.to_string(), faces)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
