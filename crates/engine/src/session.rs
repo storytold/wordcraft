@@ -210,6 +210,11 @@ pub struct Session {
     /// Whether the current command was entered through [`Session::run_ime`]. Nested commands
     /// inherit the origin.
     ime_origin: bool,
+    /// Whether a pasted HTML `<img src="http(s)://…">` may be fetched over the network (#3292).
+    /// Off by default, so a script, an agent or a headless session never makes WordCraft send
+    /// requests to an address it chose; the window turns it on only for a command the person
+    /// ran (Paste, Paste Special), whose HTML came from their own clipboard.
+    pub remote_images: bool,
     cache: LayoutCache,
     layout: LayoutSlots,
     /// The word being typed, left without a spelling squiggle ([`TypedWord`]).

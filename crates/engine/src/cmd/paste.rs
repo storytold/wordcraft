@@ -195,7 +195,8 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         "html" => {
             // Without an HTML flavour `src` is the text itself, which says nothing about its line feeds.
             let text = p::str(v, "html").and(p::str(v, "text"));
-            adopt(s, import_html(&src, text).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?)
+            let doc = import_html(&src, text, s.remote_images).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?;
+            adopt(s, doc)
         }
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
@@ -213,12 +214,24 @@ const BLOCKQUOTE_INDENT: f32 = 36.0;
 /// (#1270): it pastes as a Normal paragraph indented by the page's `blockquote` margins, else half
 /// an inch each side, rather than in the (centred, italic) Quote style. Opening an .html file keeps
 /// `<blockquote>` as Quote, so HTML round-trips.
-///
 /// `text` is the plain text of the same copy: it tells the line breaks of the page from the line
 /// feeds of its source when the HTML came without the page's `white-space` (#6193).
-fn import_html(html: &str, text: Option<&str>) -> Result<Document, String> {
+/// `remote_images` lets `http://` and `https://` pictures in it be fetched ([`Session::remote_images`]);
+/// without it they stay as their alt text, and WASM builds never fetch.
+fn import_html(html: &str, text: Option<&str>, remote_images: bool) -> Result<Document, String> {
     let fragment = wordcraft_formats::html::keep_text_breaks(html_fragment(html), text.unwrap_or_default());
-    let mut doc = wordcraft_formats::html::import(&fragment)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut doc = if remote_images {
+        let images = RemoteImages::new(source_url(html));
+        wordcraft_formats::html::import_with(&fragment, &|src| images.load(src))?
+    } else {
+        wordcraft_formats::html::import(&fragment)?
+    };
+    #[cfg(target_arch = "wasm32")]
+    let mut doc = {
+        let _ = remote_images;
+        wordcraft_formats::html::import(&fragment)?
+    };
     let (left, right) = blockquote_margins(html);
     for b in &mut doc.body {
         each_para(Arc::make_mut(b), 0, &mut |p| {
@@ -294,6 +307,203 @@ pub fn html_fragment(html: &str) -> &str {
     html.find('<').and_then(|i| html.get(i..)).unwrap_or("")
 }
 
+/// `SourceURL:` from a Windows "HTML Format" (CF_HTML) clipboard header, if present.
+#[cfg(not(target_arch = "wasm32"))]
+fn source_url(html: &str) -> Option<&str> {
+    if !html.starts_with("Version:") {
+        return None;
+    }
+    let header_end = html.find('<').unwrap_or(html.len());
+    let header = html.get(..header_end)?;
+    let at = header.find("SourceURL:")?.checked_add("SourceURL:".len())?;
+    let url = header.get(at..)?.split(['\r', '\n']).next()?.trim();
+    (!url.is_empty()).then_some(url)
+}
+
+/// Longest image URL a paste resolves or fetches, bytes. Longer `<img src>` values, and relative
+/// ones under a longer base, are skipped, so each reference costs work bounded by this and not by
+/// the clipboard's `SourceURL` (#3292).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_URL: usize = 16 << 10;
+
+/// Whether `s` starts with the ASCII `prefix`, ignoring case, without copying `s`.
+#[cfg(not(target_arch = "wasm32"))]
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// A paste's base URL (e.g. CF_HTML `SourceURL`), parsed once per paste.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct BaseUrl {
+    /// Whether the base is `http://`, so protocol-relative references keep plain HTTP.
+    http: bool,
+    /// `scheme://authority`, `path?query` (`/` when absent), the length of its path, and of its
+    /// directory (through the last `/`). `None` unless the base is HTTP(S) and at most [`MAX_URL`].
+    parts: Option<(String, String, usize, usize)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BaseUrl {
+    fn parse(base: Option<&str>) -> Self {
+        let Some(base) = base.map(str::trim) else { return Self::default() };
+        let http = starts_with_ci(base, "http://");
+        if (!http && !starts_with_ci(base, "https://")) || base.len() > MAX_URL {
+            return Self { http, parts: None };
+        }
+        let parts = base.find("://").map(|i| i + 3).and_then(|scheme_end| {
+            let after_scheme = base.get(scheme_end..)?;
+            // The authority ends at the first `/`, `?` or `#`; a pathless base gets path `/`.
+            let end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+            let authority = &base[..scheme_end + end];
+            let rest = after_scheme[end..].split('#').next().unwrap_or("");
+            let path_and_query = if rest.starts_with('/') { rest.to_string() } else { format!("/{rest}") };
+            let path = path_and_query.split('?').next().unwrap_or("/");
+            let dir = path.rfind('/').map_or(0, |i| i + 1);
+            Some((authority.to_string(), path_and_query.clone(), path.len(), dir))
+        });
+        Self { http, parts }
+    }
+}
+
+/// Resolve an HTML `<img src>` to an `http://` or `https://` URL, using `base` for relative or
+/// protocol-relative references. Non-HTTP schemes (`data:`, `file:`, etc.) and URLs longer than
+/// [`MAX_URL`] return `None`.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_remote_url(src: &str, base: &BaseUrl) -> Option<String> {
+    let src = src.trim();
+    if src.is_empty() || src.len() > MAX_URL {
+        return None;
+    }
+    if starts_with_ci(src, "http://") || starts_with_ci(src, "https://") {
+        return Some(src.to_string());
+    }
+    if src.starts_with("//") {
+        let scheme = if base.http { "http:" } else { "https:" };
+        if scheme.len() + src.len() > MAX_URL {
+            return None;
+        }
+        return Some(format!("{scheme}{src}"));
+    }
+    // Reject any other explicit scheme (`data:`, `file:`, `javascript:`, ...).
+    let before_delim = src.split(['/', '?', '#']).next().unwrap_or("");
+    if before_delim.contains(':') {
+        return None;
+    }
+    let (authority, path_and_query, path_len, dir_len) = base.parts.as_ref()?;
+    let middle = match src.as_bytes()[0] {
+        b'/' => "",
+        b'#' => path_and_query.as_str(),
+        b'?' => &path_and_query[..*path_len],
+        _ if *dir_len == 0 => "/",
+        _ => &path_and_query[..*dir_len],
+    };
+    if authority.len() + middle.len() + src.len() > MAX_URL {
+        return None;
+    }
+    Some(format!("{authority}{middle}{src}"))
+}
+
+/// Bounded HTTP/HTTPS image fetcher for pasted HTML fragments (#3292).
+#[cfg(not(target_arch = "wasm32"))]
+struct RemoteImages {
+    agent: ureq::Agent,
+    base: BaseUrl,
+    started: std::time::Instant,
+    left: std::cell::Cell<u64>,
+    fetches: std::cell::Cell<usize>,
+    cache: std::cell::RefCell<std::collections::HashMap<String, Option<Arc<Vec<u8>>>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RemoteImages {
+    const MAX_FILE: u64 = 32 << 20;
+    const BUDGET: u64 = 128 << 20;
+    const MAX_IMAGES: usize = 64;
+    /// How long a lookup, a connection, the response headers or any one read may stall.
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    /// The longest a response body may take once its headers are in: a ceiling for a server that
+    /// trickles bytes, not the bound for a big picture on a slow line.
+    const BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+    const TOTAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn new(base: Option<&str>) -> Self {
+        // No whole-request timeout: it would also cover the body, so a large picture that is
+        // still arriving would be dropped. Stalls are bounded phase by phase instead.
+        let config = ureq::Agent::config_builder()
+            .timeout_resolve(Some(Self::TIMEOUT))
+            .timeout_connect(Some(Self::TIMEOUT))
+            .timeout_send_request(Some(Self::TIMEOUT))
+            .timeout_recv_response(Some(Self::TIMEOUT))
+            .timeout_per_read(Some(Self::TIMEOUT))
+            .timeout_recv_body(Some(Self::BODY_TIMEOUT))
+            .max_redirects(5)
+            .http_status_as_error(false)
+            .build();
+        Self {
+            agent: config.into(),
+            base: BaseUrl::parse(base),
+            started: std::time::Instant::now(),
+            left: std::cell::Cell::new(Self::BUDGET),
+            fetches: std::cell::Cell::new(0),
+            cache: Default::default(),
+        }
+    }
+
+    fn charge(&self, n: usize) -> Option<()> {
+        let left = self.left.get().checked_sub(n as u64);
+        self.left.set(left.unwrap_or(0));
+        left.map(|_| ())
+    }
+
+    /// The picture at `src`. The cache is keyed by the trimmed `src` (the base is fixed for the
+    /// paste) and by the resolved URL, so a repeated reference is answered without resolving it again, even after the
+    /// deadline or the fetch limit; a new reference after either is skipped before resolution.
+    fn load(&self, src: &str) -> Option<Arc<Vec<u8>>> {
+        let src = src.trim();
+        if let Some(cached) = self.cache.borrow().get(src) {
+            let data = cached.as_ref()?.clone();
+            self.charge(data.len())?;
+            return Some(data);
+        }
+        if self.fetches.get() >= Self::MAX_IMAGES || self.started.elapsed() >= Self::TOTAL_DEADLINE {
+            return None;
+        }
+        let url = resolve_remote_url(src, &self.base)?;
+        // Equivalent relative and absolute references share one fetch slot.
+        let by_url = self.cache.borrow().get(&url).cloned();
+        if let Some(cached) = by_url {
+            self.cache.borrow_mut().insert(src.to_string(), cached.clone());
+            let data = cached?;
+            self.charge(data.len())?;
+            return Some(data);
+        }
+        self.fetches.set(self.fetches.get() + 1);
+        let data = self.fetch(&url).map(Arc::new);
+        let mut cache = self.cache.borrow_mut();
+        cache.insert(url, data.clone());
+        cache.insert(src.to_string(), data.clone());
+        data
+    }
+
+    fn fetch(&self, url: &str) -> Option<Vec<u8>> {
+        let limit = Self::MAX_FILE.min(self.left.get());
+        if limit == 0 {
+            return None;
+        }
+        let mut resp = self.agent.get(url).call().ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.body_mut().with_config().limit(limit.saturating_add(1)).read_to_vec().ok()?;
+        if bytes.len() as u64 > limit {
+            return None;
+        }
+        self.charge(bytes.len())?;
+        Some(bytes)
+    }
+}
+
 /// Whether an imported document has anything to paste: text, a table, or a picture it carries.
 fn has_content(d: &Document) -> bool {
     d.body.iter().any(|b| match &**b {
@@ -306,13 +516,13 @@ fn has_content(d: &Document) -> bool {
 /// fragment of this document. `None` when neither is given, either is larger than
 /// [`MAX_PASTE_BYTES`], or it holds nothing to paste (the caller pastes the text then).
 pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
-    rich_document(v).map(|doc| adopt(s, doc))
+    rich_document(v, s.remote_images).map(|doc| adopt(s, doc))
 }
 
-fn rich_document(v: &Value) -> Option<Document> {
+fn rich_document(v: &Value, remote_images: bool) -> Option<Document> {
     let fits = |k: &str| p::str(v, k).filter(|t| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES);
     let text = p::str(v, "text").filter(|t| t.len() <= MAX_PASTE_BYTES);
-    let doc = fits("html").and_then(|html| import_html(html, text).ok());
+    let doc = fits("html").and_then(|html| import_html(html, text, remote_images).ok());
     let doc = match doc.filter(has_content) {
         Some(d) => d,
         None => {
@@ -365,7 +575,7 @@ fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleShe
         let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
         return Ok((Pasted::Fragment(copied_fragment(s, f)?), styles));
     }
-    if let Some(doc) = rich_document(v) {
+    if let Some(doc) = rich_document(v, s.remote_images) {
         let styles = doc.styles.clone();
         return Ok((Pasted::Fragment(adopt(s, doc)), styles));
     }
@@ -928,5 +1138,56 @@ fn bold_face_to_flag(c: &mut CharProps) {
             c.italic = Some(true);
             c.italic_cs = Some(true);
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_urls_resolve_against_an_ordinary_base_but_not_an_oversized_one() {
+        let base = BaseUrl::parse(Some(" http://example.com/a/post.html?x=1#top "));
+        let r = |src| resolve_remote_url(src, &base);
+        assert_eq!(r("pic.png").as_deref(), Some("http://example.com/a/pic.png"));
+        assert_eq!(r("/pic.png").as_deref(), Some("http://example.com/pic.png"));
+        assert_eq!(r("?y=2").as_deref(), Some("http://example.com/a/post.html?y=2"));
+        assert_eq!(r("#f").as_deref(), Some("http://example.com/a/post.html?x=1#f"));
+        assert_eq!(r("//cdn.example.com/p.png").as_deref(), Some("http://cdn.example.com/p.png"));
+        assert_eq!(r("data:image/png;base64,AAAA"), None);
+
+        // A pathless base's authority ends at its query or fragment, not at a later `/`.
+        let query = BaseUrl::parse(Some("https://example.com?next=/a/b"));
+        assert_eq!(resolve_remote_url("pic.png", &query).as_deref(), Some("https://example.com/pic.png"));
+        assert_eq!(resolve_remote_url("#f", &query).as_deref(), Some("https://example.com/?next=/a/b#f"));
+        let fragment = BaseUrl::parse(Some("https://example.com#/a/b"));
+        assert_eq!(resolve_remote_url("pic.png", &fragment).as_deref(), Some("https://example.com/pic.png"));
+        assert_eq!(resolve_remote_url("?y=2", &fragment).as_deref(), Some("https://example.com/?y=2"));
+
+        // A clipboard `SourceURL` past the bound resolves no relative reference, so each one
+        // costs no more than the bound, while absolute and protocol-relative ones still resolve.
+        let huge = BaseUrl::parse(Some(&format!("http://example.com/{}/post.html", "d".repeat(MAX_URL))));
+        assert_eq!(resolve_remote_url("pic.png", &huge), None);
+        assert_eq!(resolve_remote_url("/pic.png", &huge), None);
+        assert_eq!(resolve_remote_url("//cdn.example.com/p.png", &huge).as_deref(), Some("http://cdn.example.com/p.png"));
+        assert!(resolve_remote_url("https://example.com/p.png", &huge).is_some());
+        assert_eq!(resolve_remote_url(&format!("https://example.com/{}", "p".repeat(MAX_URL)), &huge), None);
+
+        // A protocol-relative reference is bounded with its scheme: exactly `MAX_URL` resolves.
+        let https = BaseUrl::parse(None);
+        let fits = format!("//e.com/{}", "p".repeat(MAX_URL - "https://e.com/".len()));
+        assert_eq!(resolve_remote_url(&fits, &https).map(|u| u.len()), Some(MAX_URL));
+        assert_eq!(resolve_remote_url(&format!("{fits}p"), &https), None);
+    }
+
+    #[test]
+    fn equivalent_relative_and_absolute_image_urls_share_one_fetch() {
+        let images = RemoteImages::new(Some("http://example.com/a/post.html"));
+        let pic = Arc::new(vec![1u8, 2, 3]);
+        images.cache.borrow_mut().insert("http://example.com/a/pic.png".into(), Some(pic.clone()));
+        assert_eq!(images.load("pic.png"), Some(pic.clone()));
+        assert_eq!(images.load("/a/pic.png"), Some(pic.clone()));
+        assert_eq!(images.fetches.get(), 0);
+        assert_eq!(images.left.get(), RemoteImages::BUDGET - 6);
     }
 }

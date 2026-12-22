@@ -1,6 +1,6 @@
 use super::actions::{
     customize_keyboard, customize_ribbon, hf_nav, language, macros, preferred_language, quick_parts, search_commands, select_similar,
-    spreadsheet_rows,
+    spreadsheet_rows, without_remote_images,
 };
 use super::autocorrect::autocorrect_options;
 use super::compare::{COMBINE_PARAMS, COMPARE_PARAMS, combine, compare};
@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("edit.repeat", "Repeat", "Quick Access Toolbar", |s, _| {
             let Some((id, params)) = s.last_command.clone() else { return Err(CmdError::Failed("nothing to repeat".into())) };
-            s.run(&id, &params)
+            without_remote_images(s, |s| s.run(&id, &params))
         })
         .key("F4")
         .pure(),

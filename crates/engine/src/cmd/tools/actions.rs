@@ -147,6 +147,16 @@ fn format_blocks(blocks: &mut wordcraft_doc::Blocks, f: &dyn Fn(&mut CharProps),
     }
 }
 
+/// Runs `f` with [`Session::remote_images`] off, then puts the setting back (also when `f` fails).
+/// Repeat and macros replay commands stored earlier, whose HTML may have been an agent's: they
+/// must never fetch the pictures it chose, even inside a command the person ran (#3292).
+pub(super) fn without_remote_images<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<T, CmdError>) -> Result<T, CmdError> {
+    let remote_images = std::mem::replace(&mut s.remote_images, false);
+    let result = f(s);
+    s.remote_images = remote_images;
+    result
+}
+
 pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(d) = v.get("define") {
         let name = d.get("name").and_then(Value::as_str).unwrap_or("Macro").to_string();
@@ -164,12 +174,15 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(n) = p::str(v, "run") {
         let steps = s.macros.get(n).cloned().ok_or_else(|| CmdError::Params(format!("no macro `{n}`")))?;
-        for (id, params) in steps.iter().take(10_000) {
-            if id == "tools.macros" {
-                continue;
+        without_remote_images(s, |s| {
+            for (id, params) in steps.iter().take(10_000) {
+                if id == "tools.macros" {
+                    continue;
+                }
+                s.run(id, params)?;
             }
-            s.run(id, params)?;
-        }
+            Ok(())
+        })?;
         return Ok(json!({"ran": n, "steps": steps.len()}));
     }
     Ok(Value::Object(
