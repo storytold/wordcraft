@@ -1,7 +1,9 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod alt_entity_expansion;
 mod ambiguous_sources;
+mod doctype_ownership;
 mod entry_point_profiles;
 mod owner_roles;
 mod partial_glossary_discovery;

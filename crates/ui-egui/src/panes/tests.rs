@@ -64,6 +64,60 @@ fn navigation_results_follow_edits_without_moving_the_caret() {
     assert!(h.state().session.find.results.is_empty(), "cleared Navigation results stay cleared after edits");
 }
 
+/// Refresh the ranges used to paint Navigation marks even when the Results list is not drawn (#10358).
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn navigation_page_highlights_refresh_after_edits_and_replace_on_every_tab() {
+    use craft::behavior::kurbo::Rect;
+    use craft::pages::ui::{MarkArea, MarkKind};
+    use serde_json::json;
+    use wordcraft_doc::{Document, Pos};
+
+    let assert_marks = |app: &mut crate::WordApp, ranges: &[(usize, usize)]| {
+        let layout = app.session.layout();
+        let expected: Vec<_> = ranges
+            .iter()
+            .flat_map(|&(start, end)| layout.selection_rects(&app.session.doc, &Pos::body(0, start), &Pos::body(0, end), app.session.page_hint))
+            .map(|(page, rect)| {
+                let bounds = Rect::new(f64::from(rect.x), f64::from(rect.y), f64::from(rect.x + rect.w), f64::from(rect.y + rect.h));
+                MarkArea::new(page, bounds, MarkKind::Found)
+            })
+            .collect();
+        assert_eq!(expected.len(), ranges.len(), "each match in this fixture is on one line");
+        let painted: Vec<_> = crate::canvas::mark_areas(app, &layout, &[]).into_iter().filter(|mark| mark.kind == MarkKind::Found).collect();
+        assert_eq!(painted, expected, "marks on {}", app.ui.nav_tab);
+    };
+
+    for tab in ["headings", "pages", "results"] {
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(Document::from_text("identity and identity")), crate::Services::default());
+        app.run("view.navigationPane", json!({"value": true})).unwrap();
+        app.run("edit.find", json!({"text": "identity"})).unwrap();
+        app.nav_query = "identity".into();
+        app.nav_results_gen = Some(app.session.find.results_gen);
+        app.ui.nav_tab = tab.into();
+        let mut h = pane_harness(app);
+        assert_eq!(h.state().ui.nav_tab, tab);
+        assert_marks(h.state_mut(), &[(0, 8), (13, 21)]);
+
+        h.state_mut().run("caret.set", json!({"pos": Pos::body(0, 0)})).unwrap();
+        h.state_mut().run("text.insert", json!({"text": "Earlier words "})).unwrap();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.nav_tab, tab);
+        assert_marks(h.state_mut(), &[(14, 22), (27, 35)]);
+
+        h.state_mut().run("select.range", json!({"anchor": Pos::body(0, 14), "focus": Pos::body(0, 22)})).unwrap();
+        let result = h.state_mut().run("edit.replace", json!({"with": "other"})).unwrap();
+        assert_eq!(result["replaced"], 1);
+        h.run_steps(2);
+        assert_eq!(h.state().ui.nav_tab, tab);
+        assert_marks(h.state_mut(), &[(24, 32)]);
+
+        h.state_mut().run("view.navigationPane", json!({"value": false})).unwrap();
+        h.run_steps(2);
+        assert_marks(h.state_mut(), &[]);
+    }
+}
+
 /// Replace keeps selection-limited and explicitly cleared Navigation results (#4891).
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
@@ -515,8 +569,34 @@ mod comment_wrapping {
         assert_eq!(h.state().session.undo_depth(), depth + 1, "as one undo step");
     }
 
+    /// #11351: copying part of a comment should work even when its text cannot be changed.
+    #[test]
+    fn copy_a_selection_from_a_resolved_comment_card() {
+        let text = "Keep this note.";
+        let mut h = pane(&[text.to_owned()]);
+        let resolve = h.get_by_role_and_label(Role::Button, "Resolve").rect().center();
+        click_at(&mut h, resolve);
+        let field = field_lines(&h, "Comment", text).0;
+        click_at(&mut h, field.center());
+        press_key(&mut h, egui::Key::End);
+        for _ in "note.".chars() {
+            h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowLeft);
+            crate::test_harness::frame(&mut h);
+        }
+        // A key release runs another frame in kittest. Inspect the Copy frame's own platform output.
+        h.event(egui::Event::Copy);
+        crate::test_harness::frame(&mut h);
+        let copied = h.output().platform_output.commands.iter().find_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        });
+        assert_eq!(copied, Some("note."));
+        assert!(!crate::panes::has_comment_drafts(h.state()));
+    }
+
     #[test]
     fn a_resolved_comment_card_stays_read_only_until_reopened() {
+        use egui_kittest::kittest::NodeT;
         use serde_json::json;
         use wordcraft_doc::StoryRef;
 
@@ -528,13 +608,15 @@ mod comment_wrapping {
             let doc = &h.state().session.doc;
             doc.plain_text(StoryRef::Part(doc.comments[&id].part))
         };
-        let attempt_edit = |h: &mut H, text, editable| {
+        let attempt_edit = |h: &mut H, text, editable: bool| {
             let field = field_lines(h, "Comment", text).0.center();
             click_at(h, field);
-            let focused = [Role::TextInput, Role::MultilineTextInput]
+            let field = [Role::TextInput, Role::MultilineTextInput]
                 .into_iter()
-                .any(|role| h.query_all_by_role_and_label(role, "Comment").any(|node| node.value().as_deref() == Some(text) && node.is_focused()));
-            assert_eq!(focused, editable, "focus for {text:?}");
+                .find_map(|role| h.query_all_by_role_and_label(role, "Comment").find(|node| node.value().as_deref() == Some(text)))
+                .expect("the comment field");
+            assert!(field.is_focused(), "focus for copying {text:?}");
+            assert_eq!(field.accesskit_node().is_read_only(), !editable, "editing state for {text:?}");
             press_key(h, egui::Key::End);
             type_text(h, " Edited.");
             let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
@@ -829,6 +911,63 @@ fn right_clicking_a_style_in_styles_pane_opens_its_menu_without_applying_it() {
 
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
+    h.get_by_label("Heading 1").click();
+    h.run_steps(3);
+    assert_eq!(style_at_caret(h.state()), "Heading1", "primary click applies the style");
+}
+
+/// #8138: middle-clicking a style in the Styles pane applies nothing, leaves no undo step and
+/// keeps the keyboard focus where it was, while a primary click applies the style.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn middle_clicking_a_style_in_styles_pane_applies_nothing() {
+    use egui_kittest::kittest::Queryable;
+
+    let app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+    let mut fonts = false;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(400.0, 1200.0)).build_ui_state(
+        |ui, app: &mut crate::WordApp| {
+            if !fonts {
+                crate::app::fonts::install_ui_fonts(ui.ctx(), crate::i18n::Lang::EN);
+                fonts = true;
+                return;
+            }
+            super::styles(app, ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    let undo_before = h.state().session.undo_depth();
+    let style_at_caret = |app: &crate::WordApp| {
+        wordcraft_engine::cmd::format::state(&app.session).get("style").and_then(serde_json::Value::as_str).unwrap_or_default().to_string()
+    };
+    assert_eq!(style_at_caret(h.state()), "Normal");
+
+    let over_list = h.get_by_label("Manage Styles…").rect().center() + egui::vec2(0.0, 120.0);
+    h.event(egui::Event::PointerMoved(over_list));
+    h.run_steps(1);
+    for _ in 0..40 {
+        if h.query_by_label("Heading 1").is_some() {
+            break;
+        }
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -120.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+            source: egui::MouseWheelSource::Unknown,
+        });
+        h.run_steps(2);
+    }
+
+    h.get_by_label("Manage Styles…").focus();
+    h.run_steps(2);
+    h.get_by_label("Heading 1").click_button(egui::PointerButton::Middle);
+    h.run_steps(3);
+    assert_eq!(style_at_caret(h.state()), "Normal", "middle-clicking must not apply the style");
+    assert_eq!(h.state().session.undo_depth(), undo_before, "middle-clicking leaves no undo step");
+    assert!(h.get_by_label("Manage Styles…").is_focused(), "middle-clicking leaves the keyboard focus where it was");
+
     h.get_by_label("Heading 1").click();
     h.run_steps(3);
     assert_eq!(style_at_caret(h.state()), "Heading1", "primary click applies the style");
