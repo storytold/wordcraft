@@ -74,7 +74,9 @@ pub(super) fn picks_up(m: egui::Modifiers, mac: bool) -> bool {
 /// or right edge (the caret place at either end) starts a new selection there, as a press does.
 pub(super) fn on_selected_text(app: &WordApp, layout: &DocLayout, page: usize, x: f32, y: f32) -> bool {
     let s = &app.session;
-    if !s.prefs.drag_and_drop || s.view.read_mode || s.painter.is_some() || s.math.is_some() || s.why_disabled("edit.moveText").is_some() {
+    // With the Format Painter or the highlighter (#6461) in hand a press selects text for it instead.
+    let tool = s.painter.is_some() || app.canvas.highlighter.is_some();
+    if !s.prefs.drag_and_drop || s.view.read_mode || tool || s.math.is_some() || s.why_disabled("edit.moveText").is_some() {
         return false;
     }
     let (a, b) = s.sel.ordered();

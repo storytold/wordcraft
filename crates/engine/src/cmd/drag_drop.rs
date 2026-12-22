@@ -9,7 +9,7 @@ use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::para::InlineObject;
 use wordcraft_doc::{Document, PartKind, Pos, StoryRef};
 
-use super::{delete_selection, parse_pos, sel_result};
+use super::{delete_selection_effect, parse_pos, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 /// Nesting depth followed when looking for the stories dragged text carries.
@@ -140,7 +140,9 @@ fn move_text(s: &mut Session, v: &Value) -> CmdResult {
     if to.story == a.story && a <= to && to <= b {
         return Err(CmdError::Failed("the drop point is inside the selection".into()));
     }
-    let frag = s.doc.copy_range(&a, &b);
+    let mut frag = s.doc.copy_range(&a, &b);
+    // From this document: a moved text box keeps its links, as one cut and pasted does (#10051).
+    frag.source = Some(s.document_id());
     if frag.blocks.is_empty() {
         return Err(CmdError::Failed("nothing to move".into()));
     }
@@ -187,7 +189,9 @@ fn drop_fragment(s: &mut Session, frag: Fragment, a: Pos, b: Pos, to: Pos, copy:
         // With Track Changes on, a sentence or paragraph is recorded as moved, as cut and paste do.
         // The fragment's own characters, as the paste below compares them (`moves::take_paste`).
         if !super::moves::take_tracked(s, &a, &b, &frag.plain_text())? {
-            delete_selection(s)?;
+            // As a cut does: a linked text box taken away is about to come back in its chain, so
+            // the chain is not closed over it (#11477).
+            delete_selection_effect(s)?;
         }
         super::controls::restore_placeholder(s)?;
         match later {
@@ -372,6 +376,46 @@ mod tests {
         drop_at(&mut s, 0, 0, false).unwrap();
         let k = kinds(&mut s);
         assert!(!k.is_empty() && k.iter().all(|k| k.starts_with("move")), "{k:?}");
+    }
+
+    /// Three linked text boxes, each in a paragraph of its own (#10051, #11477): dragging any of
+    /// them elsewhere keeps the chain whole, as cut and paste do; a copy stands alone.
+    #[test]
+    fn a_dragged_linked_text_box_stays_in_its_chain() {
+        for tracked in [false, true] {
+            for moved in 0..3 {
+                let mut s = session("One.\nTwo.\nThree.\nEnd.");
+                let ids = [0, 1, 2].map(|i| {
+                    s.run("caret.set", &json!({"pos": Pos::body(i, 0)})).unwrap();
+                    let text = if i == 0 { "Flow" } else { "" };
+                    s.run("insert.textBox", &json!({"text": text})).unwrap()["story"].as_u64().unwrap() as u32
+                });
+                for i in 0..2 {
+                    s.run("select.objects", &json!({"index": i})).unwrap();
+                    s.run("shape.link", &json!({"target": i + 1})).unwrap();
+                }
+                assert_eq!(s.doc.text_box_chains(), vec![ids.to_vec()]);
+                s.run("review.trackChanges", &json!({"value": tracked})).unwrap();
+                let end = s.doc.end_of(StoryRef::Body);
+                select(&mut s, (moved, 0), (moved + 1, 0));
+                s.run("edit.moveText", &json!({"to": end, "copy": true})).unwrap();
+                assert_eq!(s.doc.text_box_chains(), vec![ids.to_vec()], "a copy of box {moved} stands alone, tracked: {tracked}");
+                s.run("edit.undo", &json!({})).unwrap();
+
+                select(&mut s, (moved, 0), (moved + 1, 0));
+                s.run("edit.moveText", &json!({"to": end})).unwrap();
+                if tracked {
+                    s.run("review.acceptAll", &json!({})).unwrap();
+                }
+                let chains = s.doc.text_box_chains();
+                let [chain] = &chains[..] else { panic!("one chain after moving box {moved}, tracked: {tracked}: {chains:?}") };
+                assert_eq!(chain.len(), 3, "box {moved}, tracked: {tracked}");
+                for i in (0..3).filter(|i| *i != moved) {
+                    assert_eq!(chain[i], ids[i], "box {moved} keeps its place, tracked: {tracked}");
+                }
+                assert_eq!(s.doc.plain_text(StoryRef::Part(chain[0])), "Flow");
+            }
+        }
     }
 
     #[test]

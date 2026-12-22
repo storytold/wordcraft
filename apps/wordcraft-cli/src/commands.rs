@@ -4,9 +4,12 @@ use std::io::Write;
 use std::path::Path;
 
 use serde_json::{Value, json};
+use wordcraft_doc::{Document, PartKind, StoryRef};
 use wordcraft_engine::{CmdError, Session};
 
-use crate::args::{self, Command, ConvertArgs, FileArgs, JsonArgs, McpArgs, ParityArgs, Password, RenderArgs, RunArgs, ValidateArgs, ZoteroArgs};
+use crate::args::{
+    self, Command, ConvertArgs, FileArgs, JsonArgs, McpArgs, ParityArgs, Password, RenderArgs, RunArgs, TextArgs, ValidateArgs, ZoteroArgs,
+};
 use crate::error::CliError;
 use crate::script;
 use crate::{Io, errln};
@@ -64,9 +67,27 @@ fn session(doc: wordcraft_doc::Document) -> Session {
     s
 }
 
-/// The system region, read as the app reads it (locale variables, else the platform's locale).
+/// The system region: locale variables, else the platform's preferred locale with the decimal
+/// mark its regional format sets (#11602).
 fn system_region() -> wordcraft_engine::Region {
-    wordcraft_engine::Region::from_locale_vars(|name| std::env::var(name).ok(), sys_locale::get_locale)
+    region_from(|name| std::env::var(name).ok(), sys_locale::get_locale, || craft::i18n::Region::system().decimal)
+}
+
+/// [`system_region`] from its inputs. The platform is asked only when no locale variable names
+/// the numbers' locale; only then is its decimal mark (a customised Windows or macOS format) the
+/// one lengths use.
+fn region_from(
+    var: impl Fn(&str) -> Option<String>,
+    platform: impl FnOnce() -> Option<String>,
+    system_mark: impl FnOnce() -> Option<char>,
+) -> wordcraft_engine::Region {
+    let mark = std::cell::Cell::new(None);
+    let mut region = wordcraft_engine::Region::from_locale_vars(var, || {
+        mark.set(system_mark());
+        platform()
+    });
+    region.decimal_mark = mark.get();
+    region
 }
 
 /// The body text for `text`: the plain-text export, so list items keep their bullet or number label.
@@ -482,6 +503,10 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     let lower_output = o.to_ascii_lowercase();
     let to_png = lower_output.ends_with(".png");
     let to_pdf = lower_output.ends_with(".pdf");
+    let extension = &output_extension(&lower_output);
+    if a.flatten_radio_controls && !wordcraft_engine::io::is_word_package(extension) {
+        return Err(CliError::Usage("convert: --flatten-radio-controls needs a .docx, .docm, .dotx or .dotm output".into()));
+    }
     if a.strict && !to_png && !to_pdf {
         return Err(CliError::Usage("convert: --strict needs a .pdf or .png output".into()));
     }
@@ -495,12 +520,27 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     if a.update_fields {
         update_fields(&mut s, io)?;
     }
+    // Refuse before writing when the output cannot preserve editable radio groups and flattening was not requested.
+    if !a.flatten_radio_controls && !to_png && wordcraft_engine::cmd::file::radio_export_warning(&s.doc, &o, &json!({"path": o})).is_err() {
+        return Err(CliError::Failed(if wordcraft_engine::io::is_word_package(extension) {
+            "convert: Word files cannot keep editable radio groups. Convert to ODT, or add --flatten-radio-controls to write locked radio labels"
+                .into()
+        } else {
+            format!(
+                "convert: an .{extension} file cannot keep editable radio groups. Convert to ODT, or to a .docx with --flatten-radio-controls to write locked radio labels"
+            )
+        }));
+    }
     let r = if to_png {
         s.run("file.exportPng", &json!({"path": o, "page": 1, "markup": a.markup, "strict": a.strict}))
     } else {
         let mut params = json!({"path": o, "markup": a.markup, "strict": a.strict});
         if let Some(f) = a.format {
             params["format"] = json!(f.name());
+        }
+        if a.flatten_radio_controls {
+            params["copy"] = json!(true);
+            params["flattenRadioControls"] = json!(true);
         }
         if to_pdf {
             params["metricFontNotices"] = json!(true);
@@ -523,6 +563,8 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     } else if to_pdf {
         report_pdf_metric_font_notices(io, &saved);
     }
+    let mut output = RunOutput::default();
+    report_run_result(io, &mut output, "file.save", &saved, false);
     // The confirmation is a result, so it goes to stdout with the others (#7070).
     write_stdout(io, |w| writeln!(w, "wrote {}", escape_output_path(&o)))
 }
@@ -538,9 +580,38 @@ fn info(a: FileArgs, io: &mut Io) -> Result<()> {
     write_stdout(io, |o| writeln!(o, "{info}"))
 }
 
-fn text(a: FileArgs, io: &mut Io) -> Result<()> {
-    let s = open_file(&a)?;
-    let text = listed_text(&s.doc)?;
+fn text_with_stories(doc: &Document, body: &str) -> String {
+    let mut output = format!("[body]\n{body}");
+    for (story, boxes) in doc.header_footer_stories_with_visible_text_boxes() {
+        let StoryRef::Part(id) = story else { continue };
+        let (kind, box_kind) = match doc.parts.get(&id).map(|part| part.kind) {
+            Some(PartKind::Header) => ("header", "header-text-box"),
+            Some(PartKind::Footer) => ("footer", "footer-text-box"),
+            _ => continue,
+        };
+        append_story(&mut output, kind, id, &doc.shown_final_text(story));
+        for story in boxes {
+            if let StoryRef::Part(id) = story {
+                append_story(&mut output, box_kind, id, &doc.shown_final_text(story));
+            }
+        }
+    }
+    for (&id, comment) in &doc.comments {
+        if doc.parts.get(&comment.part).is_some_and(|part| part.kind == PartKind::Comment) {
+            append_story(&mut output, "comment", id, &doc.shown_final_text(StoryRef::Part(comment.part)));
+        }
+    }
+    output
+}
+
+fn append_story(output: &mut String, kind: &str, id: u32, text: &str) {
+    output.push_str(&format!("\n[{kind} {id}]\n{text}"));
+}
+
+fn text(a: TextArgs, io: &mut Io) -> Result<()> {
+    let s = open_file(&a.input)?;
+    let body = listed_text(&s.doc)?;
+    let text = if a.include_stories { text_with_stories(&s.doc, &body) } else { body };
     write_stdout(io, |o| writeln!(o, "{text}"))
 }
 
@@ -608,6 +679,23 @@ fn report_run_result(io: &mut Io, out: &mut RunOutput, id: &str, result: &Value,
     }
 }
 
+/// The extension of `out` as the writer reads it: what follows the file name's last dot, lower-case, so a
+/// file named only `.rtf` is an RTF file.
+fn output_extension(out: &str) -> String {
+    let file = Path::new(out).file_name().and_then(|name| name.to_str()).unwrap_or("");
+    file.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default()
+}
+
+/// Is `out` a Word package (.docx, .docm, .dotx, .dotm) by its extension?
+fn is_word_output(out: &str) -> bool {
+    wordcraft_engine::io::is_word_package(&output_extension(out))
+}
+
+/// Does `run --flatten-radio-controls` write `out` as a copy with locked radio labels? Only a Word package can.
+fn flattens_radios(a: &RunArgs, out: &str) -> bool {
+    a.flatten_radio_controls && is_word_output(out)
+}
+
 fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     // Each --save is checked before any command runs, as convert checks its output: it must name a file, and its name
     // must be valid Unicode (only the opened file may not be, #1440).
@@ -616,6 +704,11 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     }
     let cli_saves = a.save.iter().map(|p| unicode(p).map(str::to_owned)).collect::<Result<Vec<String>>>()?;
     let script = load_run_script(a.script.as_deref())?;
+    if let Some(t) = script.as_ref().and_then(|loaded| loaded.template.as_deref())
+        && !args::TEMPLATES.contains(&t)
+    {
+        return Err(CliError::Usage(format!("--script: unknown template `{t}` (blank, sample, letter, resume or report)")));
+    }
     // A source named on the command line wins over both of the script's.
     let (mut from_file, mut from_template) = (a.file.clone(), a.template.clone());
     if from_file.is_none() && from_template.is_none() {
@@ -665,7 +758,19 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
             return Err(CliError::Failed(escape_text(&format!("{out}: is a folder, not a file"), false)));
         }
         if !out.to_ascii_lowercase().ends_with(".png") {
-            wordcraft_engine::io::save_bytes(out, &s.doc).map_err(engine_error)?;
+            let flatten = flattens_radios(&a, out);
+            // Say which flag does the job here, not the library's own parameters.
+            if !flatten && wordcraft_engine::cmd::file::radio_export_warning(&s.doc, out, &json!({"path": out})).is_err() {
+                let advice = if is_word_output(out) {
+                    "Save to ODT, or add --flatten-radio-controls to write locked radio labels"
+                } else {
+                    "Save to ODT, or to a .docx with --flatten-radio-controls to write locked radio labels"
+                };
+                let what = if is_word_output(out) { "Word files".to_string() } else { format!("an .{} file", output_extension(out)) };
+                return Err(CliError::Failed(escape_text(&format!("{out}: {what} cannot keep editable radio groups. {advice}"), false)));
+            }
+            let options = wordcraft_engine::io::ExportOptions { flatten_radio_controls: flatten, ..Default::default() };
+            wordcraft_engine::io::save_bytes_opts(out, &s.doc, &options).map_err(engine_error)?;
         }
     }
     for out in outputs {
@@ -679,7 +784,12 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
             }
             s.run("file.exportPng", &v)
         } else {
-            s.run("file.save", &json!({"path": out, "copy": plain_copy(&out)}))
+            let mut v = json!({"path": out, "copy": plain_copy(&out)});
+            if flattens_radios(&a, &out) {
+                v["copy"] = json!(true);
+                v["flattenRadioControls"] = json!(true);
+            }
+            s.run("file.save", &v)
         };
         r.map_err(|e| engine_error(format!("{out}: {e}")))?;
         // The confirmation is a result, so it goes to stdout. A reader that hung up only loses it; the remaining saves run.

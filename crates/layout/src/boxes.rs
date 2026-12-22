@@ -197,6 +197,43 @@ fn is_legacy_header(ctx: &Ctx, story: StoryRef) -> bool {
         && matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Header))
 }
 
+/// Whether `story` is a footer in a document of Word 2007 to Word 2010's layout (compatibility
+/// modes 12 to 14), whose text keeps its place beside the footer's own floating objects (#6805).
+/// Word 2003's layout (mode 11) places them otherwise, not modelled here.
+fn is_legacy_footer(ctx: &Ctx, story: StoryRef) -> bool {
+    matches!(ctx.doc.settings.effective_compat_mode(), 12..=14)
+        && matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footer))
+}
+
+/// How far a top and bottom object at `r` in such a footer, with its distance above, reaches
+/// above the footer's text (whose top is 0); zero for one starting lower, which takes no room.
+fn legacy_footer_reach_of(float: &wordcraft_doc::para::Float, r: Rect) -> f32 {
+    let above = if float.dist_top.is_finite() { float.dist_top.clamp(0.0, 1584.0) } else { 0.0 };
+    let top = float.spin().bounds(r).y;
+    if float.wrap == Wrap::TopAndBottom && top < 0.0 { (above - top).max(0.0) } else { 0.0 }
+}
+
+/// Whether an object wrapped `wrap` leaves a legacy header's or footer's own text in place:
+/// Square and Top and Bottom ones in every legacy mode (`legacy`), Tight and Through ones in the
+/// mode measured for them (`contours`, mode 14).
+fn keeps_legacy_text(legacy: bool, contours: bool, wrap: Wrap) -> bool {
+    (legacy && matches!(wrap, Wrap::TopAndBottom | Wrap::Square)) || (contours && matches!(wrap, Wrap::Tight | Wrap::Through))
+}
+
+/// Place an object of a legacy footer set at `r`: placed on the page (`frame`), one reaching past
+/// its bottom edge is moved up to end there (the box ends the footer distance above it). Returns
+/// how far it reaches above the footer's text, measured where it was set.
+fn place_legacy_footer_object(frame: Option<PageFrame>, float: &wordcraft_doc::para::Float, r: &mut Rect) -> f32 {
+    let reach = legacy_footer_reach_of(float, *r);
+    if let Some(frame) = frame {
+        let page_bottom = frame.sect.page_h - frame.origin.1;
+        if r.bottom() > page_bottom {
+            r.y = page_bottom - r.h;
+        }
+    }
+    reach
+}
+
 /// Where a top and bottom object at `r` starts and ends for such a header.
 /// The distance below it counts (Word: 14.4 pt more for 14.4 pt); the one above neither moves it
 /// nor makes the header taller.
@@ -251,6 +288,12 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let legacy_header_contours = legacy_header && ctx.doc.settings.effective_compat_mode() == 14;
     // Top and bottom objects of such a header: where each starts and ends.
     let mut legacy_reach: Vec<(f32, f32)> = Vec::new();
+    // A footer of Word 2007 to 2010's layout: its text stays put too, an object that would run
+    // off the page is moved up to end at its edge, and only a top and bottom object starting
+    // above the text makes the footer reach higher (#6805).
+    let legacy_footer = !in_cell && is_legacy_footer(ctx, story);
+    let legacy_footer_contours = legacy_footer && ctx.doc.settings.effective_compat_mode() == 14;
+    let mut reach_above = 0.0f32;
     let mut table_areas = Vec::new();
     let mut page_table_wraps = Vec::new();
     let mut y = 0.0f32;
@@ -360,11 +403,12 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     {
                         r.x = keep_in_cell(r.x, r.w, left, right);
                     }
-                    if (legacy_header && matches!(float.wrap, Wrap::TopAndBottom | Wrap::Square))
-                        || (legacy_header_contours && matches!(float.wrap, Wrap::Tight | Wrap::Through))
-                    {
+                    if keeps_legacy_text(legacy_header, legacy_header_contours, float.wrap) {
                         // These objects do not reflow the legacy header's own text in Word.
                         legacy_reach.extend(legacy_reach_of(float, r));
+                    } else if keeps_legacy_text(legacy_footer, legacy_footer_contours, float.wrap) {
+                        // Nor the legacy footer's.
+                        reach_above = reach_above.max(place_legacy_footer_object(frame, float, &mut r));
                     } else {
                         let outline = ctx.wrap_outline(o, (r.w, r.h));
                         excl.extend(wrap_area(r, &drawing_wrap(ctx.doc, float), outline.as_deref().map(Vec::as_slice)));
@@ -474,7 +518,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     ctx.joined = outer_joined;
-    BoxLayout { items, height: y.max(0.0), floats_bottom, last_top: last_top.max(0.0), mark_top, table_areas, page_table_wraps }
+    BoxLayout { items, height: y.max(0.0), reach_above, floats_bottom, last_top: last_top.max(0.0), mark_top, table_areas, page_table_wraps }
 }
 
 /// Where the paragraph's last line starts (the paragraph placed at `top`) when that line holds
@@ -567,6 +611,9 @@ pub(crate) struct BoxLayout {
     pub(crate) table_areas: Vec<Rect>,
     pub(crate) page_table_wraps: Vec<WrapArea>,
     pub(crate) height: f32,
+    /// How far the box's own objects reach above its top and take room there: a legacy footer's
+    /// top and bottom object set above its text (#6805). The text stays where `height` puts it.
+    pub(crate) reach_above: f32,
     pub(crate) floats_bottom: f32,
     pub(crate) last_top: f32,
     /// Where the last paragraph's last line starts when that line holds only the paragraph mark,

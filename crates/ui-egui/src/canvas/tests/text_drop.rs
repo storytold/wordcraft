@@ -249,6 +249,26 @@ fn text_is_not_dropped_into_a_copy_that_took_the_drop_carets_place() {
     assert_eq!(h.state().session.doc.plain_text(StoryRef::Body).matches("Intro").count(), 1);
 }
 
+/// In highlighter mode (#6461) a press on selected text selects anew and highlights it, as it does
+/// anywhere else: the text isn't picked up, and the pointer over it stays the highlighter.
+#[test]
+fn highlighter_mode_does_not_pick_up_selected_text() {
+    let mut h = window();
+    h.state_mut().canvas.highlighter = Some("yellow".into());
+    let (from, to) = (at_off(&mut h, 6), at_off(&mut h, 16));
+    h.event(egui::Event::PointerMoved(from));
+    steps(&mut h, 2);
+    assert_eq!(cursor(&h), egui::CursorIcon::None, "the drawn highlighter, not the arrow");
+    press_drag(&mut h, from, to, egui::Modifiers::NONE, |h| {
+        assert!(h.state().canvas.text_drop.is_none(), "nothing is picked up");
+    });
+    assert_eq!(body(&h), "The quick brown fox jumps");
+    assert_eq!(selection(&h), (Pos::body(0, 6), Pos::body(0, 16)), "a new selection");
+    let p = h.state().session.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert!(p.props_of_char(7).highlight.is_some(), "it is highlighted");
+    assert!(p.props_of_char(4).highlight.is_none(), "what was selected before is not");
+}
+
 /// The window on a line whose word "picture" is selected over a Behind Text picture, the
 /// picture's position and the offset of the line's text.
 fn over_a_behind_text_picture() -> (H, Pos, usize) {
