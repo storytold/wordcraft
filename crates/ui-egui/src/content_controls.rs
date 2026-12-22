@@ -109,6 +109,7 @@ pub(crate) struct ContentControlsStyle {
     line: StyleColor,
     accent: StyleColor,
     soft: StyleColor,
+    on_soft: StyleColor,
     strong: StyleColor,
     on_strong: StyleColor,
     ink: StyleColor,
@@ -187,6 +188,7 @@ impl Component for ContentControls<'_> {
             line: cx.color(t.color.overlay.line),
             accent: cx.color(t.color.accent.indicator),
             soft: cx.color(t.color.accent.soft),
+            on_soft: cx.color(t.color.accent.on_soft),
             strong: cx.color(t.color.accent.fill),
             on_strong: cx.color(t.color.text.on_accent_fill),
             ink: cx.color(t.color.text.normal),
@@ -244,7 +246,7 @@ impl Component for ContentControls<'_> {
             if f.title.is_empty() {
                 continue;
             }
-            let (fill, ink) = if f.current { (style.strong, style.on_strong) } else { (style.soft, style.accent) };
+            let (fill, ink) = if f.current { (style.strong, style.on_strong) } else { (style.soft, style.on_soft) };
             let run = TextRun::new(f.title.as_str()).role(TypeRole::Caption).color(ink);
             let width = (draw.layout(&run, f32::INFINITY).galley.size().x + 2.0 * style.pad).min(cx.rect.width());
             let tab = Rect::from_min_size(pos2(first.min.x, first.min.y - style.tab_height), vec2(width, style.tab_height));
