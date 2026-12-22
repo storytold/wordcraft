@@ -800,7 +800,7 @@ impl WordApp {
     pub(crate) fn save_embedded_file_dialog(&mut self, file: wordcraft_engine::cmd::objects::EmbeddedFile) {
         if self.browser_saves() {
             // The browser saves by downloading: the file goes out as a download under its own
-            // name, and the document keeps its file and its saved state (`save_as` false).
+            // name, and the document keeps its file and its edited flag (`save_as` false).
             // `settle_saves` reports a download the page refuses.
             let name = embedded_download_name(&file.name, self.session.path.as_deref());
             let request = PickRequest::save("export").file_name(name.clone()).save_as(false);
