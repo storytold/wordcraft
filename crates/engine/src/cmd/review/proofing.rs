@@ -6,12 +6,14 @@ pub(super) fn word_count(s: &mut Session, v: &Value) -> CmdResult {
     }
     let stories = s.counted_stories();
     // A selected picture, shape or text box isn't a text selection: count the document.
-    let text = if s.sel.is_collapsed() || crate::cmd::objects::object_selection(s).is_some() { s.counted_text() } else { s.selected_text() };
-    let words = if s.sel.is_collapsed() || crate::cmd::objects::object_selection(s).is_some() {
-        stories.iter().map(|st| s.doc.story_word_count(*st)).sum()
+    let whole = s.sel.is_collapsed() || crate::cmd::objects::object_selection(s).is_some();
+    let text = if whole { s.counted_text() } else { s.selected_text() };
+    let split = if whole {
+        stories.iter().fold(wordcraft_doc::WordCountSplit::default(), |total, st| total + s.doc.story_word_count_split(*st))
     } else {
-        wordcraft_doc::count_words(&text)
+        wordcraft_doc::count_words_split(&text)
     };
+    let words = split.words();
     let chars = wordcraft_doc::count_chars(&text);
     let chars_no_spaces = wordcraft_doc::count_chars_no_spaces(&text);
     let paragraphs = text.split('\n').filter(|l| !l.trim().is_empty()).count();
@@ -34,6 +36,7 @@ pub(super) fn word_count(s: &mut Session, v: &Value) -> CmdResult {
     let pages = s.layout().pages.len();
     Ok(json!({
         "pages": pages, "words": words, "characters": chars_no_spaces, "charactersWithSpaces": chars, "paragraphs": paragraphs, "lines": lines,
+        "nonAsianWords": split.non_asian, "asianCharactersKoreanWords": split.asian_korean,
         "includeTextBoxes": s.prefs.count_notes,
     }))
 }

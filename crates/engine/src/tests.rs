@@ -8482,6 +8482,21 @@ fn word_count_excludes_carriage_returns_from_character_counts() {
     assert_eq!(v["charactersWithSpaces"].as_u64(), Some(10));
 }
 
+/// #11672: the word count reports Word's split, for the document and a selection.
+#[test]
+fn word_count_reports_the_asian_split() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Hello 漢字 world かな 안녕하세요"}));
+    let v = run(&mut s, "review.wordCount", json!({}));
+    assert_eq!(v["words"].as_u64(), Some(7));
+    assert_eq!(v["nonAsianWords"].as_u64(), Some(2));
+    assert_eq!(v["asianCharactersKoreanWords"].as_u64(), Some(5));
+    // A selection: just the two Han ideographs.
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 6), "focus": Pos::body(0, 6 + "漢字".len())}));
+    let v = run(&mut s, "review.wordCount", json!({}));
+    assert_eq!((v["words"].as_u64(), v["nonAsianWords"].as_u64(), v["asianCharactersKoreanWords"].as_u64()), (Some(2), Some(0), Some(2)));
+}
+
 /// The laid-out area of the only text box.
 fn box_area(s: &mut Session) -> wordcraft_layout::hit::ObjectHit {
     let l = s.layout();

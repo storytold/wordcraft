@@ -33,6 +33,24 @@ fn word_count_splits_at_em_and_en_dashes() {
     assert_eq!(count_words("word\u{2014}\u{2014}word"), 2);
 }
 
+/// #11672: the word count splits into Word's two dialog rows, and the parts add up to the total.
+#[test]
+fn word_count_splits_into_non_asian_and_asian_korean() {
+    // Two Latin words, two Han ideographs, two kana, and one spaced Korean word.
+    let mixed = "Hello 漢字 world かな 안녕하세요";
+    let split = count_words_split(mixed);
+    assert_eq!(split.non_asian, 2);
+    assert_eq!(split.asian_korean, 2 + 2 + 1);
+    assert_eq!(split.words(), count_words(mixed));
+    // A token mixing scripts: the Latin run is one word and each ideograph its own.
+    let mixed_token = count_words_split("abc漢def");
+    assert_eq!((mixed_token.non_asian, mixed_token.asian_korean), (2, 1));
+    assert_eq!(count_words_split(""), WordCountSplit::default());
+    // A document's split is per story, and adds up to its word count.
+    let d = Document::from_text("Hello, world!\nThis is — a test 42.\n\n");
+    assert_eq!(d.story_word_count_split(StoryRef::Body).words(), d.word_count());
+}
+
 /// #2797: the status bar's character counts, worded like the Word Count dialog's: characters
 /// with spaces leave the paragraph breaks out, characters without spaces leave every
 /// whitespace character out.

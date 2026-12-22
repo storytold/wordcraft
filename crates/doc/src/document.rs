@@ -6,7 +6,7 @@ use super::position::{Path, Pos, StoryRef};
 use super::props::VMerge;
 use super::settings::{CoreProps, CustomProp, Settings};
 use super::styles::{PartSet, TableStyleProps};
-use super::text_walk::{TextMode, notes_and_boxes, story_word_count_of, text_of, walk};
+use super::text_walk::{TextMode, WordCountSplit, notes_and_boxes, story_word_count_of, text_of, walk};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -497,7 +497,13 @@ impl Document {
 
     /// Word count of one story, including generated numbered-list labels.
     pub fn story_word_count(&self, s: StoryRef) -> usize {
-        let Some(bl) = self.story(s) else { return 0 };
+        self.story_word_count_split(s).words()
+    }
+
+    /// [`Document::story_word_count`] split as the Word Count dialog reports it: non-Asian
+    /// words, and Asian characters plus Korean words ([`crate::WordCountSplit`], #11672).
+    pub fn story_word_count_split(&self, s: StoryRef) -> WordCountSplit {
+        let Some(bl) = self.story(s) else { return WordCountSplit::default() };
         let mut counters = numbering::Counters::default();
         story_word_count_of(bl, &self.numbering, &self.styles, &mut counters, 0)
     }
