@@ -86,6 +86,10 @@ impl WordApp {
                         self.cancel_closing();
                         return Err(e);
                     }
+                    if let Err(error) = crate::dialogs::dialogs_developer::save_drafts(self) {
+                        self.cancel_closing();
+                        return Err(error);
+                    }
                     if let Some(comment) = panes::resolved_comment_draft(self)
                         && let Err(error) = panes::commit_comment(self, comment)
                     {

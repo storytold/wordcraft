@@ -307,6 +307,34 @@ fn editor_of(app: &mut WordApp, module: Option<&str>, plugin: Option<&str>) -> E
     e
 }
 
+/// Commits the open Visual Basic editor's current and parked drafts before a document save.
+pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
+    let Some(mut dialog) = app.dialog.take() else { return Ok(()) };
+    if let crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(mut e)) = dialog {
+        let mut pending: Vec<(String, String)> = e.parked.drain(..).collect();
+        if e.dirty
+            && let Some(m) = e.modules.get(e.current)
+        {
+            pending.push((m.0.clone(), e.text.clone()));
+        }
+        for (name, source) in pending {
+            let mut params = json!({"name": name, "source": source});
+            if let Some(plugin) = &e.plugin {
+                params["plugin"] = json!(plugin);
+            }
+            if let Err(err) = app.run("developer.saveModule", params) {
+                app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
+                return Err(err.to_string());
+            }
+        }
+        e.dirty = false;
+        app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
+    } else {
+        app.dialog = Some(dialog);
+    }
+    Ok(())
+}
+
 /// Draws the dialog; true when it closes.
 pub fn body(app: &mut WordApp, ui: &mut Ui, d: &mut DevDialog) -> bool {
     match d {

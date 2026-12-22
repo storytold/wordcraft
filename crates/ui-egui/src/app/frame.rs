@@ -155,6 +155,8 @@ impl WordApp {
                 // Focus and Full Screen hide them; the later covered() call hides the native view.
                 if app.screen_mode() == craft::ui::shell::ScreenMode::Standard {
                     crate::office_pane::show(app, ui);
+                } else {
+                    crate::office_pane::prune(app);
                 }
                 panes::show(app, ui, |ui, _cx, app| {
                     if app.session.md_source.is_some() {

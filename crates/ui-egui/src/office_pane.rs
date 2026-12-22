@@ -430,13 +430,17 @@ pub fn answer(app: &mut WordApp, plugin: Option<&str>, text: &str) -> Json {
 
 /// The task pane: the add-in's title (a tab per open pane) and its page. Called before the slide
 /// area is laid out, so the pane takes the right of the window.
-pub fn show(app: &mut WordApp, ui: &mut Ui) {
+pub fn prune(app: &mut WordApp) {
     // Add-ins that were unloaded or turned off take their panes with them.
     let gone: Vec<usize> =
         app.office.open.iter().enumerate().filter(|(_, p)| !wordcraft_plugin::get(&p.plugin).is_some_and(|q| q.active())).map(|(i, _)| i).collect();
     for i in gone.into_iter().rev() {
         close(app, i);
     }
+}
+
+pub fn show(app: &mut WordApp, ui: &mut Ui) {
+    prune(app);
     // Backstage, the app's own dialogs and the framework's modals alike: the native page must not
     // show through any of them (#8297).
     let covered = app.ui.backstage || app.modal_open();
