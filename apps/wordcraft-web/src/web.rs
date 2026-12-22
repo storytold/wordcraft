@@ -258,8 +258,11 @@ impl LiveShell {
             .config
             .as_ref()
             .is_ok_and(|c| app.session.active_room().is_some_and(|r| r.plugin == wordcraft_web::live::TRANSPORT && r.room == c.room));
-        // When the page's room ends, drop the host hook with it.
-        app.services.host_document = ours.then(|| app.session.document_id());
+        // When the page's room ends, drop the host hook with it. While the configuration is
+        // still pending, keep the startup ownership set before the wait (#8297).
+        if self.config.is_ok() {
+            app.services.host_document = ours.then(|| app.session.document_id());
+        }
     }
 
     fn run(&mut self, app: &mut WordApp, events: Vec<wordcraft_web::live::Event>) {

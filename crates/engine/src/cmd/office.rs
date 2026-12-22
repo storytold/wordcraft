@@ -85,6 +85,8 @@ enum Edit {
     /// A multi-paragraph insert changed more of the topology than one path describes: ids given
     /// out before it cannot be reconciled safely.
     Reset,
+    /// A paragraph left the body: ids cannot be reconciled, but the saved selection still moves.
+    DeletePara(Path),
 }
 
 thread_local! {
@@ -119,7 +121,11 @@ fn shift_pos(pos: &mut Pos, edit: &Edit, at_end: bool) {
             pos.off = (pos.off as isize + delta).max(0) as usize;
         }
     }
-    shift_path(&mut pos.path, edit);
+    let effective = match edit {
+        Edit::DeletePara(at) => Edit::RemovePara(at.clone()),
+        other => other.clone(),
+    };
+    shift_path(&mut pos.path, &effective);
 }
 
 /// A path as it is after `edit`, or false when the edit deleted the paragraph it names.
@@ -127,7 +133,7 @@ fn shift_path(path: &mut Path, edit: &Edit) -> bool {
     let (at, delta) = match edit {
         Edit::InsertPara(at) => (at, 1i64),
         Edit::RemovePara(at) => (at, -1i64),
-        Edit::Reset => return false,
+        Edit::Reset | Edit::DeletePara(_) => return false,
         Edit::Text(..) => return true,
     };
     let n = at.0.len();
@@ -1235,8 +1241,8 @@ fn delete_paragraph(s: &mut Session, path: &Path) -> R<()> {
     if s.doc.next_para(StoryRef::Body, path).is_some() || s.doc.prev_para(StoryRef::Body, path).is_some() {
         // Deleting next to a paragraph in another container can leave this paragraph in place
         // (the cross-container branch clears it without removing it), so ids must be rejected
-        // rather than shifted (#8297).
-        note(Edit::Reset);
+        // while the saved selection still follows the removed paragraph (#8297).
+        note(Edit::DeletePara(path.clone()));
     }
     if let Some(next) = s.doc.next_para(StoryRef::Body, path) {
         let (a, b) = (Pos::new(StoryRef::Body, path.clone(), 0), Pos::new(StoryRef::Body, next, 0));
