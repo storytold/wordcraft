@@ -346,6 +346,21 @@ pub(crate) fn track_delete(s: &mut Session, a: &Pos, b: &Pos) -> Result<Pos, Cmd
     track_delete_as(s, a, b, rid).map(|e| e.at)
 }
 
+/// [`track_delete`] of several ranges of one story, in document order and not overlapping, as
+/// one deletion: what lies between two ranges is not marked, and a paragraph mark is only when
+/// one range goes over it.
+pub(crate) fn track_delete_parts(s: &mut Session, parts: &[(Pos, Pos)]) -> Result<(), CmdError> {
+    if !parts.iter().any(|(a, b)| track_delete_would_change(s, a, b)) {
+        return Ok(());
+    }
+    let rid = new_revision(s, RevisionKind::Delete);
+    // The last first: removing this author's own insertions leaves the earlier ranges in place.
+    for (a, b) in parts.iter().rev() {
+        track_delete_as(s, a, b, rid)?;
+    }
+    Ok(())
+}
+
 /// [`track_delete`] marking the deleted text with revision `rid`.
 pub(crate) fn track_delete_as(s: &mut Session, a: &Pos, b: &Pos, rid: u32) -> Result<TrackDeleteEffect, CmdError> {
     let author = s.author.clone();
