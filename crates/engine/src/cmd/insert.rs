@@ -840,13 +840,15 @@ pub fn format_date_parts(fmt: &str, y: i64, m: usize, d: u32, (hh, mm, ss): (u32
             continue;
         }
         // `am/pm` and `AM/PM` (only these two spellings) are one token: AM or PM.
-        if chars.get(i..i + 5).is_some_and(|w| matches!(w.iter().collect::<String>().as_str(), "am/pm" | "AM/PM")) {
+        let day_period_at = |at: usize| chars.get(at..at + 5).is_some_and(|w| matches!(w.iter().collect::<String>().as_str(), "am/pm" | "AM/PM"));
+        if day_period_at(i) {
             out.push_str(if hh < 12 { "AM" } else { "PM" });
             i += 5;
             continue;
         }
         let mut n = 1;
-        while chars.get(i + n) == Some(&c) {
+        // A run of one letter ends where a day-period token begins (`aam/pm` is `a` + `am/pm`).
+        while chars.get(i + n) == Some(&c) && !day_period_at(i + n) {
             n += 1;
         }
         match (c, n) {
@@ -1222,6 +1224,8 @@ mod tests {
         assert_eq!(format_date_parts("yyyy a", 2026, 10, 21, (17, 27, 3), 0), "2026 a");
         assert_eq!(format_date_parts("yyyy 'am/pm'", 2026, 10, 21, (17, 27, 3), 0), "2026 am/pm");
         assert_eq!(format_date_parts("yyyy aM/pM", 2026, 10, 21, (17, 27, 3), 0), "2026 a10/p10", "mixed case is not the day-period token");
+        assert_eq!(format_date_parts("yyyy aam/pm", 2026, 10, 21, (17, 27, 3), 0), "2026 aPM");
+        assert_eq!(format_date_parts("yyyy aAM/PM", 2026, 10, 21, (17, 27, 3), 0), "2026 aPM");
         assert_eq!(format_date_parts("yyyy AM/PM", 2026, 10, 21, (17, 27, 3), 0), "2026 PM");
         assert_eq!(format_date_parts("yyyy am/pm", 2026, 10, 21, (9, 27, 3), 0), "2026 AM");
         let d = format_date("yyyy-MM-dd");
