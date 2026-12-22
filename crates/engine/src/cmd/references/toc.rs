@@ -282,7 +282,9 @@ pub fn caret_in_toc(s: &Session) -> bool {
 }
 
 /// The range field `range_toc_to_field` converts: an unlocked, top-level TOC (not a table of
-/// figures) when the body has no engine TOC yet.
+/// figures) when the body has no engine TOC yet. Not one whose opening is in a tracked deletion
+/// (Remove Table of Contents under Track Changes): it is on its way out, for a reviewer to
+/// accept or reject as it is, so Update Field leaves it alone.
 fn convertible_toc_range(s: &Session, r: &wordcraft_doc::FieldRange) -> bool {
     let field = FieldCode::parse(&r.instr);
     toc_range(s).is_none()
@@ -292,6 +294,35 @@ fn convertible_toc_range(s: &Session, r: &wordcraft_doc::FieldRange) -> bool {
         && !r.locked
         && r.start.path.depth() == 0
         && r.end.path.depth() == 0
+        && s.doc.para_at(&r.start).is_some_and(|p| p.props_of_char(r.start.off).del.is_none())
+}
+
+/// Whether a content control has one of its markers in `a..b` and the other outside: removing
+/// the paragraphs of `a..b` whole would leave that control with one marker.
+fn control_straddles(s: &Session, a: &Pos, b: &Pos) -> bool {
+    let inside = |p: &Pos| (&a.path, a.off) <= (&p.path, p.off) && (&p.path, p.off) < (&b.path, b.off);
+    s.doc.control_ranges(StoryRef::Body).iter().any(|c| inside(&c.start) != inside(&c.end))
+}
+
+/// The paragraph a range TOC's field ends in, when the field opens in an earlier one: its mark
+/// is after the field's end, so the paragraph is the document's, not part of the result.
+struct Closing {
+    props: wordcraft_doc::ParaProps,
+    mark: CharProps,
+    /// It holds nothing but the field's end (as Word lays a TOC out) and ends no section.
+    alone: bool,
+    /// It starts a page.
+    breaks: bool,
+}
+
+fn closing_paragraph(s: &Session, r: &wordcraft_doc::FieldRange) -> Option<Closing> {
+    let p = s.doc.para_at(&r.end).filter(|_| r.end.path != r.start.path)?;
+    Some(Closing {
+        props: p.props.clone(),
+        mark: p.mark.clone(),
+        alone: p.section.is_none() && p.len() == OBJ.len_utf8(),
+        breaks: s.doc.styles.resolve_para(&p.props).page_break_before,
+    })
 }
 
 /// A TOC imported as a range field (`FieldStart`…`FieldEnd`: one without a TOC heading, or with
@@ -313,13 +344,22 @@ fn range_toc_to_field(s: &mut Session) -> Result<Option<RangeToc>, CmdError> {
     };
     let Some(after_end) = r.end.off.checked_add(OBJ.len_utf8()) else { return Ok(None) };
     let end = Pos { off: after_end, ..r.end.clone() };
+    let closing = closing_paragraph(s, &r);
     // The paragraph after the entries that holds nothing but the field's end (as Word lays a TOC
     // out): its mark is after the end, so it is the document's, not part of the result.
-    let tail = s.doc.para_at(&r.end).filter(|p| r.end.path != r.start.path && p.section.is_none() && p.len() == OBJ.len_utf8()).map(|p| Paragraph {
-        props: p.props.clone(),
-        mark: p.mark.clone(),
-        ..Paragraph::new()
-    });
+    let tail = closing.as_ref().filter(|c| c.alone).map(|c| Paragraph { props: c.props.clone(), mark: c.mark.clone(), ..Paragraph::new() });
+    // A control that starts before the TOC and ends among its entries keeps its end (the
+    // deletion leaves it where the range started), and so does one that ends after the field's
+    // end in its paragraph. Not Word's TOC control (a building block) there: a save writes the
+    // engine's TOC in one again.
+    let before = |p: &Pos| (&p.path, p.off) < (&r.start.path, r.start.off);
+    let keeps_end = control_straddles(s, &r.start, &end)
+        || s.doc.control_ranges(StoryRef::Body).iter().any(|c| {
+            c.end.path == r.end.path
+                && c.end.off >= after_end
+                && before(&c.start)
+                && !matches!(c.control.kind, wordcraft_doc::ControlKind::Gallery { list: false, .. })
+        });
     let props = s.doc.para_at(&r.start).map(|p| p.props_of_char(r.start.off).clone()).unwrap_or_default();
     let mut at = s.doc.delete_range(&r.start, &end)?;
     // A range that filled its own paragraphs right under a TOC heading (as Word and other writers
@@ -336,6 +376,7 @@ fn range_toc_to_field(s: &mut Session) -> Result<Option<RangeToc>, CmdError> {
     };
     let adopted = at.path.depth() == 0
         && i > 0
+        && !keeps_end
         && s.doc.para_at(&at).is_some_and(leftover)
         // The paragraph before may also be the empty one the writer leaves where the engine's TOC
         // field was (the field is saved opening in the first entry), so the next save and update
@@ -361,7 +402,15 @@ fn range_toc_to_field(s: &mut Session) -> Result<Option<RangeToc>, CmdError> {
     };
     let after = s.doc.insert_object(&at, field, &props)?;
     if s.doc.para_at(&after).is_some_and(|p| after.off < p.len()) {
-        s.doc.split_paragraph(&after)?;
+        let rest = s.doc.split_paragraph(&after)?;
+        // What followed the field's end is in the closing paragraph, formatted as that one was:
+        // left with the first entry's style it would be taken for an entry, and go at the update.
+        if let Some(c) = closing {
+            let p = s.doc.para_mut(StoryRef::Body, &rest.path)?;
+            p.props = c.props;
+            p.mark = c.mark;
+            p.touch();
+        }
     }
     s.clamp_selection();
     let own = !adopted && after.path.depth() == 0 && s.doc.para_at(&after).is_some_and(|p| p.len() == OBJ.len_utf8() && p.section.is_none());
@@ -377,9 +426,10 @@ struct RangeToc {
 /// The TOC `range_toc_to_field` gave a paragraph of its own becomes the range field it was read
 /// as, around its new entries: the field opens in the first entry and ends after the last (in
 /// `range.tail`, the paragraph that held only its end, when it had one), and the field's own
-/// paragraph, which would show as a blank line above the entries, goes. It is saved as it was
-/// read, without the content control and the empty paragraph an engine TOC under a title that
-/// isn't a TOC heading is written with. A TOC without entries keeps its field as it is.
+/// paragraph, which would show as a blank line above the entries, goes (the first entry takes
+/// its page break before). It is saved as it was read, without the content control and the
+/// empty paragraph an engine TOC under a title that isn't a TOC heading is written with. A TOC
+/// without entries keeps its field as it is.
 ///
 /// The field's paragraph is body block `start` and its `entries` new entries follow it. Returns
 /// whether the TOC is a range now: its entries are then blocks `start..start + entries`.
@@ -394,6 +444,8 @@ fn field_to_range_toc(s: &mut Session, range: RangeToc, start: usize, entries: u
     let Some(InlineObject::Field { instr, locked, dirty, .. }) = holder.object_at(0) else { return Ok(false) };
     let open = InlineObject::FieldStart { instr: instr.clone(), locked: *locked, dirty: *dirty };
     let props = holder.props_of_char(0).clone();
+    // The first entry the range was read with started a page: so does the new first entry.
+    let breaks = holder.props.page_break_before == Some(true);
     // The end first: it leaves the blocks before it where they are.
     match range.tail {
         Some(mut tail) => {
@@ -405,7 +457,11 @@ fn field_to_range_toc(s: &mut Session, range: RangeToc, start: usize, entries: u
             last.insert_object(last.len(), InlineObject::FieldEnd, &props)?;
         }
     }
-    s.doc.para_mut(StoryRef::Body, &Path::top(start + 1))?.insert_object(0, open, &props)?;
+    let first = s.doc.para_mut(StoryRef::Body, &Path::top(start + 1))?;
+    first.insert_object(0, open, &props)?;
+    if breaks {
+        first.props.page_break_before = Some(true);
+    }
     s.doc.remove_block(StoryRef::Body, &Path::top(start))?;
     s.clamp_selection();
     Ok(true)
@@ -416,19 +472,70 @@ fn field_to_range_toc(s: &mut Session, range: RangeToc, start: usize, entries: u
 /// in the first paragraph and after its end in the last is the document's, and so is a paragraph
 /// after the end that merely has an entry's style. A range that fills its paragraphs goes as the
 /// engine's TOC does, with the paragraph it leaves empty and a TOC heading above it.
+///
+/// The paragraph the field ends in is the document's too (its mark is after the end). When the
+/// range takes the whole first paragraph, what is left has the closing paragraph's formatting,
+/// not an entry's; and a closing paragraph that starts a page stays, emptied, so the text below
+/// stays on its page. A content control with one marker in the TOC and one outside keeps both:
+/// then no paragraph is removed whole. A control that can't be edited refuses the command, as
+/// it refuses Delete.
+///
+/// Under Track Changes the field and its result are marked deleted, as Delete marks a
+/// selection, for a reviewer to accept or reject; the TOC heading above stays.
 pub(super) fn remove_range_toc(s: &mut Session) -> Result<bool, CmdError> {
     let Some(r) = s.doc.field_ranges(StoryRef::Body).into_iter().find(|r| convertible_toc_range(s, r)) else {
         return Ok(false);
     };
     let Some(after_end) = r.end.off.checked_add(OBJ.len_utf8()) else { return Ok(false) };
-    if r.start.off == 0 && s.doc.para_at(&r.end).is_some_and(|p| after_end >= p.len()) {
+    let end = Pos { off: after_end, ..r.end.clone() };
+    if s.doc.settings.track_changes {
+        crate::cmd::controls::check_delete(s, &r.start, &end)?;
+        crate::cmd::track_delete(s, &r.start, &end)?;
+        s.clamp_selection();
+        return Ok(true);
+    }
+    let closing = closing_paragraph(s, &r);
+    let fills = r.start.off == 0 && s.doc.para_at(&r.end).is_some_and(|p| after_end >= p.len());
+    // The TOC heading that goes with a range filling its paragraphs (`remove_toc`).
+    let heading = r.start.path.last().checked_sub(1).filter(|i| {
+        fills
+            && s.doc
+                .body
+                .get(*i)
+                .and_then(|b| b.as_para())
+                .is_some_and(|p| p.props.style.as_deref() == Some("TOCHeading") && p.section.is_none() && toc_field(p).is_none())
+    });
+    let from = heading.map_or_else(|| r.start.clone(), |i| Pos { story: StoryRef::Body, path: Path::top(i), off: 0 });
+    crate::cmd::controls::check_delete(s, &from, &end)?;
+    if fills && !control_straddles(s, &r.start, &end) && !control_straddles(s, &from, &end) {
+        let kept = closing.filter(|c| c.alone && c.breaks).map(|c| Paragraph { props: c.props, mark: c.mark, ..Paragraph::new() });
         range_toc_to_field(s)?;
         // The old result went with the range: nothing after the field's paragraph is the TOC's.
         if let Some((start, _)) = toc_range(s) {
-            remove_toc(s, start, start)?;
+            let at = remove_toc(s, start, start)?;
+            if let Some(kept) = kept {
+                s.doc.insert_block(StoryRef::Body, &Path::top(at), Block::Para(kept))?;
+            }
         }
     } else {
-        s.doc.delete_range(&r.start, &Pos { off: after_end, ..r.end.clone() })?;
+        let at = s.doc.delete_range(&r.start, &end)?;
+        if let Some(c) = closing {
+            // The join kept the first paragraph's formatting. Nothing of that paragraph is left
+            // when the field opened it; otherwise the two stay apart at a page break.
+            let rest = if r.start.off == 0 {
+                Some(at.path)
+            } else if c.breaks {
+                Some(s.doc.split_paragraph(&at)?.path)
+            } else {
+                None
+            };
+            if let Some(path) = rest {
+                let p = s.doc.para_mut(StoryRef::Body, &path)?;
+                p.props = c.props;
+                p.mark = c.mark;
+                p.touch();
+            }
+        }
     }
     s.clamp_selection();
     Ok(true)
