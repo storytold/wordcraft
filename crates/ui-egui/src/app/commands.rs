@@ -167,7 +167,16 @@ impl WordApp {
     /// UI-level commands (`ui.*`) are handled here, the rest by the engine.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value, String> {
         let open_path = (id == "file.open").then(|| params.get("path").and_then(Value::as_str).map(str::to_string)).flatten();
+        // A successful open replaces the document, which cancels open dialogs; keep the deferred
+        // add-in open alive until finish_pending_open sees the result (#8297).
+        let deferred = (id == "file.open").then(|| self.plugin_open.take()).flatten();
         let r = self.execute_command(id, params, false);
+        if let Some(d) = deferred
+            && self.plugin_open.is_none()
+            && open_path.as_deref() == Some(d.path.as_str())
+        {
+            self.plugin_open = Some(d);
+        }
         if let (Ok(v), Some(path)) = (&r, open_path) {
             crate::plugin_ui::finish_pending_open(self, &path, v);
         }

@@ -378,7 +378,7 @@ fn load_unpacked(app: &mut WordApp, dir: &std::path::Path, force: bool) -> Resul
 /// (shown then, bound to the opened document) and its read-only notice. Stored while the open
 /// waits for a password prompt; dropped if that prompt is cancelled (#8297).
 pub(crate) struct DeferredOpen {
-    path: String,
+    pub(crate) path: String,
     plugin: String,
     read_only: bool,
     dialog: Option<Value>,
@@ -403,7 +403,7 @@ fn apply_open_result(app: &mut WordApp, d: DeferredOpen) {
 
 fn show_dialog(app: &mut WordApp, plugin: &str, raw: Value) {
     match wordcraft_plugin::dialog::parse_dialog(&raw) {
-        Ok(d) if app.dialog.is_none() => {
+        Ok(d) if app.dialog.is_none() || matches!(&app.dialog, Some(crate::office_dialog::OfficeDialog::AddIns)) => {
             // Bound to the document open now: another one later takes no command from it (#8297).
             let mut dialog = crate::plugin_dialog::PluginDialog::new(plugin, d);
             dialog.document = Some(app.session.document_id());
