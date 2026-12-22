@@ -1256,3 +1256,21 @@ fn a_preview_has_the_coordinates_its_file_gives() {
     assert_eq!(restart(&dir).0.find("Userfont Vars", "Light").unwrap().coords, light, "as the next start lists it");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_font_removed_while_its_file_is_checked_stays_removed() {
+    let dir = temp_dir("removed-meanwhile");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    restart(&dir);
+    let (db, _, _) = restart(&dir);
+    // A lookup has chosen the face and read its file; the font is removed before it has compared
+    // the two.
+    let face = db.find("Userfont 00001", "Italic").unwrap();
+    assert!(!face.data().is_empty());
+    db.remove_user_font("Userfont 00001").unwrap();
+    assert!(!db.checked(&face));
+    assert!(!db.is_loaded("Userfont 00001"));
+    assert!(catalog::read(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

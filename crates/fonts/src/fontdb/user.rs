@@ -762,19 +762,19 @@ impl FontDb {
             let mut user = self.write_user();
             let mut faces = self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner);
             let stale: Vec<u32> = faces.iter().filter(|f| ours(f)).map(|f| f.id).collect();
+            // Removed while its file was being checked: it stays so.
+            let Some(i) = user.fonts.iter().position(|u| u.face_ids.iter().any(|id| stale.contains(id))) else { return };
             let at = faces.iter().position(|f| ours(f)).unwrap_or(faces.len());
             faces.retain(|f| !ours(f));
             let present: std::collections::HashSet<(String, String)> = faces.iter().map(|f| key(f)).collect();
             let added: Vec<Arc<super::FontFace>> = real.into_iter().flatten().filter(|f| !present.contains(&key(f))).map(Arc::new).collect();
             faces.splice(at..at, added.iter().cloned());
             drop(faces);
-            if let Some(i) = user.fonts.iter().position(|u| u.face_ids.iter().any(|id| stale.contains(id))) {
-                if added.is_empty() {
-                    user.fonts.remove(i);
-                } else {
-                    user.fonts[i].faces = added.iter().map(|f| (f.family.clone(), f.style.clone())).collect();
-                    user.fonts[i].face_ids = added.iter().map(|f| f.id).collect();
-                }
+            if added.is_empty() {
+                user.fonts.remove(i);
+            } else {
+                user.fonts[i].faces = added.iter().map(|f| (f.family.clone(), f.style.clone())).collect();
+                user.fonts[i].face_ids = added.iter().map(|f| f.id).collect();
             }
             let name = file.path().file_name().map(OsStr::to_os_string);
             user.entries.retain(|e| e.name() != name);
