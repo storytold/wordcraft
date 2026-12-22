@@ -38,6 +38,7 @@ mod tall_header_rows;
 mod textbox;
 mod times_twin_fallback;
 mod tracked_effects;
+mod turned_drawings_in_rows;
 mod vertical;
 
 const WRAP_TEST_FONT: &str = "Source Sans 3";
@@ -8611,20 +8612,20 @@ fn split_row_rejects_a_hostile_cut() {
         merge: Default::default(),
     };
     for cut in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0, 200.0] {
-        assert!(split_row(&row(200.0, 4.0), cut).is_none(), "{cut}");
+        assert!(split_row(&row(200.0, 4.0), cut, f32::INFINITY).is_none(), "{cut}");
     }
-    assert!(split_row(&row(f32::NAN, 4.0), 100.0).is_none());
-    assert!(split_row(&row(f32::INFINITY, 4.0), f32::INFINITY).is_none());
+    assert!(split_row(&row(f32::NAN, 4.0), 100.0, f32::INFINITY).is_none());
+    assert!(split_row(&row(f32::INFINITY, 4.0), f32::INFINITY, f32::INFINITY).is_none());
     // A NaN or infinite bottom margin doesn't panic either.
     for bottom in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let _ = split_row(&row(200.0, bottom), 100.0);
-        let _ = split_row(&row(f32::INFINITY, bottom), 100.0);
+        let _ = split_row(&row(200.0, bottom), 100.0, f32::INFINITY);
+        let _ = split_row(&row(f32::INFINITY, bottom), 100.0, f32::INFINITY);
     }
     // Cell ranges past the items are ignored.
     let mut r = row(200.0, 4.0);
     r.cells.push(CellPart { top: 2.0, items: 5..9, content: 5..5, end: None, align: None });
     r.cells.push(CellPart { top: 2.0, items: std::ops::Range { start: 2, end: 1 }, content: 0..0, end: None, align: None });
-    assert!(split_row(&r, 100.0).is_some());
+    assert!(split_row(&r, 100.0, f32::INFINITY).is_some());
 }
 
 #[test]
@@ -15050,7 +15051,7 @@ fn a_split_row_moves_shading_below_the_cut_with_it() {
         cells: vec![CellPart { top: 2.0, items: 0..4, content: 0..3, end: None, align: None }],
         merge: Default::default(),
     };
-    let (a, b) = split_row(&row, 100.0).expect("splits");
+    let (a, b) = split_row(&row, 100.0, f32::INFINITY).expect("splits");
     let fills = |r: &RowLayout| {
         r.items.iter().filter_map(|i| if let Placed::Fill { rect, .. } = i { Some((rect.y, rect.h)) } else { None }).collect::<Vec<_>>()
     };
@@ -20298,7 +20299,7 @@ fn split_cell_moves_image_frame() {
             cells: vec![CellPart { top, items: 0..3, content: 0..1, end: Some(170.0), align: None }],
             merge: Default::default(),
         };
-        let (first, rest) = split_row(&row, 100.0).unwrap();
+        let (first, rest) = split_row(&row, 100.0, f32::INFINITY).unwrap();
         assert_eq!(first.items.len(), 1);
         assert!(matches!(&first.items[0], Placed::Image { rect, .. } if *rect == Rect::new(7.0, top, 20.0, 20.0)));
         assert_eq!(rest.items.len(), 2);

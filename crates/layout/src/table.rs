@@ -10,6 +10,7 @@ use wordcraft_geom::Rect;
 
 use crate::boxes::BoxContext;
 use crate::para::{CellText, ClKind, ParaLayout};
+use crate::table_drawings::{Fate, Room, drawing_fates};
 use crate::{BoxInput, BoxLayout, Ctx, Placed, ViewMode, layout_box};
 
 /// Largest preferred table width, as a share of the text column, that a file can ask for.
@@ -1561,8 +1562,12 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
 /// otherwise. Each cell's text goes on at the top of the continuation, and the
 /// continuation is as tall as the cell needing the most room, and at least the rest of the row
 /// (a minimum height holds over the pages).
-pub fn split_row(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
-    split_row_with(row, cut, false)
+///
+/// `paper` is for a row that Word doesn't split but lets run off the page: the room from the row's
+/// top down to the edge of the paper. A turned drawing drawn past it moves on too, though its frame
+/// ends above the cut: such a row is only split so that nothing is lost there. Infinite otherwise.
+pub fn split_row(row: &RowLayout, cut: f32, paper: f32) -> Option<(RowLayout, RowLayout)> {
+    split_row_with(row, cut, false, paper)
 }
 
 /// [`split_row`] for the first part of a row on a page that already holds something: `None`
@@ -1572,12 +1577,12 @@ pub fn split_row(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
 /// other cells' text beside an empty cell, the row moves on whole (see `docs/layout-parity.md`,
 /// Tables). Content of a cell aligned below the cut doesn't count.
 pub fn split_row_keeping_cells(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
-    split_row_with(row, cut, true)
+    split_row_with(row, cut, true, f32::INFINITY)
 }
 
 /// Whether [`split_row`] would split the row at `cut`, without building the parts.
-pub(crate) fn row_splits(row: &RowLayout, cut: f32) -> bool {
-    plan_split(row, cut, false).is_some()
+pub(crate) fn row_splits(row: &RowLayout, cut: f32, paper: f32) -> bool {
+    plan_split(row, cut, false, paper).is_some()
 }
 
 /// Whether [`split_row_keeping_cells`] would split the row at `cut`, leaving no line alone on the
@@ -1586,7 +1591,8 @@ pub(crate) fn row_goes_on(row: &RowLayout, cut: f32) -> bool {
     let lone = |(it, &split): (&Placed, &usize)| {
         text_lines(it).is_some_and(|(para, l0, _, _)| para.rp.widow_control && l0 > 0 && split == l0 + 1 && split < para.lines.len())
     };
-    plan_split(row, cut, true).is_some_and(|plan| !plan.cells.iter().zip(&plan.splits).any(|(items, splits)| items.iter().zip(splits).any(lone)))
+    plan_split(row, cut, true, f32::INFINITY)
+        .is_some_and(|plan| !plan.cells.iter().zip(&plan.splits).any(|(items, splits)| items.iter().zip(splits).any(lone)))
 }
 
 /// Where a split of a row cuts it.
@@ -1601,6 +1607,8 @@ struct SplitPlan<'a> {
     ends: Vec<Option<f32>>,
     /// The first line of each paragraph that moves on, by cell and item.
     splits: Vec<Vec<usize>>,
+    /// Where the drawings go, by cell and item.
+    fates: Vec<Vec<Option<Fate>>>,
     /// The top of the first thing that moves on in each cell (`f32::MAX` where nothing does).
     moved: Vec<f32>,
 }
@@ -1612,7 +1620,7 @@ fn is_background(areas: &[Rect], it: &Placed) -> bool {
 }
 
 /// Decide how [`split_row_with`] splits the row: `None` when it can't.
-fn plan_split(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<SplitPlan<'_>> {
+fn plan_split(row: &RowLayout, cut: f32, whole_cells: bool, paper: f32) -> Option<SplitPlan<'_>> {
     // Also rejects a NaN cut.
     if !(cut > 0.0 && cut < row.height) {
         return None;
@@ -1680,19 +1688,32 @@ fn plan_split(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<SplitPlan<
         }
     }
     align_in_part(row, &mut cells, &splits, &realign, &mut ends, cut);
+    let fates: Vec<Vec<Option<Fate>>> =
+        cells.iter().zip(&splits).map(|(items, splits)| drawing_fates(items, splits, Room { limit, paper })).collect();
     // The top of the first thing that moves on in each cell.
     let mut moved = vec![f32::MAX; cells.len()];
     // Whether each cell keeps anything on this page, and whether a line or picture of it that
     // moves on starts above the cut but runs below it (its space after aside).
     let mut kept_cells = vec![false; cells.len()];
     let mut cut_through = vec![false; cells.len()];
-    for ((((items, splits), m), kept), through) in cells.iter().zip(&splits).zip(&mut moved).zip(&mut kept_cells).zip(&mut cut_through) {
-        for (it, &split) in items.iter().zip(splits) {
-            if background(it) {
+    for (((((items, splits), fates), m), kept), through) in
+        cells.iter().zip(&splits).zip(&fates).zip(&mut moved).zip(&mut kept_cells).zip(&mut cut_through)
+    {
+        for ((it, &split), fate) in items.iter().zip(splits).zip(fates) {
+            // An object's area goes with what it draws.
+            if background(it) || matches!(it, Placed::Object { .. }) {
                 continue;
             }
             let mut runs_over = |top: f32, bottom: f32| *through |= top < limit - 0.01 && bottom > limit + 0.01;
-            let top = if let Some(r) = it.turned_bounds() {
+            let top = if let Some(fate) = fate {
+                if fate.stays {
+                    *kept = true;
+                    None
+                } else {
+                    runs_over(fate.top, fate.bottom);
+                    Some(fate.top)
+                }
+            } else if let Some(r) = it.turned_bounds() {
                 // Turned text moves as a whole, like a picture.
                 if fits(r.bottom()) {
                     *kept = true;
@@ -1711,15 +1732,6 @@ fn plan_split(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<SplitPlan<
                             runs_over(y + l.top - base, y + l.top - base + l.height);
                             y + l.top - base
                         })
-                    }
-                    Placed::Image { rect, .. } | Placed::Shape { rect, .. } | Placed::Graphic { rect, .. } | Placed::Clip { rect, .. } => {
-                        if fits(rect.bottom()) {
-                            *kept = true;
-                            None
-                        } else {
-                            runs_over(rect.y, rect.bottom());
-                            Some(rect.y)
-                        }
                     }
                     // A nested table's cell the cut runs through goes on from the cut, so what is
                     // below the cut keeps its size and the text after it stays below it (a
@@ -1742,11 +1754,11 @@ fn plan_split(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<SplitPlan<
     if whole_cells && kept_cells.iter().zip(&cut_through).any(|(&kept, &through)| !kept && through) {
         return None;
     }
-    Some(SplitPlan { limit, areas, cells, ends, splits, moved })
+    Some(SplitPlan { limit, areas, cells, ends, splits, fates, moved })
 }
 
-fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLayout, RowLayout)> {
-    let SplitPlan { limit, areas, cells, ends, splits, moved } = plan_split(row, cut, whole_cells)?;
+fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool, paper: f32) -> Option<(RowLayout, RowLayout)> {
+    let SplitPlan { limit, areas, cells, ends, splits, fates, moved } = plan_split(row, cut, whole_cells, paper)?;
     let fits = |bottom: f32| bottom <= limit + 0.01;
     let background = |it: &Placed| is_background(&areas, it);
     let first_moved = moved.iter().copied().fold(f32::MAX, f32::min);
@@ -1768,10 +1780,10 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     let geo_shift = |bottom: f32, shift: f32| if bottom >= row.height - 0.01 { rest } else { shift };
     let (mut a, mut b) = (Vec::new(), Vec::new());
     let mut parts = Vec::with_capacity(cells.len());
-    for ((((c, items), splits), &shift), end) in row.cells.iter().zip(&cells).zip(&splits).zip(&shifts).zip(&ends) {
+    for (((((c, items), splits), fates), &shift), end) in row.cells.iter().zip(&cells).zip(&splits).zip(&fates).zip(&shifts).zip(&ends) {
         let start = b.len();
         let mut content = start..start;
-        for (index, (it, &split)) in (c.items.start..).zip(items.iter().zip(splits)) {
+        for (index, ((it, &split), fate)) in (c.items.start..).zip(items.iter().zip(splits).zip(fates)) {
             record_split_content_boundary(&c.content, &mut content, index, b.len());
             // A background picture: the part above the cut stays, and the continuation's area
             // shows the rest of it, from the cut down.
@@ -1789,9 +1801,10 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 }));
                 continue;
             }
-            if let Some(r) = it.turned_bounds() {
+            // Turned text moves as a whole, like a drawing.
+            if let Some(stays) = fate.map(|f| f.stays).or_else(|| it.turned_bounds().map(|r| fits(r.bottom()))) {
                 let mut it = it.clone();
-                if fits(r.bottom()) {
+                if stays {
                     a.push(it);
                 } else {
                     it.translate(0.0, -shift);
@@ -1828,19 +1841,8 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                         });
                     }
                 }
-                Placed::Image { rect, .. }
-                | Placed::Shape { rect, .. }
-                | Placed::Graphic { rect, .. }
-                | Placed::Clip { rect, .. }
-                | Placed::Object { rect, .. } => {
-                    if fits(rect.bottom()) {
-                        a.push(it.clone());
-                    } else {
-                        let mut it = it.clone();
-                        it.translate(0.0, -shift);
-                        b.push(it);
-                    }
-                }
+                // Decided above.
+                Placed::Image { .. } | Placed::Shape { .. } | Placed::Graphic { .. } | Placed::Clip { .. } | Placed::Object { .. } => {}
                 // Shading and cell areas: the part above the cut stays, the rest moves up with the
                 // continuation (a nested table's cell below the cut moves whole).
                 Placed::Fill { rect, color } => {

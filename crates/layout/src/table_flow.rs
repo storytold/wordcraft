@@ -339,9 +339,9 @@ fn goes_on_under_headers(doc: &wordcraft_doc::Document, row: &wordcraft_doc::Row
 /// whatever is left under them, and what doesn't fit runs off the page. The header rows are left
 /// off there instead, so that all the text can be read.
 fn hides_text_under_headers(doc: &wordcraft_doc::Document, row: &wordcraft_doc::Row, laid: &table::RowLayout, room: f32, paper: f32) -> bool {
-    if laid.height + laid.edge <= room + 0.01
-        || (!is_exact_height(row) && (table::row_splits(laid, nested_keep_cut(doc, laid, room)) || table::row_splits(laid, room)))
-    {
+    let splittable = can_split_body_row(row) && !is_legacy_header(doc, row);
+    let row_splits = |cut: f32| table::row_splits(laid, cut, paper_for_split(splittable, false, paper));
+    if laid.height + laid.edge <= room + 0.01 || (!is_exact_height(row) && (row_splits(nested_keep_cut(doc, laid, room)) || row_splits(room))) {
         return false;
     }
     // An exact height hides what is below it on any page.
@@ -349,7 +349,8 @@ fn hides_text_under_headers(doc: &wordcraft_doc::Document, row: &wordcraft_doc::
     (if is_exact_height(row) { lowest.min(laid.height) } else { lowest }) > paper + 0.01
 }
 
-/// Where the lowest text or picture of a row ends, a turned picture as it is drawn.
+/// Where the lowest text or picture of a row ends, a turned picture as it is drawn. Where a row
+/// breaks because that is off the paper, [`table::split_row`] takes the picture along.
 fn content_bottom(laid: &table::RowLayout) -> f32 {
     let ends = |it: &Placed| match it {
         Placed::Lines { .. } => Some(it.vertical_span().1),
@@ -363,10 +364,20 @@ fn short_of_least(row: &wordcraft_doc::Row, room: f32) -> bool {
     row.props.height_rule == HeightRule::AtLeast && row.props.height.is_some_and(|h| h > room + 0.01)
 }
 
+/// How far down a turned drawing may be drawn on the page where a row splits, given the room to the
+/// edge of the `paper`. Where Word splits the row it leaves the drawing on its anchor's page, cut
+/// off at the edge of the paper (measured in modes 14 and 15). Before Word 2013 layout Word doesn't
+/// split a row that isn't `splittable` but runs it off the page. It splits here so that it can be
+/// read, and so the drawings go on too.
+fn paper_for_split(splittable: bool, modern: bool, paper: f32) -> f32 {
+    if splittable || modern { f32::INFINITY } else { paper }
+}
+
 /// Split a row on a page with nothing above it, or only repeated header rows. A nested row that
-/// stays whole and is taller than the room splits there rather than overflowing.
-fn split_on_fresh_page(doc: &wordcraft_doc::Document, row: &table::RowLayout, room: f32) -> Option<(table::RowLayout, table::RowLayout)> {
-    table::split_row(row, nested_keep_cut(doc, row, room)).or_else(|| table::split_row(row, room))
+/// stays whole and is taller than the room splits there rather than overflowing. `paper`: see
+/// [`paper_for_split`].
+fn split_on_fresh_page(doc: &wordcraft_doc::Document, row: &table::RowLayout, room: f32, paper: f32) -> Option<(table::RowLayout, table::RowLayout)> {
+    table::split_row(row, nested_keep_cut(doc, row, room), paper).or_else(|| table::split_row(row, room, paper))
 }
 
 pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc::Table, block: usize, body_top: f32) {
@@ -746,7 +757,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let split = match ((splittable || too_tall_to_keep) && !(moves_on || defer_kept || defer_merge), first_part) {
                 (false, _) => None,
                 (true, true) => split_keeping_nested(ctx.doc, cur, room),
-                (true, false) => split_on_fresh_page(ctx.doc, cur, room),
+                (true, false) => split_on_fresh_page(ctx.doc, cur, room, paper_for_split(splittable, modern, pb.sect.page_h - pb.y)),
             };
             match split {
                 Some((a, b)) => {

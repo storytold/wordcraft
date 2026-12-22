@@ -31,6 +31,7 @@ pub mod outline;
 pub mod para;
 pub mod styleref;
 mod table;
+mod table_drawings;
 mod textbox;
 mod vertical;
 pub mod wordart;
