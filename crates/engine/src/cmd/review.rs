@@ -80,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .key(super::non_mac("Mod+Shift+G"))
             .pure(),
         CommandSpec::new("review.changes", "Reviewing Pane", "Review › Tracking", list_changes)
-            .params(r#"{} → [{kind, start, end, text, author, date, ..}] (the body's changes only: those in headers, footers, notes, comments and text boxes aren't listed, but Accept All and Reject All resolve them and `file.inspect` counts them)"#)
+            .params(r#"{} → [{kind, start, end, text, author, date, ..}] (the body's changes only: those in headers, footers, notes, comments and text boxes aren't listed, but Accept All and Reject All resolve them. In every story `file.inspect` counts the paragraphs with inserted or deleted text or in an inserted cell, not formatting or paragraph-mark changes, so a count of 0 doesn't mean there are none)"#)
             .pure(),
         CommandSpec::new("review.spelling", "Spelling & Grammar", "Review › Proofing", next_issue)
             .key(super::mac_or("F7 / Alt+F7 / Mod+Alt+L", "F7 / Alt+F7"))

@@ -781,6 +781,48 @@ fn a_merged_cell_keeps_only_an_insertion_all_its_cells_share() {
     }
 }
 
+/// Two pending columns merged in the first row stay there on Reject All; the other rows' original
+/// cells stay under the same columns, wherever the pending ones are.
+#[test]
+fn rejecting_columns_kept_by_a_merge_leaves_original_cells_in_place() {
+    // The pending columns left of, between and right of the original ones.
+    for (command, c) in [("table.insertColumnLeft", 0), ("table.insertColumnRight", 0), ("table.insertColumnRight", 1)] {
+        let mut s = table_session();
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        caret_in(&mut s, 0, c, 0);
+        run(&mut s, command, json!({}));
+        run(&mut s, command, json!({}));
+        let t = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+        // Two insertions, whatever the clock says.
+        let new: Vec<usize> = (0..4).filter(|&i| t.rows[0].cells[i].props.ins.is_some()).collect();
+        assert_eq!(new.len(), 2);
+        for row in &mut t.rows {
+            row.cells[new[0]].props.ins = Some(0);
+        }
+        let other = crate::cmd::new_revision(&mut s, wordcraft_doc::RevisionKind::Insert);
+        let t = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+        for row in &mut t.rows {
+            row.cells[new[1]].props.ins = Some(other + 1);
+        }
+        t.merge(0, 0, new[0], new[1]);
+        assert!(t.rows[0].cells.iter().all(|c| c.props.ins.is_none()), "{command} {c}");
+        let columns = |s: &Session| {
+            let t = table(s).unwrap();
+            let at = |r: usize, text: &str| {
+                let cell = t.rows[r].cells.iter().position(|c| c.blocks.iter().filter_map(|b| b.as_para()).any(|p| p.plain_text() == text));
+                t.grid_col(r, cell.unwrap())
+            };
+            [at(0, "A1"), at(0, "B1"), at(1, "A2"), at(1, "B2")]
+        };
+        let before = columns(&s);
+        run(&mut s, "review.rejectAll", json!({}));
+        assert_eq!(columns(&s), before, "{command} {c}");
+        assert_eq!(columns(&reopened(&s)), before, "{command} {c}: saved");
+        let t = table(&s).unwrap();
+        assert!(t.rows.iter().flat_map(|r| &r.cells).all(|c| c.props.ins.is_none()), "{command} {c}");
+    }
+}
+
 /// Inspect Document counts an inserted column in a header, which Accept All and Reject All resolve.
 #[test]
 fn inspect_counts_a_column_inserted_in_a_header() {
@@ -808,9 +850,14 @@ fn compare_without_formatting_keeps_a_pending_column() {
         }
         run(&mut s, "review.trackChanges", json!({"value": true}));
         run(&mut s, "table.insertColumnRight", json!({}));
-        let marked = |s: &Session| run(&mut Session::new(s.doc.clone()), "file.inspect", json!({}))["found"]["revisions"].clone();
+        // Each cell's mark in the outer table and in the ones inside it, in order.
+        fn marks(t: &Table) -> Vec<bool> {
+            let inner = |c: &wordcraft_doc::Cell| c.blocks.iter().filter_map(|b| b.as_table()).flat_map(marks).collect::<Vec<_>>();
+            t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| std::iter::once(c.props.ins.is_some()).chain(inner(c))).collect()
+        }
+        let marked = |s: &Session| marks(table(s).unwrap());
         let before = marked(&s);
-        assert_ne!(before, 0);
+        assert!(before.contains(&true));
         let mut revised = Session::new(s.doc.clone());
         run(&mut revised, "review.acceptAll", json!({}));
         let path = std::env::temp_dir().join(format!("wc-compare-pending-column-{nested}-{}.docx", std::process::id()));

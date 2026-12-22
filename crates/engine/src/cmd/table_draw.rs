@@ -157,6 +157,61 @@ fn draw_table(s: &mut Session, v: &Value, l: &DocLayout, page: usize, start: (f3
     sel_result(s)
 }
 
+/// Whether a vertical line at `x` from `ya` to `yb` splits a cell with this area.
+fn splits_across(r: &Rect, x: f32, (ya, yb): (f32, f32)) -> bool {
+    let overlap = yb.min(r.bottom()) - ya.max(r.y);
+    x > r.x + SNAP && x < r.right() - SNAP && overlap >= r.h * 0.5
+}
+
+/// Whether a horizontal line at `y` from `xa` to `xb` splits a cell with this area.
+fn splits_down(r: &Rect, y: f32, (xa, xb): (f32, f32)) -> bool {
+    let overlap = xb.min(r.right()) - xa.max(r.x);
+    y > r.y + SNAP && y < r.bottom() - SNAP && overlap >= r.w * 0.5
+}
+
+/// What an eraser click or a drawn line would merge or split in the layout as it is now. The same
+/// page point can land on another cell after a change of view, which edits nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GestureTarget {
+    story: StoryRef,
+    table: Path,
+    /// A border or line between columns, not rows.
+    vertical: bool,
+    /// The (row, cell) of each cell merged or split.
+    cells: Vec<(usize, usize)>,
+    /// How far a drawn line is from the two sides of each cell it splits.
+    line: Vec<(f32, f32)>,
+}
+
+/// The [`GestureTarget`] of command `id` with `params`: `table.eraser`, a line of `table.draw`, or
+/// `edit.repeat` of either. `None` for other commands, and when there is nothing at the point.
+pub fn gesture_target(s: &mut Session, id: &str, params: &Value) -> Option<GestureTarget> {
+    if id == "edit.repeat" {
+        let (id, params) = s.last_command.clone().filter(|(id, _)| id != "edit.repeat")?;
+        return gesture_target(s, &id, &params);
+    }
+    if !matches!(id, "table.eraser" | "table.draw") {
+        return None;
+    }
+    let page = page_param(params).ok()?;
+    let at = |key| p::req_f32(params, key).ok();
+    let l = s.layout();
+    if id == "table.eraser" {
+        let e = erase_target(&l, page, at("x")?, at("y")?)?;
+        return Some(GestureTarget { story: e.story, table: e.table, vertical: e.across, cells: vec![e.first, e.second], line: Vec::new() });
+    }
+    let boxes = cell_boxes(&l, page);
+    let (vertical, (story, table, found)) = match stroke(&l, page, at("x0")?, at("y0")?, at("x1")?, at("y1")?)? {
+        Stroke::Rect(_) => return None,
+        Stroke::Vertical { x, y0, y1 } => (true, crossed(&boxes, (x, (y0 + y1) / 2.0), |r| splits_across(r, x, (y0, y1)))?),
+        Stroke::Horizontal { y, x0, x1 } => (false, crossed(&boxes, ((x0 + x1) / 2.0, y), |r| splits_down(r, y, (x0, x1)))?),
+    };
+    // The stroke's middle is on the line.
+    let (x, y) = ((at("x0")? + at("x1")?) / 2.0, (at("y0")? + at("y1")?) / 2.0);
+    let line = found.iter().map(|(_, _, r)| if vertical { (x - r.x, r.right() - x) } else { (y - r.y, r.bottom() - y) }).collect();
+    Some(GestureTarget { story, table, vertical, cells: found.iter().map(|c| (c.0, c.1)).collect(), line })
+}
+
 /// The cells of one table a stroke crosses, as (row, cell) with their areas, and that table.
 fn crossed(boxes: &[CellBox], at: (f32, f32), hit: impl Fn(&Rect) -> bool) -> Option<(StoryRef, Path, Vec<(usize, usize, Rect)>)> {
     let (story, table) = table_at(boxes, at.0, at.1)
@@ -286,11 +341,7 @@ fn hide_edge(t: &mut Table, vertical: bool, line: usize, (lo, hi): (usize, usize
 /// A vertical line at page `x`: split each crossed cell into two columns there.
 fn split_columns(s: &mut Session, l: &DocLayout, page: usize, x: f32, (ya, yb): (f32, f32)) -> CmdResult {
     let boxes = cell_boxes(l, page);
-    let hit = |r: &Rect| {
-        let overlap = yb.min(r.bottom()) - ya.max(r.y);
-        x > r.x + SNAP && x < r.right() - SNAP && overlap >= r.h * 0.5
-    };
-    let Some((story, tp, cells)) = crossed(&boxes, (x, (ya + yb) / 2.0), hit) else {
+    let Some((story, tp, cells)) = crossed(&boxes, (x, (ya + yb) / 2.0), |r| splits_across(r, x, (ya, yb))) else {
         return Err(CmdError::Failed("the line doesn't cross a table cell".into()));
     };
     let Some(&(r0, c0, rect0)) = cells.first() else { return Err(CmdError::Failed("the line doesn't cross a table cell".into())) };
@@ -382,11 +433,7 @@ fn split_columns(s: &mut Session, l: &DocLayout, page: usize, x: f32, (ya, yb): 
 /// the row's other cells span both rows (a vertical merge).
 fn split_rows(s: &mut Session, l: &DocLayout, page: usize, y: f32, (xa, xb): (f32, f32)) -> CmdResult {
     let boxes = cell_boxes(l, page);
-    let hit = |r: &Rect| {
-        let overlap = xb.min(r.right()) - xa.max(r.x);
-        y > r.y + SNAP && y < r.bottom() - SNAP && overlap >= r.w * 0.5
-    };
-    let Some((story, tp, cells)) = crossed(&boxes, ((xa + xb) / 2.0, y), hit) else {
+    let Some((story, tp, cells)) = crossed(&boxes, ((xa + xb) / 2.0, y), |r| splits_down(r, y, (xa, xb))) else {
         return Err(CmdError::Failed("the line doesn't cross a table cell".into()));
     };
     let Some(&(r, c0, _)) = cells.first() else { return Err(CmdError::Failed("the line doesn't cross a table cell".into())) };

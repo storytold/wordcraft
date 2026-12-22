@@ -3867,3 +3867,65 @@ fn an_untrackable_table_edit_asks_first() {
     assert_eq!(h.state().session.doc.body, before);
     assert!(shown(h.state()).is_some(), "the user is told");
 }
+
+/// The answer for a pen or eraser gesture is for the cells asked about: when a change of view,
+/// which leaves the document and the selection alone, puts other cells under the same page point,
+/// nothing is merged or split. With the view back, the same answer makes the edit.
+#[test]
+fn an_untracked_gesture_is_withdrawn_when_the_view_moves_other_cells_under_it() {
+    let mut app = app_with("");
+    app.run("insert.table", json!({"rows": 12, "cols": 2})).unwrap();
+    let ctx = egui::Context::default();
+    // Lines of deleted text above the table, which No Markup takes out of the layout.
+    let text = "Deleted words ".repeat(30);
+    let deleted = wordcraft_doc::Document::from_text(&text);
+    app.session.doc.body.insert(0, deleted.body[0].clone());
+    app.session.touch();
+    app.run("review.trackChanges", json!({"value": true})).unwrap();
+    app.run("select.text", json!({"text": text})).unwrap();
+    app.run("text.delete", json!({})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(3);
+    let markup = |h: &mut egui_kittest::Harness<'static, WordApp>, value: &str| {
+        h.state_mut().run("review.markup", json!({"value": value})).unwrap();
+        h.run_steps(2);
+    };
+    let cell = |app: &mut WordApp| {
+        let layout = app.session.layout();
+        let found = layout.pages[0].items.iter().find_map(|it| match it {
+            wordcraft_layout::Placed::Cell { rect, row: 2, cell: 0, .. } => Some(*rect),
+            _ => None,
+        });
+        found.unwrap()
+    };
+    markup(&mut h, "allMarkup");
+    let r = cell(h.state_mut());
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let gestures = [
+        ("table.eraser", json!({"page": 0, "x": r.right(), "y": y})),
+        ("table.draw", json!({"page": 0, "x0": x, "y0": r.y + 1.0, "x1": x, "y1": r.bottom() - 1.0})),
+        ("table.draw", json!({"page": 0, "x0": r.x + 1.0, "y0": y, "x1": r.right() - 1.0, "y1": y})),
+    ];
+    let before = h.state().session.doc.body.clone();
+    for (id, params) in gestures {
+        for moved in [true, false] {
+            let asked = h.state_mut().run(id, params.clone()).unwrap();
+            assert_eq!(asked["pending"], "untrackedEdit", "{id}");
+            h.run_steps(2);
+            let rev = h.state().session.rev();
+            markup(&mut h, "noMarkup");
+            assert!((cell(h.state_mut()).y - r.y).abs() > 1.0, "the table moves");
+            assert_eq!(h.state().session.rev(), rev, "the document doesn't change");
+            if !moved {
+                markup(&mut h, "allMarkup");
+            }
+            let prompt = id_of(h.state(), "untrackedEdit");
+            assert!(h.state_mut().dialog_host.confirm_by_id(&ctx, prompt));
+            h.run_steps(3);
+            assert_eq!(h.state().session.doc.body == before, moved, "{id} moved={moved}");
+            markup(&mut h, "allMarkup");
+        }
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.state().session.doc.body, before, "{id}");
+    }
+}

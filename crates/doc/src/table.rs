@@ -698,8 +698,9 @@ impl Table {
     }
 
     /// Reject tracked cell insertions: the cells `rejected` picks go. The grid columns they added
-    /// go too, and cells merged across one narrow back. A picked cell whose column has to stay
-    /// (a file can mark any cell) leaves its row, which ends short. Rows left without cells go.
+    /// go too, and cells merged across one narrow back. A picked cell whose column has to stay (a
+    /// kept cell lies in it) leaves a gap at that end of its row, or an empty cell between kept
+    /// ones, so the kept cells stay in their columns. Rows left without kept cells go.
     /// Returns whether a grid column went.
     pub fn remove_inserted_cells(&mut self, rejected: impl Fn(&Cell) -> bool) -> bool {
         let cols = self.cols();
@@ -734,20 +735,30 @@ impl Table {
                 narrowed = true;
             }
         }
+        self.rows.retain(|r| !r.cells.iter().all(&rejected));
         for row in &mut self.rows {
-            let mut freed = 0usize;
-            row.cells.retain(|c| {
-                let out = rejected(c);
-                if out {
-                    freed = freed.saturating_add(c.span());
-                }
-                !out
-            });
-            if freed > 0 {
-                row.props.grid_after = row.grid_after().saturating_add(freed).min(MAX_COLS) as u32;
+            let kept = |c: &Cell| !rejected(c);
+            let (Some(first), Some(last)) = (row.cells.iter().position(kept), row.cells.iter().rposition(kept)) else { continue };
+            let span = |cells: &[Cell]| cells.iter().map(Cell::span).fold(0, usize::saturating_add);
+            let after = span(row.cells.get(last + 1..).unwrap_or_default());
+            let before = span(row.cells.get(..first).unwrap_or_default());
+            let end = row.first_grid().saturating_add(span(row.cells.get(..=last).unwrap_or_default()));
+            row.cells.truncate(last + 1);
+            row.cells.drain(..first);
+            // A gap that had no width of its own keeps none: the grid gives it.
+            if after > 0 {
+                let count = row.grid_after().saturating_add(after);
+                resize_span(&mut row.props.grid_after, &mut row.props.w_after, &self.grid, end, count);
+            }
+            if before > 0 {
+                let count = row.first_grid().saturating_add(before);
+                resize_span(&mut row.props.grid_before, &mut row.props.w_before, &self.grid, 0, count);
+            }
+            for c in row.cells.iter_mut().filter(|c| rejected(c)) {
+                let props = CellProps { ins: None, fmt_change: None, merge_change: None, vmerge: VMerge::None, ..c.props.clone() };
+                *c = Cell { props, ..Cell::empty() };
             }
         }
-        self.rows.retain(|r| !r.cells.is_empty());
         // A vertical merge whose first cell went starts at the next one.
         for r in 0..self.rows.len() {
             for c in 0..self.rows.get(r).map_or(0, |row| row.cells.len()) {
