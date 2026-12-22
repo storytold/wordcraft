@@ -5213,6 +5213,50 @@ fn a_header_row_going_on_is_told_from_the_copies_read_in_the_same_part() {
     assert_eq!(table_tags(&d), ["Table[TR[TH TH]]", "Table[TR[TH(2) TH] TR[TH] TR[TD TD] TR[TD TD]]"]);
 }
 
+/// A header row holding a table with a merge down its two rows: a tall first-page footer leaves
+/// page 1 room for the first of them only, so the header row breaks there and goes on on page 2;
+/// it repeats on page 3. Only page 1's footer holds a link, so pages 2 and 3 are read as one part,
+/// which holds the header row going on and its copy. The nested table's part on page 1 doesn't
+/// span into its part on page 2.
+#[test]
+fn a_table_in_a_header_row_going_on_keeps_its_parts_where_copies_are_read_in_the_same_part() {
+    use wordcraft_doc::props::{HeightRule, RowProps, VMerge};
+    use wordcraft_doc::{Cell, Row};
+
+    let merged = |vmerge, text| {
+        let mut c = Cell::with_text(text);
+        c.props.vmerge = vmerge;
+        c
+    };
+    let high = |height: f32, header, cells| Row {
+        props: RowProps { height: Some(height), height_rule: HeightRule::Exact, header, ..Default::default() },
+        cells,
+        ..Default::default()
+    };
+    let mut d = Document::new();
+    let link = CharProps { link: Some("https://footer.example.com".into()), ..Default::default() };
+    let mut footer = vec![para_block(Paragraph::with_text("Footer site", link))];
+    footer.extend((0..14).map(|i| para_block(Paragraph::with_text(&format!("Footer {i}"), CharProps::default()))));
+    let footer = d.add_part(wordcraft_doc::PartKind::Footer, footer);
+    d.last_section.title_page = true;
+    d.last_section.footers.first = Some(footer);
+    let nested = vec![
+        high(300.0, false, vec![merged(VMerge::Restart, "m"), Cell::with_text("1")]),
+        high(300.0, false, vec![merged(VMerge::Continue, ""), Cell::with_text("2")]),
+    ];
+    let mut holder = Cell::with_text("");
+    holder.blocks.insert(0, Arc::new(Block::Table(Table { grid: vec![80.0, 80.0], rows: nested, ..Default::default() })));
+    let head = Row { props: RowProps { header: true, ..Default::default() }, cells: vec![holder, Cell::with_text("b")], ..Default::default() };
+    let one = |h| high(h, false, vec![Cell::with_text("a"), Cell::with_text("b")]);
+    let table = Table { grid: vec![200.0, 200.0], rows: vec![head, one(320.0), one(15.0)], ..Default::default() };
+    d.body = vec![Arc::new(Block::Table(table))];
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+    assert_eq!(hayro_syntax::Pdf::new(bytes).unwrap().pages().len(), 3, "the header row breaks on page 1 and repeats on page 3");
+    // Page 1's part of the nested table ends at its first row: no span into page 2. The part read
+    // for pages 2 and 3 holds its second row and the copy of both.
+    assert_eq!(table_tags(&d), ["Table[TR[TH[Table[TR[TD TD]]] TH]]", "Table[TR[TH[Table[TR[TD(2) TD] TR[TD]]] TH] TR[TD TD] TR[TD TD]]"]);
+}
+
 /// When a row breaks across pages and header or footer links split the table into parts, the
 /// second Table part's TR still emits empty TD cells for columns that finished on page 1 so the
 /// continuing cells stay in their columns (#10164).
