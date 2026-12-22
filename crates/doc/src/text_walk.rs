@@ -100,6 +100,7 @@ fn is_hangul(c: char) -> bool {
         | '\u{3130}'..='\u{318F}' // compatibility Jamo
         | '\u{A960}'..='\u{A97F}' // Jamo extended-A
         | '\u{AC00}'..='\u{D7FF}' // syllables and Jamo extended-B
+        | '\u{FFA0}'..='\u{FFDC}' // halfwidth Jamo
     )
 }
 

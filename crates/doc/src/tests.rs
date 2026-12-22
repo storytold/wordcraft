@@ -45,6 +45,10 @@ fn word_count_splits_into_non_asian_and_asian_korean() {
     // A token mixing scripts: the Latin run is one word and each ideograph its own.
     let mixed_token = count_words_split("abc漢def");
     assert_eq!((mixed_token.non_asian, mixed_token.asian_korean), (2, 1));
+    // Halfwidth Hangul is Korean too, and the total is unchanged.
+    let halfwidth = count_words_split("\u{FFA1}A");
+    assert_eq!((halfwidth.non_asian, halfwidth.asian_korean), (0, 1));
+    assert_eq!(halfwidth.words(), count_words("\u{FFA1}A"));
     assert_eq!(count_words_split(""), WordCountSplit::default());
     // A document's split is per story, and adds up to its word count.
     let d = Document::from_text("Hello, world!\nThis is — a test 42.\n\n");
