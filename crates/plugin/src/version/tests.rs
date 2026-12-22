@@ -195,3 +195,12 @@ fn comparator_local_prerelease_restrictions_follow_cargo() {
     let partial_ge = Range::parse(">=1.2, >=1.2.0-alpha").unwrap();
     assert!(!partial_ge.matches(&v("1.2.0-alpha")), "partial >= still excludes pre-releases");
 }
+
+#[test]
+fn numeric_prereleases_larger_than_u64_stay_numeric() {
+    let version = Version::parse("1.2.3-18446744073709551616").unwrap();
+    let exact = Range::parse("=1.2.3-18446744073709551616").unwrap();
+    assert!(exact.matches(&version));
+    assert!(!Range::parse("=1.2.3-18446744073709551617").unwrap().matches(&version));
+    assert!(Ident::Big("18446744073709551616".into()) < Ident::Alpha("alpha".into()));
+}

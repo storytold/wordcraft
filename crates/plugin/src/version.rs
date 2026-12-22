@@ -26,6 +26,8 @@ const MAX_COMPARATORS: usize = 16;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ident {
     Num(u64),
+    /// A numeric identifier too large for u64: still numeric, compared by digit length.
+    Big(String),
     Alpha(String),
 }
 
@@ -33,9 +35,13 @@ impl Ord for Ident {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Ident::Num(a), Ident::Num(b)) => a.cmp(b),
+            (Ident::Big(a), Ident::Big(b)) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+            // Big is only used for values above u64::MAX.
+            (Ident::Big(_), Ident::Num(_)) => Ordering::Greater,
+            (Ident::Num(_), Ident::Big(_)) => Ordering::Less,
             // Numeric identifiers sort before alphanumeric ones (SemVer 2.0 §11).
-            (Ident::Num(_), Ident::Alpha(_)) => Ordering::Less,
-            (Ident::Alpha(_), Ident::Num(_)) => Ordering::Greater,
+            (Ident::Num(_) | Ident::Big(_), Ident::Alpha(_)) => Ordering::Less,
+            (Ident::Alpha(_), Ident::Num(_) | Ident::Big(_)) => Ordering::Greater,
             (Ident::Alpha(a), Ident::Alpha(b)) => a.cmp(b),
         }
     }
@@ -130,6 +136,7 @@ impl fmt::Display for Version {
             f.write_str(if i == 0 { "-" } else { "." })?;
             match p {
                 Ident::Num(n) => write!(f, "{n}")?,
+                Ident::Big(n) => f.write_str(n)?,
                 Ident::Alpha(s) => f.write_str(s)?,
             }
         }
@@ -156,7 +163,7 @@ fn parse_pre(s: &str) -> Option<Vec<Ident>> {
             if p.is_empty() || !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
                 None
             } else if p.bytes().all(|b| b.is_ascii_digit()) {
-                number(p).map(Ident::Num)
+                Some(number(p).map_or_else(|| Ident::Big(p.to_string()), Ident::Num))
             } else {
                 Some(Ident::Alpha(p.to_string()))
             }
