@@ -432,12 +432,17 @@ pub fn show_dialog(app: &mut WordApp, ctx: &egui::Context) {
     let mut open = true;
     let mut action = Action::None;
     let dirty = app.session.dirty;
+    let in_room = app.session.active_room().is_some();
     let id = egui::Id::unique("collab-share-dialog");
     let window = egui::Window::new(tl!("Live Session")).id(id).collapsible(false).resizable(false);
     let shown = crate::office_dialog::place_dialog(ctx, id, window).open(&mut open).show(ctx, |ui| {
         ui.set_min_width(380.0);
         ui.set_max_width(460.0);
-        action = body(ui, &mut d, dirty);
+        if in_room {
+            session_popover(ui, app);
+        } else {
+            action = body(ui, &mut d, dirty);
+        }
     });
     if let Some(shown) = &shown {
         crate::office_dialog::count_dialog_frame(ctx, id);
@@ -446,7 +451,7 @@ pub fn show_dialog(app: &mut WordApp, ctx: &egui::Context) {
         ctx.move_to_top(shown.response.layer_id);
         ctx.memory_mut(|m| m.set_modal_layer(shown.response.layer_id));
     }
-    if !open {
+    if !open || (in_room && app.session.active_room().is_none()) {
         action = Action::Close;
     }
     match action {
