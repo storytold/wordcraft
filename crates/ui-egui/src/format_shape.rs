@@ -1042,10 +1042,10 @@ mod tests {
         }
     }
 
-    /// #7938: the Line color field offers the app's Recent Colors, as every colour drop-down does, and a pick
-    /// there applies its exact colour.
+    /// #7938: the Line and solid Fill color fields offer the app's Recent Colors, as every colour drop-down does, and
+    /// a pick there applies its exact colour.
     #[test]
-    fn format_shape_pane_line_color_offers_recent_colors() {
+    fn format_shape_pane_colors_offer_recent_colors() {
         use egui::accesskit::Role;
         let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
         a.run("insert.textBox", json!({"text": "Hello"})).unwrap();
@@ -1060,6 +1060,13 @@ mod tests {
         h.get_by_role_and_label(Role::ListBoxOption, "#7A3EC8").click();
         h.run_steps(3);
         assert_eq!(stroke(h.state()), Some(wordcraft_doc::Rgb(0x7A, 0x3E, 0xC8)));
+
+        h.query_all_by_role_and_label(Role::Button, "Color #FFFFFF").last().expect("fill color field").click();
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::ListBox, "Recent Colors").is_some(), "the fill's field lists them too");
+        h.get_by_role_and_label(Role::ListBoxOption, "#7A3EC8").click();
+        h.run_steps(3);
+        assert_eq!(super::current(h.state()).flatten(), Some(Fill::solid(wordcraft_doc::Rgb(0x7A, 0x3E, 0xC8))));
     }
 
     /// Selecting More Colors… in the Line color picker opens the Colors dialog and applies
