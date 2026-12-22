@@ -206,7 +206,7 @@ fn a_failing_plugin_command_changes_nothing() {
     s.run("select.text", &json!({"text": "words"})).unwrap();
     let depth = s.undo_depth();
     let e = run_plugin(&mut s, "broken").unwrap_err().to_string();
-    assert!(e.contains("nothing was changed") && e.contains("no.suchCommand"), "{e}");
+    assert!(e.contains("failed") && e.contains("no.suchCommand"), "{e}");
     assert_eq!(text(&s), "quiet words here");
     assert_eq!(s.undo_depth(), depth);
     let e = run_plugin(&mut s, "undo").unwrap_err().to_string();

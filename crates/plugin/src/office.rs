@@ -302,20 +302,20 @@ fn https_url(s: &str) -> Option<String> {
     if authority.is_empty() || authority.starts_with(':') || authority.contains('@') {
         return None;
     }
-    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+    let (host, port, bracketed) = if let Some(rest) = authority.strip_prefix('[') {
         let (h, tail) = rest.split_once(']')?;
         if h.is_empty() {
             return None;
         }
-        (h, tail.strip_prefix(':').unwrap_or(""))
+        (h, tail.strip_prefix(':').unwrap_or(""), true)
     } else {
         let (h, p) = authority.split_once(':').unwrap_or((authority, ""));
         if h.is_empty() || h.contains('[') || h.contains(']') {
             return None;
         }
-        (h, p)
+        (h, p, false)
     };
-    if host.is_empty() || host.contains(':') {
+    if host.is_empty() || (!bracketed && host.contains(':')) {
         return None;
     }
     if !port.is_empty() && (port.parse::<u16>().ok().is_none() || port.parse::<u16>() == Ok(0)) {
