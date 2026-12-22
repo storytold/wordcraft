@@ -53,6 +53,12 @@ fn queue() -> &'static Mutex<VecDeque<Pushed>> {
     Q.get_or_init(Default::default)
 }
 
+/// Coalesced loss signals, outside the payload budgets: one per (plugin, generation).
+fn losses() -> &'static Mutex<Vec<(String, u64)>> {
+    static L: OnceLock<Mutex<Vec<(String, u64)>>> = OnceLock::new();
+    L.get_or_init(Default::default)
+}
+
 pub(crate) fn push(plugin: &str, incoming: Incoming) {
     push_from(plugin, incoming, 0);
 }
@@ -60,21 +66,21 @@ pub(crate) fn push(plugin: &str, incoming: Incoming) {
 /// Pushes a connection-level marker tagged with the connection generation that produced it.
 pub(crate) fn push_from(plugin: &str, incoming: Incoming, generation: u64) {
     let mut q = crate::lock(queue());
+    let mut lost = crate::lock(losses());
     let mut bytes = QUEUED_BYTES.load(Ordering::Relaxed);
-    enqueue(&mut q, &mut bytes, Pushed { plugin: plugin.to_string(), incoming, generation });
+    enqueue(&mut q, &mut bytes, &mut lost, Pushed { plugin: plugin.to_string(), incoming, generation });
     QUEUED_BYTES.store(bytes, Ordering::Relaxed);
 }
 
-/// Adds one message to a queue under the count and byte budgets.
-fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, p: Pushed) {
+/// Adds one message to a queue under the count and byte budgets. Control markers are never
+/// evicted; a lost collaboration message leaves one deduplicated signal in `lost`, which sits
+/// outside the payload budgets so it cannot itself be dropped.
+fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, lost: &mut Vec<(String, u64)>, p: Pushed) {
     let size = queued_size(&p);
-    let mut lost_collab: Vec<(String, u64)> = Vec::new();
-    let markers = q.iter().filter(|p| matches!(p.incoming, Incoming::SyncLost)).count();
+    let protected = |p: &Pushed| !matches!(p.incoming, Incoming::Message(_));
     while !q.is_empty() && (q.len() >= MAX_QUEUED || bytes.saturating_add(size) > MAX_QUEUED_BYTES) {
-        if q.front().is_some_and(|p| matches!(p.incoming, Incoming::SyncLost)) {
-            // The sync-loss marker is the one message that must survive the budget, but keep
-            // evicting other messages until the new one fits.
-            if markers == q.len() {
+        if q.front().is_some_and(protected) {
+            if q.iter().all(protected) {
                 break;
             }
             if let Some(p) = q.pop_front() {
@@ -85,9 +91,9 @@ fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, p: Pushed) {
         if let Some(old) = q.pop_front() {
             *bytes = bytes.saturating_sub(queued_size(&old));
             if matches!(&old.incoming, Incoming::Message(v) if v.get("method").and_then(Json::as_str).is_some_and(|m| m.starts_with("collab/"))) {
-                let pair = (old.plugin.clone(), old.generation);
-                if !lost_collab.contains(&pair) {
-                    lost_collab.push(pair);
+                let pair = (old.plugin, old.generation);
+                if !lost.contains(&pair) {
+                    lost.push(pair);
                 }
             }
         }
@@ -95,31 +101,6 @@ fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, p: Pushed) {
     }
     q.push_back(p);
     *bytes = bytes.saturating_add(size);
-    for (plugin, generation) in lost_collab {
-        let marker = Pushed { plugin, incoming: Incoming::SyncLost, generation };
-        if q.iter().any(|p| matches!(p.incoming, Incoming::SyncLost) && p.plugin == marker.plugin && p.generation == marker.generation) {
-            continue;
-        }
-        let marker_size = queued_size(&marker);
-        while q.len() >= MAX_QUEUED || bytes.saturating_add(marker_size) > MAX_QUEUED_BYTES {
-            let non_markers = q.iter().filter(|p| !matches!(p.incoming, Incoming::SyncLost)).count();
-            let Some(pos) = q.iter().position(|p| !matches!(p.incoming, Incoming::SyncLost)) else {
-                break;
-            };
-            // Never evict the message that just arrived merely to make room for its own loss
-            // marker; there is nowhere else for the signal to go.
-            if non_markers == 1 && pos + 1 == q.len() {
-                break;
-            }
-            if let Some(old) = q.remove(pos) {
-                *bytes = bytes.saturating_sub(queued_size(&old));
-            }
-        }
-        if q.len() < MAX_QUEUED && bytes.saturating_add(marker_size) <= MAX_QUEUED_BYTES {
-            q.push_back(marker);
-            *bytes = bytes.saturating_add(marker_size);
-        }
-    }
 }
 
 /// A queued message's approximate footprint (JSON values dominate; small markers are tiny).
@@ -134,24 +115,33 @@ fn queued_size(p: &Pushed) -> usize {
 
 /// Everything pushed since the last call, oldest first.
 pub fn take() -> Vec<Pushed> {
+    let mut out: Vec<Pushed> =
+        crate::lock(losses()).drain(..).map(|(plugin, generation)| Pushed { plugin, incoming: Incoming::SyncLost, generation }).collect();
     let mut q = crate::lock(queue());
-    let out = q.drain(..).collect();
+    out.extend(q.drain(..));
     QUEUED_BYTES.store(0, Ordering::Relaxed);
     out
 }
 
 /// Takes only `plugin`'s messages (tests, and hosts that serve one plugin at a time).
 pub fn take_for(plugin: &str) -> Vec<Pushed> {
+    let mut out: Vec<Pushed> = {
+        let mut lost = crate::lock(losses());
+        let (mine, rest) = lost.drain(..).partition(|(p, _)| p == plugin);
+        *lost = rest;
+        mine.into_iter().map(|(plugin, generation)| Pushed { plugin, incoming: Incoming::SyncLost, generation }).collect()
+    };
     let mut q = crate::lock(queue());
     let (mine, rest): (VecDeque<Pushed>, VecDeque<Pushed>) = q.drain(..).partition(|p| p.plugin == plugin);
     QUEUED_BYTES.store(rest.iter().map(queued_size).sum(), Ordering::Relaxed);
     *q = rest;
-    mine.into_iter().collect()
+    out.extend(mine);
+    out
 }
 
 /// Whether anything is waiting.
 pub fn pending() -> bool {
-    !crate::lock(queue()).is_empty()
+    !crate::lock(queue()).is_empty() || !crate::lock(losses()).is_empty()
 }
 
 /// Counts messages per second and says when a plugin floods.
@@ -190,12 +180,19 @@ mod tests {
         let blob = "x".repeat(MAX_QUEUED_BYTES / 2 + 1);
         let mut q = VecDeque::new();
         let mut bytes = 0;
+        let mut lost = Vec::new();
         enqueue(
             &mut q,
             &mut bytes,
+            &mut lost,
             Pushed { plugin: plugin.into(), incoming: Incoming::Message(serde_json::json!({"blob": blob.clone()})), generation: 0 },
         );
-        enqueue(&mut q, &mut bytes, Pushed { plugin: plugin.into(), incoming: Incoming::Message(serde_json::json!({"blob": blob})), generation: 0 });
+        enqueue(
+            &mut q,
+            &mut bytes,
+            &mut lost,
+            Pushed { plugin: plugin.into(), incoming: Incoming::Message(serde_json::json!({"blob": blob})), generation: 0 },
+        );
         assert_eq!(q.len(), 1, "the oldest message is evicted once the byte budget is exceeded");
         assert!(q.iter().all(|p| p.plugin == plugin));
     }
