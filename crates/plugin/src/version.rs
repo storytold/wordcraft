@@ -163,6 +163,9 @@ fn parse_pre(s: &str) -> Option<Vec<Ident>> {
             if p.is_empty() || !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
                 None
             } else if p.bytes().all(|b| b.is_ascii_digit()) {
+                if p.len() > 1 && p.starts_with('0') {
+                    return None;
+                }
                 Some(number(p).map_or_else(|| Ident::Big(p.to_string()), Ident::Num))
             } else {
                 Some(Ident::Alpha(p.to_string()))

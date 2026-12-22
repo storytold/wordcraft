@@ -183,10 +183,9 @@ fn error_text(status: u16, body: &[u8]) -> String {
 
 /// One HTTP request with the session's bearer token: the status and the body.
 async fn http(method: &str, url: &str, token: &str, headers: &[(&str, &str)], body: Option<Vec<u8>>) -> Result<(u16, Vec<u8>), String> {
-    let loopback = url
-        .strip_prefix("http://")
-        .and_then(|rest| rest.split(['/', '?']).next())
-        .is_some_and(|host| host == "127.0.0.1" || host == "localhost" || host == "[::1]");
+    let rest = url.strip_prefix("http://").and_then(|rest| rest.split(['/', '?']).next()).unwrap_or("");
+    let host = if rest.starts_with('[') { rest.split(']').next().map(|h| format!("{h}]")) } else { rest.split(':').next().map(str::to_string) };
+    let loopback = host.as_deref() == Some("127.0.0.1") || host.as_deref() == Some("localhost") || host.as_deref() == Some("[::1]");
     if !url.starts_with("https://") && !loopback {
         return Err("craft-live: refusing to send the session token over plain HTTP".into());
     }

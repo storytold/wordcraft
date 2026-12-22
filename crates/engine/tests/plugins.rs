@@ -50,6 +50,7 @@ fn main() {
             want = Some(a);
         }
     }
+    let selected = |name: &str| want.as_deref().is_none_or(|w| w == name) && !skips.iter().any(|s| s == name);
     // Discovery, not a run: nextest's `--list --ignored` asks which tests are ignored, and none of
     // these are, so that listing answers empty instead of marking them all skipped (#8297).
     if std::env::args().any(|a| a == "--list") {

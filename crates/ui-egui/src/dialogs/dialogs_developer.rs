@@ -294,6 +294,7 @@ fn editor_of(app: &mut WordApp, module: Option<&str>, plugin: Option<&str>) -> E
                 })
                 .collect();
             e.plugin = r.get("plugin").and_then(Value::as_str).map(str::to_string).or_else(|| plugin.map(str::to_string));
+            e.loaded = true;
         }
         Err(err) => e.error = Some(err.to_string()),
     }

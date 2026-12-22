@@ -528,6 +528,7 @@ impl Room {
                 incoming: Incoming::Message(
                     json!({"method": "collab/sync2", "params": {"room": "check", "update": wordcraft_collab::b64_encode(&u)}}),
                 ),
+                generation: 0,
             }],
         );
         wordcraft_collab::canonical(&s.doc).to_string()

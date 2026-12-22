@@ -778,6 +778,11 @@ impl Plugin {
         generation != 0 && self.last_exited.load(Ordering::Relaxed) == generation
     }
 
+    /// Whether any connection is running.
+    pub fn is_running(&self) -> bool {
+        matches!(lock(&self.state).0, State::Running(_))
+    }
+
     /// Whether `generation` is the currently running connection.
     pub fn is_current(&self, generation: u64) -> bool {
         lock(&self.state).0.generation() == Some(generation)
@@ -912,9 +917,6 @@ impl Plugin {
 
     fn stop(&self) {
         let mut guard = lock(&self.state);
-        if !self.is_blocked() {
-            return;
-        }
         *lock(&self.notifier) = None;
         if matches!(&guard.0, State::Running(_))
             && let State::Running(conn) = std::mem::replace(&mut guard.0, State::Idle)

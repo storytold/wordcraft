@@ -475,6 +475,8 @@ pub struct Live {
     /// The last save went to a copy: the next Save writes over the file (`saveNow {force}`).
     copied: bool,
     pending: Vec<PendingSave>,
+    /// Save slots held until their upload settles.
+    inflight: usize,
     loaded: bool,
     /// The reason in a permission-denied message, for the close that follows it.
     denied: Option<String>,
@@ -505,6 +507,7 @@ impl Live {
             save_asked: false,
             copied: false,
             pending: Vec::new(),
+            inflight: 0,
             loaded: false,
             denied: None,
             close_warned: false,
@@ -1127,7 +1130,7 @@ impl Live {
         // A hostile server can burst distinct save controls; bound snapshots and retained
         // uploads so its small messages cannot exhaust the editor's memory.
         const MAX_PENDING_SAVES: usize = 4;
-        if self.pending.len() >= MAX_PENDING_SAVES {
+        if self.inflight >= MAX_PENDING_SAVES {
             self.save_result(id, "too many saves are waiting");
             return;
         }
@@ -1135,6 +1138,7 @@ impl Live {
         let request = format!("craft-live-save-{id}");
         self.pending.retain(|p| p.save != id);
         self.pending.push(PendingSave { request: request.clone(), save: id, url });
+        self.inflight = self.inflight.saturating_add(1);
         let req =
             json!({"jsonrpc": "2.0", "id": request, "method": "collab/snapshot", "params": {"room": self.cfg.room, "file": true, "format": format}});
         self.deliver(s, vec![req]);
@@ -1149,6 +1153,7 @@ impl Live {
         match file {
             Some(bytes) => self.out.push(Action::Upload { save: p.save, url: p.url, token: self.cfg.token.clone(), name: pct(&name), bytes }),
             None => {
+                self.inflight = self.inflight.saturating_sub(1);
                 let why = msg
                     .get("error")
                     .and_then(|e| e.get("message"))
@@ -1166,6 +1171,7 @@ impl Live {
     }
 
     fn uploaded(&mut self, save: u64, r: Result<(u16, String), String>) {
+        self.inflight = self.inflight.saturating_sub(1);
         match r {
             Ok((200, body)) => {
                 let v: Json = serde_json::from_str(&body).unwrap_or(Json::Null);
