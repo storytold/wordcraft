@@ -58,7 +58,7 @@ fn every_keytip_command_is_registered() {
     let a = app();
     let catalog: Vec<&str> = wordcraft_engine::catalog::entries().into_iter().map(|e| e.3).collect();
     let mut missing = Vec::new();
-    for (tab, _) in TAB_LETTERS.iter().chain(&TABLE_TAB_LETTERS) {
+    for (tab, _) in TAB_LETTERS.iter().chain(&CONTEXTUAL_TAB_LETTERS) {
         for ctrl in controls(tab) {
             let id = ctrl.command.id.as_str();
             if a.session.registry.get(id).is_none() && !catalog.contains(&id) && !id.starts_with("ui.") {
@@ -101,7 +101,7 @@ fn keytips_never_reuse_another_commands_shortcut_letter() {
     let a = app();
     let reserved = reserved_letters(&a);
     let folder = craft::i18n::Folder::new("en");
-    for (tab, _) in TAB_LETTERS.iter().chain(&TABLE_TAB_LETTERS) {
+    for (tab, _) in TAB_LETTERS.iter().chain(&CONTEXTUAL_TAB_LETTERS) {
         let tab_controls = KeytipCache::build_tab_controls(&a, tab);
         let labels: Vec<(&str, Option<&str>)> = tab_controls.iter().map(|c| (c.label, c.letters)).collect();
         let badges = craft::keymap::mnemonic::assign_keytips(&labels, &reserved, &folder);
@@ -1016,4 +1016,42 @@ fn design_set_as_default_keytip_asks_first() {
     a.run(&ctrl.command.id, ctrl.command.params.clone()).unwrap();
     assert!(a.dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("designSetDefault")), "the question opens");
     assert!(store.get().is_none(), "and nothing is saved yet");
+}
+
+/// #11681: Alt, J, H opens the Header & Footer tab while a header or footer is edited, and J, H
+/// does nothing outside one.
+#[test]
+fn alt_j_h_opens_the_header_footer_tab() {
+    let mut a = app();
+    assert_eq!(tab_letter("Header & Footer"), "JH");
+    a.run("insert.editFooter", serde_json::json!({})).unwrap();
+    assert!(crate::ribbon::in_header_footer_public(&a));
+    assert!(badge_tabs(&a).contains(&"Header & Footer"));
+    let mut h = harness(a);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(h.state().ui.tab, "Header & Footer");
+    h.state_mut().run("ui.tab", serde_json::json!({"tab": "Home"})).unwrap();
+    crate::test_harness::frame(&mut h);
+    assert_eq!(h.state().ui.tab, "Home");
+    open_table_keytips(&mut h, false);
+    let after_open = painted_texts(&h.output().shapes);
+    assert!(after_open.iter().any(|t| t == "JH"), "Header & Footer badge JH shows: {after_open:?}");
+
+    h.input_mut().events.extend([key_event(egui::Key::J, true, egui::Modifiers::NONE), egui::Event::Text("j".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(h.state().ui.tab, "Home", "J waits for the second letter");
+    h.input_mut().events.extend([key_event(egui::Key::H, true, egui::Modifiers::NONE), egui::Event::Text("h".into())]);
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(h.state().ui.tab, "Header & Footer");
+    assert!(h.state().keytips_active, "Header & Footer stays in command keytips phase");
+    let after_second = painted_texts(&h.output().shapes);
+    assert!(!after_second.iter().any(|t| t == "JH"), "tab badges clear after selecting Header & Footer");
+    assert!(
+        after_second.iter().any(|t| t == "H") && after_second.iter().any(|t| t == "C"),
+        "command keytips paint on Header & Footer: {after_second:?}"
+    );
+    assert!(
+        controls("Header & Footer").iter().any(|ctrl| ctrl.command == CommandRef::new("layout.linkToPrevious") && !ctrl.tip.is_empty()),
+        "Link to Previous keytip uses matching parameterless CommandRef::new"
+    );
 }

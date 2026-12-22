@@ -556,6 +556,9 @@ pub struct WordApp {
     pub smart_art_item: Option<usize>,
     /// The tab shown before Outline view brought up the Outlining tab (restored when it closes).
     pub(crate) outline_prev_tab: Option<String>,
+    /// The tab shown before header/footer editing brought up the Header & Footer tab (restored
+    /// when the caret leaves the header or footer).
+    pub(crate) hf_prev_tab: Option<String>,
     /// Zotero commands in flight (`ui.zotero.*`).
     pub zotero: zotero::ZoteroLink,
     /// The egui context, once the first frame has run (background work wakes the UI with it).

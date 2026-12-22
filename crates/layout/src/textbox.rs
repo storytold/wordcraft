@@ -28,6 +28,9 @@ pub(crate) struct Chains {
     chains: Vec<Vec<u32>>,
     /// Each chain's text split over its boxes: per box, items in its unturned frame.
     flows: HashMap<usize, Vec<Vec<Placed>>>,
+    /// Start/end cut inside the chain head's story for each laid-out chain member (`None` when
+    /// earlier boxes already displayed the entire story).
+    pub(crate) slices: HashMap<u32, Option<crate::ChainSlice>>,
     /// Linked boxes sized as a share of the page or a margin that the pass before drew on an even
     /// page ([`chain_pages`]): their text is split at the size they have there.
     pages: Arc<ChainPages>,
@@ -491,6 +494,7 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
     let mut start: Option<Option<Cut>> = Some(None);
     for id in chain {
         let Some(cut) = start.take() else {
+            ctx.chains.slices.insert(*id, None);
             out.push(Vec::new());
             continue;
         };
@@ -516,17 +520,19 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
                 items
             }
         };
-        let items = match &cut {
-            None => items,
+        let (items, start_cut) = match &cut {
+            None => (items, None),
             Some(cut) => match cut_y(&items, cut) {
-                Some(top) => from_y(items, top),
+                Some((top, line_start)) => (from_y(items, top), Some((cut.path.clone(), line_start))),
                 None => {
+                    ctx.chains.slices.insert(*id, None);
                     out.push(Vec::new());
                     continue;
                 }
             },
         };
         let (kept, next) = fit_flow(items, across);
+        ctx.chains.slices.insert(*id, Some(crate::ChainSlice { head, start: start_cut, end: next.as_ref().map(|c| (c.path.clone(), c.byte)) }));
         start = next.map(Some);
         out.push(kept);
     }
@@ -537,13 +543,13 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
     out
 }
 
-/// Where `cut` is in a layout: the top of the line holding its byte.
-fn cut_y(items: &[Placed], cut: &Cut) -> Option<f32> {
+/// Where `cut` is in a layout: the top of the line holding its byte, and that line's `start` byte.
+fn cut_y(items: &[Placed], cut: &Cut) -> Option<(f32, usize)> {
     items.iter().find_map(|it| match it {
         Placed::Lines { path, para, l0, l1, y, .. } if *path == cut.path => {
             let first = para.lines.get(*l0)?;
             let k = (*l0..*l1).find(|k| para.lines.get(*k).is_some_and(|l| l.stop > cut.byte)).unwrap_or(l1.saturating_sub(1).max(*l0));
-            para.lines.get(k).map(|l| y + l.top - first.top)
+            para.lines.get(k).map(|l| (y + l.top - first.top, l.start))
         }
         _ => None,
     })

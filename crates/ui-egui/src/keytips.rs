@@ -105,8 +105,9 @@ const TAB_LETTERS: [(&str, &str); 11] = [
     ("Help", "Y"),
 ];
 
-/// Word's contextual table tabs take two letters (Alt, J, T and Alt, J, L), shown in a table.
-const TABLE_TAB_LETTERS: [(&str, &str); 2] = [("Table Design", "JT"), ("Table Layout", "JL")];
+/// Word's contextual tabs take two letters: Alt, J, T and Alt, J, L in a table, Alt, J, H in a
+/// header or footer.
+const CONTEXTUAL_TAB_LETTERS: [(&str, &str); 3] = [("Table Design", "JT"), ("Table Layout", "JL"), ("Header & Footer", "JH")];
 
 /// The Search box's badge beside the tab badges (Word's Alt, Q).
 pub const SEARCH_LETTER: &str = "Q";
@@ -162,12 +163,12 @@ fn sequences(backstage: bool) -> &'static [(&'static str, CommandRef)] {
 
 /// The letter badge for a tab (empty when it has none).
 pub fn tab_letter(tab: &str) -> &'static str {
-    TAB_LETTERS.iter().chain(&TABLE_TAB_LETTERS).find(|(t, _)| *t == tab).map(|(_, l)| *l).unwrap_or("")
+    TAB_LETTERS.iter().chain(&CONTEXTUAL_TAB_LETTERS).find(|(t, _)| *t == tab).map(|(_, l)| *l).unwrap_or("")
 }
 
 /// The tab a badge the keytips reported belongs to.
 fn tab_of_badge(badge: &str) -> Option<&'static str> {
-    TAB_LETTERS.iter().chain(&TABLE_TAB_LETTERS).find(|(_, l)| *l == badge).map(|(t, _)| *t)
+    TAB_LETTERS.iter().chain(&CONTEXTUAL_TAB_LETTERS).find(|(_, l)| *l == badge).map(|(t, _)| *t)
 }
 
 /// The tabs that carry a badge, in display order.
@@ -175,6 +176,9 @@ pub fn badge_tabs(app: &WordApp) -> Vec<&'static str> {
     let mut v: Vec<&'static str> = TAB_LETTERS.iter().filter(|(_, l)| !l.is_empty()).map(|(t, _)| *t).collect();
     if crate::ribbon::in_table_public(app) {
         v.extend_from_slice(&["Table Design", "Table Layout"]);
+    }
+    if crate::ribbon::in_header_footer_public(app) {
+        v.push("Header & Footer");
     }
     v
 }
@@ -429,6 +433,21 @@ fn controls(tab: &str) -> Vec<Control> {
         "Table Design" => {
             vec![m("Shading", "table.shading"), m("Borders", "table.borders"), c("Border Painter", "table.borderPainter")]
         }
+        "Header & Footer" => vec![
+            m("Header", "insert.header"),
+            m("Footer", "insert.footer"),
+            m("Page Number", "insert.pageNumber"),
+            d("Date & Time", "dateTime"),
+            m("Document Information", "insert.docProperty"),
+            m("Quick Parts", "insert.quickParts"),
+            c("Pictures", "insert.picture"),
+            c("Edit Header", "insert.editHeader"),
+            c("Edit Footer", "insert.editFooter"),
+            c("Previous Section", "hf.previous"),
+            c("Next Section", "hf.next"),
+            c("Link to Previous", "layout.linkToPrevious"),
+            c("Close Header and Footer", "insert.closeHeader"),
+        ],
         "Table Layout" => vec![
             m("Select", "table.selectCell"),
             c("View Gridlines", "table.viewGridlines"),
@@ -541,10 +560,21 @@ pub(crate) fn show(ui: &mut Ui, app: &mut WordApp, ribbon: &RibbonOutput<String>
         enabled = false;
     }
 
-    // A tab the ribbon shows has an element id this pass; one in the overflow menu has none and gets no badge.
+    // A tab the ribbon shows has an element id this pass; one in the overflow menu has none and
+    // gets no badge. Header & Footer's presence comes straight from `ribbon.tab_ids` (already
+    // computed inside the ribbon's text-box anchor cache scope) so idle frames with a caret in
+    // a body text box never rescan the whole document.
     // PLAN: assumed `RibbonOutput::tab_ids: Vec<(T, egui::Id)>` (ribbon-w3, S-L361).
-    let tabs: Vec<(Label, &str, egui::Id)> = badge_tabs(app)
-        .into_iter()
+    let tabs: Vec<(Label, &str, egui::Id)> = TAB_LETTERS
+        .iter()
+        .filter(|(_, l)| !l.is_empty())
+        .map(|(t, _)| *t)
+        .chain(if crate::ribbon::in_table_public(app) { ["Table Design", "Table Layout"].iter().copied() } else { [].iter().copied() })
+        .chain(if ribbon.tab_ids.iter().any(|(name, _)| name == "Header & Footer") {
+            ["Header & Footer"].iter().copied()
+        } else {
+            [].iter().copied()
+        })
         .filter_map(|t| ribbon.tab_ids.iter().find(|(name, _)| name == t).map(|(_, id)| (Label::from(t), tab_letter(t), *id)))
         .collect();
 

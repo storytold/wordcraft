@@ -18,8 +18,8 @@ use crate::Registry;
 pub const TABS: [&str; 13] =
     ["File", "Home", "Insert", "Draw", "Design", "Layout", "References", "Mailings", "Review", "View", "Developer", "Citations", "Help"];
 /// Tabs that come up with the selection; custom tabs can't take their names.
-pub const CONTEXTUAL_TABS: [&str; 7] =
-    ["Table Design", "Table Layout", "Picture Format", "Shape Format", "Equation", "Chart Design", "SmartArt Design"];
+pub const CONTEXTUAL_TABS: [&str; 8] =
+    ["Table Design", "Table Layout", "Picture Format", "Shape Format", "Equation", "Chart Design", "SmartArt Design", "Header & Footer"];
 /// The Quick Access Toolbar's commands until the user changes them.
 pub const DEFAULT_QAT: [&str; 3] = ["file.save", "edit.undo", "edit.redo"];
 
@@ -155,8 +155,15 @@ impl RibbonLayout {
         if self.tabs.is_empty() {
             return;
         }
-        let mut tabs: Vec<TabEntry> = Vec::new();
-        for t in std::mem::take(&mut self.tabs) {
+        let raw = std::mem::take(&mut self.tabs);
+        let names: Vec<String> = raw.iter().map(|t| t.name.clone()).collect();
+        let mut tabs: Vec<TabEntry> = Vec::with_capacity(raw.len());
+        for (i, mut t) in raw.into_iter().enumerate() {
+            if t.custom && same(&t.name, "Header & Footer") {
+                let base = format!("{} (Custom)", t.name);
+                t.name =
+                    unique(&base, |cand| reserved(cand) || tabs.iter().any(|x| same(&x.name, cand)) || names[i + 1..].iter().any(|n| same(n, cand)));
+            }
             let ok = if t.custom { !reserved(&t.name) } else { built_in(&t.name) };
             if ok && !tabs.iter().any(|x| same(&x.name, &t.name)) {
                 tabs.push(t);
@@ -513,5 +520,34 @@ mod tests {
         for v in [json!(null), json!(5), json!("x"), json!({"tabs": {"a": 1}, "qat": "file.save"})] {
             assert_eq!(serde_json::from_value::<RibbonLayout>(v).unwrap(), RibbonLayout::default());
         }
+    }
+
+    #[test]
+    fn saved_custom_header_footer_tab_is_renamed_not_dropped() {
+        let saved = json!({
+            "tabs": [
+                {"name": "Header & Footer", "custom": true, "groups": [{"name": "G", "commands": ["format.bold"]}]}
+            ]
+        });
+        let loaded: RibbonLayout = serde_json::from_value(saved).unwrap();
+        let kept = loaded.tabs().iter().find(|t| t.custom).cloned().expect("legacy custom tab kept");
+        assert_eq!(kept.name, "Header & Footer (Custom)");
+        assert_eq!(kept.groups[0].commands, ["format.bold"]);
+
+        // When a custom "Header & Footer (Custom)" already follows in the saved list, preserve
+        // both tabs and migrate the legacy tab to "Header & Footer (Custom) 2".
+        let both = json!({
+            "tabs": [
+                {"name": "Header & Footer", "custom": true, "groups": [{"name": "G1", "commands": ["format.bold"]}]},
+                {"name": "Header & Footer (Custom)", "custom": true, "groups": [{"name": "G2", "commands": ["format.italic"]}]}
+            ]
+        });
+        let loaded_both: RibbonLayout = serde_json::from_value(both).unwrap();
+        let custom_tabs: Vec<_> = loaded_both.tabs().iter().filter(|t| t.custom).cloned().collect();
+        assert_eq!(custom_tabs.len(), 2);
+        assert_eq!(custom_tabs[0].name, "Header & Footer (Custom) 2");
+        assert_eq!(custom_tabs[0].groups[0].commands, ["format.bold"]);
+        assert_eq!(custom_tabs[1].name, "Header & Footer (Custom)");
+        assert_eq!(custom_tabs[1].groups[0].commands, ["format.italic"]);
     }
 }

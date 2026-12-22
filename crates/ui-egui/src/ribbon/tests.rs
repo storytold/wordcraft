@@ -675,7 +675,8 @@ fn ribbon_groups_fit_above_their_labels() {
             rects(&child, out);
         }
     }
-    let app = WordApp::new(Session::new(wordcraft_engine::sample::sample_document()), crate::Services::default());
+    let mut app = WordApp::new(Session::new(wordcraft_engine::sample::sample_document()), crate::Services::default());
+    app.run("insert.editFooter", json!({})).unwrap();
     let mut h = crate::test_harness::builder().with_size(vec2(2560.0, 900.0)).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
@@ -690,6 +691,8 @@ fn ribbon_groups_fit_above_their_labels() {
     // Menu and popup bodies the framework measures in a hidden layer below the window carry access nodes under the
     // app's groups; they are never drawn, so they cannot run into a label. Only what lies on screen is checked.
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(2560.0, 900.0));
+    // The first frame selects the Header & Footer tab; after that a chosen tab holds.
+    crate::test_harness::frames(&mut h, 2);
     for lang in crate::i18n::Lang::all() {
         let missing_script = match lang.code() {
             "ar" => crate::test_harness::skip_without_embedded_script("ribbon::tests::ribbon_groups_fit_above_their_labels (ar)", "Arab"),
@@ -700,7 +703,7 @@ fn ribbon_groups_fit_above_their_labels() {
             continue;
         }
         h.state_mut().run("ui.language", json!({"value": lang.code()})).unwrap();
-        for tab in super::TABS.iter().filter(|t| **t != "File") {
+        for tab in super::TABS.iter().filter(|t| **t != "File").chain(std::iter::once(&"Header & Footer")) {
             h.state_mut().run("ui.tab", json!({"tab": tab})).unwrap();
             crate::test_harness::frames(&mut h, 3);
             // The ribbon's groups: every labelled container is a group node (the document, its page text, the task
@@ -2987,4 +2990,205 @@ fn typing_right_after_the_page_break_button_goes_on_the_new_page() {
     crate::test_harness::frames(&mut h, 2);
     let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
     assert_eq!(text.trim_end_matches(['\r', '\n']), format!("Short paragraph.\n{}\nPage two", wordcraft_doc::para::PAGE_BREAK));
+}
+
+/// #11681: the Header & Footer contextual tab is shown while the caret is in a header or footer
+/// (or a text box anchored in one) and gone in the body.
+#[test]
+fn header_footer_tab_follows_the_caret() {
+    let mut s = Session::new(wordcraft_engine::sample::sample_document());
+    assert!(!super::in_header_footer(&s));
+    assert!(!contextual_tabs(&s).contains(&"Header & Footer"));
+    s.run("insert.editFooter", &json!({})).unwrap();
+    assert!(super::in_header_footer(&s));
+    assert_eq!(contextual_tabs(&s), ["Header & Footer"]);
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    assert!(!contextual_tabs(&s).contains(&"Header & Footer"));
+    s.run("insert.editHeader", &json!({})).unwrap();
+    s.run("insert.textBox", &json!({"text": "Box"})).unwrap();
+    assert!(
+        matches!(s.sel.focus.story, wordcraft_doc::StoryRef::Part(id) if s.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox))
+    );
+    assert!(contextual_tabs(&s).contains(&"Header & Footer"), "a text box in the header keeps the contextual tab");
+    assert!(wordcraft_engine::ribbon::CONTEXTUAL_TABS.contains(&"Header & Footer"));
+}
+
+/// #11681: entering a header or footer selects the Header & Footer tab; leaving it brings the
+/// previous tab back. A tab the user chose while editing stays.
+#[test]
+fn header_footer_tab_is_selected_on_entering_and_restored_on_leaving() {
+    let mut app = WordApp::new(Session::new(wordcraft_engine::sample::sample_document()), crate::Services::default());
+    app.run("ui.tab", json!({"tab": "Insert"})).unwrap();
+    let mut h = app_harness(app, vec2(1440.0, 900.0));
+    h.state_mut().run("insert.editFooter", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(h.state().ui.tab, "Header & Footer");
+    assert_eq!(h.state().hf_prev_tab.as_deref(), Some("Insert"));
+    h.state_mut().run("insert.closeHeader", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(h.state().ui.tab, "Insert");
+    assert!(h.state().hf_prev_tab.is_none());
+
+    h.state_mut().run("insert.editHeader", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(h.state().ui.tab, "Header & Footer");
+    h.state_mut().run("ui.tab", json!({"tab": "Home"})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(h.state().ui.tab, "Home", "the user's choice holds while editing");
+    h.state_mut().run("insert.closeHeader", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(h.state().ui.tab, "Home");
+    assert!(h.state().hf_prev_tab.is_none());
+}
+
+/// #11681: the Header & Footer contextual tab's controls drive navigation, options and exit.
+#[test]
+fn header_footer_tab_buttons_work() {
+    let mut app = WordApp::new(Session::new(wordcraft_engine::sample::sample_document()), crate::Services::default());
+    app.run("insert.editFooter", json!({})).unwrap();
+    let mut h = app_harness(app, vec2(1440.0, 900.0));
+    assert_eq!(h.state().ui.tab, "Header & Footer");
+    for label in [
+        "Header",
+        "Footer",
+        "Page Number",
+        "Date & Time",
+        "Document Information",
+        "Quick Parts",
+        "Pictures",
+        "Edit Header",
+        "Edit Footer",
+        "Previous",
+        "Next",
+        "Link to Previous",
+        "Different First Page",
+        "Different Odd & Even Pages",
+        "Close Header and Footer",
+    ] {
+        assert!(h.query_by_label(crate::tl!(label)).is_some(), "{label} is on the Header & Footer tab");
+    }
+    assert!(h.get_by_label(crate::tl!("Link to Previous")).accesskit_node().is_disabled(), "disabled in the first section");
+
+    h.get_by_label(crate::tl!("Edit Header")).click();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(
+        matches!(h.state().session.sel.focus.story, wordcraft_doc::StoryRef::Part(id) if h.state().session.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Header))
+    );
+    assert_eq!(h.state().ui.tab, "Header & Footer");
+
+    h.get_by_label(crate::tl!("Different First Page")).click();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(wordcraft_engine::cmd::page::sect(&h.state().session).title_page);
+
+    h.get_by_label(crate::tl!("Close Header and Footer")).click();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(matches!(h.state().session.sel.focus.story, wordcraft_doc::StoryRef::Body));
+    assert_eq!(h.state().ui.tab, "Home");
+    assert!(h.query_by_label(crate::tl!("Edit Header")).is_none());
+}
+
+/// Leaving an equation inside a header and the header itself in one pass restores the tab from
+/// before entering the header, not Home.
+#[test]
+fn header_footer_and_equation_exit_restores_tab_before_header() {
+    let mut app = WordApp::new(Session::new(wordcraft_engine::sample::sample_document()), crate::Services::default());
+    app.run("ui.tab", json!({"tab": "Insert"})).unwrap();
+    let mut h = app_harness(app, vec2(1440.0, 900.0));
+    h.state_mut().run("insert.editFooter", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(h.state().ui.tab, "Header & Footer");
+
+    h.state_mut().run("insert.equation", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(h.state().ui.tab, "Equation");
+
+    h.state_mut().run("insert.closeHeader", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(h.state().ui.tab, "Insert");
+    assert!(h.state().hf_prev_tab.is_none());
+    assert!(h.state().equation_prev_tab.is_none());
+}
+
+/// On an even page falling back to the section's own default header, Link to Previous is not
+/// shown pressed, and navigating with Next across linked sections refreshes the ribbon.
+#[test]
+fn header_footer_even_own_default_unlinked_and_next_refreshes_ribbon() {
+    use egui::accesskit::Toggled;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("s1")), crate::Services::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("insert.pageBreak", json!({})).unwrap();
+    app.run("text.insert", json!({"text": "p2"})).unwrap();
+    app.run("layout.break", json!({"kind": "nextPage"})).unwrap();
+    app.run("text.insert", json!({"text": "s2"})).unwrap();
+    app.run("insert.pageBreak", json!({})).unwrap();
+    app.run("text.insert", json!({"text": "p4"})).unwrap();
+    app.run("layout.differentOddEven", json!({"value": true})).unwrap();
+
+    // Section 1 has H1 (default), section 2 has its own H2 (default, even = None) and section 3
+    // is linked to section 2.
+    app.run("caret.docStart", json!({})).unwrap();
+    app.run("insert.header", json!({"text": "H1"})).unwrap();
+    app.run("insert.closeHeader", json!({})).unwrap();
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("layout.break", json!({"kind": "nextPage"})).unwrap();
+    app.run("text.insert", json!({"text": "s3"})).unwrap();
+    // Put caret on section 2 and give it its own default header.
+    let s2_page = app.session.layout().pages.iter().position(|p| p.section == 1 && !p.number.is_multiple_of(2)).unwrap();
+    let even_s2_page = app.session.layout().pages.iter().position(|p| p.section == 1 && p.number.is_multiple_of(2)).unwrap();
+    app.run("insert.editHeader", json!({"page": s2_page})).unwrap();
+    app.run("insert.header", json!({"text": "H2"})).unwrap();
+    app.run("insert.closeHeader", json!({})).unwrap();
+
+    // Edit section 2's even page (which falls back to section 2's own default H2).
+    app.run("insert.editHeader", json!({"page": even_s2_page})).unwrap();
+    let mut h = app_harness(app, vec2(1440.0, 900.0));
+    assert_eq!(h.state().ui.tab, "Header & Footer");
+    assert_eq!(
+        h.get_by_label(crate::tl!("Link to Previous")).accesskit_node().toggled(),
+        Some(Toggled::False),
+        "even page showing section 2's own default header must not show Link to Previous pressed"
+    );
+
+    // Next moves to section 3 (linked to section 2, sharing H2); ribbon_slot_version must refresh.
+    let ver_before = h.state().ribbon_slot_version();
+    h.state_mut().run("hf.next", json!({})).unwrap();
+    assert_ne!(h.state().ribbon_slot_version(), ver_before);
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(
+        h.get_by_label(crate::tl!("Link to Previous")).accesskit_node().toggled(),
+        Some(Toggled::True),
+        "linked section 3 shows Link to Previous pressed after hf.next"
+    );
+}
+
+#[test]
+fn link_to_previous_toggle_and_click_target_active_section_from_hidden_first_header() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("s0")), crate::Services::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("layout.break", json!({"kind": "nextPage"})).unwrap();
+    app.run("text.insert", json!({"text": "s1"})).unwrap();
+
+    app.run("caret.docStart", json!({})).unwrap();
+    app.run("layout.differentFirstPage", json!({"value": true})).unwrap();
+    app.run("insert.editHeader", json!({"page": 0})).unwrap();
+    app.run("text.insert", json!({"text": "S0 First"})).unwrap();
+    app.run("insert.closeHeader", json!({})).unwrap();
+
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("layout.differentFirstPage", json!({"value": true})).unwrap();
+    app.run("insert.editHeader", json!({"page": 1})).unwrap();
+    app.run("layout.differentFirstPage", json!({"value": false})).unwrap();
+
+    let mut h = app_harness(app, vec2(1440.0, 900.0));
+    assert_eq!(h.state().ui.tab, "Header & Footer");
+    assert_eq!(
+        h.get_by_label(crate::tl!("Link to Previous")).accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "active Default slot of section 1 is linked"
+    );
+    h.get_by_label(crate::tl!("Link to Previous")).click();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.state().session.doc.sections()[1].1.headers.default.is_some(), "click unlinks section 1's active Default slot");
+    assert_eq!(h.state().session.doc.sections()[1].1.headers.first, None);
 }

@@ -60,7 +60,7 @@ fn tab(def: &CommandDef) -> &str {
 }
 
 /// Tabs that come up with the selection or a view, besides the engine's contextual ones; they share one Categories entry.
-const EXTRA_CONTEXT_TABS: [&str; 4] = ["Header & Footer", "Outlining", "Reading", "Read Mode"];
+const EXTRA_CONTEXT_TABS: [&str; 3] = ["Outlining", "Reading", "Read Mode"];
 
 fn in_tab<const N: usize>(def: &CommandDef) -> bool {
     tab(def) == TABS[N]
