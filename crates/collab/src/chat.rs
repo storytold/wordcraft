@@ -161,6 +161,19 @@ fn own(txn: &TransactionMut, id: &str, author: &str) -> Result<MapRef, String> {
 pub fn edit(txn: &mut TransactionMut, id: &str, author: &str, text: &str, at: i64) -> Result<(), String> {
     valid_text(text)?;
     let map = own(txn, id, author)?;
+    // The serialized chat part has the same limit as `send`; refuse before the write so a
+    // later DOCX save cannot reject the whole chat.
+    let size = {
+        let mut candidate = read(txn);
+        if let Some(m) = candidate.messages.iter_mut().find(|m| m.id == id) {
+            m.text = Some(text.to_string());
+            m.edited = Some(at);
+        }
+        candidate.to_part_bytes().len()
+    };
+    if size > MAX_PART_BYTES {
+        return Err(format!("The chat is too large: its serialized part would be {size} bytes (limit {MAX_PART_BYTES})"));
+    }
     map.insert(txn, "text", text);
     map.insert(txn, "edited", ms(at));
     Ok(())

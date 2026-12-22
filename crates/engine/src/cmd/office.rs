@@ -1164,6 +1164,7 @@ fn insert_paragraph(s: &mut Session, path: &Path, text: &str, after: bool) -> R<
     let before = guard.then(|| s.doc.clone());
     let len = para_len(s, path);
     let split = if after { Pos::new(StoryRef::Body, path.clone(), len) } else { Pos::new(StoryRef::Body, path.clone(), 0) };
+    crate::cmd::controls::check_edit(s, &split, &split).map_err(|e| OfficeError("AccessDenied", e.to_string()))?;
     // A structural split, not interactive Enter: `text.newParagraph` expands sample-text
     // formulas and would replace the document's existing text.
     // The structural split (not interactive Enter) also applies Track Changes to the paragraph

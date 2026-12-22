@@ -125,13 +125,13 @@ pub fn take() -> Vec<Pushed> {
 
 /// Takes only `plugin`'s messages (tests, and hosts that serve one plugin at a time).
 pub fn take_for(plugin: &str) -> Vec<Pushed> {
+    let mut q = crate::lock(queue());
     let mut out: Vec<Pushed> = {
         let mut lost = crate::lock(losses());
         let (mine, rest) = lost.drain(..).partition(|(p, _)| p == plugin);
         *lost = rest;
         mine.into_iter().map(|(plugin, generation)| Pushed { plugin, incoming: Incoming::SyncLost, generation }).collect()
     };
-    let mut q = crate::lock(queue());
     let (mine, rest): (VecDeque<Pushed>, VecDeque<Pushed>) = q.drain(..).partition(|p| p.plugin == plugin);
     QUEUED_BYTES.store(rest.iter().map(queued_size).sum(), Ordering::Relaxed);
     *q = rest;
