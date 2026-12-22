@@ -136,7 +136,11 @@ pub fn track(app: &mut WordApp) {
     let st = &app.collab.chat;
     if st.typed_at > 0.0 && (now - st.typed_at > TYPING_MS || st.draft.is_empty()) {
         app.collab.chat.typed_at = 0.0;
-        let _ = app.session.run("chat.typing", &json!({"typing": false}));
+        // The room belongs to its own document; ending typing through another document would
+        // close that room as if its document had been closed.
+        if app.collab.room.as_ref().is_some_and(|r| r.document == app.session.document_id()) {
+            let _ = app.session.run("chat.typing", &json!({"typing": false}));
+        }
     }
 }
 
