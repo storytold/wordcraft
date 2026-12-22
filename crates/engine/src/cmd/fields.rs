@@ -168,28 +168,30 @@ fn set_code(s: &mut Session, v: &Value) -> CmdResult {
 /// Ctrl+F11 / Ctrl+Shift+F11: lock or unlock the selected fields (a locked field keeps its result
 /// when fields update). A page number, page total or section number is drawn from the page it
 /// lands on while unlocked, whatever is stored: locking it stores what it shows now, the result
-/// it keeps from then on. Storing a result that differs from the one in the file changes the
-/// field's content, so it is refused in a content control whose contents can't be edited; with
-/// the lock alone the field would show the stored result, changing what the control shows. It is
-/// refused as well while the document tracks changes: the new result would replace the stored
-/// one with no revision to accept or reject. A field that stores what it shows already locks in
-/// both, since only its lock changes.
+/// it keeps from then on. Its lock decides what it shows, the stored result or the page's, here
+/// or on another page that repeats it: in a content control whose contents can't be edited it is
+/// neither locked nor unlocked. Storing a result that differs from the one in the file is refused
+/// as well while the document tracks changes: the new result would replace the stored one with
+/// no revision to accept or reject. A field that stores what it shows already locks there, since
+/// only its lock changes.
 fn set_locked(s: &mut Session, value: bool) -> CmdResult {
     let fields = selected(s);
     if fields.is_empty() {
         return Err(none_selected());
     }
+    let width = OBJ.len_utf8();
+    for f in fields.iter().filter(|f| f.end.is_none() && f.locked != value && wordcraft_layout::fields::keeps_locked_result(&f.instr)) {
+        super::controls::check_edit(s, &f.at, &Pos { off: f.at.off.saturating_add(width), ..f.at.clone() })?;
+    }
     let page_field = |f: &&FieldAt| value && !f.locked && f.end.is_none() && wordcraft_layout::fields::keeps_locked_result(&f.instr);
     let kept: Vec<FieldAt> = fields.iter().filter(page_field).cloned().collect();
     let texts: Vec<(Pos, String)> = kept.iter().map(|f| f.at.clone()).zip(shown_texts(s, &kept)?).collect();
     // Every result to store is checked before any field changes: all of them lock, or none.
-    let width = OBJ.len_utf8();
     for (at, shown) in &texts {
         let stored = matches!(s.doc.para_at(at).and_then(|p| p.object_at(at.off)), Some(InlineObject::Field { result, .. }) if result == shown);
         if stored {
             continue;
         }
-        super::controls::check_edit(s, at, &Pos { off: at.off.saturating_add(width), ..at.clone() })?;
         // Tracking is on here too where the document's protection enforces it.
         if s.doc.settings.track_changes {
             return Err(CmdError::Disabled(
@@ -273,14 +275,15 @@ fn field_text(s: &mut Session, f: &FieldAt, drawn: Option<&str>, section_pages: 
     let hint = s.page_hint;
     let l = s.page_layout();
     let page = l.caret_on(&f.at, hint).and_then(|c| l.pages.get(c.page));
-    // A body field is in the section its paragraph is in, whichever section the page starts in;
-    // a header's, footer's or note's goes with the page it is shown on.
+    // A body field is in the section its paragraph is in, whichever section the page starts in,
+    // and its page number is written that section's way; a header's, footer's or note's goes
+    // with the page it is shown on.
     let section = match (f.at.story, f.at.path.0.first()) {
         (StoryRef::Body, Some(&block)) => Some(s.doc.section_index_of(block as usize)),
         _ => page.map(|p| p.section),
     };
     let pages = u32::try_from(l.pages.len()).unwrap_or(u32::MAX);
-    let page_format = page.and_then(|p| s.doc.sections().get(p.section).map(|(_, sec)| sec.page_num_format)).unwrap_or_default();
+    let page_format = section.and_then(|si| s.doc.sections().get(si).map(|(_, sec)| sec.page_num_format)).unwrap_or_default();
     let (fn_name, fn_path) = s.resolved_filenames();
     // Counting a section's pages walks every page: only `SECTIONPAGES` shows the count.
     let counted = wordcraft_layout::fields::field_name(&instr) == "SECTIONPAGES";
@@ -662,8 +665,8 @@ mod tests {
 
     /// Hidden text is left out of the layout, so no page draws a field in it: it locks to what
     /// its place in the document gives it. In a section that starts on the page of the one before
-    /// it and runs onto a second page, that is the section's own number and both of its pages,
-    /// not the shared page's owner's.
+    /// it and runs onto a second page, that is the section's own number, its way of writing page
+    /// numbers and both of its pages, not the shared page's owner's.
     #[test]
     fn locking_a_hidden_page_field_keeps_its_own_section() {
         let mut s = Session::new(wordcraft_doc::Document::new());
@@ -677,21 +680,24 @@ mod tests {
         let fields = crate::Selection { anchor: from.clone(), focus: s.sel.focus.clone() };
         s.run("layout.break", &json!({"kind": "page"})).unwrap();
         s.run("text.insert", &json!({"text": "Three"})).unwrap();
+        // Only the second section writes its page numbers in roman numerals.
+        s.doc.last_section.page_num_format = wordcraft_doc::section::NumFormat::LowerRoman;
+        s.touch();
         s.sel = fields;
         s.run("format.hidden", &json!({})).unwrap();
         let l = s.page_layout();
         assert_eq!((l.pages.len(), l.pages.first().map(|p| p.section)), (2, Some(0)), "the second section starts on the first one's page");
         assert_eq!(l.shown_at(&from, 0), None, "the hidden field is not drawn");
         s.run("fields.lock", &json!({})).unwrap();
-        assert_eq!(results(&s, wordcraft_doc::StoryRef::Body), ["2", "1", "2"]);
+        assert_eq!(results(&s, wordcraft_doc::StoryRef::Body), ["2", "i", "2"]);
     }
 
-    /// A content control whose contents can't be edited keeps its fields' stored results: Lock
-    /// Fields is refused where it would store another one, and changes nothing, not even the
-    /// field outside the control it was asked to lock with it. A field already storing what it
-    /// shows locks there, as a field of any other kind does.
+    /// A content control whose contents can't be edited keeps what its page fields show: Lock
+    /// Fields is refused there and changes nothing, not even the field outside the control it
+    /// was asked to lock with it, whether or not the field stores what it shows already; and a
+    /// locked one is not unlocked, which would show the page in place of its result.
     #[test]
-    fn locking_does_not_rewrite_a_result_in_a_control_that_cant_be_edited() {
+    fn a_control_that_cant_be_edited_keeps_its_page_fields_lock() {
         let second = wordcraft_doc::Path::top(1);
         let fields = |s: &Session| {
             let field = |o: &InlineObject| if let InlineObject::Field { result, locked, .. } = o { Some((result.clone(), *locked)) } else { None };
@@ -716,17 +722,21 @@ mod tests {
         );
         assert!(s.run("fields.lock", &json!({})).is_err());
         assert_eq!(fields(&s), before, "nothing changed, in the control or outside it");
-        // Storing what it shows already, the field locks: only its lock changes.
-        for o in &mut s.doc.para_mut(wordcraft_doc::StoryRef::Body, &second).unwrap().objects {
-            if let InlineObject::Field { instr, result, .. } = o
-                && instr == "SECTION"
-            {
-                *result = "2".into();
+        // Storing what it shows already, and then locked: its lock is left as it is each time.
+        for lock in [false, true] {
+            for o in &mut s.doc.para_mut(wordcraft_doc::StoryRef::Body, &second).unwrap().objects {
+                if let InlineObject::Field { instr, result, locked, .. } = o
+                    && instr == "SECTION"
+                {
+                    *result = "2".into();
+                    *locked = lock;
+                }
             }
+            s.touch();
+            let before = fields(&s);
+            assert!(s.run(if lock { "fields.unlock" } else { "fields.lock" }, &json!({})).is_err(), "locked: {lock}");
+            assert_eq!(fields(&s), before, "locked: {lock}");
         }
-        s.touch();
-        s.run("fields.lock", &json!({})).unwrap();
-        assert_eq!(fields(&s).first(), Some(&("2".to_string(), true)));
     }
 
     /// While the document tracks changes, by the user's choice or because its protection
