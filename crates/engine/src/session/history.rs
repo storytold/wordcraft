@@ -261,16 +261,23 @@ impl Session {
 
     pub fn can_undo(&self) -> bool {
         if let Some(can) = crate::collab::room_undo(self, false) {
-            return can;
+            return can || self.formatting_available(false);
         }
         !self.history.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
         if let Some(can) = crate::collab::room_undo(self, true) {
-            return can;
+            return can || self.formatting_available(true);
         }
         !self.redo.is_empty()
+    }
+
+    fn formatting_available(&self, redo: bool) -> bool {
+        let Some(u) = (if redo { self.redo.last() } else { self.history.last() }) else { return false };
+        let mut current = self.doc.clone();
+        current.chat = u.doc.chat.clone();
+        current == u.doc && (u.pending != self.pending || u.sel != self.sel)
     }
 
     pub fn undo_label(&self) -> Option<&str> {
@@ -336,8 +343,7 @@ impl Session {
 
     /// Undoes a newest formatting-only step (pending format/selection changed, document same).
     pub(crate) fn undo_formatting_only(&mut self) -> bool {
-        let Some(u) = self.history.last() else { return false };
-        if u.doc != self.doc || (u.pending == self.pending && u.sel == self.sel) {
+        if !self.formatting_available(false) {
             return false;
         }
         self.undo()
@@ -345,8 +351,7 @@ impl Session {
 
     /// Redoes a newest formatting-only step.
     pub(crate) fn redo_formatting_only(&mut self) -> bool {
-        let Some(u) = self.redo.last() else { return false };
-        if u.doc != self.doc || (u.pending == self.pending && u.sel == self.sel) {
+        if !self.formatting_available(true) {
             return false;
         }
         self.redo()

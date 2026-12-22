@@ -725,23 +725,32 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
         s.collab.room = Some(r);
         return Some(Err(CmdError::Disabled(format!("{id}: {why}"))));
     }
-    // A formatting-only local step (pending caret formatting changed without document content)
-    // belongs to the local history; undo/redo it without touching the shared replica.
-    let local = if undo { s.undo_formatting_only() } else { s.redo_formatting_only() };
-    if local {
+    // Formatting-only local steps (pending caret formatting changed without document content)
+    // belong to the local history; undo/redo them without touching the shared replica, consuming
+    // up to the requested count before any shared steps.
+    let mut local_did = 0u64;
+    for _ in 0..steps {
+        let done = if undo { s.undo_formatting_only() } else { s.redo_formatting_only() };
+        if !done {
+            break;
+        }
+        local_did += 1;
+    }
+    if local_did > 0 && local_did == steps {
         r.pinned = None;
         s.collab.room = Some(r);
         let mut out = crate::cmd::sel_result(s).unwrap_or(Json::Null);
         if let Some(o) = out.as_object_mut() {
-            o.insert("undone".into(), json!(1));
+            o.insert(if undo { "undone" } else { "redone" }.into(), json!(local_did));
         }
         return Some(Ok(out));
     }
+    let steps = steps - local_did;
     // Anything not yet sent goes first (it becomes the step being undone); the selection is
     // kept as relative positions before the shared document changes.
     flush(s, &mut r, false);
     pin(&mut r, s);
-    let mut did = 0;
+    let mut did = local_did;
     let mut result = Ok(());
     for _ in 0..steps {
         let step = if undo { r.replica.undo() } else { r.replica.redo() };

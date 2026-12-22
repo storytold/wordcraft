@@ -929,7 +929,7 @@ impl Live {
                 self.out.push(Action::Status(tl!("Saved to Nextcloud").to_string()));
                 self.saved(true);
                 self.set_modified(s, modified);
-                self.saved_rev = (had_save_req && !server_modified && !newer && kept).then(|| s.rev());
+                self.saved_rev = (!server_modified && !newer && kept && (had_save_req || !s.dirty)).then(|| s.rev());
             }
             "saveFailed" => {
                 let msg = i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &text("message"))]);

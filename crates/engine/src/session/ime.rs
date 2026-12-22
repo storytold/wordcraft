@@ -82,10 +82,10 @@ impl Session {
     }
 
     /// Ends the batch and flushes the final document state once.
-    pub fn end_ime_batch(&mut self) {
+    pub fn end_ime_batch(&mut self, joins: bool) {
         self.ime_batch = false;
         if self.depth == 0 && self.collab.room.is_some() {
-            crate::collab::after_command(self, false);
+            crate::collab::after_command(self, joins);
         }
     }
 

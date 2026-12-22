@@ -174,21 +174,18 @@ impl WordApp {
             && let Some(path) = open_path.as_deref()
             && let Some(i) = self.plugin_open.iter().position(|d| d.path == path)
         {
-            Some(self.plugin_open.remove(i))
+            Some((i, self.plugin_open.remove(i)))
         } else {
             None
         };
         let r = self.execute_command(id, params, false);
-        if let Some(d) = deferred
+        if let Some((i, d)) = deferred
             && open_path.as_deref() == Some(d.path.as_str())
         {
-            self.plugin_open.push(d);
-        }
-        // Only a password retry completes the deferred add-in open here; ordinary opens of the
-        // same path belong to their own caller, while Save Changes completion runs through
-        // finish_closing's path (#8297).
-        if password_retry && let (Ok(v), Some(path)) = (&r, open_path) {
-            crate::plugin_ui::finish_pending_open(self, &path, v);
+            match &r {
+                Ok(v) => crate::plugin_ui::complete_deferred(self, d, v),
+                Err(_) => self.plugin_open.insert(i.min(self.plugin_open.len()), d),
+            }
         }
         r
     }

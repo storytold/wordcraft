@@ -1169,7 +1169,7 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
         let before_len = para_len(s, &insert_at.path);
         run(s, "edit.pasteText", json!({"text": text}))?;
         if !text.contains('\n') && !text.contains('\r') && s.sel.focus.path == insert_at.path {
-            let delta = para_len(s, &insert_at.path).saturating_sub(before_len) as isize;
+            let delta = para_len(s, &insert_at.path) as isize - before_len as isize;
             if delta != 0 {
                 note(Edit::Text(insert_at.path.clone(), insert_at.off, delta));
             }
