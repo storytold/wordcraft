@@ -1576,6 +1576,9 @@ fn snapshot(s: &mut Session, plugin: &str, params: &Json) -> Result<Json, wordcr
                 // writes it; `.docx` otherwise (craft-live then saves a copy beside the file).
                 let format = snapshot_format(params.get("format").and_then(Json::as_str));
                 let name = file_name_as(&base, format);
+                if let Ok(Some(refreshed)) = r.replica.refresh(&s.doc) {
+                    apply_refreshed(s, &mut r, refreshed, false);
+                }
                 let bytes = crate::io::save_bytes(&name, &s.doc).map_err(err)?;
                 out["file"] = json!(wordcraft_collab::b64_encode(&bytes));
                 out["name"] = json!(name);

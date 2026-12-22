@@ -456,7 +456,7 @@ pub(crate) fn open_cancelled_prompt(app: &mut WordApp, prompt: craft::ui::dialog
 /// After an add-in command the user ran (a ribbon button, a menu item, a dialog's OK): opens the
 /// file it asked for through File › Open's path (so unsaved changes are asked about first), then
 /// shows the dialog it asked for. A script running `plugins.run` gets both in the result instead.
-pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
+pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) -> Result<(), String> {
     // Protocol 2: the add-in (a transport) asks to start or join a live session.
     if let Some(j) = result.get("collab").and_then(|c| c.get("join")).filter(|j| j.is_object()) {
         let mut params = j.clone();
@@ -488,8 +488,8 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
                 let mut deferred = DeferredOpen { path: o.path.clone(), plugin: plugin.to_string(), read_only: o.read_only, dialog, prompt: None };
                 match app.run("file.open", params) {
                     Err(e) => {
-                        app.status(e);
-                        return;
+                        app.status(e.clone());
+                        return Err(e);
                     }
                     Ok(v) if v.get("pending").is_some() => {
                         // The open has not happened yet (a password prompt, say): show the
@@ -501,20 +501,20 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
                             // a second window's pending open (#8297).
                             app.plugin_open.push(deferred);
                         }
-                        return;
+                        return Ok(());
                     }
                     Ok(v) if v.get("done").and_then(Value::as_bool) == Some(false) || v.get("cancelled").and_then(Value::as_bool) == Some(true) => {
-                        return;
+                        return Ok(());
                     }
                     Ok(_) => {
                         apply_open_result(app, deferred);
-                        return;
+                        return Ok(());
                     }
                 }
             }
             Err(e) => {
-                app.status(e);
-                return;
+                app.status(e.clone());
+                return Err(e);
             }
         }
     }
@@ -524,6 +524,7 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
     if app.dialog.is_none() && app.plugin_open.is_empty() {
         app.collab.join_discard = None;
     }
+    Ok(())
 }
 
 /// Shows what add-ins answered document events with: a message on the status bar, an error as
@@ -978,7 +979,7 @@ mod tests {
         let (dir, path) = locked_doc("success");
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Open")), crate::Services::default());
         let before = app.session.document_id();
-        after_run(&mut app, "org.wordcraft.pending-open", &open_request(&path));
+        let _ = after_run(&mut app, "org.wordcraft.pending-open", &open_request(&path));
         assert!(app.dialog.is_none(), "the dialog waits for the open, not the save prompt or password box");
         assert!(!app.status.as_ref().is_some_and(|s| s.text.contains("opened this document for editing")), "no read-only notice before the open");
         // The password prompt's answer re-runs file.open with the password through `execute`.
@@ -995,7 +996,7 @@ mod tests {
     fn a_cancelled_open_discards_its_deferred_dialog_and_notice() {
         let (dir, path) = locked_doc("cancel");
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Open")), crate::Services::default());
-        after_run(&mut app, "org.wordcraft.pending-open", &open_request(&path));
+        let _ = after_run(&mut app, "org.wordcraft.pending-open", &open_request(&path));
         assert!(!app.plugin_open.is_empty(), "the open waits for the password prompt");
         let ctx = crate::test_harness::context();
         crate::dialogs::host::close_all(&mut app, &ctx);

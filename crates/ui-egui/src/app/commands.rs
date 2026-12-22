@@ -112,9 +112,11 @@ impl WordApp {
         {
             self.spelling_review = Some(crate::proofing_pane::SpellingForm::new(self, v.clone()));
         }
-        let r = system_clipboard::explain(self, id, r);
-        if let (Some(plugin), Ok(v)) = (&plugin, &r) {
-            crate::plugin_ui::after_run(self, plugin, v);
+        let mut r = system_clipboard::explain(self, id, r);
+        if let (Some(plugin), Ok(v)) = (&plugin, &r)
+            && let Err(e) = crate::plugin_ui::after_run(self, plugin, v)
+        {
+            r = Err(e);
         }
         // Check Accessibility shows its findings in the Accessibility pane, kept up to date there.
         if id == "file.accessibility" && r.is_ok() {
