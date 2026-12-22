@@ -163,7 +163,9 @@ impl Recorder<'_> {
         while let (Some((x, pb)), Some((y, pa))) = (rb.get(i), ra.get(j)) {
             let (from, to) = (x.start.max(y.start), x.end.min(y.end));
             // Formatting text the author is inserting themselves changes the insertion, as in Word.
-            let own_insert = pa.ins.and_then(|i| self.revisions.get(i as usize)).is_some_and(|r| r.author == self.author);
+            // In Compare mode a run's `ins` is the revised document's own pending insertion and
+            // indexes that document's revision list, so it is never the comparing author's.
+            let own_insert = !self.clear_prior && pa.ins.and_then(|i| self.revisions.get(i as usize)).is_some_and(|r| r.author == self.author);
             if from < to
                 && !own_insert
                 && let Some(want) = self.change(*pb, *pa, CharProps::formatting, |c| &c.fmt_change)
@@ -231,9 +233,11 @@ impl Recorder<'_> {
     }
 
     /// Record the formatting changes between one original and one revised block: a paragraph with
-    /// the same text, or a table whose row count and grid match. The table's gate is per row, not
-    /// all-or-nothing: every row's own properties are compared, and only a row whose cell count
-    /// differs has its cells skipped, while the other rows' cells are still compared.
+    /// the same text, or a table whose row count matches (and, outside Compare, whose grid does). The
+    /// table's gate is per row, not all-or-nothing: every row's own properties are compared, and only
+    /// a row whose cells don't line up (a different count, or in Compare with a different grid,
+    /// different spans or vertical merges) has its cells skipped, while the other rows' cells are
+    /// still compared.
     fn block(&mut self, before: &Arc<Block>, after: &mut Arc<Block>, depth: usize) {
         if depth > MAX_DEPTH {
             return;
@@ -244,7 +248,10 @@ impl Recorder<'_> {
                     self.para(pb, pa);
                 }
             }
-            (Block::Table(tb), Block::Table(ta)) if tb.rows.len() == ta.rows.len() && tb.grid == ta.grid => {
+            // Compare adopts the revised table whole, so its own and its rows' properties are compared
+            // even when the grid differs (a grid change is not formatting and stays as revised);
+            // a command's table keeps its grid, so the editing path still requires it to match.
+            (Block::Table(tb), Block::Table(ta)) if tb.rows.len() == ta.rows.len() && (self.clear_prior || tb.grid == ta.grid) => {
                 let Block::Table(ta) = Arc::make_mut(after) else { return };
                 if let Some(Replacement(w)) = self.change(&tb.props, &ta.props, strip_table, |t| &t.fmt_change) {
                     ta.props.fmt_change = w;
@@ -253,12 +260,24 @@ impl Recorder<'_> {
                     if let Some(Replacement(w)) = self.row_change(&rb.props, &ra.props) {
                         ra.props.fmt_change = w;
                     }
-                    if rb.cells.len() != ra.cells.len() {
+                    // Cells pair by position, so they must line up: the same count, and where the
+                    // grid differs, the same spans and vertical merges too.
+                    let aligned = rb.cells.len() == ra.cells.len()
+                        && (tb.grid == ta.grid
+                            || rb.cells.iter().zip(&ra.cells).all(|(x, y)| x.props.span == y.props.span && x.props.vmerge == y.props.vmerge));
+                    if !aligned {
                         continue;
                     }
                     for (cb, ca) in rb.cells.iter().zip(ra.cells.iter_mut()) {
                         // Merges are structure, not formatting: span and vertical merge stay out.
-                        if let Some(Replacement(w)) = self.change(&cb.props, &ca.props, strip_cell, |c| &c.fmt_change) {
+                        // Where the grid differs, a cell's width follows it (a resized column) and is not a
+                        // formatting change; the snapshot keeps the live width so Reject leaves it alone.
+                        let regridded = tb.grid != ta.grid;
+                        let strip = if regridded { strip_cell_ungridded } else { strip_cell };
+                        if let Some(Replacement(mut w)) = self.change(&cb.props, &ca.props, strip, |c| &c.fmt_change) {
+                            if let Some(ch) = w.as_mut().filter(|_| regridded) {
+                                ch.old.width = ca.props.width;
+                            }
                             ca.props.fmt_change = w;
                         }
                         self.blocks(&cb.blocks, &mut ca.blocks, depth + 1);
@@ -406,6 +425,10 @@ pub(crate) fn with_row_offsets(mut snapshot: RowProps, live: &RowProps) -> RowPr
 fn strip_cell(c: &CellProps) -> CellProps {
     CellProps { fmt_change: None, merge_change: None, span: 0, vmerge: VMerge::None, ..c.clone() }
 }
+/// [`strip_cell`] for cells of a table whose grid changed: their preferred width follows the grid.
+fn strip_cell_ungridded(c: &CellProps) -> CellProps {
+    CellProps { width: None, ..strip_cell(c) }
+}
 fn strip_section(s: &SectionProps) -> SectionProps {
     SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..s.clone() }
 }
@@ -497,31 +520,28 @@ pub(crate) fn record_para_props(s: &mut Session, story: StoryRef, path: &Path, b
     Ok(())
 }
 
-/// Whether `p` carries any tracked revision metadata (run or paragraph-mark `ins`/`del`/`fmt_change`,
-/// paragraph `fmt_change`/`num_change`, or embedded section `fmt_change`).
+/// Whether `p` carries any tracked formatting record (run or paragraph-mark `fmt_change`, paragraph
+/// `fmt_change`/`num_change`, or embedded section `fmt_change`). Pending insertions and deletions
+/// (`ins`/`del`) are text revisions, not formatting records, and do not count.
 fn para_has_revisions(p: &Paragraph) -> bool {
-    p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some() || r.props.fmt_change.is_some())
-        || p.mark.ins.is_some()
-        || p.mark.del.is_some()
+    p.runs.iter().any(|r| r.props.fmt_change.is_some())
         || p.mark.fmt_change.is_some()
         || p.props.fmt_change.is_some()
         || p.props.num_change.is_some()
         || p.section.as_deref().is_some_and(|s| s.fmt_change.is_some())
 }
 
-/// Clears all tracked revision metadata from `p` (runs, paragraph mark, paragraph props, numbering
-/// change, and embedded section) without altering visible formatting.
+/// Clears the tracked formatting records from `p` (run and paragraph-mark `fmt_change`, paragraph
+/// `fmt_change`, numbering change, and embedded section `fmt_change`) without altering visible
+/// formatting. Pending insertions and deletions (`ins`/`del`) on runs and the paragraph mark are
+/// kept: they are the revised document's own text revisions, not formatting records.
 pub(crate) fn clear_para_revisions(p: &mut Paragraph) {
     if !para_has_revisions(p) {
         return;
     }
     for r in &mut p.runs {
-        r.props.ins = None;
-        r.props.del = None;
         r.props.fmt_change = None;
     }
-    p.mark.ins = None;
-    p.mark.del = None;
     p.mark.fmt_change = None;
     p.props.fmt_change = None;
     p.props.num_change = None;
@@ -533,7 +553,7 @@ pub(crate) fn clear_para_revisions(p: &mut Paragraph) {
 }
 
 /// Whether `b` (a paragraph, table, or any nested block inside table cells at any depth) carries
-/// any tracked revision record.
+/// any tracked formatting record.
 fn block_has_revisions(b: &Block) -> bool {
     let mut stack = vec![b];
     while let Some(cur) = stack.pop() {
@@ -566,9 +586,10 @@ fn block_has_revisions(b: &Block) -> bool {
     false
 }
 
-/// Clears every tracked revision record in `b` (paragraphs, runs, marks, embedded sections, tables,
+/// Clears every tracked formatting record in `b` (paragraphs, runs, marks, embedded sections, tables,
 /// rows including per-row `exceptions`, cells, and nested blocks at any depth) without altering
-/// visible properties. No-op (without cloning `Arc`) when none are present.
+/// visible properties. Pending insertions and deletions on runs and marks are kept. No-op (without
+/// cloning `Arc`) when no formatting record is present.
 pub(crate) fn clear_block_revisions(b: &mut Arc<Block>) {
     if !block_has_revisions(b) {
         return;
@@ -600,8 +621,9 @@ pub(crate) fn clear_block_revisions(b: &mut Arc<Block>) {
 }
 
 /// Compare Documents: record how paragraph `new` (the revised version, same text) is formatted
-/// differently from `old` as tracked formatting changes by `author`. Pre-existing revision records
-/// on `new` are cleared before comparison, and pre-existing records on `old` are never copied over.
+/// differently from `old` as tracked formatting changes by `author`. Pre-existing formatting records
+/// on `new` are cleared before comparison (its pending insertions and deletions are kept), and
+/// pre-existing records on `old` are never copied over.
 pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions: &mut Vec<Revision>, author: &str, date: &str) {
     clear_para_revisions(new);
     let mut r = Recorder {
@@ -619,11 +641,11 @@ pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions
 /// Compare Documents: record how block `new` (the revised version) is formatted differently from
 /// `old` as tracked formatting changes by `author`: a paragraph's runs, mark, properties, and
 /// embedded section, or a matched table's, rows' and cells' properties (`w:sectPrChange`,
-/// `w:tblPrChange`, `w:trPrChange`, `w:tcPrChange`). Pre-existing revision records on `new` (at
-/// any nesting depth) are cleared before comparison, and pre-existing records on `old` are never
+/// `w:tblPrChange`, `w:trPrChange`, `w:tcPrChange`). Pre-existing formatting records on `new` (at
+/// any nesting depth) are cleared before comparison (pending insertions and deletions are kept), and pre-existing records on `old` are never
 /// copied over, so any surviving `fmt_change` is always one Compare created. A table is compared
-/// when its row count and grid match; each row's properties are compared even when another row's
-/// cell count differs (only that row's cells are then skipped).
+/// when its row count matches, whatever its grid; each row's properties are compared even when
+/// another row's cells don't line up (only that row's cells are then skipped).
 pub(crate) fn compare_block(old: &Arc<Block>, new: &mut Arc<Block>, depth: usize, revisions: &mut Vec<Revision>, author: &str, date: &str) {
     clear_block_revisions(new);
     let mut r = Recorder {
@@ -952,15 +974,10 @@ pub fn row_diff(r: &RowProps) -> Vec<Value> {
         .unwrap_or_default()
 }
 pub fn cell_diff(c: &CellProps) -> Vec<Value> {
-    c.fmt_change
-        .as_ref()
-        .map(|ch| {
-            diff(
-                &CellProps { fmt_change: None, merge_change: None, ..ch.old.clone() },
-                &CellProps { fmt_change: None, merge_change: None, ..c.clone() },
-            )
-        })
-        .unwrap_or_default()
+    // Merges are the table's structure, not formatting (`resolve_cell` keeps the live ones), and a
+    // Compare snapshot stores them stripped: neither side lists them.
+    let plain = |p: &CellProps| CellProps { fmt_change: None, merge_change: None, span: 0, vmerge: VMerge::None, ..p.clone() };
+    c.fmt_change.as_ref().map(|ch| diff(&plain(&ch.old), &plain(c))).unwrap_or_default()
 }
 
 #[cfg(test)]

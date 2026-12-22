@@ -301,13 +301,26 @@ fn diff_notes(
     }
 }
 
-/// Clears tracked revision metadata from a block tree so foreign revision indices from `revised`
-/// never leak into the comparison result document.
+/// Clears all tracked revision metadata from a paragraph, pending insertions and deletions
+/// included, so foreign revision indices from `revised` never leak into the comparison result
+/// document.
+fn strip_para_revisions(p: &mut Paragraph) {
+    for r in &mut p.runs {
+        r.props.ins = None;
+        r.props.del = None;
+    }
+    p.mark.ins = None;
+    p.mark.del = None;
+    clear_para_revisions(p);
+}
+
+/// Clears all tracked revision metadata (pending insertions and deletions included) from a block
+/// tree so foreign revision indices from `revised` never leak into the comparison result document.
 fn strip_block_revisions(b: &mut Block) {
     let mut stack = vec![b];
     while let Some(block) = stack.pop() {
         match block {
-            Block::Para(p) => clear_para_revisions(p),
+            Block::Para(p) => strip_para_revisions(p),
             Block::Table(t) => {
                 t.props.fmt_change = None;
                 for row in &mut t.rows {
@@ -420,8 +433,9 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
                         let mut p = pb.clone();
-                        // `revised.revisions` is not imported into `doc.revisions`, so source
-                        // revision marks must be cleared before formatting comparison or output.
+                        // `revised.revisions` is not imported into `doc.revisions`, so the source's
+                        // formatting records must be cleared before formatting comparison or output.
+                        // Its pending insertions and deletions stay: the text is its own.
                         clear_para_revisions(&mut p);
                         if ctx.opts.formatting && pa.text == pb.text {
                             let baseline = p.clone();
@@ -1374,7 +1388,7 @@ fn diff_matched_table(
         if let Some(x) = a.or(b) {
             let mut kept = x.clone();
             if a.is_none() {
-                clear_block_revisions(&mut kept);
+                strip_block_revisions(Arc::make_mut(&mut kept));
             }
             out.push(kept);
         }

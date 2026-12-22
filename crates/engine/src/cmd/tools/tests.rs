@@ -1761,6 +1761,29 @@ fn compare_keeps_the_revised_instruction_of_a_field_whose_result_is_unchanged() 
     assert_eq!(fields(&reopened), want);
 }
 
+/// A revised paragraph's pending tracked deletion survives Compare on a matched paragraph: only
+/// its formatting records are cleared, so Accept All still removes the deleted text.
+#[test]
+fn compare_keeps_pending_deletions_on_a_matched_paragraph() {
+    let orig = Document::from_text("Hello brave world.");
+    let mut rev = Document::from_text("Hello brave world.");
+    rev.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Other", ""));
+    rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().format("Hello ".len(), "Hello brave ".len(), &|c| c.del = Some(0)).unwrap();
+    let path = std::env::temp_dir().join(format!("wc-compare-pending-del-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+
+    let mut s = Session::new(orig);
+    let res = s.run("review.compare", &json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path);
+    res.unwrap();
+
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert!(p.runs.iter().any(|r| r.props.del.is_some()), "the pending deletion is kept");
+    let mut accepted = Session::new(s.doc.clone());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(accepted.doc.plain_text(StoryRef::Body), "Hello world.");
+}
+
 #[test]
 fn compare_strips_source_revisions_when_keeping_a_revised_field_instruction() {
     fn with_if(instr: &str) -> Document {
@@ -1801,9 +1824,12 @@ fn compare_strips_source_revisions_when_keeping_a_revised_field_instruction() {
     assert_eq!(res["changes"], 0);
 
     let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
-    assert!(p.runs.iter().all(|r| r.props.ins.is_none() && r.props.del.is_none() && r.props.fmt_change.is_none()));
-    assert!(p.mark.ins.is_none() && p.mark.del.is_none() && p.mark.fmt_change.is_none());
+    // Formatting records of the source never carry over; its pending insertion and deletion do.
+    assert!(p.runs.iter().all(|r| r.props.fmt_change.is_none()));
+    assert!(p.mark.fmt_change.is_none());
     assert!(p.props.fmt_change.is_none() && p.props.num_change.is_none());
+    assert!(p.runs.iter().any(|r| r.props.ins.is_some()), "the source's pending insertion is kept");
+    assert!(p.runs.iter().any(|r| r.props.del.is_some()), "the source's pending deletion is kept");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Status: Done today.");
     let field_info: Vec<(String, String)> = p
         .objects
@@ -1818,8 +1844,13 @@ fn compare_strips_source_revisions_when_keeping_a_revised_field_instruction() {
     let mut accepted = Session::new(s.doc.clone());
     s.run("review.rejectAll", &json!({})).unwrap();
     accepted.run("review.acceptAll", &json!({})).unwrap();
+    // The kept insertion and deletion resolve as pending revisions: Accept All drops the deleted
+    // text and Reject All the inserted text. Either way the revised field instruction stays.
+    let accepted_text = accepted.doc.plain_text(StoryRef::Body);
+    assert!(accepted_text.starts_with("Status: ") && !accepted_text.contains("today"), "{accepted_text}");
+    let rejected_text = s.doc.plain_text(StoryRef::Body);
+    assert!(rejected_text.contains("today") && !rejected_text.contains("Status"), "{rejected_text}");
     for (label, doc) in [("rejectAll", &s.doc), ("acceptAll", &accepted.doc)] {
-        assert_eq!(doc.plain_text(StoryRef::Body), "Status: Done today.", "{label}");
         let resolved_p = doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
         let resolved_fields: Vec<(String, String)> = resolved_p
             .objects
@@ -3702,6 +3733,55 @@ fn table_doc(f: impl FnOnce(&mut wordcraft_doc::table::Table)) -> Document {
     d
 }
 
+/// A matched table whose grid differs still has its property changes recorded: a cell's shading
+/// change is a `w:tcPrChange` that Reject undoes, and the revised grid stays as it is.
+#[test]
+fn compare_records_property_changes_of_a_matched_table_whose_grid_differs() {
+    use wordcraft_doc::props::Rgb;
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let doc = |grid: f32, shading: Option<Rgb>| {
+        let mut cell = Cell::with_text("A");
+        cell.props.shading = shading;
+        let t = Table { grid: vec![grid], rows: vec![Row { cells: vec![cell], ..Default::default() }], ..Default::default() };
+        let mut d = Document::from_text("x");
+        d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+        d
+    };
+    let (mut s, r) = compare_saved("grid_differs", doc(100.0, Some(Rgb(0, 0xFF, 0))), &doc(120.0, Some(Rgb(0xFF, 0, 0))), json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    let t = s.doc.body[0].as_table().unwrap();
+    assert!(t.rows[0].cells[0].props.fmt_change.is_some(), "the cell's shading change is tracked");
+    let revised_grid = t.grid.clone();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t = s.doc.body[0].as_table().unwrap();
+    assert_eq!(t.rows[0].cells[0].props.shading, Some(Rgb(0, 0xFF, 0)), "Reject restores the original shading");
+    assert_eq!(t.grid, revised_grid, "the revised grid stays");
+}
+
+/// A shading-only change on a cell that spans columns lists the shading, not the span (a merge is
+/// structure; a Compare record stores it stripped).
+#[test]
+fn compare_does_not_list_a_cells_unchanged_span_as_a_property_change() {
+    use wordcraft_doc::props::Rgb;
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let doc = |shading: Option<Rgb>| {
+        let mut cell = Cell::with_text("A");
+        cell.props.span = 2;
+        cell.props.shading = shading;
+        let t = Table { grid: vec![100.0, 100.0], rows: vec![Row { cells: vec![cell], ..Default::default() }], ..Default::default() };
+        let mut d = Document::from_text("x");
+        d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+        d
+    };
+    let (mut s, r) = compare_saved("span_unchanged", doc(None), &doc(Some(Rgb(0xFF, 0, 0))), json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    let list = s.run("review.changes", &json!({})).unwrap();
+    let props: Vec<&str> =
+        list.as_array().unwrap().iter().flat_map(|c| c["props"].as_array().into_iter().flatten()).filter_map(|p| p["prop"].as_str()).collect();
+    assert!(props.contains(&"shading"), "{list}");
+    assert!(!props.contains(&"span"), "{list}");
+}
+
 /// A cell's shading/width/borders-only change: the table survives as one table, the cell gets a
 /// `w:tcPrChange` (so Reject restores the original properties and Accept keeps the revised ones).
 #[test]
@@ -3936,11 +4016,12 @@ fn compare_uses_the_imported_files_page_layout_only_when_the_format_provides_it(
     let docx = crate::io::save_bytes("revised.docx", &revised).unwrap();
     let mut utf32 = vec![0xff, 0xfe, 0, 0];
     utf32.extend("Same text.".chars().flat_map(|c| (c as u32).to_le_bytes()));
-    let cases: [(&str, &[u8], bool); 7] = [
+    let cases: [(&str, &[u8], bool); 8] = [
         ("utf32", &utf32, false),
         ("utf32.log", &utf32, false),
         ("utf32.txt", &utf32, false),
         ("markdown.md", b"**Same text.**", false),
+        ("page.html", b"<!DOCTYPE html><html><body><p>Same text.</p></body></html>", false),
         ("web.doc", b"<!DOCTYPE html><html><body><p>Same text.</p></body></html>", false),
         ("document", &docx, true),
         ("document.log", &docx, true),
@@ -5502,14 +5583,12 @@ fn compare_revised_multiple_prior_property_changes_do_not_dangle_or_misbind() {
 // (`Op::Same`), embedded sections, and matched table-cell paragraphs.
 // ============================================================================================
 
-fn assert_no_para_revisions(doc: &Document, p: &Paragraph, label: &str) {
+/// No tracked formatting record of the source survives on `p`. Pending insertions and deletions
+/// (`ins`/`del`) are not formatting records: Compare keeps them.
+fn assert_no_para_fmt_records(doc: &Document, p: &Paragraph, label: &str) {
     for (i, r) in p.runs.iter().enumerate() {
-        assert!(r.props.ins.is_none(), "{label}: runs[{i}].props.ins leaked: {:?}", r.props.ins);
-        assert!(r.props.del.is_none(), "{label}: runs[{i}].props.del leaked: {:?}", r.props.del);
         assert!(r.props.fmt_change.is_none(), "{label}: runs[{i}].props.fmt_change leaked: {:?}", r.props.fmt_change);
     }
-    assert!(p.mark.ins.is_none(), "{label}: mark.ins leaked: {:?}", p.mark.ins);
-    assert!(p.mark.del.is_none(), "{label}: mark.del leaked: {:?}", p.mark.del);
     assert!(p.mark.fmt_change.is_none(), "{label}: mark.fmt_change leaked: {:?}", p.mark.fmt_change);
     assert!(p.props.fmt_change.is_none(), "{label}: props.fmt_change leaked: {:?}", p.props.fmt_change);
     assert!(p.props.num_change.is_none(), "{label}: props.num_change leaked: {:?}", p.props.num_change);
@@ -5519,8 +5598,8 @@ fn assert_no_para_revisions(doc: &Document, p: &Paragraph, label: &str) {
     let _ = doc;
 }
 
-/// Matched paragraph (`Op::Same`): foreign revised-side run `fmt_change`/`ins`/`del`, paragraph
-/// mark `fmt_change`/`ins`, paragraph props `fmt_change`/`num_change` are cleared at adoption
+/// Matched paragraph (`Op::Same`): foreign revised-side run and paragraph-mark `fmt_change` and
+/// paragraph props `fmt_change`/`num_change` are cleared at adoption
 /// across both DOCX and native JSON inputs, with zero false changes and clean Accept/Reject All.
 #[test]
 fn compare_clears_revised_prior_revisions_on_matched_paragraph() {
@@ -5551,7 +5630,6 @@ fn compare_clears_revised_prior_revisions_on_matched_paragraph() {
     let make_rev = || {
         let mut p = Paragraph::with_text("Same text", CharProps { bold: Some(true), ..Default::default() });
         p.runs[0].props.fmt_change = PropChange::boxed(0, CharProps { bold: Some(false), ..Default::default() });
-        p.runs[0].props.ins = Some(1);
         p.mark.italic = Some(true);
         p.mark.fmt_change = PropChange::boxed(2, CharProps { italic: Some(false), ..Default::default() });
         p.props.align = Some(Align::Center);
@@ -5570,20 +5648,18 @@ fn compare_clears_revised_prior_revisions_on_matched_paragraph() {
     // 1. DOCX round-trip (combined misbind + dangling indices).
     let (s_docx, r_docx) = compare_saved("para_clear_docx", make_orig(), &make_rev(), json!({"author": "Comparer"}));
     assert_eq!(r_docx["changes"], 0, "matching live props with foreign para revisions is zero changes: {r_docx}");
-    assert_no_para_revisions(&s_docx.doc, s_docx.doc.body[0].as_para().unwrap(), "docx");
+    assert_no_para_fmt_records(&s_docx.doc, s_docx.doc.body[0].as_para().unwrap(), "docx");
 
-    // 2. Native JSON with run `del`, `mark.ins`, and `props.num_change` at dangling index 5.
+    // 2. Native JSON with `props.num_change` at dangling index 5.
     let mut rev_json = make_rev();
     if let Block::Para(p) = Arc::make_mut(&mut rev_json.body[0]) {
-        p.runs[0].props.del = Some(4);
-        p.mark.ins = Some(4);
         p.props.num_change = Some(Box::new(NumChange { rev: 5, original: "1.".into() }));
     }
     rev_json.revisions.push(prior_rev(RevisionKind::Delete, 5));
     rev_json.revisions.push(prior_rev(RevisionKind::Format, 6));
     let (s_json, r_json) = compare_saved_json("para_clear_json", make_orig(), &rev_json, json!({"author": "Comparer"}));
     assert_eq!(r_json["changes"], 0, "matching live props (json) is zero changes: {r_json}");
-    assert_no_para_revisions(&s_json.doc, s_json.doc.body[0].as_para().unwrap(), "json");
+    assert_no_para_fmt_records(&s_json.doc, s_json.doc.body[0].as_para().unwrap(), "json");
 
     let mut rej = Session::new(s_json.doc.clone());
     rej.run("review.rejectAll", &json!({})).unwrap();
@@ -5720,9 +5796,10 @@ fn compare_diff_table_excludes_row_grid_offsets_from_row_revisions() {
     assert_eq!(rej_row.props.grid_before, 1);
     assert_eq!(rej_row.props.w_before, Some(80.0));
 }
-/// A pre-existing revised-side `run.ins = Some(0)` must not collide with Compare's own `Insert`
-/// revision at index 0 (`own_insert` check in `Recorder::para`) and suppress recording a real
-/// formatting difference on the same run.
+/// A pre-existing revised-side `run.ins = Some(0)` is the revised document's own pending
+/// insertion: it is kept, and it must not be mistaken for Compare's own `Insert` revision at
+/// index 0 (`own_insert` check in `Recorder::para`) and suppress recording a real formatting
+/// difference on the same run.
 #[test]
 fn compare_matched_paragraph_run_ins_does_not_suppress_real_fmt_diff() {
     let orig = {
@@ -5748,16 +5825,11 @@ fn compare_matched_paragraph_run_ins_does_not_suppress_real_fmt_diff() {
     let (s, r) = compare_saved("para_ins_no_suppress", orig, &rev, json!({"author": "Comparer"}));
     assert_eq!(r["changes"], 1, "bold diff must be recorded: {r}");
     let p = s.doc.body[0].as_para().unwrap();
-    assert!(p.runs[0].props.ins.is_none(), "foreign run.ins must be cleared");
+    assert!(p.runs[0].props.ins.is_some(), "the revised document's pending insertion is kept");
     let ch = p.runs[0].props.fmt_change.as_ref().expect("real bold diff must not be suppressed");
     let rev_rec = s.doc.revisions.get(ch.rev as usize).expect("rev in range");
     assert_eq!(rev_rec.kind, RevisionKind::Format);
     assert_eq!(rev_rec.author, "Comparer");
-
-    let mut rej = Session::new(s.doc.clone());
-    rej.run("review.rejectAll", &json!({})).unwrap();
-    assert_eq!(rej.doc.plain_text(StoryRef::Body), "Same text");
-    assert!(rej.doc.body[0].as_para().unwrap().runs[0].props.bold.is_none());
 }
 
 /// Foreign revised-side paragraph revisions are cleared even when `compare_formatting` is skipped
@@ -5797,7 +5869,7 @@ fn compare_clears_revised_prior_revisions_when_formatting_off_or_case_folded() {
     // 1. formatting: false -> all foreign revisions cleared, zero changes.
     let (s_off, r_off) = compare_saved_json("para_fmt_off", make_orig(), &make_rev("Same text"), json!({"author": "Comparer", "formatting": false}));
     assert_eq!(r_off["changes"], 0);
-    assert_no_para_revisions(&s_off.doc, s_off.doc.body[0].as_para().unwrap(), "formatting=false");
+    assert_no_para_fmt_records(&s_off.doc, s_off.doc.body[0].as_para().unwrap(), "formatting=false");
 
     // 2. caseChanges: false with differing case -> compare_formatting skipped, foreign revisions cleared.
     let (s_cf, r_cf) = compare_saved_json(
@@ -5807,7 +5879,7 @@ fn compare_clears_revised_prior_revisions_when_formatting_off_or_case_folded() {
         json!({"author": "Comparer", "caseChanges": false, "formatting": true}),
     );
     assert_eq!(r_cf["changes"], 0);
-    assert_no_para_revisions(&s_cf.doc, s_cf.doc.body[0].as_para().unwrap(), "caseChanges=false");
+    assert_no_para_fmt_records(&s_cf.doc, s_cf.doc.body[0].as_para().unwrap(), "caseChanges=false");
 
     // 3. formatting: true -> real formatting differences recorded under Comparer, clean Accept/Reject.
     let (s_on, r_on) = compare_saved_json("para_fmt_on", make_orig(), &make_rev("Same text"), json!({"author": "Comparer", "formatting": true}));
@@ -5867,7 +5939,7 @@ fn compare_clears_revised_prior_section_fmt_change_on_matched_paragraph() {
     };
     let (s1, r1) = compare_saved_json("sect_both_clear", orig_both, &rev_both, json!({"author": "Comparer"}));
     assert_eq!(r1["changes"], 0);
-    assert_no_para_revisions(&s1.doc, s1.doc.body[0].as_para().unwrap(), "sect_both");
+    assert_no_para_fmt_records(&s1.doc, s1.doc.body[0].as_para().unwrap(), "sect_both");
 
     // 2. Only revised paragraph carries an embedded section with foreign fmt_change.
     let orig_none = {
@@ -5880,7 +5952,7 @@ fn compare_clears_revised_prior_section_fmt_change_on_matched_paragraph() {
     };
     let (s2, r2) = compare_saved_json("sect_rev_only_clear", orig_none, &rev_both, json!({"author": "Comparer"}));
     assert_eq!(r2["changes"], 0);
-    assert_no_para_revisions(&s2.doc, s2.doc.body[0].as_para().unwrap(), "sect_rev_only");
+    assert_no_para_fmt_records(&s2.doc, s2.doc.body[0].as_para().unwrap(), "sect_rev_only");
 
     // 3. Final section: original has a pending fmt_change while revised matches live landscape=true.
     let mut orig_last = Document::from_text("Same");
@@ -5935,7 +6007,7 @@ fn compare_clears_revised_prior_para_revisions_inside_table_cells() {
     assert_eq!(r1["changes"], 0, "matched table cell with foreign para revisions is zero changes: {r1}");
     let t1 = s1.doc.body[0].as_table().unwrap();
     assert!(t1.rows[0].cells[0].props.fmt_change.is_none());
-    assert_no_para_revisions(&s1.doc, t1.rows[0].cells[0].blocks[0].as_para().unwrap(), "matched_table_cell");
+    assert_no_para_fmt_records(&s1.doc, t1.rows[0].cells[0].blocks[0].as_para().unwrap(), "matched_table_cell");
 
     // 2. Cell-diff table (`diff_table` path triggered by differing media in cell[0][0]).
     let make_diff_doc = |pic: &[u8], with_foreign: bool| -> Document {
@@ -5967,7 +6039,7 @@ fn compare_clears_revised_prior_para_revisions_inside_table_cells() {
         compare_saved_json("cell_para_diff_table", make_diff_doc(b"orig", false), &make_diff_doc(b"rev", true), json!({"author": "Comparer"}));
     let t2 = s2.doc.body[0].as_table().unwrap();
     assert!(t2.rows[0].cells[0].props.fmt_change.is_some());
-    assert_no_para_revisions(&s2.doc, t2.rows[0].cells[1].blocks[0].as_para().unwrap(), "diff_table_cell");
+    assert_no_para_fmt_records(&s2.doc, t2.rows[0].cells[1].blocks[0].as_para().unwrap(), "diff_table_cell");
 }
 
 /// Structural row grid offsets (`grid_before`/`w_before`/`grid_after`/`w_after`) must not be
