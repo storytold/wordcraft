@@ -754,7 +754,8 @@ impl FontDb {
     /// so the caller looks again.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn checked(&self, face: &super::FontFace) -> bool {
-        // Faces made from the bytes (named instances, or faces a check made again) fit them.
+        // Faces made from the bytes (named instances, or faces a check made again) fit them, and so
+        // do those left out that joined them.
         let (FontBytes::File(file), Some(_)) = (&face.bytes, &face.described) else { return true };
         file.listed_faces_fit(|| {
             let real = check_faces(FontBytes::File(file.clone()));
@@ -825,25 +826,37 @@ impl FontDb {
         self.fonts_changed();
     }
 
-    /// List again, whole, the catalogued files with a face that was left out as a duplicate of one in
-    /// `stale` (faces replaced or dropped now) and whose family and style nothing has any more.
+    /// List whole the catalogued files with a face that was left out as a duplicate of one in `stale`
+    /// (faces replaced or dropped now) and whose family and style nothing has any more. The faces of
+    /// such a file that are listed stay as they are.
     #[cfg(not(target_arch = "wasm32"))]
     fn list_left_out(&self, user: &mut UserFonts, faces: &mut Vec<Arc<super::FontFace>>, stale: &[Arc<super::FontFace>]) {
         let Some(dir) = user.dir.clone() else { return };
         let has = |among: &[Arc<super::FontFace>], r: &catalog::FaceRecord| {
             among.iter().any(|f| f.family.eq_ignore_ascii_case(&r.family) && f.style.eq_ignore_ascii_case(&r.style))
         };
-        let again: Vec<Listed> = user
+        let left_out: Vec<Listed> = user
             .entries
             .iter()
             .filter(|e| e.faces.iter().any(|r| has(stale, r) && !has(faces, r)))
             .filter_map(|e| Some(Listed { file: e.file.clone(), path: dir.join(e.name()?), stamp: Some(e.stamp), faces: Ok(e.faces.clone()) }))
             .collect();
-        // One whose other faces are listed starts over, so that it stays one font.
-        let listed = user.fonts.extract_if(.., |u| again.iter().any(|l| u.path.as_ref() == Some(&l.path)));
-        let ids: Vec<u32> = listed.flat_map(|u| u.face_ids).collect();
-        faces.retain(|f| !ids.contains(&f.id));
-        self.add_catalogued(user, faces, &again);
+        for file in &left_out {
+            let Some(font) = user.fonts.iter_mut().find(|u| u.path.as_ref() == Some(&file.path)) else {
+                self.add_catalogued(user, faces, std::slice::from_ref(file));
+                continue;
+            };
+            // Its other faces may be in use: those left out join them, with the bytes read for them.
+            let Some(listed) = faces.iter().find(|f| font.face_ids.contains(&f.id)).cloned() else { continue };
+            for r in file.faces.iter().flatten() {
+                if !has(faces, r) {
+                    let face = Arc::new(r.face(listed.bytes.clone(), listed.described.is_none()));
+                    font.faces.push((face.family.clone(), face.style.clone()));
+                    font.face_ids.push(face.id);
+                    faces.push(face);
+                }
+            }
+        }
     }
 
     /// The web has no font folder: its shell keeps added fonts in the browser itself.
@@ -887,7 +900,7 @@ impl FontDb {
                 continue;
             }
             let shared = Arc::new(catalog::FontFile::new(path.clone(), *stamp, self.files.clone()));
-            let added: Vec<Arc<super::FontFace>> = fresh.iter().map(|(r, _)| Arc::new(r.face(&shared))).collect();
+            let added: Vec<Arc<super::FontFace>> = fresh.iter().map(|(r, _)| Arc::new(r.face(FontBytes::File(shared.clone()), false))).collect();
             present.extend(fresh.into_iter().map(|(_, k)| k));
             faces.extend(added.iter().cloned());
             let font = UserFont {

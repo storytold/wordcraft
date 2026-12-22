@@ -170,8 +170,9 @@ impl FaceRecord {
         }
     }
 
-    /// The face it describes, reading `file` only when the face is first used.
-    pub(super) fn face(&self, file: &Arc<FontFile>) -> FontFace {
+    /// The face it describes, of the font file `bytes`, which is read only when the face is first
+    /// used, and checked against it then unless that is done (`checked`).
+    pub(super) fn face(&self, bytes: FontBytes, checked: bool) -> FontFace {
         FontFace {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             family: self.family.clone(),
@@ -196,8 +197,8 @@ impl FaceRecord {
             coords: self.coords.clone(),
             location: OnceLock::new(),
             instance: OnceLock::new(),
-            described: Some(self.described),
-            bytes: FontBytes::File(file.clone()),
+            described: (!checked).then_some(self.described),
+            bytes,
             index: self.index,
             bmp: OnceLock::new(),
             ranges: OnceLock::new(),

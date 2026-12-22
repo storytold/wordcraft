@@ -1074,6 +1074,13 @@ fn double_first_ascent(dir: &Path) {
     catalog::reseal(dir);
 }
 
+/// Give the first font the catalogue in `dir` describes, [`numbered`] 1, the names of the Regular of
+/// [`FAMILY`], in a catalogue that is still whole.
+fn misname_first(dir: &Path) {
+    edit_catalogue(dir, |json| json.replace("Userfont 00001", FAMILY).replacen("\"Italic\"", "\"Regular\"", 1));
+    catalog::reseal(dir);
+}
+
 #[test]
 fn a_whole_catalogue_unlike_a_file_is_corrected_when_the_font_is_first_used() {
     // A catalogue whose digest matches but whose entry doesn't fit its file: believed at start,
@@ -1484,14 +1491,42 @@ fn faces_left_out_for_one_described_wrongly_are_listed_once_that_is_corrected() 
             std::fs::write(dir.join(twin), numbered(2)).unwrap();
         }
         restart(&dir);
-        edit_catalogue(&dir, |json| json.replace("Userfont 00001", FAMILY).replacen("\"Italic\"", "\"Regular\"", 1));
-        catalog::reseal(&dir);
+        misname_first(&dir);
         let (db, _, _) = restart(&dir);
         db.remove_user_font("Userfont 00002").unwrap();
         let face = db.face(FAMILY, "Regular");
         assert_eq!((face.family.as_str(), face.style.as_str()), (FAMILY, "Regular"), "{file}");
         let listed: Vec<(String, usize)> = db.user_fonts().into_iter().map(|u| (u.file, u.faces.len())).collect();
         assert_eq!(listed, [("a.ttf".to_string(), 1), (file.to_string(), faces)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_font_in_use_keeps_what_was_read_when_a_face_left_out_joins_it() {
+    // As above, but the Bold beside the face left out is in use, so that b.ttc has been read and
+    // checked, and since then it was deleted: both are drawn from what was read. Also when b.ttc's
+    // own entry was wrong, so that its faces were made again from the file.
+    let faces = ["SourceSans3-Regular.ttf", "SourceSans3-Bold.ttf"].map(|f| renamed(f, FAMILY));
+    let both = super::super::tests::sysfonts::collection(&faces);
+    let whole = check_faces(FontBytes::Owned(Arc::new(both.clone()))).unwrap();
+    for made_again in [false, true] {
+        let dir = temp_dir(&format!("in-use-{made_again}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+        std::fs::write(dir.join("b.ttc"), &both).unwrap();
+        restart(&dir);
+        misname_first(&dir);
+        if made_again {
+            edit_catalogue(&dir, |json| json.replacen("\"weight\":700.0", "\"weight\":600.0", 1));
+            catalog::reseal(&dir);
+        }
+        let (db, _, _) = restart(&dir);
+        assert_eq!(db.face(FAMILY, "Bold").weight, 700.0);
+        std::fs::remove_file(dir.join("b.ttc")).unwrap();
+        for made in &whole {
+            assert_eq!(described(&db.face(FAMILY, &made.style)), described(made), "made again: {made_again}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -1507,8 +1542,7 @@ fn a_font_removed_while_another_is_corrected_is_not_listed_again() {
     let both = [FAMILY, "Userfont Coll"].map(|family| renamed("SourceSans3-Regular.ttf", family));
     std::fs::write(dir.join("b.ttc"), super::super::tests::sysfonts::collection(&both)).unwrap();
     restart(&dir);
-    edit_catalogue(&dir, |json| json.replace("Userfont 00001", FAMILY).replacen("\"Italic\"", "\"Regular\"", 1));
-    catalog::reseal(&dir);
+    misname_first(&dir);
     let db = Arc::new(restart(&dir).0);
     // Read and checked here, so that the removal reads nothing.
     assert_eq!(db.face("Userfont Coll", "Regular").family, "Userfont Coll");
