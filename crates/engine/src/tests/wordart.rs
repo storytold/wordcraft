@@ -259,7 +259,7 @@ fn wordart_reflection_and_outline_none_options() {
 }
 
 #[test]
-fn insert_wordart_with_selected_text_styles_it_instead_of_adding_a_box() {
+fn decorative_text_on_selected_text_styles_it_instead_of_adding_a_box() {
     let mut d = Document::new();
     d.body = vec![para_block(Paragraph::with_text("Title here", CharProps::default()))];
     let mut s = Session::new(d);
@@ -276,7 +276,20 @@ fn insert_wordart_with_selected_text_styles_it_instead_of_adding_a_box() {
 }
 
 #[test]
-fn insert_wordart_with_selected_text_is_refused_when_formatting_is_protected() {
+fn decorative_text_on_a_column_selection_styles_each_row() {
+    let mut s = Session::new(Document::from_text("AB\nAB"));
+    run(&mut s, "select.column", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 1)}));
+    run(&mut s, "insert.wordArt", json!({"style": "gradient"}));
+    assert!(s.doc.parts.is_empty(), "no text box is inserted");
+    for row in 0..2 {
+        let para = s.doc.para_at(&Pos::body(row, 0)).unwrap();
+        assert!(para.props_of_char(0).text_effects.is_some());
+        assert!(para.props_of_char(1).text_effects.is_none(), "text outside the block is untouched");
+    }
+}
+
+#[test]
+fn decorative_text_on_selected_text_is_refused_when_formatting_is_protected() {
     let mut d = Document::new();
     d.body = vec![para_block(Paragraph::with_text("Title here", CharProps::default()))];
     d.settings.protection = Some("none".into());
@@ -289,7 +302,7 @@ fn insert_wordart_with_selected_text_is_refused_when_formatting_is_protected() {
 }
 
 #[test]
-fn insert_wordart_with_selected_text_and_explicit_text_or_transform_still_adds_a_box() {
+fn decorative_text_on_selected_text_and_explicit_text_or_transform_still_adds_a_box() {
     for args in [json!({"text": "SALE"}), json!({"transform": "textArchUp"})] {
         let mut d = Document::new();
         d.body = vec![para_block(Paragraph::with_text("Title here", CharProps::default()))];
