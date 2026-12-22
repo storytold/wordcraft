@@ -341,7 +341,7 @@ pub(crate) fn replying_in_pane(app: &WordApp, ctx: &egui::Context, root: u32) ->
     let document = app.session.document_id();
     let open = |id: u32| ctx.data(|d| d.get_temp::<bool>(reply_open_key(document, id))).unwrap_or(false);
     let typing = |id: u32| open(id) && focus::has(ctx, reply_id(document, id));
-    app.session.view.comments_pane && app.session.doc.comments.keys().any(|&id| thread_root(app, id) == root && typing(id))
+    app.session.view.comments_pane && app.session.doc.comments.keys().any(|&id| thread_root(&app.session.doc, id) == root && typing(id))
 }
 
 /// A field for replying to a comment. Enter starts a new line in it. A non-empty reply is posted with `review.reply`
