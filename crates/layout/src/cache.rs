@@ -250,6 +250,10 @@ impl Totals {
     pub(crate) fn section(&self, si: usize) -> u32 {
         self.sections.get(si).copied().unwrap_or(1)
     }
+    /// The total of each section, by index.
+    pub(crate) fn into_sections(self) -> Vec<u32> {
+        self.sections
+    }
 }
 
 /// The most extra layout passes for page totals in the body: a total that changes the page
