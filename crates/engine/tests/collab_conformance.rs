@@ -27,7 +27,8 @@ const TRANSPORT: &str = "org.craft.conformance";
 
 fn transcripts() -> Option<Vec<PathBuf>> {
     let here = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let dirs: Vec<PathBuf> = match std::env::var_os("CRAFT_COLLAB_DIR") {
+    let explicit = std::env::var_os("CRAFT_COLLAB_DIR");
+    let dirs: Vec<PathBuf> = match &explicit {
         Some(d) => vec![PathBuf::from(d)],
         None => vec![here.join("craft-collab-wordcraft"), here.join("craft-collab")],
     };
@@ -41,6 +42,9 @@ fn transcripts() -> Option<Vec<PathBuf>> {
         if !files.is_empty() {
             return Some(files);
         }
+    }
+    if let Some(d) = explicit {
+        panic!("CRAFT_COLLAB_DIR={} names no readable wordcraft-1-*.jsonl transcripts", PathBuf::from(d).display());
     }
     None
 }

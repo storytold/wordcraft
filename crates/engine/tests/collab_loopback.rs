@@ -14,6 +14,10 @@ use wordcraft_engine::doc::{Document, Path, StoryRef};
 const PLUGIN: &str = "org.craft.collab.loopback";
 
 fn main() {
+    if std::env::args().skip(1).any(|a| a == "--help" || a == "-h") {
+        println!("usage: {} [--list] [--skip NAME] [TEST]", file!());
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--peer") {
         let role = args.get(i + 1).cloned().unwrap_or_default();
@@ -78,6 +82,8 @@ fn selected(test: &str) -> bool {
             if opt == "--skip" {
                 skips.push(a.clone());
             }
+        } else if let Some(name) = a.strip_prefix("--skip=") {
+            skips.push(name.to_string());
         } else if a == "--skip" {
             option = Some(a.clone());
         } else if matches!(a.as_str(), "--test-threads" | "--format" | "--color" | "--logfile" | "--exact" | "--ignored" | "--include-ignored") {

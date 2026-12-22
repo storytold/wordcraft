@@ -195,6 +195,11 @@ fn dropped_files(raw: &egui::RawInput) -> Vec<DroppedFile> {
 /// the settings folder, where File › Options › Add-ins installs them too. The ones the user
 /// turned off stay off. Runs without preferences don't read the settings folder's.
 fn load_plugins(app: &WordApp, extra: &[std::path::PathBuf]) {
+    for dir in extra {
+        if !dir.is_dir() {
+            eprintln!("wordcraft: add-in folder {} cannot be scanned (missing or not a directory)", dir.display());
+        }
+    }
     let mut dirs = extra.to_vec();
     if prefs::enabled()
         && let Some(dir) = wordcraft_control_key::settings_dir().map(|d| d.join("plugins"))

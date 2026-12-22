@@ -650,7 +650,8 @@ impl Plugin {
                 "id": p.manifest.id, "version": p.manifest.version, "enabled": p.active() && !p.failed(),
             })).collect::<Vec<_>>(),
         });
-        if let Err(e) = conn.request("initialize", init, INIT_TIMEOUT) {
+        let mut no_host = |_: &str, _: &Json| Err(HostError { code: -32601, message: "not available during initialize".into(), data: Json::Null });
+        if let Err(e) = conn.request_bounded("initialize", init, INIT_TIMEOUT, true, &mut no_host) {
             *failures += 1;
             return Err(e.message);
         }

@@ -11,6 +11,10 @@ use wordcraft_engine::doc::{Document, StoryRef};
 const PLUGIN: &str = "org.wordcraft.test-engine";
 
 fn main() {
+    if std::env::args().skip(1).any(|a| a == "--help" || a == "-h") {
+        println!("usage: {} [--list] [--skip NAME] [TEST]", file!());
+        return;
+    }
     if std::env::args().any(|a| a == "--serve-plugin") {
         serve();
         return;

@@ -24,6 +24,10 @@ use wordcraft_plugin::push::{self, Incoming};
 const PLUGIN: &str = "org.wordcraft.test-relay";
 
 fn main() {
+    if std::env::args().skip(1).any(|a| a == "--help" || a == "-h") {
+        println!("usage: {} [--list] [--skip NAME] [TEST]", file!());
+        return;
+    }
     if std::env::args().any(|a| a == "--serve-transport") {
         serve();
         return;

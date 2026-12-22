@@ -13,6 +13,10 @@ use wordcraft_plugin::install::{Fetched, fetched_from_zip};
 use wordcraft_plugin::version::Range;
 
 fn main() {
+    if std::env::args().skip(1).any(|a| a == "--help" || a == "-h") {
+        println!("usage: {} [--list] [--skip NAME] [TEST]", file!());
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--serve-plugin") {
         serve(args.get(i + 1).map(PathBuf::from), args.get(i + 2).cloned().unwrap_or_default());
