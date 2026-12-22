@@ -248,7 +248,7 @@ pub(super) fn each_picture(s: &mut Session, run: impl Fn(&mut Session) -> CmdRes
 pub(super) fn adjust(s: &mut Session, f: impl Fn(image::DynamicImage) -> Result<image::DynamicImage, CmdError>) -> CmdResult {
     let (_, o) = selected(s).ok_or_else(|| CmdError::Disabled("no picture".into()))?;
     let InlineObject::Image { media, .. } = o else { return Err(CmdError::Disabled("not a picture".into())) };
-    adjust_media(s, &media, |_| {}, f)
+    adjust_media(s, &media, false, |_| {}, f)
 }
 
 /// The selected picture's pre-edit media key (itself when never edited).
@@ -267,11 +267,14 @@ pub(super) fn clear_lum(fx: &mut PicFx) {
 /// Like [`adjust`], but decodes `base` (a media key, usually the pre-edit original) instead
 /// of the picture's current bitmap. The result still chains onto the originals map, so Reset
 /// Picture keeps working.
+/// `own` says the result is registered in [`Session::picture_looks`], so it keeps a bitmap
+/// of its own: two pictures that draw the same one keep their own borders (#9231).
 /// `fx` changes the picture's brightness, contrast and transparency from the file (see
 /// [`PicFx`]) for an edit that bakes its own.
 pub(super) fn adjust_media(
     s: &mut Session,
     base: &str,
+    own: bool,
     fx: impl Fn(&mut PicFx),
     f: impl Fn(image::DynamicImage) -> Result<image::DynamicImage, CmdError>,
 ) -> CmdResult {
@@ -289,20 +292,37 @@ pub(super) fn adjust_media(
     })?;
     let out = f(img)?;
     // The bitmap the look is drawn on, and the one the picture shows.
-    let (raw_key, drawn) = match &carried {
+    let (raw, drawn) = match &carried {
         Some(l) => {
             let raw = wordcraft_geom::picture::encode_png(&out).map_err(CmdError::Failed)?;
-            let raw_key = s.doc.add_media(raw, "png");
-            (raw_key, draw_look(out, l)?)
+            (Some(raw), draw_look(out, l)?)
         }
-        None => (start.clone(), out),
+        None => (None, out),
     };
     let png = wordcraft_geom::picture::encode_png(&drawn).map_err(CmdError::Failed)?;
+    // The bitmap the picture shows now.
+    let cur_media = selected(s).and_then(|(_, o)| match o {
+        InlineObject::Image { media, .. } => Some(media),
+        _ => None,
+    });
+    // An edit that changes nothing keeps the bitmap the picture shows: the document does not
+    // grow a bitmap of its own, and there is nothing to undo (#9231).
+    let unchanged = cur_media.as_ref().and_then(|m| s.doc.media.get(m)).is_some_and(|c| c.as_slice() == png.as_slice());
+    // The bitmap the look is drawn on: the one the edit started from, kept as it is when the
+    // edit changed nothing, so no other bitmap is added either.
+    let raw_key = match (&carried, raw) {
+        (Some(l), Some(raw)) if !unchanged => s.doc.add_media(raw, "png"),
+        (Some(l), _) => l.base.clone(),
+        (None, _) => start.clone(),
+    };
     // A picture that draws a look keeps a bitmap of its own, so two pictures of the same image
     // keep their own borders (#9231).
-    let key = match carried {
-        Some(_) => s.doc.add_media_own(png, "png"),
-        None => s.doc.add_media(png, "png"),
+    let key = if unchanged {
+        cur_media.clone().unwrap_or_else(|| raw_key.clone())
+    } else if carried.is_some() || own {
+        s.doc.add_media_own(png, "png")
+    } else {
+        s.doc.add_media(png, "png")
     };
     // The look moves to the bitmap the picture shows now, over the bitmap it is drawn on.
     if let Some(l) = &carried
@@ -312,16 +332,12 @@ pub(super) fn adjust_media(
     }
     // Chain onto the ultimate original (the base's, or the current picture's when the base
     // is itself derived), so Reset Picture always finds it.
-    let cur = selected(s).and_then(|(_, o)| match o {
-        InlineObject::Image { media, .. } => Some(media),
-        _ => None,
-    });
     let orig = s
         .originals
         .get(base)
         .cloned()
-        .or_else(|| cur.as_ref().and_then(|m| s.originals.get(m).cloned()))
-        .unwrap_or_else(|| cur.clone().unwrap_or_else(|| key.clone()));
+        .or_else(|| cur_media.as_ref().and_then(|m| s.originals.get(m).cloned()))
+        .unwrap_or_else(|| cur_media.clone().unwrap_or_else(|| key.clone()));
     s.originals.entry(key.clone()).or_insert_with(|| orig.clone());
     // The bitmap the look is drawn on is what the picture shows once the last of the look is
     // taken away, so it chains onto the original too (#9231).
@@ -458,6 +474,8 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook)) -> 
         .filter(|l| cur.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(c, &l.drawn)) && s.doc.media.contains_key(&l.base))
         .cloned()
         .unwrap_or_else(|| PictureLook { base: media.clone(), ..Default::default() });
+    // The effect, the style and the border as they were before the change.
+    let before = (look.effect.clone(), look.style.clone(), look.border);
     change(&mut look);
     if look.effect.is_none() && look.style.is_none() && look.border.is_none() {
         // Nothing left on it: the bitmap as it was.
@@ -468,9 +486,12 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook)) -> 
             }
         });
     }
+    // The look changed, so the bitmap that draws it is the picture's own, even when the pixels
+    // come out the same: two pictures that share one bitmap keep their own borders (#9231).
+    let changed = before != (look.effect.clone(), look.style.clone(), look.border);
     let l = look.clone();
     // Styles, borders and effects leave the file's brightness, contrast and transparency alone.
-    let out = adjust_media(s, &look.base, |_| {}, move |img| draw_look(img, &l))?;
+    let out = adjust_media(s, &look.base, changed, |_| {}, move |img| draw_look(img, &l))?;
     if let Some((_, InlineObject::Image { media, .. })) = selected(s)
         && let Some(drawn) = s.doc.media.get(&media).cloned()
     {

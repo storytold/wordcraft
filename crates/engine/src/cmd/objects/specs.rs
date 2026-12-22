@@ -73,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // restores the original pixels instead of stacking on the last pass.
                 // The file's own brightness and contrast (`fx`) are replaced, not stacked on.
                 let base = original_media(s)?;
-                adjust_media(s, &base, clear_lum, move |img| {
+                adjust_media(s, &base, false, clear_lum, move |img| {
                     let mut img = img;
                     if b != 0.0 {
                         img = image::DynamicImage::ImageRgba8(image::imageops::colorops::brighten(&img, (b * 2.55) as i32));
@@ -102,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // as brightness and contrast (`a:lum`), replaces the file's own (`fx`).
                 let base = original_media(s)?;
                 let fx: fn(&mut PicFx) = if mode == "washout" { clear_lum } else { |_| {} };
-                adjust_media(s, &base, fx, move |img| Ok(recolor(img, &mode, sat)))
+                adjust_media(s, &base, false, fx, move |img| Ok(recolor(img, &mode, sat)))
             })
         })
         .params(r#"{"mode": "grayscale|sepia|washout|blackAndWhite|saturation|tint", "saturation"?: 0..400}"#)
@@ -143,7 +143,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // The file's own transparency (`fx`, `a:alphaModFix`) is replaced too: it's baked
                 // into the pixels from here on.
                 let base = original_media(s)?;
-                adjust_media(s, &base, |fx: &mut PicFx| fx.transparency = 0, move |img| {
+                adjust_media(s, &base, false, |fx: &mut PicFx| fx.transparency = 0, move |img| {
                     let mut rgba = img.to_rgba8();
                     for px in rgba.pixels_mut() {
                         px.0[3] = (px.0[3] as f32 * (1.0 - t / 100.0)) as u8;

@@ -580,6 +580,76 @@ fn picture_border_colour_keeps_the_width_and_null_removes_the_border() {
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(border(&s), Some((Rgb(255, 0, 0), 6)), "one undo step brings the border back");
 }
+/// #9231: two pictures that draw the same bitmap keep their own borders: the look of one is
+/// not the look of the other, so No Outline on the first gives it back its own base.
+#[test]
+fn picture_border_of_two_similar_pictures_keeps_each_its_own_base() {
+    let red = |w: u32, h: u32| {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([200, 30, 30, 255]));
+        wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap()
+    };
+    // A 24x14 picture with a 2px black margin around a 20x10 red centre: a 2px border around
+    // it draws the same bitmap as a 4px border around the 20x10 red picture.
+    let margined = {
+        let img = image::RgbaImage::from_fn(24, 14, |x, y| {
+            if (2..22).contains(&x) && (2..12).contains(&y) { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([0, 0, 0, 255]) }
+        });
+        wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap()
+    };
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&red(20, 10))})).unwrap();
+    s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&margined)})).unwrap();
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("picture.border", &json!({"width": 4})).unwrap();
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("picture.border", &json!({"width": 2})).unwrap();
+    let media = |s: &Session, index: usize| {
+        all_objects(s)
+            .into_iter()
+            .filter_map(|(_, o)| match o {
+                InlineObject::Image { media, .. } => Some(media),
+                _ => None,
+            })
+            .nth(index)
+            .expect("a picture")
+    };
+    let bitmap = |s: &Session, index: usize| {
+        let (_, o) = all_objects(s).into_iter().nth(index).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        let bytes = s.doc.media.get(&media).cloned().expect("the picture's bitmap");
+        let img = wordcraft_geom::picture::decode_memory(&bytes).unwrap();
+        (bytes, img.width(), img.height(), img.to_rgba8().get_pixel(0, 0).0)
+    };
+    let (first, second) = (bitmap(&s, 0), bitmap(&s, 1));
+    assert_eq!((first.1, first.2), (28, 18), "the first picture draws a 28x18 bitmap");
+    assert_eq!((second.1, second.2), (28, 18), "the second picture draws a 28x18 bitmap");
+    assert_eq!(first.0, second.0, "the two pictures draw the very same bitmap");
+    assert_ne!(media(&s, 0), media(&s, 1), "and each keeps a bitmap of its own");
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    let (_, w, h, corner) = bitmap(&s, 0);
+    assert_eq!((w, h), (20, 10), "No Outline gives the first picture back its own base, not the second picture's");
+    assert_eq!(corner, [200, 30, 30, 255], "its own base, red to the corner, not the other picture's margined one");
+    let (_, w, h, _) = bitmap(&s, 1);
+    assert_eq!((w, h), (28, 18), "the second picture keeps its border");
+}
+/// #9231: an edit that changes nothing keeps the bitmap the picture shows: the document does
+/// not grow a bitmap of its own, and there is nothing to undo.
+#[test]
+fn picture_compress_that_changes_nothing_keeps_the_picture_s_bitmap() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 4})).unwrap();
+    let media = |s: &Session| {
+        let (_, o) = selected(s).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        media.clone()
+    };
+    let before = (media(&s), s.doc.media.len());
+    s.run("picture.compress", &json!({"maxPixels": 100})).unwrap();
+    assert_eq!((media(&s), s.doc.media.len()), before, "the picture keeps its bitmap, and the document grows none");
+}
 
 /// #9231: an edit that starts from the picture's current bitmap (Compress Pictures) draws
 /// the border again on its result, so No Outline still takes the border away afterwards.
