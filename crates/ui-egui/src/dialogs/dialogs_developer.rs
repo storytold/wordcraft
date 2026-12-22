@@ -58,6 +58,9 @@ pub struct MacrosForm {
     /// The document the list was read from; another one gets its own list (#8297).
     #[serde(skip)]
     pub document: Option<u64>,
+    /// Remembered (list, selected, error) per document, so revisiting a window restores its form.
+    #[serde(skip)]
+    pub lists: std::collections::HashMap<u64, (Vec<Value>, usize, Option<String>)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -456,18 +459,28 @@ fn error(ui: &mut Ui, e: &Option<String>) {
 fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<(String, Option<String>)>, Option<(String, Option<String>)>) {
     // The list is one document's: another one now gets its own, so Run never sends a name from a
     // document that is no longer open to whichever is (#8297).
-    if f.document.is_some_and(|d| d != app.session.document_id()) {
-        f.document = Some(app.session.document_id());
-        f.selected = 0;
+    let current = app.session.document_id();
+    if f.document.is_some_and(|d| d != current) {
+        if let Some(old) = f.document {
+            f.lists.insert(old, (std::mem::take(&mut f.list), f.selected, f.error.clone()));
+        }
+        f.document = Some(current);
         f.new_name = String::new();
-        f.error = None;
-        f.list = match app.session.run("developer.macros", &json!({})) {
-            Ok(r) => r.get("macros").and_then(Value::as_array).cloned().unwrap_or_default(),
-            Err(e) => {
-                f.error = Some(e.to_string());
-                Vec::new()
-            }
-        };
+        if let Some((list, selected, error)) = f.lists.remove(&current) {
+            f.list = list;
+            f.selected = selected;
+            f.error = error;
+        } else {
+            f.selected = 0;
+            f.error = None;
+            f.list = match app.session.run("developer.macros", &json!({})) {
+                Ok(r) => r.get("macros").and_then(Value::as_array).cloned().unwrap_or_default(),
+                Err(e) => {
+                    f.error = Some(e.to_string());
+                    Vec::new()
+                }
+            };
+        }
     }
     let enabled = wordcraft_engine::cmd::developer_vba::macros_allowed(&app.session);
     let mut close = false;
