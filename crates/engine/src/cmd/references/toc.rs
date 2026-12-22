@@ -493,69 +493,34 @@ fn range_toc_top(s: &Session, i: usize) -> usize {
     if p.props.style.as_deref() == Some("TOCHeading") { prev } else { i }
 }
 
-/// What a tracked deletion of the range TOC `r` (to `end`, after its closing marker) marks, as
-/// the ranges for `track_delete_parts`. A content control with one marker in the TOC and one
-/// outside keeps both: its marker is left out, so accepting the deletion doesn't take it. And
-/// when something of the first paragraph stays in front of a closing paragraph that starts a
-/// page, the mark before that paragraph is left out too, so accepting doesn't join the two and
-/// lose the break.
-///
-/// Refused, with nothing changed, when a control marker in the TOC belongs to no control this
-/// can tell is whole in it or reaching out of it.
-fn tracked_removal(s: &mut Session, r: &wordcraft_doc::FieldRange, end: &Pos) -> Result<Vec<(Pos, Pos)>, CmdError> {
-    let w = OBJ.len_utf8();
-    let key = |p: &Pos| (p.path.clone(), p.off);
-    let inside = |p: &Pos| key(&r.start) <= key(p) && key(p) < key(end);
-    let after = |p: &Pos| Pos { off: p.off.saturating_add(w), ..p.clone() };
-    // Where the deletion stops, and where it goes on.
-    let mut cuts: Vec<(Pos, Pos)> = Vec::new();
-    let mut whole = 0usize;
-    for c in s.doc.control_ranges(StoryRef::Body) {
-        match (inside(&c.start), inside(&c.end)) {
-            (true, true) => whole += 2,
-            (true, false) => cuts.push((c.start.clone(), after(&c.start))),
-            (false, true) => cuts.push((c.end.clone(), after(&c.end))),
-            (false, false) => {}
-        }
+/// Whether a tracked deletion of the range TOC `r` (to `end`, after its closing marker) is one
+/// change in the document: one a reviewer accepts or rejects whole, with both markers of the
+/// field and of every content control in it. Accept and Reject at the caret resolve one
+/// paragraph's run of a revision, so a deletion that goes over a paragraph mark, or that stops at
+/// a marker or at text another revision marked, can be accepted in part, and that leaves a field
+/// or a control with one marker. So the field is in one paragraph, every control marker in it
+/// belongs to a control that is whole in it, and its text has one revision state.
+fn tracked_whole(s: &Session, r: &wordcraft_doc::FieldRange, end: &Pos) -> bool {
+    if r.start.path != r.end.path {
+        return false;
     }
-    let paths = s.doc.paths_between(&r.start, end);
-    let markers: usize = paths
-        .iter()
-        .filter_map(|path| Some((path, s.doc.para(StoryRef::Body, path)?)))
-        .map(|(path, p)| {
-            p.object_offsets()
-                .into_iter()
-                .filter(|off| matches!(p.object_at(*off), Some(InlineObject::ControlStart { .. } | InlineObject::ControlEnd)))
-                .filter(|off| inside(&Pos { story: StoryRef::Body, path: path.clone(), off: *off }))
-                .count()
-        })
-        .sum();
-    if markers != whole + cuts.len() {
-        let msg = "This table of contents can't be removed as a tracked change: a content control in it would lose one of its ends.";
-        s.status = msg.to_string();
-        return Err(CmdError::Failed(msg.to_string()));
+    let Some(p) = s.doc.para_at(&r.start) else { return false };
+    let inside = |off: usize| r.start.off <= off && off < end.off;
+    // The controls `control_ranges` lists that are whole in the field: a marker of any other
+    // (one reaching out of the field, or one kept on a table) is a marker more than theirs.
+    let whole =
+        s.doc.control_ranges(StoryRef::Body).iter().filter(|c| [&c.start, &c.end].iter().all(|m| m.path == r.start.path && inside(m.off))).count();
+    let markers = p
+        .object_offsets()
+        .into_iter()
+        .filter(|off| inside(*off) && matches!(p.object_at(*off), Some(InlineObject::ControlStart { .. } | InlineObject::ControlEnd)))
+        .count();
+    if whole.checked_mul(2) != Some(markers) {
+        return false;
     }
-    let stays = r.start.off > 0 || cuts.iter().any(|(at, _)| at.path != r.end.path);
-    if stays
-        && closing_paragraph(s, r).is_some_and(|c| c.breaks)
-        && let Some(last) = paths.len().checked_sub(2).and_then(|i| paths.get(i))
-        && let Some(len) = s.doc.para(StoryRef::Body, last).map(|p| p.len())
-    {
-        cuts.push((Pos { story: StoryRef::Body, path: last.clone(), off: len }, Pos { off: 0, ..r.end.clone() }));
-    }
-    cuts.sort_by_key(|(at, _)| key(at));
-    let mut parts = Vec::new();
-    let mut from = r.start.clone();
-    for (at, on) in cuts {
-        if key(&from) < key(&at) {
-            parts.push((from, at));
-        }
-        from = on;
-    }
-    if key(&from) < key(end) {
-        parts.push((from, end.clone()));
-    }
-    Ok(parts)
+    let mut states = p.run_ranges().filter(|(run, _)| run.end > r.start.off && run.start < end.off).map(|(_, c)| (c.ins, c.del));
+    let Some(first) = states.next() else { return false };
+    first.1.is_none() && states.all(|state| state == first)
 }
 
 /// Removes the TOC held as a range field (the one [`range_toc_to_field`] converts), and returns
@@ -574,20 +539,22 @@ fn tracked_removal(s: &mut Session, r: &wordcraft_doc::FieldRange, end: &Pos) ->
 /// deleted, kept on a table among the entries, or on its rows or cells: it would go with the
 /// table. A closing paragraph that ends a section stays as well, emptied, with its break.
 ///
-/// Under Track Changes the field and its result are marked deleted, as Delete marks a
-/// selection, for a reviewer to accept or reject ([`tracked_removal`]); the TOC heading above
-/// stays.
+/// Under Track Changes a field that a tracked deletion marks as one change ([`tracked_whole`])
+/// is marked deleted with its result, as Delete marks a selection, for a reviewer to accept or
+/// reject. Any other is removed as without Track Changes, as the engine's TOC is, and the status
+/// says the removal is not tracked: accepting a part of its deletion would leave the field, or a
+/// control in it, with one marker.
 pub(super) fn remove_range_toc(s: &mut Session) -> Result<bool, CmdError> {
     let Some(r) = s.doc.field_ranges(StoryRef::Body).into_iter().find(|r| convertible_toc_range(s, r)) else {
         return Ok(false);
     };
     let Some(after_end) = r.end.off.checked_add(OBJ.len_utf8()) else { return Ok(false) };
     let end = Pos { off: after_end, ..r.end.clone() };
-    if s.doc.settings.track_changes {
+    let tracking = s.doc.settings.track_changes;
+    if tracking && tracked_whole(s, &r, &end) {
         crate::cmd::controls::check_delete(s, &r.start, &end)?;
         crate::cmd::controls::check_delete_wraps(s, &r.start, &end, false)?;
-        let parts = tracked_removal(s, &r, &end)?;
-        crate::cmd::track_delete_parts(s, &parts)?;
+        crate::cmd::track_delete(s, &r.start, &end)?;
         s.clamp_selection();
         return Ok(true);
     }
@@ -645,6 +612,9 @@ pub(super) fn remove_range_toc(s: &mut Session) -> Result<bool, CmdError> {
         }
     }
     s.clamp_selection();
+    if tracking {
+        s.status = "The table of contents was removed without tracking the change.".into();
+    }
     Ok(true)
 }
 
