@@ -407,6 +407,14 @@ pub fn check_edit(s: &mut Session, a: &Pos, b: &Pos) -> Result<(), CmdError> {
     if refused { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
 }
 
+/// Before an object (a picture) goes in at the selection: refuse when it lands in the content of a
+/// control that can't be edited. An object inserted at the edge of a control's content is part of
+/// that content, so the edges count. A selection being replaced is also checked by its deletion.
+pub fn check_insert(s: &mut Session) -> Result<(), CmdError> {
+    let (a, _) = s.sel.ordered();
+    if s.doc.control_at(&a).is_some_and(|r| !r.control.lock.can_edit()) { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
+}
+
 /// After the user deleted something: a control left empty shows its placeholder again.
 pub fn restore_placeholder(s: &mut Session) -> Result<(), CmdError> {
     let at = s.sel.focus.clone();
@@ -1035,6 +1043,42 @@ mod editing_tests {
         run(&mut s, "developer.richText", json!({"tag": "protected"}));
         assert_eq!(text(&s), "cat cat");
         s
+    }
+
+    #[test]
+    fn a_picture_is_refused_in_content_locked_against_editing_with_a_collapsed_caret_too() {
+        let png = crate::cmd::insert::base64_encode(&crate::tests::tiny_png());
+        for paste_special in [false, true] {
+            let mut s = replacement_control();
+            run(&mut s, "developer.properties", json!({"control": "protected", "lockEdit": true}));
+            let r = s.doc.control_ranges(StoryRef::Body)[0].clone();
+            let inside = wordcraft_doc::Pos { off: r.content_start().off + 1, ..r.content_start() };
+            let media_before = s.doc.media.len();
+            for caret in [inside, r.content_start(), r.end.clone()] {
+                s.sel = crate::Selection::caret(caret);
+                let before = s.doc.clone();
+                let undo_depth = s.undo_depth();
+                let result = if paste_special {
+                    s.run("edit.pasteSpecial", &json!({"as": "picture", "picture": png}))
+                } else {
+                    s.run("insert.picture", &json!({"data": png}))
+                };
+                assert!(result.is_err(), "paste_special {paste_special}");
+                assert!(s.status.contains("can't be edited"), "{}", s.status);
+                assert_eq!(s.doc, before);
+                assert_eq!(s.doc.media.len(), media_before, "the refused picture's bytes are not kept");
+                assert_eq!(s.undo_depth(), undo_depth);
+            }
+            // Unlocked, the same caret takes it.
+            run(&mut s, "developer.properties", json!({"control": "protected", "lockEdit": false}));
+            s.sel = crate::Selection::caret(wordcraft_doc::Pos { off: r.content_start().off + 1, ..r.content_start() });
+            let result = if paste_special {
+                s.run("edit.pasteSpecial", &json!({"as": "picture", "picture": png}))
+            } else {
+                s.run("insert.picture", &json!({"data": png}))
+            };
+            assert!(result.is_ok(), "{result:?}");
+        }
     }
 
     #[test]
