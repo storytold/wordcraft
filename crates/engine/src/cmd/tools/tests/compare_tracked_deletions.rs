@@ -553,10 +553,13 @@ fn combine_word_diff_does_not_overmark_expanded_objects_after_deleted_prefix() {
     let (combined_field, _) = combine_docs(&orig_field, &rev_field.doc, "combine-rev-word-diff-field");
     assert_all_revision_indices_valid(&combined_field.doc);
     let fp = combined_field.doc.body[0].as_para().unwrap();
-    let pre_off = fp.text.find("predraft ").unwrap();
+    // The revised field stays one live object (#6268); the original's "predraft" text is the deletion.
+    let pre_off = fp.text.find("pre\u{FFFC} ").unwrap();
+    let field_off = pre_off + "pre".len();
     assert!(fp.props_of_char(pre_off).del.is_some(), "deleted prefix must stay deleted");
-    assert!(fp.props_of_char(pre_off + "pre".len()).del.is_none(), "live field result must not inherit prefix deletion");
-    assert!(fp.props_of_char(pre_off + "predraft".len()).del.is_none(), "live trailing space must not inherit prefix deletion");
+    assert!(matches!(fp.object_at(field_off), Some(InlineObject::Field { .. })), "the field stays a field");
+    assert!(fp.props_of_char(field_off).del.is_none(), "live field must not inherit prefix deletion");
+    assert!(fp.props_of_char(field_off + '\u{FFFC}'.len_utf8()).del.is_none(), "live trailing space must not inherit prefix deletion");
     assert_eq!(accept_all_text(&combined_field.doc, StoryRef::Body), "The draft audit.");
     assert_eq!(reject_all_text(&combined_field.doc, StoryRef::Body), "The predraft audit.");
 
@@ -605,10 +608,13 @@ fn combine_word_diff_does_not_overmark_expanded_objects_after_deleted_prefix() {
     let (combined_del_field, _) = combine_docs(&orig_field, &rev_del_field, "combine-rev-word-diff-del-field");
     assert_all_revision_indices_valid(&combined_del_field.doc);
     let dfp = combined_del_field.doc.body[0].as_para().unwrap();
-    let df_pre = dfp.text.find("predraft ").unwrap();
+    // The deleted field stays one object (#6268); the original's "predraft" text is deleted.
+    let df_pre = dfp.text.find("pre\u{FFFC} ").unwrap();
+    let df_field = df_pre + "pre".len();
     assert!(dfp.props_of_char(df_pre).del.is_none(), "live prefix before deleted field must stay live");
-    assert!(dfp.props_of_char(df_pre + "pre".len()).del.is_some(), "deleted field result must stay deleted");
-    assert!(dfp.props_of_char(df_pre + "predraft".len()).del.is_none(), "live trailing space after deleted field must stay live");
+    assert!(matches!(dfp.object_at(df_field), Some(InlineObject::Field { .. })), "the field stays a field");
+    assert!(dfp.props_of_char(df_field).del.is_some(), "deleted field must stay deleted");
+    assert!(dfp.props_of_char(df_field + '\u{FFFC}'.len_utf8()).del.is_none(), "live trailing space after deleted field must stay live");
     assert_eq!(accept_all_text(&combined_del_field.doc, StoryRef::Body), "The pre audit.");
     assert_eq!(reject_all_text(&combined_del_field.doc, StoryRef::Body), "The predraft audit.");
 }
