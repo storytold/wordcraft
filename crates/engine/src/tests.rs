@@ -6554,7 +6554,10 @@ fn imported_range_toc_is_refreshed_in_place() {
         assert!(refreshed.starts_with("Before.\n"), "{refreshed}");
         assert_eq!(refreshed.matches("Alpha\t").count(), 1, "{refreshed}");
         assert_eq!(refreshed.matches("Beta\t").count(), 1, "{refreshed}");
-        assert!(s.doc.field_ranges(StoryRef::Body).is_empty(), "now the engine's TOC");
+        // No heading above took the field, so it is still a range, around the new entries: a
+        // paragraph of its own for the field would show as a blank line above them.
+        assert!(refreshed.starts_with("Before.\nAlpha\t"), "{refreshed}");
+        assert_eq!(s.doc.field_ranges(StoryRef::Body).iter().filter(|r| r.instr.starts_with("TOC")).count(), 1, "still a range field");
         for command in ["references.updateToc", "references.updateFields", "references.toc"] {
             run(&mut s, command, json!({}));
             assert_eq!(text(&s), refreshed, "{command} refreshes the same TOC");
@@ -6620,6 +6623,65 @@ fn toc_menu_offers_update_field_after_save_and_reopen() {
         s = Session::new(wordcraft_docx::read(&bytes).unwrap());
         check(&mut s, &format!("after reopen {round}"));
     }
+}
+
+/// A TOC read as a range field under a title that isn't a TOC heading (no content control; the
+/// field opens in the first entry and ends alone in the paragraph after the last, as Word lays
+/// it out) is still that after Update Field: no empty paragraph between the title and the first
+/// entry, in the session or in the saved file, which gains no content control; the paragraph
+/// after the entries stays; and Remove Table of Contents still finds it. Update, save and reopen
+/// again change nothing.
+#[test]
+fn update_field_leaves_no_empty_paragraph_above_a_range_toc_under_a_plain_title() {
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let p = |st: &str, inner: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{st}"/></w:pPr>{inner}</w:p>"#);
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let body = format!(
+        "{}{}{}<w:p><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>{}{}{}",
+        p("SectionTitle", &t("Contents")),
+        p("TOC1", &format!("{begin}{}", t("Old entry\t9"))),
+        p("TOC1", &t("Another old entry\t9")),
+        p("Heading1", &t("Harbour")),
+        p("Normal", &t("Text.")),
+        p("Heading1", &t("Lighthouse")),
+    );
+    let styles = [
+        style_xml("SectionTitle", "Section Title", "", "<w:b/>"),
+        style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""),
+        style_xml("TOC1", "toc 1", "", ""),
+    ]
+    .concat();
+    let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+    let paras = |s: &Session| -> Vec<(Option<String>, String)> {
+        s.doc.body.iter().filter_map(|b| b.as_para()).map(|p| (p.props.style.clone(), p.plain_text())).collect()
+    };
+    let check = |s: &Session, what: &str| {
+        let got = paras(s);
+        let starts: Vec<(Option<&str>, &str)> = got.iter().map(|(st, t)| (st.as_deref(), t.split('\t').next().unwrap_or(""))).collect();
+        let want =
+            [(Some("SectionTitle"), "Contents"), (Some("TOC1"), "Harbour"), (Some("TOC1"), "Lighthouse"), (None, ""), (Some("Heading1"), "Harbour")];
+        assert_eq!(starts.get(..5), Some(&want[..]), "{what}");
+    };
+    for round in 0..3 {
+        run(&mut s, "references.updateFields", json!({}));
+        check(&s, &format!("update {round}"));
+        let bytes = wordcraft_docx::write(&s.doc).unwrap();
+        let xml = String::from_utf8(
+            craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 })
+                .unwrap()
+                .read("word/document.xml", 16 << 20)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!xml.contains("<w:sdt>"), "round {round}: the file had no content control: {xml}");
+        s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+        check(&s, &format!("reopen {round}"));
+    }
+    run(&mut s, "references.removeToc", json!({}));
+    let left = paras(&s);
+    assert!(left.iter().all(|(st, _)| st.as_deref() != Some("TOC1")), "{left:?}");
+    assert_eq!(left.first().map(|(_, t)| t.as_str()), Some("Contents"), "the title is the document's: {left:?}");
 }
 
 /// Word's own TOC layout (#2427): its Table of Contents control around a `TOCHeading`, the entries
@@ -7135,7 +7197,8 @@ fn imported_dirty_toc_updates_in_place_and_clears() {
     for entry in ["Alpha\t", "Beta\t", "Gamma\t"] {
         assert_eq!(t.matches(entry).count(), 1, "{t}");
     }
-    assert!(s.doc.field_ranges(StoryRef::Body).is_empty(), "now the engine's TOC");
+    // No heading above took the field: it is still a range, around the computed entries.
+    assert_eq!(toc_dirty(&s.doc), Some(false), "the range around the computed entries is not dirty");
     let updated = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
     assert_eq!(toc_dirty(&updated), Some(false), "the computed TOC no longer asks Word to refresh it");
     // Undo brings the dirty imported field back.
