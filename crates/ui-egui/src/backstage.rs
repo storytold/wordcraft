@@ -3,27 +3,29 @@
 mod home;
 mod new_page;
 mod pages;
+mod recent;
 mod thumbs;
 
-use std::cell::{Cell, RefCell};
+pub(crate) use recent::Details as RecentDetails;
 
-use craft::behavior::IconId;
+use std::cell::Cell;
+
+use craft::behavior::{Flow, IconId};
+use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
-use craft::theme::{CustomVariant, Rgba, States, Variant, VariantLook};
-use craft::ui::buttons::Button;
-use craft::ui::buttons::ControlPlace;
-use craft::ui::buttons::IconButton;
+use craft::theme::{CustomVariant, RadiusStep, Rgba, States, Tokens, Variant, VariantLook};
 use craft::ui::buttons::icon_button::IconButtonStyleKey;
+use craft::ui::buttons::{Button, ControlPlace, IconButton};
 use craft::ui::contract::{
     BodyCx, CollectionEvent, Commands as _, Gap, LeastWidth, Pad, Props as _, Scroll, Show as _, ShowContainer as _, Sizing, clicked,
 };
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::Notice;
-use craft::ui::primitives::{HAlign, IconSpec};
+use craft::ui::primitives::{Glyph, HAlign, IconSpec, paint_icon};
 use craft::ui::runtime::env::{Env, Label, with_env};
 use craft::ui::runtime::inspect;
-use craft::ui::style::{SurfaceKind, TypeRole};
+use craft::ui::style::{DataColor, SurfaceKind, TypeRole, UiTokens, rgba_color};
 use egui::Ui;
 use serde_json::json;
 
@@ -32,17 +34,17 @@ pub(crate) use thumbs::TemplateThumbs;
 
 /// The side menu: page id, label and icon (#1714).
 const PAGES: [(&str, &str, &str); 11] = [
-    ("home", "Home", "homeFolder"),
-    ("new", "New", "blankPage"),
-    ("open", "Open", "open"),
-    ("info", "Info", "info"),
-    ("recover", "Recover", "recover"),
-    ("save", "Save", "save"),
-    ("saveAs", "Save As", "saveAs"),
-    ("print", "Print", "print"),
-    ("export", "Export", "export"),
-    ("close", "Close", "close"),
-    ("options", "Options", "options"),
+    ("home", "Home", "railHome"),
+    ("new", "New", "railNew"),
+    ("open", "Open", "railOpen"),
+    ("info", "Info", "railInfo"),
+    ("recover", "Recover", "railRecover"),
+    ("save", "Save", "railSave"),
+    ("saveAs", "Save As", "railSaveAs"),
+    ("print", "Print", "railPrint"),
+    ("export", "Export", "railExport"),
+    ("close", "Close", "railClose"),
+    ("options", "Options", "railOptions"),
 ];
 
 /// The Backstage pages' keytips, as Word's (#4960): Alt, F, then a letter. One badge per page: Word's
@@ -159,7 +161,6 @@ fn activated<K, E>(events: Vec<CollectionEvent<K, E>>) -> Vec<K> {
 /// the menu holds the app.
 #[derive(Default)]
 struct MenuChoice {
-    page: RefCell<Option<&'static str>>,
     about: Cell<bool>,
     discord: Cell<bool>,
 }
@@ -177,7 +178,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         match command {
             BackstagePageCommand::Back => {
                 let _ = app.run("ui.backstage", json!({"value": false}));
-                app.canvas.focus_page(&ctx);
+                app.canvas.focus_page_after_pass();
             }
             // PLAN: `print_requested(app, ctx)` is chrome-w10's new `pub(crate)` fn in print_page.rs (S-L263).
             BackstagePageCommand::Print if app.ui.backstage_page == "print" => crate::print_page::print_requested(app, &ctx),
@@ -219,9 +220,6 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
             page_body(ui, app, &current);
         });
     });
-    if let Some(id) = choice.page.take() {
-        go_to_page(app, id, &ctx);
-    }
     if choice.about.get() {
         let _ = crate::dialogs::open(app, "about", &json!({}));
     }
@@ -257,17 +255,71 @@ struct BandRoom {
     inset: bool,
 }
 
-fn back_icon_look(tokens: &craft::theme::Tokens) -> VariantLook {
-    let ink = tokens.color.text.on_strong;
+// Keep the command's focus ring and hit square, but leave its surface clear in every state.
+// SideMenu would paint a hover band across the whole target, beyond the arrow's outline.
+const BACK: CustomVariant = CustomVariant::new::<IconButtonStyleKey>("wordcraft.file-back", |tokens: &Tokens| {
     let clear = Rgba::TRANSPARENT;
-    let mut look = Variant::GHOST.resolve(tokens);
-    look.fill = States::new(clear, ink.with_alpha(26), ink.with_alpha(46), clear);
-    look.text = States::new(ink, ink, ink, ink.with_alpha(110));
-    look.edge = None;
-    look
+    let ink = tokens.color.text.on_strong;
+    VariantLook::new(States::new(clear, clear, clear, clear), States::new(ink, ink, ink, ink.with_alpha(110))).radius(RadiusStep::Full)
+});
+
+/// The return arrow uses the button's current ink and a larger drawing inside its square hit area.
+#[derive(craft::ui::contract::MemoProps)]
+struct BackArrow;
+
+impl Glyph for BackArrow {
+    fn directional(&self) -> bool {
+        true
+    }
+
+    fn paint(&self, painter: &egui::Painter, tokens: &UiTokens, rect: egui::Rect, color: egui::Color32, mirrored: bool) {
+        let icon = IconSpec::svg(IconId::new(if mirrored { "railBackRtl" } else { "railBack" })).data_color(DataColor::new(color));
+        let square = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(tokens.size.icon.lg * 1.6));
+        paint_icon(painter, tokens, craft::i18n::Direction::Ltr, square, &icon);
+    }
 }
 
-const BACK_ICON: CustomVariant = CustomVariant::new::<IconButtonStyleKey>("wordcraft.backstage-back", back_icon_look);
+fn back_button(ui: &mut Ui, band: BandRoom) {
+    // Centre the hit square on the same leading column as Home, except when the macOS traffic
+    // lights occupy the reading-start end of the top band (`band.inset && band.start_inset > 0.0`),
+    // where Back shifts past the lights inside `0..band.height` (#222, #1873, #7462). Its sides
+    // stay inert (#3041).
+    let env = Env::of(ui);
+    let pad = &env.tokens.space.pad;
+    let icon = env.tokens.size.icon.lg;
+    let full_side = icon + 2.0 * pad.segment;
+    let (top_space, side, after_space) = if band.inset {
+        let side = full_side.min(band.height);
+        let v_pad = ((band.height - side) * 0.5).max(0.0);
+        (v_pad, side, v_pad + pad.regular)
+    } else {
+        let top = if band.height > 0.0 { band.height } else { (pad.roomy - pad.segment).max(0.0) };
+        (top, full_side, 0.0)
+    };
+    // The header contributes to the rail's intrinsic width. Claim only the icon column (plus any
+    // traffic-lights offset when sharing the inset band).
+    let col_width = icon + 2.0 * pad.roomy;
+    let natural_hit_inset = ((col_width - side) * 0.5).max(0.0);
+    let lead_offset = if band.inset { (band.start_inset - natural_hit_inset).max(0.0) } else { 0.0 };
+    if top_space > 0.0 {
+        ui.add_space(top_space);
+    }
+    let available = ui.available_rect_before_wrap();
+    let (_, mut row) = ui.allocate_space(egui::vec2(lead_offset + col_width, side));
+    row.max.x = available.right();
+    let (_, rest) = Flow::new(row, env.direction.is_rtl()).take_start(lead_offset);
+    let (column, _) = rest.take_start(col_width);
+    let hit = egui::Rect::from_center_size(column.center(), egui::Vec2::splat(side));
+    let back = IconButton::command(IconSpec::glyph(&BackArrow), BackstagePageCommand::Back).variant(Variant::Custom(BACK)).show_at(ui, hit);
+    if back.enabled() && back.hovered() {
+        // The side menu's 10% hover and 18% press layers, confined to the inside of the ring.
+        let ink = env.tokens.color.text.on_strong.with_alpha(if back.held { 46 } else { 26 });
+        ui.painter().circle_filled(hit.center(), icon * 0.72, rgba_color(ink));
+    }
+    if after_space > 0.0 {
+        ui.add_space(after_space);
+    }
+}
 
 /// The side menu: Back, one button per page (the page buttons are one inspected region, from which
 /// the keytips take their rects), then About and the community link unless the user turned the
@@ -280,29 +332,11 @@ fn side_menu(ui: &mut Ui, band: BandRoom, current: &str, has_document: bool, sho
         .least_width(LeastWidth::SideMenu)
         .surface(SurfaceKind::Brand)
         .label(label("File"))
-        .gap(Gap::None)
+        // v0.19.1's row pitch (~42 pt against the 38 pt rows): the theme's tight gap between the page rows.
+        .gap(Gap::Tight)
         .scroll(Scroll::vertical())
         .header(move |ui, _| {
-            let (top_space, lead_space, after_space) = {
-                let ui_tokens = &Env::of(ui).tokens;
-                let tokens = ui_tokens.tokens();
-                let pad = tokens.space.pad.regular;
-                if band.inset {
-                    let v_pad = ((band.height - tokens.size.control.md) * 0.5).max(0.0);
-                    (v_pad, band.start_inset.max(pad), v_pad + pad)
-                } else {
-                    let top = if band.height > 0.0 { band.height } else { pad };
-                    (top, pad, tokens.space.gap.tight)
-                }
-            };
-            ui.add_space(top_space);
-            let _ = Row::new().fill_width().gap(Gap::None).show(ui, |ui, _| {
-                ui.add_space(lead_space);
-                let _ = IconButton::command(IconSpec::svg(IconId::new("chevronLeft")), BackstagePageCommand::Back)
-                    .variant(Variant::Custom(BACK_ICON))
-                    .show(ui);
-            });
-            ui.add_space(after_space);
+            back_button(ui, band);
         })
         // The community link above About, both at the reading start, as production's bottom links: rows of the side
         // menu place too, so they read in the rail's white ink over the brand colour, not a panel button's dark ink.
@@ -316,14 +350,14 @@ fn side_menu(ui: &mut Ui, band: BandRoom, current: &str, has_document: bool, sho
             );
         })
         .show(ui, |ui, _| {
-            let _ = inspect::record(ui, egui::Id::unique("wordcraft-backstage-pages"), |ui| {
+            let _ = inspect::record(ui, crate::keytips::backstage_region(), |ui| {
                 // The rows are the side menu place's: production's 38 pt rows of 14 pt names.
                 with_env(
                     ui,
                     |overrides| {
                         overrides.values.set(ControlPlace::SideMenu);
                     },
-                    |ui| page_rows(ui, current, has_document, choice),
+                    |ui| page_rows(ui, current, has_document),
                 );
             });
         });
@@ -331,50 +365,44 @@ fn side_menu(ui: &mut Ui, band: BandRoom, current: &str, has_document: bool, sho
 
 /// The side menu's foot: the community link (unless the user turned it off) above About.
 fn footer_links(ui: &mut Ui, show_discord: bool, choice: &MenuChoice) {
-    if show_discord
-        && clicked(
-            &Button::new(label("Discord community"))
-                .id_salt("backstage-discord")
-                .variant(Variant::GHOST)
-                .sizing(Sizing::FillWidth)
-                .align(HAlign::Start)
-                .show(ui),
-        )
-    {
-        choice.discord.set(true);
+    if show_discord {
+        // The face paints the translated name, which is also the accessible name, so it starts with what is seen.
+        let button = menu_button("Discord community", crate::icons::id("discordPill")).id_salt("backstage-discord");
+        if clicked(&button.show(ui)) {
+            choice.discord.set(true);
+        }
     }
-    if clicked(
-        &Button::new(label("About")).id_salt("backstage-about").variant(Variant::GHOST).sizing(Sizing::FillWidth).align(HAlign::Start).show(ui),
-    ) {
+    if clicked(&menu_button("About", IconId::new("railAbout")).id_salt("backstage-about").show(ui)) {
         choice.about.set(true);
     }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let _ = menu_button("Exit", crate::icons::id("closeOutline")).id_salt("backstage-exit").command(CommandRef::new("ui.quit")).show(ui);
+}
+
+/// All destinations use the same leading icon slot and text column, including the footer.
+fn menu_button(name: &str, icon: IconId) -> Button<'static> {
+    Button::new(label(name)).icon(icon).variant(Variant::GHOST).sizing(Sizing::FillWidth).align(HAlign::Start)
 }
 
 /// The side menu's page rows, one full-width button per page.
-fn page_rows(ui: &mut Ui, current: &str, has_document: bool, choice: &MenuChoice) {
+fn page_rows(ui: &mut Ui, current: &str, has_document: bool) {
     for (id, name, icon) in PAGES {
         // No document open (#1129): Info, Save, Save As, Print and Export are greyed out.
         let on = has_document || works_without_document(id);
-        let row = Button::new(label(name))
+        let _ = menu_button(name, crate::icons::id(icon))
             .id_salt(("backstage-page", id))
-            .icon(crate::icons::id(icon))
-            .variant(Variant::GHOST)
-            .sizing(Sizing::FillWidth)
-            // Icon and name at the reading start of the full-width row, as production's menu.
-            .align(HAlign::Start)
+            .command(CommandRef::with_params("ui.backstage", json!({ "value": true, "page": id })))
             .selected(current == id)
             .enabled(on)
             .show(ui);
-        if clicked(&row) {
-            *choice.page.borrow_mut() = Some(id);
-        }
     }
 }
 
 /// Opens a side-menu page, as a click on it (or its keytip) does. Without a document only the
 /// pages that work without one open.
-pub(crate) fn go_to_page(app: &mut WordApp, id: &str, ctx: &egui::Context) {
+pub(crate) fn go_to_page(app: &mut WordApp, id: &str) {
     if !app.has_document() && !works_without_document(id) {
+        app.ui.backstage_page = "home".into();
         return;
     }
     match id {
@@ -385,21 +413,16 @@ pub(crate) fn go_to_page(app: &mut WordApp, id: &str, ctx: &egui::Context) {
             app.ui.backstage_page = "saveAs".into();
         }
         "save" => {
-            let r = app.run("file.save", json!({}));
+            let r = if app.user_origin { app.run("file.save", json!({})) } else { app.execute("file.save", json!({})) };
             if r.is_ok_and(|v| v.get("saved").and_then(serde_json::Value::as_bool) == Some(true) || v.get("downloaded").is_some()) {
                 app.ui.backstage = false;
-                app.canvas.focus_page(ctx);
-            } else {
+                app.canvas.focus_page_after_pass();
+            } else if app.user_origin {
                 app.ui.backstage_page = "saveAs".into();
             }
         }
         "saveAs" => {
             app.ui.backstage_page = "saveAs".into();
-        }
-        // Not a page: `file.close` asks Save / Don't Save / Cancel first when there
-        // are unsaved changes, and Cancel leaves the Backstage where it was.
-        "close" => {
-            let _ = app.run("file.close", json!({}));
         }
         _ => app.ui.backstage_page = id.into(),
     }
@@ -412,7 +435,7 @@ fn works_without_document(page: &str) -> bool {
 
 /// The built-in templates in gallery order: display label and the `file.new` template id.
 const TEMPLATES: [(&str, &str); 5] =
-    [("Blank document", "blank"), ("Studio handbook (sample)", "sample"), ("Letter", "letter"), ("Résumé", "resume"), ("Report", "report")];
+    [("Blank document", "blank"), ("Studio handbook", "sample"), ("Letter", "letter"), ("Résumé", "resume"), ("Report", "report")];
 
 /// How many templates Home shows before "More templates" (the rest are on New).
 const HOME_TEMPLATES: usize = 4;
@@ -439,10 +462,10 @@ fn matching_personal(query: &str, list: &[PersonalTemplate]) -> Vec<PersonalTemp
 
 /// Make a new document from the personal template at `path` and close File; a template that
 /// can't be read keeps File open so the gallery can say why.
-fn open_personal(app: &mut WordApp, path: &str, ctx: &egui::Context) -> Result<(), String> {
+fn open_personal(app: &mut WordApp, path: &str) -> Result<(), String> {
     app.run("file.newFromTemplate", json!({"path": path}))?;
     app.ui.backstage = false;
-    app.canvas.focus_page(ctx);
+    app.canvas.focus_page_after_pass();
     Ok(())
 }
 

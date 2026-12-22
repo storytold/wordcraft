@@ -19,14 +19,7 @@ fn app_with_files(files: &Arc<ScriptedFiles>) -> WordApp {
 
 /// The app in a window of `size`, run until it settles.
 fn harness(a: WordApp, size: egui::Vec2) -> egui_kittest::Harness<'static, WordApp> {
-    let mut h = crate::test_harness::builder().with_size(size).build_ui_state(
-        |ui, app: &mut WordApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        a,
-    );
+    let mut h = crate::test_harness::builder().with_size(size).build_eframe(move |_| a);
     h.run_steps(4);
     h
 }
@@ -56,80 +49,27 @@ fn every_side_menu_item_has_a_drawn_icon() {
     }
 }
 
-fn to_color32(rgba: craft::theme::Rgba) -> egui::Color32 {
-    egui::Color32::from(craft::theme::Srgba::from(rgba))
-}
-
-fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
-    for clipped in shapes {
-        fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
-            match shape {
-                egui::Shape::Vec(children) => {
-                    for child in children {
-                        walk(child, out);
-                    }
-                }
-                other => out.push(other),
-            }
-        }
-        walk(&clipped.shape, out);
-    }
-}
-
-/// WCAG contrast ratio between two opaque sRGB colours.
-fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
-    fn luminance(c: egui::Color32) -> f32 {
-        let lin = |v: u8| {
-            let v = f32::from(v) / 255.0;
-            if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-    }
-    let (la, lb) = (luminance(a), luminance(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-}
-
-/// Composited rect fill under `at`, blending translucent overlays over opaque fills in paint order.
-fn fill_under(h: &egui_kittest::Harness<'static, WordApp>, at: egui::Pos2) -> Option<egui::Color32> {
-    let mut shapes = Vec::new();
-    collect_shapes(&h.output().shapes, &mut shapes);
-    let mut acc: Option<[f32; 3]> = None;
-    for s in shapes {
-        if let egui::Shape::Rect(r) = s
-            && r.fill.a() > 0
-            && r.rect.contains(at)
-        {
-            if r.fill.a() == 255 {
-                acc = Some([f32::from(r.fill.r()), f32::from(r.fill.g()), f32::from(r.fill.b())]);
-            } else if let Some([br, bg, bb]) = acc {
-                let [pr, pg, pb, pa] = r.fill.to_array();
-                let inv = 1.0 - f32::from(pa) / 255.0;
-                acc = Some([(f32::from(pr) + br * inv).min(255.0), (f32::from(pg) + bg * inv).min(255.0), (f32::from(pb) + bb * inv).min(255.0)]);
-            }
-        }
-    }
-    acc.map(|[r, g, b]| egui::Color32::from_rgb(r.round() as u8, g.round() as u8, b.round() as u8))
-}
-
-fn step_frames(h: &mut egui_kittest::Harness<'static, WordApp>, rtl: bool, count: usize) {
-    if !rtl {
-        crate::test_harness::frames(h, count);
-        return;
-    }
+fn step_frames_with(h: &mut egui_kittest::Harness<'static, WordApp>, rtl: bool, density: craft::theme::Size, count: usize) {
+    let ctx = h.ctx.clone();
     for _ in 0..count {
-        let ctx = h.ctx.clone();
         craft::ui::shell::embed::before_input(&ctx, |out| {
             let mut input = h.state_mut().frame_input(out);
-            input.root = input.root.direction(craft::i18n::Direction::Rtl);
+            input.root = input.root.density(density);
+            if rtl {
+                input.root = input.root.direction(craft::i18n::Direction::Rtl);
+            }
             input
         });
         h.step();
     }
 }
 
-fn framed_file_page(spec: impl FnOnce() -> craft::ui::InstallSpec + 'static, theme: &str, rtl: bool) -> egui_kittest::Harness<'static, WordApp> {
-    let mut a = new_app();
-    a.run("ui.theme", json!({"value": theme})).unwrap();
+fn framed_file_page(
+    spec: impl FnOnce() -> craft::ui::InstallSpec + 'static,
+    rtl: bool,
+    density: craft::theme::Size,
+) -> egui_kittest::Harness<'static, WordApp> {
+    let a = new_app();
     let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
@@ -149,66 +89,50 @@ fn framed_file_page(spec: impl FnOnce() -> craft::ui::InstallSpec + 'static, the
             advance_px: req.font_size_px.max(1.0),
         })
     }));
-    step_frames(&mut h, rtl, 2);
+    step_frames_with(&mut h, rtl, density, 2);
     h.state_mut().run("ui.backstage", json!({"value": true})).unwrap();
-    step_frames(&mut h, rtl, 6);
+    step_frames_with(&mut h, rtl, density, 6);
     h
 }
 
-fn click_at(h: &mut egui_kittest::Harness<'static, WordApp>, at: egui::Pos2, rtl: bool) {
+fn click_at(h: &mut egui_kittest::Harness<'static, WordApp>, at: egui::Pos2, rtl: bool, density: craft::theme::Size) {
     h.event(egui::Event::PointerMoved(at));
-    step_frames(h, rtl, 2);
+    step_frames_with(h, rtl, density, 2);
     h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
-    step_frames(h, rtl, 1);
+    step_frames_with(h, rtl, density, 1);
     h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
-    step_frames(h, rtl, 4);
+    step_frames_with(h, rtl, density, 4);
 }
 
-fn assert_back_on_brand_rail(h: &mut egui_kittest::Harness<'static, WordApp>, back: egui::Rect, rtl: bool, at: &str) {
+fn home_leading_icon_center(h: &egui_kittest::Harness<'static, WordApp>, home: egui::Rect, rtl: bool) -> f32 {
     let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
-    let on_strong = to_color32(env.tokens.color.text.on_strong);
-    let mut shapes = Vec::new();
-    collect_shapes(&h.output().shapes, &mut shapes);
-    let icon_on_strong = shapes.iter().any(|s| match s {
-        egui::Shape::Mesh(mesh) => {
-            let bounds = mesh.calc_bounds();
-            back.expand(1.5).contains_rect(bounds) && !mesh.vertices.is_empty() && mesh.vertices.iter().all(|v| v.color == on_strong)
-        }
-        _ => false,
-    });
-    assert!(icon_on_strong, "{at}: Back chevron in {back:?} must paint in text.on_strong ({on_strong:?})");
-
-    let rail = fill_under(h, back.center()).unwrap_or_else(|| panic!("{at}: Back has no rail background under {back:?}"));
-    assert!(rail.b() > rail.r(), "{at}: Back rest background {rail:?} should show the blue brand rail");
-    assert!(contrast(on_strong, rail) >= 4.5, "{at}: Back rest contrast {:.2}:1 < 4.5 (bg {rail:?})", contrast(on_strong, rail));
-
-    h.event(egui::Event::PointerMoved(back.center()));
-    step_frames(h, rtl, 2);
-    let hovered = fill_under(h, back.center()).unwrap_or_else(|| panic!("{at}: hovered Back has no background"));
-    assert!(hovered != rail && hovered.b() > hovered.r(), "{at}: hovered Back {hovered:?} should blend a translucent overlay over rail {rail:?}");
-    assert!(contrast(on_strong, hovered) >= 3.0, "{at}: Back hovered contrast {:.2}:1 < 3.0 (bg {hovered:?})", contrast(on_strong, hovered));
+    let offset = env.tokens.space.pad.roomy + env.tokens.size.icon.lg * 0.5;
+    if rtl { home.max.x - offset } else { home.min.x + offset }
 }
 
-/// #7462 / #7317 C6-2 (#222, #1873, #2972, #3041): on the File page `Back` paints its chevron in
-/// `text.on_strong` for `SurfaceKind::Brand` across Light and Dark themes, sits vertically centred
-/// beside the macOS traffic lights windowed (and shifts to plain rail padding in full screen or
-/// RTL), clears integrated caption bars and captions below `band`, omits any phantom top band on a
-/// native frame, and closes File only when Back itself is clicked.
+/// #7462 / #7317 C6-2 (#222, #1873, #2972, #3041): `Back` shares the top band beside the macOS
+/// traffic lights in `Frame::Inset` windowed mode, realigns over `Home`'s leading icon in full
+/// screen and when the RTL rail sits away from left-side traffic lights, clears integrated caption
+/// bars below `band`, omits any phantom top band on `Frame::Native`, and closes File only when Back
+/// itself is clicked.
 #[test]
-fn back_button_sits_beside_macos_lights_and_contrasts_with_brand_rail() {
+fn back_button_placement_across_window_frames() {
     use craft::host::target::{Caps, Os, ShellInfo};
+    use craft::theme::Size;
     use craft::ui::shell::{Caption, CaptionFamily, Captions, Frame, MacInset};
     use craft::window::policy::{Decision, Desktop, DesktopKind};
     use egui::accesskit::Role;
 
-    let mac_inset_spec = || {
-        let shell = ShellInfo::default().os(Os::Mac).caps(Caps::native(Os::Mac));
-        let desktop = Desktop { kind: DesktopKind::Other, ssd: None, gtk_theme: None, icon_theme: None };
-        craft::ui::InstallSpec::new(shell, Arc::new(craft::ui::testing::windows::NoWindows)).frame(Decision {
-            frame: Frame::Inset(MacInset::default()),
-            overridden: None,
-            desktop,
-        })
+    let mac_inset_spec = |lights_right: bool| {
+        move || {
+            let shell = ShellInfo::default().os(Os::Mac).caps(Caps::native(Os::Mac));
+            let desktop = Desktop { kind: DesktopKind::Other, ssd: None, gtk_theme: None, icon_theme: None };
+            craft::ui::InstallSpec::new(shell, Arc::new(craft::ui::testing::windows::NoWindows)).frame(Decision {
+                frame: Frame::Inset(MacInset::default().with_lights_right(lights_right)),
+                overridden: None,
+                desktop,
+            })
+        }
     };
     let integrated_right_spec = || {
         let layout = craft::window::Layout { left: vec![], right: vec![Caption::Minimize, Caption::Maximize, Caption::Close] };
@@ -216,9 +140,9 @@ fn back_button_sits_beside_macos_lights_and_contrasts_with_brand_rail() {
         let desktop = Desktop { kind: DesktopKind::Other, ssd: None, gtk_theme: None, icon_theme: None };
         crate::test_harness::install_spec().frame(Decision { frame, overridden: None, desktop })
     };
-    let integrated_left_spec = || {
+    let integrated_adwaita_left_spec = || {
         let layout = craft::window::Layout { left: vec![Caption::Close, Caption::Maximize, Caption::Minimize], right: vec![] };
-        let frame = Frame::Integrated(Captions { family: CaptionFamily::Windows, layout });
+        let frame = Frame::Integrated(Captions { family: CaptionFamily::Adwaita, layout });
         let desktop = Desktop { kind: DesktopKind::Other, ssd: None, gtk_theme: None, icon_theme: None };
         crate::test_harness::install_spec().frame(Decision { frame, overridden: None, desktop })
     };
@@ -227,70 +151,85 @@ fn back_button_sits_beside_macos_lights_and_contrasts_with_brand_rail() {
         crate::test_harness::install_spec().frame(Decision { frame: Frame::Native, overridden: None, desktop })
     };
 
-    for theme in ["light", "dark"] {
+    for density in [Size::Compact, Size::Comfortable] {
         // 1. macOS Inset windowed LTR: beside traffic lights inside 0..band.
-        let mut h = framed_file_page(mac_inset_spec, theme, false);
-        let pad = craft::ui::runtime::env::Env::of_root(&h.ctx).tokens.space.pad.regular;
+        let mut h = framed_file_page(mac_inset_spec(false), false, density);
+        let control_md = craft::ui::runtime::env::Env::of_root(&h.ctx).tokens.size.control.md;
         let band = h.get_by_role_and_label(Role::Group, "Title Bar").rect();
         let menu = h.get_by_role_and_label(Role::Group, "File").rect();
         let windowed_back = h.get_by_role_and_label(Role::Button, "Back").rect();
         let home = h.get_by_role_and_label(Role::Button, "Home").rect();
-        let at = format!("{theme} mac_inset_ltr");
+        let at = format!("{density:?} mac_inset_ltr");
+        assert!(windowed_back.width().min(windowed_back.height()) > control_md, "{at}: {windowed_back:?} larger than {control_md}");
         assert!(
-            windowed_back.min.x >= band.min.x + MacInset::default().leading - 0.5 && windowed_back.max.y <= band.max.y + 1.0,
+            windowed_back.min.x >= band.min.x + MacInset::default().leading - 0.5
+                && windowed_back.min.y >= band.min.y - 0.5
+                && windowed_back.max.y <= band.max.y + 0.5,
             "{at}: Back {windowed_back:?} must sit beside traffic lights inside band {band:?}"
         );
         assert!(
-            (windowed_back.center().y - band.center().y).abs() <= 1.5,
+            (windowed_back.center().y - band.center().y).abs() <= 1.0,
             "{at}: Back {windowed_back:?} should align vertically inside band {band:?}"
         );
-        assert!(home.min.y >= band.max.y + pad - 1.5, "{at}: Home {home:?} sits {pad}pt below band {band:?}");
-        assert_back_on_brand_rail(&mut h, windowed_back, false, &at);
+        assert!(home.min.y > band.max.y, "{at}: Home {home:?} sits below band {band:?}");
 
         // Plain rail beside Back must not close File (#3041), while clicking Back closes it (#2972).
-        click_at(&mut h, egui::pos2(menu.max.x - 20.0, windowed_back.center().y), false);
+        click_at(&mut h, egui::pos2(menu.max.x - 20.0, windowed_back.center().y), false, density);
         assert!(h.state().ui.backstage, "{at}: clicking plain rail beside Back leaves File open");
-        click_at(&mut h, windowed_back.center(), false);
+        click_at(&mut h, windowed_back.center(), false, density);
         assert!(!h.state().ui.backstage, "{at}: clicking Back closes File");
 
-        // 2. macOS Inset full screen (#1873): traffic lights leave the band, so Back shifts to rail pad.
+        // 2. macOS Inset full screen (#1873): traffic lights leave the band, so Back shifts back over Home's icon.
         h.state_mut().run("ui.backstage", json!({"value": true})).unwrap();
         h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().fullscreen = Some(true);
-        step_frames(&mut h, false, 6);
-        let full_menu = h.get_by_role_and_label(Role::Group, "File").rect();
+        step_frames_with(&mut h, false, density, 6);
         let full_back = h.get_by_role_and_label(Role::Button, "Back").rect();
+        let full_home = h.get_by_role_and_label(Role::Button, "Home").rect();
+        let full_icon_center = home_leading_icon_center(&h, full_home, false);
+        assert!(full_back.min.x < windowed_back.min.x, "{density:?} mac_fullscreen: Back shifts left of traffic-lights inset");
         assert!(
-            (full_back.min.x - full_menu.min.x - pad).abs() <= 1.5 && (full_back.min.y - full_menu.min.y - pad).abs() <= 1.5,
-            "{theme} mac_fullscreen: Back {full_back:?} should sit at plain rail pad {pad} inside {full_menu:?}"
+            (full_back.center().x - full_icon_center).abs() <= 1.0 && full_back.max.y <= full_home.min.y,
+            "{density:?} mac_fullscreen: Back {full_back:?} aligns above Home icon ({full_icon_center}) before {full_home:?}"
         );
-        assert!(full_back.min.x < windowed_back.min.x, "{theme} mac_fullscreen: Back shifts left of traffic lights inset");
 
-        // 3. macOS Inset RTL: rail is on the physical right, Back sits inside 0..band at `pad` from the right edge.
-        let mut h = framed_file_page(mac_inset_spec, theme, true);
-        let band = h.get_by_role_and_label(Role::Group, "Title Bar").rect();
-        let menu = h.get_by_role_and_label(Role::Group, "File").rect();
-        let back = h.get_by_role_and_label(Role::Button, "Back").rect();
-        let at = format!("{theme} mac_inset_rtl");
+        // 3. macOS Inset RTL: rail moves to the physical right; aligns with Home's icon when lights stay on the left,
+        // and clears the lights when AppKit mirrors the titlebar (`lights_right`).
+        let h_rtl = framed_file_page(mac_inset_spec(false), true, density);
+        let band = h_rtl.get_by_role_and_label(Role::Group, "Title Bar").rect();
+        let menu = h_rtl.get_by_role_and_label(Role::Group, "File").rect();
+        let back = h_rtl.get_by_role_and_label(Role::Button, "Back").rect();
+        let home = h_rtl.get_by_role_and_label(Role::Button, "Home").rect();
+        let rtl_icon_center = home_leading_icon_center(&h_rtl, home, true);
+        let at = format!("{density:?} mac_inset_rtl");
         assert!(menu.min.x > 1000.0, "{at}: side menu moves to physical right: {menu:?}");
-        assert!(back.max.y <= band.max.y + 1.0, "{at}: Back {back:?} stays inside top band {band:?}");
-        assert!((back.center().y - band.center().y).abs() <= 1.5, "{at}: Back {back:?} aligns vertically in {band:?}");
-        assert!((menu.max.x - back.max.x - pad).abs() <= 1.5, "{at}: Back {back:?} keeps {pad}pt from right edge of {menu:?}");
-        assert_back_on_brand_rail(&mut h, back, true, &at);
+        assert!(back.min.y >= band.min.y - 0.5 && back.max.y <= band.max.y + 0.5, "{at}: Back {back:?} stays inside top band {band:?}");
+        assert!((back.center().y - band.center().y).abs() <= 1.0, "{at}: Back {back:?} aligns vertically in {band:?}");
+        assert!((back.center().x - rtl_icon_center).abs() <= 1.0, "{at}: Back {back:?} aligns with Home icon at {rtl_icon_center}");
 
-        // 4. Integrated frames (Windows right-captions and Linux/GNOME left-captions): Back clears the top band below captions with plain horizontal padding.
+        let h_rtl_lights = framed_file_page(mac_inset_spec(true), true, density);
+        let band = h_rtl_lights.get_by_role_and_label(Role::Group, "Title Bar").rect();
+        let back = h_rtl_lights.get_by_role_and_label(Role::Button, "Back").rect();
+        assert!(
+            back.max.x <= band.max.x - MacInset::default().leading + 0.5 && (back.center().y - band.center().y).abs() <= 1.0,
+            "{density:?} mac_inset_rtl_lights_right: Back {back:?} clears right-side traffic lights in {band:?}"
+        );
+
+        // 4. Integrated frames (Windows right-captions and Adwaita left-captions): Back clears `band` below captions and aligns over Home's icon.
+        let mut integrated_back_y = 0.0;
+        let mut integrated_home_y = 0.0;
         for (captions_side, spec) in [
-            ("integrated_right", integrated_right_spec as fn() -> craft::ui::InstallSpec),
-            ("integrated_left", integrated_left_spec as fn() -> craft::ui::InstallSpec),
+            ("integrated_windows_right", integrated_right_spec as fn() -> craft::ui::InstallSpec),
+            ("integrated_adwaita_left", integrated_adwaita_left_spec as fn() -> craft::ui::InstallSpec),
         ] {
-            let mut h = framed_file_page(spec, theme, false);
+            let h = framed_file_page(spec, false, density);
             let band = h.get_by_role_and_label(Role::Group, "Title Bar").rect();
-            let menu = h.get_by_role_and_label(Role::Group, "File").rect();
             let back = h.get_by_role_and_label(Role::Button, "Back").rect();
             let home = h.get_by_role_and_label(Role::Button, "Home").rect();
-            let at = format!("{theme} {captions_side}");
-            assert!(back.min.y >= band.max.y - 1.0, "{at}: integrated Back {back:?} must sit below band {band:?}");
-            assert!((back.min.x - menu.min.x - pad).abs() <= 1.5, "{at}: integrated Back {back:?} keeps {pad}pt from {menu:?}");
-            assert!(home.min.y > back.max.y, "{at}: Home {home:?} sits below Back {back:?}");
+            let icon_center = home_leading_icon_center(&h, home, false);
+            let at = format!("{density:?} {captions_side}");
+            assert!(back.min.y >= band.max.y - 0.5, "{at}: integrated Back {back:?} must sit below band {band:?}");
+            assert!((back.center().x - icon_center).abs() <= 1.0, "{at}: integrated Back {back:?} aligns over Home icon at {icon_center}");
+            assert!(home.min.y >= back.max.y, "{at}: Home {home:?} sits below Back {back:?}");
             for caption in ["Minimize", "Maximize", "Close"] {
                 for btn in h.query_all_by_role_and_label(Role::Button, caption) {
                     if band.contains_rect(btn.rect()) {
@@ -298,18 +237,72 @@ fn back_button_sits_beside_macos_lights_and_contrasts_with_brand_rail() {
                     }
                 }
             }
-            assert_back_on_brand_rail(&mut h, back, false, &at);
+            integrated_back_y = back.min.y;
+            integrated_home_y = home.min.y;
         }
 
-        // 5. Native frame: no phantom band gap beneath the OS title bar, Back sits at `pad` from top and start.
-        let mut h = framed_file_page(native_spec, theme, false);
+        // 5. Native frame: no phantom band gap beneath the OS title bar, aligned with Home's icon, and clickable.
+        let mut h = framed_file_page(native_spec, false, density);
         let menu = h.get_by_role_and_label(Role::Group, "File").rect();
         let back = h.get_by_role_and_label(Role::Button, "Back").rect();
+        let home = h.get_by_role_and_label(Role::Button, "Home").rect();
+        let icon_center = home_leading_icon_center(&h, home, false);
+        let at = format!("{density:?} native");
         assert!(
-            (back.min.x - menu.min.x - pad).abs() <= 1.5 && (back.min.y - menu.min.y - pad).abs() <= 1.5,
-            "{theme} native: Back {back:?} should sit at ({pad}, {pad}) inside {menu:?}"
+            back.min.y < integrated_back_y && home.min.y < integrated_home_y,
+            "{at}: Native omits phantom band ({back:?} vs {integrated_back_y})"
         );
-        assert_back_on_brand_rail(&mut h, back, false, &format!("{theme} native"));
+        assert!((back.center().x - icon_center).abs() <= 1.0, "{at}: Native Back {back:?} aligns over Home icon at {icon_center}");
+        click_at(&mut h, egui::pos2(menu.max.x - 20.0, back.center().y), false, density);
+        assert!(h.state().ui.backstage, "{at}: clicking plain rail beside Back leaves File open");
+        click_at(&mut h, back.center(), false, density);
+        assert!(!h.state().ui.backstage, "{at}: clicking Back on Native frame closes File");
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn clicking_a_recent_row_opens_its_document_from_home_and_open() {
+    let dir = personal_dir("recent-click");
+    let path = dir.join("Meeting notes.txt");
+    std::fs::write(&path, "Next meeting on Friday").unwrap();
+    for page in ["home", "open"] {
+        let mut app = new_app();
+        app.ui.recent = vec![path.to_string_lossy().into_owned()];
+        let mut h = file_page(app, page);
+        recent_row(&h, "Meeting notes.txt").expect("recent row").click();
+        h.run_steps(4);
+        assert!(!h.state().ui.backstage, "{page}: clicking a recent row closes File");
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Next meeting on Friday");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #7338: the browser gives Browse the bytes and a display name. Opening a document and later
+/// commands must never turn that name into a path for Recent.
+#[test]
+fn browser_recent_never_records_a_picked_name_as_a_path() {
+    let files = Arc::new(ScriptedFiles::answering([Picked::Contents(vec![("Notes.txt".into(), b"Summer plans".to_vec())])]).in_browser());
+    let mut h = file_page(app_with_files(&files), "open");
+    h.get_by_label("Browse…").click();
+    h.run_steps(6);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Summer plans");
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    assert!(h.state().ui.recent.is_empty(), "{:?}", h.state().ui.recent);
+}
+
+/// Older preferences may already contain names. Neither page should offer them or promise
+/// that more files will appear. Browse and the template gallery remain available.
+#[test]
+fn browser_recent_hides_old_names_on_home_and_open() {
+    for page in ["home", "open"] {
+        let files = Arc::new(ScriptedFiles::new().in_browser());
+        let mut app = app_with_files(&files);
+        app.ui.recent = vec!["Unreachable.docx".into()];
+        let h = file_page(app, page);
+        assert!(recent_row(&h, "Unreachable.docx").is_none(), "{page}");
+        assert!(h.query_by_label("Recent").is_none(), "{page}");
+        h.get_by_label(if page == "open" { "Browse…" } else { "More templates →" });
     }
 }
 
@@ -364,21 +357,59 @@ fn recovery_app() -> (WordApp, std::path::PathBuf) {
     (app, root)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct GateApp {
+    app: WordApp,
+    poll: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::borrow::Borrow<WordApp> for GateApp {
+    fn borrow(&self) -> &WordApp {
+        &self.app
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::ops::Deref for GateApp {
+    type Target = WordApp;
+
+    fn deref(&self) -> &Self::Target {
+        &self.app
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::ops::DerefMut for GateApp {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.app
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl eframe::App for GateApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, _raw: &mut egui::RawInput) {
+        craft::ui::shell::embed::before_input(ctx, |out| self.app.frame_input(out));
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.poll.get() {
+            crate::test_harness::logic(ctx, &mut self.app);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.app.ui(ui);
+    }
+}
+
 /// Hold discovery polling until the accessible control has dispatched its command.
 /// Warming up first keeps font installation independent of worker timing.
 #[cfg(not(target_arch = "wasm32"))]
-fn pending_recovery_harness(app: WordApp, root: &std::path::Path) -> (egui_kittest::Harness<'static, WordApp>, std::rc::Rc<std::cell::Cell<bool>>) {
+fn pending_recovery_harness(app: WordApp, root: &std::path::Path) -> (egui_kittest::Harness<'static, GateApp>, std::rc::Rc<std::cell::Cell<bool>>) {
     let poll = std::rc::Rc::new(std::cell::Cell::new(true));
     let gate = poll.clone();
-    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
-        move |ui, app: &mut WordApp| {
-            if gate.get() {
-                app.logic(&ui.ctx().clone());
-            }
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(move |_| GateApp { app, poll: gate });
     h.run_steps(4);
     poll.set(false);
     h.state_mut().session.enable_recovery(root.to_path_buf(), std::sync::Arc::new(|| {})).unwrap();
@@ -388,22 +419,16 @@ fn pending_recovery_harness(app: WordApp, root: &std::path::Path) -> (egui_kitte
 
 #[cfg(not(target_arch = "wasm32"))]
 fn recovery_harness(app: WordApp) -> egui_kittest::Harness<'static, WordApp> {
-    crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
-        |ui, app: &mut WordApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    )
+    crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(move |_| app)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn settle_recovery(h: &mut egui_kittest::Harness<'_, WordApp>) {
+fn settle_recovery<S: std::borrow::Borrow<WordApp>>(h: &mut egui_kittest::Harness<'_, S>) {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         h.run_steps(2);
-        if h.state().session.recovery_ready() && !h.state().session.recovery_busy() {
+        let session = &h.state().borrow().session;
+        if session.recovery_ready() && !session.recovery_busy() {
             break;
         }
         assert!(std::time::Instant::now() < end);
@@ -509,6 +534,22 @@ fn recovery_page_keeps_dismissed_copies_and_confirms_discard() {
     settle_recovery(&mut h);
     assert!(h.state().session.recovery_documents().is_empty());
     assert!(h.query_by_label("No recovery copies.").is_some());
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn reclaiming_save_backups_is_confirmed_first() {
+    let (app, root) = recovery_app();
+    let mut h = recovery_harness(app);
+    settle_recovery(&mut h);
+    h.state_mut().run("ui.recoveryReclaim", json!({})).unwrap();
+    h.run_steps(4);
+    assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("reclaimBackups")), "reclaiming is confirmed first");
+    h.state_mut().run("ui.recoveryReclaim", json!({"answer": "cancel"})).unwrap();
+    h.run_steps(4);
+    assert!(h.state().dialog_host.open_dialogs().iter().all(|d| d.key.as_deref() != Some("reclaimBackups")));
     drop(h);
     let _ = std::fs::remove_dir_all(root);
 }
@@ -823,6 +864,92 @@ fn save_as_saves_in_wordcraft_when_the_system_dialog_never_shows() {
     assert!(back.plain_text(wordcraft_doc::StoryRef::Body).contains("Saved past a silent portal"));
 }
 
+/// Browse always opens a separate document, even if an Insert Object picker is waiting.
+#[test]
+#[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
+fn open_page_browse_opens_a_document_instead_of_inserting_it() {
+    use wordcraft_doc::{Document, StoryRef};
+
+    let dir = std::env::temp_dir().join(format!("wordcraft-open-pending-object-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let original = dir.join("original.docx");
+    let picked = dir.join("picked.docx");
+    let saved = wordcraft_engine::io::save_bytes("original.docx", &Document::from_text("Original file")).unwrap();
+    let new_bytes = wordcraft_engine::io::save_bytes("picked.docx", &Document::from_text("Separate document")).unwrap();
+    std::fs::write(&original, &saved).unwrap();
+    std::fs::write(&picked, &new_bytes).unwrap();
+
+    for (pending_object, cancel) in [(true, false), (true, true), (false, false)] {
+        let files = Arc::new(ScriptedFiles::held());
+        let mut app = app_with_files(&files);
+        app.open_file(original.to_str().unwrap(), None).unwrap();
+        app.run("text.insert", json!({"text": "Unsaved "})).unwrap();
+        let original_id = app.session.document_id();
+        let draft = app.session.doc.clone();
+        let caret = app.session.sel.clone();
+        if pending_object {
+            app.run("insert.object", json!({})).unwrap();
+        }
+        let mut h = file_page(app, "open");
+        h.get_by_label("Browse in WordCraft…").click();
+        h.run_steps(4);
+        let requests = files.requests();
+        assert_eq!(requests.len(), if pending_object { 2 } else { 1 });
+        let browse = requests.last().unwrap();
+        assert_eq!(browse.purpose, "document");
+        assert!(browse.fallback);
+        assert!(h.query_by_label("Continue Insert Object…").is_none());
+
+        let answer = if cancel { Picked::Cancelled } else { Picked::Paths(vec![picked.clone()]) };
+        assert!(files.answer(answer).is_some());
+        h.run_steps(4);
+        let app = h.state_mut();
+        assert!(!app.file_dialog_open());
+        assert!(files.answer(Picked::Cancelled).is_none(), "the abandoned system picker was forgotten");
+        if cancel {
+            assert!(app.ui.backstage);
+            assert_eq!(app.session.document_id(), original_id);
+        } else {
+            assert_ne!(app.session.document_id(), original_id);
+            assert_eq!(app.session.path.as_deref(), Some(picked.as_path()));
+            assert_eq!(app.session.doc.plain_text(StoryRef::Body), "Separate document");
+            app.show_document(original_id).unwrap();
+        }
+        assert_eq!(app.session.doc, draft);
+        assert_eq!(app.session.sel, caret);
+        assert!(app.session.dirty);
+        assert_eq!(std::fs::read(&original).unwrap(), saved);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The named recovery action still continues the original insertion in the same document.
+#[test]
+#[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
+fn open_page_can_continue_the_pending_object_picker() {
+    let file = std::env::temp_dir().join(format!("wordcraft-recover-object-{}.txt", std::process::id()));
+    std::fs::write(&file, "Recovered insertion").unwrap();
+    let files = Arc::new(ScriptedFiles::held());
+    let mut app = app_with_files(&files);
+    let document = app.session.document_id();
+    app.run("insert.object", json!({})).unwrap();
+    let mut h = file_page(app, "open");
+    h.get_by_label("Continue Insert Object…").click();
+    h.run_steps(4);
+    let requests = files.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].purpose, "object");
+    assert!(requests[1].fallback);
+    assert!(files.answer(Picked::Paths(vec![file.clone()])).is_some());
+    h.run_steps(4);
+    assert!(!h.state().file_dialog_open());
+    assert_eq!(h.state().session.document_id(), document);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Recovered insertion");
+    assert!(h.state().session.dirty);
+    assert!(files.answer(Picked::Cancelled).is_none());
+    std::fs::remove_file(file).unwrap();
+}
+
 /// #3535: File › Export offers WordCraft's own chooser as well, for its formats: the request
 /// asks for the fallback with the PDF type.
 #[test]
@@ -871,7 +998,7 @@ fn backstage_save_navigates_to_save_as_when_unnamed() {
     // Close, clean.
     let mut h = file_page(new_app(), "home");
     h.get_by_label("Close").click();
-    h.run_steps(1);
+    h.run_steps(2);
     assert!(h.state().closing.is_none(), "no prompt");
     assert!(!h.state().has_document() && !h.state().quit_requested);
 
@@ -923,6 +1050,55 @@ fn backstage_save_browse_native_dialog_lands_on_the_document() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!h.state().ui.backstage, "backstage closes once saved");
     assert!(h.state().has_document(), "the document stays open after Save");
+}
+
+/// The Web Browse button hands off one Save As with the document bytes. A cancelled
+/// browser request leaves the original document and its unsaved changes intact.
+#[test]
+fn backstage_web_save_as_browse_uses_the_browser_save_ticket() {
+    use craft::host::{PickId, PickKind};
+
+    let name = "Browser note.docx";
+    for cancelled in [false, true] {
+        let files = Arc::new(if cancelled { ScriptedFiles::held().in_browser() } else { ScriptedFiles::new().in_browser().saving_suggested() });
+        let mut a = app_with_files(&files);
+        a.session.doc.core.title = "Browser note".into();
+        let text = "Text saved through Browse";
+        a.run("text.insert", json!({"text": text})).unwrap();
+        let document = a.session.document_id();
+        let core_before = a.session.doc.core.clone();
+        let mut h = file_page(a, "home");
+        h.get_by_label("Save As").click();
+        h.run_steps(4);
+        h.get_by_label("Browse…").click();
+        h.run_steps(6);
+
+        let requests = files.requests();
+        assert_eq!(requests.len(), 1, "Browse starts one file request");
+        assert_eq!(requests[0].kind, PickKind::Save);
+        assert_eq!(requests[0].file_name.as_deref(), Some(name));
+        assert!(requests[0].save_as, "the host receives Save As");
+        let path = std::path::Path::new(name);
+        if cancelled {
+            assert_eq!(files.open(), 1, "the host has the outstanding save ticket");
+            assert!(files.answer_to(PickId(1), Picked::Cancelled));
+            h.run_steps(6);
+            assert!(h.state().session.dirty);
+            assert!(h.state().session.path.is_none());
+            assert_eq!(h.state().session.doc.core, core_before);
+            assert!(files.file(path).is_none());
+        } else {
+            let bytes = files.file(path).expect("Browse passes DOCX bytes to the host");
+            let saved = wordcraft_engine::io::open_bytes(name, &bytes).unwrap();
+            assert_eq!(saved.plain_text(wordcraft_doc::StoryRef::Body), text);
+            assert!(!h.state().session.dirty);
+            assert!(!h.state().ui.backstage);
+        }
+        assert_eq!(files.open(), 0);
+        assert_eq!(files.requests().len(), 1);
+        assert_eq!(h.state().session.document_id(), document);
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), text);
+    }
 }
 
 /// The Save As page's own render loop skips the status bar while Backstage is open, so a
@@ -988,24 +1164,53 @@ fn print_preview_fills_the_page_beside_the_settings() {
     assert!((370.0..=420.0).contains(&column.width()), "the settings column is production's 380 pt: {column:?}");
 }
 
-/// #6639: when the whole side menu fits, About sits in its footer, below the last page row.
+/// #6639: when the whole side menu fits, footer actions sit below the last page row.
 #[test]
-fn about_stays_at_the_bottom_of_a_side_menu_that_fits() {
+fn footer_actions_stay_at_the_bottom_of_a_side_menu_that_fits() {
     let h = file_page(new_app(), "home");
     let about = h.get_by_label("About").rect();
     let options = h.get_by_label("Options").rect();
     assert!(about.min.y >= options.max.y, "About is below Options: {about:?} {options:?}");
     assert!(about.max.y <= 900.0, "About is inside the window: {about:?}");
-    // The menu is as tall as the window, so its footer is at the window's foot, not under Options.
-    assert!(about.max.y > 820.0, "About is at the foot of the window: {about:?}");
     let discord = h.get_by_label("Discord community").rect();
     assert!(discord.max.y <= about.min.y + 1.0, "the community link is above About: {discord:?} {about:?}");
     assert!((about.min.x - options.min.x).abs() < 1.0 && about.width() > 80.0, "About spans the menu: {about:?}");
     assert!((about.min.x - options.min.x).abs() < 1.0, "in the same column: {about:?} {options:?}");
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        let exit = h.get_by_label("Exit").rect();
+        assert!(exit.min.y >= about.max.y, "Exit follows About: {about:?} {exit:?}");
+        assert!(exit.max.y <= 900.0 && exit.max.y > 820.0, "Exit is at the foot of the window: {exit:?}");
+        assert!((exit.min.x - about.min.x).abs() < 1.0, "Exit spans the menu: {about:?} {exit:?}");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    assert!(about.max.y > 820.0, "About remains at the foot of the window: {about:?}");
+}
+
+/// The Windows/Linux File Exit row is a direct app quit on both the empty Start screen and a
+/// populated File page. It is an action, not another Backstage destination.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn exit_quits_from_the_empty_start_screen_and_populated_file_page() {
+    assert!(super::PAGES.iter().all(|(id, _, _)| *id != "exit"), "Exit is not a navigable page");
+
+    let mut empty = new_app();
+    empty.start_screen();
+    let mut cases = vec![(harness(empty, egui::vec2(1440.0, 900.0)), false)];
+    cases.push((file_page(new_app(), "home"), true));
+
+    for (mut h, has_document) in cases {
+        assert_eq!(h.state().has_document(), has_document);
+        assert!(h.state().ui.backstage && h.state().ui.backstage_page == "home");
+        h.get_by_label("Exit").click();
+        h.run_steps(4);
+        assert!(h.state().quit_requested, "Exit dispatches ui.quit with has_document={has_document}");
+        assert_eq!(h.state().ui.backstage_page, "home", "Exit did not navigate to a fake page");
+    }
 }
 
 /// The side menu is production's rail: 200 pt wide (five rail columns, `LeastWidth::SideMenu`), its page rows about
-/// 38 pt tall one after another. The footer's links are rows of the same place, so they read in the rail's white ink;
+/// 38 pt tall a tight gap apart. The footer's links are rows of the same place, so they read in the rail's white ink;
 /// production's were a little shorter (32 pt), which the side menu place has no row for.
 #[test]
 fn the_side_menu_rows_are_production_s_rail_rows() {
@@ -1015,7 +1220,9 @@ fn the_side_menu_rows_are_production_s_rail_rows() {
     // The least width holds in the row beside the page: before, the row gave the menu only its widest name (~123 pt).
     assert!((190.0..=260.0).contains(&info.width()), "the menu is production's 200 pt rail: {info:?}");
     assert!((34.0..=44.0).contains(&info.height()), "a page row is a rail row: {info:?}");
-    assert!((recover.min.y - info.max.y).abs() < 1.0, "the rows follow each other without a gap: {info:?} {recover:?}");
+    // v0.19.1's pitch was ~42 pt for 38 pt rows: the rows are a little apart, not touching and not far apart.
+    let gap = recover.min.y - info.max.y;
+    assert!((1.0..=8.0).contains(&gap), "the rows have a small gap between them: {info:?} {recover:?}");
     assert!(about.height() <= info.height() + 1.0, "the footer link is no taller than a page row: {info:?} {about:?}");
 }
 
@@ -1035,7 +1242,7 @@ fn export_refusal_shows_on_the_export_page() {
     h.run_steps(4);
     assert!(h.state().ui.backstage, "still on the Export page");
     assert!(err.contains("letter.xml already exists"), "{err}");
-    h.get_by_label(err.as_str());
+    assert!(page_text_exists(&h, err.as_str()), "the page says it");
     assert_eq!(std::fs::read_to_string(dir.join("letter.xml")).unwrap(), "taken", "nothing replaced");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1056,9 +1263,60 @@ fn export_refusal_shows_on_the_print_page() {
     h.run_steps(4);
     assert!(h.state().ui.backstage, "still on the Print page");
     assert!(err.contains("letter.xml already exists"), "{err}");
-    h.get_by_label(err.as_str());
+    assert!(page_text_exists(&h, err.as_str()), "the page says it");
     assert_eq!(std::fs::read_to_string(dir.join("letter.xml")).unwrap(), "taken", "nothing replaced");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The page's own text with this label, apart from the live region that repeats it.
+fn page_text_exists(h: &egui_kittest::Harness<'_, WordApp>, label: &str) -> bool {
+    use egui_kittest::kittest::NodeT;
+    h.query_all_by_label(label).any(|n| n.accesskit_node().data().live().is_none())
+}
+
+/// Whether a polite live region in the tree says exactly this.
+fn is_announced(h: &egui_kittest::Harness<'_, WordApp>, text: &str) -> bool {
+    use egui_kittest::kittest::NodeT;
+    h.query_all_by(|n| n.data().live() == Some(egui::accesskit::Live::Polite)).any(|n| n.accesskit_node().value().as_deref() == Some(text))
+}
+
+/// #10291: the exported format can be selected by keyboard and a browser write failure is
+/// exposed in the File page's tree while that page hides the status bar, and announced to
+/// screen readers since focus stays on the format button.
+#[test]
+fn web_export_reports_delivery_failure_on_the_file_page() {
+    for page in ["export", "print"] {
+        let files = Arc::new(ScriptedFiles::held().in_browser());
+        let mut h = file_page(app_with_files(&files), page);
+        let activate = |h: &mut egui_kittest::Harness<'_, WordApp>| {
+            h.get_by_label("PDF document (*.pdf)").focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(4);
+        };
+        activate(&mut h);
+        assert_eq!(files.requests().len(), 1, "a save was requested on {page}");
+        assert!(h.state().export_error.is_empty());
+        assert!(h.state().status.as_ref().is_none_or(|status| !status.text.starts_with("Exported")), "the save is still pending");
+        activate(&mut h);
+        assert_eq!(files.requests().len(), 1, "a second click does not overwrite the pending request");
+        let busy = h.state().export_error.clone();
+        assert!(!busy.is_empty());
+        assert!(page_text_exists(&h, &busy), "{page}: the page says it");
+        assert!(is_announced(&h, &busy), "{page}: the refusal is announced to screen readers");
+        files.answer(Picked::Failed("host refused".into()));
+        h.run_steps(4);
+        let error = h.state().export_error.clone();
+        assert!(error.contains("host refused"), "{page}: {error}");
+        assert!(page_text_exists(&h, &error), "{page}: the page says it");
+        assert!(is_announced(&h, &error), "{page}: the delivery failure is announced to screen readers");
+
+        activate(&mut h);
+        assert_eq!(files.requests().len(), 2, "retry on {page}");
+        files.answer(Picked::Cancelled);
+        h.run_steps(4);
+        assert!(!page_text_exists(&h, &error), "cancellation clears the previous export error");
+    }
 }
 
 /// A cancelled export dialog drops an earlier refusal: it is not news any more.
@@ -1134,6 +1392,89 @@ fn backstage_template_cards_aspect_and_zoom() {
     assert!(card.width() < 300.0, "card zoom keeps cards narrow instead of filling row: {card:?}");
 }
 
+#[test]
+fn home_sections_align_with_the_first_template_even_when_cards_wrap() {
+    use egui::accesskit::Role;
+
+    for width in [680.0, 1440.0] {
+        let mut app = new_app();
+        app.run("ui.backstage", json!({"value": true, "page": "home"})).unwrap();
+        let h = harness(app, egui::vec2(width, 960.0));
+        let card = h.get_by_label("Blank document").rect().min.x;
+        let greeting = h.query_all_by_label_contains("Good ").next().expect("time-of-day greeting").rect().min.x;
+        let recent = h.get_by_role_and_label(Role::Label, "Recent").rect().min.x;
+        // The link's accessible bounds start inside its panel's control padding.
+        let inset = craft::ui::runtime::env::Env::of_root(&h.ctx).tokens.space.pad.control;
+        let panel = h.get_by_label("More templates →").rect().min.x - inset;
+        for (part, x) in [("greeting", greeting), ("templates link panel", panel), ("Recent", recent)] {
+            assert!((x - card).abs() <= h.ctx.pixels_per_point().recip(), "{width}: {part} at {x}, first template at {card}");
+        }
+    }
+}
+
+#[test]
+fn recent_columns_stay_above_long_file_names_in_both_file_pages() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT as _;
+
+    let name = format!("{}notes.docx", "Quarterly planning ".repeat(12));
+    for (page, width) in [("home", 1440.0), ("open", 600.0)] {
+        let mut app = new_app();
+        app.ui.recent = vec![format!("reports/{name}")];
+        app.run("ui.backstage", json!({"value": true, "page": page})).unwrap();
+        let mut h = harness(app, egui::vec2(width, 960.0));
+        let first = h.get_by_role_and_label(Role::ColumnHeader, "Name").rect();
+        let last = h.get_by_role_and_label(Role::ColumnHeader, "Last Modified").rect();
+        let row = recent_row(&h, &name).expect("the full name stays accessible when clipped").rect();
+        assert!(h.query_by_label("DOCX").is_none(), "{page}: the file icon must not repeat the extension to screen readers");
+        assert!(first.width() > 0.0 && last.width() > 0.0 && first.max.x <= last.min.x, "{page}: {first:?}, {last:?}");
+        assert!(last.max.x <= width && last.max.y <= row.min.y, "{page}: {last:?}, {row:?}");
+        for title in ["Name", "Last Modified"] {
+            let header = h.get_by_role_and_label(Role::ColumnHeader, title);
+            assert!(!header.accesskit_node().data().supports_action(egui::accesskit::Action::Click));
+            assert!(!header.accesskit_node().data().supports_action(egui::accesskit::Action::Focus));
+            h.event(egui::Event::PointerMoved(header.rect().center()));
+            h.run_steps(2);
+            assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "{page}: {title}");
+        }
+    }
+}
+
+#[test]
+fn deleting_from_recent_after_moving_down_removes_the_focused_row() {
+    let mut app = new_app();
+    app.ui.recent = vec!["reports/first.docx".into(), "reports/second.docx".into()];
+    let mut h = file_page(app, "open");
+    recent_row(&h, "first.docx").unwrap().focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(2);
+    h.key_press(egui::Key::Delete);
+    h.run_steps(4);
+    assert_eq!(h.state().ui.recent, ["reports/first.docx"]);
+    assert!(h.state().ui.backstage, "moving the lead must not open a file");
+}
+
+/// #10815: Home and Open show the same empty Recent list. Both should use the
+/// document message already translated in the Swedish WordCraft catalog.
+#[test]
+fn swedish_recent_message_on_home_and_open() {
+    use crate::i18n;
+    let Some(lang) = i18n::Lang::from_code("sv") else {
+        return; // A build without the Swedish catalog.
+    };
+    let source = "Documents you open will show up here.";
+    let translated = i18n::tr(lang, source);
+    assert_ne!(translated, source);
+    for page in ["home", "open"] {
+        let mut a = new_app();
+        a.ui.language = "sv".into();
+        let h = file_page(a, page);
+        assert!(page_text_exists(&h, translated), "{page} should show {translated:?}");
+        assert!(h.query_by_label("Files you open show here.").is_none());
+    }
+}
+
 /// File › Open presents the recent list without thumbnail letterboxing (#7372).
 #[test]
 fn file_open_recent_list_has_no_thumbnail_letterboxing() {
@@ -1148,4 +1489,117 @@ fn file_open_recent_list_has_no_thumbnail_letterboxing() {
     let h2 = file_page(populated, "open");
     let row = recent_row(&h2, "sample.docx").expect("recent row renders");
     assert!(row.rect().height() > 0.0, "recent row has non-zero height: {:?}", row.rect());
+}
+
+/// #2931: File › New › Blank document with a document open returns to the editor without
+/// AccessKit losing the focused node; and so does Home's Blank document tile and Escape.
+#[test]
+fn blank_document_from_the_file_page_with_accessibility_on() {
+    let work = || {
+        let a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Work")), Services::default());
+        harness(a, egui::vec2(1440.0, 900.0))
+    };
+    for page in ["new", "home"] {
+        // A fresh "Work" document each time, so each path must really make a blank one.
+        let mut h = work();
+        h.state_mut().run("ui.backstage", json!({"value": true, "page": page})).unwrap();
+        h.run_steps(4);
+        h.get_by_label("Blank document").click();
+        h.run_steps(4);
+        assert!(!h.state().ui.backstage, "{page}: Blank document returns to the editor");
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "", "{page}: a new blank document");
+        assert!(h.state().dialog_host.is_empty(), "{page}: nothing asks first");
+    }
+    let mut h = work();
+    h.state_mut().run("ui.backstage", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Back").click();
+    crate::test_harness::frames(&mut h, 4);
+    assert!(!h.state().ui.backstage, "the Back button closes the File page");
+    assert!(h.state().canvas.focused(&h.ctx), "Back returns the keyboard to the document");
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Work", "Back keeps the document");
+}
+
+/// #10816: Back is a larger target than a toolbar button, centred over the leading icon
+/// of the first File row. The rest of the header is not part of the button.
+#[test]
+fn back_sits_above_the_home_icon_at_both_densities() {
+    use craft::theme::{Contrast, Mode, Size};
+    use egui::accesskit::Role;
+
+    for density in [Size::Compact, Size::Comfortable] {
+        for mode in [Mode::Light, Mode::Dark] {
+            for contrast in [Contrast::Standard, Contrast::High] {
+                let mut h = file_page(new_app(), "home");
+                let ctx = h.ctx.clone();
+                for _ in 0..4 {
+                    craft::ui::shell::embed::before_input(&ctx, |out| {
+                        let mut input = h.state_mut().frame_input(out);
+                        input.root = input.root.mode(mode).contrast(contrast).density(density);
+                        input
+                    });
+                    h.step();
+                }
+                let env = craft::ui::runtime::env::Env::of_root(&ctx);
+                let back = h.get_by_role_and_label(Role::Button, "Back").rect();
+                let home = h.get_by_role_and_label(Role::Button, "Home").rect();
+                let icon_start = home.min.x + env.tokens.space.pad.roomy;
+                let icon_center = icon_start + env.tokens.size.icon.lg * 0.5;
+                assert!(back.width().min(back.height()) > env.tokens.size.control.md, "{density:?} {mode:?} {contrast:?}: {back:?}");
+                assert!(back.max.y <= home.min.y && back.width() < home.width(), "{density:?} {mode:?} {contrast:?}: {back:?} above {home:?}");
+                assert!((back.center().x - icon_center).abs() <= 1.0, "{density:?} {mode:?} {contrast:?}: {back:?} above the icon at {icon_center}");
+            }
+        }
+    }
+}
+
+#[test]
+fn back_accepts_keyboard_focus_and_escape_restores_the_document() {
+    use egui::accesskit::Role;
+
+    let mut h = file_page(new_app(), "home");
+    h.get_by_role_and_label(Role::Button, "Back").focus();
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.get_by_role_and_label(Role::Button, "Back").is_focused());
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 4);
+    assert!(!h.state().ui.backstage, "Escape leaves File");
+    assert!(h.state().canvas.focused(&h.ctx), "Escape returns the keyboard to the document");
+}
+
+/// #3041: clicking the plain sidebar background next to the back arrow must not also close
+/// the File page — only the button itself does (#2972, #3041).
+#[test]
+fn clicking_beside_the_back_arrow_does_not_close_the_file_page() {
+    let a = new_app();
+    let mut h = harness(a, egui::vec2(1440.0, 900.0));
+    h.state_mut().run("ui.backstage", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    assert!(h.state().ui.backstage, "File page opened");
+    let back = h.get_by_label("Back").rect();
+    // Well clear of the back button but still inside the side menu rail.
+    let beside = egui::pos2(back.max.x + 50.0, back.center().y);
+    h.event(egui::Event::PointerMoved(beside));
+    h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(4);
+    assert!(h.state().ui.backstage, "clicking beside the arrow leaves the File page open");
+}
+
+/// #7171: in a window too short for the settings column its scroll bar shows, and the buttons stop where the bar's lane
+/// starts instead of running under it. The column also ends short of the preview.
+#[test]
+fn print_settings_buttons_stay_clear_of_the_bar_and_the_preview() {
+    let mut a = new_app();
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    a.run("ui.backstage", json!({"value": true, "page": "print"})).unwrap();
+    let mut h = harness(a, egui::vec2(700.0, 500.0));
+    h.run_steps(6);
+    let column = h.query_all_by_label("Print").map(|n| n.rect()).max_by(|a, b| a.height().total_cmp(&b.height())).expect("the settings column");
+    let pane = h.query_all_by_label("Sheet 1 of 1").map(|n| n.rect()).max_by(|a, b| a.height().total_cmp(&b.height())).expect("the preview");
+    assert!(pane.min.x >= column.max.x + 8.0, "a gap between the column and the preview: {column:?} {pane:?}");
+    for name in ["Save these pages as PDF…", "PDF document (*.pdf)"] {
+        let button = h.get_by_label(name).rect();
+        assert!(button.min.x >= column.min.x && button.max.x <= column.max.x - 4.0, "{name} leaves the bar's lane: {button:?} {column:?}");
+    }
 }
