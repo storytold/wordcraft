@@ -969,7 +969,7 @@ fn read_replace(
         return Err(CmdError::Params(format!("unknown parameter `{key}`")));
     }
     read_opts(s.rev(), &mut f, v);
-    super::find_format::check_replace(&f, with.as_ref())?;
+    super::find_format::check_replace(&f, with.as_ref(), &s.clipboard_text)?;
     s.find = f;
     Ok(with)
 }

@@ -320,6 +320,21 @@ fn format_only_replacement_with_matched_text_code_is_refused_and_changes_nothing
     assert!(text(&s).contains(" ^& "));
 }
 
+#[test]
+fn format_only_replacement_with_an_empty_clipboard_is_refused_and_changes_nothing() {
+    let mut s = sample();
+    let before = text(&s);
+    for command in ["edit.replace", "edit.replaceAll"] {
+        assert!(s.run(command, &json!({"text": "", "format": {"bold": true}, "with": "^c"})).is_err(), "{command}");
+        assert_eq!(text(&s), before, "{command}: nothing is deleted");
+    }
+    // With text on the clipboard `^c` goes in.
+    run(&mut s, "select.text", json!({"text": "third"}));
+    run(&mut s, "edit.copy", json!({}));
+    assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": "", "format": {"italic": true}, "with": "^c"}))["replaced"], 1);
+    assert!(text(&s).contains("beta third delta"));
+}
+
 /// A refused Replace or Replace All leaves the search as it was: its text, Replace with text,
 /// options and formatting filter change only when the call is accepted.
 #[test]

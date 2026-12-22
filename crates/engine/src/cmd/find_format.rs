@@ -317,7 +317,7 @@ pub(crate) fn read_with(s: &Session, v: &Value) -> Result<Option<FormatApply>, C
 
 /// A format-only search with nothing to put in place of the found text would delete it; ask for
 /// replacement text or a `withFormat` instead.
-pub(crate) fn check_replace(f: &crate::session::FindState, with: Option<&FormatApply>) -> Result<(), CmdError> {
+pub(crate) fn check_replace(f: &crate::session::FindState, with: Option<&FormatApply>, clipboard: &str) -> Result<(), CmdError> {
     // A format-only match has no found text: `^&` and group references would expand to nothing
     // and Replace All would delete the formatted text.
     if f.format.is_some() && f.query.is_empty() {
@@ -327,6 +327,10 @@ pub(crate) fn check_replace(f: &crate::session::FindState, with: Option<&FormatA
             .any(|p| matches!(p, super::find_pattern::Piece::Found | super::find_pattern::Piece::Group(_) | super::find_pattern::Piece::Named(_)))
         {
             return Err(CmdError::Params("a search by formatting only has no found text for `^&` or a group in `with`".into()));
+        }
+        // `^c` with no text on the clipboard would delete the formatted text the same way.
+        if clipboard.is_empty() && pieces.contains(&super::find_pattern::Piece::Clip) {
+            return Err(CmdError::Params("`^c` in `with` needs text on the clipboard in a search by formatting only".into()));
         }
     }
     if f.format.is_some() && f.query.is_empty() && f.replace.is_empty() && with.is_none() {
