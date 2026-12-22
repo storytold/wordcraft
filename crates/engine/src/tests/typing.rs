@@ -4407,6 +4407,67 @@ fn text_commands_that_edit_nothing_leave_an_existing_word_marked() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Fine\nThe helo");
 }
 
+/// Ignore Once leaves one occurrence unmarked, on the page and in the Spelling pane's list, however
+/// the text around it changes, and is no edit itself. The word edited into another one is marked
+/// again, and what is typed next to it is checked as usual.
+#[test]
+fn an_issue_ignored_once_stays_unmarked_until_its_own_text_changes() {
+    let mut s = typed("The helo and wrld \nFine ");
+    assert_eq!(squiggles(&mut s, 0), ["helo", "wrld"]);
+    // The caret at the start or the end of "helo", wherever that is now.
+    let to = |s: &mut Session, end: bool| {
+        let (i, off) = s.doc.body.iter().enumerate().find_map(|(i, b)| Some((i, b.as_para()?.text.find("helo")?))).unwrap();
+        s.sel = crate::Selection::caret(Pos::body(i, off + if end { 4 } else { 0 }));
+    };
+    to(&mut s, true);
+    s.dirty = false;
+    let steps = s.undo_depth();
+    run(&mut s, "review.ignoreOnce", json!({}));
+    assert_eq!(squiggles(&mut s, 0), ["wrld"]);
+    assert_eq!(reported(&mut s), ["wrld"]);
+    assert_eq!((s.undo_depth(), s.dirty), (steps, false), "not an edit");
+    // Undo of the typing before it brings back both paragraphs from then: page and list agree.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(squiggles(&mut s, 0), reported(&mut s));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(squiggles(&mut s, 0), ["wrld"]);
+    // A new paragraph after it, then one before it with text typed there.
+    to(&mut s, true);
+    typ(&mut s, "\n");
+    assert_eq!(squiggles(&mut s, 0), Vec::<String>::new());
+    typ(&mut s, "\u{8}");
+    to(&mut s, false);
+    typ(&mut s, "big \n");
+    assert_eq!(squiggles(&mut s, 1), ["wrld"]);
+    // The paragraphs joined and that text deleted.
+    typ(&mut s, "\u{8}\u{8}\u{8}\u{8}\u{8}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "The helo and wrld \nFine ");
+    assert_eq!(squiggles(&mut s, 0), ["wrld"]);
+    to(&mut s, true);
+    typ(&mut s, " nextt ");
+    assert_eq!(squiggles(&mut s, 0), ["nextt", "wrld"], "typed next to it");
+    to(&mut s, true);
+    typ(&mut s, "\u{8}x ");
+    assert_eq!(squiggles(&mut s, 0), ["helx", "nextt", "wrld"], "another word now");
+}
+
+/// A misspelled first word without its capital has a spelling and a grammar issue on the same
+/// letters: Ignore Once takes one of them at a time, and is refused where there is none.
+#[test]
+fn ignore_once_leaves_the_other_kind_of_issue_on_the_word() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("helo there."));
+    let kinds = |s: &mut Session| -> Vec<String> {
+        let issues = s.run("review.issues", &json!({})).unwrap();
+        issues.as_array().unwrap().iter().map(|i| i["kind"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(kinds(&mut s), ["spelling", "grammar"]);
+    run(&mut s, "review.ignoreOnce", json!({}));
+    assert_eq!(kinds(&mut s), ["grammar"]);
+    run(&mut s, "review.ignoreOnce", json!({}));
+    assert_eq!(kinds(&mut s), Vec::<String>::new());
+    assert!(s.run("review.ignoreOnce", &json!({})).is_err());
+}
+
 #[test]
 fn typing_over_backward_selection_keeps_its_font() {
     // As in Word, text typed over a selection takes the first selected character's formatting,

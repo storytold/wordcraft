@@ -1195,6 +1195,13 @@ fn paste_target() -> (H, Pos2) {
     (h, at)
 }
 
+/// A repeated word, which is a grammar issue, and where to right-click it.
+fn grammar_target() -> (H, Pos2) {
+    let mut h = window(WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("We saw the the cat.")), Default::default()));
+    let at = caret_point(&mut h, &Pos::body(0, 12));
+    (h, at)
+}
+
 /// A table window with the caret in the cell at row 1, column 2.
 fn cell_target() -> (H, Pos2) {
     let mut h = table_window();
@@ -1249,8 +1256,9 @@ fn shape_commands_ready(h: &H) {
 /// The context menu's rows follow what was right-clicked, as in Word: a picture offers Wrap
 /// Text and Insert Caption… (#513, #1230), a shape Format Shape… (#1500), a table of contents
 /// entry Update Field and Remove Table of Contents (#1197, #2179), text after a copy the
-/// ribbon's Paste items (#2583), a cell the cell's items and the whole table Distribute,
-/// AutoFit and Insert Caption… (never Select or Cell Alignment). Choosing a row is the
+/// ribbon's Paste items (#2583), a grammar issue Ignore Once (Ignore All and Add to Dictionary
+/// are for words), a cell the cell's items and the whole table Distribute, AutoFit and Insert
+/// Caption… (never Select or Cell Alignment). Choosing a row is the
 /// command's own wiring, tested with the command; here only the rows are asserted, except the
 /// caption of a picture in a cell, which asks the dialog for a Figure label (not Table).
 #[test]
@@ -1278,6 +1286,13 @@ fn the_context_menu_rows_follow_the_target() {
             before: nothing,
             present: &["Paste", "Keep Text Only", "Merge Formatting", "Paste Special…"],
             absent: &["Update Field", "Wrap Text"],
+        },
+        Target {
+            name: "grammar issue",
+            make: grammar_target,
+            before: nothing,
+            present: &["Repeated word", "Ignore Once"],
+            absent: &["Ignore All", "Add to Dictionary"],
         },
         Target {
             name: "cell",
@@ -1333,6 +1348,29 @@ fn the_context_menu_rows_follow_the_target() {
         .map(|p| p.plain_text())
         .collect();
     assert_eq!(paras.last().map(String::as_str), Some("Figure 1"), "{paras:?}");
+}
+
+/// Ignore Once in the context menu takes the mark off the misspelled word that was right-clicked;
+/// the same word further on keeps its mark.
+#[test]
+fn context_menu_ignore_once_unmarks_only_the_word_clicked() {
+    let (word, text) = ("gardn", "The gate to the gardn is open, and so is the gardn shed.");
+    let (first, second) = (text.find(word).unwrap(), text.rfind(word).unwrap());
+    let mark = |at: usize| (at, at + word.len(), false);
+    let marks = |h: &mut H| -> Vec<(usize, usize, bool)> {
+        let layout = h.state_mut().session.layout();
+        let lines = layout.pages.iter().flat_map(|p| &p.items).filter_map(|it| match it {
+            Placed::Lines { para, .. } => Some(para.issues.clone()),
+            _ => None,
+        });
+        lines.flatten().collect()
+    };
+    let mut h = window(WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(text)), Default::default()));
+    assert_eq!(marks(&mut h), [mark(first), mark(second)]);
+    let at = caret_point(&mut h, &Pos::body(0, first + 2));
+    right_click(&mut h, at);
+    pick(&mut h, &["Ignore Once"]);
+    assert_eq!(marks(&mut h), [mark(second)]);
 }
 
 /// #2182: after Update Field has refreshed a table of contents once, the context menu on it

@@ -38,6 +38,10 @@ pub struct Paragraph {
     /// Set when this paragraph ends a section (OOXML keeps `w:sectPr` on the last paragraph).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<Box<SectionProps>>,
+    /// Spelling and grammar issues ignored once: (byte start, byte end, grammar?). They move with
+    /// their text and are dropped when it is edited. Not content: not saved, nor part of equality.
+    #[serde(skip)]
+    pub ignored_issues: Vec<(usize, usize, bool)>,
     /// Change counter for caches (not part of equality).
     #[serde(skip, default = "next_rev")]
     pub rev: u64,
@@ -69,6 +73,7 @@ impl Paragraph {
             mark: CharProps::default(),
             objects: Vec::new(),
             section: None,
+            ignored_issues: Vec::new(),
             rev: next_rev(),
         }
     }
@@ -313,7 +318,20 @@ impl Paragraph {
         Ok(())
     }
 
+    /// The `del` bytes at `at` became `ins` bytes: ignored issues after them move along, and those
+    /// they were part of are dropped.
+    fn move_ignored_issues(&mut self, at: usize, del: usize, ins: usize) {
+        self.ignored_issues.retain_mut(|(a, b, _)| {
+            if *a >= at + del {
+                (*a, *b) = (*a - del + ins, *b - del + ins);
+                return true;
+            }
+            *b <= at
+        });
+    }
+
     fn insert_run(&mut self, off: usize, len: usize, props: CharProps) {
+        self.move_ignored_issues(off, 0, len);
         // Split the run at `off`, insert, merge neighbours.
         let mut start = 0;
         let mut idx = self.runs.len();
@@ -461,6 +479,7 @@ impl Paragraph {
             self.objects.drain(k0..k1);
         }
         self.text.replace_range(a..b, "");
+        self.move_ignored_issues(a, b - a, 0);
         let mut start = 0;
         for r in &mut self.runs {
             let (rs, re) = (start, start + r.len);
@@ -555,6 +574,8 @@ impl Paragraph {
             }
         }
         self.runs = keep;
+        let ignored_issues = self.ignored_issues.iter().filter(|(a, ..)| *a >= off).map(|&(a, b, grammar)| (a - off, b - off, grammar)).collect();
+        self.ignored_issues.retain(|&(_, b, _)| b <= off);
         // The new paragraph's mark takes the formatting at the split, but never a hyperlink.
         let carry = self.props_at(off).unlinked();
         let mut tail = Paragraph {
@@ -564,6 +585,7 @@ impl Paragraph {
             mark: if self.text.is_empty() && off == 0 { self.mark.clone() } else { carry },
             objects: tail_objs,
             section: self.section.take(),
+            ignored_issues,
             rev: next_rev(),
         };
         if tail.text.is_empty() {
@@ -577,7 +599,9 @@ impl Paragraph {
 
     /// Append `other`'s content (its paragraph properties are dropped; its section break kept).
     pub fn append(&mut self, other: Paragraph) {
-        let Paragraph { text, runs, objects, section, .. } = other;
+        let Paragraph { text, runs, objects, section, ignored_issues, .. } = other;
+        let at = self.len();
+        self.ignored_issues.extend(ignored_issues.into_iter().map(|(a, b, grammar)| (a + at, b + at, grammar)));
         self.text.push_str(&text);
         self.runs.extend(runs);
         self.objects.extend(objects);
