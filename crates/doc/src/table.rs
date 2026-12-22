@@ -419,8 +419,8 @@ impl Table {
         let removed: Vec<Cell> = row.cells.drain(c0 + 1..=c1).collect();
         if let Some(first) = row.cells.get_mut(c0) {
             for c in removed {
-                // A cell holding original content is not an inserted one.
-                first.props.ins = first.props.ins.and(c.props.ins);
+                // Original content, or another insertion's, can't be resolved with this cell's.
+                first.props.ins = first.props.ins.filter(|_| first.props.ins == c.props.ins);
                 first.props.span = (first.span() + c.span()).min(MAX_COLS) as u32;
                 let nonempty: Vec<_> = c.blocks.into_iter().filter(|b| b.as_para().is_none_or(|p| !p.is_empty())).collect();
                 first.blocks.extend(nonempty);
@@ -451,10 +451,8 @@ impl Table {
             && let Some(a) = self.cell_at_grid(r0, g0)
         {
             let mut moved = Vec::new();
-            let mut inserted = true;
             for r in r0 + 1..=r1.min(self.rows.len().saturating_sub(1)) {
                 if let Some(c) = self.cell_at_grid(r, g0).and_then(|ci| self.rows.get_mut(r).and_then(|row| row.cells.get_mut(ci))) {
-                    inserted &= c.props.ins.is_some();
                     let blocks = std::mem::replace(&mut c.blocks, vec![para_block(Paragraph::new())]);
                     moved.extend(blocks.into_iter().filter(|b| b.as_para().is_none_or(|p| !p.is_empty())));
                 }
@@ -462,12 +460,23 @@ impl Table {
             if let Some(c) = self.rows.get_mut(r0).and_then(|row| row.cells.get_mut(a)) {
                 c.blocks.extend(moved);
             }
-            if !inserted {
-                for r in r0..=r1.min(self.rows.len().saturating_sub(1)) {
-                    if let Some(c) = self.cell_at_grid(r, g0).and_then(|ci| self.rows.get_mut(r).and_then(|row| row.cells.get_mut(ci))) {
-                        c.props.ins = None;
-                    }
-                }
+            self.settle_merged_insert(r0, r1, g0);
+        }
+    }
+
+    /// The cells at grid column `g` of rows `r0..=r1` became one: it stays a tracked insertion only
+    /// when one revision inserted them all. Otherwise resolving that revision would take original
+    /// content, or another insertion's, with it.
+    pub fn settle_merged_insert(&mut self, r0: usize, r1: usize, g: usize) {
+        let rows = r0..=r1.min(self.rows.len().saturating_sub(1));
+        let ins = |t: &Table, r: usize| t.cell_at_grid(r, g).and_then(|c| t.rows.get(r)?.cells.get(c)).map(|c| c.props.ins);
+        let first = ins(self, r0).flatten();
+        if first.is_some() && rows.clone().filter_map(|r| ins(self, r)).all(|x| x == first) {
+            return;
+        }
+        for r in rows {
+            if let Some(c) = self.cell_at_grid(r, g).and_then(|c| self.rows.get_mut(r)?.cells.get_mut(c)) {
+                c.props.ins = None;
             }
         }
     }

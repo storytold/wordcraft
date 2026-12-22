@@ -263,7 +263,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 ## Revision history
 
-> 2026-12-22 · Gap 5: column insertion under Track Changes is tracked (`w:cellIns`); merge, split cells and split table are announced as untracked before they apply (#11732).
+> 2026-12-22 · Gap 5: column insertion under Track Changes is tracked (`w:cellIns`); merge, split cells and split table are announced as untracked before they apply (#11732). The changes list and Next/Previous Change still cover the body only: a column inserted in a header, footer, note or text box is counted by Inspect Document and resolved by Accept All and Reject All, but isn't listed. Columns the same author inserted in one table at the same recorded time share a revision and resolve together: within a second when made here, within a minute in a file whose dates have no seconds.
 >
 > 2026-12-20 · Empty unnumbered cell indents no longer compete for AutoFit content width (part of #11535).
 > 2026-12-20 · New document windows inherit maximization from their predecessor (#11593).

@@ -48,8 +48,12 @@ pub(super) fn refuse_untracked(s: &Session, v: &Value) -> Result<(), CmdError> {
 }
 
 fn untracked(s: &mut Session, v: &Value, run: fn(&mut Session, &Value) -> CmdResult) -> CmdResult {
+    let before = s.doc.settings.track_changes.then(|| s.doc.clone());
     let out = run(s, v)?;
-    refuse_untracked(s, v)?;
+    // A split into one cell can leave the document as it was: there is nothing to record.
+    if before.is_some_and(|doc| !doc.same_content(&s.doc)) {
+        refuse_untracked(s, v)?;
+    }
     Ok(out)
 }
 

@@ -211,9 +211,9 @@ fn settle_discard(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Sett
 }
 
 /// Asks before an edit Track Changes can't record: command `id` runs with `params` once accepted,
-/// if the document is still as it was.
+/// if what it would change is still what the user was asked about.
 pub(crate) fn open_untracked_edit(app: &mut WordApp, id: String, params: Value) -> DialogId {
-    let asked = (app.session.document_id(), app.session.rev(), id, params);
+    let asked = (UntrackedTarget::of(app, &id), id, params);
     let prompt = StandardPrompt::custom(tl!("Make this change without tracking it?"))
         .title(tl!("Change can't be tracked"))
         .paragraph(tl!("Track Changes can't record this change, so Reject All won't undo it."))
@@ -223,16 +223,42 @@ pub(crate) fn open_untracked_edit(app: &mut WordApp, id: String, params: Value) 
     open_with(app, None, Keyed::new("untrackedEdit", prompt), DialogHooks { prepare: None, settle: settle_untracked_edit })
 }
 
+/// What an untracked edit acts on: the document as it is, the selection and, for Repeat, the
+/// command it runs. The control channel can change any of them while the question is open.
+#[derive(PartialEq)]
+struct UntrackedTarget {
+    document: u64,
+    revision: u64,
+    selection: wordcraft_engine::Selection,
+    column: Option<wordcraft_engine::ColumnBlock>,
+    repeats: Option<(String, Value)>,
+}
+
+impl UntrackedTarget {
+    fn of(app: &WordApp, id: &str) -> Self {
+        let s = &app.session;
+        Self {
+            document: s.document_id(),
+            revision: s.rev(),
+            selection: s.sel.clone(),
+            column: s.column.clone(),
+            repeats: s.last_command.clone().filter(|_| id == "edit.repeat"),
+        }
+    }
+}
+
 fn settle_untracked_edit(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
     let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
         return Settle::Keep;
     };
     if let DialogResult::Ok(mut answer) = result
         && matches!(answer.choice, PromptChoice::Proceed)
-        && let Some((document, revision, command, mut params)) = answer.take_tag::<(u64, u64, String, Value)>()
-        && document == app.session.document_id()
-        && revision == app.session.rev()
+        && let Some((target, command, mut params)) = answer.take_tag::<(UntrackedTarget, String, Value)>()
     {
+        if target != UntrackedTarget::of(app, &command) {
+            app.status(tl!("The document or the selection changed, so the change wasn't made."));
+            return Settle::Done;
+        }
         if !params.is_object() {
             params = json!({});
         }

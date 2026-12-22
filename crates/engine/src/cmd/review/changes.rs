@@ -274,6 +274,8 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
     if matches!(scope, Scope::Insert(_)) {
         pick_inserted(s, story, path)?;
         resolve_picked(s, story, accept);
+        // The selected cell may have gone.
+        s.clamp_selection();
         return Ok(true);
     }
     let t = s.doc.table_mut(story, &tp)?;

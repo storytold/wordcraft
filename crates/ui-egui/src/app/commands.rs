@@ -13,6 +13,11 @@ use crate::{colors, paste_picture};
 /// The document's own save stamps: zoom, last-modified-by, created, modified and revision.
 type SaveStamps = (Option<wordcraft_doc::Zoom>, String, String, String, u32);
 
+/// The commands that ask the user before an edit Track Changes can't record.
+fn asks_when_untracked(id: &str) -> bool {
+    matches!(id, "table.merge" | "table.split" | "table.splitTable" | "table.draw" | "table.eraser" | "edit.repeat")
+}
+
 impl WordApp {
     /// Runs a command from a pointer gesture without automatically scrolling to the caret.
     /// Table and ruler gestures and picture or shape selection use this when the pointer
@@ -111,8 +116,7 @@ impl WordApp {
         let applied = applied_font(id, &params);
         let previous = std::mem::replace(&mut self.user_origin, true);
         // Kept to run again if the user accepts that the edit can't be tracked.
-        let asked =
-            matches!(id, "table.merge" | "table.split" | "table.splitTable" | "table.draw" | "table.eraser" | "edit.repeat").then(|| params.clone());
+        let asked = asks_when_untracked(id).then(|| params.clone());
         let r = if bitmap_if_empty { self.execute_command(id, params, true) } else { self.execute_user(id, params) };
         self.user_origin = previous;
         if let (Err(e), Some(params)) = (&r, asked)
@@ -493,15 +497,25 @@ impl WordApp {
             self.keep_web_font(id, &params, v);
             self.refresh_user_fonts(id, v);
         }
+        let asks = self.hush_untracked_refusal(id, &r);
         self.after_command(id, r.is_ok() && stroke_history_keeps_view);
         panes::after_comment_command(self, id, r.is_ok());
-        // The user is asked about an untrackable edit instead (`run`).
         if let Err(e) = &r
-            && !(self.user_origin && e == wordcraft_engine::cmd::table::UNTRACKED_EDIT)
+            && !asks
         {
             self.status(e.clone());
         }
         r
+    }
+
+    /// Whether `run` asks the user about this refused edit: then the refusal, written for scripts,
+    /// isn't shown.
+    fn hush_untracked_refusal(&mut self, id: &str, r: &Result<Value, String>) -> bool {
+        let asks = self.user_origin && asks_when_untracked(id) && r.as_ref().is_err_and(|e| e == wordcraft_engine::cmd::table::UNTRACKED_EDIT);
+        if asks {
+            self.session.status.clear();
+        }
+        asks
     }
 
     fn stroke_history_keeps_view(&self, id: &str, params: &Value) -> bool {

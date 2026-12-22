@@ -544,6 +544,7 @@ fn eraser(s: &mut Session, v: &Value) -> CmdResult {
                     t.merge_right(row, ci, ci + 1);
                 }
             }
+            t.settle_merged_insert(rows.0, rows.1, la.g0);
             super::table::sync_cell_widths(t);
             super::table::refuse_untracked(s, v)?;
             return finish(s, story, &tp, rows.0, ci0);
@@ -569,7 +570,6 @@ fn eraser(s: &mut Session, v: &Value) -> CmdResult {
         a.props.vmerge = VMerge::Restart;
     }
     let mut moved = Vec::new();
-    let inserted = t.rows.get(r2).and_then(|row| row.cells.get(c2)).is_some_and(|b| b.props.ins.is_some());
     if let Some(b) = t.rows.get_mut(r2).and_then(|row| row.cells.get_mut(c2)) {
         b.props.vmerge = VMerge::Continue;
         let blocks = std::mem::replace(&mut b.blocks, vec![para_block(wordcraft_doc::Paragraph::new())]);
@@ -584,16 +584,7 @@ fn eraser(s: &mut Session, v: &Value) -> CmdResult {
         }
         dst.blocks.extend(moved);
     }
-    // A cell holding original content is not an inserted one.
-    if !inserted {
-        for row in top..=r {
-            if let Some(ci) = t.cell_at_grid(row, ga)
-                && let Some(x) = t.rows.get_mut(row).and_then(|x| x.cells.get_mut(ci))
-            {
-                x.props.ins = None;
-            }
-        }
-    }
+    t.settle_merged_insert(top, lb.bot, ga);
     super::table::refuse_untracked(s, v)?;
     finish(s, story, &tp, top, tc)
 }

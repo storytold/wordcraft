@@ -2156,6 +2156,13 @@ fn diff_matched_table(
             {
                 preserve_base_table_fmt_changes(ta, t);
             }
+            // A pending cell insertion is not formatting: it stays whatever the options say.
+            if let Some(base) = a
+                && crate::cmd::fmt_revisions::has_cell_inserts(base, &|_| true, 0)
+                && let Block::Table(t) = Arc::make_mut(&mut blk)
+            {
+                preserve_base_cell_inserts(ta, t, depth);
+            }
             if ctx.preserve_del.is_some()
                 && table_has_pending_deletions(ta)
                 && let Block::Table(t) = Arc::make_mut(&mut blk)
@@ -2200,7 +2207,7 @@ fn table_has_fmt_changes(t: &wordcraft_doc::table::Table) -> bool {
                 return true;
             }
             for cell in &row.cells {
-                if cell.props.fmt_change.is_some() || cell.props.merge_change.is_some() || cell.props.ins.is_some() {
+                if cell.props.fmt_change.is_some() || cell.props.merge_change.is_some() {
                     return true;
                 }
                 for blk in &cell.blocks {
@@ -2523,7 +2530,6 @@ fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut
                 if cb.props.merge_change.is_none() && ca.props.merge_change.is_some() {
                     cb.props.merge_change = ca.props.merge_change;
                 }
-                cb.props.ins = cb.props.ins.or(ca.props.ins);
                 if ca.blocks.len() != cb.blocks.len() {
                     continue;
                 }
@@ -2545,6 +2551,40 @@ fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut
                     }
                 }
             }
+        }
+    }
+}
+
+/// Keeps the base's tracked cell insertions on the matched table `out`, on the cells in the same
+/// place in both, so Reject All still takes them out.
+fn preserve_base_cell_inserts(base: &wordcraft_doc::table::Table, out: &mut wordcraft_doc::table::Table, depth: usize) {
+    if base.grid.len() != out.grid.len() || base.rows.len() != out.rows.len() {
+        return;
+    }
+    for (ra, rb) in base.rows.iter().zip(&mut out.rows) {
+        let same_place = |(a, b): (&wordcraft_doc::Cell, &wordcraft_doc::Cell)| a.span() == b.span() && a.props.vmerge == b.props.vmerge;
+        if !row_shell_compatible(ra, rb) || !ra.cells.iter().zip(&rb.cells).all(same_place) {
+            continue;
+        }
+        for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
+            cb.props.ins = ca.props.ins;
+            preserve_base_blocks_cell_inserts(&ca.blocks, &mut cb.blocks, depth.saturating_add(1));
+        }
+    }
+}
+
+/// [`preserve_base_cell_inserts`] for the tables among a cell's blocks.
+fn preserve_base_blocks_cell_inserts(base: &[Arc<Block>], out: &mut [Arc<Block>], depth: usize) {
+    if depth > wordcraft_doc::table::MAX_TABLE_DEPTH || base.len() != out.len() {
+        return;
+    }
+    for (ba, bb) in base.iter().zip(out) {
+        if let Block::Table(ta) = &**ba
+            && crate::cmd::fmt_revisions::has_cell_inserts(ba, &|_| true, 0)
+            && matches!(**bb, Block::Table(_))
+            && let Block::Table(tb) = Arc::make_mut(bb)
+        {
+            preserve_base_cell_inserts(ta, tb, depth);
         }
     }
 }
@@ -2739,6 +2779,7 @@ fn diff_table(
                 if track_fmt {
                     preserve_base_blocks_fmt_changes(&ca.blocks, &mut cb.blocks);
                 }
+                preserve_base_blocks_cell_inserts(&ca.blocks, &mut cb.blocks, depth.saturating_add(1));
             }
         }
     }

@@ -3851,4 +3851,19 @@ fn an_untrackable_table_edit_asks_first() {
     h.run_steps(3);
     assert!(!is_open(h.state(), "splitCells") && is_open(h.state(), "untrackedEdit"), "{:?}", open_keys(h.state()));
     assert_eq!(h.state().session.doc.body, before);
+
+    // The answer is for the cell asked about: with the selection moved meanwhile, nothing changes.
+    // The question isn't also shown as an error; the withdrawn edit is.
+    let refusal = wordcraft_engine::cmd::table::UNTRACKED_EDIT;
+    let shown = |app: &WordApp| app.status.as_ref().map(|s| s.text.clone());
+    assert_ne!(shown(h.state()).as_deref(), Some(refusal));
+    let elsewhere = Pos { story: wordcraft_doc::StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, 1, 0]), off: 0 };
+    h.state_mut().session.sel = wordcraft_engine::Selection::caret(elsewhere);
+    h.state_mut().status = None;
+    let prompt = id_of(h.state(), "untrackedEdit");
+    assert!(h.state_mut().dialog_host.confirm_by_id(&ctx, prompt));
+    h.run_steps(3);
+    assert!(!is_open(h.state(), "untrackedEdit"));
+    assert_eq!(h.state().session.doc.body, before);
+    assert!(shown(h.state()).is_some(), "the user is told");
 }

@@ -750,6 +750,78 @@ fn text_and_rows_in_an_inserted_column() {
     assert!(t.rows.len() == 3 && t.rows.iter().all(|r| r.cells.len() == 2), "{:?}", cells(&s));
 }
 
+/// Rejecting the navigated last column answers with a selection that is still in the document.
+#[test]
+fn rejecting_a_navigated_last_column_returns_a_live_selection() {
+    let mut s = table_session();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    caret_in(&mut s, 0, 1, 0);
+    run(&mut s, "table.insertColumnRight", json!({}));
+    run(&mut s, "review.nextChange", json!({}));
+    let answer = run(&mut s, "review.reject", json!({}));
+    assert!(s.doc.para(StoryRef::Body, &s.sel.focus.path).is_some());
+    assert_eq!(answer, crate::cmd::sel_result(&s).unwrap());
+}
+
+/// A merged cell is a tracked insertion only when one revision inserted all of it, whichever of
+/// its cells differs.
+#[test]
+fn a_merged_cell_keeps_only_an_insertion_all_its_cells_share() {
+    for (marks, kept) in [([Some(0), Some(0)], true), ([None, Some(0)], false), ([Some(0), None], false), ([Some(0), Some(1)], false)] {
+        for down in [true, false] {
+            let mut s = table_session();
+            let t = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+            t.rows[0].cells[0].props.ins = marks[0];
+            let (r, c) = if down { (1, 0) } else { (0, 1) };
+            t.rows[r].cells[c].props.ins = marks[1];
+            t.merge(0, r, 0, c);
+            let marked = t.rows.iter().flat_map(|r| &r.cells).any(|c| c.props.ins.is_some());
+            assert_eq!(marked, kept, "{marks:?} down={down}");
+        }
+    }
+}
+
+/// Inspect Document counts an inserted column in a header, which Accept All and Reject All resolve.
+#[test]
+fn inspect_counts_a_column_inserted_in_a_header() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "insert.editHeader", json!({"page": 0}));
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    assert_eq!(run(&mut s, "file.inspect", json!({}))["found"]["revisions"], 0);
+    run(&mut s, "table.insertColumnRight", json!({}));
+    assert_ne!(s.sel.focus.story, StoryRef::Body);
+    assert_eq!(run(&mut s, "file.inspect", json!({}))["found"]["revisions"], 2);
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(run(&mut s, "file.inspect", json!({}))["found"]["revisions"], 0);
+}
+
+/// Comparing with formatting left out keeps the base's pending column, in a nested table too, so
+/// Reject All still takes it out.
+#[test]
+fn compare_without_formatting_keeps_a_pending_column() {
+    for nested in [false, true] {
+        let mut s = table_session();
+        if nested {
+            caret_in(&mut s, 0, 0, 0);
+            run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+        }
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "table.insertColumnRight", json!({}));
+        let marked = |s: &Session| run(&mut Session::new(s.doc.clone()), "file.inspect", json!({}))["found"]["revisions"].clone();
+        let before = marked(&s);
+        assert_ne!(before, 0);
+        let mut revised = Session::new(s.doc.clone());
+        run(&mut revised, "review.acceptAll", json!({}));
+        let path = std::env::temp_dir().join(format!("wc-compare-pending-column-{nested}-{}.docx", std::process::id()));
+        crate::io::save_path(&path, &revised.doc).unwrap();
+        let compared = s.run("review.compare", &json!({"path": path.to_string_lossy(), "formatting": false}));
+        let _ = std::fs::remove_file(&path);
+        compared.unwrap();
+        assert_eq!(marked(&s), before, "nested={nested}");
+    }
+}
+
 /// Track Changes off, a column insert records nothing.
 #[test]
 fn untracked_column_insert_is_not_marked() {
@@ -824,6 +896,12 @@ fn untrackable_table_edits_are_refused_until_accepted() {
             assert_eq!(r.doc.body, edited, "{id} {resolve}");
         }
     }
+    // A split that changes nothing has nothing to record.
+    let mut s = table_session();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    let before = s.doc.clone();
+    run(&mut s, "table.split", json!({"columns": 1, "rows": 1}));
+    assert_eq!(s.doc, before);
     // An edit that can't be made says why, not that it can't be tracked.
     let mut s = table_session();
     run(&mut s, "review.trackChanges", json!({"value": true}));
@@ -842,6 +920,22 @@ fn repeat_asks_again_before_an_untracked_split() {
     assert_eq!(s.doc, before);
     run(&mut s, "edit.repeat", json!({"allowUntracked": true}));
     assert_ne!(s.doc.body, before.body);
+}
+
+/// A refused edit wasn't made: a macro being recorded and Repeat get only the accepted one.
+#[test]
+fn a_refused_untracked_edit_is_not_recorded_or_repeated() {
+    let mut s = table_session();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "para.alignCenter", json!({}));
+    let repeat = s.last_command.clone();
+    s.recording = Some(("m".into(), Vec::new()));
+    assert!(s.run("table.split", &json!({"columns": 2})).is_err());
+    assert_eq!(s.last_command, repeat);
+    assert!(s.recording.as_ref().unwrap().1.is_empty());
+    run(&mut s, "table.split", json!({"columns": 2, "allowUntracked": true}));
+    assert_eq!(s.last_command.as_ref().unwrap().0, "table.split");
+    assert_eq!(s.recording.as_ref().unwrap().1.len(), 1);
 }
 
 /// The eraser merges and Draw Table's lines split cells: refused the same way.

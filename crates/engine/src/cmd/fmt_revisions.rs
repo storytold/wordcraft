@@ -558,7 +558,8 @@ pub fn resolve_cell_inserts(blocks: &mut Blocks, accept: bool, pick: &dyn Fn(u32
     }
 }
 
-fn has_cell_inserts(b: &Block, pick: &dyn Fn(u32) -> bool, depth: usize) -> bool {
+/// Whether `b` is a table with a tracked cell insertion `pick` matches, in it or a table inside it.
+pub(in crate::cmd) fn has_cell_inserts(b: &Block, pick: &dyn Fn(u32) -> bool, depth: usize) -> bool {
     let Block::Table(t) = b else { return false };
     depth <= wordcraft_doc::PARA_WALK_DEPTH
         && t.rows
