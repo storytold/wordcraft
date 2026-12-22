@@ -521,7 +521,7 @@ impl Ctx<'_> {
             eq: if eq_here > 0 { eq_number } else { 0 },
             read_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing.map(f32::to_bits) } else { None },
             grid: self.grid.key(),
-            fit: self.boxes.inside(),
+            fit: self.fit_inline_objects(),
             fitted: if fitted.is_empty() { 0 } else { hash_of(&format!("{fitted:?}")) },
             hide_deleted: self.hide_deleted,
             section_end: p.section.is_some(),
@@ -566,10 +566,16 @@ impl Ctx<'_> {
             eq_number,
             read_line_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing } else { None },
             grid: self.grid,
-            fit_objects: self.boxes.inside(),
+            fit_objects: self.fit_inline_objects(),
             fitted,
             joined,
         }
+    }
+
+    /// Text boxes and reading columns fit oversized inline drawings to their available width.
+    /// Keep the same choice in the paragraph cache key and layout environment.
+    fn fit_inline_objects(&self) -> bool {
+        self.boxes.inside() || self.opts.view == ViewMode::Read
     }
 }
 
