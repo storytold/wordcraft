@@ -4819,6 +4819,50 @@ fn table_properties_text_wrapping_float_alignment_and_preservation() {
     assert!((x_rtl_right_none - x_rtl_right_around).abs() < 1.0, "RTL right-aligned table retains position when wrapped around");
 }
 
+/// A table indented only by its style stays where it is drawn when Table Properties wraps text
+/// around it or aligns it left again, in Word 2013 layout and before it, in both directions.
+#[test]
+fn wrapping_text_keeps_a_table_at_its_style_indent() {
+    let left = |s: &mut Session| {
+        let l = s.layout();
+        let cells = l.pages[0].items.iter().filter_map(|it| match it {
+            wordcraft_layout::Placed::Cell { rect, .. } => Some(rect.x),
+            _ => None,
+        });
+        cells.fold(f32::INFINITY, f32::min)
+    };
+    for mode in [14, 15] {
+        for (align, rtl) in [("left", false), ("right", true)] {
+            let mut s = s();
+            s.doc.settings.compat_mode = Some(mode);
+            run(&mut s, "insert.table", json!({"rows": 1, "cols": 2}));
+            run(&mut s, "table.columnWidth", json!({"width": 80.0}));
+            std::sync::Arc::make_mut(&mut s.doc.styles).upsert(wordcraft_doc::styles::Style {
+                id: "Indented".into(),
+                name: "Indented".into(),
+                kind: wordcraft_doc::styles::StyleKind::Table,
+                table: Some(wordcraft_doc::styles::TableStyleParts { indent: Some(36.0), ..Default::default() }),
+                ..Default::default()
+            });
+            let (tp, _, _) = s.sel.focus.path.cell().unwrap();
+            let t = s.doc.table_mut(s.sel.focus.story, &tp).unwrap();
+            t.props.style = Some("Indented".into());
+            t.props.indent = None;
+            run(&mut s, "table.properties", json!({"align": align, "rtl": rtl}));
+            let inline = left(&mut s);
+            run(&mut s, "table.properties", json!({"wrapping": "around"}));
+            let wrapped = left(&mut s);
+            assert!((wrapped - inline).abs() < 1.0, "mode {mode}, {align}: {inline} → {wrapped} when wrapped");
+            run(&mut s, "table.properties", json!({"align": "center"}));
+            run(&mut s, "table.properties", json!({"align": align}));
+            let realigned = left(&mut s);
+            assert!((realigned - inline).abs() < 1.0, "mode {mode}, {align}: {inline} → {realigned} when aligned again");
+            let own = s.doc.table(s.sel.focus.story, &tp).unwrap().props.indent;
+            assert_eq!(own, None, "the indent stays the style's");
+        }
+    }
+}
+
 /// #5884: DOCX round-trip preserves table text wrapping ("around" and "none").
 #[test]
 fn table_properties_text_wrapping_docx_round_trip() {

@@ -152,7 +152,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 
 ## Progress log
 
-- 2026-11-06: A table style's indent (`w:tblInd` in the style's `w:tblPr`) is read, used for tables without their own indent and saved: pandoc's "Table" style lost its indent of 0 on save, and Word for Mac then moved every table about 5.4 pt to the right (#5767). Table Properties, dragging the table's left edge and AutoFit › Contents read the same indent, so a table indented by its style no longer shows 0 or snaps back. Reading and saving it is craft-docx's (storytold/craft-libs#2196) and takes effect when the craft-libs pin includes it. Readiness estimates unchanged.
+- 2026-11-06: A table style's indent (`w:tblInd` in the style's `w:tblPr`) is read, used for tables without their own indent and saved: pandoc's "Table" style lost its indent of 0 on save, and Word for Mac then moved every table about 5.4 pt to the right (#5767). Table Properties (its text wrapping too), dragging the table's left edge and AutoFit › Contents read the same indent, so a table indented by its style no longer shows 0 or snaps back. Reading and saving it is craft-docx's (storytold/craft-libs#2196) and takes effect when the craft-libs pin includes it. Readiness estimates unchanged.
 - 2026-12-20: AutoFit tables no longer squeeze neighbouring text columns because of paragraph indents in empty unnumbered cells (part of #11535).
 - 2026-12-20: Newly opened document windows inherit the most recently active window’s maximized state along with its cascade placement (#11593).
 

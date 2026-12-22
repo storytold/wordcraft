@@ -186,6 +186,12 @@ pub(super) fn properties(s: &mut Session, v: &Value) -> CmdResult {
     if wrapping == Some("around") && !(s.sel.focus.story == wordcraft_doc::StoryRef::Body && tp.0.len() == 1) {
         return Err(CmdError::Disabled("only top-level tables in the body text can wrap text".into()));
     }
+    // The offset that keeps a wrapped table at the indent it is drawn at. Its style's indent counts
+    // left-to-right from Word 2013 layout: before, the layout adds the indent to the offset itself,
+    // and a right-to-left table placed by an offset stands at the left margin, not indented.
+    let drawn_indent = s.doc.table(s.sel.focus.story, &tp).map_or(0.0, |t| s.doc.styles.table_indent(&t.props));
+    let offset_has_indent = s.doc.settings.effective_compat_mode() >= 15;
+    let start_x = |t: &Table| t.props.indent.unwrap_or(if offset_has_indent && !t.props.bidi_visual { drawn_indent } else { 0.0 });
     with_table(s, |t| {
         if let Some(a) = align {
             t.props.align = Some(a);
@@ -206,19 +212,20 @@ pub(super) fn properties(s: &mut Session, v: &Value) -> CmdResult {
                     h_rel: wordcraft_doc::para::Anchor::Column,
                     v_rel: wordcraft_doc::para::Anchor::Paragraph,
                     h_align,
-                    x: if h_align.is_none() { t.props.indent.unwrap_or(0.0) } else { 0.0 },
+                    x: if h_align.is_none() { start_x(t) } else { 0.0 },
                     dist: [9.0, 0.0, 9.0, 0.0],
                     overlap: true,
                     ..Default::default()
                 });
             }
         }
+        let x = start_x(t);
         if (align.is_some() || rtl.is_some())
             && let Some(f) = &mut t.props.float
         {
             f.h_align = float_align_for_table(t.props.align, t.props.bidi_visual);
             if f.h_align.is_none() {
-                f.x = t.props.indent.unwrap_or(0.0);
+                f.x = x;
             }
         } else if let Some(i) = indent
             && let Some(f) = &mut t.props.float
