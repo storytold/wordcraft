@@ -874,14 +874,14 @@ impl WordApp {
         }
     }
 
-    /// Pick a file for File › Options › Models: the checker program or its instructions.
+    /// Pick a file for File › Options › Models: the checker program or a skill.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pick_model_file(&mut self, file: crate::models::ModelFile) {
         use crate::models::ModelFile;
         let req = match file {
             ModelFile::Program if cfg!(windows) => PickRequest::open("checker").filter(tl!("Programs"), &["exe"]),
             ModelFile::Program => PickRequest::open("checker"),
-            ModelFile::Instructions => PickRequest::open("instructions").filter(tl!("Markdown and text files"), &["md", "txt"]),
+            ModelFile::Skill => PickRequest::open("skill").filter(tl!("Markdown and text files"), &["md", "txt"]),
         };
         let _ = self.ask_file(req, AfterPick::Model(file));
     }

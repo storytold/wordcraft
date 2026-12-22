@@ -59,6 +59,7 @@ pub(crate) fn command_enabled(app: &WordApp, id: &str) -> bool {
 /// The interface commands whose enabled state depends on app state (`gate`): each has a catalog
 /// entry without a chord and a command state, so bound controls resolve them like any command.
 const GATED_UI_COMMANDS: &[(&str, &str)] = &[
+    ("ui.checkerSkill", "Checker Skill"),
     ("ui.crop", "Crop"),
     ("ui.linkTextBox", "Link Text Box"),
     ("ui.highlighter", "Text Highlight Color"),

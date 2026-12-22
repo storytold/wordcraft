@@ -905,6 +905,7 @@ impl WordApp {
                 let opened = dialogs::open(self, name, p);
                 json!({"dialog": opened.map(|_| name)})
             }
+            "ui.checkerSkill" => return Some(crate::models::pick_skill(self, p)),
             "ui.closeDialog" => {
                 // PLAN: assumed `dialogs::host::close_all(&mut WordApp, &Context)` (dg.A1).
                 if let Some(ctx) = self.ctx.clone() {

@@ -3825,9 +3825,9 @@ fn run_checker_waits_for_a_checker_and_then_checks() {
 #[test]
 fn a_checker_is_told_the_model() {
     let mut app = app_with("Lanterns");
-    app.ui.models.address = "http://localhost:8095/v1".into();
+    app.ui.models.address = "http://localhost:11434/v1".into();
     let answer = app.execute("review.checker", json!({"name": "Proof", "ready": false})).unwrap();
-    assert_eq!(answer["model"]["address"], "http://localhost:8095/v1");
+    assert_eq!(answer["model"]["address"], "http://localhost:11434/v1");
     assert!(app.session.connected_checker().is_none(), "not until it is ready");
 }
 

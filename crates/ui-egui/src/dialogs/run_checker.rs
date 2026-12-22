@@ -62,7 +62,7 @@ pub(crate) fn run(app: &mut WordApp, params: Value) -> Result<Value, String> {
         return send(app, params);
     }
     let scope = params.get("scope").cloned().unwrap_or_else(|| json!("chapter"));
-    if open(app, KEY, &json!({"scope": scope}), None).is_some() && !app.ui.models.checker_program.is_empty() {
+    if open(app, KEY, &json!({"scope": scope}), None).is_some() && app.ui.models.program().is_some() {
         start(app);
     }
     Ok(json!({"pending": KEY}))
@@ -83,8 +83,12 @@ pub(crate) fn picked(app: &mut WordApp, file: ModelFile, path: String) -> Result
     if injected(app) {
         return Err(tl!("Only you can choose this file.").to_string());
     }
-    if file == ModelFile::Instructions {
-        app.ui.models.instructions = path;
+    if file == ModelFile::Skill {
+        // A skill just added is the one wanted next.
+        if !app.ui.models.skills.contains(&path) {
+            app.ui.models.skills.push(path.clone());
+        }
+        app.ui.models.skill = path;
         return Ok(json!({"picked": true}));
     }
     app.ui.models.checker_program = path;
@@ -99,7 +103,8 @@ fn start(app: &mut WordApp) {
     if injected(app) {
         return;
     }
-    let started = launch(&app.ui.models.checker_program);
+    let Some(program) = app.ui.models.program() else { return };
+    let started = launch(&program);
     if let Err(e) = &started {
         log::warn!("couldn't start the checker program: {e}");
     }

@@ -365,13 +365,16 @@ one that asks a local AI model. **Review › AI Grammar Checker** asks it to sta
   reads that document (`document.inspect {"doc": id}`, whichever is in front by then) and makes its
   changes with ordinary commands, passing the same `doc`; turn
   `review.trackChanges` on first so the person can review them.
-- In the app the answer also has `"model": {"address", "name", "instructions"}`, the person's choice in **File ›
-  Options › Models** (empty strings until they make one). `instructions` is the path of a text file with
-  their rules for the checker; WordCraft doesn't read it. A checker that hasn't reached its model
+- In the app the answer also has `"model": {"address", "name"}`, the person's choice in **File ›
+  Options › Models** (empty strings until they make one), and
+  `"skill": {"name", "instructions", "file"}`, the kind of check they picked: the text to follow, or
+  the path of their own file for the checker to read, or neither for spelling and grammar only.
+  `ui.checkerSkill {"skill"?}` picks one of the listed skills and lists them. A checker that hasn't reached its model
   yet passes `"ready": false`: it gets the answer and doesn't count as connected.
 - `review.runChecker {"scope"?}` leaves the job. A script gets an error when no checker is
   connected. For a person who presses the button, WordCraft starts the checker program they chose
-  (**AI Grammar Checker › Checker Program…**), or shows how to set one up, and leaves the job as soon as a
+  (**File › Options › Models**; else `wordcraft-checker` or `wordcraft_checker.py` in
+  WordCraft's own program folder), or shows how to set one up, and leaves the job as soon as a
   checker connects.
 
 Only the person chooses or starts the program: no command takes its path, and input an automation
