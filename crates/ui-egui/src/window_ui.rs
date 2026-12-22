@@ -277,6 +277,7 @@ impl WordApp {
             scroll_speed: _,
             touchpad_scroll_speed: _,
             integrations: _,
+            models: _,
             nav_pane: _,
             show_discord: _,
             author: _,

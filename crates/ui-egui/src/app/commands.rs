@@ -87,13 +87,9 @@ impl WordApp {
         if id == "insert.object" && !has_value(&params, "path") && command_enabled(self, id) {
             return self.pick_object();
         }
-        // Run Checker with no checker to run shows how to connect one.
+        // AI Grammar Checker with no checker connected starts the person's, or shows how to set one up.
         if id == "review.runChecker" {
-            if self.session.connected_checker().is_some() {
-                return dialogs::run_checker::send(self, params);
-            }
-            let _ = dialogs::open(self, "runChecker", &params);
-            return Ok(json!({"pending": "runChecker"}));
+            return dialogs::run_checker::run(self, params);
         }
         // A button whose command needs input the user hasn't given yet opens its dialog (#240).
         if let Some(name) = input_dialog(id, &params)
@@ -273,6 +269,9 @@ impl WordApp {
         }
         if let Some(r) = self.ui_command(id, &params) {
             return r;
+        }
+        if id == "review.checker" {
+            return self.session.run(id, &params).map(|answer| crate::models::handed_over(&self.ui.models, answer)).map_err(|e| e.to_string());
         }
         if id == "review.resolveComment" {
             self.save_comment_drafts_before_resolve(&params)?;

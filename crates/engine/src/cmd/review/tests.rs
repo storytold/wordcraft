@@ -2516,7 +2516,7 @@ fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
     assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
 }
 
-/// Run Checker reaches a checker only while it keeps asking, and each job is given once.
+/// AI Grammar Checker reaches a checker only while it keeps asking, and each job is given once.
 #[test]
 fn run_checker_leaves_one_job_for_a_connected_checker() {
     use crate::cmd::TEST_NOW;
@@ -2532,6 +2532,7 @@ fn run_checker_leaves_one_job_for_a_connected_checker() {
 
     at(1_000);
     let mut s = Session::new(Document::new());
+    s.run("review.checker", &json!({"name": "Proof", "ready": false})).unwrap();
     assert!(s.run("review.runChecker", &json!({})).is_err(), "nothing is connected");
     assert!(ask(&mut s).is_null());
     assert_eq!(s.run("review.runChecker", &json!({"scope": "paragraph"})).unwrap()["sentTo"], "Proof");
@@ -2543,4 +2544,10 @@ fn run_checker_leaves_one_job_for_a_connected_checker() {
     at(2_000);
     assert!(s.run("review.runChecker", &json!({})).is_err(), "it stopped asking");
     assert!(ask(&mut s).is_null(), "the job left before it went isn't started now");
+
+    let other = |s: &mut Session| s.run("review.checker", &json!({"name": "Other"}));
+    assert!(other(&mut s).is_err(), "one checker at a time");
+    at(1_500);
+    assert_eq!(s.connected_checker(), None, "a clock set back doesn't keep it connected");
+    assert!(other(&mut s).is_ok());
 }

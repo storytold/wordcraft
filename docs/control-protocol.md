@@ -354,20 +354,29 @@ its size. Independent Page Setup multiple-page modes (#2414) are not required.
 ## Checkers
 
 A checker is a program that reads the document over this protocol and suggests corrections, such as
-one that asks a local AI model. **Review › Run Checker** asks it to start:
+one that asks a local AI model. **Review › AI Grammar Checker** asks it to start:
 
 - The checker calls `engine.execute {"command": "review.checker", "params": {"name": "My Checker"}}`
   every few seconds. That tells WordCraft it is there; after 10 seconds without a call it counts as
-  gone.
-- The answer is `{"job": null}`, or, once after each press of the button,
+  gone. One checker is connected at a time: another name gets an error until then.
+- The answer is `{"job": null}`, or, once after the button is pressed (a second press before the
+  checker asks again replaces the first),
   `{"job": {"doc": id, "scope": "paragraph"|"chapter"|"document", "caret": Pos}}`. The checker then
-  reads the document (`document.inspect`) and makes its changes with ordinary commands; turn
+  reads that document (`document.inspect {"doc": id}`, whichever is in front by then) and makes its
+  changes with ordinary commands, passing the same `doc`; turn
   `review.trackChanges` on first so the person can review them.
+- In the app the answer also has `"model": {"address", "name", "instructions"}`, the person's choice in **File ›
+  Options › Models** (empty strings until they make one). `instructions` is the path of a text file with
+  their rules for the checker; WordCraft doesn't read it. A checker that hasn't reached its model
+  yet passes `"ready": false`: it gets the answer and doesn't count as connected.
 - `review.runChecker {"scope"?}` leaves the job. A script gets an error when no checker is
-  connected; a person who presses the button sees the steps to connect one.
+  connected. For a person who presses the button, WordCraft starts the checker program they chose
+  (**AI Grammar Checker › Checker Program…**), or shows how to set one up, and leaves the job as soon as a
+  checker connects.
 
-WordCraft starts no program and sends no text itself: the checker has only the access its own
-connection gives it.
+Only the person chooses or starts the program: no command takes its path, and input an automation
+client sends doesn't count. It runs directly, with no shell and no arguments. WordCraft sends no
+text itself: the checker has only the access its own connection gives it.
 
 ## Inspected language
 

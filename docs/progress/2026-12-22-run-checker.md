@@ -1,1 +1,2 @@
-- 2026-12-22 · Review › Run Checker asks a checker program connected through the control protocol to check the paragraph, chapter or document, and shows how to connect one when none is.
+- 2026-12-22 · Review › AI Grammar Checker starts the checker program you chose and asks it, through the control protocol, to check the paragraph, chapter or document; the first time it shows how to set one up.
+- 2026-12-22 · File › Options › Models holds the AI model's address, the default model, the checker program and a file of your own instructions that AI Grammar Checker uses.

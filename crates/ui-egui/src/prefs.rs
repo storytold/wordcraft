@@ -177,6 +177,8 @@ pub struct Prefs {
     /// is closed ([`crate::agents`]). Saved as the `integrations` section, which `wordcraft-cli mcp`
     /// reads too. Agents can't change it.
     pub integrations: Integrations,
+    /// File › Options › Models: the AI model for the checker, and the checker program.
+    pub models: crate::models::Models,
 }
 
 /// File › Options › Agents: the framework's agent settings, saved flat in the `integrations` section
@@ -256,6 +258,7 @@ impl Default for Prefs {
             scroll_speed: ScrollSpeed::default(),
             touchpad_scroll_speed: ScrollSpeed::default(),
             integrations: Integrations::default(),
+            models: Default::default(),
         }
     }
 }

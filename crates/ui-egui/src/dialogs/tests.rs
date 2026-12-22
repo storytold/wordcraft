@@ -3803,25 +3803,59 @@ fn modify_style_for_new_documents_with_a_read_only_template() {
     assert_eq!((&fields["italic"], &fields["newDocuments"]), (&json!(true), &json!(true)), "with the user's edits");
 }
 
-/// Run Checker with no checker shows the steps; its button works once a checker connects, and leaves the job.
+/// AI Grammar Checker with no checker shows the steps, and leaves the job by itself as soon as one connects.
 #[test]
-fn run_checker_shows_the_steps_until_a_checker_connects() {
+fn run_checker_waits_for_a_checker_and_then_checks() {
     let mut h = app_harness(app_with("Lanterns"));
     h.run_steps(2);
     assert!(h.state_mut().execute("review.runChecker", json!({})).is_err(), "a script gets the error, not the steps");
     let answer = h.state_mut().run("review.runChecker", json!({"scope": "document"}));
     h.run_steps(2);
     assert_eq!(answer, Ok(json!({"pending": "runChecker"})));
-    let id = id_of(h.state(), "runChecker");
-    let ctx = h.ctx.clone();
-    let _ = h.state_mut().dialog_host.confirm_by_id(&ctx, id);
-    h.run_steps(2);
-    assert!(is_open(h.state(), "runChecker"), "there is nothing to run yet");
+    assert!(is_open(h.state(), "runChecker"));
 
     let ask = |h: &mut egui_kittest::Harness<'_, WordApp>| h.state_mut().run("review.checker", json!({"name": "Proof"})).unwrap()["job"].clone();
     assert!(ask(&mut h).is_null());
-    h.run_steps(2);
-    press(&mut h, "Run Checker");
+    h.run_steps(3);
     assert!(!is_open(h.state(), "runChecker"));
     assert_eq!(ask(&mut h)["scope"], "document", "it checks what the button asked for");
+}
+
+/// A checker gets the model the person set in Options › Models with each answer.
+#[test]
+fn a_checker_is_told_the_model() {
+    let mut app = app_with("Lanterns");
+    app.ui.models.address = "http://localhost:8095/v1".into();
+    let answer = app.execute("review.checker", json!({"name": "Proof", "ready": false})).unwrap();
+    assert_eq!(answer["model"]["address"], "http://localhost:8095/v1");
+    assert!(app.session.connected_checker().is_none(), "not until it is ready");
+}
+
+/// AI Grammar Checker starts the program the person chose; a script's command doesn't.
+#[cfg(unix)]
+#[test]
+fn run_checker_starts_the_chosen_program() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = std::env::temp_dir().join(format!("wordcraft-run-checker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (program, mark) = (dir.join("my checker"), dir.join("started"));
+    std::fs::write(&program, "#!/bin/sh\ntouch started\n").unwrap();
+    let mut h = app_harness(app_with("Lanterns"));
+    h.run_steps(2);
+    h.state_mut().ui.models.checker_program = program.to_string_lossy().into_owned();
+
+    let _ = h.state_mut().run("review.runChecker", json!({}));
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("didn't start").is_some(), "a file that can't run says so");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(h.state_mut().execute("review.runChecker", json!({})).is_err());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!mark.exists(), "a script starts nothing");
+    press(&mut h, "Start Checker");
+    let started = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        mark.exists()
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(started);
 }

@@ -136,6 +136,9 @@ pub(crate) enum AfterPick {
     Recipients,
     /// Add every picked font file (#582, #1789).
     Font,
+    /// Keep the picked file in File › Options › Models.
+    #[cfg(not(target_arch = "wasm32"))]
+    Model(crate::models::ModelFile),
     /// Import the picked Word bibliography file (`b:Sources`: Word's `Sources.xml`) into the
     /// document through Manage Sources (#2640).
     #[cfg(not(target_arch = "wasm32"))]
@@ -480,6 +483,11 @@ impl WordApp {
                     self.status(msg);
                 }
                 r
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            AfterPick::Model(file) => {
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                crate::dialogs::run_checker::picked(self, file, path)
             }
             AfterPick::Recipients => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
@@ -864,6 +872,18 @@ impl WordApp {
             Asked::Done(result) => result,
             Asked::Busy => Err(tl!("A file dialog is already open.").to_string()),
         }
+    }
+
+    /// Pick a file for File › Options › Models: the checker program or its instructions.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pick_model_file(&mut self, file: crate::models::ModelFile) {
+        use crate::models::ModelFile;
+        let req = match file {
+            ModelFile::Program if cfg!(windows) => PickRequest::open("checker").filter(tl!("Programs"), &["exe"]),
+            ModelFile::Program => PickRequest::open("checker"),
+            ModelFile::Instructions => PickRequest::open("instructions").filter(tl!("Markdown and text files"), &["md", "txt"]),
+        };
+        let _ = self.ask_file(req, AfterPick::Model(file));
     }
 
     /// Pick one or more font files to add (Add Font…).

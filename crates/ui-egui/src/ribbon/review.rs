@@ -37,11 +37,14 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 MenuItem::command(CommandRef::with_params("review.runChecker", json!({"scope": "document"})))
                     .label(tl!("Check Whole Document").to_string())
                     .show(ui);
+                MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "runChecker"})))
+                    .label(tl!("Checker Program…").to_string())
+                    .show(ui);
             })),
         )
-        .label(tl!("Run\nChecker").to_string())
+        .label(tl!("AI Grammar\nChecker").to_string())
         .tooltip(tl!("Check this chapter with your connected checker").to_string())
-        .arrow_label(crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("Run Checker"))]))
+        .arrow_label(crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("AI Grammar Checker"))]))
         .icon(IconId::new("checkErrors"))
         .arrangement(Arrangement::Stacked)
         .show(ui);
