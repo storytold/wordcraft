@@ -25,24 +25,41 @@ struct Rig {
     drawn: Vec<ViewportId>,
     /// How the viewports asked to open their windows in every frame so far.
     builders: Vec<egui::ViewportBuilder>,
+    /// The system cursor each viewport asked for in the last frame.
+    cursors: Vec<(ViewportId, egui::CursorIcon)>,
+    /// The access tree of each viewport in the last frame.
+    trees: Vec<(ViewportId, craft::ui::testing::access::AccessTree)>,
 }
 
 impl Rig {
+    fn of(kit: Kit) -> Rig {
+        Rig {
+            kit,
+            focused: None,
+            closing: Vec::new(),
+            commands: Vec::new(),
+            drawn: Vec::new(),
+            builders: Vec::new(),
+            cursors: Vec::new(),
+            trees: Vec::new(),
+        }
+    }
+
     fn new() -> Rig {
-        Rig { kit: Kit::new(), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() }
+        Rig::of(Kit::new())
     }
 
     fn with_clipboard() -> Rig {
         let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(craft::ui::testing::windows::FakeSystem::new()))
             .clipboard(craft::platform::clipboard::Clipboard::new(craft::platform::clipboard::MemoryClipboard::default()));
-        Rig { kit: Kit::with(spec), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() }
+        Rig::of(Kit::with(spec))
     }
 
     /// A rig whose root is a windowless logical root: every document window is a child.
     fn windowless() -> Rig {
         let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(craft::ui::testing::windows::FakeSystem::new()))
             .windowless_root();
-        Rig { kit: Kit::with(spec), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() }
+        Rig::of(Kit::with(spec))
     }
 
     fn ctx(&self) -> egui::Context {
@@ -89,6 +106,8 @@ impl Rig {
         self.builders.extend(out.builders.into_iter().map(|(_, b)| b));
         self.commands = out.commands;
         self.drawn = out.trees.iter().map(|(v, _)| *v).collect();
+        self.cursors = out.cursors;
+        self.trees = out.trees;
         self.closing.clear();
         // A native Close command asks the OS for a close event; the kit records commands
         // without echoing them. Deliver each actual target on the following frame.
@@ -939,6 +958,41 @@ fn new_window_shows_the_document_twice_each_with_its_own_caret_and_zoom() {
     assert_eq!(a.session.documents().len(), 1);
 }
 
+/// #8983: a text field in a second document window on Windows also asks for the painted I-beam, so that window's system
+/// cursor is off over it. Other shells keep the system text cursor.
+#[test]
+fn a_second_windows_text_field_hides_the_windows_system_ibeam() {
+    use craft::host::target::{Caps, Os, Runtime, ShellInfo};
+    let cursor_over_field = |os: Os| {
+        let shell = ShellInfo::default().os(os).runtime(Runtime::Native).caps(Caps::native(os));
+        let mut rig = Rig::of(Kit::with(craft::ui::InstallSpec::new(shell, Arc::new(craft::ui::testing::windows::FakeSystem::new()))));
+        let mut a = app("Hello");
+        rig.frames(&mut a, 2);
+        a.run("view.newWindow", json!({})).unwrap();
+        rig.frames(&mut a, 3);
+        let child = a.active_viewport();
+        assert_ne!(child, ViewportId::ROOT);
+        rig.focus(child);
+        // Wide enough that the dialog's field keeps its width.
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        rig.kit.child_info(ViewportInfo { focused: Some(true), inner_rect: Some(rect), outer_rect: Some(rect), ..Default::default() });
+        a.run("ui.dialog", json!({"name": "link"})).unwrap();
+        for _ in 0..4 {
+            rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+        }
+        let (_, tree) = rig.trees.iter().find(|(v, _)| *v == child).expect("the second window draws");
+        let address = |k: &_| tree.role_of(*k) == Some(craft::ui::contract::Role::TEXT_INPUT) && tree.name_of(*k) == Some("Address:");
+        let field = tree.keys().into_iter().find(address).and_then(|k| tree.bounds_of(k)).expect("the dialog's field is in the second window");
+        for _ in 0..2 {
+            rig.kit.send(child, vec![egui::Event::PointerMoved(field.center())]);
+            rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+        }
+        rig.cursors.iter().find(|(v, _)| *v == child).map(|(_, icon)| *icon)
+    };
+    assert_eq!(cursor_over_field(Os::Windows), Some(egui::CursorIcon::None), "the painted I-beam replaces the system one");
+    assert_eq!(cursor_over_field(Os::Linux), Some(egui::CursorIcon::Text), "other shells keep the system text cursor");
+}
+
 /// Closing one of two windows on a document asks nothing, even with unsaved changes, and the
 /// other window goes back to the plain name; closing the last one asks. Quitting with a
 /// document in two windows asks once.
@@ -1161,7 +1215,7 @@ fn new_document_builder(inner_rect: Option<egui::Rect>, outer_rect: Option<egui:
     let pixels = [1800, 1350];
     system.set_monitors(vec![Monitor::new(MonitorKey::new("Display", pixels), [0, 0], pixels, 1.5)]);
     let kit = Kit::with(craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), system));
-    let mut rig = Rig { kit, focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() };
+    let mut rig = Rig::of(kit);
     let mut a = app("First draft");
     rig.kit.root_info(ViewportInfo { inner_rect, outer_rect, native_pixels_per_point: Some(1.5), focused: Some(true), ..Default::default() });
     rig.kit.child_info(rig.info(true));
