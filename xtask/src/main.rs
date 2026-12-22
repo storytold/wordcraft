@@ -160,23 +160,35 @@ fn cmd_office_js() -> Result<(), String> {
     run(bindgen, "wasm-bindgen --target no-modules (install it with `cargo install wasm-bindgen-cli` at the version in Cargo.lock)")?;
     let bootstrap = root().join("crates/office-js/bootstrap.js");
     std::fs::copy(&bootstrap, out.join("bootstrap.js")).map_err(|e| format!("{}: {e}", bootstrap.display()))?;
-    // Cargo-run desktop binaries look beside themselves; publish the bridge to both profiles.
-    for profile in ["debug", "release"] {
-        let beside = target.join(profile).join("office-js");
-        let publish = (|| -> std::io::Result<()> {
-            match std::fs::remove_dir_all(&beside) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+    // Cargo-run desktop binaries look beside themselves; publish to both profiles of the
+    // default target directory and every native --target triple directory.
+    let mut dirs = vec![target.clone()];
+    if let Ok(entries) = std::fs::read_dir(&target) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() && p.file_name().and_then(|n| n.to_str()) != Some("wasm32-unknown-unknown") {
+                dirs.push(p);
             }
-            std::fs::create_dir_all(&beside)?;
-            for name in ["office_js.js", "office_js_bg.wasm", "bootstrap.js"] {
-                std::fs::copy(out.join(name), beside.join(name))?;
+        }
+    }
+    for dir in &dirs {
+        for profile in ["debug", "release"] {
+            let beside = dir.join(profile).join("office-js");
+            let publish = (|| -> std::io::Result<()> {
+                match std::fs::remove_dir_all(&beside) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                std::fs::create_dir_all(&beside)?;
+                for name in ["office_js.js", "office_js_bg.wasm", "bootstrap.js"] {
+                    std::fs::copy(out.join(name), beside.join(name))?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = publish {
+                eprintln!("Office.js desktop bridge at {}: {e}", beside.display());
             }
-            Ok(())
-        })();
-        if let Err(e) = publish {
-            eprintln!("Office.js desktop bridge at {}: {e}", beside.display());
         }
     }
     println!("Office.js library: {}", out.display());

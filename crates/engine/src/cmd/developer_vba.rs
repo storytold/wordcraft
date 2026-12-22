@@ -304,12 +304,12 @@ fn image(v: &Value) -> Result<Option<Option<String>>, CmdError> {
 
 fn add_ribbon_button(s: &mut Session, v: &Value) -> CmdResult {
     let name = macro_name(v)?.ok_or_else(|| CmdError::Params("missing `macro`".into()))?;
-    let on_action = match p::str(v, "plugin") {
+    let (on_action, provider) = match p::str(v, "plugin") {
         Some(_) => {
             let (plugin, _) = macro_plugin(v)?;
-            format!("craft:{plugin}!{name}")
+            (name, Some(plugin))
         }
-        None => name,
+        None => (name, None),
     };
     let image = image(v)?.flatten();
     let label = text(v, "label").filter(|l| !l.is_empty()).unwrap_or_else(|| on_action.rsplit(['.', '!']).next().unwrap_or(&on_action).to_string());
@@ -355,6 +355,7 @@ fn add_ribbon_button(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params("the group has too many buttons".into()));
     }
     g.buttons.push(RibbonButton {
+        provider,
         id: button_id.clone(),
         label,
         on_action,
@@ -417,16 +418,21 @@ fn press_ribbon_button(s: &mut Session, v: &Value) -> CmdResult {
     let b = r.button(id).ok_or_else(|| CmdError::Params(format!("no ribbon button `{id}`")))?;
     // A macro named with its file (`'Letter.docm'!Module1.Go`) is this document's. A button made
     // for one macro add-in keeps that add-in's id before `!` (#8297).
-    let (plugin, name) = if let Some(rest) = b.on_action.strip_prefix("craft:") {
+    let (plugin, name) = if let Some(id) = b.provider.clone() {
+        if !macro_plugins().iter().any(|(loaded, _)| loaded == &id) {
+            return Err(CmdError::Failed(format!("the ribbon button's macro add-in `{id}` isn't loaded")));
+        }
+        (Some(id), b.on_action.rsplit('!').next().unwrap_or(&b.on_action))
+    } else if let Some(rest) = b.on_action.strip_prefix("craft:") {
         let (id, n) = rest.split_once('!').unwrap_or((rest, ""));
         if !macro_plugins().iter().any(|(loaded, _)| loaded == id) {
             return Err(CmdError::Failed(format!("the ribbon button's macro add-in `{id}` isn't loaded")));
         }
-        (Some(id), n)
+        (Some(id.to_string()), n)
     } else if let Some((p, n)) = b.on_action.rsplit_once('!')
         && macro_plugins().iter().any(|(id, _)| id == p)
     {
-        (Some(p), n)
+        (Some(p.to_string()), n)
     } else {
         (None, b.on_action.rsplit('!').next().unwrap_or(&b.on_action))
     };

@@ -115,10 +115,18 @@ pub fn parse_exact(bytes: &[u8]) -> Option<Ribbon> {
 
 fn button(b: &El, id: &str, large: bool) -> Option<RibbonButton> {
     let s = |k: &str| b.attr(k).map(str::to_string);
+    let raw = s("onAction")?;
+    let (on_action, provider) = if let Some(rest) = raw.strip_prefix("craft:") {
+        let (plugin, name) = rest.split_once('!').unwrap_or((rest, ""));
+        (name.to_string(), Some(plugin.to_string()))
+    } else {
+        (raw, s("craftProvider"))
+    };
     Some(RibbonButton {
         id: id.to_string(),
         label: s("label").unwrap_or_default(),
-        on_action: s("onAction")?,
+        on_action,
+        provider,
         image: s("imageMso"),
         large,
         screentip: s("screentip"),
@@ -252,7 +260,11 @@ pub fn write(r: &Ribbon) -> String {
                         let _ = write!(x, " {k}=\"{}\"", esc_attr(v));
                     }
                 }
-                let _ = write!(x, " onAction=\"{}\"/>", esc_attr(&b.on_action));
+                if let Some(provider) = &b.provider {
+                    let _ = write!(x, " craftProvider=\"{}\"", esc_attr(provider));
+                }
+                let action = b.on_action.strip_prefix("craft:").and_then(|r| r.split_once('!')).map(|(_, n)| n).unwrap_or(&b.on_action);
+                let _ = write!(x, " onAction=\"{}\"/>", esc_attr(action));
             }
             x.push_str("</group>");
         }

@@ -50,6 +50,9 @@ pub struct RibbonButton {
     pub label: String,
     #[serde(default)]
     pub on_action: String,
+    /// The macro add-in that owns `on_action`, when the button is bound to a plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     /// A built-in picture by name (`imageMso`): WordCraft draws its own icon for the names it
     /// knows; the name is kept for Word.
     #[serde(default, skip_serializing_if = "Option::is_none")]
