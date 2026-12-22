@@ -916,8 +916,8 @@ fn right_clicking_a_style_in_styles_pane_opens_its_menu_without_applying_it() {
     assert_eq!(style_at_caret(h.state()), "Heading1", "primary click applies the style");
 }
 
-/// #8138: middle-clicking a style in the Styles pane applies nothing and leaves no undo step,
-/// while a primary click applies it.
+/// #8138: middle-clicking a style in the Styles pane applies nothing, leaves no undo step and
+/// keeps the keyboard focus where it was, while a primary click applies the style.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn middle_clicking_a_style_in_styles_pane_applies_nothing() {
@@ -960,10 +960,13 @@ fn middle_clicking_a_style_in_styles_pane_applies_nothing() {
         h.run_steps(2);
     }
 
+    h.get_by_label("Manage Styles…").focus();
+    h.run_steps(2);
     h.get_by_label("Heading 1").click_button(egui::PointerButton::Middle);
     h.run_steps(3);
     assert_eq!(style_at_caret(h.state()), "Normal", "middle-clicking must not apply the style");
     assert_eq!(h.state().session.undo_depth(), undo_before, "middle-clicking leaves no undo step");
+    assert!(h.get_by_label("Manage Styles…").is_focused(), "middle-clicking leaves the keyboard focus where it was");
 
     h.get_by_label("Heading 1").click();
     h.run_steps(3);
