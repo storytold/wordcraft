@@ -679,7 +679,9 @@ impl Session {
         let home = self.document_id;
         let temporary = self.temporary_document;
         self.switch_to(id)?;
-        self.temporary_document = true;
+        // Work on the room's own document still needs room postprocessing; only unrelated
+        // documents are temporary.
+        self.temporary_document = self.collab.room.as_ref().is_none_or(|r| r.document != id);
         // The queue drops its oldest entries when full, so `f`'s requests are told apart by
         // collecting them on their own rather than by position.
         let earlier = std::mem::take(&mut self.ui_requests);

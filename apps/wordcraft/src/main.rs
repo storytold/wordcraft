@@ -387,6 +387,18 @@ fn split_args(
             Ok(a)
                 if !ended
                     && a != "--"
+                    && a.starts_with('-')
+                    && args.last().is_some_and(|p| p == "--plugin")
+                    && !matches!(
+                        args.get(args.len().wrapping_sub(2)).map(String::as_str),
+                        Some("--control" | "--control-token" | "--control-token-file")
+                    ) =>
+            {
+                return Err((i, format!("--plugin needs a folder, not {a}")));
+            }
+            Ok(a)
+                if !ended
+                    && a != "--"
                     && args.last().is_some_and(|p| p == "--plugin")
                     && !matches!(
                         args.get(args.len().wrapping_sub(2)).map(String::as_str),

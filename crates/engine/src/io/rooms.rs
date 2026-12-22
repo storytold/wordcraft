@@ -150,15 +150,16 @@ pub fn drop_lease(dir: &Path, name: &str, owner: u64) -> bool {
 fn drop_lease_inner(dir: &Path, name: &str, owner: u64) -> bool {
     let _ = std::fs::remove_file(lease_path(dir, name, owner));
     let prefix = format!(".{name}.lease-");
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if n.starts_with(&prefix) {
-                match std::fs::read_to_string(e.path()).ok().and_then(|t| t.trim().parse::<u64>().ok()) {
-                    Some(until) if until > now_ms() => return false,
-                    _ => {
-                        let _ = std::fs::remove_file(e.path());
-                    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    for e in entries {
+        let Ok(e) = e else { return false };
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with(&prefix) {
+            let Ok(text) = std::fs::read_to_string(e.path()) else { return false };
+            match text.trim().parse::<u64>().ok() {
+                Some(until) if until > now_ms() => return false,
+                _ => {
+                    let _ = std::fs::remove_file(e.path());
                 }
             }
         }

@@ -466,7 +466,10 @@ pub fn parse_manifest(text: &str, host: &str) -> Result<Manifest, String> {
             .find(|h| app_of_host(h.xsi_type()) == Some(host))
             .and_then(|h| h.child("DesktopFormFactor"));
         if let Some(form) = form {
-            let function_file = https_url(&res.get(form.child("FunctionFile"))).unwrap_or_default();
+            let function_file = match form.child("FunctionFile") {
+                Some(node) => https_url(&res.get(Some(node))).ok_or_else(|| "every FunctionFile must be an https URL".to_string())?,
+                None => String::new(),
+            };
             for point in form.children("ExtensionPoint") {
                 let kind = point.xsi_type();
                 for container in point.children.iter().filter(|c| matches!(c.name.as_str(), "OfficeTab" | "CustomTab" | "OfficeMenu")) {
@@ -476,7 +479,7 @@ pub fn parse_manifest(text: &str, host: &str) -> Result<Manifest, String> {
                     };
                     for group in container.children("Group") {
                         let group_label = label(&res.get(group.child("Label")));
-                        let buttons = controls(group, &res, &function_file, &mut office.commands, &mut commands);
+                        let buttons = controls(group, &res, &function_file, &mut office.commands, &mut commands)?;
                         if !buttons.is_empty() && kind == "PrimaryCommandSurface" {
                             ui.ribbon.push(RibbonGroupDecl { tab: tab.clone(), group: group_label, buttons });
                         }
@@ -486,7 +489,7 @@ pub fn parse_manifest(text: &str, host: &str) -> Result<Manifest, String> {
                             Some("ContextMenuText") => Some(MenuKind::Text),
                             _ => None,
                         };
-                        for b in controls(container, &res, &function_file, &mut office.commands, &mut commands) {
+                        for b in controls(container, &res, &function_file, &mut office.commands, &mut commands)? {
                             if let Some(menu) = menu {
                                 ui.menus.push(MenuItemDecl { menu, command: b.command, label: b.label, params: Json::Null });
                             }
@@ -524,7 +527,7 @@ fn controls(
     function_file: &str,
     office: &mut BTreeMap<String, OfficeCommand>,
     commands: &mut Vec<CommandDecl>,
-) -> Vec<ButtonDecl> {
+) -> Result<Vec<ButtonDecl>, String> {
     let mut out = Vec::new();
     let mut items: Vec<&Node> = Vec::new();
     for c in parent.children("Control") {
@@ -539,7 +542,7 @@ fn controls(
         let what = match action.xsi_type() {
             "ShowTaskpane" => match https_url(&res.get(action.child("SourceLocation"))) {
                 Some(url) => OfficeCommand::ShowTaskpane { url, taskpane_id: action.child("TaskpaneId").map(Node::value).filter(|v| !v.is_empty()) },
-                None => continue,
+                None => return Err("every command SourceLocation must be an https URL".into()),
             },
             "ExecuteFunction" if !function_file.is_empty() => {
                 let function = action.child_value("FunctionName");
@@ -570,7 +573,7 @@ fn controls(
             params: Json::Null,
         });
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- the bridge's messages

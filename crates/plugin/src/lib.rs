@@ -651,6 +651,9 @@ impl Plugin {
             return;
         }
         let mut guard = lock(&self.state);
+        if !self.is_blocked() {
+            return;
+        }
         *lock(&self.notifier) = None;
         if matches!(&guard.0, State::Running(_))
             && let State::Running(conn) = std::mem::replace(&mut guard.0, State::Idle)
@@ -890,6 +893,9 @@ impl Plugin {
 
     fn stop(&self) {
         let mut guard = lock(&self.state);
+        if !self.is_blocked() {
+            return;
+        }
         *lock(&self.notifier) = None;
         if matches!(&guard.0, State::Running(_))
             && let State::Running(conn) = std::mem::replace(&mut guard.0, State::Idle)
