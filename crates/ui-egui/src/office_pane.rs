@@ -441,6 +441,13 @@ pub fn prune(app: &mut WordApp) {
 
 pub fn show(app: &mut WordApp, ui: &mut Ui) {
     prune(app);
+    // The selected pane follows the active document when windows switch.
+    let doc = app.session.document_id();
+    if app.office.open.get(app.office.current).is_none_or(|p| p.document != doc)
+        && let Some(i) = app.office.open.iter().rposition(|p| p.document == doc)
+    {
+        app.office.current = i;
+    }
     // Backstage, the app's own dialogs and the framework's modals alike: the native page must not
     // show through any of them (#8297).
     let covered = app.ui.backstage || app.modal_open();

@@ -1158,11 +1158,19 @@ impl Session {
         });
         if let Err(e) = result {
             log::warn!("collab: can't keep the room's state for recovery: {e}");
-        } else if let Some(r) = self.collab.room.as_mut().filter(|r| r.room == room) {
-            r.recovery_owned = true;
-            r.recovery_owner = owner;
+        } else {
+            if let Some(r) = self.collab.room.as_mut().filter(|r| r.room == room) {
+                r.recovery_owned = true;
+                r.recovery_owner = owner;
+                if merged {
+                    sync1(r);
+                }
+            }
             if merged {
-                sync1(r);
+                // Importing the checkpoint updated the shared replica; refresh the displayed model
+                // before a command can compute offsets against stale text.
+                let now = self.collab.now;
+                let _ = self.collab_poll(now);
             }
         }
     }
