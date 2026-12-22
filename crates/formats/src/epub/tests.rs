@@ -258,6 +258,22 @@ fn an_interrupted_list_goes_on_counting() {
     assert!(pages[1].contains("<ol start=\"3\">") && pages[1].contains("<ol start=\"4\">"), "{}", pages[1]);
 }
 
+/// A list that goes on in a table's cells and after the table counts the items in the cells.
+#[test]
+fn list_items_in_table_cells_count() {
+    let mut d =
+        crate::import("html", b"<ol><li>one</li><li>two</li><li>three</li><li>four</li></ol><table><tr><td>x</td></tr></table>").unwrap().unwrap();
+    let mut table = d.body.remove(4);
+    let cell = d.body.drain(1..3).collect();
+    if let Block::Table(t) = Arc::make_mut(&mut table) {
+        t.rows[0].cells[0].blocks = cell;
+    }
+    d.body.insert(1, table);
+    let (_, pages) = book(&d);
+    let (before, after) = pages[0].split_once("</table>").unwrap();
+    assert!(before.contains("<ol start=\"2\">") && after.contains("<ol start=\"4\">"), "{}", pages[0]);
+}
+
 /// Text that reads like a size in an address is left alone.
 #[test]
 fn addresses_are_kept_as_written() {

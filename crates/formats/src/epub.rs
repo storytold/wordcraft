@@ -62,7 +62,7 @@ pub fn export(doc: &Document) -> Result<Vec<u8>, String> {
     crop_pictures(&mut shared);
     let opts = FlowOpts { notes: true, boxes: true, lists: true, highlights: true, numbering: true, numbered_headings: true, ..Default::default() };
     let mut flow = craft_flow::from_doc_with(&shared, opts);
-    number_paragraphs(&mut flow.blocks, &shared.numbering);
+    number_paragraphs(&mut flow.blocks, &shared.numbering, &mut Counters::default());
 
     let lang = shared.styles.default_chr.lang.as_deref().unwrap_or("en").replace('_', "-");
     let title = title(&flow);
@@ -264,10 +264,18 @@ fn cut_picture(data: &[u8], crop: [f32; 4]) -> Option<(Vec<u8>, &'static str)> {
 /// Write each numbered heading's number into its text, as XHTML headings have none of their own,
 /// and give each other list paragraph its own number to start from: a list that goes on in another
 /// chapter, or after a paragraph that isn't in it, is a new `ol` there.
-fn number_paragraphs(blocks: &mut [FBlock], numbering: &Numbering) {
-    let mut counters = Counters::default();
+/// Table cells' paragraphs count in the document's order, as they do on the page.
+fn number_paragraphs(blocks: &mut [FBlock], numbering: &Numbering, counters: &mut Counters) {
     for block in blocks {
-        let FBlock::Para(p) = block else { continue };
+        let p = match block {
+            FBlock::Para(p) => p,
+            FBlock::Table(table) => {
+                for cell in table.rows.iter_mut().flatten() {
+                    number_paragraphs(&mut cell.blocks, numbering, counters);
+                }
+                continue;
+            }
+        };
         let Some(li) = &mut p.list else { continue };
         let Some((label, level)) = counters.next_label(numbering, li.num, li.level) else { continue };
         if !matches!(p.kind, Kind::Heading(_) | Kind::Title) {
