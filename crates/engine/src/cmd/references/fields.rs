@@ -642,7 +642,10 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
         return Ok(());
     }
     crate::cmd::citations::update_citations(s)?;
-    update_toc(s)
+    update_toc(s)?;
+    // The lists read their pages before the contents table was rebuilt: longer or shorter, it
+    // leaves what they list on other pages.
+    crate::cmd::citations::reread_list_pages(s)
 }
 
 /// Refresh every unlocked `DATE` and `TIME` field to now, as Word does whenever it shows,

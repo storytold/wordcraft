@@ -1178,3 +1178,38 @@ fn a_figure_entry_counts_the_page_break_in_the_paragraph_that_ends_the_field() {
     assert_eq!(listed(false), "Figure 1: Kiln\t1");
     assert_eq!(listed(true), "Figure 1: Kiln\t2");
 }
+
+/// The mark of the paragraph a table of figures' field opens in is the document's: a tracked
+/// paragraph break there (inserted, not yet accepted) is still the first entry's after Update
+/// Field, and after a save and reopen, for Review to accept or reject.
+#[test]
+fn a_rebuilt_table_of_figures_keeps_the_tracked_mark_of_the_paragraph_it_opens_in() {
+    let mut d = wordcraft_doc::Document::from_text("Old one\t7\nOld two\t8\n\nBelow\nKiln\nVase");
+    d.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Insert, "Reviewer", "2024-01-02T03:04:05Z"));
+    let props = CharProps::default();
+    d.para_mut(StoryRef::Body, &Path::top(2)).unwrap().insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+    let first = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    first.insert_object(0, InlineObject::FieldStart { instr: r#"TOC \c "Figure""#.into(), locked: false, dirty: false }, &props).unwrap();
+    first.mark.ins = Some(0);
+    let mut s = Session::new(d);
+    for text in ["Kiln", "Vase"] {
+        s.run("select.text", &json!({"text": text})).unwrap();
+        s.run("references.caption", &json!({"label": "Figure", "text": text})).unwrap();
+    }
+    // Who inserted each of the first three paragraphs' marks.
+    let marks = |s: &Session| -> Vec<Option<String>> {
+        let paras = s.doc.body.iter().filter_map(|b| b.as_para()).take(3);
+        paras.map(|p| p.mark.ins.and_then(|i| s.doc.revisions.get(i as usize)).map(|r| r.author.clone())).collect()
+    };
+    let tracked = [Some("Reviewer".to_string()), None, None];
+    assert_eq!(marks(&s), tracked, "as read");
+    for round in 0..2 {
+        s.run("references.updateFields", &json!({"all": true})).unwrap();
+        let texts: Vec<String> = s.doc.body.iter().filter_map(|b| b.as_para()).take(3).map(|p| p.plain_text()).collect();
+        assert_eq!(texts, ["Figure 1: Kiln\t1", "Figure 2: Vase\t1", ""], "update {round}");
+        assert_eq!(marks(&s), tracked, "update {round}");
+        let bytes = wordcraft_docx::write(&s.doc).unwrap();
+        s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+        assert_eq!(marks(&s), tracked, "reopen {round}");
+    }
+}
