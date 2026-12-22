@@ -249,10 +249,23 @@ impl ParaLayout {
     }
     /// Whether line `li` ends inside an object whose text goes on to the next line (a field result
     /// too long for a line): both lines then hold clusters of the one object.
-    fn wraps_inside_object(&self, li: usize) -> bool {
+    pub(crate) fn wraps_inside_object(&self, li: usize) -> bool {
         let last = self.lines.get(li).and_then(|l| l.c1.checked_sub(1)).and_then(|k| self.clusters.get(k));
         let next = self.lines.get(li + 1).and_then(|l| self.clusters.get(l.c0));
         matches!((last, next), (Some(a), Some(b)) if a.start == b.start && a.end == b.end && a.end > a.start)
+    }
+
+    /// The offset before the object line `li` goes on with from the line above, if it does: the
+    /// caret there is on the line the object starts on ([`Self::line_of`]), not on this one.
+    fn continued(&self, li: usize) -> Option<usize> {
+        let above = li.checked_sub(1).filter(|&a| self.wraps_inside_object(a))?;
+        self.lines.get(above + 1).and_then(|l| self.clusters.get(l.c0)).map(|c| c.start)
+    }
+
+    /// Whether the caret has a place on line `li`: not on a line that only goes on with an object
+    /// from the line above (the middle of a wrapped field result), which Up and Down step over.
+    pub fn holds_caret(&self, li: usize) -> bool {
+        self.continued(li).is_none_or(|skip| self.line_offsets(li).into_iter().any(|off| off != skip))
     }
 
     /// The line holding offset `off` (a position at a wrap point belongs to the next line; one
@@ -312,8 +325,11 @@ impl ParaLayout {
     /// line end, except after a line-ending break or past a wrapped line's trailing space.
     pub fn line_offsets(&self, li: usize) -> Vec<usize> {
         let Some(l) = self.lines.get(li) else { return Vec::new() };
-        let mut v: Vec<usize> =
-            (l.c0..l.c1).filter_map(|k| self.clusters.get(k).filter(|c| self.is_edit_boundary(c.start)).map(|c| c.start)).collect();
+        // Not the offset before an object that goes on from the line above: that is on its line.
+        let skip = self.continued(li);
+        let mut v: Vec<usize> = (l.c0..l.c1)
+            .filter_map(|k| self.clusters.get(k).filter(|c| Some(c.start) != skip && self.is_edit_boundary(c.start)).map(|c| c.start))
+            .collect();
         let last_break =
             l.c1 > l.c0 && self.clusters.get(l.c1 - 1).is_some_and(|c| matches!(c.kind, ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak));
         let wrapped = l.c1 > l.c0 && l.end == LineEnd::Wrap && self.lines.get(li + 1).is_some();
@@ -338,10 +354,12 @@ impl ParaLayout {
         }
         let mut best = l.start;
         let mut bestd = f32::MAX;
+        let skip = self.continued(li);
         for k in l.c0..=l.c1 {
             let Some(cx) = l.xs.get(k - l.c0) else { break };
             let off = if k < l.c1 { self.clusters.get(k).map(|c| c.start).unwrap_or(l.stop) } else { l.stop };
-            if !self.is_edit_boundary(off) {
+            // The offset before an object that goes on from the line above is on that line.
+            if !self.is_edit_boundary(off) || (k < l.c1 && Some(off) == skip) {
                 continue;
             }
             // Don't place the caret after a line-ending break or wrap-trailing space on a wrapped line.

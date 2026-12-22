@@ -863,7 +863,7 @@ impl DocLayout {
         let gx = goal_x.unwrap_or(c.x);
         let page = self.pages.get(c.page)?;
         let lines = page_lines(page, pos.story);
-        let cands: Vec<&LineHit> = lines.iter().filter(|l| beyond(l, &c, dir)).collect();
+        let cands: Vec<&LineHit> = lines.iter().filter(|l| beyond(l, &c, dir) && l.para.holds_caret(l.li)).collect();
         let across: Vec<&LineHit> = cands.iter().copied().filter(|l| gx >= l.left - 2.0 && gx <= l.right + 2.0).collect();
         let target = match nearest(&across, dir) {
             // The nearest line across `gx`, unless lines between the caret's paragraph and that
@@ -976,8 +976,14 @@ impl DocLayout {
                 continue;
             }
             let l = para.lines.get(li)?;
-            let next = para.lines.get(li.saturating_add(1));
-            let end = next.map_or(l.stop, |n| n.start).max(l.start);
+            // A field result that goes on to the lines below is selected whole: the line ends
+            // where the last of them does.
+            let mut last = li;
+            while para.wraps_inside_object(last) {
+                last += 1;
+            }
+            let next = para.lines.get(last.saturating_add(1));
+            let end = next.map_or_else(|| para.lines.get(last).map_or(l.stop, |e| e.stop), |n| n.start).max(l.start);
             let mk = |off| Pos { story: pos.story, path: pos.path.clone(), off };
             return Some((mk(l.start), mk(end), next.is_none()));
         }

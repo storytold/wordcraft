@@ -861,9 +861,12 @@ impl<'a> Builder<'a> {
     /// it. Each cluster stands for the whole field (`start..end`) and shows its own part of the
     /// result; a line may end after the offsets in `breaks`, and anywhere when a word is still
     /// too long. False, with nothing shaped, for a result that fits a line (it stays one piece,
-    /// see [`Builder::shape_atomic`]) or has right-to-left text.
+    /// see [`Builder::shape_atomic`]) or does not read left to right throughout: one with
+    /// right-to-left text, or with no letters in right-to-left text.
     pub(super) fn shape_wrapping(&mut self, text: &str, (start, end): (usize, usize), rc: &Arc<ResolvedChar>, room: f32, breaks: &[usize]) -> bool {
-        if text.chars().any(|c| strong_rtl(c) == Some(true)) {
+        let around = self.levels.get(start).copied().unwrap_or(0);
+        let mut strong = text.chars().filter_map(strong_rtl);
+        if strong.clone().any(|rtl| rtl) || (around % 2 == 1 && strong.next().is_none()) {
             return false;
         }
         let (c0, g0) = (self.clusters.len(), self.glyphs.len());
@@ -895,6 +898,12 @@ impl<'a> Builder<'a> {
             self.shown.push((k, part.to_string(), (c.g0..c.g1).map(|_| 0..part.len()).collect()));
             self.result_breaks.push((k, breaks.binary_search(&b).is_ok()));
             self.clusters.push(Cluster { start, end, ..c });
+        }
+        // The clusters share the field's place in the text, and so its bidi level: in
+        // right-to-left text that is the next left-to-right one, which keeps them in reading
+        // order on each line, as the letters of the result in one piece are.
+        for level in self.levels.get_mut(start..end).into_iter().flatten() {
+            *level = around + around % 2;
         }
         true
     }
