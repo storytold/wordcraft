@@ -5198,6 +5198,37 @@ fn layout_size_when_focus_is_in_header_updates_correct_section() {
     assert_eq!((s0.page_w, s0.page_h), (612.0, 792.0));
 }
 
+/// The first section has no section before it to link to: Link to Previous is refused there
+/// instead of dropping its header or footer, in a one-section document and in the first of two.
+#[test]
+fn link_to_previous_keeps_the_first_sections_header_and_footer() {
+    use wordcraft_doc::StoryRef;
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "body"}));
+    let header = run(&mut s, "insert.header", json!({"text": "H"}))["story"].as_u64().map(|id| id as u32);
+    let footer = run(&mut s, "insert.footer", json!({"text": "F"}))["story"].as_u64().map(|id| id as u32);
+    for footer_too in [false, true] {
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+        assert!(s.why_disabled("layout.linkToPrevious").is_some(), "greyed out in a one-section document");
+        assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err());
+    }
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    for footer_too in [false, true] {
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+        assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err(), "refused in the first section");
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Part(header.unwrap_or_default())));
+        s.page_hint = 0;
+        assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err(), "refused in the first section's header");
+    }
+    assert_eq!(s.doc.sections()[0].1.headers.default, header);
+    assert_eq!(s.doc.sections()[0].1.footers.default, footer);
+    assert!(s.layout().pages.first().is_some_and(|pg| pg.header_story.is_some() && pg.footer_story.is_some()), "page 1 still shows them");
+    // A later section still links.
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    run(&mut s, "layout.linkToPrevious", json!({}));
+}
+
 /// #3639: with the caret in section 2's header, the header and footer commands change section 2.
 /// The caret's block index counts the header's paragraphs, and block 0 of the body is in section 1.
 #[test]
