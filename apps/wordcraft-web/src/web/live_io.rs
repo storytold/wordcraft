@@ -16,18 +16,29 @@ use wordcraft_web::live::{Action, Event};
 #[derive(Clone, Default)]
 pub struct Events {
     queue: Rc<RefCell<Vec<Event>>>,
+    bytes: Rc<std::cell::Cell<usize>>,
     ctx: Rc<RefCell<Option<egui::Context>>>,
 }
 
 impl Events {
     pub fn push(&self, e: Event) {
+        let size = match &e {
+            Event::Frame(b) | Event::Unsent(b) => b.len(),
+            _ => 0,
+        };
+        self.bytes.set(self.bytes.get().saturating_add(size));
         self.queue.borrow_mut().push(e);
         if let Some(ctx) = self.ctx.borrow().as_ref() {
             ctx.request_repaint();
         }
     }
     pub fn take(&self) -> Vec<Event> {
+        self.bytes.set(0);
         std::mem::take(&mut *self.queue.borrow_mut())
+    }
+    /// Whether `len` more inbound bytes fit the aggregate queue budget.
+    pub fn can_queue(&self, len: usize) -> bool {
+        self.bytes.get().saturating_add(len) <= 64 << 20
     }
     /// A frame the socket refused waits here for the next one to hand back to the session:
     /// until then it counts as unsent too, so the page isn't left meanwhile.
@@ -156,8 +167,15 @@ impl LiveIo {
         let ev = self.events.clone();
         let open = Closure::<dyn FnMut()>::new(move || ev.push(Event::Open));
         let ev = self.events.clone();
+        let ws2 = ws.clone();
         let message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
             if let Ok(buf) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
+                let len = buf.byte_length() as usize;
+                if len > 16 << 20 || !ev.can_queue(len) {
+                    let _ = ws2.close_with_code(1009);
+                    ev.push(Event::Closed { code: 1009, reason: "inbound queue limit".into() });
+                    return;
+                }
                 ev.push(Event::Frame(js_sys::Uint8Array::new(&buf).to_vec()));
             }
         });

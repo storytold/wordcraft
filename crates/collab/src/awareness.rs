@@ -34,6 +34,7 @@ pub struct Awareness {
     pub clock: u64,
     pub local: Option<Json>,
     pub peers: BTreeMap<u64, Peer>,
+    state_bytes: usize,
 }
 
 fn write_varuint(out: &mut Vec<u8>, mut v: u64) {
@@ -85,6 +86,8 @@ pub fn encode(entries: &[(u64, u64, Option<&Json>)]) -> Vec<u8> {
 
 /// Most peers one room keeps aware of.
 const MAX_PEERS: usize = 10_000;
+/// Total serialized peer state retained in one awareness set.
+const MAX_RETAINED_BYTES: usize = 4 << 20;
 
 /// Decodes an update into `(clientId, clock, state)` entries.
 pub fn decode(data: &[u8]) -> Result<Vec<(u64, u64, Option<Json>)>, CollabError> {
@@ -144,6 +147,12 @@ impl Awareness {
                 None => true,
             };
             if newer {
+                let old_size = self.peers.get(&id).and_then(|p| p.state.as_ref()).map(|v| v.to_string().len()).unwrap_or(0);
+                let new_size = state.as_ref().map(|v| v.to_string().len()).unwrap_or(0);
+                if self.state_bytes.saturating_sub(old_size).saturating_add(new_size) > MAX_RETAINED_BYTES {
+                    return Err(CollabError::TooLarge(self.state_bytes));
+                }
+                self.state_bytes = self.state_bytes.saturating_sub(old_size).saturating_add(new_size);
                 let same = self.peers.get(&id).is_some_and(|p| p.state == state);
                 self.peers.insert(id, Peer { clock, state, seen: now });
                 changed |= !same;
@@ -162,6 +171,7 @@ impl Awareness {
     pub fn prune(&mut self, now: u64) -> bool {
         let before = self.peers.len();
         self.peers.retain(|_, p| now.saturating_sub(p.seen) < TIMEOUT_MS);
+        self.state_bytes = self.peers.values().filter_map(|p| p.state.as_ref()).map(|v| v.to_string().len()).sum();
         self.peers.len() != before
     }
 
