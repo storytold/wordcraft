@@ -1228,14 +1228,16 @@ fn colour_buttons_on_the_toolbar_and_in_a_custom_group_show_the_colour_a_click_a
         app.run("ui.tab", json!({"tab": tab})).unwrap();
         let mut h = app_harness(app, vec2(1440.0, 500.0));
         for (name, hex, color) in RED_AND_GREEN {
-            // Set in the state, so that nothing else tells the window to draw again. Its own last highlight colour stays
-            // yellow, as after a pick in another window.
-            let app = h.state_mut();
-            app.session.last_highlight = wordcraft_doc::props::Highlight::from_ooxml(name);
-            app.canvas.last_shading = hex.into();
-            app.session.view.draw.highlighter.color = wordcraft_doc::Rgb::parse(hex).unwrap();
-            crate::test_harness::frames(&mut h, 3);
             for (button, shown) in [("Text Highlight Color", vec![color]), ("Highlighter", vec![color]), ("Shading", vec![])] {
+                // One colour at a time, set in the state, so that nothing else tells the window to draw again. Its own
+                // last highlight colour stays yellow, as after a pick in another window.
+                let app = h.state_mut();
+                match button {
+                    "Text Highlight Color" => app.session.last_highlight = wordcraft_doc::props::Highlight::from_ooxml(name),
+                    "Highlighter" => app.session.view.draw.highlighter.color = wordcraft_doc::Rgb::parse(hex).unwrap(),
+                    _ => app.canvas.last_shading = hex.into(),
+                }
+                crate::test_harness::frames(&mut h, 3);
                 let painted = bars(&mut h, button);
                 if painted != shown {
                     wrong.push(format!("{button} {place} in {name} has bars in {painted:?}"));
