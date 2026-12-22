@@ -117,6 +117,10 @@ fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
     if rp.indent_chars.iter().any(|c| *c != 0.0) {
         rp.set_char_unit(doc.styles.resolve_char_in(p.props.style.as_deref(), env.table.map(|t| &t.chr), &p.mark).size);
     }
+    // Spacing in lines: a line is the section's line pitch when it has a line grid.
+    if rp.space_lines.iter().any(|l| *l != 0.0) {
+        rp.set_line_unit(env.grid.line.unwrap_or(wordcraft_doc::resolve::LINE_UNIT));
+    }
     list_indents(&mut rp, p, env);
     // An empty paragraph that ends a section shows no shading and no borders, whether the next
     // section is continuous or starts a new page; one with text shows both, as does any other
@@ -395,8 +399,8 @@ impl<'a> Shaped<'a> {
             && float.wrap == wordcraft_doc::para::Wrap::Inline
             && !float.hidden
         {
-            // A picture wider than the line keeps its size, as in Word: it runs past
-            // the margin and the page edge clips it (see `ParaEnv::fit_objects`).
+            // In Print Layout a picture wider than the line keeps its size. Reading columns
+            // and text boxes scale oversized drawings to fit (`ParaEnv::fit_objects`).
             let maxw = (env.width - cx.rp.indent_left.max(0.0) - cx.rp.indent_right.max(0.0)).max(18.0);
             let h = env.fitted.iter().find(|(i, _)| *i == k).map_or(saved_h, |(_, h)| *h);
             // A horizontal rule takes its whole line; display draws it at its share. Measured for
@@ -410,11 +414,10 @@ impl<'a> Shaped<'a> {
                 },
                 _ => w,
             };
-            // Word keeps the height in whole twips and drops the rest of the EMUs: 2007874 EMU
-            // (3161.99tw) is drawn 158.05pt high, and only that has to fit above the bottom margin
-            // (Word for Mac and Windows). Back to whole EMUs first: f32 points keep them to the EMU
-            // for pictures up to a page high.
-            let h = (((h as f64 * 12_700.0).round() / 635.0).floor() / 20.0) as f32;
+            // ODF uses the drawing's full height. Word drops the EMUs past a whole twip
+            // (2,661,310 EMU becomes 4,191 twips, or 209.55 pt). Recover whole EMUs first
+            // so a rounding error in the stored points cannot cost a whole twip.
+            let h = if env.doc.settings.odf.is_some() { h } else { (((h as f64 * 12_700.0).round() / 635.0).floor() / 20.0) as f32 };
             let (w, h) = (w.clamp(1.0, 4000.0), h.clamp(1.0, 4000.0));
             let s = if env.fit_objects && w > maxw { maxw / w } else { 1.0 };
             // The line makes room for effects (shadows) around the picture too, and
@@ -613,7 +616,7 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
     // A bullet no installed font can draw would come from whatever icon font has its
     // private-use code (Font Awesome's Twitter logo at U+F081, #1683): it shows the level's
     // default bullet instead.
-    let fixed = undrawable_bullet(text, lvl, &rc)
+    let fixed = undrawable_bullet(b.db, text, lvl, &rc)
         .then(|| wordcraft_doc::numbering::default_bullet(usize::from(rp.numbering.map_or(0, |n| n.level))).to_string());
     let text: &str = fixed.as_deref().unwrap_or(text);
     // A Symbol/Wingdings bullet (U+F0B7…) is drawn as its Unicode equivalent when the font
@@ -719,14 +722,14 @@ fn shown_text(cx: &Cx) -> Option<String> {
 /// Each run's end byte and the installed East Asian font (`w:eastAsiaTheme` over `w:eastAsia`)
 /// it resolves to, `None` when none is resolved or it isn't installed. Empty when `wanted` is
 /// false or the text is ASCII, which has no East Asian characters to look the fonts up for.
-fn installed_east_asian_fonts(cx: &Cx, wanted: bool) -> Vec<(usize, Option<wordcraft_fonts::FaceRef>)> {
+fn installed_east_asian_fonts(cx: &Cx, db: &wordcraft_fonts::FontDb, wanted: bool) -> Vec<(usize, Option<wordcraft_fonts::FaceRef>)> {
     if !wanted || cx.p.text.is_ascii() {
         return Vec::new();
     }
     cx.p.run_ranges()
         .map(|(range, props)| {
             let rc = cx.res.char(props);
-            let face = super::chars::east_asian_font(cx.env.doc, &rc).map(|f| wordcraft_fonts::word::resolve(f, rc.bold, rc.italic));
+            let face = super::chars::east_asian_font(cx.env.doc, &rc).map(|f| wordcraft_fonts::word::resolve_in(db, f, rc.bold, rc.italic));
             (range.end, face.filter(|r| !r.substituted).map(|r| r.face))
         })
         .collect()
@@ -736,12 +739,18 @@ fn installed_east_asian_fonts(cx: &Cx, wanted: bool) -> Vec<(usize, Option<wordc
 pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     #[cfg(test)]
     crate::test_fonts();
+    layout_para_in(p, env, wordcraft_fonts::FontDb::global())
+}
+
+/// Lay out one paragraph against `db`.
+pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts::FontDb) -> ParaLayout {
     let doc = env.doc;
     let rp = paragraph_props(p, env);
     let res = Resolver { doc, style: p.props.style.as_deref(), table: env.table.map(|t| &t.chr) };
     let levels = bidi_levels(&p.text, rp.bidi);
     let b = Builder {
         env,
+        db,
         styles: Vec::new(),
         style_index: Default::default(),
         glyphs: Vec::new(),
@@ -768,7 +777,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     let auto_space = if rp.snap_to_grid && env.grid.snap_all && env.grid.chars.is_some() {
         Vec::new()
     } else {
-        let ea = installed_east_asian_fonts(&cx, rp.auto_space_de || rp.auto_space_dn);
+        let ea = installed_east_asian_fonts(&cx, db, rp.auto_space_de || rp.auto_space_dn);
         // Runs come in order, so their ends rise: the run holding `at` is a binary search away.
         let ea_lacks = |at: usize, c: char| {
             ea.get(ea.partition_point(|(end, _)| *end <= at)).and_then(|(_, face)| *face).is_some_and(|f: wordcraft_fonts::FaceRef| !f.covers(c))
@@ -840,7 +849,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     let gone = mark_left_out && (p.text.is_empty() || left.first() == Some(&(0..p.text.len())));
     pl.left_out = left;
     keep_graphemes_whole(&mut pl);
-    break_lines(&mut pl, env, mark_style, env.label.as_ref().map(|(_, l)| l));
+    break_lines(&mut pl, env, mark_style, env.label.as_ref().map(|(_, l)| l), &p.text);
     if gone {
         collapse(&mut pl);
     }
@@ -1009,7 +1018,9 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_sla
     // slash: add those positions back. Word keeps "fitness-/1589" whole, so a slash before a digit
     // gains no break. Word also breaks between two hyphens in a row ("--------" is a ruled line
     // that wraps at any hyphen), where UAX #14 keeps them together (LB21): without it a row of
-    // hyphens after a gap moves to the next line whole instead of filling the line first. Only
+    // hyphens after a gap moves to the next line whole instead of filling the line first. Word
+    // breaks before an opening guillemet too ("«North Ural»-" / "«Branch»", "Ural-" / "«Branch»"),
+    // where UAX #14 keeps a hyphen with a quotation mark after it (LB19). Only
     // U+002D is added here; a non-breaking hyphen (U+2011) and a minus sign (U+2212) stay
     // unbreakable, and the other dashes keep their ordinary UAX #14 breaks.
     let hyphen_breaks: Vec<usize> = text
@@ -1021,6 +1032,9 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_sla
                 Some(n) if n.is_ascii_digit() => Some(i),
                 Some('/') => next.next().is_some_and(char::is_alphabetic).then_some(i),
                 Some('-') => Some(i),
+                // Only an opening «: a letter or digit follows it. In German and Danish quotes
+                // (»Haupt-« und) the « closes, and a break would strand it on the next line.
+                Some('«') => next.next().is_some_and(char::is_alphanumeric).then_some(i),
                 _ => None,
             }
         })

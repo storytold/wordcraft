@@ -1,5 +1,6 @@
 use super::autoformat::{
-    EnterAutoFormat, apply_border_line, apply_heading_line, apply_table_line, border_line, heading_line, table_line, typing_options,
+    EnterAutoFormat, apply_border_line, apply_heading_line, apply_table_line, border_line, heading_line, table_line, type_with_overtype_caret,
+    typing_options,
 };
 use super::unicode::ins_char;
 use super::{CmdError, CmdResult, NumRef, Pos, Selection, Session, Value, delete_selection, sel_result, split_para, type_text};
@@ -93,7 +94,7 @@ pub(super) fn insert_paragraphs(s: &mut Session, text: &str) -> CmdResult {
     if lines > MAX_TYPED_PARAGRAPHS {
         return Err(CmdError::Params(format!("text.insert: `text` has {lines} lines; type at most {MAX_TYPED_PARAGRAPHS} paragraphs per call")));
     }
-    typing_options(s, &text);
+    let overtyped = typing_options(s, &text);
     for (i, line) in text.split(['\n', '\r', '\u{2029}']).enumerate() {
         if i > 0 {
             if crate::cmd::controls::refuses_paragraph(s) {
@@ -102,7 +103,7 @@ pub(super) fn insert_paragraphs(s: &mut Session, text: &str) -> CmdResult {
             enter(s, false)?;
         }
         if !line.is_empty() {
-            type_text(s, line)?;
+            type_with_overtype_caret(s, line, overtyped)?;
         }
     }
     sel_result(s)
@@ -173,7 +174,29 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
             s.push_undo("AutoFormat", plain_doc, plain_sel);
             return Ok(());
         }
+        let typed = undo_step.then(|| (s.doc.clone(), s.sel.clone()));
         crate::cmd::tools::autocorrect_word(s, true)?;
+        let corrected = typed.filter(|(doc, sel)| s.doc.para_at(&sel.focus) != doc.para_at(&sel.focus));
+        if let Some((doc, sel)) = corrected {
+            // Undo right after Enter reverts only the AutoCorrect: the word comes back as typed
+            // and the paragraph break stays, as after a space.
+            let (done_doc, done_sel) = (std::mem::replace(&mut s.doc, doc), std::mem::replace(&mut s.sel, sel.clone()));
+            let new = split_para(s, &sel.focus)?;
+            s.sel = Selection::caret(new);
+            let (plain_doc, plain_sel) = (std::mem::replace(&mut s.doc, done_doc), std::mem::replace(&mut s.sel, done_sel));
+            let at = s.sel.focus.clone();
+            let new = split_para(s, &at)?;
+            s.sel = Selection::caret(new);
+            s.goal_x = None;
+            s.push_undo("AutoFormat", plain_doc, plain_sel);
+            // Undo right after it makes the capitalised word an exception.
+            let depth = s.undo_steps_so_far();
+            if let Some(c) = s.autocap.as_mut() {
+                c.commit_depth(depth);
+            }
+            crate::cmd::tools::AutoCap::clear_uncommitted(&mut s.autocap);
+            return Ok(());
+        }
         crate::cmd::tools::AutoCap::clear_uncommitted(&mut s.autocap);
         at = s.sel.focus.clone();
     }

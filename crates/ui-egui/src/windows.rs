@@ -27,6 +27,7 @@
 //! document's windows leaves the document open and asks nothing; closing its last window closes
 //! it.
 
+use craft::host::target::WindowState;
 use craft::ui::contract::{BodyCx, Props as _, ShowContainer as _, SizeLimits};
 // PLAN: assumed `craft::ui::runtime::env::WindowKey` is the facade path of ui-contract's `runtime/env/shell.rs` `WindowKey`.
 use craft::ui::runtime::env::WindowKey;
@@ -243,6 +244,19 @@ impl WordApp {
         let id = self.windows.list.active().unwrap_or(self.windows.shown);
         let own = self.windows.viewport_of(ctx, id);
         if windowless_root(ctx) { own.or_else(|| self.windows.viewports(ctx).first().copied()) } else { own }.unwrap_or(ViewportId::ROOT)
+    }
+
+    /// Whether the document page has the keyboard in the window drawn in `viewport`, as that window's last pass ended. The
+    /// page is a text editor to the framework (`WindowHost::typing` is true on it), but not a text field: a menu uses this
+    /// to tell the two apart, since egui's focus is per viewport and a menu runs in the root one.
+    pub fn page_has_keys(&self, viewport: ViewportId) -> bool {
+        let Some(ctx) = self.ctx.as_ref().filter(|_| self.windows.native) else { return self.canvas.page_has_keys };
+        let Some(id) = self.windows.list.ids().find(|id| self.windows.viewport_of(ctx, *id) == Some(viewport)) else { return false };
+        if id == self.windows.shown {
+            self.canvas.page_has_keys
+        } else {
+            self.windows.list.get(id).and_then(|w| w.ui.as_ref()).is_some_and(|ui| ui.canvas.page_has_keys)
+        }
     }
 
     /// The viewport of the window with key `key` (the number `ui.inspect` windows gives: `current`, `others[].id`): `None` when there is no such window or its OS window isn't open yet.
@@ -571,16 +585,18 @@ impl WordApp {
     }
 
     /// Cascade from the last window with reported outer bounds and a usable client size.
-    /// The outer rect anchors the cascade and the builder sizes the client area.
-    fn cascade_from(&self, ui: &egui::Ui, new: WindowId, step: f32) -> Option<egui::Rect> {
+    /// The whole frame must fit on the monitor, but the builder sizes the client area.
+    /// Carry the predecessor's maximized state along with its geometry.
+    fn cascade_from(&self, ui: &egui::Ui, new: WindowId, step: f32) -> Option<(egui::Rect, bool)> {
         let host = WindowHost::of(ui.ctx());
-        let (outer, inner_size) = self.windows.list.recent().filter(|&id| id != new).find_map(|id| {
+        let (outer, inner_size, maximized) = self.windows.list.recent().filter(|&id| id != new).find_map(|id| {
             let facts = host.facts(self.windows.viewport_of(ui.ctx(), id)?)?;
-            let outer = facts.outer.filter(|rect| rect.is_finite() && rect.is_positive())?;
+            let outer = facts.outer.filter(|rect| rect.is_finite() && rect.is_positive() && rect.size().is_finite())?;
             let inner_size = facts.inner.size();
-            (facts.inner.is_positive() && inner_size.is_finite()).then_some((outer, inner_size))
+            (facts.inner.is_positive() && inner_size.is_finite()).then_some((outer, inner_size, facts.state == WindowState::Maximized))
         })?;
-        Some(DocumentWindow::cascaded(ui, outer, inner_size, step))
+        let placement = DocumentWindow::cascaded(ui, outer, outer.size().max(inner_size), step);
+        Some((egui::Rect::from_min_size(placement.min, inner_size), maximized))
     }
 
     /// Draw every window (see the module documentation): the root entry in the root viewport,
@@ -638,8 +654,10 @@ impl WordApp {
                 // Every frame, so the place is saved as the user moves or sizes the window.
                 window = window.remember(SaveKey::new("wordcraft.main_window"));
             }
-            if place && let Some(rect) = self.cascade_from(ui, id, step) {
+            let mut maximize = false;
+            if place && let Some((rect, maximized)) = self.cascade_from(ui, id, step) {
                 window = window.first_placed(rect);
+                maximize = maximized;
             } else if first {
                 // The first window takes the place the root window had: the saved one, else the default size.
                 let default = egui::Rect::from_min_size(egui::pos2(80.0, 60.0), egui::vec2(1440.0, 920.0));
@@ -652,6 +670,11 @@ impl WordApp {
                     self.draw_window(ui, cx, id)
                 })
                 .output;
+            // The new viewport now has its own identity. Maximize it once, after its normal
+            // placement is established, so restoring it still uses that placement.
+            if maximize && let Some(viewport) = self.windows.viewport_of(&ctx, id) {
+                WindowHost::of(&ctx).act(viewport, WindowAction::SetMaximized(true));
+            }
             if out.focus_gained {
                 self.windows.list.focus(id);
             }
