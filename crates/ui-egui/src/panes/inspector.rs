@@ -130,9 +130,9 @@ pub(crate) fn describe_format_change(list: &[Value], style_name: Option<&str>) -
     descriptions
 }
 
-/// "Bold", "Not Italic", "Font: Arial", "Size: 14 pt"…
-fn describe(prop: &str, v: &Value) -> String {
-    let label = match prop {
+/// The English label (the translation key) of a serialized character or paragraph property.
+fn label_for(prop: &str) -> Option<&'static str> {
+    Some(match prop {
         "font" => "Font",
         "fontCs" => "Complex-script font",
         "fontEa" => "East Asian font",
@@ -195,8 +195,8 @@ fn describe(prop: &str, v: &Value) -> String {
         "wordWrap" => "Break Latin words at line end",
         "overflowPunct" => "Hanging punctuation",
         "topLinePunct" => "Compress punctuation at line start",
-        "autoSpaceDe" => "Space between East Asian and Latin text",
-        "autoSpaceDn" => "Space between East Asian text and numbers",
+        "autoSpaceDE" => "Space between East Asian and Latin text",
+        "autoSpaceDN" => "Space between East Asian text and numbers",
         "listItem" => "List item level",
         "spaceBefore" => "Space before",
         "spaceAfter" => "Space after",
@@ -220,9 +220,13 @@ fn describe(prop: &str, v: &Value) -> String {
         "style" => "Style",
         "numbering" => "Numbering",
         "lang" => "Language",
-        other => other,
-    };
-    let label = tl!(label);
+        _ => return None,
+    })
+}
+
+/// "Bold", "Not Italic", "Font: Arial", "Size: 14 pt"…
+fn describe(prop: &str, v: &Value) -> String {
+    let label = tl!(label_for(prop).unwrap_or(prop));
     let pt = |x: f64| crate::i18n::fmt(tl!("{n} pt"), &[("n", &trim_num(x))]);
     let hex = |c: &Value| -> Option<String> {
         let a = c.as_array()?;
@@ -396,6 +400,59 @@ mod tests {
         assert_eq!(one("ligatures", json!({})), "Ligatures: None");
         assert_eq!(one("snapToGrid", json!(true)), "Snap to grid");
         assert_eq!(one("snapToGrid", json!(false)), "Not Snap to grid");
+    }
+
+    /// The names a type's derived `Deserialize` knows its fields by, which are the keys its serialized form uses.
+    fn serialized_field_names<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
+        struct Fields(&'static [&'static str]);
+        #[derive(Debug)]
+        struct Found;
+        impl std::fmt::Display for Found {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("found")
+            }
+        }
+        impl std::error::Error for Found {}
+        impl serde::de::Error for Found {
+            fn custom<M: std::fmt::Display>(_: M) -> Self {
+                Found
+            }
+        }
+        struct Probe<'a>(&'a mut Fields);
+        impl<'de> serde::Deserializer<'de> for Probe<'_> {
+            type Error = Found;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Found> {
+                Err(Found)
+            }
+            fn deserialize_struct<V: serde::de::Visitor<'de>>(
+                self,
+                _: &'static str,
+                fields: &'static [&'static str],
+                _: V,
+            ) -> Result<V::Value, Found> {
+                self.0.0 = fields;
+                Err(Found)
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+                unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+            }
+        }
+        let mut fields = Fields(&[]);
+        let _ = T::deserialize(Probe(&mut fields));
+        fields.0
+    }
+
+    #[test]
+    fn every_shown_character_and_paragraph_property_has_a_label() {
+        use wordcraft_doc::{CharProps, ParaProps};
+        // Tracked-change bookkeeping, never listed as a property.
+        let never_shown = ["ins", "del", "fmtChange", "numChange"];
+        let chr = serialized_field_names::<CharProps>();
+        let para = serialized_field_names::<ParaProps>();
+        assert!(!chr.is_empty() && !para.is_empty());
+        let unlabelled: Vec<_> = chr.iter().chain(para).filter(|k| !never_shown.contains(k) && label_for(k).is_none()).collect();
+        assert!(unlabelled.is_empty(), "properties shown under their raw key: {unlabelled:?}");
     }
 
     #[test]

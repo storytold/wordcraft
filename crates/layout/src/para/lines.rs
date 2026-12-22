@@ -337,7 +337,11 @@ impl<'e> Breaker<'e> {
                 }
             }
             let row = (self.top, self.est_h, self.table_h);
-            match row_spans(self.exclusions, row, (lo, self.base_right), self.tight_indent, self.layout_2013)
+            // The column provides the wrap-gap minimum. A drop cap or the preceding text
+            // on a joined line takes real room, unlike a paragraph's left indent.
+            let indent = if self.first { self.first_indent() } else { self.rp.indent_left };
+            let column_left = if lo != indent || (self.joined && self.first && self.top == 0.0) { lo } else { 0.0 };
+            match row_spans(self.exclusions, row, (lo, self.base_right), (column_left, self.width), self.tight_indent, self.layout_2013)
                 .map(|mut spans| (spans.pop_front(), spans))
             {
                 Ok((Some((a, b)), rest)) => {
@@ -1231,9 +1235,18 @@ impl Scan {
             || self.x + advance - pl.auto_space_after(j) - line_end_kern(pl, j) <= self.right_edge + shrink + 0.01
             || c.kind == ClKind::Space
             || c.kind == ClKind::Marker;
-        if !fits && pl.is_edit_boundary(c.start) && (c0..j).any(|k| pl.clusters.get(k).is_some_and(takes_room)) {
-            self.wrap(bk, pl);
-            return true;
+        if !fits && pl.is_edit_boundary(c.start) {
+            if (c0..j).any(|k| pl.clusters.get(k).is_some_and(takes_room)) {
+                self.wrap(bk, pl);
+                return true;
+            }
+            // In current layout the first text cluster must fit the indented span beside a
+            // float. Give it the next span or a full-width line when it fits there. Inline
+            // objects retain their separate first-item rule (including horizontal rules).
+            if c.kind == ClKind::Text && bk.layout_2013 && self.narrowed && bk.skipped < 50 && advance <= bk.base_right - self.row_lo + 0.01 {
+                self.skip = true;
+                return true;
+            }
         }
         self.xs.push(self.x);
         let blank = |c: &Cluster| matches!(c.kind, ClKind::Space | ClKind::Marker);
@@ -1485,8 +1498,9 @@ fn baseline_offset(spacing: LineSpacing, asc: f32, height: f32, desc: f32) -> f3
 }
 
 /// The spans of a row at `top` (about `h` tall) between `lo` and `hi` that text can use around
-/// the exclusions, left to right (Square wrapping uses both sides of an object); a span must be
-/// as wide as the minimum of each object it borders (`current`: Word 2013 layout or later).
+/// the exclusions, left to right (Square wrapping uses both sides of an object); the gap between
+/// the bounding objects and the column edges must meet the minimum (`current`: Word 2013 layout
+/// or later). The paragraph's indents still bound the text within that gap (#6353).
 /// `Err(y)`: none here, try again at `y` (below what's in the way). With `tight_indent` (Word
 /// 2003's indent rules, `w:doNotSuppressIndentation`) a row starts right after a floating object
 /// that ends before `lo`, the indent ignored (ECMA-376 Part 4 §14.8.3.12: a paragraph indented
@@ -1495,26 +1509,41 @@ fn row_spans(
     exclusions: &[Exclusion],
     (top, h, table_h): (f32, f32, f32),
     (lo, hi): (f32, f32),
+    column: (f32, f32),
     tight_indent: bool,
     current: bool,
 ) -> Result<VecDeque<(f32, f32)>, f32> {
     let lo = if tight_indent { tight_row_start(exclusions, (top, h, table_h), lo) } else { lo };
-    wrap_spans(exclusions, (top, h, table_h), (lo, hi), Some(current))
+    // The older tight-indent rule and a joint's own minimum depend on the actual row.
+    let joint = exclusions.iter().any(|e| e.joint && e.intersects_row(top, h, table_h, lo, hi));
+    let column = if tight_indent || joint { (lo, hi) } else { column };
+    wrap_spans(exclusions, (top, h, table_h), (lo, hi), column, Some(current))
 }
 
 /// Spans clear for the whole height of a block. The block supplies its own required width.
 pub(crate) fn block_spans(exclusions: &[Exclusion], height: f32, bounds: (f32, f32)) -> Result<VecDeque<(f32, f32)>, f32> {
     // Unlike a text line, a table fragment can end where another table starts.
-    wrap_spans(exclusions, (0.0, height, height.next_down()), bounds, None)
+    wrap_spans(exclusions, (0.0, height, height.next_down()), bounds, bounds, None)
 }
 
 fn wrap_spans(
     exclusions: &[Exclusion],
     (top, h, table_h): (f32, f32, f32),
     (lo, hi): (f32, f32),
+    (column_left, column_right): (f32, f32),
     layout_2013: Option<bool>,
 ) -> Result<VecDeque<(f32, f32)>, f32> {
-    let here: Vec<&Exclusion> = exclusions.iter().filter(|e| e.intersects_row(top, h, table_h, lo, hi)).collect();
+    // Measure the whole gap even when an indent removes part of it from the usable text
+    // span. Also include negative indents: they extend the usable text past the column,
+    // but that extra room cannot satisfy a minimum measured from the column edge.
+    let (span_lo, span_hi) = (lo.min(column_left), hi.max(column_right));
+    let here: Vec<&Exclusion> = exclusions
+        .iter()
+        .filter(|e| {
+            let bounds = if e.top_bottom { (lo, hi) } else { (span_lo, span_hi) };
+            e.intersects_row(top, h, table_h, bounds.0, bounds.1)
+        })
+        .collect();
     if let Some(below) = here.iter().filter(|e| e.top_bottom).map(|e| e.bottom).reduce(f32::max) {
         return Err(below);
     }
@@ -1529,7 +1558,9 @@ fn wrap_spans(
             Some(c) => taken.extend(c.occupied(top - e.top, top + h - e.top).into_iter().map(|(a, b)| (a + e.left, b + e.left, e.bottom, min))),
         }
         // Text on one side only: the object's other side of the row is taken too.
-        let Some(mine) = taken.get(first..).filter(|t| !t.is_empty() && !e.side.is_both()) else { continue };
+        let Some(mine) = taken.get(first..).filter(|t| !t.is_empty() && !e.side.is_both() && e.intersects_row(top, h, table_h, lo, hi)) else {
+            continue;
+        };
         let left = mine.iter().map(|t| t.0).fold(f32::INFINITY, f32::min);
         let right = mine.iter().map(|t| t.1).fold(f32::NEG_INFINITY, f32::max);
         let text_left = match e.side {
@@ -1539,9 +1570,9 @@ fn wrap_spans(
             _ => left - lo >= hi - right,
         };
         taken.truncate(first);
-        taken.push(if text_left { (left, hi.max(right), e.bottom, min) } else { (lo.min(left), right, e.bottom, min) });
+        taken.push(if text_left { (left, span_hi.max(right), e.bottom, min) } else { (span_lo.min(left), right, e.bottom, min) });
     }
-    taken.retain(|(l, r, _, _)| *r > lo && *l < hi);
+    taken.retain(|(l, r, _, _)| *r > span_lo && *l < span_hi);
     if taken.is_empty() {
         return Ok(VecDeque::from([(lo, hi)]));
     }
@@ -1549,7 +1580,7 @@ fn wrap_spans(
     // row's ends): an object cutting a span becomes the new edge of both pieces, and an object
     // ending right at a span's edge borders it too, the larger minimum winning (a picture and a
     // table both ending at 70: the span after them needs the table's).
-    let mut spans = vec![(lo, hi, 0.0_f32, 0.0_f32)];
+    let mut spans = vec![(span_lo, span_hi, 0.0_f32, 0.0_f32)];
     for &(left, right, _, min) in &taken {
         spans = spans
             .into_iter()
@@ -1564,7 +1595,18 @@ fn wrap_spans(
             })
             .collect();
     }
-    let spans: VecDeque<(f32, f32)> = spans.into_iter().filter(|(a, b, ml, mr)| b - a >= ml.max(*mr)).map(|(a, b, ..)| (a, b)).collect();
+    let spans: VecDeque<(f32, f32)> = spans
+        .into_iter()
+        .filter_map(|(a, b, ml, mr)| {
+            // A span that reaches a column edge measures from that edge. An intervening object
+            // remains the edge of an interior gap, even if it is entirely under an indent.
+            let measure_left = if ml == 0.0 && a == span_lo { column_left } else { a };
+            let measure_right = if mr == 0.0 && b == span_hi { column_right } else { b };
+            let (left, right) = (a.max(lo), b.min(hi));
+            let fits = right > left || (layout_2013.is_none() && right == left);
+            (fits && measure_right - measure_left >= ml.max(mr)).then_some((left, right))
+        })
+        .collect();
     if spans.is_empty() {
         // Nothing wide enough: the line goes below the first object that ends.
         return Err(taken.iter().map(|t| t.2).reduce(f32::min).unwrap_or(top));
@@ -1595,7 +1637,7 @@ mod tests {
     /// Whether a line at the top of a 100pt row finds a span `gap` points wide beside `e`.
     fn fits(e: Exclusion, gap: f32, current: bool) -> bool {
         let hi = e.right + gap;
-        row_spans(&[e], (0.0, 12.0, 12.0), (0.0, hi), false, current).is_ok()
+        row_spans(&[e], (0.0, 12.0, 12.0), (0.0, hi), (0.0, hi), false, current).is_ok()
     }
 
     /// #6316: 18pt beside pictures and shapes; Tight and Through 9pt before Word 2013 layout;
@@ -1613,7 +1655,7 @@ mod tests {
         // A span between a picture and a table needs the table's 20.
         let both = |gap: f32| {
             let table = Exclusion { left: 50.0 + gap, right: 300.0, ..area(0.0, true, false) };
-            row_spans(&[area(50.0, false, false), table], (0.0, 12.0, 12.0), (0.0, 300.0), false, true).is_ok()
+            row_spans(&[area(50.0, false, false), table], (0.0, 12.0, 12.0), (0.0, 300.0), (0.0, 300.0), false, true).is_ok()
         };
         assert!(both(20.0) && !both(19.9));
         // A span bordered only by a picture needs 18, whichever order the objects come in, also
@@ -1622,9 +1664,21 @@ mod tests {
         let table = area(70.0, true, false);
         let picture = Exclusion { left: 80.0, right: 100.0, ..area(0.0, false, false) };
         for order in [[table.clone(), picture.clone()], [picture.clone(), table.clone()]] {
-            let spans = row_spans(&order, (0.0, 12.0, 12.0), (0.0, 119.0), false, true);
+            let spans = row_spans(&order, (0.0, 12.0, 12.0), (0.0, 119.0), (0.0, 119.0), false, true);
             assert_eq!(spans, Ok(VecDeque::from([(100.0, 119.0)])), "{order:?}");
         }
+    }
+
+    #[test]
+    fn an_indent_does_not_hide_the_object_bordering_a_gap() {
+        let row = (0.0, 12.0, 12.0);
+        let left = area(20.0, false, false);
+        let right = Exclusion { left: 38.1, right: 100.0, ..area(0.0, false, false) };
+        let column = (0.0, 100.0);
+        let text = (21.0, 100.0);
+        assert_eq!(row_spans(&[left.clone(), right.clone()], row, text, column, false, true), Ok(VecDeque::from([(21.0, 38.1)])));
+        let too_close = Exclusion { left: 37.9, ..right };
+        assert!(row_spans(&[left, too_close], row, text, column, false, true).is_err());
     }
 
     /// A picture and a table ending at the same edge: the span after them needs the table's 20,
@@ -1634,14 +1688,14 @@ mod tests {
         let row = (0.0, 12.0, 12.0);
         let (picture, table) = (area(70.0, false, false), area(70.0, true, false));
         for order in [[picture.clone(), table.clone()], [table.clone(), picture.clone()]] {
-            assert!(row_spans(&order, row, (0.0, 89.0), false, true).is_err(), "19pt: {order:?}");
-            assert_eq!(row_spans(&order, row, (0.0, 90.0), false, true), Ok(VecDeque::from([(70.0, 90.0)])), "20pt: {order:?}");
+            assert!(row_spans(&order, row, (0.0, 89.0), (0.0, 89.0), false, true).is_err(), "19pt: {order:?}");
+            assert_eq!(row_spans(&order, row, (0.0, 90.0), (0.0, 90.0), false, true), Ok(VecDeque::from([(70.0, 90.0)])), "20pt: {order:?}");
         }
         let picture = Exclusion { left: 30.0, right: 100.0, ..picture };
         let table = Exclusion { left: 30.0, right: 100.0, ..table };
         for order in [[picture.clone(), table.clone()], [table.clone(), picture.clone()]] {
-            assert!(row_spans(&order, row, (11.0, 100.0), false, true).is_err(), "19pt: {order:?}");
-            assert_eq!(row_spans(&order, row, (10.0, 100.0), false, true), Ok(VecDeque::from([(10.0, 30.0)])), "20pt: {order:?}");
+            assert!(row_spans(&order, row, (11.0, 100.0), (11.0, 100.0), false, true).is_err(), "19pt: {order:?}");
+            assert_eq!(row_spans(&order, row, (10.0, 100.0), (10.0, 100.0), false, true), Ok(VecDeque::from([(10.0, 30.0)])), "20pt: {order:?}");
         }
     }
 }

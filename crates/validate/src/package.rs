@@ -1844,15 +1844,19 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
 /// but a zip item name is never decoded: an entry `word/media/my%20image.png` is the part named
 /// with those literal escapes, and only a target spelled with the same escapes
 /// (`media/my%20image.png`) refers to it; the unescaped `media/my image.png` is a different name.
+/// Likewise, a literal `%20` in the target does not match a literal space in a stored entry name
+/// (Word requires repair for that mismatch): when the target carries a `%20`, only an entry spelled
+/// the same matches, and otherwise a hit on the decoded space name is rewritten back to the
+/// as-spelled target so it dangles. Other percent-escapes keep the existing behaviour.
 /// Rewriting once, here, lets every later comparison of a target against an entry name (dangling,
-/// reachability, ownership, content type) agree. A decoded target that matches an entry as stored
-/// always wins and is left alone; otherwise the as-spelled target is matched against the stored
-/// names and, on a hit, replaces the decoded one. Matching is ASCII case-insensitive. The match is on
-/// the spelling, never on a decoded entry name, so a target whose escapes did not decode to valid
-/// UTF-8 (`caf%E9.png`) or that encoded a separator (`a%2Fb.png`) is aligned only with an entry
-/// spelled the same, and is never folded onto the replacement text or folder its decoding invents.
-/// When entry discovery is incomplete nothing is rewritten: the exact spelling may sit beyond the
-/// examined prefix.
+/// reachability, ownership, content type) agree. Without a `%20`, a decoded target that matches an
+/// entry as stored always wins and is left alone; otherwise the as-spelled target is matched
+/// against the stored names and, on a hit, replaces the decoded one. Matching is ASCII
+/// case-insensitive. The match is on the spelling, never on a decoded entry name, so a target whose
+/// escapes did not decode to valid UTF-8 (`caf%E9.png`) or that encoded a separator (`a%2Fb.png`)
+/// is aligned only with an entry spelled the same, and is never folded onto the replacement text or
+/// folder its decoding invents. When entry discovery is incomplete nothing is rewritten: the exact
+/// spelling may sit beyond the examined prefix.
 fn align_targets_with_entries(entries: &[Entry], rels: &mut [RelsPart], entries_complete: bool) {
     observation_contract! {
         rules: "-";
@@ -1869,7 +1873,16 @@ fn align_targets_with_entries(entries: &[Entry], rels: &mut [RelsPart], entries_
     let stored: HashMap<String, &str> = entries.iter().filter(|e| !e.is_dir).map(|e| (e.name.to_ascii_lowercase(), e.name.as_str())).collect();
     for rel in rels.iter_mut().flat_map(|rp| rp.rels.iter_mut()) {
         let (Some(target), Some(spelled)) = (rel.target_abs.as_mut(), rel.target_spelled.as_ref()) else { continue };
-        if stored.contains_key(&target.to_ascii_lowercase()) {
+        let target_key = target.to_ascii_lowercase();
+        if has_literal_percent20(spelled) {
+            if let Some(name) = stored.get(&spelled.to_ascii_lowercase()) {
+                *target = (*name).to_string();
+            } else if stored.contains_key(target_key.trim_start_matches('/')) {
+                *target = spelled.clone();
+            }
+            continue;
+        }
+        if stored.contains_key(&target_key) {
             continue;
         }
         if let Some(name) = stored.get(&spelled.to_ascii_lowercase()) {
@@ -1951,6 +1964,26 @@ fn percent_decode_bytes(s: &str) -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+/// Whether `s` contains a `%20` escape that `percent_decode_bytes` decodes to an ASCII space
+/// (ignoring escaped percents such as `%2520`).
+fn has_literal_percent20(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let (Some(hi), Some(lo)) = (b.get(i + 1).and_then(|c| hex(*c)), b.get(i + 2).and_then(|c| hex(*c)))
+        {
+            if hi * 16 + lo == b' ' {
+                return true;
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Convert an ASCII hexadecimal byte to its numeric nibble value (0..=15).
@@ -3080,5 +3113,16 @@ mod tests {
         assert_eq!(aligned(&["word/media/a%2Fb%20c.png"], "media/a%2Fb%20c.png", true), "word/media/a%2Fb%20c.png");
         // Ordinary escapes still align.
         assert_eq!(aligned(&["word/media/a/b%20c.png"], "media/a/b%20c.png", true), "word/media/a/b%20c.png");
+    }
+
+    #[test]
+    fn space_entry_never_matches_percent20_target() {
+        assert_eq!(aligned(&["word/media/my image.png"], "media/my%20image.png", true), "word/media/my%20image.png");
+        assert_eq!(aligned(&["word/media/my image.png", "word/media/my%20image.png"], "media/my%20image.png", true), "word/media/my%20image.png");
+        assert_eq!(aligned(&["word/media/my image.png", "word/media/my%20image.png"], "media/my image.png", true), "word/media/my image.png");
+        assert_eq!(aligned(&["word/media/a%20b.png"], "media/a%2520b.png", true), "word/media/a%20b.png");
+        assert_eq!(aligned(&["word/media/a/b c.png", "word/media/a/b%20c.png"], "media/a%2Fb%20c.png", true), "word/media/a%2Fb%20c.png");
+        assert_eq!(aligned(&["word/media/café.png"], "media/caf%C3%A9.png", true), "word/media/café.png");
+        assert_eq!(aligned(&["word/media/café image.png"], "media/caf%C3%A9%20image.png", true), "word/media/caf%C3%A9%20image.png");
     }
 }
