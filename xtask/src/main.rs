@@ -329,6 +329,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
     })
 }
 
+/// Refuses `bytes` unless their SHA-256, in lowercase hex, is `expected`.
+fn verify_sha256(bytes: &[u8], expected: &str) -> Result<(), String> {
+    let sha = sha256_hex(bytes);
+    if sha == expected { Ok(()) } else { Err(format!("SHA-256 is {sha}, expected {expected}")) }
+}
+
 /// Makes every directory under `dir` (and `dir`) owner-writable, so a read-only directory that tar
 /// restored from the archive doesn't stop the removal of the tree.
 #[cfg(unix)]
@@ -525,7 +531,7 @@ Tests that use a corpus skip cleanly when it is absent.
         Err(why)
     };
     let mut curl = Command::new("curl");
-    curl.args(["-fsSL", "--max-filesize"]).arg(PNGSUITE_MAX_ARCHIVE.to_string()).arg("-o").arg(&tgz).arg(PNGSUITE_URL);
+    curl.args(["-fsSL", "--max-time", "120", "--max-filesize"]).arg(PNGSUITE_MAX_ARCHIVE.to_string()).arg("-o").arg(&tgz).arg(PNGSUITE_URL);
     if let Err(e) = run(curl, &format!("curl {PNGSUITE_URL}")) {
         return refuse(e);
     }
@@ -536,9 +542,8 @@ Tests that use a corpus skip cleanly when it is absent.
         Ok(b) => b,
         Err(e) => return refuse(format!("read {}: {e}", tgz.display())),
     };
-    let sha = sha256_hex(&bytes);
-    if sha != PNGSUITE_SHA256 {
-        return refuse(format!("the PngSuite download's SHA-256 is {sha}, expected {PNGSUITE_SHA256}; nothing was extracted"));
+    if let Err(e) = verify_sha256(&bytes, PNGSUITE_SHA256) {
+        return refuse(format!("the PngSuite download doesn't match the pinned archive ({e}); nothing was extracted"));
     }
     let names = match tar_listing(&tgz, false) {
         Ok(l) => l,
@@ -694,6 +699,15 @@ mod corpus_tests {
         assert!(merge_tree(&src, &dst).is_err());
         assert_eq!(std::fs::read(dst.join("clash")).unwrap(), b"file");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_bytes_with_the_pinned_digest_pass() {
+        // The published SHA-256 test vector for "abc".
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(verify_sha256(b"abc", abc), Ok(()));
+        assert!(verify_sha256(b"abd", abc).is_err());
+        assert!(verify_sha256(b"abc", PNGSUITE_SHA256).is_err());
     }
 
     #[test]
