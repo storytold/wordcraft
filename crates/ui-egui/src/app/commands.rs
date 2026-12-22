@@ -1259,9 +1259,16 @@ impl WordApp {
             }
             "ui.recentClear" => {
                 // Clear the whole list, as Word's registry clear does for recent documents (#2716).
-                let removed = self.ui.recent.len();
-                self.ui.recent.clear();
-                let saved = self.flush_prefs();
+                let cleared = std::mem::take(&mut self.ui.recent);
+                let mut removed = cleared.len();
+                let mut saved = self.flush_prefs();
+                // The save takes in what another WordCraft process opened meanwhile; that comes off
+                // too, with one more save. Whatever that one takes in was saved after the clear.
+                if !self.ui.recent.is_empty() {
+                    removed += self.ui.recent.iter().filter(|p| !cleared.contains(p)).count();
+                    self.ui.recent.clear();
+                    saved = self.flush_prefs();
+                }
                 if !matches!(saved, Some(Err(_))) {
                     self.status(i18n::fmt(tl!("Removed {count} documents from the recent list"), &[("count", &removed.to_string())]));
                 }

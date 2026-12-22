@@ -304,6 +304,29 @@ fn removing_a_recent_document_keeps_the_one_another_process_opened() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #2716: Clear Recent is final at once, also when its save merges in documents that another
+/// WordCraft process opened meanwhile: they come off too, so neither this process nor the file lists
+/// anything, and the count says how many different documents came off.
+#[test]
+fn clear_recent_also_takes_off_the_documents_another_process_opened() {
+    let dir = store_dir("recent-clear-two-processes");
+    let mut earlier = app().with_settings(open(&dir));
+    earlier.ui.recent = vec!["/tmp/one.docx".into(), "/tmp/two.docx".into()];
+    assert!(matches!(earlier.flush_prefs(), Some(Ok(()))));
+    let (mut first, mut second) = (app().with_settings(open(&dir)), app().with_settings(open(&dir)));
+    // The first process opens two documents and saves; the second opened one of them too, not saved yet.
+    first.ui.recent.insert(0, "/tmp/opened.docx".into());
+    first.ui.recent.insert(0, "/tmp/shared.docx".into());
+    assert!(matches!(first.flush_prefs(), Some(Ok(()))));
+    second.ui.recent.insert(0, "/tmp/shared.docx".into());
+    let r = second.run("ui.recentClear", json!({})).unwrap();
+    let in_file = open(&dir).lock().get().recent.clone();
+    assert!(second.ui.recent.is_empty() && in_file.is_empty(), "nothing is left here or in the file: {:?}, {in_file:?}", second.ui.recent);
+    let status = second.status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+    assert!(r["removed"] == 4 && status.contains('4'), "four different documents came off: {r}, {status:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Puts an entry of `tag`'s own in each list that a save merges entry by entry, except the font list's two.
 fn add_entries(a: &mut WordApp, tag: &str, command: &str) {
     let colour = tag.repeat(6);
