@@ -495,6 +495,8 @@ pub struct Live {
     save_rev: Option<u64>,
     /// Whether the browser transport still buffers or requeues outbound frames.
     transport_unsent: bool,
+    /// Revision acknowledged by a save while transport frames were still buffered.
+    saved_rev: Option<u64>,
     loaded: bool,
     /// The reason in a permission-denied message, for the close that follows it.
     denied: Option<String>,
@@ -528,6 +530,7 @@ impl Live {
             inflight: 0,
             save_rev: None,
             transport_unsent: false,
+            saved_rev: None,
             loaded: false,
             denied: None,
             close_warned: false,
@@ -647,6 +650,19 @@ impl Live {
     /// Every frame: reconnects when it's time, and sends what the engine produced.
     pub fn tick(&mut self, s: &mut Session, now: u64) {
         self.now = now;
+        // A save acknowledged while browser frames were buffering becomes clean once they drain,
+        // unless local edits advanced past the acknowledged revision.
+        if !self.transport_unsent && self.queue.is_empty() {
+            if let Some(rev) = self.saved_rev.take()
+                && s.rev() == rev
+                && s.active_room().is_some_and(|r| r.refused.is_none())
+            {
+                s.dirty = false;
+                self.set_modified(s, false);
+            }
+        } else if self.saved_rev.is_some_and(|rev| s.rev() != rev) {
+            self.saved_rev = None;
+        }
         // Everything went out: a later Close with new unsent edits warns again. A dirty refused
         // room still holds local-only work, so the warning stays until a second Close confirms it.
         if !self.has_unsent() && !self.transport_unsent && !(s.dirty && s.active_room().is_some_and(|r| r.refused.is_some())) {
@@ -902,13 +918,16 @@ impl Live {
             "save" => self.save_request(s, v),
             "saved" => {
                 let newer = self.save_rev.take().is_some_and(|r| s.rev() != r);
-                let modified = b("modified") || newer;
+                let server_modified = b("modified");
+                let kept = self.transport_unsent || !self.queue.is_empty() || (s.dirty && s.active_room().is_some_and(|r| r.refused.is_some()));
+                let modified = server_modified || newer;
                 if self.message.take().is_some() {
                     self.engine_status(s, "online");
                 }
                 self.out.push(Action::Status(tl!("Saved to Nextcloud").to_string()));
                 self.saved(true);
                 self.set_modified(s, modified);
+                self.saved_rev = (!server_modified && !newer && kept).then(|| s.rev());
             }
             "saveFailed" => {
                 let msg = i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &text("message"))]);
