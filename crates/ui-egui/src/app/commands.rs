@@ -110,8 +110,17 @@ impl WordApp {
         let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
         let applied = applied_font(id, &params);
         let previous = std::mem::replace(&mut self.user_origin, true);
+        // Kept to run again if the user accepts that the edit can't be tracked.
+        let asked =
+            matches!(id, "table.merge" | "table.split" | "table.splitTable" | "table.draw" | "table.eraser" | "edit.repeat").then(|| params.clone());
         let r = if bitmap_if_empty { self.execute_command(id, params, true) } else { self.execute_user(id, params) };
         self.user_origin = previous;
+        if let (Err(e), Some(params)) = (&r, asked)
+            && e == wordcraft_engine::cmd::table::UNTRACKED_EDIT
+        {
+            dialogs::prompts::open_untracked_edit(self, id.to_owned(), params);
+            return Ok(json!({"pending": "untrackedEdit"}));
+        }
         if empty_comment
             && let Ok(v) = &r
             && let Some(comment_id) = v.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
@@ -486,7 +495,10 @@ impl WordApp {
         }
         self.after_command(id, r.is_ok() && stroke_history_keeps_view);
         panes::after_comment_command(self, id, r.is_ok());
-        if let Err(e) = &r {
+        // The user is asked about an untrackable edit instead (`run`).
+        if let Err(e) = &r
+            && !(self.user_origin && e == wordcraft_engine::cmd::table::UNTRACKED_EDIT)
+        {
             self.status(e.clone());
         }
         r

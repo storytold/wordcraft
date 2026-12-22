@@ -2,7 +2,7 @@ use super::cells::{cell, selected_cells};
 use super::clear::{cell_prefix, guard_delete, text_spans};
 use super::layout::{fix_caret, sync_cell_widths};
 use super::{Block, CmdError, CmdResult, Paragraph, Pos, Selection, Session, Value, json, p, sel_result};
-use wordcraft_doc::Path;
+use wordcraft_doc::{Path, RevisionKind, Table};
 
 /// Insert Above / Below: rows like the caret's, as many as the selection spans; the caret goes into the first.
 pub(in crate::cmd) fn row(s: &mut Session, below: bool) -> CmdResult {
@@ -19,15 +19,36 @@ pub(in crate::cmd) fn row(s: &mut Session, below: bool) -> CmdResult {
 /// Insert Left / Right: a column beside the caret's cell; the caret goes into it.
 pub(in crate::cmd) fn col(s: &mut Session, right: bool) -> CmdResult {
     let (tp, r, c) = cell(s)?;
-    let t = s.doc.table_mut(s.sel.focus.story, &tp)?;
+    let story = s.sel.focus.story;
+    let t = s.doc.table_mut(story, &tp)?;
     let g = t.grid_col(r, c);
     let span = t.rows.get(r).and_then(|x| x.cells.get(c)).map(|x| x.span()).unwrap_or(1);
     // The insertion may also supply missing widths before the caret's column.
     let before = t.total_width();
-    if !t.insert_col(if right { g + span } else { g }) {
+    let at = if right { g + span } else { g }.min(t.cols());
+    if !t.insert_col(at) {
         return Err(CmdError::Failed("a table can have at most 63 columns".into()));
     }
     // Keep the table within its width: shrink all columns proportionally.
+    keep_width(t, before);
+    if s.doc.settings.track_changes {
+        let rev = crate::cmd::new_revision(s, RevisionKind::Insert);
+        let t = s.doc.table_mut(story, &tp)?;
+        for r in 0..t.rows.len() {
+            // The new cells: one column wide at the new grid column (cells spanning it widened).
+            let new = t.cell_at_grid(r, at).filter(|&i| t.grid_col(r, i) == at);
+            if let Some(cell) = new.and_then(|i| t.rows.get_mut(r)?.cells.get_mut(i))
+                && cell.span() == 1
+            {
+                cell.props.ins = Some(rev);
+            }
+        }
+    }
+    fix_caret(s, &tp, r, if right { c + 1 } else { c })
+}
+
+/// Scale the columns (and row gaps) back to a total of `before` after one came or went.
+pub(in crate::cmd) fn keep_width(t: &mut Table, before: f32) {
     let total = t.total_width();
     if before > 0.0 && total > 0.0 {
         let k = before / total;
@@ -42,7 +63,6 @@ pub(in crate::cmd) fn col(s: &mut Session, right: bool) -> CmdResult {
     // The inserted cells carry the pre-scale column width, and the layout prefers a cell width
     // over the grid: sync them, or the shrink never reaches the layout or the saved `w:tcW`.
     sync_cell_widths(t);
-    fix_caret(s, &tp, r, if right { c + 1 } else { c })
 }
 
 pub(super) fn del_row(s: &mut Session, _: &Value) -> CmdResult {

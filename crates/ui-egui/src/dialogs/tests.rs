@@ -3802,3 +3802,53 @@ fn modify_style_for_new_documents_with_a_read_only_template() {
     let fields = fields_of(h.state(), "modifyStyle");
     assert_eq!((&fields["italic"], &fields["newDocuments"]), (&json!(true), &json!(true)), "with the user's edits");
 }
+
+/// #11732: with Track Changes on, a merge or split asks first, since it can't be tracked: Cancel
+/// changes nothing, and only the accepted answer makes it, from the Split Cells dialog too.
+#[test]
+fn an_untrackable_table_edit_asks_first() {
+    let mut app = app_with("");
+    app.run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
+    app.run("review.trackChanges", json!({"value": true})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(3);
+    let ctx = egui::Context::default();
+    let before = h.state().session.doc.body.clone();
+    for (id, params) in [("table.merge", json!({})), ("table.split", json!({"columns": 2})), ("table.splitTable", json!({}))] {
+        let select = |app: &mut WordApp| {
+            let at = |r, c| Pos { story: wordcraft_doc::StoryRef::Body, path: wordcraft_doc::Path(vec![0, r, c, 0]), off: 0 };
+            app.session.sel = match id {
+                "table.merge" => wordcraft_engine::Selection { anchor: at(0, 0), focus: at(0, 1) },
+                _ => wordcraft_engine::Selection::caret(at(1, 0)),
+            };
+        };
+        for accept in [false, true] {
+            select(h.state_mut());
+            let r = h.state_mut().run(id, params.clone()).unwrap();
+            assert_eq!(r["pending"], "untrackedEdit", "{id}");
+            h.run_steps(2);
+            assert_eq!(h.state().session.doc.body, before, "{id}: nothing changes before the answer");
+            let prompt = id_of(h.state(), "untrackedEdit");
+            let app = h.state_mut();
+            if accept {
+                assert!(app.dialog_host.confirm_by_id(&ctx, prompt));
+            } else {
+                assert!(app.dialog_host.cancel_by_id(&ctx, prompt));
+            }
+            h.run_steps(3);
+            assert!(!is_open(h.state(), "untrackedEdit"), "{id}");
+            assert_eq!(h.state().session.doc.body != before, accept, "{id} accept={accept}");
+        }
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.state().session.doc.body, before, "{id}");
+    }
+
+    // The Split Cells dialog's OK asks too.
+    h.state_mut().run("table.split", json!({})).unwrap();
+    h.run_steps(3);
+    let form = id_of(h.state(), "splitCells");
+    super::host::testing::confirm(&mut h, form);
+    h.run_steps(3);
+    assert!(!is_open(h.state(), "splitCells") && is_open(h.state(), "untrackedEdit"), "{:?}", open_keys(h.state()));
+    assert_eq!(h.state().session.doc.body, before);
+}

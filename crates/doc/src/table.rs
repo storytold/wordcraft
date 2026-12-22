@@ -419,6 +419,8 @@ impl Table {
         let removed: Vec<Cell> = row.cells.drain(c0 + 1..=c1).collect();
         if let Some(first) = row.cells.get_mut(c0) {
             for c in removed {
+                // A cell holding original content is not an inserted one.
+                first.props.ins = first.props.ins.and(c.props.ins);
                 first.props.span = (first.span() + c.span()).min(MAX_COLS) as u32;
                 let nonempty: Vec<_> = c.blocks.into_iter().filter(|b| b.as_para().is_none_or(|p| !p.is_empty())).collect();
                 first.blocks.extend(nonempty);
@@ -449,14 +451,23 @@ impl Table {
             && let Some(a) = self.cell_at_grid(r0, g0)
         {
             let mut moved = Vec::new();
+            let mut inserted = true;
             for r in r0 + 1..=r1.min(self.rows.len().saturating_sub(1)) {
                 if let Some(c) = self.cell_at_grid(r, g0).and_then(|ci| self.rows.get_mut(r).and_then(|row| row.cells.get_mut(ci))) {
+                    inserted &= c.props.ins.is_some();
                     let blocks = std::mem::replace(&mut c.blocks, vec![para_block(Paragraph::new())]);
                     moved.extend(blocks.into_iter().filter(|b| b.as_para().is_none_or(|p| !p.is_empty())));
                 }
             }
             if let Some(c) = self.rows.get_mut(r0).and_then(|row| row.cells.get_mut(a)) {
                 c.blocks.extend(moved);
+            }
+            if !inserted {
+                for r in r0..=r1.min(self.rows.len().saturating_sub(1)) {
+                    if let Some(c) = self.cell_at_grid(r, g0).and_then(|ci| self.rows.get_mut(r).and_then(|row| row.cells.get_mut(ci))) {
+                        c.props.ins = None;
+                    }
+                }
             }
         }
     }
@@ -534,6 +545,7 @@ impl Table {
         let grid = self.grid.clone();
         let width = |a: usize, b: usize| grid.get(a..b).map(|x| x.iter().sum::<f32>());
         let Some(row) = self.rows.get_mut(r) else { return Vec::new() };
+        let ins = row.cells.get(c).and_then(|x| x.props.ins);
         let mut a = g;
         let mut parts = Vec::with_capacity(lines.len() + 1);
         for &b in lines.iter().chain(std::iter::once(&end)) {
@@ -550,6 +562,7 @@ impl Table {
                 }
             } else {
                 let mut nc = Cell::empty();
+                nc.props.ins = ins;
                 nc.props.span = (b - a) as u32;
                 nc.props.width = width(a, b);
                 row.cells.insert((c + k).min(row.cells.len()), nc);
@@ -663,6 +676,7 @@ impl Table {
                 for (n, &span) in spans.iter().enumerate() {
                     let mut part = if n == 0 { cell.clone() } else { Cell::empty() };
                     part.props.vmerge = cell.props.vmerge;
+                    part.props.ins = cell.props.ins;
                     part.props.span = span as u32;
                     part.props.width = width(a, a + span);
                     a += span;
@@ -672,6 +686,78 @@ impl Table {
             }
         }
         true
+    }
+
+    /// Reject tracked cell insertions: the cells `rejected` picks go. The grid columns they added
+    /// go too, and cells merged across one narrow back. A picked cell whose column has to stay
+    /// (a file can mark any cell) leaves its row, which ends short. Rows left without cells go.
+    /// Returns whether a grid column went.
+    pub fn remove_inserted_cells(&mut self, rejected: impl Fn(&Cell) -> bool) -> bool {
+        let cols = self.cols();
+        let extents: Vec<(bool, std::ops::Range<usize>)> = self
+            .rows
+            .iter()
+            .flat_map(|row| {
+                let mut g = row.first_grid();
+                row.cells.iter().map(move |c| {
+                    let at = g;
+                    g = g.saturating_add(c.span());
+                    (c, at..g.min(cols))
+                })
+            })
+            .map(|(c, extent)| (rejected(c), extent))
+            .collect();
+        let mut covered = vec![false; cols];
+        for (_, extent) in extents.iter().filter(|x| x.0) {
+            covered.get_mut(extent.clone()).into_iter().flatten().for_each(|k| *k = true);
+        }
+        // A column stays when a cell that is kept lies wholly in the picked ones.
+        let mut goes = covered.clone();
+        for (_, extent) in extents.iter().filter(|x| !x.0) {
+            if covered.get(extent.clone()).is_some_and(|x| x.iter().all(|&k| k)) {
+                goes.get_mut(extent.clone()).into_iter().flatten().for_each(|k| *k = false);
+            }
+        }
+        let mut narrowed = false;
+        for g in (0..cols).rev() {
+            if goes.get(g) == Some(&true) && self.cols() > 1 {
+                self.delete_col(g);
+                narrowed = true;
+            }
+        }
+        for row in &mut self.rows {
+            let mut freed = 0usize;
+            row.cells.retain(|c| {
+                let out = rejected(c);
+                if out {
+                    freed = freed.saturating_add(c.span());
+                }
+                !out
+            });
+            if freed > 0 {
+                row.props.grid_after = row.grid_after().saturating_add(freed).min(MAX_COLS) as u32;
+            }
+        }
+        self.rows.retain(|r| !r.cells.is_empty());
+        // A vertical merge whose first cell went starts at the next one.
+        for r in 0..self.rows.len() {
+            for c in 0..self.rows.get(r).map_or(0, |row| row.cells.len()) {
+                let g = self.grid_col(r, c);
+                let joined = r.checked_sub(1).is_some_and(|up| {
+                    self.cell_at_grid(up, g)
+                        .filter(|&i| self.grid_col(up, i) == g)
+                        .and_then(|i| self.rows.get(up)?.cells.get(i))
+                        .is_some_and(|x| x.props.vmerge != VMerge::None)
+                });
+                if !joined
+                    && let Some(cell) = self.rows.get_mut(r).and_then(|row| row.cells.get_mut(c))
+                    && cell.props.vmerge == VMerge::Continue
+                {
+                    cell.props.vmerge = VMerge::Restart;
+                }
+            }
+        }
+        narrowed
     }
 
     pub fn total_width(&self) -> f32 {

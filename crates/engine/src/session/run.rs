@@ -389,11 +389,13 @@ impl Session {
         let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat")
             && !template_command
             && (mutates || id.starts_with("caret.") || id.starts_with("select."));
-        // A password never lands in a recorded macro or Repeat.
+        // A password never lands in a recorded macro or Repeat, nor does the acceptance of an
+        // untracked edit: the next one is asked about again.
         let kept = || {
             let mut p = params.clone();
             if let Some(m) = p.as_object_mut() {
                 m.remove("password");
+                m.remove("allowUntracked");
             }
             p
         };

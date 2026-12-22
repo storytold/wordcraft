@@ -32,7 +32,26 @@ use select::{select_cells, select_column};
 pub use structure::split_targets;
 pub(super) use structure::{col, row};
 use structure::{del_col, del_row, del_table, merge, split, split_table};
-pub(super) use structure::{delete_table_at, selected_table};
+pub(super) use structure::{delete_table_at, keep_width, selected_table};
+
+/// Why a merge or split is refused while Track Changes is on; the app asks before making it.
+pub const UNTRACKED_EDIT: &str =
+    "Track Changes can't record this change, so Reject All wouldn't undo it: turn Track Changes off, or pass `allowUntracked: true`";
+
+/// Refuse an edit no revision can record, unless the caller accepts that. Called once the edit is
+/// known to be valid: a command that fails leaves the document as it was.
+pub(super) fn refuse_untracked(s: &Session, v: &Value) -> Result<(), CmdError> {
+    if s.doc.settings.track_changes && p::bool(v, "allowUntracked") != Some(true) {
+        return Err(CmdError::Failed(UNTRACKED_EDIT.into()));
+    }
+    Ok(())
+}
+
+fn untracked(s: &mut Session, v: &Value, run: fn(&mut Session, &Value) -> CmdResult) -> CmdResult {
+    let out = run(s, v)?;
+    refuse_untracked(s, v)?;
+    Ok(out)
+}
 
 fn in_table(s: &Session) -> Option<&'static str> {
     if s.sel.focus.path.cell().is_some() { None } else { Some("the cursor isn't in a table") }
@@ -66,10 +85,13 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             fix_caret(s, &tp, r, 0)
         })),
-        t(CommandSpec::new("table.merge", "Merge Cells", "Table Layout › Merge", merge)),
-        t(CommandSpec::new("table.split", "Split Cells", "Table Layout › Merge", split)
-            .params(r#"{"columns"?: n (2), "rows"?: n (1), "mergeFirst"?: bool (true: several selected cells are merged first)}"#)),
-        t(CommandSpec::new("table.splitTable", "Split Table", "Table Layout › Merge", split_table)),
+        t(CommandSpec::new("table.merge", "Merge Cells", "Table Layout › Merge", |s, v| untracked(s, v, merge))
+            .params(r#"{"allowUntracked"?: true (needed while Track Changes is on: the merge can't be tracked, so Reject All won't undo it)}"#)),
+        t(CommandSpec::new("table.split", "Split Cells", "Table Layout › Merge", |s, v| untracked(s, v, split)).params(
+            r#"{"columns"?: n (2), "rows"?: n (1), "mergeFirst"?: bool (true: several selected cells are merged first), "allowUntracked"?: true (needed while Track Changes is on: the split can't be tracked, so Reject All won't undo it)}"#,
+        )),
+        t(CommandSpec::new("table.splitTable", "Split Table", "Table Layout › Merge", |s, v| untracked(s, v, split_table))
+            .params(r#"{"allowUntracked"?: true (needed while Track Changes is on: the split can't be tracked, so Reject All won't undo it)}"#)),
         t(CommandSpec::new("table.style", "Table Styles", "Table Design › Table Styles", |s, v| {
             let st = p::req_str(v, "style")?;
             let id = super::table_style::table_style_id(s, st).ok_or_else(|| CmdError::Params(format!("no table style `{st}`")))?;

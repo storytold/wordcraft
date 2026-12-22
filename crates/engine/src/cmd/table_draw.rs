@@ -26,10 +26,10 @@ const MIN_LINE: f32 = 6.0;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("table.draw", "Draw Table", "Insert › Tables", draw).params(
-            r#"{"page": n, "x0": pt, "y0": pt, "x1": pt, "y1": pt, "story"?: StoryRef} (a pen stroke in page points, 0-based page: a rectangle at least 12 pt each way outside any table inserts a one-cell table of that size at the paragraph under its start; a straight vertical or horizontal line inside a table splits the cells it crosses there. In the app the button turns the pen on.)"#,
+            r#"{"page": n, "x0": pt, "y0": pt, "x1": pt, "y1": pt, "story"?: StoryRef} (a pen stroke in page points, 0-based page: a rectangle at least 12 pt each way outside any table inserts a one-cell table of that size at the paragraph under its start; a straight vertical or horizontal line inside a table splits the cells it crosses there. In the app the button turns the pen on. A split needs "allowUntracked"?: true while Track Changes is on: it can't be tracked, so Reject All won't undo it.)"#,
         ),
         CommandSpec::new("table.eraser", "Eraser", "Table Layout › Draw", eraser).params(
-            r#"{"page": n, "x": pt, "y": pt} (removes the border between two cells within 4 pt of the point: cells that make one rectangle merge, including cells merged down the same rows; otherwise the border is hidden along the whole edge. In the app the button turns the eraser on.)"#,
+            r#"{"page": n, "x": pt, "y": pt} (removes the border between two cells within 4 pt of the point: cells that make one rectangle merge, including cells merged down the same rows; otherwise the border is hidden along the whole edge. In the app the button turns the eraser on. A merge needs "allowUntracked"?: true while Track Changes is on: it can't be tracked, so Reject All won't undo it.)"#,
         ),
     ]
 }
@@ -110,8 +110,16 @@ fn draw(s: &mut Session, v: &Value) -> CmdResult {
     }
     match stroke(&l, page, x0, y0, x1, y1) {
         Some(Stroke::Rect(r)) => draw_table(s, v, &l, page, (x0, y0), r),
-        Some(Stroke::Vertical { x, y0, y1 }) => split_columns(s, &l, page, x, (y0, y1)),
-        Some(Stroke::Horizontal { y, x0, x1 }) => split_rows(s, &l, page, y, (x0, x1)),
+        Some(Stroke::Vertical { x, y0, y1 }) => {
+            let out = split_columns(s, &l, page, x, (y0, y1))?;
+            super::table::refuse_untracked(s, v)?;
+            Ok(out)
+        }
+        Some(Stroke::Horizontal { y, x0, x1 }) => {
+            let out = split_rows(s, &l, page, y, (x0, x1))?;
+            super::table::refuse_untracked(s, v)?;
+            Ok(out)
+        }
         None => Err(CmdError::Failed(
             "draw a rectangle (at least 12 pt each way) outside a table, or a straight horizontal or vertical line across table cells".into(),
         )),
@@ -537,6 +545,7 @@ fn eraser(s: &mut Session, v: &Value) -> CmdResult {
                 }
             }
             super::table::sync_cell_widths(t);
+            super::table::refuse_untracked(s, v)?;
             return finish(s, story, &tp, rows.0, ci0);
         }
         // Two sides that can't make one rectangle: the border is only hidden.
@@ -560,6 +569,7 @@ fn eraser(s: &mut Session, v: &Value) -> CmdResult {
         a.props.vmerge = VMerge::Restart;
     }
     let mut moved = Vec::new();
+    let inserted = t.rows.get(r2).and_then(|row| row.cells.get(c2)).is_some_and(|b| b.props.ins.is_some());
     if let Some(b) = t.rows.get_mut(r2).and_then(|row| row.cells.get_mut(c2)) {
         b.props.vmerge = VMerge::Continue;
         let blocks = std::mem::replace(&mut b.blocks, vec![para_block(wordcraft_doc::Paragraph::new())]);
@@ -574,6 +584,17 @@ fn eraser(s: &mut Session, v: &Value) -> CmdResult {
         }
         dst.blocks.extend(moved);
     }
+    // A cell holding original content is not an inserted one.
+    if !inserted {
+        for row in top..=r {
+            if let Some(ci) = t.cell_at_grid(row, ga)
+                && let Some(x) = t.rows.get_mut(row).and_then(|x| x.cells.get_mut(ci))
+            {
+                x.props.ins = None;
+            }
+        }
+    }
+    super::table::refuse_untracked(s, v)?;
     finish(s, story, &tp, top, tc)
 }
 

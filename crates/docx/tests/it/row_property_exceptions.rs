@@ -50,3 +50,17 @@ fn an_empty_row_exception_element_is_kept() {
     let xml = document_xml(&wordcraft_docx::write(&d).unwrap());
     assert!(xml.contains("<w:tblPrEx></w:tblPrEx>") || xml.contains("<w:tblPrEx/>"), "{xml}");
 }
+
+/// #11732: an inserted cell (`w:cellIns`) keeps its author through open and save.
+#[test]
+fn an_inserted_cell_keeps_its_revision() {
+    let cell = r#"<w:tc><w:tcPr><w:cellIns w:id="3" w:author="Casey"/></w:tcPr><w:p><w:r><w:t>New</w:t></w:r></w:p></w:tc>"#;
+    let body = format!(r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr>{cell}</w:tr></w:tbl><w:p/>"#);
+    let author = |d: &wordcraft_doc::Document| {
+        let rev = d.body[0].as_table().unwrap().rows[0].cells[0].props.ins.expect("marked as inserted");
+        d.revisions[rev as usize].author.clone()
+    };
+    let d = wordcraft_docx::read(&docx(&body)).unwrap();
+    assert_eq!(author(&d), "Casey");
+    assert_eq!(author(&wordcraft_docx::read(&wordcraft_docx::write(&d).unwrap()).unwrap()), "Casey");
+}

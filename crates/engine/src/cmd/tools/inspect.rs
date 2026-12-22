@@ -18,7 +18,10 @@ pub(super) fn inspect_doc(s: &mut Session, v: &Value) -> CmdResult {
     let hidden = hidden_text(&s.doc);
     let report = json!({
         "comments": s.doc.comments.len(),
-        "revisions": s.doc.para_paths(StoryRef::Body).iter().filter(|p| s.doc.para(StoryRef::Body, p).is_some_and(|x| x.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some()))).count(),
+        "revisions": s.doc.para_paths(StoryRef::Body).iter().filter(|p| {
+            s.doc.para(StoryRef::Body, p).is_some_and(|x| x.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some()))
+                || p.cell().and_then(|(tp, r, c)| s.doc.table(StoryRef::Body, &tp)?.rows.get(r)?.cells.get(c)?.props.ins).is_some()
+        }).count(),
         "properties": !s.doc.core.creator.is_empty() || !s.doc.core.last_modified_by.is_empty(),
         "hiddenText": !hidden.is_empty(),
         "hiddenCount": hidden.len(),

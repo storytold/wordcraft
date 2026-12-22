@@ -1057,7 +1057,7 @@ fn block_needs_revision_strip(b: &Block, preserve_del: Option<u32>) -> bool {
                         return true;
                     }
                     for cell in &row.cells {
-                        if cell.props.fmt_change.is_some() || cell.props.merge_change.is_some() {
+                        if cell.props.fmt_change.is_some() || cell.props.merge_change.is_some() || cell.props.ins.is_some() {
                             return true;
                         }
                         stack.extend(cell.blocks.iter().map(|x| &**x));
@@ -1087,6 +1087,7 @@ fn strip_block_revisions(b: &mut Block, preserve_del: Option<u32>) {
                     for cell in &mut row.cells {
                         cell.props.fmt_change = None;
                         cell.props.merge_change = None;
+                        cell.props.ins = None;
                         stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                     }
                 }
@@ -2199,7 +2200,7 @@ fn table_has_fmt_changes(t: &wordcraft_doc::table::Table) -> bool {
                 return true;
             }
             for cell in &row.cells {
-                if cell.props.fmt_change.is_some() || cell.props.merge_change.is_some() {
+                if cell.props.fmt_change.is_some() || cell.props.merge_change.is_some() || cell.props.ins.is_some() {
                     return true;
                 }
                 for blk in &cell.blocks {
@@ -2522,6 +2523,7 @@ fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut
                 if cb.props.merge_change.is_none() && ca.props.merge_change.is_some() {
                     cb.props.merge_change = ca.props.merge_change;
                 }
+                cb.props.ins = cb.props.ins.or(ca.props.ins);
                 if ca.blocks.len() != cb.blocks.len() {
                     continue;
                 }
@@ -2641,7 +2643,14 @@ fn strip_row_props(r: &wordcraft_doc::props::RowProps) -> wordcraft_doc::props::
 
 /// Strip revision bookkeeping and structural merge fields from cell properties.
 fn strip_cell_props(c: &wordcraft_doc::props::CellProps) -> wordcraft_doc::props::CellProps {
-    wordcraft_doc::props::CellProps { fmt_change: None, merge_change: None, span: 0, vmerge: wordcraft_doc::props::VMerge::None, ..c.clone() }
+    wordcraft_doc::props::CellProps {
+        fmt_change: None,
+        merge_change: None,
+        ins: None,
+        span: 0,
+        vmerge: wordcraft_doc::props::VMerge::None,
+        ..c.clone()
+    }
 }
 
 /// Build a formatting [`wordcraft_doc::props::PropChange`] when formatting tracking is active and
@@ -2709,6 +2718,8 @@ fn diff_table(
         for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
             cb.props.fmt_change = None;
             cb.props.merge_change = None;
+            // The base's pending insertion stays; the other document's revision index must not.
+            cb.props.ins = ca.props.ins;
             cb.props.fmt_change = record_cell_change(doc, ctx, &ca.props, &cb.props)
                 .or_else(|| track_fmt.then(|| preserve_base_fmt(&ca.props, &cb.props, strip_cell_props, |p| &p.fmt_change)).flatten());
             if track_fmt && ca.props.vmerge == cb.props.vmerge {

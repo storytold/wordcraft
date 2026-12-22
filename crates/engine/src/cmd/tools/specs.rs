@@ -19,8 +19,11 @@ use std::sync::Arc;
 /// markup, editor and selection commands; and design and view options.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        CommandSpec::new("edit.repeat", "Repeat", "Quick Access Toolbar", |s, _| {
-            let Some((id, params)) = s.last_command.clone() else { return Err(CmdError::Failed("nothing to repeat".into())) };
+        CommandSpec::new("edit.repeat", "Repeat", "Quick Access Toolbar", |s, v| {
+            let Some((id, mut params)) = s.last_command.clone() else { return Err(CmdError::Failed("nothing to repeat".into())) };
+            if p::bool(v, "allowUntracked") == Some(true) {
+                params["allowUntracked"] = json!(true);
+            }
             s.run(&id, &params)
         })
         .key("F4")

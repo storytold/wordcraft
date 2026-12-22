@@ -1,6 +1,6 @@
 //! The small questions: a protected file's password, the password a document is saved with,
-//! discarding a recovery copy, reclaiming temporary save backups, and what to do with an
-//! embedded object's file.
+//! discarding a recovery copy, reclaiming temporary save backups, making an edit Track Changes
+//! can't record, and what to do with an embedded object's file.
 
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, PromptChoice, StackDialog, StandardPrompt, dialog_id};
 use craft::ui::patterns::form_dialogs::{PasswordDialog, PasswordPurpose, Secret};
@@ -206,6 +206,40 @@ fn settle_discard(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Sett
         && let Err(e) = app.execute("file.recover", json!({"discard": recovery}))
     {
         app.status(e);
+    }
+    Settle::Done
+}
+
+/// Asks before an edit Track Changes can't record: command `id` runs with `params` once accepted,
+/// if the document is still as it was.
+pub(crate) fn open_untracked_edit(app: &mut WordApp, id: String, params: Value) -> DialogId {
+    let asked = (app.session.document_id(), app.session.rev(), id, params);
+    let prompt = StandardPrompt::custom(tl!("Make this change without tracking it?"))
+        .title(tl!("Change can't be tracked"))
+        .paragraph(tl!("Track Changes can't record this change, so Reject All won't undo it."))
+        .button(PromptChoice::Proceed, tl!("Change anyway"))
+        .button(PromptChoice::Cancel, tl!("Cancel"))
+        .tag(asked);
+    open_with(app, None, Keyed::new("untrackedEdit", prompt), DialogHooks { prepare: None, settle: settle_untracked_edit })
+}
+
+fn settle_untracked_edit(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+    let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
+        return Settle::Keep;
+    };
+    if let DialogResult::Ok(mut answer) = result
+        && matches!(answer.choice, PromptChoice::Proceed)
+        && let Some((document, revision, command, mut params)) = answer.take_tag::<(u64, u64, String, Value)>()
+        && document == app.session.document_id()
+        && revision == app.session.rev()
+    {
+        if !params.is_object() {
+            params = json!({});
+        }
+        params["allowUntracked"] = json!(true);
+        if let Err(e) = app.run(&command, params) {
+            app.status(e);
+        }
     }
     Settle::Done
 }
