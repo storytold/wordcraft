@@ -183,6 +183,13 @@ fn error_text(status: u16, body: &[u8]) -> String {
 
 /// One HTTP request with the session's bearer token: the status and the body.
 async fn http(method: &str, url: &str, token: &str, headers: &[(&str, &str)], body: Option<Vec<u8>>) -> Result<(u16, Vec<u8>), String> {
+    let loopback = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split(['/', '?']).next())
+        .is_some_and(|host| host == "127.0.0.1" || host == "localhost" || host == "[::1]");
+    if !url.starts_with("https://") && !loopback {
+        return Err("craft-live: refusing to send the session token over plain HTTP".into());
+    }
     let js = |e: wasm_bindgen::JsValue| format!("{e:?}");
     let window = web_sys::window().ok_or("no window")?;
     let init = web_sys::RequestInit::new();

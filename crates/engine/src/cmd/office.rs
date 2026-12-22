@@ -473,7 +473,10 @@ fn run_action(s: &mut Session, addin: &str, perm: Permission, a: &Action) -> R<(
     match a {
         Action::Load { path, props } => {
             let obj = resolve(s, path)?;
-            if !matches!(obj, Obj::Settings) {
+            // Resolving a write's target identity needs no content read: an id-only load is
+            // allowed with write permission, while content loads still require read.
+            let identity = !props.is_empty() && props.iter().all(|p| p == "id");
+            if !matches!(obj, Obj::Settings) && !(identity && perm.writes()) {
                 need_read(perm)?;
             }
             load(s, addin, &obj, props).map(|v| (v, false))

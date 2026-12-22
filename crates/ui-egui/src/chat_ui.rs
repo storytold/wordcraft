@@ -138,7 +138,7 @@ pub fn track(app: &mut WordApp) {
         app.collab.chat.typed_at = 0.0;
         // The room belongs to its own document; ending typing through another document would
         // close that room as if its document had been closed.
-        if app.collab.room.as_ref().is_some_and(|r| r.document == app.session.document_id()) {
+        if app.session.collab.room.as_ref().is_some_and(|r| r.document == app.session.document_id()) {
             let _ = app.session.run("chat.typing", &json!({"typing": false}));
         }
     }
