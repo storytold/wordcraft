@@ -6,7 +6,7 @@ use craft::behavior::value::CancelReason;
 use craft::host::target::{Os, Runtime, ShellInfo};
 use craft::pages::ui::{PageBody, PlacedPage};
 use craft::ui::canvas::{CanvasTool, ToolAction, ToolContext, ToolPath, ToolPointer};
-use craft::ui::primitives::{Draw, PaintShape, StrokeWidth};
+use craft::ui::primitives::{Draw, IconMark};
 use craft::ui::style::DataColor;
 
 use super::links::{field_showing_code, follow_link, is_generated_bookmark_link, link_under};
@@ -240,22 +240,21 @@ impl<'a> PageTextTool<'a> {
     }
 }
 
-/// In highlighter mode (#6461), draws a highlighter pen leaning up and right from its tip at `p`,
-/// its nib in the mode's colour (the theme's halo for No Color).
+/// In highlighter mode (#6461), draws the app's highlight icon with its working point (the nib's
+/// corner) at `p`, the bar under it in the mode's colour (No Color has its own icon and no bar).
 fn paint_highlighter_pen(draw: &Draw<'_>, p: Pos2, name: &str) {
-    let nib = wordcraft_doc::props::Highlight::from_ooxml(name).rgb().map(|c| egui::Color32::from_rgb(c.0, c.1, c.2));
-    let at = |pts: &[(f32, f32)]| pts.iter().map(|&(x, y)| egui::pos2(p.x + x * 1.2, p.y + y * 1.2)).collect::<Vec<_>>();
-    let body = PaintShape::Polygon(at(&[(1.5, -3.0), (7.5, -11.0), (10.5, -8.0), (4.5, 0.0)]));
-    let tip = PaintShape::Polygon(at(&[(0.0, 0.0), (1.5, -3.0), (4.5, 0.0)]));
-    let pen = draw.role(|c| c.overlay.stroke);
-    let halo = draw.role(|c| c.overlay.halo);
-    draw.fill(&body, pen);
-    draw.stroke(&body, StrokeWidth::Thin, halo);
-    match nib {
-        Some(c) => draw.data_fill(&tip, DataColor::new(c)),
-        None => draw.fill(&tip, halo),
+    /// The icon's side in points, and its working point in the icon's own 20-unit box.
+    const SIDE: f32 = 24.0;
+    const NIB: (f32, f32) = (3.5, 15.0);
+    let (icon_name, bar, _) = crate::colors::highlight_button_appearance(name);
+    let mut icon = crate::icons::for_command(if icon_name == "highlightNoColor" { "format.highlightNoColor" } else { "format.highlight" });
+    if let Some(c) = bar {
+        icon = icon.with_mark(IconMark::bar(DataColor::new(c)));
     }
-    draw.stroke(&tip, StrokeWidth::Thin, pen);
+    let icon = icon.color(draw.role(|c| c.overlay.stroke));
+    let scale = SIDE / 20.0;
+    let rect = egui::Rect::from_min_size(egui::pos2(p.x - NIB.0 * scale, p.y - NIB.1 * scale), egui::vec2(SIDE, SIDE));
+    draw.icon(rect, &icon);
 }
 
 impl CanvasTool for PageTextTool<'_> {

@@ -665,7 +665,9 @@ fn cancel(app: &mut WordApp, ctx: &egui::Context) {
     if app.session.painter.is_some() {
         app.session.painter = None;
         // The painter and highlighter mode can both be on; one Escape puts both down (#6461).
-        app.canvas.highlighter = None;
+        if app.canvas.highlighter.take().is_some() {
+            crate::announce::say(app, crate::tl!("Highlighter off").to_string());
+        }
         return;
     }
     // Escape turns highlighter mode off (#6461).
