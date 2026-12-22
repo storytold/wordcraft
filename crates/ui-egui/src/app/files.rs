@@ -426,9 +426,13 @@ impl WordApp {
     /// A save that didn't write the file leaves the document it was for unsaved again (only that
     /// document: one that has replaced it since is left alone). A close operation waiting on the
     /// save goes on once it is written and the document is unchanged since; a cancelled or failed
-    /// save brings the prompt back with the reason.
+    /// save brings the prompt back with the reason. A save written after a later save of the document
+    /// leaves it unsaved (#11743); saves answered in the same call count as written newest first.
     pub(crate) fn settle_saves(&mut self) {
-        let tickets: Vec<PickId> = self.saves_in_flight.iter().map(|s| s.ticket).collect();
+        // Newest first: when several saves are answered in one pass, the order they were written in
+        // is not known (a picker's writes run on their own). Taking the newer ones first marks the
+        // older ones overtaken, so the document stays unsaved rather than losing the last edit (#11743).
+        let tickets: Vec<PickId> = self.saves_in_flight.iter().rev().map(|s| s.ticket).collect();
         for ticket in tickets {
             let Some(picked) = self.host.files().take_answer(ticket) else { continue };
             let Some(i) = self.saves_in_flight.iter().position(|s| s.ticket == ticket) else { continue };

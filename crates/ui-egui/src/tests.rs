@@ -3224,10 +3224,14 @@ fn web_overlapping_saves_hold_the_replacement() {
 }
 
 /// #11743: an older save written after a newer one leaves the file with the older text, so the
-/// document is unsaved and Close asks. A save still unanswered then settles it.
+/// document is unsaved and Close asks. A save still unanswered then settles it. The answers may
+/// come in separate passes or both in one (then the older counts as written last).
 #[test]
 fn web_older_save_written_last_leaves_the_document_unsaved() {
-    for third in [None, Some(Ended::Saved), Some(Ended::Failed("the disk is full".into()))] {
+    for (third, same_pass) in [None, Some(Ended::Saved), Some(Ended::Failed("the disk is full".into()))]
+        .into_iter()
+        .flat_map(|third| [(third.clone(), false), (third, true)])
+    {
         let (mut a, saves) = web_picker_app();
         a.execute("file.save", json!({})).unwrap();
         let older = saves.last();
@@ -3239,16 +3243,20 @@ fn web_older_save_written_last_leaves_the_document_unsaved() {
             a.execute("file.save", json!({})).unwrap();
             (saves.last(), ended)
         });
+        // Both answers can be waiting when the next pass runs: the write order is then unknown.
         for ticket in [newer, older] {
             saves.finish(ticket, Ended::Saved);
-            a.settle_saves();
+            if !same_pass {
+                a.settle_saves();
+            }
         }
-        assert!(a.session.dirty, "the file holds the older text");
+        a.settle_saves();
+        assert!(a.session.dirty, "the file holds the older text (both answered in one pass: {same_pass})");
         if let Some((ticket, ended)) = latest {
             let written = matches!(ended, Ended::Saved);
             saves.finish(ticket, ended);
             a.settle_saves();
-            assert_eq!(a.session.dirty, !written, "written: {written}");
+            assert_eq!(a.session.dirty, !written, "written: {written}, both answered in one pass: {same_pass}");
         }
         if a.session.dirty {
             a.run("file.close", json!({})).unwrap();
