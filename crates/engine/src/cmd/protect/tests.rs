@@ -56,6 +56,20 @@ fn replace_all_in_a_protected_document_skips_protected_matches() {
     }
 }
 
+#[test]
+fn replace_all_reaches_an_editable_match_after_the_find_limit_of_protected_matches() {
+    let locked = "x".repeat(100_000);
+    let mut s = Session::new(Document::from_text(&format!("{locked}\nFill x in.")));
+    select(&mut s, "Fill x in.");
+    s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+    s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+
+    let result = s.run("edit.replaceAll", &json!({"text": "x", "with": "Jane"})).unwrap();
+    assert_eq!(result["replaced"], 1);
+    let body = s.doc.plain_text(StoryRef::Body).replace(OBJ, "");
+    assert_eq!(body, format!("{locked}\nFill Jane in."));
+}
+
 /// An exception that starts a line: Home, Left and Down put the caret before its start
 /// marker, and Enter and typing there go inside the exception. A caret after the end marker at
 /// the end of the line goes back inside it too.

@@ -173,6 +173,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-22 | trivial | On desktop, Ctrl/⌘+click on a hyperlink opens only http/https links with a host and mailto links that parse as URLs, and hands the parsed URL to the system with any `\|` percent-encoded, so the desktop opener can't read a malformed link as a local file path, and a literal `\|` can't pipe it into a command (the opener's other shell escaping, such as `%VAR%` under WSL and its PowerShell fallback, is `webbrowser`'s to fix); the web build checks only the scheme and leaves the rest to the browser (#3732) |
 | 2026-12-19 | trivial | Newly requested page rasters use greyscale until their exact settled device-pixel size is available for subpixel text (#9441). |
 | 2026-12-12 | minor | Hovering Increase Font Size keeps the page and its selection toolbar in place when larger text would spill onto a second sheet (#10591). |
 | 2026-12-17 | trivial | File › Home and File › Open omit the Recent list and its empty message on the web. Templates and Browse remain available (#7338). |
