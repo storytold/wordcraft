@@ -374,6 +374,7 @@ pub(crate) fn run_actions(
                 reconciled = EDITS.with(|e| e.borrow().1.len());
                 result_bytes = result_bytes.saturating_add(serde_json::to_vec(&v).map_or(0, |b| b.len()));
                 if result_bytes > 32 << 20 {
+                    restore_settings(&settings_key, settings_had, settings_before.clone());
                     return Err(json!({"code": "GeneralException", "message": "this sync's results are too large; split the batch"}));
                 }
                 results.push(v);

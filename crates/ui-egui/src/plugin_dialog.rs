@@ -293,7 +293,9 @@ fn finish(app: &mut WordApp, mut d: Box<PluginDialog>, action: Action) -> bool {
             false
         }
         Action::Close => {
-            app.collab.join_discard = None;
+            if app.collab.join_discard.is_some_and(|(doc, _)| doc == d.document.unwrap_or(0)) {
+                app.collab.join_discard = None;
+            }
             app.canvas.focus_pending = true;
             false
         }

@@ -318,6 +318,7 @@ impl Fetched {
         let dir = unpack(&self.bytes, root)?;
         if let Err(e) = std::fs::write(dir.join(SOURCE_FILE), serde_json::to_vec_pretty(&self.source).unwrap_or_default()) {
             let _ = std::fs::remove_dir_all(&dir);
+            settle_update(&dir, false);
             return Err(format!("{}: {e}", dir.display()));
         }
         Ok(dir)
