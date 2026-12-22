@@ -1169,8 +1169,8 @@ fn a_catalogue_write_that_never_finished_is_cleared_away_later() {
     std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
     let old = dir.join(format!("{}.1-0.part", catalog::CATALOG_FILE));
     let young = dir.join(format!("{}.2-0.part", catalog::CATALOG_FILE));
-    let others =
-        ["-notes.part", ".part", ".1-b.part", ".a-0.part", ".+1-0.part", ".1-00.part"].map(|end| dir.join(format!("{}{end}", catalog::CATALOG_FILE)));
+    let others = ["-notes.part", ".part", ".1-b.part", ".a-0.part", ".+1-0.part", ".1-00.part", ".4294967296-0.part"]
+        .map(|end| dir.join(format!("{}{end}", catalog::CATALOG_FILE)));
     for path in [&old, &young].into_iter().chain(&others) {
         std::fs::write(path, b"{\"format\"").unwrap();
     }
@@ -1444,7 +1444,8 @@ fn a_font_read_whole_during_a_search_is_a_fallback_for_what_it_maps() {
     let _ = checked.send(());
     assert!(search.join().unwrap(), "it has read the other map");
     exchange(&dir, &before);
-    assert!(db.fallback_for('\u{50002}', u32::MAX).is_none(), "the file read maps no such character");
+    let fallback = ['\u{50000}', '\u{50002}'].map(|c| db.fallback_for(c, u32::MAX).is_some());
+    assert_eq!(fallback, [true, false], "as the file that was read maps them");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&before);
 }

@@ -338,13 +338,18 @@ pub(super) fn write(dir: &Path, entries: &[Entry]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A new temporary file for one catalogue write (`.catalog.json.<process>-<n>.part`), created
-/// afresh: never opened through a name that is there already.
+/// The name of a temporary catalogue: the one for write `n` of the process `process`.
+fn temporary_name(process: u32, n: u64) -> String {
+    format!("{CATALOG_FILE}.{process}-{n}.part")
+}
+
+/// A new temporary file for one catalogue write ([`temporary_name`]), created afresh: never opened
+/// through a name that is there already.
 fn own_temporary(dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut taken = None;
     for _ in 0..16 {
-        let tmp = dir.join(format!("{CATALOG_FILE}.{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let tmp = dir.join(temporary_name(std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(file) => return Ok((tmp, file)),
             // Left by an earlier process that had the same id: another name.
@@ -355,15 +360,14 @@ fn own_temporary(dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     Err(taken.unwrap_or_else(|| std::io::Error::other("no free temporary name")))
 }
 
-/// Is `path` a temporary catalogue, named as [`own_temporary`] names them, whose write never
+/// Is `path` a temporary catalogue, by a name that [`temporary_name`] gives, whose write never
 /// finished (left for [`ABANDONED`])?
 pub(super) fn abandoned(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(OsStr::to_str) else { return false };
-    // As `own_temporary` writes them: no sign, no zero in front.
-    let number = |s: &str| s.parse::<u64>().is_ok_and(|n| n.to_string() == s);
     name.strip_prefix(CATALOG_FILE)
         .and_then(|end| end.strip_prefix('.')?.strip_suffix(".part")?.split_once('-'))
-        .is_some_and(|(process, n)| number(process) && number(n))
+        .and_then(|(process, n)| Some(temporary_name(process.parse().ok()?, n.parse().ok()?)))
+        .is_some_and(|own| own == name)
         && std::fs::symlink_metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > ABANDONED)
 }
 
