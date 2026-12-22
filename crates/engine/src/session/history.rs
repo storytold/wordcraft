@@ -334,6 +334,24 @@ impl Session {
         done
     }
 
+    /// Undoes a newest formatting-only step (pending format/selection changed, document same).
+    pub(crate) fn undo_formatting_only(&mut self) -> bool {
+        let Some(u) = self.history.last() else { return false };
+        if u.doc != self.doc || (u.pending == self.pending && u.sel == self.sel) {
+            return false;
+        }
+        self.undo()
+    }
+
+    /// Redoes a newest formatting-only step.
+    pub(crate) fn redo_formatting_only(&mut self) -> bool {
+        let Some(u) = self.redo.last() else { return false };
+        if u.doc != self.doc || (u.pending == self.pending && u.sel == self.sel) {
+            return false;
+        }
+        self.redo()
+    }
+
     /// Undoes the newest step: closes typing, records an AutoCorrect exception when the undone step
     /// was its automatic capital, swaps the document, selection, pending formatting and column with
     /// the redo snapshot, replaces the body identity, refreshes equation editing and touches layout.

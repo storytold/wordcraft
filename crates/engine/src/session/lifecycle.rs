@@ -146,6 +146,7 @@ impl Session {
             ime_state_exhausted: false,
             pending_ime_application_change: false,
             ime_origin: false,
+            ime_batch: false,
             depth: 0,
             office_caller: None,
             temporary_document: false,

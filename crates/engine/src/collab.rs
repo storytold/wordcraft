@@ -725,6 +725,18 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
         s.collab.room = Some(r);
         return Some(Err(CmdError::Disabled(format!("{id}: {why}"))));
     }
+    // A formatting-only local step (pending caret formatting changed without document content)
+    // belongs to the local history; undo/redo it without touching the shared replica.
+    let local = if undo { s.undo_formatting_only() } else { s.redo_formatting_only() };
+    if local {
+        r.pinned = None;
+        s.collab.room = Some(r);
+        let mut out = crate::cmd::sel_result(s).unwrap_or(Json::Null);
+        if let Some(o) = out.as_object_mut() {
+            o.insert("undone".into(), json!(1));
+        }
+        return Some(Ok(out));
+    }
     // Anything not yet sent goes first (it becomes the step being undone); the selection is
     // kept as relative positions before the shared document changes.
     flush(s, &mut r, false);
@@ -1136,10 +1148,11 @@ impl Session {
         } else {
             self.collab.room.as_ref().map(Room::client_id).unwrap_or(0)
         };
+        let merge_existing = self.collab.room.as_ref().is_some_and(|r| r.recovery_owned);
         let result = room_file::update(&dir, &recovery_name(&plugin, &room), |old| {
             let name = recovery_name(&plugin, &room);
             let _ = room_file::renew_lease_locked(&dir, &name, lease, 120_000);
-            if let Some(text) = old
+            if let Some(text) = old.filter(|_| merge_existing)
                 && let Ok(v) = serde_json::from_str::<Json>(&text)
                 && v.get("room").and_then(Json::as_str) == Some(room.as_str())
                 && v.get("plugin").and_then(Json::as_str) == Some(plugin.as_str())

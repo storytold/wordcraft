@@ -184,6 +184,7 @@ pub struct Session {
     /// Whether the current command was entered through [`Session::run_ime`]. Nested commands
     /// inherit the origin.
     ime_origin: bool,
+    ime_batch: bool,
     cache: LayoutCache,
     layout: LayoutSlots,
     /// The word being typed, left without a spelling squiggle ([`TypedWord`]).

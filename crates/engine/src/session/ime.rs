@@ -76,6 +76,19 @@ impl Session {
     /// scope sets the pending application-change signal, but nothing inside it does. Nested commands inherit
     /// the origin. The previous origin is restored on every return, including unknown, disabled or
     /// refused commands.
+    /// Holds collaboration flush until a multi-step IME edit commits or rolls back.
+    pub fn begin_ime_batch(&mut self) {
+        self.ime_batch = true;
+    }
+
+    /// Ends the batch and flushes the final document state once.
+    pub fn end_ime_batch(&mut self) {
+        self.ime_batch = false;
+        if self.depth == 0 && self.collab.room.is_some() {
+            crate::collab::after_command(self, false);
+        }
+    }
+
     pub fn run_ime(&mut self, id: &str, params: &Value) -> Result<Value, CmdError> {
         let previous = std::mem::replace(&mut self.ime_origin, true);
         let result = self.run(id, params);

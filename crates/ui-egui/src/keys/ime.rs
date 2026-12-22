@@ -261,6 +261,7 @@ impl ImeRollback {
         // carried it over (#6518).
         app.session.sel = self.original.clone();
         app.session.goal_x = self.goal_x;
+        app.session.end_ime_batch();
         refuse_ime_request(app);
     }
 }
@@ -396,6 +397,7 @@ fn delete_surrounding_common(
     // restored: `last_command`, macro recording, Go Back marks, `also_selected`, `typing`/
     // `autocap` and canvas preedit (a refusal clears it).
     let snapshot = app.session.edit_snapshot();
+    app.session.begin_ime_batch();
     let mut rollback = ImeRollback { snapshot: Some(snapshot), original, goal_x: goal_x_before };
     // Stored offsets of the suffix (and of the original selection) move by the paragraph's
     // signed length change. A placeholder can make that positive; subtracting a removed-byte
@@ -455,6 +457,7 @@ fn delete_surrounding_common(
         anchor: wordcraft_doc::Pos { off: anchor_off, ..cursor.clone() },
         focus: wordcraft_doc::Pos { off: focus_off, ..cursor },
     };
+    app.session.end_ime_batch();
     if deleted {
         // Only the next `text.insert` at this exact selection may join the deletion; any
         // intervening ordinary command consumes and discards the promise and owns its own Undo

@@ -138,7 +138,7 @@ impl Session {
             (self.pending, self.pending_at) = waiting_before;
         }
         let other_room = room_document.is_some_and(|d| d != self.document_id());
-        if self.depth == 0 && self.collab.room.is_some() && !self.temporary_document && !(id.starts_with("chat.") && other_room) {
+        if self.depth == 0 && !self.ime_batch && self.collab.room.is_some() && !self.temporary_document && !(id.starts_with("chat.") && other_room) {
             crate::collab::after_command(self, joins && result.is_ok());
             if result.is_ok()
                 && let Some(e) = self.collab.flush_error.take()

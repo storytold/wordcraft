@@ -321,6 +321,7 @@ impl Session {
                 ime_state_exhausted: _,
             pending_ime_application_change: _,
             ime_origin: _,
+            ime_batch: _,
             // A picked Drawing Canvas member is cleared by a switch, not kept per document.
             member: _,
             others: _,
