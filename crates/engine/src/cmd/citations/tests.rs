@@ -1119,3 +1119,62 @@ fn only_the_first_rebuilt_figure_entry_keeps_the_page_break_and_list_number() {
         assert_eq!((p.props.style.as_deref(), leader), (Some("TableofFigures"), Some(TabLeader::Hyphen)), "{:?}", p.plain_text());
     }
 }
+
+/// A page break the entry style asks for and the paragraph the field opens in turns off stays
+/// off for every rebuilt entry: dropped from the later ones, the style's would start each on a
+/// page of its own.
+#[test]
+fn every_rebuilt_figure_entry_keeps_a_page_break_the_first_turned_off() {
+    let mut d = wordcraft_doc::Document::from_text("Old one\t7\n\nBelow\nKiln\nVase");
+    std::sync::Arc::make_mut(&mut d.styles).upsert(wordcraft_doc::Style {
+        id: "TableofFigures".into(),
+        name: "table of figures".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        para: wordcraft_doc::ParaProps { page_break_before: Some(true), ..Default::default() },
+        ..Default::default()
+    });
+    let props = CharProps::default();
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+    let first = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    first.insert_object(0, InlineObject::FieldStart { instr: r#"TOC \c "Figure""#.into(), locked: false, dirty: false }, &props).unwrap();
+    first.props.style = Some("TableofFigures".into());
+    first.props.page_break_before = Some(false);
+    let mut s = Session::new(d);
+    for text in ["Kiln", "Vase"] {
+        s.run("select.text", &json!({"text": text})).unwrap();
+        s.run("references.caption", &json!({"label": "Figure", "text": text})).unwrap();
+    }
+    s.run("references.updateFields", &json!({"all": true})).unwrap();
+    let entries: Vec<&Paragraph> = s.doc.body.iter().filter_map(|b| b.as_para()).take_while(|p| p.plain_text().contains('\t')).collect();
+    let breaks: Vec<Option<bool>> = entries.iter().map(|p| p.props.page_break_before).collect();
+    assert_eq!(breaks, [Some(false), Some(false)]);
+    // Nothing starts a page, so both captions are listed on the first.
+    assert!(entries.iter().all(|p| p.plain_text().ends_with("\t1")), "{:?}", entries.iter().map(|p| p.plain_text()).collect::<Vec<_>>());
+}
+
+/// The paragraph after a table of figures that holds only the field's end is in the document
+/// when the pages are read: a page break before it puts the captions after the list a page
+/// further on, and the entries say so.
+#[test]
+fn a_figure_entry_counts_the_page_break_in_the_paragraph_that_ends_the_field() {
+    let listed = |page_break: bool| {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Old one\t7\n\nBelow\nKiln"));
+        s.run("select.text", &json!({"text": "Kiln"})).unwrap();
+        s.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+        let props = CharProps::default();
+        let end = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        end.insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+        end.props.page_break_before = page_break.then_some(true);
+        let first = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        first.insert_object(0, InlineObject::FieldStart { instr: r#"TOC \c "Figure""#.into(), locked: false, dirty: false }, &props).unwrap();
+        s.touch();
+        s.run("references.updateFields", &json!({"all": true})).unwrap();
+        let paras: Vec<&Paragraph> = s.doc.body.iter().filter_map(|b| b.as_para()).collect();
+        let end = paras.get(1).map(|p| (p.plain_text(), p.props.page_break_before));
+        assert_eq!(end, Some((String::new(), page_break.then_some(true))), "the paragraph ending the field");
+        paras.first().map(|p| p.plain_text()).unwrap_or_default()
+    };
+    assert_eq!(listed(false), "Figure 1: Kiln\t1");
+    assert_eq!(listed(true), "Figure 1: Kiln\t2");
+}

@@ -348,10 +348,19 @@ fn update_generated_within(s: &mut Session, max: usize) -> Result<(), CmdError> 
         while s.doc.body.get(i + 1).and_then(|b| b.as_para()).is_some_and(is_list_entry) {
             s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
         }
+        // The paragraph that held only the field's end is back before the pages are read: what
+        // it starts (a page break before it) moves every caption after the list.
+        let tail = match tail {
+            Some(tail) if range.is_some() => {
+                s.doc.insert_block(StoryRef::Body, &Path::top(i + 1), Block::Para(tail))?;
+                true
+            }
+            _ => false,
+        };
         // The pages are read from the layout: one kept from before the entries went (a contents
         // table updated just before leaves one) has every caption that many blocks further on.
         s.touch();
-        let lines = entries_for(s, &kind);
+        let mut lines = entries_for(s, &kind);
         let width = crate::cmd::page::sect(s).text_width();
         let count = lines.len();
         // A field around more entries than its end is looked for over would not be found again,
@@ -359,11 +368,18 @@ fn update_generated_within(s: &mut Session, max: usize) -> Result<(), CmdError> 
         // and entries in the entry style, which an update finds however many there are. They
         // keep the old entries' leader.
         let mut leader = leader;
-        if count.saturating_add(usize::from(tail.is_some())) > max
+        if count.saturating_add(usize::from(tail)) > max
             && let Some(props) = range.take()
         {
             leader = leader.or_else(|| props.tabs.as_ref()?.last().map(|t| t.leader));
             add_entry_style(s);
+            // The paragraph that held the field's end goes with the field around the entries,
+            // and the pages are those without it.
+            if tail {
+                s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
+                s.touch();
+                lines = entries_for(s, &kind);
+            }
         }
         let leader = leader.unwrap_or(TabLeader::Dot);
         for (k, (text, hanging)) in lines.into_iter().enumerate() {
@@ -381,9 +397,10 @@ fn update_generated_within(s: &mut Session, max: usize) -> Result<(), CmdError> 
                 // What the field's paragraph had as the place the list starts is the first
                 // entry's alone: a page break before every entry would give each a page, and
                 // its own list number would be repeated down the entries (one from the style,
-                // or the style's turned off, is every entry's).
+                // or the style's turned off, is every entry's; so is a page break the paragraph
+                // turned off, which the style would otherwise give each entry).
                 if k > 0 {
-                    para.props.page_break_before = None;
+                    para.props.page_break_before = para.props.page_break_before.filter(|on| !on);
                     if para.props.numbering.is_some_and(|n| n.num != 0) {
                         para.props.numbering = None;
                         para.props.num_change = None;
@@ -409,26 +426,22 @@ fn update_generated_within(s: &mut Session, max: usize) -> Result<(), CmdError> 
 
 /// The list whose field has body block `i` to itself, with its `count` entries after it, becomes
 /// the field around its entries it was read as: the field opens in the first entry and ends after
-/// the last (in `tail`, the paragraph that held only its end, when it had one), and the field's
+/// the last (with `tail`, in the paragraph after them that held only its end), and the field's
 /// own paragraph, which would show as a blank line above the entries, goes. A field's result is
 /// what lies between its separator and its end (ECMA-376 §17.16.18): saved as an empty field
 /// before its entries, the list is left as plain paragraphs that an update elsewhere adds to
 /// instead of replacing.
-fn field_around_entries(s: &mut Session, i: usize, count: usize, tail: Option<Paragraph>) -> Result<(), CmdError> {
+fn field_around_entries(s: &mut Session, i: usize, count: usize, tail: bool) -> Result<(), CmdError> {
     let Some(holder) = s.doc.body.get(i).and_then(|b| b.as_para()) else { return Ok(()) };
     let Some(InlineObject::Field { instr, locked, dirty, .. }) = holder.object_at(0) else { return Ok(()) };
     let open = InlineObject::FieldStart { instr: instr.clone(), locked: *locked, dirty: *dirty };
     let props = holder.props_of_char(0).clone();
     // The end first: it leaves the blocks before it where they are.
-    match tail {
-        Some(mut tail) => {
-            tail.insert_object(0, InlineObject::FieldEnd, &props)?;
-            s.doc.insert_block(StoryRef::Body, &Path::top(i + count + 1), Block::Para(tail))?;
-        }
-        None => {
-            let last = s.doc.para_mut(StoryRef::Body, &Path::top(i + count))?;
-            last.insert_object(last.len(), InlineObject::FieldEnd, &props)?;
-        }
+    if tail {
+        s.doc.para_mut(StoryRef::Body, &Path::top(i + count + 1))?.insert_object(0, InlineObject::FieldEnd, &props)?;
+    } else {
+        let last = s.doc.para_mut(StoryRef::Body, &Path::top(i + count))?;
+        last.insert_object(last.len(), InlineObject::FieldEnd, &props)?;
     }
     s.doc.para_mut(StoryRef::Body, &Path::top(i + 1))?.insert_object(0, open, &props)?;
     s.doc.remove_block(StoryRef::Body, &Path::top(i))?;
