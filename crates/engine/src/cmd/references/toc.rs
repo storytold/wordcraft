@@ -289,8 +289,8 @@ pub fn caret_in_toc(s: &Session) -> bool {
 
 /// The range field `range_toc_to_field` converts: an unlocked, top-level TOC (not a table of
 /// figures) when the body has no engine TOC yet. Not one whose opening is in a tracked deletion
-/// (Remove Table of Contents under Track Changes): it is on its way out, for a reviewer to
-/// accept or reject as it is, so Update Field leaves it alone.
+/// (a selection deleted under Track Changes): it is on its way out, for a reviewer to accept or
+/// reject as it is, so Update Field and Remove Table of Contents leave it alone.
 fn convertible_toc_range(s: &Session, r: &wordcraft_doc::FieldRange) -> bool {
     let field = FieldCode::parse(&r.instr);
     toc_range(s).is_none()
@@ -493,35 +493,8 @@ fn range_toc_top(s: &Session, i: usize) -> usize {
     if p.props.style.as_deref() == Some("TOCHeading") { prev } else { i }
 }
 
-/// Whether a tracked deletion of the range TOC `r` (to `end`, after its closing marker) is one
-/// change in the document: one a reviewer accepts or rejects whole, with both markers of the
-/// field and of every content control in it. Accept and Reject at the caret resolve one
-/// paragraph's run of a revision, so a deletion that goes over a paragraph mark, or that stops at
-/// a marker or at text another revision marked, can be accepted in part, and that leaves a field
-/// or a control with one marker. So the field is in one paragraph, every control marker in it
-/// belongs to a control that is whole in it, and its text has one revision state.
-fn tracked_whole(s: &Session, r: &wordcraft_doc::FieldRange, end: &Pos) -> bool {
-    if r.start.path != r.end.path {
-        return false;
-    }
-    let Some(p) = s.doc.para_at(&r.start) else { return false };
-    let inside = |off: usize| r.start.off <= off && off < end.off;
-    // The controls `control_ranges` lists that are whole in the field: a marker of any other
-    // (one reaching out of the field, or one kept on a table) is a marker more than theirs.
-    let whole =
-        s.doc.control_ranges(StoryRef::Body).iter().filter(|c| [&c.start, &c.end].iter().all(|m| m.path == r.start.path && inside(m.off))).count();
-    let markers = p
-        .object_offsets()
-        .into_iter()
-        .filter(|off| inside(*off) && matches!(p.object_at(*off), Some(InlineObject::ControlStart { .. } | InlineObject::ControlEnd)))
-        .count();
-    if whole.checked_mul(2) != Some(markers) {
-        return false;
-    }
-    let mut states = p.run_ranges().filter(|(run, _)| run.end > r.start.off && run.start < end.off).map(|(_, c)| (c.ins, c.del));
-    let Some(first) = states.next() else { return false };
-    first.1.is_none() && states.all(|state| state == first)
-}
+/// What Remove Table of Contents says when it refuses a range TOC under Track Changes.
+const TRACKED_REMOVAL_REFUSED: &str = "The table of contents can't be removed while Track Changes is on: its removal can't be recorded as a tracked change. Nothing was changed. Turn off Track Changes to remove it.";
 
 /// Removes the TOC held as a range field (the one [`range_toc_to_field`] converts), and returns
 /// whether there was one. Only what is between the field's markers goes: text before its start
@@ -539,24 +512,20 @@ fn tracked_whole(s: &Session, r: &wordcraft_doc::FieldRange, end: &Pos) -> bool 
 /// deleted, kept on a table among the entries, or on its rows or cells: it would go with the
 /// table. A closing paragraph that ends a section stays as well, emptied, with its break.
 ///
-/// Under Track Changes a field that a tracked deletion marks as one change ([`tracked_whole`])
-/// is marked deleted with its result, as Delete marks a selection, for a reviewer to accept or
-/// reject. Any other is removed as without Track Changes, as the engine's TOC is, and the status
-/// says the removal is not tracked: accepting a part of its deletion would leave the field, or a
-/// control in it, with one marker.
+/// Under Track Changes the command is refused, before anything changes, and the error says why
+/// and that the document is as it was. The removal can't be recorded there as a change that is
+/// safe to review: Accept and Reject on a selection resolve the part of a change that is
+/// selected, in one paragraph as well, and part of the deletion of a range field takes one of its
+/// markers and leaves the other. It is never removed untracked instead: a reviewer would not see
+/// that the table went.
 pub(super) fn remove_range_toc(s: &mut Session) -> Result<bool, CmdError> {
     let Some(r) = s.doc.field_ranges(StoryRef::Body).into_iter().find(|r| convertible_toc_range(s, r)) else {
         return Ok(false);
     };
     let Some(after_end) = r.end.off.checked_add(OBJ.len_utf8()) else { return Ok(false) };
     let end = Pos { off: after_end, ..r.end.clone() };
-    let tracking = s.doc.settings.track_changes;
-    if tracking && tracked_whole(s, &r, &end) {
-        crate::cmd::controls::check_delete(s, &r.start, &end)?;
-        crate::cmd::controls::check_delete_wraps(s, &r.start, &end, false)?;
-        crate::cmd::track_delete(s, &r.start, &end)?;
-        s.clamp_selection();
-        return Ok(true);
+    if s.doc.settings.track_changes {
+        return Err(CmdError::Failed(TRACKED_REMOVAL_REFUSED.into()));
     }
     let closing = closing_paragraph(s, &r);
     let fills = r.start.off == 0 && s.doc.para_at(&r.end).is_some_and(|p| after_end >= p.len());
@@ -612,9 +581,6 @@ pub(super) fn remove_range_toc(s: &mut Session) -> Result<bool, CmdError> {
         }
     }
     s.clamp_selection();
-    if tracking {
-        s.status = "The table of contents was removed without tracking the change.".into();
-    }
     Ok(true)
 }
 

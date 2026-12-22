@@ -6983,8 +6983,7 @@ fn remove_toc_is_refused_in_a_control_with_locked_content() {
 /// the content controls kept on that table, its rows and its cells, as it does those of controls
 /// around text. Without Track Changes the table goes, and its controls with it: one that can't
 /// be deleted refuses the command, and one that reaches out of the TOC also refuses losing
-/// content that can't be edited. Under Track Changes it is the same: a table of contents over
-/// several paragraphs is removed there as without it, and leaves no revision.
+/// content that can't be edited. Under Track Changes the command is refused whatever the lock.
 #[test]
 fn remove_toc_respects_the_locks_of_controls_kept_on_a_table() {
     use wordcraft_doc::{ControlLock, InlineObject, Paragraph, Table};
@@ -7038,7 +7037,7 @@ fn remove_toc_respects_the_locks_of_controls_kept_on_a_table() {
                 s.doc.settings.track_changes = track_changes;
                 let (before, kept) = (text(&s), locks(&s));
                 assert_eq!(kept, [lock], "{what}: read with its control");
-                let refused = !lock.can_delete() || (!whole && !lock.can_edit());
+                let refused = track_changes || !lock.can_delete() || (!whole && !lock.can_edit());
                 if refused {
                     assert!(s.run("references.removeToc", &json!({})).is_err(), "{what}: refused");
                     assert_eq!((text(&s), locks(&s)), (before, kept), "{what}: nothing changed");
@@ -7057,7 +7056,7 @@ fn remove_toc_respects_the_locks_of_controls_kept_on_a_table() {
 
 /// A content control that can't be deleted, around a range TOC and its title, lets Remove Table
 /// of Contents take the table out of it (its content can be edited) and stays whole: with both
-/// its markers and its lock, with and without Track Changes, also in the saved file.
+/// its markers and its lock, also in the saved file.
 #[test]
 fn remove_toc_empties_a_control_that_cant_be_deleted_and_keeps_it() {
     use wordcraft_doc::ControlLock;
@@ -7065,52 +7064,40 @@ fn remove_toc_empties_a_control_that_cant_be_deleted_and_keeps_it() {
         r#"<w:sdt><w:sdtPr><w:id w:val="77"/><w:lock w:val="sdtLocked"/></w:sdtPr><w:sdtContent>{}</w:sdtContent></w:sdt>"#,
         range_toc_paragraphs("SectionTitle", "", "", "", "").concat()
     );
-    for track_changes in [false, true] {
-        let mut s = range_toc_session(&toc);
-        s.doc.settings.track_changes = track_changes;
-        run(&mut s, "references.removeToc", json!({}));
-        if track_changes {
-            run(&mut s, "review.acceptAll", json!({}));
+    let mut s = range_toc_session(&toc);
+    run(&mut s, "references.removeToc", json!({}));
+    for saved in [false, true] {
+        if saved {
+            s = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
         }
-        for saved in [false, true] {
-            if saved {
-                s = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
-            }
-            let what = format!("track changes {track_changes}, saved {saved}: {}", text(&s));
-            assert!(!text(&s).contains("ld entry") && text(&s).contains("Contents"), "the table goes, the title stays; {what}");
-            let controls = s.doc.control_ranges(StoryRef::Body);
-            assert_eq!(controls.iter().map(|c| c.control.lock).collect::<Vec<_>>(), [ControlLock::SdtLocked], "the control stays, locked; {what}");
-            assert!(!s.doc.has_unbalanced_controls(), "with both its markers; {what}");
-        }
+        let what = format!("saved {saved}: {}", text(&s));
+        assert!(!text(&s).contains("ld entry") && text(&s).contains("Contents"), "the table goes, the title stays; {what}");
+        let controls = s.doc.control_ranges(StoryRef::Body);
+        assert_eq!(controls.iter().map(|c| c.control.lock).collect::<Vec<_>>(), [ControlLock::SdtLocked], "the control stays, locked; {what}");
+        assert!(!s.doc.has_unbalanced_controls(), "with both its markers; {what}");
     }
 }
 
 /// Remove Table of Contents on a range TOC whose closing paragraph ends a section keeps that
 /// section break: it is on the mark after the field's end, so it is the document's. Under a TOC
-/// heading too, where the table goes with its heading, and with or without Track Changes.
+/// heading too, where the table goes with its heading.
 #[test]
 fn remove_toc_keeps_the_section_break_of_a_range_tocs_closing_paragraph() {
     let sect = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:cols w:num="2"/></w:sectPr>"#;
     let breaks = |s: &Session| s.doc.body.iter().filter_map(|b| b.as_para()).filter_map(|p| p.section.clone()).collect::<Vec<_>>();
     for title in ["TOCHeading", "SectionTitle"] {
-        for track_changes in [false, true] {
-            let what = format!("{title}, track changes {track_changes}");
-            let mut s = range_toc_session(&range_toc_paragraphs(title, "", "", sect, "").concat());
-            s.doc.settings.track_changes = track_changes;
-            let before = breaks(&s);
-            assert_eq!(before.len(), 1, "{what}: read with its section break");
-            run(&mut s, "references.removeToc", json!({}));
-            if track_changes {
-                run(&mut s, "review.acceptAll", json!({}));
-            }
-            assert!(!text(&s).contains("ld entry"), "{what}: the entries go: {}", text(&s));
-            assert_eq!(breaks(&s), before, "{what}: the section break stays: {}", text(&s));
-            let harbour = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text() == "Harbour")).unwrap();
-            assert!(
-                s.doc.body.get(harbour - 1).and_then(|b| b.as_para()).is_some_and(|p| p.section.is_some()),
-                "{what}: right above the text after the table"
-            );
-        }
+        let what = title;
+        let mut s = range_toc_session(&range_toc_paragraphs(title, "", "", sect, "").concat());
+        let before = breaks(&s);
+        assert_eq!(before.len(), 1, "{what}: read with its section break");
+        run(&mut s, "references.removeToc", json!({}));
+        assert!(!text(&s).contains("ld entry"), "{what}: the entries go: {}", text(&s));
+        assert_eq!(breaks(&s), before, "{what}: the section break stays: {}", text(&s));
+        let harbour = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text() == "Harbour")).unwrap();
+        assert!(
+            s.doc.body.get(harbour - 1).and_then(|b| b.as_para()).is_some_and(|p| p.section.is_some()),
+            "{what}: right above the text after the table"
+        );
     }
 }
 
@@ -7135,105 +7122,59 @@ fn one_paragraph_range_toc(before: &str, result: &str, after: &str) -> String {
     format!(r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/></w:pPr>{}{begin}{result}{end}{}</w:p>"#, t(before), t(after))
 }
 
-/// Remove Table of Contents under Track Changes marks a range TOC in one paragraph deleted
-/// instead of taking it out: the field and its result stay in the document as one deletion,
-/// which a save keeps and a reviewer can reject (the table is back as it was) or accept (it
-/// goes, and the text around it stays). It is one change: Accept at the caret takes the whole
-/// field, and leaves no marker behind. The table marked deleted is left alone by a second Remove
-/// and by Update Field.
+/// Under Track Changes, Remove Table of Contents refuses a range TOC and changes nothing: no
+/// text goes, no revision is made, the field keeps both its markers and Track Changes stays on.
+/// The error names Track Changes, so the user knows what to turn off. With it off, the same
+/// table is removed. So for a TOC in one paragraph, one over several paragraphs under a plain
+/// title or a TOC heading, and one Update Field has rebuilt.
 #[test]
-fn remove_toc_under_track_changes_is_a_deletion_to_review() {
-    use wordcraft_doc::RevisionKind;
-    let entry = r#"<w:r><w:t xml:space="preserve">Old </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">entry 9</w:t></w:r>"#;
-    let mut s = range_toc_session(&one_paragraph_range_toc("Important notice: ", entry, " trailing words"));
-    let original = text(&s);
-    let paragraphs = s.doc.body.len();
-    run(&mut s, "review.trackChanges", json!({"value": true}));
-    run(&mut s, "references.removeToc", json!({}));
-    // What a reviewer sees: every run, deleted or not, with whether it is deleted.
-    let runs = |s: &Session| -> Vec<(String, bool)> {
-        s.doc
-            .body
-            .iter()
-            .filter_map(|b| b.as_para())
-            .flat_map(|p| p.run_ranges().map(|(r, c)| (p.text.get(r).unwrap_or("").to_string(), c.del.is_some())).collect::<Vec<_>>())
-            .collect()
-    };
-    let marked = runs(&s);
-    assert_eq!(text(&s), original, "the table is still in the document");
-    assert!(s.doc.revisions.iter().any(|r| r.kind == RevisionKind::Delete), "as a deletion");
-    for (run, deleted) in &marked {
-        let table = run.contains("Old") || run.contains("entry") || run.chars().all(|c| c == wordcraft_doc::para::OBJ);
-        assert_eq!(*deleted, table, "{run:?}: only the table is deleted");
-    }
-    assert_eq!(s.doc.field_ranges(StoryRef::Body).len(), 1, "the field is still there, deleted");
-    for command in ["references.removeToc", "references.updateFields", "references.updateToc"] {
-        run(&mut s, command, json!({}));
-        assert_eq!((runs(&s), s.doc.body.len()), (marked.clone(), paragraphs), "{command} leaves the deleted table alone");
-    }
-    let bytes = wordcraft_docx::write(&s.doc).unwrap();
-    let mut rejected = Session::new(wordcraft_docx::read(&bytes).unwrap());
-    assert_eq!(runs(&rejected), marked, "saved as a deletion");
-    run(&mut rejected, "review.rejectAll", json!({}));
-    assert_eq!(text(&rejected), original, "rejected: the table is back");
-    assert!(runs(&rejected).iter().all(|(_, deleted)| !deleted), "rejected: nothing is deleted");
-    assert_eq!(rejected.doc.field_ranges(StoryRef::Body).len(), 1, "rejected: with its field");
-    // Accept, with the caret in the deleted result: the change at the caret is the whole table.
-    let mut accepted = Session::new(wordcraft_docx::read(&bytes).unwrap());
-    let field = accepted.doc.field_ranges(StoryRef::Body).remove(0);
-    accepted.sel = crate::Selection::caret(field.end.clone());
-    run(&mut accepted, "review.accept", json!({}));
-    let left = text(&accepted);
-    assert!(left.contains("Important notice:  trailing words") && left.contains("Harbour"), "accepted: only the table goes: {left}");
-    assert!(runs(&accepted).iter().all(|(_, deleted)| !deleted), "accepted: nothing is left to review: {left}");
-    assert!(
-        accepted.doc.field_ranges(StoryRef::Body).is_empty() && !accepted.doc.has_unbalanced_field_ranges(),
-        "accepted: the field goes whole: {left}"
-    );
-}
-
-/// Under Track Changes, Remove Table of Contents makes no deletion a reviewer could accept in
-/// part: Accept at the caret resolves one paragraph's run of a change, and part of a table's
-/// deletion would take one marker of its field, or of a control in it, and leave the other. So
-/// a range TOC over several paragraphs, one with a control reaching out of it, and one with text
-/// another change marked are removed as without Track Changes, and the status says so. Every
-/// field and control left has both its markers, and accepting the changes one by one keeps it so.
-#[test]
-fn remove_toc_tracks_no_deletion_that_could_be_accepted_in_part() {
-    let sdt = |inner: &str| format!(r#"<w:sdt><w:sdtPr><w:id w:val="77"/></w:sdtPr><w:sdtContent>{inner}</w:sdtContent></w:sdt>"#);
-    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
-    let ins = |s: &str| format!(r#"<w:ins w:id="5" w:author="Someone Else" w:date="2026-01-01T00:00:00Z">{}</w:ins>"#, t(s));
-    let [heading, first, second, closing] = range_toc_paragraphs("SectionTitle", "", "", "", "");
-    // The control opens in the result and closes after the field's end, in one paragraph.
-    let reaching = one_paragraph_range_toc("", &t("Old entry "), "").replacen(
-        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
-        &sdt(&[t("9").as_str(), r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#, &t(" tail")].concat()),
-        1,
-    );
+fn remove_toc_is_refused_under_track_changes_and_changes_nothing() {
     let cases = [
-        ("over several paragraphs", [heading.as_str(), &first, &second, &closing].concat(), 0),
-        (
-            "in a control from the title into the first entry",
-            [sdt(&[heading.as_str(), &first].concat()), second.clone(), closing.clone()].concat(),
-            1,
-        ),
-        ("with a whole control around an entry", [heading.as_str(), &first, &sdt(&second), &closing].concat(), 0),
-        ("with a control reaching out of its one paragraph", reaching, 1),
-        ("with text another change inserted", one_paragraph_range_toc("", &[t("Old "), ins("entry 9")].concat(), ""), 0),
+        ("in one paragraph", one_paragraph_range_toc("Important notice: ", r#"<w:r><w:t>Old entry 9</w:t></w:r>"#, " trailing words"), false),
+        ("over several paragraphs", range_toc_paragraphs("SectionTitle", "", "", "", "").concat(), false),
+        ("under a TOC heading", range_toc_paragraphs("TOCHeading", "", "", "", "").concat(), false),
+        ("updated", range_toc_paragraphs("SectionTitle", "", "", "", "").concat(), true),
     ];
-    for (what, toc, controls) in &cases {
+    for (what, toc, update) in &cases {
         let mut s = range_toc_session(toc);
-        assert_eq!(s.doc.field_ranges(StoryRef::Body).len(), 1, "{what}: read as a range TOC");
-        let revisions = s.doc.revisions.len();
+        if *update {
+            run(&mut s, "references.updateFields", json!({}));
+        }
+        assert_eq!(s.doc.field_ranges(StoryRef::Body).len(), 1, "{what}: a range TOC");
         run(&mut s, "review.trackChanges", json!({"value": true}));
+        let (body, revisions) = (s.doc.body.clone(), s.doc.revisions.len());
+        let refused = s.run("references.removeToc", &json!({})).expect_err(what).to_string();
+        assert!(refused.contains("Track Changes"), "{what}: the error says why: {refused}");
+        assert!(s.doc.body == body, "{what}: nothing changed: {}", text(&s));
+        assert_eq!(s.doc.revisions.len(), revisions, "{what}: no revision");
+        assert!(s.doc.settings.track_changes, "{what}: Track Changes stays on");
+        run(&mut s, "review.trackChanges", json!({"value": false}));
         run(&mut s, "references.removeToc", json!({}));
         let left = text(&s);
-        assert_eq!(s.doc.revisions.len(), revisions, "{what}: no deletion to review");
-        assert!(s.status.contains("without tracking"), "{what}: the status says it is not tracked: {}", s.status);
-        assert!(!left.contains("entry") && left.contains("Harbour"), "{what}: the table goes: {left}");
-        assert!(s.doc.field_ranges(StoryRef::Body).is_empty(), "{what}: with its field: {left}");
-        assert!(!s.doc.has_unbalanced_field_ranges() && !s.doc.has_unbalanced_controls(), "{what}: every marker left has its pair: {left}");
-        assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), *controls, "{what}: {left}");
+        assert!(!left.contains("ntry") && left.contains("Harbour"), "{what}, Track Changes off: only the table goes: {left}");
+        assert!(s.doc.field_ranges(StoryRef::Body).is_empty() && !s.doc.has_unbalanced_field_ranges(), "{what}: with its field: {left}");
+        assert_eq!(s.doc.revisions.len(), revisions, "{what}: and no revision");
+    }
+}
+
+/// A range TOC a reviewer is still to accept or reject as deleted (it was selected and deleted
+/// under Track Changes) is left as it is by Remove Table of Contents, Update Field and Update
+/// Table: none of them changes the document.
+#[test]
+fn a_range_toc_marked_deleted_is_left_alone() {
+    let mut s = range_toc_session(&one_paragraph_range_toc("Important notice: ", r#"<w:r><w:t>Old entry 9</w:t></w:r>"#, " trailing words"));
+    let original = text(&s);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    let field = s.doc.field_ranges(StoryRef::Body).remove(0);
+    let end = Pos { off: field.end.off + wordcraft_doc::para::OBJ.len_utf8(), ..field.end.clone() };
+    s.sel = crate::Selection { anchor: field.start.clone(), focus: end };
+    run(&mut s, "text.delete", json!({}));
+    assert_eq!(text(&s), original, "the table is still in the document, marked deleted");
+    assert!(s.doc.para_at(&field.start).is_some_and(|p| p.props_of_char(field.start.off).del.is_some()), "its field too");
+    let marked = s.doc.body.clone();
+    for command in ["references.removeToc", "references.updateFields", "references.updateToc"] {
+        run(&mut s, command, json!({}));
+        assert!(s.doc.body == marked, "{command} leaves the deleted table alone: {}", text(&s));
     }
 }
 
