@@ -10,6 +10,7 @@ use craft::ui::menu::search::{HelpEntry, SearchIndex, SearchWords, Synonyms};
 use craft::ui::patterns::panels::{CommandPalette, PaletteFace};
 use craft::ui::runtime::env::{Env, EnvView, Label, WordTemplate};
 use craft::ui::runtime::inspect;
+use craft::ui::style::FieldLook;
 use egui::Ui;
 use serde_json::json;
 
@@ -50,8 +51,11 @@ pub(crate) fn help_entries(app: &WordApp) -> Vec<HelpEntry> {
         .iter()
         .filter(|c| !crate::dialogs::NOT_IN_SEARCH.contains(&c.id))
         .map(|c| {
-            let command =
-                if c.id == "view.paperColor" { CommandRef::with_params("file.options", json!({"pane": "general"})) } else { CommandRef::new(c.id) };
+            let command = if c.id == "view.paperColor" || c.id == "view.textSmoothing" {
+                CommandRef::with_params("file.options", json!({"pane": "general"}))
+            } else {
+                CommandRef::new(c.id)
+            };
             let entry = HelpEntry::new(command, tl!(c.label).to_string()).with_english(c.label.to_string());
             match crate::app::command_board::location_path(c.location) {
                 Some(path) => entry.with_path(path.into_iter().map(|part| tl!(part).to_string())),
@@ -60,6 +64,10 @@ pub(crate) fn help_entries(app: &WordApp) -> Vec<HelpEntry> {
         })
         .collect()
 }
+
+/// The least width of the in-place result list, in points: v0.19.1's popup, wide enough for a row's place and
+/// shortcut beside its name (#7983). The closed field is narrower (about 130).
+const SEARCH_POPUP_MIN_WIDTH: f32 = 350.0;
 
 /// Opens the search where this window shows its field (the title bar, or Immersive's screen bar). `false`
 /// when it shows none: Focus hides it, so the Search dialog takes over.
@@ -100,7 +108,9 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, compact: bool) -> egui::Rect 
         let view = env.view();
         let cache = SearchCache::for_pass(kept, commands, &view);
         let out = CommandPalette::new(name.clone(), &cache.entries, &cache.index, Bind::bound(&mut open))
+            .popup_min_width(SEARCH_POPUP_MIN_WIDTH)
             .face(if compact { PaletteFace::Dialog } else { PaletteFace::InPlace })
+            .look(FieldLook::Quiet)
             .placeholder(Label::from(name.clone()))
             .suggested((Label::from(tl!("Suggested").to_string()), suggested))
             .fallback(WordTemplate::new(tl!("Find “{text}” in the document")))
