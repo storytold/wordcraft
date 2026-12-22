@@ -827,6 +827,9 @@ impl DocLayout {
                     _ => None,
                 })
                 .flat_map(|(path, para, l0, l1)| (l0..l1).map(move |li| (path, para, li)))
+                // Not a line holding only the middle of a wrapped field result, which has no
+                // place for the caret: the step goes over it. (The caret's own line always has one.)
+                .filter(|(_, para, li)| para.holds_caret(*li))
                 .collect()
         };
         let c = self.caret_on(pos, page_hint)?;
@@ -884,13 +887,23 @@ impl DocLayout {
             let off = l.para.off_at_x(l.li, gx - l.x);
             return Some((Pos { story: l.story, path: l.path.clone(), off }, gx));
         }
-        // Next/previous page.
-        let np = if dir < 0 { c.page.checked_sub(1)? } else { c.page + 1 };
-        let p = self.pages.get(np)?;
-        let lines = page_lines(p, pos.story);
-        let l = if dir < 0 { lines.iter().max_by(|a, b| a.top.total_cmp(&b.top))? } else { lines.iter().min_by(|a, b| a.top.total_cmp(&b.top))? };
-        let off = l.para.off_at_x(l.li, gx - l.x);
-        Some((Pos { story: l.story, path: l.path.clone(), off }, gx))
+        // Next/previous page, and on from a page whose lines hold only the middle of a wrapped
+        // field result, where the caret has no place.
+        let mut np = c.page;
+        loop {
+            np = if dir < 0 { np.checked_sub(1)? } else { np + 1 };
+            let lines = page_lines(self.pages.get(np)?, pos.story);
+            let held = lines.iter().filter(|l| l.para.holds_caret(l.li));
+            let l = if dir < 0 { held.max_by(|a, b| a.top.total_cmp(&b.top)) } else { held.min_by(|a, b| a.top.total_cmp(&b.top)) };
+            let Some(l) = l else {
+                if lines.is_empty() {
+                    return None;
+                }
+                continue;
+            };
+            let off = l.para.off_at_x(l.li, gx - l.x);
+            return Some((Pos { story: l.story, path: l.path.clone(), off }, gx));
+        }
     }
 
     /// Page Up (`dir < 0`) or Page Down within the caret's page: of the lines above (or below)
@@ -903,9 +916,36 @@ impl DocLayout {
         let lines = page_lines(page, pos.story);
         let dy = |l: &LineHit| band_dist(y, l.top, l.bottom - l.top);
         let dx = |l: &LineHit| (l.left - x).max(x - l.right).max(0.0);
-        let l = lines.iter().filter(|l| beyond(l, &c, dir)).min_by(|a, b| dy(a).total_cmp(&dy(b)).then(dx(a).total_cmp(&dx(b))))?;
+        // Not a line holding only the middle of a wrapped field result: the caret has no place there.
+        let held = lines.iter().filter(|l| beyond(l, &c, dir) && l.para.holds_caret(l.li));
+        let l = held.min_by(|a, b| dy(a).total_cmp(&dy(b)).then(dx(a).total_cmp(&dx(b))))?;
         let off = l.para.off_at_x(l.li, x - l.x);
         Some(Pos { story: l.story, path: l.path.clone(), off })
+    }
+
+    /// Page Up (`dir < 0`) or Page Down onto `page`: the position nearest (x, y) there, as
+    /// [`DocLayout::hit`] gives it, with the page its caret is on. A point on a line holding only
+    /// the middle of a wrapped field result, which starts on another page, would leave the caret
+    /// there: then the position at `x` on the line nearest height `y` that has a place for the
+    /// caret, on `page` or the first page that way with such a line.
+    pub fn hit_toward(&self, page: usize, x: f32, y: f32, story: StoryRef, dir: i32) -> Option<(Pos, usize)> {
+        let pos = self.hit(page, x, y, story)?;
+        let lines = |np: usize| self.pages.get(np).map(|p| page_lines(p, story));
+        let elsewhere = self.caret_on(&pos, page).is_some_and(|c| c.page != page);
+        if !elsewhere || !lines(page)?.iter().any(|l| *l.path == pos.path && !l.para.holds_caret(l.li)) {
+            return Some((pos, page));
+        }
+        let dy = |l: &LineHit| band_dist(y, l.top, l.bottom - l.top);
+        let dx = |l: &LineHit| (l.left - x).max(x - l.right).max(0.0);
+        let mut np = page;
+        loop {
+            let on_page = lines(np)?;
+            let held = on_page.iter().filter(|l| l.para.holds_caret(l.li));
+            if let Some(l) = held.min_by(|a, b| dy(a).total_cmp(&dy(b)).then(dx(a).total_cmp(&dx(b)))) {
+                return Some((Pos { story: l.story, path: l.path.clone(), off: l.para.off_at_x(l.li, x - l.x) }, np));
+            }
+            np = if dir < 0 { np.checked_sub(1)? } else { np + 1 };
+        }
     }
 
     /// Start and end of the visual line holding `pos` (Home / End).

@@ -90,10 +90,16 @@ fn caret_around_a_wrapped_field_result() {
 /// "Above", a narrow paragraph holding a field with a long result and then `tail`, and "Below":
 /// the document and the offset after the field.
 fn narrow_body(rtl: bool, tail: &str) -> (Document, usize) {
+    narrow_body_of(NAME, rtl, tail)
+}
+
+/// [`narrow_body`] with `result` as the field's result.
+fn narrow_body_of(result: &str, rtl: bool, tail: &str) -> (Document, usize) {
     crate::test_fonts();
     let mut d = Document::from_text("Above\n\nBelow");
     let at = Pos::body(1, 0);
-    let field = InlineObject::Field { instr: "FILENAME".into(), result: NAME.into(), locked: false, dirty: false, code: false, form: String::new() };
+    let field =
+        InlineObject::Field { instr: "FILENAME".into(), result: result.into(), locked: false, dirty: false, code: false, form: String::new() };
     let after = d.insert_object(&at, field, &Default::default()).unwrap();
     d.insert_text(&after, tail, &Default::default()).unwrap();
     d.format_paragraphs(&at, &at, &|p: &mut ParaProps| {
@@ -160,5 +166,117 @@ fn a_line_of_a_wrapped_field_result_selects_the_field() {
             let (a, b, _) = l.line_span(&Pos::body(1, off), 0).unwrap();
             assert!(a.off == 0 && b.off >= after, "the field is inside {}..{} ({tail:?}, from {off})", a.off, b.off);
         }
+    }
+}
+
+/// [`narrow_body`] with a result of many lines, on pages with room for `height` points of text:
+/// its pages end inside the result.
+fn short_pages(height: f32, tail: &str) -> (Document, usize) {
+    let (mut d, after) = narrow_body_of(&[NAME; 3].join("_"), false, tail);
+    let at = Pos::body(1, 0);
+    d.format_paragraphs(&at, &at, &|p: &mut ParaProps| p.widow_control = Some(false)).unwrap();
+    let s = &mut d.last_section;
+    s.page_h = s.margin_top + s.margin_bottom + height;
+    (d, after)
+}
+
+/// The pieces of body paragraph `i`, in the order they are placed: each one's layout, its first
+/// line and the line after its last.
+fn pieces(l: &DocLayout, i: u32) -> Vec<(Arc<ParaLayout>, usize, usize)> {
+    let items = l.pages.iter().flat_map(|p| &p.items);
+    items
+        .filter_map(|it| match it {
+            Placed::Lines { path, para, l0, l1, .. } if path.0 == vec![i] => Some((para.clone(), *l0, *l1)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A page or column that ends inside a wrapped field result goes on with the result's next line
+/// in the next one, in a paragraph laid out again there for its page number too: no line is
+/// placed twice.
+#[test]
+fn a_page_or_column_ending_inside_a_wrapped_field_result_goes_on_with_its_next_line() {
+    for columns in [1, 2] {
+        let mut inside = 0;
+        for height in (40..=120).step_by(8) {
+            let (mut d, after) = short_pages(height as f32, " page ");
+            let page =
+                InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
+            d.insert_object(&Pos::body(1, after + " page ".len()), page, &Default::default()).unwrap();
+            d.last_section.columns.count = columns;
+            d.format_paragraphs(&Pos::body(1, 0), &Pos::body(1, 0), &|p: &mut ParaProps| p.indent_right = Some(330.0 / columns as f32)).unwrap();
+            let pieces = pieces(&lay(&d), 1);
+            let mut next = 0;
+            for (para, l0, l1) in &pieces {
+                assert_eq!(*l0, next, "each piece starts with the line after the last one's ({height} pt, {columns})");
+                inside += usize::from(*l0 > 1 && para.wraps_inside_object(l0 - 1));
+                next = *l1;
+            }
+            assert_eq!(Some(next), pieces.last().map(|(para, ..)| para.lines.len()), "all its lines are placed ({height} pt, {columns})");
+        }
+        assert!(inside > 0, "a piece ends after the result's second line or a later one ({columns})");
+    }
+}
+
+/// Down and Up cross a wrapped field result that goes over several pages: a page that starts or
+/// ends with a line holding only the middle of the result does not stop them.
+#[test]
+fn arrows_cross_a_wrapped_field_result_over_pages() {
+    for height in (40..=120).step_by(8) {
+        let (d, after) = short_pages(height as f32, "");
+        let l = lay(&d);
+        let lines = pieces(&l, 1).last().map_or(0, |(para, ..)| para.lines.len());
+        assert!(l.pages.len() > 1, "the result goes over pages ({height} pt)");
+        for (from, dir, to) in [(Pos::body(1, 0), 1, 2), (Pos::body(1, after), -1, 0)] {
+            let (mut pos, mut goal) = (from, None);
+            for _ in 0..lines {
+                let (next, gx) = l.vertical(&pos, goal, dir, 0).unwrap();
+                assert_ne!(next, pos, "the caret moves ({height} pt, {dir})");
+                (pos, goal) = (next, Some(gx));
+                if pos.path.0 != vec![1] {
+                    break;
+                }
+            }
+            assert_eq!(pos.path.0, vec![to], "it reaches the next paragraph ({height} pt, {dir})");
+        }
+    }
+}
+
+/// Page Down and Page Up in a view that is one long page, aimed at a line holding only the
+/// middle of a wrapped field result, go to a line the caret has a place on that way.
+#[test]
+fn paging_toward_the_middle_of_a_wrapped_field_result_moves_the_caret() {
+    let (d, after) = narrow_body_of(&[NAME; 6].join("_"), false, "");
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions { view: ViewMode::Web, web_width: 800.0, ..Default::default() });
+    let lines = crate::hit::page_lines(&l.pages[0], StoryRef::Body);
+    let middle = lines.iter().find(|h| h.path.0 == vec![1] && !h.para.holds_caret(h.li)).expect("a line with only the middle of the result");
+    let (x, y) = (middle.left, (middle.top + middle.bottom) / 2.0);
+    let top = |pos: &Pos| l.caret_on(pos, 0).unwrap().top;
+    for (from, dir) in [(Pos::body(1, 0), 1), (Pos::body(1, after), -1), (Pos::body(0, 0), 1), (Pos::body(2, 0), -1)] {
+        let to = l.line_toward(&from, 0, x, y, dir).unwrap();
+        assert!((top(&to) - top(&from)) * dir as f32 > 0.0, "from {from:?} the caret goes that way: {to:?}");
+    }
+}
+
+/// In text turned on its side, the keys that change line cross a wrapped field result.
+#[test]
+fn turned_lines_cross_a_wrapped_field_result() {
+    let (mut d, after) = narrow_body_of(&[NAME; 6].join("_"), false, "");
+    d.last_section.text_direction = TextDirection::Down;
+    let l = lay(&d);
+    let lines = pieces(&l, 1).last().map_or(0, |(para, ..)| para.lines.len());
+    assert!(lines > 2, "the result takes three lines or more: {lines}");
+    for (from, next, to) in [(Pos::body(1, 0), true, 2), (Pos::body(1, after), false, 0)] {
+        let (mut pos, mut goal) = (from, None);
+        for _ in 0..lines {
+            let (step, g) = l.turned_line(&pos, goal, next, 0).unwrap();
+            assert_ne!(step, pos, "the caret moves (next: {next})");
+            (pos, goal) = (step, Some(g));
+            if pos.path.0 != vec![1] {
+                break;
+            }
+        }
+        assert_eq!(pos.path.0, vec![to], "it reaches the next paragraph (next: {next})");
     }
 }

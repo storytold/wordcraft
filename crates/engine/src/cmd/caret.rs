@@ -486,10 +486,11 @@ fn page(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     }
     let Some(c) = l.caret_on(&from, s.page_hint) else { return sel_result(s) };
     let np = if dir < 0 { c.page.saturating_sub(1) } else { (c.page + 1).min(l.pages.len().saturating_sub(1)) };
-    let to = if np == c.page {
-        if dir < 0 { s.doc.start_of(from.story) } else { s.doc.end_of(from.story) }
+    let (to, np) = if np == c.page {
+        (if dir < 0 { s.doc.start_of(from.story) } else { s.doc.end_of(from.story) }, np)
     } else {
-        l.hit(np, c.x, c.top + 1.0, from.story).unwrap_or(from)
+        // (Not onto a line with no place for the caret, the middle of a wrapped field result.)
+        l.hit_toward(np, c.x, c.top + 1.0, from.story, dir).unwrap_or((from, np))
     };
     s.set_page_hint(np);
     apply(s, to, ext);
