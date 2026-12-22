@@ -1299,3 +1299,49 @@ fn a_catalogue_too_large_to_be_read_back_is_not_kept() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Have the font file at `path` rewritten with `bytes` as `db` next reads a font file.
+fn rewrite_as_it_reads(db: &FontDb, path: &Path, bytes: Vec<u8>) {
+    let path = path.to_path_buf();
+    *db.files.read_hook.lock().unwrap() = Some(Box::new(move || std::fs::write(&path, &bytes).unwrap()));
+}
+
+#[test]
+fn a_font_rewritten_before_or_as_it_is_first_read_waits_for_the_next_start() {
+    // Another font is written over the file since the start, or just as the file, found to be the
+    // one listed, is read: it isn't used for the font listed, nor listed itself until then.
+    for as_read in [false, true] {
+        let dir = temp_dir(&format!("rewritten-{as_read}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+        restart(&dir);
+        let (db, _, _) = restart(&dir);
+        let other = renamed("SourceSans3-Bold.ttf", "Replaced Sans");
+        if as_read {
+            rewrite_as_it_reads(&db, &dir.join("a.ttf"), other);
+        } else {
+            std::fs::write(dir.join("a.ttf"), other).unwrap();
+        }
+        assert_eq!(db.face("Userfont 00001", "Italic").family, super::super::FALLBACK_FAMILY);
+        assert!(db.user_fonts().is_empty(), "as it is read: {as_read}");
+        assert_eq!(restart(&dir).0.face("Replaced Sans", "Bold").family, "Replaced Sans");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_font_rewritten_before_a_start_reads_it_is_listed_as_it_was_read() {
+    // The start has looked at both files' sizes and times when, as it reads the first, another font
+    // is written over the second: the description it makes of that one goes with the file it read,
+    // so the font can be used at once.
+    let dir = temp_dir("rewritten-at-start");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    std::fs::write(dir.join("b.ttf"), numbered(2)).unwrap();
+    let db = db();
+    rewrite_as_it_reads(&db, &dir.join("b.ttf"), renamed("SourceSans3-Bold.ttf", "Replaced Sans"));
+    assert_eq!(db.load_user_fonts(&dir).0.len(), 2);
+    assert_eq!(db.face("Replaced Sans", "Bold").family, "Replaced Sans");
+    assert_eq!(reads(&restart(&dir).0), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -390,16 +390,34 @@ pub(super) fn reseal(dir: &Path) {
     std::fs::write(&path, sealed).unwrap();
 }
 
-/// Read the font file at `path` whole and check it as an added font is checked
-/// ([`check_faces`](super::check_faces)): its faces, or why it can't be used, or an error reading
-/// it now.
-pub(super) fn scan(path: &Path, shared: &FileShared) -> std::io::Result<Result<Vec<FaceRecord>, String>> {
+/// The font file at `path` as plain OpenType bytes, and its stamp: read through one handle, so both
+/// are the same file's, whatever takes its name meanwhile. An error when its stamp isn't `listed`
+/// (if there is one), or changes while it is read.
+fn read_font(path: &Path, listed: Option<Stamp>, shared: &FileShared) -> Result<(Vec<u8>, Option<Stamp>), UserFontError> {
+    let unusable = |e: std::io::Error| UserFontError::Unusable(e.to_string());
+    let changed = || UserFontError::Unusable("the file changed since it was added".into());
+    let file = std::fs::File::open(path).map_err(unusable)?;
+    let stamp = Stamp::of(&file.metadata().map_err(unusable)?);
+    if listed.is_some() && stamp != listed {
+        return Err(changed());
+    }
     shared.count_read();
-    let bytes = std::fs::read(path)?;
-    Ok(decode_owned(bytes)
-        .and_then(|sfnt| super::check_faces(FontBytes::Owned(Arc::new(sfnt))))
-        .map(|faces| faces.iter().map(FaceRecord::of).collect())
-        .map_err(|e| e.to_string()))
+    let mut bytes = Vec::new();
+    // A byte past the limit, so that a larger file is refused for its size.
+    (&file).take(MAX_FONT_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(unusable)?;
+    if Stamp::of(&file.metadata().map_err(unusable)?) != stamp {
+        return Err(changed());
+    }
+    Ok((decode_owned(bytes)?, stamp))
+}
+
+/// Read the font file at `path` whole and check it as an added font is checked
+/// ([`check_faces`](super::check_faces)): its faces, and the stamp of the file they are of, or why
+/// it can't be used.
+pub(super) fn scan(path: &Path, shared: &FileShared) -> Result<(Vec<FaceRecord>, Option<Stamp>), UserFontError> {
+    let (sfnt, stamp) = read_font(path, None, shared)?;
+    let faces = super::check_faces(FontBytes::Owned(Arc::new(sfnt)))?;
+    Ok((faces.iter().map(FaceRecord::of).collect(), stamp))
 }
 
 /// What an added font's file shares with its database.
@@ -411,12 +429,20 @@ pub(crate) struct FileShared {
     /// Font files read, whole or in part (tests).
     #[cfg(test)]
     pub(super) reads: std::sync::atomic::AtomicUsize,
+    /// Run once, as the next read of a font file begins (tests).
+    #[cfg(test)]
+    pub(super) read_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FileShared {
     fn count_read(&self) {
         #[cfg(test)]
-        self.reads.fetch_add(1, Ordering::Relaxed);
+        {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if let Some(hook) = self.read_hook.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                hook();
+            }
+        }
     }
 }
 
@@ -505,17 +531,7 @@ impl FontFile {
 
     /// The file, if it is still the one it was when listed, as plain OpenType bytes.
     fn read(&self) -> Result<Vec<u8>, UserFontError> {
-        let changed = || UserFontError::Unusable("the file changed since it was added".into());
-        let meta = std::fs::metadata(&self.path).map_err(|e| UserFontError::Unusable(e.to_string()))?;
-        if self.stamp.is_some() && Stamp::of(&meta) != self.stamp {
-            return Err(changed());
-        }
-        if meta.len() > MAX_FONT_FILE_BYTES as u64 {
-            return Err(UserFontError::TooLarge { bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX) });
-        }
-        self.shared.count_read();
-        let bytes = std::fs::read(&self.path).map_err(|e| UserFontError::Unusable(e.to_string()))?;
-        decode_owned(bytes)
+        read_font(&self.path, self.stamp, &self.shared).map(|(sfnt, _)| sfnt)
     }
 
     /// The code points face `index` maps: from the bytes when they are read, otherwise from the

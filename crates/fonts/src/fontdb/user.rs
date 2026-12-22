@@ -684,7 +684,7 @@ impl FontDb {
             } else {
                 Ok(m)
             };
-            let stamp = meta.as_ref().ok().and_then(catalog::Stamp::of);
+            let mut stamp = meta.as_ref().ok().and_then(catalog::Stamp::of);
             // What the file holds: as catalogued while it is the same file, else read and checked
             // now. The catalogue keeps a usable file's faces; a reason to skip a file isn't kept,
             // so the file is read again at the next start and a repair shows.
@@ -692,11 +692,13 @@ impl FontDb {
                 (Err(e), _) => Err(e.to_string()),
                 (Ok(_), Some(entry)) => Ok(entry.faces),
                 (Ok(_), None) => match catalog::scan(&p, &self.files) {
-                    Ok(faces) => {
-                        changed |= faces.is_ok() && stamp.is_some() && catalog::keeps(name);
-                        faces
+                    Ok((faces, read)) => {
+                        // Of the file its faces were read from, which may have changed since the listing.
+                        stamp = read;
+                        changed |= stamp.is_some() && catalog::keeps(name);
+                        Ok(faces)
                     }
-                    Err(e) => Err(UserFontError::Unusable(e.to_string()).to_string()),
+                    Err(e) => Err(e.to_string()),
                 },
             };
             if let Err(why) = &faces {
