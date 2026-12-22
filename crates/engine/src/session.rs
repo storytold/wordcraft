@@ -56,7 +56,7 @@ pub struct Session {
     /// there) it is dropped (see [`Self::waiting`]). `None` for formatting picked at the caret.
     pub(crate) pending_at: Option<Pos>,
     /// Last highlighter choice for the shortcut; palette state, outside document undo.
-    pub(crate) last_highlight: wordcraft_doc::props::Highlight,
+    pub last_highlight: wordcraft_doc::props::Highlight,
     pub path: Option<std::path::PathBuf>,
     /// How `path` looked on disk (size and modified time) when the document was read from it or
     /// last saved to it: AutoSave writes it only while it still looks so (#7069). `None` when the

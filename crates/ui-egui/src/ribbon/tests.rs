@@ -1205,6 +1205,47 @@ fn a_colour_buttons_bar_is_the_only_colour_on_it_and_follows_a_change() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// #1282: on the Quick Access Toolbar and in a custom group, Highlight and Highlighter show the colour that a click
+/// applies, as on the ribbon, and follow a change of it. Shading shows none there, since a click takes shading off.
+#[test]
+fn colour_buttons_on_the_toolbar_and_in_a_custom_group_show_the_colour_a_click_applies() {
+    let commands = ["format.highlight", "draw.highlighter", "para.shading"];
+    let toolbar = commands.map(|id| json!({"qatAdd": id})).to_vec();
+    let mut group = vec![json!({"newTab": {"name": "Mine"}}), json!({"newGroup": {"tab": "Mine", "name": "Colours"}})];
+    group.extend(commands.map(|id| json!({"add": {"tab": "Mine", "group": "Colours", "command": id}})));
+    // More than three commands are small buttons in columns.
+    let mut columns = group.clone();
+    columns.push(json!({"add": {"tab": "Mine", "group": "Colours", "command": "format.bold"}}));
+    let _gpu = crate::table_resize::tests::gpu_turn();
+    let mut wrong = Vec::new();
+    for (place, tab, customize) in
+        [("on the toolbar", "View", toolbar), ("in a custom group", "Mine", group), ("in a custom group of four", "Mine", columns)]
+    {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        for params in customize {
+            app.run("tools.customizeRibbon", params).unwrap();
+        }
+        app.run("ui.tab", json!({"tab": tab})).unwrap();
+        let mut h = app_harness(app, vec2(1440.0, 500.0));
+        for (name, hex, color) in RED_AND_GREEN {
+            // Set in the state, so that nothing else tells the window to draw again. Its own last highlight colour stays
+            // yellow, as after a pick in another window.
+            let app = h.state_mut();
+            app.session.last_highlight = wordcraft_doc::props::Highlight::from_ooxml(name);
+            app.canvas.last_shading = hex.into();
+            app.session.view.draw.highlighter.color = wordcraft_doc::Rgb::parse(hex).unwrap();
+            crate::test_harness::frames(&mut h, 3);
+            for (button, shown) in [("Text Highlight Color", vec![color]), ("Highlighter", vec![color]), ("Shading", vec![])] {
+                let painted = bars(&mut h, button);
+                if painted != shown {
+                    wrong.push(format!("{button} {place} in {name} has bars in {painted:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A document with two tracked insertions, "new " at the start and " end" at the end, and the
 /// caret on the first one.
 fn two_tracked_insertions() -> WordApp {

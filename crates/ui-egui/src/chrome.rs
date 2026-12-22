@@ -323,6 +323,9 @@ impl WordApp {
         self.session.author.hash(&mut h);
         self.session.user_initials().hash(&mut h);
         self.session.ribbon.qat().hash(&mut h);
+        // The colours that the Quick Access Toolbar's icons show (`colors::command_icon`).
+        self.session.last_highlight.hash(&mut h);
+        self.session.view.draw.highlighter.color.hash(&mut h);
         std::sync::Arc::as_ptr(&self.session.registry).hash(&mut h);
         self.ui.language.hash(&mut h);
         self.ui.quick_access_toolbar.hash(&mut h);
@@ -415,6 +418,7 @@ impl WordApp {
         self.session.also_selected.len().hash(&mut h);
         self.session.column_mode.hash(&mut h);
         self.session.column.is_some().hash(&mut h);
+        self.session.last_highlight.hash(&mut h);
         self.canvas.last_font_color.hash(&mut h);
         self.canvas.last_shading.hash(&mut h);
         self.canvas.last_highlight.hash(&mut h);

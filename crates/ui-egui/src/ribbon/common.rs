@@ -20,7 +20,7 @@ use craft::ui::text::NumberField;
 use serde_json::Value;
 
 use super::{Ui, WordApp, json};
-use crate::icons;
+use crate::colors::command_icon;
 use crate::undo_marks::apply_edits;
 
 /// The arrow after the label of a ribbon menu button: the small filled triangle of the old ribbon.
@@ -142,12 +142,12 @@ pub(super) fn custom_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, groups: 
     for g in groups {
         let ids: Vec<&'static str> = g.commands.iter().filter_map(|id| app.session.registry.get(id).map(|s| s.id)).collect();
         let Some(first) = ids.first() else { continue };
-        let group = RibbonGroup::new(&g.name, g.name.clone(), icons::for_command(first));
+        let group = RibbonGroup::new(&g.name, g.name.clone(), command_icon(app, first));
         row.group(group, |ui| {
             if ids.len() <= 3 {
                 Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
                     for id in &ids {
-                        Button::command(CommandRef::new(*id)).icon(icons::for_command(id)).arrangement(Arrangement::Stacked).show(ui);
+                        Button::command(CommandRef::new(*id)).icon(command_icon(app, id)).arrangement(Arrangement::Stacked).show(ui);
                     }
                 });
                 return;
@@ -156,7 +156,7 @@ pub(super) fn custom_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, groups: 
                 for column in ids.chunks(3) {
                     Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
                         for id in column {
-                            Button::command(CommandRef::new(*id)).icon(icons::for_command(id)).show(ui);
+                            Button::command(CommandRef::new(*id)).icon(command_icon(app, id)).show(ui);
                         }
                     });
                 }

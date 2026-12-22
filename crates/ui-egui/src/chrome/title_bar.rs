@@ -145,7 +145,7 @@ fn quick_access(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
             let enabled = qat_enabled(&ctx, app, id);
             // Tool glyphs: the old toolbar drew its icons at the standard icon side, not a small glyph.
             let mut button =
-                IconButton::command(crate::icons::for_command(id), CommandRef::new(id.as_str())).glyphs(GlyphRole::Tool).enabled(enabled);
+                IconButton::command(crate::colors::command_icon(app, id), CommandRef::new(id.as_str())).glyphs(GlyphRole::Tool).enabled(enabled);
             if id == "edit.undo" {
                 button = button.tooltip(TooltipSpec::new(crate::i18n::prefixed("Undo", app.session.undo_label().unwrap_or(""))));
             }

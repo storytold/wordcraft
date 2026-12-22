@@ -6,10 +6,9 @@ use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Divider;
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::menu::{Menu, MenuItem};
-use craft::ui::primitives::{IconMark, IconSpec};
+use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::overlay::close_popups;
-use craft::ui::style::DataColor;
 
 use super::arrange::{align_menu, group_menu, rotate_menu, rotation_field, wrap_menu};
 use wordcraft_engine::cmd::objects::drawn_frame_size;
@@ -85,10 +84,8 @@ pub(super) fn shape_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     row.group(RibbonGroup::new("shape.styles", tl!("Shape Styles"), IconId::new("wordcraft.more").into()), |ui| {
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             // The bar shows the shape's fill, which the menu changes; a shape without a fill has no bar.
-            let mut icon = IconSpec::svg(IconId::new("shading"));
-            if let Some(wordcraft_doc::Rgb(r, g, b)) = fill.as_ref().map(wordcraft_doc::fill::Fill::main_color) {
-                icon = icon.with_mark(IconMark::bar(DataColor::new(egui::Color32::from_rgb(r, g, b))));
-            }
+            let color = fill.as_ref().map(|fill| crate::colors::color32(fill.main_color()));
+            let icon = crate::colors::with_bar(IconSpec::svg(IconId::new("shading")), color);
             menu_button(ui, Button::new(tl!("Shape Fill")).icon(icon), tl!("Shape Fill"), Some("shape.fill"), |ui, _| {
                 MenuItem::command(CommandRef::with_params("shape.fill", json!({"color": null}))).label(tl!("No Color")).show(ui);
                 crate::colors::menu(ui, app, Target::cmd("shape.fill"));
