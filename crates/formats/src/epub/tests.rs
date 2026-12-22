@@ -135,7 +135,9 @@ fn pictures_are_packaged_once() {
     // One red pixel.
     let png = craft_flow::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC").unwrap();
     let mut d = document(vec![para("Pictures", "Normal")]);
-    for (data, alt) in [(png.clone(), "red"), (png, "red"), (b"not a picture".to_vec(), "a map")] {
+    let mut damaged = png.clone();
+    damaged.truncate(45);
+    for (data, alt) in [(png.clone(), "red"), (png, "red"), (b"not a picture".to_vec(), "a map"), (damaged, "a chart")] {
         let media = d.add_media(data, "png");
         let image = InlineObject::Image {
             media,
@@ -152,7 +154,7 @@ fn pictures_are_packaged_once() {
     let (epub, pages) = book(&d);
     assert_eq!(epub.package.manifest.iter().filter(|i| i.media_type.starts_with("image/")).count(), 1);
     assert_eq!(pages[0].matches("src=\"images/").count(), 2, "{}", pages[0]);
-    assert!(pages[0].contains("[a map]") && !pages[0].contains("base64"), "{}", pages[0]);
+    assert!(pages[0].contains("[a map]") && pages[0].contains("[a chart]") && !pages[0].contains("base64"), "{}", pages[0]);
 }
 
 /// What a crop hides isn't in the package: the picture's file holds only the part shown, in a
@@ -220,4 +222,63 @@ fn svg_pictures_stay_out() {
     let (epub, pages) = book(&d);
     assert!(!epub.package.manifest.iter().any(|i| i.media_type.starts_with("image/")));
     assert!(pages[0].contains("[a logo]") && !pages[0].contains("script"), "{}", pages[0]);
+}
+
+/// A paragraph style reaches notes and table cells as it does the body.
+#[test]
+fn styles_reach_notes_and_tables() {
+    let mut d = document(vec![para("Claim", "Normal")]);
+    let styles = Arc::make_mut(&mut d.styles);
+    let mut aside = styles.get("Normal").unwrap().clone();
+    (aside.id, aside.name) = ("Aside".into(), "Aside".into());
+    (aside.para.align, aside.chr.italic) = (Some(wordcraft_doc::Align::Center), Some(true));
+    styles.styles.push(aside);
+    let id = d.add_part(PartKind::Footnote, vec![para("proof", "Aside")]);
+    d.insert_object(&Pos::body(0, 5), InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() }, &Default::default()).unwrap();
+    let mut table = wordcraft_doc::Table::new(1, 1, 100.0);
+    table.rows[0].cells[0].blocks = vec![para("cell", "Aside")];
+    d.body.push(Arc::new(Block::Table(table)));
+    let (mut epub, pages) = book(&d);
+    assert!(pages[0].contains("<em>proof</em>") && pages[0].contains("<em>cell</em>"), "{}", pages[0]);
+    let css = String::from_utf8(epub.read("OEBPS/style.css").unwrap().unwrap()).unwrap();
+    let cell = pages[0].split("<td").nth(1).unwrap().split("cell").next().unwrap();
+    assert!(css.contains("text-align: center") && cell.contains("center"), "{css}{}", pages[0]);
+}
+
+/// A list a page break or a paragraph interrupts goes on counting.
+#[test]
+fn an_interrupted_list_goes_on_counting() {
+    let mut d = crate::import("html", b"<ol><li>one</li><li>two</li><li>three</li><li>four</li></ol>").unwrap().unwrap();
+    if let Block::Para(p) = Arc::make_mut(&mut d.body[2]) {
+        p.props.page_break_before = Some(true);
+    }
+    d.body.insert(3, para("Between", "Normal"));
+    let (_, pages) = book(&d);
+    assert!(pages[0].contains("<ol>"), "{}", pages[0]);
+    assert!(pages[1].contains("<ol start=\"3\">") && pages[1].contains("<ol start=\"4\">"), "{}", pages[1]);
+}
+
+/// Text that reads like a size in an address is left alone.
+#[test]
+fn addresses_are_kept_as_written() {
+    let mut p = Paragraph::with_text("web", CharProps { link: Some("https://example.com/font-size:22pt".into()), ..Default::default() });
+    p.runs[0].props.size = Some(22.0);
+    let (_, pages) = book(&document(vec![para_block(p)]));
+    assert!(pages[0].contains("https://example.com/font-size:22pt") && pages[0].contains("rem"), "{}", pages[0]);
+}
+
+/// With personal information removed, the book says nothing about its author: its identifier is
+/// the same whoever wrote it.
+#[test]
+fn the_author_can_be_left_out() {
+    let identifier = |author: &str, remove: bool| {
+        let mut d = document(vec![para("Text", "Normal")]);
+        d.core.creator = author.into();
+        d.settings.remove_personal_info = remove;
+        let (epub, _) = book(&d);
+        assert_eq!(epub.package.creators.is_empty(), remove);
+        epub.package.identifier.clone()
+    };
+    assert_eq!(identifier("Ann", true), identifier("Bo", true));
+    assert_ne!(identifier("Ann", false), identifier("Bo", false));
 }

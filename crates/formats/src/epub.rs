@@ -17,11 +17,13 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use craft_epub::{Book, Metadata, Nav, NavItem, Resource};
-use craft_flow::{FBlock, Flow, FlowOpts, Fmt, Img, Inline, Kind, ListLabels, Para, base64_decode};
+use craft_flow::{FBlock, Flow, FlowOpts, Fmt, Img, Inline, Kind, Para, base64_decode};
 use craft_html::doc::{esc, export_flow, inlines_html};
+use craft_wordmodel::numbering::{Counters, Numbering};
 use craft_wordmodel::para::InlineObject;
 use craft_wordmodel::props::Align;
-use craft_wordmodel::{Block, Rgb};
+use craft_wordmodel::walk::each_para_mut;
+use craft_wordmodel::{Block, Rgb, symbol_fonts};
 use wordcraft_doc::Document;
 use wordcraft_geom::picture;
 
@@ -60,7 +62,7 @@ pub fn export(doc: &Document) -> Result<Vec<u8>, String> {
     crop_pictures(&mut shared);
     let opts = FlowOpts { notes: true, boxes: true, lists: true, highlights: true, numbering: true, numbered_headings: true, ..Default::default() };
     let mut flow = craft_flow::from_doc_with(&shared, opts);
-    label_headings(&mut flow.blocks, &shared.numbering);
+    number_paragraphs(&mut flow.blocks, &shared.numbering);
 
     let lang = shared.styles.default_chr.lang.as_deref().unwrap_or("en").replace('_', "-");
     let title = title(&flow);
@@ -97,12 +99,15 @@ pub fn export(doc: &Document) -> Result<Vec<u8>, String> {
     // The same document keeps its identifier from one export to the next: its title, author and
     // creation date stay. Without a creation date, its text tells it from other documents.
     let seed = if core.created.is_empty() { bodies.concat() } else { core.created.clone() };
+    // The settings may ask for the author to be left out: of the identifier too, which a guessed
+    // name could be checked against.
+    let author = if shared.settings.remove_personal_info { "" } else { core.creator.as_str() };
     let book = Book {
         metadata: Metadata {
-            identifier: craft_epub::urn_uuid(&format!("{title}\n{}\n{seed}", core.creator)),
+            identifier: craft_epub::urn_uuid(&format!("{title}\n{author}\n{seed}")),
             title,
             language: lang.clone(),
-            creators: if shared.settings.remove_personal_info { Vec::new() } else { split(&core.creator, &[';']) },
+            creators: split(author, &[';']),
             subjects: split(&core.keywords, &[',', ';']),
             description: Some(valid_xml(&core.description)),
             modified: [&core.modified, &core.created]
@@ -150,34 +155,51 @@ fn title(flow: &Flow) -> String {
     flow.blocks.iter().find_map(heading).unwrap_or_else(|| "Untitled".into())
 }
 
-/// Put what the body paragraphs' styles give them on the paragraphs themselves: a flow says only
-/// what a paragraph sets directly.
+/// Put what paragraphs' styles give them on the paragraphs themselves, in notes, text boxes and
+/// table cells too: a flow says only what a paragraph sets directly.
 fn apply_styles(doc: &mut craft_wordmodel::Document) {
     let mut body = std::mem::take(&mut doc.body);
+    let mut parts = std::mem::take(&mut doc.parts);
     for block in &mut body {
-        let Block::Para(p) = Arc::make_mut(block) else { continue };
-        let kind = craft_flow::para_kind(doc, p).0;
-        let r = doc.styles.resolve_para(&p.props);
-        p.props.align = Some(r.align);
-        p.props.page_break_before = Some(r.page_break_before);
-        if kind != Kind::Normal {
-            // A heading, quote or code block has the book's style sheet.
-            continue;
-        }
-        p.props.indent_left = Some(r.indent_left);
-        p.props.indent_right = Some(r.indent_right);
-        p.props.indent_first = Some(r.indent_first);
-        p.props.space_before = Some(r.space_before);
-        p.props.space_after = Some(r.space_after);
-        let style = p.props.style.clone();
-        for run in &mut p.runs {
-            let c = doc.styles.resolve_char(style.as_deref(), &run.props);
-            run.props.bold = Some(c.bold);
-            run.props.italic = Some(c.italic);
+        // Only the body's own paragraphs start pages.
+        let own = matches!(**block, Block::Para(_));
+        each_para_mut(Arc::make_mut(block), 0, &mut |p| {
+            if own {
+                p.props.page_break_before = Some(doc.styles.resolve_para(&p.props).page_break_before);
+            }
+            apply_style(doc, p, true);
+        });
+    }
+    for block in parts.values_mut().flat_map(|part| &mut part.blocks) {
+        // The style sheet gives notes their text size.
+        each_para_mut(Arc::make_mut(block), 0, &mut |p| apply_style(doc, p, false));
+    }
+    doc.body = body;
+    doc.parts = parts;
+}
+
+fn apply_style(doc: &craft_wordmodel::Document, p: &mut craft_wordmodel::Paragraph, size: bool) {
+    let kind = craft_flow::para_kind(doc, p).0;
+    let r = doc.styles.resolve_para(&p.props);
+    p.props.align = Some(r.align);
+    if kind != Kind::Normal {
+        // A heading, quote or code block has the book's style sheet.
+        return;
+    }
+    p.props.indent_left = Some(r.indent_left);
+    p.props.indent_right = Some(r.indent_right);
+    p.props.indent_first = Some(r.indent_first);
+    p.props.space_before = Some(r.space_before);
+    p.props.space_after = Some(r.space_after);
+    let style = p.props.style.clone();
+    for run in &mut p.runs {
+        let c = doc.styles.resolve_char(style.as_deref(), &run.props);
+        run.props.bold = Some(c.bold);
+        run.props.italic = Some(c.italic);
+        if size {
             run.props.size = Some(c.size);
         }
     }
-    doc.body = body;
 }
 
 /// Cut each cropped picture's file down to what the document shows of it. A package's pictures can
@@ -239,19 +261,26 @@ fn cut_picture(data: &[u8], crop: [f32; 4]) -> Option<(Vec<u8>, &'static str)> {
     picture::encode_png(&part).ok().map(|d| (d, "png"))
 }
 
-/// Write each numbered heading's number into its text: XHTML headings have none of their own.
-fn label_headings(blocks: &mut [FBlock], numbering: &craft_wordmodel::numbering::Numbering) {
-    let mut labels = ListLabels::new(numbering);
+/// Write each numbered heading's number into its text, as XHTML headings have none of their own,
+/// and give each other list paragraph its own number to start from: a list that goes on in another
+/// chapter, or after a paragraph that isn't in it, is a new `ol` there.
+fn number_paragraphs(blocks: &mut [FBlock], numbering: &Numbering) {
+    let mut counters = Counters::default();
     for block in blocks {
         let FBlock::Para(p) = block else { continue };
-        let Some(li) = p.list else { continue };
-        // Every list paragraph is counted, as a list of its own may share the headings' numbering.
-        let label = labels.label(&li);
-        if matches!(p.kind, Kind::Heading(_) | Kind::Title) {
-            p.list = None;
-            if let Some(label) = label.filter(|l| !l.is_empty()) {
-                p.inlines.insert(0, Inline::Text(format!("{label} "), Fmt::default()));
+        let Some(li) = &mut p.list else { continue };
+        let Some((label, level)) = counters.next_label(numbering, li.num, li.level) else { continue };
+        if !matches!(p.kind, Kind::Heading(_) | Kind::Title) {
+            if let Some(n) = counters.values(numbering, li.num).and_then(|v| v.get(usize::from(li.level)).copied()) {
+                li.start = n;
             }
+            continue;
+        }
+        p.list = None;
+        // A bullet may be a glyph of a symbol font.
+        let label = level.chr.font.as_deref().map_or(label.clone(), |font| symbol_fonts::map_text(font, &label));
+        if !label.is_empty() {
+            p.inlines.insert(0, Inline::Text(format!("{label} "), Fmt::default()));
         }
     }
 }
@@ -552,20 +581,16 @@ impl Writer {
         if let Some(path) = self.image_paths.get(&img.data) {
             return path.clone();
         }
-        let kept = match craft_flow::sniff_image(&img.data).filter(|_| picture::dimensions(&img.data).is_some()) {
-            Some("png") => Some(("png", "image/png")),
-            Some("jpeg") => Some(("jpg", "image/jpeg")),
-            Some("gif") => Some(("gif", "image/gif")),
-            // WebP is a core type only since EPUB 3.3.
-            _ => None,
-        };
-        let packed = match kept {
-            Some((ext, media_type)) => Some((ext, media_type, img.data.clone())),
-            None => {
-                let png = picture::decode(&img.data, DECODE_BUDGET).ok().and_then(|i| picture::encode_png(&i).ok());
-                png.map(|png| ("png", "image/png", Arc::new(png)))
-            }
-        };
+        // Decoded even when its file is kept: a header alone doesn't tell that a picture shows.
+        let packed = picture::decode(&img.data, DECODE_BUDGET).ok().and_then(|decoded| {
+            Some(match craft_flow::sniff_image(&img.data) {
+                Some("png") => ("png", "image/png", img.data.clone()),
+                Some("jpeg") => ("jpg", "image/jpeg", img.data.clone()),
+                Some("gif") => ("gif", "image/gif", img.data.clone()),
+                // WebP is a core type only since EPUB 3.3.
+                _ => ("png", "image/png", Arc::new(picture::encode_png(&decoded).ok()?)),
+            })
+        });
         let path = packed.map(|(ext, media_type, data)| {
             let path = format!("images/img{}.{ext}", self.images.len() + 1);
             self.images.push((path.clone(), media_type, data));
@@ -627,10 +652,13 @@ fn image_tag(tag: &str) -> String {
 
 /// `tag` with its `font-size` in points as a multiple of the reader's text size.
 fn relative_size(tag: &str, base: f32) -> std::borrow::Cow<'_, str> {
-    let sized = tag.split_once("font-size:").and_then(|(before, size)| {
+    // The writer states a size only in a `style`, whose value, as any, has no quotation marks.
+    let sized = tag.split_once(" style=\"").and_then(|(name, style)| {
+        let (style, rest) = style.split_once('"')?;
+        let (before, size) = style.split_once("font-size:")?;
         let (pt, after) = size.split_once("pt")?;
         let pt: f32 = pt.parse().ok()?;
-        Some(format!("{before}font-size:{}rem{after}", number((pt / base).clamp(0.5, 6.0))))
+        Some(format!("{name} style=\"{before}font-size:{}rem{after}\"{rest}", number((pt / base).clamp(0.5, 6.0))))
     });
     sized.map_or(tag.into(), Into::into)
 }
