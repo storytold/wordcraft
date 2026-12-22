@@ -1300,7 +1300,7 @@ fn double_click_switches_between_header_and_footer() {
 #[test]
 fn only_web_and_email_links_are_followed() {
     for ok in ["https://example.com/a?b#c", "http://example.com", "HTTPS://EXAMPLE.COM", "mailto:someone@example.com"] {
-        assert!(is_followable_link(ok), "{ok}");
+        assert!(followable_link(ok).is_some(), "{ok}");
     }
     for bad in [
         "file:///etc/passwd",
@@ -1316,8 +1316,55 @@ fn only_web_and_email_links_are_followed() {
         "",
         "example.com",
     ] {
-        assert!(!is_followable_link(bad), "{bad:?}");
+        assert!(followable_link(bad).is_none(), "{bad:?}");
     }
+    // Desktop: `webbrowser` would open these as local file paths (#3732).
+    #[cfg(not(target_arch = "wasm32"))]
+    for bad in ["https://example.com:99999/", "https://"] {
+        assert!(followable_link(bad).is_none(), "{bad:?}");
+    }
+}
+
+/// #3732: Ctrl/⌘+click opens the parsed link, not the document's string: scheme and host
+/// lower-cased, `|` percent-encoded.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ctrl_click_opens_the_parsed_link() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("See here")), Default::default());
+    a.run("select.text", json!({"text": "here"})).unwrap();
+    a.run("insert.link", json!({"url": "HTTPS://Example.com/a|b"})).unwrap();
+    a.run("caret.docEnd", json!({})).unwrap();
+    // Read each frame's OpenUrl commands inside the frame.
+    let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let seen = opened.clone();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        move |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+            seen.borrow_mut().extend(ctx.output(|o| {
+                o.commands
+                    .iter()
+                    .filter_map(|c| match c {
+                        egui::OutputCommand::OpenUrl(o) => Some(o.url.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    // Between the link's "e" and "r".
+    let c = h.state_mut().session.layout().caret(&Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 6 }).unwrap();
+    let at = screen(&mut h, c.x, c.top + c.height / 2.0);
+    h.event(egui::Event::PointerMoved(at));
+    h.app_frame();
+    let press = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::COMMAND };
+    h.event_modifiers(press, egui::Modifiers::COMMAND);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    steps(&mut h, 3);
+    assert_eq!(*opened.borrow(), ["https://example.com/a%7Cb"]);
 }
 
 /// Ctrl+click on a link to a bookmark puts the caret at the bookmark's start, as Word does;
@@ -3713,6 +3760,54 @@ fn the_caret_blinks_only_while_the_window_is_active() {
     h.event(egui::Event::WindowFocused(true));
     h.app_frame();
     assert!(next_frame(&h) <= blink, "active again, the caret blinks again");
+}
+
+/// #7674: the shell's measuring run (egui's sizing pass) shows the page in a body without the slots around it, and places
+/// no pages. The page keeps what the window shows, so the real pass after it finds nothing moved and asks for no frame;
+/// stored, the measured body made every pass after a measuring run ask for another, sixty frames a second.
+#[test]
+fn a_measuring_run_leaves_the_page_as_the_window_shows_it() {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static MEASURE: Cell<bool> = const { Cell::new(false) };
+    }
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            if MEASURE.get() {
+                // As the shell measures a slot: the body without the status bar's height, in a pass that draws nothing.
+                let mut rect = ui.max_rect();
+                rect.max.y -= 24.0;
+                ui.scope_builder(egui::UiBuilder::new().sizing_pass().max_rect(rect), |ui| crate::canvas::show(app, ui));
+            }
+            app.ui(ui);
+        },
+        a,
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    let next_frame = |h: &H| h.output().viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |viewport| viewport.repaint_delay);
+    let settle = |h: &mut H| {
+        for _ in 0..12 {
+            h.app_frame();
+            if next_frame(h) > Duration::ZERO {
+                break;
+            }
+        }
+    };
+    settle(&mut h);
+    assert!(next_frame(&h) > Duration::ZERO, "the page settles");
+
+    MEASURE.set(true);
+    h.app_frame();
+    h.app_frame();
+    MEASURE.set(false);
+    assert!(next_frame(&h) > Duration::ZERO, "a real pass after a measuring run asks for no frame at once: {:?}", next_frame(&h));
 }
 
 /// #8451: when the caret does not animate (software drawing under System, or the caret animation
