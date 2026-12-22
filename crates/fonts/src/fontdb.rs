@@ -95,7 +95,7 @@ pub struct FontDb {
     fallbacks: RwLock<FallbackCache>,
     run_fallbacks: RwLock<RunFallbackCache>,
     diagram_fallbacks: RwLock<DiagramFallbackCache>,
-    /// The lowercased [`FontDb::families`] ([`FontDb::family_set`]), with the state it was built from.
+    /// The lowercased names [`FontDb::has_family`] accepts ([`FontDb::family_set`]), with the state it was built from.
     family_set: Mutex<Option<catalog::FamilySetMemo>>,
     #[cfg(test)]
     diagram_searches: std::sync::atomic::AtomicU64,

@@ -58,6 +58,22 @@ impl WordApp {
         if matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
             crate::dialogs_smart_art::close_typing_run(self);
         }
+        // A refused Word conversion must also leave a pending edit in the comment pane untouched.
+        if matches!(id, "file.save" | "file.saveAs") && self.session.doc.has_radio_controls() {
+            let target = params.get("path").and_then(Value::as_str).map(str::to_owned).or_else(|| {
+                if self.browser_saves() {
+                    Some(self.web_save_name(id))
+                } else {
+                    self.session.path.as_ref().filter(|_| id == "file.save").map(|path| path.to_string_lossy().into_owned())
+                }
+            });
+            if let Some(target) = target
+                && let Err(error) = wordcraft_engine::cmd::file::radio_export_warning(&self.session.doc, &target, &params)
+            {
+                self.status(error.clone());
+                return Err(error);
+            }
+        }
         // Comment text still being typed is written first, so a save or export has it and a
         // close, New or Open counts it as a change (#1348). A draft the document refuses is not
         // part of it: saving and exporting go on without it (the refusal stays on the status
@@ -292,6 +308,7 @@ impl WordApp {
             // `copy` (File › Export, #6131) writes a copy: the document keeps its unsaved changes,
             // its name and its save stamps, as for a PDF.
             let as_copy = self.copy_save(id, &name, &params)?;
+            let radio_warning = wordcraft_engine::cmd::file::radio_export_warning(&self.session.doc, &name, &params)?;
             // A save with a password encrypts this and later saves (`file.save`'s `password`).
             if matches!(id, "file.save" | "file.saveAs")
                 && let Some(pw) = params.get("password").filter(|v| !v.is_null())
@@ -397,7 +414,11 @@ impl WordApp {
                 undo_stamp,
                 embedded_file: false,
             });
-            return Ok(json!({"downloaded": name, "bytes": len, "pendingSave": pending}));
+            let mut result = json!({"downloaded": name, "bytes": len, "pendingSave": pending});
+            if let Some(warning) = radio_warning {
+                result["warning"] = json!(warning);
+            }
+            return Ok(result);
         }
         let document = self.session.document_id();
         let body_epoch = self.session.ime_body_epoch();
@@ -766,6 +787,65 @@ impl WordApp {
         log::warn!("dropped a request for document {document}, which no window shows: {req}");
     }
 
+    /// `ui.highlighter {"color"?, "value"?}` (#6461).
+    fn highlighter_command(&mut self, p: &Value) -> Result<Value, String> {
+        let value = match p.get("value") {
+            None => None,
+            Some(v) => Some(v.as_bool().ok_or("`value` must be a boolean")?),
+        };
+        // `value: false` needs no colour, so an unknown one doesn't keep the mode on.
+        if value == Some(false) {
+            self.canvas.highlighter = None;
+            return Ok(json!({"active": false}));
+        }
+        let name = match p.get("color") {
+            None => self.canvas.last_highlight.clone(),
+            Some(v) => v.as_str().ok_or("`color` must be a string")?.to_string(),
+        };
+        let h = colors::highlight_named(&name).ok_or_else(|| format!("unknown highlight colour `{name}`"))?;
+        if value.is_none() && self.canvas.highlighter.is_some() {
+            self.canvas.highlighter = None;
+        } else if !command_enabled(self, "format.highlight") {
+            // Highlighting is refused here (a protected document, say): the mode would only draw
+            // a pen that highlights nothing.
+            return Err("Text Highlight Color is not available here".into());
+        } else if value.is_none() && !self.session.sel.is_collapsed() {
+            self.run("format.highlight", json!({"color": h.ooxml()}))?;
+        } else {
+            self.canvas.highlighter = Some(h.ooxml().to_string());
+        }
+        Ok(json!({"active": self.canvas.highlighter.is_some()}))
+    }
+
+    /// `ui.recoveryReclaim`: no `answer` opens the reclaim confirmation; `answer`
+    /// (`reclaim` or `cancel`) answers it.
+    fn recovery_reclaim_command(&mut self, answer: Option<&str>) -> Result<Value, String> {
+        let Some(answer) = answer else {
+            let count = self.session.recovery_retained_backup_count();
+            dialogs::prompts::open_reclaim_backups(self, count as u64);
+            return Ok(json!({"pending": "reclaimBackups"}));
+        };
+        let Some(id) = dialogs::prompts::pending_reclaim_backups(self) else {
+            return Err("no backup reclaim is pending".into());
+        };
+        let Some(ctx) = self.ctx.clone() else {
+            return Err("no window to answer in".into());
+        };
+        match answer {
+            "cancel" => {
+                self.dialog_host.cancel_by_id(&ctx, id);
+            }
+            "reclaim" => {
+                if let Some(prompt) = self.dialog_host.get_mut_by_id::<dialogs::host::Keyed<craft::ui::dialog::StandardPrompt>>(id) {
+                    prompt.inner_mut().set_choice(craft::ui::dialog::PromptChoice::Proceed);
+                }
+                self.dialog_host.confirm_by_id(&ctx, id);
+            }
+            _ => return Err("`answer` must be reclaim or cancel".into()),
+        }
+        Ok(json!({"answered": answer}))
+    }
+
     /// Commands that live in the UI layer.
     pub(crate) fn ui_command(&mut self, id: &str, p: &Value) -> Option<Result<Value, String>> {
         let s = |k: &str| p.get(k).and_then(Value::as_str);
@@ -774,6 +854,10 @@ impl WordApp {
                 crate::updates_ui::check(self);
                 Value::Null
             }
+            // The ribbon's Text Highlight Color button (#6461): with text selected it highlights
+            // it; with a caret it turns highlighter mode on, and a second click (or Esc) turns it
+            // off, as in Word. `value` turns the mode on or off whatever is selected.
+            "ui.highlighter" => return Some(self.highlighter_command(p)),
             "ui.tab" => {
                 let tab = s("tab").unwrap_or("Home").to_string();
                 if tab == "File" {
@@ -1071,6 +1155,7 @@ impl WordApp {
                     json!({"pending": "discardRecovery"})
                 }
             }
+            "ui.recoveryReclaim" => return Some(self.recovery_reclaim_command(s("answer"))),
             "ui.saveChanges" => {
                 let answer = match s("answer") {
                     Some("save") => CloseAnswer::Save,
@@ -1208,9 +1293,16 @@ impl WordApp {
             }
             "ui.recentClear" => {
                 // Clear the whole list, as Word's registry clear does for recent documents (#2716).
-                let removed = self.ui.recent.len();
-                self.ui.recent.clear();
-                let saved = self.flush_prefs();
+                let cleared = std::mem::take(&mut self.ui.recent);
+                let mut removed = cleared.len();
+                let mut saved = self.flush_prefs();
+                // The save takes in what another WordCraft process opened meanwhile; that comes off
+                // too, with one more save. Whatever that one takes in was saved after the clear.
+                if !self.ui.recent.is_empty() {
+                    removed += self.ui.recent.iter().filter(|p| !cleared.contains(p)).count();
+                    self.ui.recent.clear();
+                    saved = self.flush_prefs();
+                }
                 if !matches!(saved, Some(Err(_))) {
                     self.status(i18n::fmt(tl!("Removed {count} documents from the recent list"), &[("count", &removed.to_string())]));
                 }

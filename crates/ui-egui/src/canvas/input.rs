@@ -6,7 +6,8 @@ use craft::behavior::value::CancelReason;
 use craft::host::target::{Os, Runtime, ShellInfo};
 use craft::pages::ui::{PageBody, PlacedPage};
 use craft::ui::canvas::{CanvasTool, ToolAction, ToolContext, ToolPath, ToolPointer};
-use craft::ui::primitives::Draw;
+use craft::ui::primitives::{Draw, IconMark};
+use craft::ui::style::DataColor;
 
 use super::links::{field_showing_code, follow_link, is_generated_bookmark_link, link_under};
 use super::revision_tip::revision_under;
@@ -53,9 +54,32 @@ impl CanvasState {
 
 /// Paint the selection with the Format Painter's formatting, when it is armed and something is
 /// selected.
-fn apply_format_painter(app: &mut WordApp) {
+fn apply_format_painter(app: &mut WordApp, selected: bool) {
+    // An armed painter takes the release alone: its pointer is the one showing, not the pen.
     if app.session.painter.is_some() {
         let _ = app.run("edit.pasteFormat", json!({}));
+        return;
+    }
+    // Highlighter mode highlights what the pointer selected and stays on, as in Word (#6461):
+    // only when this press and release ran a text selection, so a click that leaves an earlier
+    // selection alone (one in the header or footer band) highlights nothing.
+    if selected {
+        apply_highlighter(app);
+    }
+}
+
+/// In highlighter mode, highlights the selection the pointer just made (#6461). When highlighting
+/// is refused there, the mode goes off and says why, so the pen doesn't go on doing nothing.
+pub(super) fn apply_highlighter(app: &mut WordApp) {
+    let Some(color) = app.canvas.highlighter.clone() else { return };
+    if app.session.sel.is_collapsed() || app.session.painter.is_some() {
+        return;
+    }
+    if let Err(e) = app.run("format.highlight", json!({"color": color})) {
+        app.canvas.highlighter = None;
+        let msg = crate::i18n::fmt(crate::tl!("Highlighter off: {error}"), &[("error", &e)]);
+        app.status(msg.clone());
+        crate::announce::say(app, msg);
     }
 }
 
@@ -194,6 +218,46 @@ impl<'a> PageTextTool<'a> {
         let at = layout.hit(page, x, y, story)?;
         revision_under(&*self.app, layout, page, x, y, &at)
     }
+
+    /// Highlighter mode over page text (not over an object handle, off the page, in the selection
+    /// bar, or while the Format Painter is armed): the colour name and pointer position (#6461).
+    fn highlighter_at(&self, pointer: &ToolPointer) -> Option<(&str, Pos2)> {
+        let name = self.app.canvas.highlighter.as_deref()?;
+        if self.app.session.painter.is_some()
+            || !(pointer.pos.x.is_finite() && pointer.pos.y.is_finite())
+            || ObjectGesture::cursor(&*self.app, &self.layout, self.body, pointer.pos, pointer.mods).is_some()
+            || (pointer.mods.cmd && self.link_at(pointer.pos, !pointer.mods.shift).is_some())
+        {
+            return None;
+        }
+        // Off the paper the pen still follows a drag that began on the page (not one from the
+        // selection bar, which keeps its arrow, as `cursor` shows).
+        let Some((page, x, y)) = page_of(self.body.pages, pointer.pos) else {
+            let held = self.app.canvas.unit_drag.as_ref().map_or(self.app.canvas.dragging, |drag| !drag.from_bar);
+            return held.then_some((name, pointer.pos));
+        };
+        if self.app.session.sel.focus.story == StoryRef::Body && !pointer.mods.alt && self.layout.selection_bar_at(page, x, y).is_some() {
+            return None;
+        }
+        Some((name, pointer.pos))
+    }
+}
+
+/// In highlighter mode (#6461), draws the app's highlight icon with its working point (the nib's
+/// corner) at `p`, the bar under it in the mode's colour (No Color has its own icon and no bar).
+fn paint_highlighter_pen(draw: &Draw<'_>, p: Pos2, name: &str) {
+    /// The icon's side in points, and its working point in the icon's own 20-unit box.
+    const SIDE: f32 = 24.0;
+    const NIB: (f32, f32) = (3.5, 15.0);
+    let (icon_name, bar, _) = crate::colors::highlight_button_appearance(name);
+    let mut icon = crate::icons::for_command(if icon_name == "highlightNoColor" { "format.highlightNoColor" } else { "format.highlight" });
+    if let Some(c) = bar {
+        icon = icon.with_mark(IconMark::bar(DataColor::new(c)));
+    }
+    let icon = icon.color(draw.role(|c| c.overlay.stroke));
+    let scale = SIDE / 20.0;
+    let rect = egui::Rect::from_min_size(egui::pos2(p.x - NIB.0 * scale, p.y - NIB.1 * scale), egui::vec2(SIDE, SIDE));
+    draw.icon(rect, &icon);
 }
 
 impl CanvasTool for PageTextTool<'_> {
@@ -246,6 +310,7 @@ impl CanvasTool for PageTextTool<'_> {
 
     fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         let layout = self.layout.clone();
+        let selected = self.app.canvas.dragging;
         if let Some(g) = self.app.canvas.object_gesture.take() {
             // `false`: a click on the text under a Behind Text object, finished as a text click below.
             if g.release(self.app, &layout, self.body, pointer, cx) {
@@ -269,7 +334,7 @@ impl CanvasTool for PageTextTool<'_> {
         self.app.canvas.dragging = false;
         self.app.canvas.column_drag = None;
         self.app.canvas.unit_drag = None;
-        apply_format_painter(self.app);
+        apply_format_painter(self.app, selected);
     }
 
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
@@ -289,9 +354,14 @@ impl CanvasTool for PageTextTool<'_> {
         self.app.canvas.unit_drag = None;
     }
 
-    fn paint(&self, draw: &Draw<'_>, _cx: &ToolContext<'_>) {
+    fn paint(&self, draw: &Draw<'_>, cx: &ToolContext<'_>) {
         if let Some(g) = self.app.canvas.object_gesture() {
             g.paint(&*self.app, draw, self.body);
+        }
+        if let Some(pointer) = cx.pointer
+            && let Some((name, p)) = self.highlighter_at(&pointer)
+        {
+            paint_highlighter_pen(draw, p, name);
         }
     }
 
@@ -318,6 +388,10 @@ impl CanvasTool for PageTextTool<'_> {
         // A text box's own link only follows when Shift is not held; inner text links follow either way.
         if pointer.mods.cmd && self.link_at(pointer.pos, !pointer.mods.shift).is_some() {
             return Cursor::System(CursorIcon::PointingHand);
+        }
+        // Highlighter mode: hide the system pointer while `paint` draws the highlighter pen (#6461).
+        if self.app.canvas.highlighter.is_some() && pointer.pos.x.is_finite() && pointer.pos.y.is_finite() {
+            return Cursor::Painted(PaintedCursor::Hidden);
         }
         text()
     }
@@ -388,6 +462,7 @@ fn handle_primary_press(
     hf_enter: bool,
 ) -> bool {
     let PagePointer { layout, page, x, y, story, clicks, .. } = *pointer;
+    app.canvas.dragging = false;
     app.canvas.unit_drag = None;
     if clicks <= 1 {
         app.canvas.hf_press_switched = false;
@@ -554,11 +629,12 @@ fn handle_completed_click(app: &mut WordApp, pointer: &PagePointer<'_>) -> bool 
     let PagePointer { layout, page, x, y, story, clicks, .. } = *pointer;
     let released_clicks = if clicks >= 2 { clicks } else { 0 };
     if released_clicks > 0 && app.canvas.unit_drag.as_ref().is_some_and(|d| d.clicks == released_clicks) {
+        let selected = app.canvas.dragging;
         app.canvas.unit_drag = None;
         app.canvas.dragging = false;
         // Double-clicking a word (or triple-clicking a paragraph) with the Format Painter armed
         // paints it, as dragging across it does (#4410).
-        apply_format_painter(app);
+        apply_format_painter(app, selected);
         return true;
     }
     // Double-click in the header/footer area edits it (creating it when the page has none, #960);
@@ -601,12 +677,14 @@ fn handle_completed_click(app: &mut WordApp, pointer: &PagePointer<'_>) -> bool 
             return true;
         }
         let _ = app.run("select.word", json!({}));
-        apply_format_painter(app);
+        // Shift+double-click made no unit drag above, but it selected a word all the same: the
+        // armed Format Painter paints it (#1455) and highlighter mode highlights it.
+        apply_format_painter(app, true);
         return true;
     }
     if clicks >= 3 {
         let _ = app.run("select.paragraph", json!({"cell": true}));
-        apply_format_painter(app);
+        apply_format_painter(app, true);
         return true;
     }
     false
