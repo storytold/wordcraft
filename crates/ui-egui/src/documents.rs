@@ -199,7 +199,12 @@ impl WordApp {
     fn unsaved_documents(&self) -> Vec<u64> {
         let active = self.session.document_id();
         let mut out = Vec::new();
-        if self.has_document() && (self.document_unsaved_by_id(active) || self.document_has_comment_drafts(active)) {
+        let vba_dirty = matches!(
+            &self.dialog,
+            Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e)))
+                if e.document == Some(active) && (e.dirty || !e.parked.is_empty())
+        );
+        if self.has_document() && (self.document_unsaved_by_id(active) || self.document_has_comment_drafts(active) || vba_dirty) {
             out.push(active);
         }
         for d in self.session.documents() {
