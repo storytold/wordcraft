@@ -71,6 +71,19 @@ impl InnerRow {
     }
 }
 
+/// The rows of the tables in a row's cells, by table and number.
+type InnerRows<'r> = std::collections::BTreeMap<(&'r [u32], usize), &'r InnerRow>;
+
+fn inner_rows(row: &RowLayout) -> InnerRows<'_> {
+    row.inner.iter().map(|n| ((n.table.as_slice(), n.row), n)).collect()
+}
+
+/// The rows of `rows` that what is at `path` is in, from the outermost in.
+fn rows_holding<'r>(rows: &InnerRows<'r>, path: &[u32]) -> Vec<&'r InnerRow> {
+    let at = |d: usize| Some((path.get(..d)?, usize::try_from(*path.get(d)?).ok()?));
+    (1..path.len()).filter_map(|d| rows.get(&at(d)?).copied()).collect()
+}
+
 /// A cell of a [`RowLayout`].
 pub struct CellPart {
     /// Top cell margin and visible border band retained on a continuation.
@@ -1110,10 +1123,14 @@ fn inner_rows_going<'a>(
             }
         }
     }
+    let rows = inner_rows(row);
     let mut going = Vec::new();
     for n in &row.inner {
         let Some(band) = bands.get(&(n.table.as_slice(), n.row)) else { continue };
-        let fits = |end: f32| end + n.edge.max(0.0) <= limit + 0.01;
+        // The rows its table is in keep their bottom band and closing border under it too, as
+        // `part_splits` keeps them under its lines.
+        let around: f32 = rows_holding(&rows, &n.table).iter().map(|m| (m.below + m.edge).max(0.0)).sum();
+        let fits = |end: f32| end + n.edge.max(0.0) + around <= limit + 0.01;
         let keeps_part = !n.fixed && n.least.is_none_or(|h| fits(band.top + h)) && band.keeps;
         if band.top < cut && !fits(band.bottom) && !keeps_part {
             going.push(n);
@@ -1162,6 +1179,7 @@ fn cell_tops(cells: &CellItems<'_>, areas: &[Rect]) -> Vec<f32> {
 /// paragraph splits as `line_split`'s `first` says; `None` where whole cells move on.
 fn part_splits(row: &RowLayout, cells: &CellItems<'_>, ends: &[Option<f32>], limit: f32, tops: &[Option<f32>]) -> Vec<Vec<usize>> {
     let bottom = |it: &Placed| text_lines(it).and_then(|(p, l0, l1, y)| crate::item_bottom(y, p, l0, l1));
+    let rows = inner_rows(row);
     cells
         .iter()
         .zip(ends)
@@ -1172,7 +1190,7 @@ fn part_splits(row: &RowLayout, cells: &CellItems<'_>, ends: &[Option<f32>], lim
             let lowest = items.iter().filter_map(bottom).fold(f32::MIN, f32::max);
             let mut nested: std::collections::BTreeMap<(&[u32], usize, u32), f32> = std::collections::BTreeMap::new();
             for (it, b) in items.iter().filter_map(|it| Some((it, bottom(it)?))) {
-                for key in row.inner.iter().filter_map(|n| n.cell_of(lines_path(it))) {
+                for key in rows_holding(&rows, lines_path(it)).into_iter().filter_map(|n| n.cell_of(lines_path(it))) {
                     let lowest = nested.entry(key).or_insert(f32::MIN);
                     *lowest = lowest.max(b);
                 }
@@ -1184,11 +1202,12 @@ fn part_splits(row: &RowLayout, cells: &CellItems<'_>, ends: &[Option<f32>], lim
                     let last = |lowest: f32| bottom(it).filter(|b| l1 == para.lines.len() && *b >= lowest - 0.01);
                     let first = top.is_some_and(|top| y <= top + 0.01);
                     // The innermost row of a table in the cell that holds it.
-                    let Some(n) = row.inner.iter().filter(|n| n.holds(lines_path(it))).max_by_key(|n| n.table.len()) else {
+                    let held = rows_holding(&rows, lines_path(it));
+                    let Some(n) = held.last() else {
                         return line_split(para, (l0, l1), y, limit, end.filter(|_| last(lowest).is_some()), first);
                     };
                     // What the rows it is in keep below it, and where its own cell's content ends.
-                    let below: f32 = row.inner.iter().filter(|n| n.holds(lines_path(it))).map(|n| (n.below + n.edge).max(0.0)).sum();
+                    let below: f32 = held.iter().map(|n| (n.below + n.edge).max(0.0)).sum();
                     let end =
                         n.cell_of(lines_path(it)).and_then(|key| nested.get(&key)).and_then(|&lowest| last(lowest)).map(|b| b + para.rp.space_after);
                     line_split(para, (l0, l1), y, limit - below.min(limit.max(0.0)), end, first)

@@ -484,3 +484,25 @@ fn tables_side_by_side_in_a_cell_break_each_at_its_own_row() {
     // One keeps its first row while the other keeps two and three of its own.
     assert!(kept.contains(&(1, 2)) && kept.contains(&(1, 3)), "{kept:?}");
 }
+
+/// A line two tables down stays above the bottom bands and closing borders of both rows it is in;
+/// where that sends its text on, its row goes on with it, area and all.
+#[test]
+fn a_row_two_tables_down_goes_on_with_its_text() {
+    let middle = around(&nested(6, 1, 0.5, None), 3.0, 1);
+    let table = [1, 0, 0, 0, 0, 0, 0];
+    let bottom = lay(0.0, &middle, 0.5).pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table: t, row: 2, .. } if t.0 == table => Some(rect.bottom()),
+            _ => None,
+        })
+        .expect("the third row fits on the page of a table that isn't pushed down");
+    for step in 0..80 {
+        let push = BOTTOM - bottom - 6.0 + step as f32 * 0.1;
+        for (r, (areas, text)) in pages_of(&lay(push, &middle, 0.5), &table, 6).into_iter().enumerate() {
+            assert_eq!(areas, text, "pushed {push} pt: row {r} has its area on pages {areas:?}, its text on {text:?}");
+        }
+    }
+}
