@@ -901,19 +901,19 @@ fn hhea_line(ascender: i16, descender: i16, line_gap: i16) -> (f64, f64) {
 /// lines 1.2 em apart at 9, 10, 11 and 12 pt, and a first line's baseline 0.97 em below the top
 /// margin at 9, 12 and 14 pt.
 ///
-/// These are rules for Apple's faces, told by `own`, the face's own line, being one em tall: a
-/// different face under one of these names (a document can embed one) keeps its own line.
+/// These are rules for Apple's faces, told by `own`, the face's own line: its ascent and descent
+/// must each be Apple's (to 0.005 em). A different face under one of these names (a document can
+/// embed one) keeps its own line, even one that is also one em tall.
 fn borrowed_line(family: &str, own: (f64, f64), upem: f64) -> Option<(f64, f64)> {
-    if !one_em(own, upem) {
-        return None;
-    }
-    let (a, d) = match family.trim().to_ascii_lowercase().as_str() {
-        "times" => hhea_line(1825, -443, 87),
-        "courier" => hhea_line(1705, -615, 0),
-        "helvetica" => (1577.0 + 0.2 * 2048.0, 471.0),
+    // Apple's own (ascent, descent) and the line Word gives it, both per 2048 units to the em.
+    let (apple, (a, d)) = match family.trim().to_ascii_lowercase().as_str() {
+        "times" => ((1536.0, 512.0), hhea_line(1825, -443, 87)),
+        "courier" => ((1536.0, 512.0), hhea_line(1705, -615, 0)),
+        "helvetica" => ((1577.0, 471.0), (1577.0 + 0.2 * 2048.0, 471.0)),
         _ => return None,
     };
-    Some((a * upem / 2048.0, d * upem / 2048.0))
+    let near = |own: f64, apple: f64| (own / upem - apple / 2048.0).abs() < 0.005;
+    (near(own.0, apple.0) && near(own.1, apple.1)).then_some((a * upem / 2048.0, d * upem / 2048.0))
 }
 
 /// Line metrics for a face in font units: (ascent, descent), both positive, the way word
@@ -972,7 +972,14 @@ mod tests {
         assert!(a + d > 2048.0 && d == 471.0);
         // Only those: the Windows fonts themselves, and other Mac fonts, keep their own.
         for family in ["Times New Roman", "Courier New", "Arial", "Helvetica Neue", "Hoefler Text", "Palatino", ""] {
-            assert_eq!(borrowed_line(family, apple, 2048.0), None, "{family}");
+            for own in [apple, (1577.0, 471.0)] {
+                assert_eq!(borrowed_line(family, own, 2048.0), None, "{family}");
+            }
+        }
+        // Another face under one of the three names, one em tall but split unlike Apple's.
+        assert_eq!(borrowed_line("Helvetica", apple, 2048.0), None);
+        for family in ["Times", "Courier"] {
+            assert_eq!(borrowed_line(family, (1577.0, 471.0), 2048.0), None, "{family}");
         }
     }
 
