@@ -229,14 +229,23 @@ impl IdSpace {
             return Some(Vec::new());
         }
         if self.start == 0 {
-            let mut id = taken.iter().copied().max().unwrap_or(0).checked_add(1)?.max(floor);
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                out.push(id);
-                taken.push(id);
-                if i + 1 < n {
-                    id = id.checked_add(1)?;
+            let start = taken.iter().copied().max().unwrap_or(0).saturating_add(1).max(floor);
+            if u64::from(start).saturating_add(n as u64 - 1) <= u64::from(u32::MAX) {
+                let mut out = Vec::with_capacity(n);
+                for id in start..start.saturating_add(n as u32) {
+                    out.push(id);
+                    taken.push(id);
                 }
+                return Some(out);
+            }
+            // Sequential ids would overflow: fall back to gap allocation, checking every taken id.
+            let mut out = Vec::with_capacity(n);
+            let mut cursor = floor;
+            for _ in 0..n {
+                let id = self.next(taken.iter().copied(), cursor)?;
+                taken.push(id);
+                out.push(id);
+                cursor = id.saturating_add(1);
             }
             return Some(out);
         }

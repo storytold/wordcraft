@@ -335,6 +335,7 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
                 app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
                 return Err(err);
             }
+            e.parked.retain(|(name, _)| name != &m.0);
             e.dirty = false;
         }
         while let Some((name, source)) = e.parked.pop() {
