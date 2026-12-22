@@ -203,6 +203,9 @@ async fn http(method: &str, url: &str, token: &str, headers: &[(&str, &str)], bo
         h.set(k, v).map_err(js)?;
     }
     init.set_headers(&h);
+    if body.is_some() {
+        init.set_redirect(web_sys::RequestRedirect::Error);
+    }
     if let Some(b) = body {
         let arr = js_sys::Uint8Array::from(b.as_slice());
         init.set_body(&arr);

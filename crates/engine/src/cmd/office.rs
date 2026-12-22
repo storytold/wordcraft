@@ -1373,7 +1373,14 @@ fn call(s: &mut Session, addin: &str, obj: &Obj, method: &str, args: &[Value]) -
                 Some(v) => v.to_string(),
                 None => String::new(),
             };
-            let before = s.sel.clone();
+            let mut before = s.sel.clone();
+            if let Some(r) = s.doc.control_at(&before.anchor)
+                && r.control.showing_placeholder
+                && r.contains(&before.anchor)
+                && r.contains(&before.focus)
+            {
+                before = Selection { anchor: r.content_start(), focus: r.end.clone() };
+            }
             let body = before.anchor.story == StoryRef::Body && before.focus.story == StoryRef::Body;
             let had_break = text.contains(['\n', '\r', '\u{2029}']);
             run(s, "edit.pasteText", json!({"text": text}))?;
