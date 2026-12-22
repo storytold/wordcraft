@@ -356,11 +356,15 @@ const MAX_PAGE_RELAYS: usize = 64;
 
 /// Line `l0` of `laid` in `relaid`, the paragraph laid out again with the lines before `l0` as
 /// they were: the line that starts where it does, and of the lines that start there (each line
-/// of a field result that wraps starts at the field) the one as far down as it is.
+/// of a field result that wraps starts at the field) the one that goes on with the same part of
+/// the result. `None` when the lines before were broken another way after all and no line starts
+/// with that part: going on with another line would draw text twice or leave some out.
 fn resumed_line(laid: &ParaLayout, l0: usize, relaid: &ParaLayout) -> Option<usize> {
-    let resume = laid.lines.get(l0)?.start;
-    let before = laid.lines.get(..l0)?.iter().filter(|l| l.start == resume).count();
-    relaid.lines.iter().enumerate().filter(|(_, l)| l.start == resume).nth(before).map(|(k, _)| k)
+    let line = laid.lines.get(l0)?;
+    // How many of the clusters that start at the line's offset are on the lines before `c0`.
+    let placed = |pl: &ParaLayout, c0: usize| pl.clusters.get(..c0).map(|cs| cs.iter().rev().take_while(|c| c.start == line.start).count());
+    let before = placed(laid, line.c0)?;
+    relaid.lines.iter().position(|l| l.start == line.start && placed(relaid, l.c0) == Some(before))
 }
 
 /// Run `f`, a layout of a paragraph again, with the automatic equation numbers it counted from

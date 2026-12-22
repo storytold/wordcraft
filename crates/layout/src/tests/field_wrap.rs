@@ -280,3 +280,109 @@ fn turned_lines_cross_a_wrapped_field_result() {
         assert_eq!(pos.path.0, vec![to], "it reaches the next paragraph (next: {next})");
     }
 }
+
+/// The result's text shown by the pieces of body paragraph `i`, in the order they are placed.
+fn shown_by_pieces(l: &DocLayout, i: u32) -> String {
+    let mut text = String::new();
+    for (para, l0, l1) in pieces(l, i) {
+        let (c0, c1) = (para.lines[l0].c0, para.lines[l1 - 1].c1);
+        text.extend(para.shown.iter().filter(|(k, ..)| (c0..c1).contains(k)).map(|(_, part, _)| part.as_str()));
+    }
+    text
+}
+
+/// A column that ends inside a wrapped field result goes on in the next one with the text after
+/// its last line, also when an outline there, reaching above the column's top, would break the
+/// lines already placed another way: no part of the result is drawn twice or left out.
+#[test]
+fn a_column_goes_on_inside_a_wrapped_field_result_beside_an_outline_reaching_above_it() {
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap, WrapText};
+    let result = [NAME; 12].join("_");
+    let mut relaid = 0;
+    for height in (120..=240).step_by(8) {
+        for above in [10.0, 25.0, 40.0, 55.0] {
+            let (mut d, _) = narrow_body_of(&result, false, "");
+            d.format_paragraphs(&Pos::body(1, 0), &Pos::body(1, 0), &|p: &mut ParaProps| (p.indent_right, p.widow_control) = (None, Some(false)))
+                .unwrap();
+            let s = &mut d.last_section;
+            s.columns.count = 2;
+            s.page_h = s.margin_top + s.margin_bottom + height as f32;
+            let (x, y) = (s.margin_left + s.column_boxes()[1].0, s.margin_top - above);
+            let float = Float { wrap: Wrap::Tight, wrap_text: WrapText::Right, h_rel: Anchor::Page, v_rel: Anchor::Page, x, y, ..Default::default() };
+            let shape = InlineObject::Shape {
+                kind: ShapeKind::Ellipse,
+                w: 120.0,
+                h: 120.0,
+                fill: None,
+                stroke: None,
+                stroke_width: 1.0,
+                float,
+                story: None,
+                freeform: None,
+                effects: Default::default(),
+                extra: Default::default(),
+            };
+            d.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
+            crate::WRAP_RELAYS.with(|c| c.set(0));
+            let l = lay(&d);
+            relaid += crate::WRAP_RELAYS.with(|c| c.get());
+            assert_eq!(shown_by_pieces(&l, 1), result, "the result is shown once, whole ({height} pt, {above} above)");
+        }
+    }
+    assert!(relaid > 0, "a column's lines are broken again around the outline");
+}
+
+/// [`narrow_body_of`] turned on its side, on pages with room for `across` points of lines side
+/// by side: a result of many lines takes whole pages. The layout, the offset after the field and
+/// a page whose lines hold only the middle of the result.
+fn turned_pages(across: f32) -> (DocLayout, usize, usize) {
+    let (mut d, after) = narrow_body_of(&[NAME; 8].join("_"), false, "");
+    d.format_paragraphs(&Pos::body(1, 0), &Pos::body(1, 0), &|p: &mut ParaProps| p.widow_control = Some(false)).unwrap();
+    let s = &mut d.last_section;
+    s.text_direction = TextDirection::Down;
+    s.page_w = s.margin_left + s.margin_right + across;
+    let l = lay(&d);
+    let middle = l.pages.iter().position(|p| {
+        let mut lines = p.items.iter().filter_map(|it| match it {
+            Placed::Lines { para, l0, l1, .. } => Some((*l0..*l1).all(|li| !para.holds_caret(li))),
+            _ => None,
+        });
+        lines.next() == Some(true) && lines.all(|only_middle| only_middle)
+    });
+    (l, after, middle.expect("a page with only the middle of the result"))
+}
+
+/// In text turned on its side, the keys that change line cross a wrapped field result that takes
+/// a whole page: the page whose lines hold only its middle does not stop them.
+#[test]
+fn turned_lines_cross_a_page_of_a_wrapped_field_result() {
+    let (l, after, middle) = turned_pages(40.0);
+    for (from, next, to) in [(Pos::body(1, 0), true, 2), (Pos::body(1, after), false, 0)] {
+        let before = l.caret_on(&from, middle).unwrap().page;
+        let (mut pos, mut goal) = (from, None);
+        for _ in 0..l.pages.len() {
+            let (step, g) = l.turned_line(&pos, goal, next, middle).expect("a line that way");
+            assert_ne!(step, pos, "the caret moves (next: {next})");
+            (pos, goal) = (step, Some(g));
+            if pos.path.0 != vec![1] {
+                break;
+            }
+        }
+        assert_eq!(pos.path.0, vec![to], "it reaches the next paragraph (next: {next})");
+        let page = l.caret_on(&pos, middle).unwrap().page;
+        assert!(if next { before < middle && middle < page } else { page < middle && middle < before }, "over page {middle}: {before} to {page}");
+    }
+}
+
+/// Page Down and Page Up onto a page of turned text whose lines hold only the middle of a wrapped
+/// field result go on to a page the caret has a place on, that way.
+#[test]
+fn paging_onto_a_turned_page_of_a_wrapped_field_result_goes_past_it() {
+    let (l, _, middle) = turned_pages(40.0);
+    let p = &l.pages[middle];
+    for dir in [1, -1] {
+        let (pos, page) = l.hit_toward(middle, p.w / 2.0, p.h / 2.0, StoryRef::Body, dir).unwrap();
+        assert_eq!(l.caret_on(&pos, page).unwrap().page, page, "the caret is on the page given ({dir})");
+        assert!((page as i32 - middle as i32) * dir > 0, "past page {middle} that way ({dir}): {page}");
+    }
+}
