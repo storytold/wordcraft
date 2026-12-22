@@ -78,7 +78,77 @@ pub(super) fn reply(s: &mut Session, v: &Value) -> CmdResult {
             ..Default::default()
         },
     );
+    anchor_reply(s, parent, id)?;
     Ok(json!({"id": id}))
+}
+
+/// Anchor the new reply beside its closest anchored parent. Older documents could keep the
+/// parent's comment text and parent link without either marker. Restore those missing anchors
+/// in this thread before adding the new reply; otherwise Word drops the older reply on save.
+fn anchor_reply(s: &mut Session, parent: u32, id: u32) -> Result<(), CmdError> {
+    let mut pending = vec![id];
+    let mut seen = BTreeSet::new();
+    let mut ancestor = Some(parent);
+    let positions = reply_anchor_positions(s);
+    while let Some(parent) = ancestor.filter(|id| seen.insert(*id)) {
+        let Some(comment) = s.doc.comments.get(&parent) else { break };
+        match positions.get(&parent) {
+            Some((Some(start), Some(end))) if start.story == end.story => {
+                return insert_reply_anchors(s, &pending, start.clone(), end.clone());
+            }
+            None => pending.push(parent),
+            _ => {} // Do not duplicate or move an anchor that is already present.
+        }
+        ancestor = comment.parent;
+    }
+    Ok(())
+}
+
+/// A comment's two marks can be in different paragraphs or in a hidden story.
+fn reply_anchor_positions(s: &Session) -> BTreeMap<u32, (Option<Pos>, Option<Pos>)> {
+    let width = wordcraft_doc::para::OBJ.len_utf8();
+    let mut positions = BTreeMap::<u32, (Option<Pos>, Option<Pos>)>::new();
+    let stories = std::iter::once(StoryRef::Body)
+        .chain(s.doc.parts.iter().filter(|(_, part)| part.kind != PartKind::Comment).map(|(&id, _)| StoryRef::Part(id)));
+    for story in stories {
+        for path in s.doc.para_paths(story) {
+            let Some(para) = s.doc.para(story, &path) else { continue };
+            for o in para.object_offsets() {
+                let slot = match para.object_at(o) {
+                    Some(InlineObject::CommentStart { id }) => &mut positions.entry(*id).or_default().0,
+                    Some(InlineObject::CommentEnd { id }) => &mut positions.entry(*id).or_default().1,
+                    _ => continue,
+                };
+                if slot.is_none() {
+                    *slot = Some(Pos { story, path: path.clone(), off: o + width });
+                }
+            }
+        }
+    }
+    positions
+}
+
+fn insert_reply_anchors(s: &mut Session, ids: &[u32], start: Pos, end: Pos) -> Result<(), CmdError> {
+    let props = Default::default();
+    let width = wordcraft_doc::para::OBJ.len_utf8();
+    let starts = ids.iter().copied().map(|id| (start.clone(), InlineObject::CommentStart { id }));
+    let ends = ids.iter().copied().map(|id| (end.clone(), InlineObject::CommentEnd { id }));
+    // Insert all marks at the later position first, so an earlier insertion cannot move it.
+    let mut marks = ends.chain(starts).collect::<Vec<_>>();
+    if start.path == end.path && end.off < start.off {
+        marks.rotate_left(ids.len());
+    }
+    for (at, object) in marks {
+        s.doc.insert_object(&at, object, &props)?;
+        // Keep the caret or selection on the text it was on: the marker went in before it.
+        let saved = s.hf_return.iter_mut().flat_map(|sel| [&mut sel.anchor, &mut sel.focus]);
+        for pt in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().chain(s.pending_at.iter_mut()).chain(saved) {
+            if pt.story == at.story && pt.path == at.path && pt.off >= at.off {
+                pt.off += width;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// An id no comment has: one past the largest, or the lowest free one once a file used `u32::MAX`.
