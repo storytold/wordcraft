@@ -430,6 +430,18 @@ pub(crate) fn finish_pending_open(app: &mut WordApp, path: &str, result: &Value)
     apply_open_result(app, d);
 }
 
+/// Completes one deferred open with an open command's result, keeping it while still pending.
+pub(crate) fn complete_deferred(app: &mut WordApp, d: DeferredOpen, result: &Value) {
+    if result.get("pending").is_some() {
+        app.plugin_open.push(d);
+        return;
+    }
+    if result.get("done").and_then(Value::as_bool) == Some(false) || result.get("cancelled").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
+    apply_open_result(app, d);
+}
+
 /// The pending open was cancelled (password prompt cancelled, open refused): discard its dialog
 /// and notice rather than letting them run over the document that is still open (#8297).
 pub(crate) fn open_cancelled(app: &mut WordApp) {

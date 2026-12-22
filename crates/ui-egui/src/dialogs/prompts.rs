@@ -125,10 +125,19 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
             if let Some(o) = p.as_object_mut() {
                 o.insert("password".into(), json!(secret.expose()));
             }
-            // `execute`, not `run`: Save Changes was asked when the open began. The command that
-            // asked runs again, so a protected template still starts a new document (#3433).
-            match app.execute(&then, p) {
-                Ok(_) => app.ui.backstage = false,
+            // Remove the deferred open this prompt owns before retrying, so path-based selection
+            // cannot complete another window's request for the same file (#8297).
+            let owner = app.plugin_open.iter().position(|d| d.prompt == Some(id));
+            let deferred = owner.map(|i| app.plugin_open.remove(i));
+            // `execute_command`, not `run`: Save Changes was asked when the open began. The
+            // command that asked runs again, so a protected template still starts a new document.
+            match app.execute_command(&then, p, false) {
+                Ok(v) => {
+                    app.ui.backstage = false;
+                    if let Some(d) = deferred {
+                        crate::plugin_ui::complete_deferred(app, d, &v);
+                    }
+                }
                 Err(e) => {
                     let error = if wordcraft_engine::io::wrong_password(&e) {
                         tl!("That password isn't right. Check it (passwords are case-sensitive) and try again.").to_string()
@@ -136,7 +145,12 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
                         e
                     };
                     let prompt = open_prompt(app, None, Ask::Open { name, then, params }, Some(error));
-                    if owns_open && let Some(d) = app.plugin_open.iter_mut().find(|d| d.prompt == Some(id)) {
+                    if let Some(mut d) = deferred {
+                        if owns_open {
+                            d.prompt = Some(prompt);
+                        }
+                        app.plugin_open.push(d);
+                    } else if owns_open && let Some(d) = app.plugin_open.iter_mut().find(|d| d.prompt == Some(id)) {
                         d.prompt = Some(prompt);
                     }
                 }
