@@ -537,7 +537,10 @@ fn split_para_as(s: &mut Session, at: &Pos, enter: bool) -> Result<Pos, CmdError
     }
     let mark_revs = s.doc.para_at(at).map(|p| (p.mark.ins, p.mark.del)).unwrap_or_default();
     let new = s.doc.split_paragraph(at)?;
-    if at_end && let Some(st) = style.as_deref() {
+    if enter
+        && at_end
+        && let Some(st) = style.as_deref()
+    {
         let next = s.doc.styles.get(st).and_then(|x| x.next.clone());
         if let Some(n) = next
             && n != st

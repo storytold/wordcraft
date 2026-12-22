@@ -870,7 +870,7 @@ fn load(s: &mut Session, addin: &str, obj: &Obj, props: &[String]) -> R<Value> {
                 "text" => json!(text_of(s, a, b)?),
                 "isEmpty" => json!(a == b),
                 "style" => {
-                    let styles: Vec<Value> = paths_in(s, a, b)
+                    let styles: Vec<Value> = paths_in_all(s, a, b)
                         .iter()
                         .filter_map(|x| s.doc.para(StoryRef::Body, x))
                         .map(|x| json!(x.props.style.clone().unwrap_or_else(|| "Normal".into())))

@@ -607,6 +607,12 @@ fn keep_modelled_part(
     content_type: &str,
     relationship: &str,
 ) -> Result<(), DocxError> {
+    let relationships = document.passthrough.get(crate::custom_ui::UNMODELLED_ROOTS).map(|v| String::from_utf8_lossy(v).lines().count()).unwrap_or(0);
+    if relationships >= 2048 {
+        return Err(DocxError::Xml(format!(
+            "the writer would omit {part}: the root-relationship manifest already has {relationships} lines (limit 2048)"
+        )));
+    }
     document.passthrough.insert(part.to_string(), Arc::new(bytes));
     push_manifest_line(document, EMBEDDED_PARTS, &format!("P\t{part}\t{content_type}"))?;
     push_manifest_line(document, crate::custom_ui::UNMODELLED_ROOTS, &format!("P\t{relationship}\t{part}"))?;

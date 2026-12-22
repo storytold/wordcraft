@@ -127,7 +127,12 @@ impl Awareness {
     /// Applies a peer's update. Returns whether anything visible changed.
     pub fn apply(&mut self, data: &[u8], now: u64) -> Result<bool, CollabError> {
         let mut changed = false;
-        for (id, clock, state) in decode(data)? {
+        let decoded = decode(data)?;
+        let new_peers = decoded.iter().filter(|(id, _, _)| id != &self.client_id && !self.peers.contains_key(id)).count();
+        if self.peers.len().saturating_add(new_peers) > MAX_PEERS {
+            return Err(CollabError::Corrupt("awareness: too many clients".into()));
+        }
+        for (id, clock, state) in decoded {
             if id == self.client_id {
                 continue;
             }
