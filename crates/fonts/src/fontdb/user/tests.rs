@@ -1532,6 +1532,30 @@ fn a_font_in_use_keeps_what_was_read_when_a_face_left_out_joins_it() {
 }
 
 #[test]
+fn a_font_is_refused_only_for_one_that_is_there() {
+    // A whole catalogue gives a.ttf's font the names of one that the user adds, or that a document
+    // embeds. It is added, as a.ttf is found to hold another font, and refused once it is there.
+    let regular = renamed("SourceSans3-Regular.ttf", FAMILY);
+    type Add = fn(&FontDb, &[u8]) -> bool;
+    let ways: [(&str, Add); 2] = [
+        ("added", |db, font| db.install_font("b.ttf", font).is_ok()),
+        ("embedded", |db, font| db.add_document_fonts(vec![(font.to_vec(), FAMILY.to_string())]) == 1),
+    ];
+    for (way, add) in ways {
+        let dir = temp_dir(&format!("refused-{way}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+        restart(&dir);
+        misname_first(&dir);
+        let (db, _, _) = restart(&dir);
+        assert_eq!([add(&db, &regular), add(&db, &regular)], [true, false], "{way}");
+        assert_eq!(db.face(FAMILY, "Regular").family, FAMILY);
+        assert_eq!(db.user_fonts()[0].families(), ["Userfont 00001"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
 fn a_font_removed_while_another_is_corrected_is_not_listed_again() {
     // A whole catalogue gives a.ttf's font the names of one of the two in b.ttc, which is left out.
     // The other is removed, and b.ttc with it. Just before the file is deleted, a lookup finds that

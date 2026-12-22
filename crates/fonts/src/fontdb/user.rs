@@ -499,6 +499,8 @@ impl FontDb {
         let checked = check_faces(FontBytes::Owned(sfnt.clone()))?;
         #[cfg(not(target_arch = "wasm32"))]
         let records: Vec<catalog::FaceRecord> = checked.iter().map(catalog::FaceRecord::of).collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check_duplicates(checked.iter());
         let mut font = self.add_user_faces(&file, checked)?;
         let warning = match self.user_font_dir() {
             Some(dir) => match write_unique(&dir, &font.file, &sfnt) {
@@ -613,8 +615,9 @@ impl FontDb {
     /// set in the family falls back as for any font that isn't installed. Bundled and system fonts
     /// can't be removed.
     pub fn remove_user_font(&self, family: &str) -> Result<Vec<UserFont>, UserFontError> {
+        // A file that is gone has nothing to check.
         #[cfg(not(target_arch = "wasm32"))]
-        self.check_named(family);
+        self.check_listed(|f| f.named(family) && matches!(&f.bytes, FontBytes::File(file) if file.path().exists()));
         let mut user = self.write_user();
         let ids: Vec<u32> = {
             let faces = self.read_faces();
@@ -655,18 +658,25 @@ impl FontDb {
         Ok(gone)
     }
 
-    /// Check the added fonts listed as `family` against their files as on first use
-    /// ([`FontDb::checked`]), looking again after each correction: it can list another file by that
-    /// name. A file that is gone has nothing to check.
+    /// Check the added fonts' faces that `which` picks against their files as on first use
+    /// ([`FontDb::checked`]), looking again after each correction: it can list another file's.
     #[cfg(not(target_arch = "wasm32"))]
-    fn check_named(&self, family: &str) {
-        let unfit = |f: &super::FontFace| matches!(&f.bytes, FontBytes::File(file) if file.path().exists()) && !self.checked(f);
+    fn check_listed(&self, which: impl Fn(&super::FontFace) -> bool) {
         loop {
-            let named: Vec<Arc<super::FontFace>> = self.read_faces().iter().filter(|f| f.named(family)).cloned().collect();
-            if !named.iter().any(|f| unfit(f)) {
+            let listed: Vec<Arc<super::FontFace>> = self.read_faces().iter().filter(|f| f.described.is_some() && which(f)).cloned().collect();
+            if listed.iter().all(|f| self.checked(f)) {
                 return;
             }
         }
+    }
+
+    /// Check the faces that are listed by the family and style of one in `new`, before it is added: it
+    /// is then left out only for a face that is there.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn check_duplicates<'a>(&self, new: impl Iterator<Item = &'a super::FontFace>) {
+        let key = |f: &super::FontFace| (f.family.to_ascii_lowercase(), f.style.to_ascii_lowercase());
+        let new: std::collections::HashSet<(String, String)> = new.map(key).collect();
+        self.check_listed(|f| new.contains(&key(f)));
     }
 
     /// Use `dir` as the user font folder: list the fonts stored there, and store fonts added later
