@@ -431,7 +431,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         s.doc.set_id_space(replica.id_space());
     } else if key.is_none()
         && path.is_none()
-        && let Some((state, owner)) = read_recovery(s, &plugin_id, &room)
+        && let Some((state, owner)) = read_recovery(s, &plugin_id, &room, client_id)
     {
         // Our own edits from before a crash: merged with the room's when it answers.
         if replica.apply_update(&state).is_ok()
@@ -1202,7 +1202,7 @@ fn recovery_name(plugin: &str, room: &str) -> String {
     )
 }
 
-fn read_recovery(s: &Session, plugin: &str, room: &str) -> Option<(Vec<u8>, u64)> {
+fn read_recovery(s: &Session, plugin: &str, room: &str, lease: u64) -> Option<(Vec<u8>, u64)> {
     let dir = s.collab.recovery_dir.as_ref()?;
     let text = room_file::read(dir, &recovery_name(plugin, room))?;
     let v: Json = serde_json::from_str(&text).ok()?;
@@ -1214,7 +1214,7 @@ fn read_recovery(s: &Session, plugin: &str, room: &str) -> Option<(Vec<u8>, u64)
     // Restoring a checkpoint is a live claim on it: renew a lease so a departing writer does
     // not delete the file before this session finishes restoring.
     let name = recovery_name(plugin, room);
-    let _ = room_file::renew_lease(dir, &name, owner ^ 0x9e37_79b9_7f4a_7c15, 120_000);
+    let _ = room_file::renew_lease(dir, &name, lease, 120_000);
     Some((state, owner))
 }
 

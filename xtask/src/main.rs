@@ -163,10 +163,20 @@ fn cmd_office_js() -> Result<(), String> {
     // Cargo-run desktop binaries look beside themselves; publish the bridge to both profiles.
     for profile in ["debug", "release"] {
         let beside = target.join(profile).join("office-js");
-        let _ = std::fs::remove_dir_all(&beside);
-        if std::fs::create_dir_all(&beside).is_ok() {
-            let _ = std::fs::copy(out.join("office_js.js"), beside.join("office_js.js"));
-            let _ = std::fs::copy(out.join("bootstrap.js"), beside.join("bootstrap.js"));
+        let publish = (|| -> std::io::Result<()> {
+            match std::fs::remove_dir_all(&beside) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            std::fs::create_dir_all(&beside)?;
+            for name in ["office_js.js", "office_js_bg.wasm", "bootstrap.js"] {
+                std::fs::copy(out.join(name), beside.join(name))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = publish {
+            eprintln!("Office.js desktop bridge at {}: {e}", beside.display());
         }
     }
     println!("Office.js library: {}", out.display());

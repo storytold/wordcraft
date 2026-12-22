@@ -191,5 +191,7 @@ fn comparator_local_prerelease_restrictions_follow_cargo() {
     let caret = Range::parse("^1.2, >=1.2.0-alpha").unwrap();
     assert!(caret.matches(&v("1.2.0-alpha")), "partial caret admits a named pre-release");
     let tilde = Range::parse("~1.2, >=1.2.0-alpha").unwrap();
-    assert!(tilde.matches(&v("1.2.0-alpha")), "partial tilde admits a named pre-release");
+    assert!(!tilde.matches(&v("1.2.0-alpha")), "partial tilde still excludes pre-releases");
+    let partial_ge = Range::parse(">=1.2, >=1.2.0-alpha").unwrap();
+    assert!(!partial_ge.matches(&v("1.2.0-alpha")), "partial >= still excludes pre-releases");
 }

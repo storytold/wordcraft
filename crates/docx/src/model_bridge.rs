@@ -578,7 +578,7 @@ fn push_modelled_parts(source: &wordcraft_doc::Document, document: &mut craft_wo
         if part_taken(document, part) {
             return Err(DocxError::Xml(format!("{part} is taken by a kept part; the document's ribbon can't be saved")));
         } else {
-            keep_modelled_part(document, part, crate::custom_ui::write(r).into_bytes(), "application/xml", crate::custom_ui::REL_CUSTOM_UI14);
+            keep_modelled_part(document, part, crate::custom_ui::write(r).into_bytes(), "application/xml", crate::custom_ui::REL_CUSTOM_UI14)?;
         }
     }
     // The document chat (craft-collab `docs/chat.md`); an empty chat writes no part.
@@ -587,7 +587,7 @@ fn push_modelled_parts(source: &wordcraft_doc::Document, document: &mut craft_wo
         if part_taken(document, part) {
             return Err(DocxError::Xml(format!("{part} is taken by a kept part; the chat can't be saved")));
         } else {
-            keep_modelled_part(document, part, source.chat.to_part_bytes(), wordcraft_doc::chat::CONTENT_TYPE, wordcraft_doc::chat::RELATIONSHIP);
+            keep_modelled_part(document, part, source.chat.to_part_bytes(), wordcraft_doc::chat::CONTENT_TYPE, wordcraft_doc::chat::RELATIONSHIP)?;
         }
     }
     Ok(())
@@ -600,24 +600,31 @@ fn part_taken(document: &craft_wordmodel::Document, part: &str) -> bool {
 
 /// One modelled part as `craft-docx` carries a kept one: its bytes, its content type in the
 /// embedded manifest, and the package relationship that reaches it in the unmodelled-roots one.
-fn keep_modelled_part(document: &mut craft_wordmodel::Document, part: &str, bytes: Vec<u8>, content_type: &str, relationship: &str) {
+fn keep_modelled_part(
+    document: &mut craft_wordmodel::Document,
+    part: &str,
+    bytes: Vec<u8>,
+    content_type: &str,
+    relationship: &str,
+) -> Result<(), DocxError> {
     document.passthrough.insert(part.to_string(), Arc::new(bytes));
-    push_manifest_line(document, EMBEDDED_PARTS, &format!("P\t{part}\t{content_type}"));
-    push_manifest_line(document, crate::custom_ui::UNMODELLED_ROOTS, &format!("P\t{relationship}\t{part}"));
+    push_manifest_line(document, EMBEDDED_PARTS, &format!("P\t{part}\t{content_type}"))?;
+    push_manifest_line(document, crate::custom_ui::UNMODELLED_ROOTS, &format!("P\t{relationship}\t{part}"))?;
+    Ok(())
 }
 
 /// `line` into the manifest kept under `key`, once.
-fn push_manifest_line(document: &mut craft_wordmodel::Document, key: &str, line: &str) {
+fn push_manifest_line(document: &mut craft_wordmodel::Document, key: &str, line: &str) -> Result<(), DocxError> {
     let mut text = document.passthrough.get(key).map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_default();
     if text.len().saturating_add(line.len()).saturating_add(1) > 64 << 20 {
-        log::warn!("docx: the {key} manifest would exceed 64 MiB; not adding {line}");
-        return;
+        return Err(DocxError::Xml(format!("the {key} manifest would exceed 64 MiB; can't add {line}")));
     }
     if !text.lines().any(|l| l == line) {
         text.push_str(line);
         text.push('\n');
     }
     document.passthrough.insert(key.to_string(), Arc::new(text.into_bytes()));
+    Ok(())
 }
 
 #[cfg(test)]

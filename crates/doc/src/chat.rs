@@ -247,14 +247,14 @@ impl Chat {
     pub fn edit(&mut self, id: &str, author: &str, text: &str, at: i64) -> Result<(), String> {
         valid_text(text)?;
         let i = self.check_own(id, author)?;
-        let before = self.messages.get(i).map(|m| (m.text.clone(), m.edited));
+        let before = self.messages.get(i).map(|m| (m.text.clone(), m.edited, m.deleted));
         if let Some(m) = self.messages.get_mut(i) {
             m.text = Some(text.to_string());
             m.edited = Some(at);
         }
         if self.to_part_bytes().len() > MAX_PART_BYTES {
-            if let (Some(before), Some(m)) = (before, self.messages.get_mut(i)) {
-                (m.text, m.edited) = before;
+            if let (Some((text, edited, deleted)), Some(m)) = (before, self.messages.get_mut(i)) {
+                (m.text, m.edited, m.deleted) = (text, edited, deleted);
             }
             return Err(format!("the chat part is larger than {} MiB", MAX_PART_BYTES >> 20));
         }
@@ -264,14 +264,14 @@ impl Chat {
     /// `chat.delete`: the author only; the entry stays without its text.
     pub fn delete(&mut self, id: &str, author: &str) -> Result<(), String> {
         let i = self.check_own(id, author)?;
-        let before = self.messages.get(i).map(|m| (m.text.clone(), m.edited));
+        let before = self.messages.get(i).map(|m| (m.text.clone(), m.edited, m.deleted));
         if let Some(m) = self.messages.get_mut(i) {
             m.text = None;
             m.deleted = true;
         }
         if self.to_part_bytes().len() > MAX_PART_BYTES {
-            if let (Some(before), Some(m)) = (before, self.messages.get_mut(i)) {
-                (m.text, m.edited) = before;
+            if let (Some((text, edited, deleted)), Some(m)) = (before, self.messages.get_mut(i)) {
+                (m.text, m.edited, m.deleted) = (text, edited, deleted);
             }
             return Err(format!("the chat part is larger than {} MiB", MAX_PART_BYTES >> 20));
         }

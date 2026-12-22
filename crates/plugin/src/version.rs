@@ -407,7 +407,6 @@ fn desugar(op: Option<&str>, p: &Partial) -> Option<Vec<Bound>> {
         (Some(">"), Some(_), Some(_)) => vec![b(Op::Gt, low)],
         (Some(">"), Some(mi), None) => vec![b(Op::Ge, bump_minor(p, mi)?)],
         (Some(">"), None, _) => vec![b(Op::Ge, bump_major(p)?)],
-        (Some(">="), _, None) => vec![b(Op::Ge, pre_floor(low))],
         (Some(">="), ..) => vec![b(Op::Ge, low)],
         (Some("<"), Some(_), Some(_)) => vec![b(Op::Lt, low)],
         // A partial `<1.2` / `<1` excludes the named release's pre-releases, so its upper
@@ -418,8 +417,8 @@ fn desugar(op: Option<&str>, p: &Partial) -> Option<Vec<Bound>> {
         (Some("<="), Some(mi), None) => vec![b(Op::Lt, upper(bump_minor(p, mi)?))],
         (Some("<="), None, _) => vec![b(Op::Lt, upper(bump_major(p)?))],
         // `~1.2.3` and `~1.2`: `<1.3.0`; `~1`: `<2.0.0`.
-        (Some("~"), Some(mi), patch) => vec![b(Op::Ge, if patch.is_none() { pre_floor(low) } else { low }), b(Op::Lt, upper(bump_minor(p, mi)?))],
-        (Some("~"), None, _) => vec![b(Op::Ge, pre_floor(low)), b(Op::Lt, upper(bump_major(p)?))],
+        (Some("~"), Some(mi), _) => vec![b(Op::Ge, low), b(Op::Lt, upper(bump_minor(p, mi)?))],
+        (Some("~"), None, _) => vec![b(Op::Ge, low), b(Op::Lt, upper(bump_major(p)?))],
         // Wildcards without an operator: `1.*`, `1.2.*`.
         (None, None, _) if p.wild => vec![bs(Op::Ge, low), b(Op::Lt, upper(bump_major(p)?))],
         (None, Some(mi), None) if p.wild => vec![bs(Op::Ge, low), b(Op::Lt, upper(bump_minor(p, mi)?))],

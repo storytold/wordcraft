@@ -420,7 +420,7 @@ pub fn parse_manifest(text: &str, host: &str) -> Result<Manifest, String> {
             .child("Requirements")
             .and_then(|r| r.child("Sets"))
             .map(|s| {
-                let default: String = s.attr("DefaultMinVersion").unwrap_or("1.1").chars().take(64).collect();
+                let default: String = s.attr("DefaultMinVersion").unwrap_or("1.1").trim().chars().take(64).collect();
                 s.children("Set")
                     .filter_map(|n| {
                         Some((n.attr("Name")?.trim().to_string(), n.attr("MinVersion").unwrap_or(&default).trim().chars().take(64).collect()))

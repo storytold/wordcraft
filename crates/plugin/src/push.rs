@@ -69,13 +69,19 @@ pub(crate) fn push_from(plugin: &str, incoming: Incoming, generation: u64) {
 fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, p: Pushed) {
     let size = queued_size(&p);
     let mut lost_collab = None;
+    let mut rotated = false;
     while !q.is_empty() && (q.len() >= MAX_QUEUED || bytes.saturating_add(size) > MAX_QUEUED_BYTES) {
         if q.front().is_some_and(|p| matches!(p.incoming, Incoming::SyncLost)) {
-            // The sync-loss marker is the one message that must survive the budget.
+            // The sync-loss marker is the one message that must survive the budget, but keep
+            // evicting other messages until the new one fits.
+            if rotated {
+                break;
+            }
             if let Some(p) = q.pop_front() {
                 q.push_back(p);
             }
-            break;
+            rotated = true;
+            continue;
         }
         if let Some(old) = q.pop_front() {
             *bytes = bytes.saturating_sub(queued_size(&old));

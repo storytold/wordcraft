@@ -504,6 +504,12 @@ pub fn split_para(s: &mut Session, at: &Pos) -> Result<Pos, CmdError> {
     split_para_as(s, at, true)
 }
 
+/// [`split_para`] with structural (not Enter) behaviour: an empty list item splits like any
+/// other paragraph instead of leaving the list.
+pub(crate) fn split_para_plain(s: &mut Session, at: &Pos) -> Result<Pos, CmdError> {
+    split_para_as(s, at, false)
+}
+
 /// [`split_para`]; without `enter` an empty list item is split like any other paragraph.
 fn split_para_as(s: &mut Session, at: &Pos, enter: bool) -> Result<Pos, CmdError> {
     // `num: 0` means "explicitly not in a list", so it isn't a list item. The list may come from
