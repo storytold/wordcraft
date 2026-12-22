@@ -60,7 +60,7 @@ pub(super) fn page_layout_commands(
     let ((w0, h0), (w1, h1)) = (turned(false, paper), turned(false, was));
     let new_size = (w0 - w1).abs() >= 0.01 || (h0 - h1).abs() >= 0.01;
     let size = ("layout.size".to_string(), json!({"width": paper.0, "height": paper.1}));
-    let orientation = ("layout.orientation".to_string(), json!({"value": if landscape { "landscape" } else { "portrait" }}));
+    let orientation = ("layout.orientation".to_string(), json!({"value": if landscape { "landscape" } else { "portrait" }, "apply": "section"}));
     let margins = set_margins(m);
     let old_margins = sizes((cur.margin_top, cur.margin_bottom, cur.margin_left, cur.margin_right));
     // Size-first still uses the current margins and gutter. A final margins command
