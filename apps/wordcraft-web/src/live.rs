@@ -267,6 +267,18 @@ fn http_url(s: &str) -> bool {
     (s.starts_with("https://") || s.starts_with("http://")) && s.len() <= 4096
 }
 
+/// `scheme://authority` of an HTTP URL, for same-origin checks.
+fn origin(s: &str) -> String {
+    let rest = s.strip_prefix("https://").map(|r| ("https", r)).or_else(|| s.strip_prefix("http://").map(|r| ("http", r)));
+    match rest {
+        Some((scheme, r)) => {
+            let auth = r.split(['/', '?', '#']).next().unwrap_or("");
+            format!("{scheme}://{auth}")
+        }
+        None => String::new(),
+    }
+}
+
 impl Config {
     /// Reads `#craft-live=1&ws=…&…` (the page's fragment, with or without `#`). `None`: not a
     /// craft-live page; `Some(Err)`: one that can't be used.
@@ -1132,8 +1144,10 @@ impl Live {
         let Some(id) = v.get("id").and_then(Json::as_u64) else { return };
         let url = v.get("url").and_then(Json::as_str).unwrap_or("").to_string();
         let upload = v.get("mode").and_then(Json::as_str) == Some("upload");
-        if !upload || !http_url(&url) || self.cfg.view || s.active_room().is_none() {
-            self.save_result(id, "this client can only upload the file");
+        // Never hand the session bearer token to a different origin named by the server.
+        let same_origin = !self.cfg.api.is_empty() && origin(&url) == origin(&self.cfg.api);
+        if !upload || !http_url(&url) || !same_origin || self.cfg.view || s.active_room().is_none() {
+            self.save_result(id, "this client can only upload the file to its own server");
             return;
         }
         // A hostile server can burst distinct save controls; bound snapshots and retained
