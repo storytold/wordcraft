@@ -188,6 +188,10 @@ impl TableReader {
         let file = std::fs::File::open(path).ok()?;
         let mut reader = TableReader { file, faces: Vec::new() };
         let head = reader.read_at(0, 12)?;
+        // WOFF and WOFF2 have a directory of their own, which would be misread below.
+        if head.starts_with(b"wOF") {
+            return None;
+        }
         // A collection lists where each face's table directory starts.
         let starts: Vec<u32> = if head.starts_with(b"ttcf") {
             let n = be32(&head, 8).unwrap_or(0).min(Self::MAX_FACES) as usize;

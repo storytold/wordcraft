@@ -1179,3 +1179,63 @@ fn a_catalogue_write_that_never_finished_is_cleared_away_later() {
     assert!(young.exists(), "another writer may still be writing it");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `font` (TrueType) mapping `n` characters no other font maps, each apart from the next: every
+/// second one from U+50000.
+fn mapping_apart(font: &[u8], n: u32) -> Vec<u8> {
+    let mut cmap = Vec::new();
+    // One subtable (Windows, full Unicode) in format 12, with a group for each character.
+    for v in [0u16, 1, 3, 10, 0, 12, 12, 0] {
+        cmap.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [16 + 12 * n, 0, n] {
+        cmap.extend_from_slice(&v.to_be_bytes());
+    }
+    for c in (0..n).map(|i| 0x5_0000 + 2 * i) {
+        for v in [c, c, 1] {
+            cmap.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    let t: Vec<([u8; 4], Vec<u8>)> = tables(font).into_iter().map(|(tag, data)| (tag, if tag == *b"cmap" { cmap.clone() } else { data })).collect();
+    super::super::mini_font(&t)
+}
+
+#[test]
+fn a_font_mapping_more_separate_characters_than_are_indexed_is_a_fallback_for_them_all() {
+    let dir = temp_dir("apart");
+    std::fs::create_dir_all(&dir).unwrap();
+    let n = u32::try_from(super::super::Coverage::MAX_RANGES).unwrap() + 2;
+    std::fs::write(dir.join("a.ttf"), mapping_apart(&numbered(1), n)).unwrap();
+    restart(&dir);
+    let (db, loaded, _) = restart(&dir);
+    assert_eq!(loaded.len(), 1);
+    let fallback = |i: u32| db.fallback_for(char::from_u32(0x5_0000 + i).unwrap(), u32::MAX).map(|f| f.family.clone());
+    for i in [0, 2 * (n - 1)] {
+        assert_eq!(fallback(i).as_deref(), Some("Userfont 00001"), "the character {i} after the first");
+        assert_eq!(fallback(i + 1), None);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_web_font_named_as_a_plain_one_is_a_fallback_before_it_is_first_used() {
+    // A WOFF or WOFF2 file put in the folder by hand as `a.ttf`: a fallback search has to unpack
+    // it to see what it maps, and keeps none of it until it is the font chosen.
+    let regular = renamed("SourceSans3-Regular.ttf", FAMILY);
+    // Read as a plain font's, the directory of this one would give a `cmap` that isn't there.
+    let mut opentype = renamed_from("Inter-Regular.ttf", "Inter", "Ufont");
+    opentype[..4].copy_from_slice(b"OTTO");
+    for (kind, family, packed) in [("woff", FAMILY, woff1(&regular)), ("woff2", FAMILY, woff2(&regular)), ("otto", "Ufont", woff1(&opentype))] {
+        let dir = temp_dir(&format!("web-{kind}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.ttf"), packed).unwrap();
+        restart(&dir);
+        let (db, loaded, _) = restart(&dir);
+        assert_eq!(loaded.len(), 1);
+        db.faces.write().unwrap().retain(|f| matches!(f.bytes, FontBytes::File(_)));
+        assert!(db.fallback_for('中', u32::MAX).is_none());
+        assert_eq!(db.loaded_font_bytes(), 0, "{kind}");
+        assert_eq!(db.fallback_for('a', u32::MAX).map(|f| f.family.clone()).as_deref(), Some(family), "{kind}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -180,16 +180,14 @@ pub(super) fn file_coverage(path: &std::path::Path) -> Box<[(u32, u32)]> {
 }
 
 /// The code points face `index` of the font file at `path` maps, read from its character map
-/// alone, as [`file_coverage`] reads every face's. Empty when it can't be read.
+/// alone, as [`file_coverage`] reads every face's. `None` when it can't be read, or a bound of
+/// [`Coverage`] left some out.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn face_coverage(path: &std::path::Path, index: u32) -> Box<[(u32, u32)]> {
+pub(super) fn face_coverage(path: &std::path::Path, index: u32) -> Option<Box<[(u32, u32)]>> {
     let mut coverage = Coverage::default();
-    if let Some(mut file) = TableReader::open(path)
-        && let Some(at) = usize::try_from(index).ok().and_then(|face| file.locate(face, b"cmap"))
-    {
-        add_cmap(&mut file, at, &mut coverage);
-    }
-    coverage.finish()
+    let mut file = TableReader::open(path)?;
+    let at = file.locate(usize::try_from(index).ok()?, b"cmap")?;
+    add_cmap(&mut file, at, &mut coverage)?.then(|| coverage.finish())
 }
 
 /// Add the code points of the character map at `at` in `file` to `coverage`: `None` when it can't

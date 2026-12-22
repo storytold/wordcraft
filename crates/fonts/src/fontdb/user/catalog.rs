@@ -512,20 +512,21 @@ impl FontFile {
     }
 
     /// The code points face `index` maps: from the bytes when they are read, otherwise from the
-    /// file's character map alone.
-    pub(crate) fn coverage(&self, index: u32) -> Box<[(u32, u32)]> {
-        if let Some(b) = self.bytes.get() {
+    /// file's character map alone, or from the file unpacked just for this (a WOFF or WOFF2 file
+    /// under another extension). `None` when they are more than [`Coverage`] keeps.
+    pub(crate) fn coverage(&self, index: u32) -> Option<Box<[(u32, u32)]>> {
+        let whole = |sfnt: &[u8]| {
             let mut coverage = Coverage::default();
-            if let Ok(f) = skrifa::FontRef::from_index(b, index) {
-                coverage.add(&f);
-            }
-            return coverage.finish();
+            coverage.add(&skrifa::FontRef::from_index(sfnt, index).ok()?).then(|| coverage.finish())
+        };
+        if let Some(b) = self.bytes.get() {
+            return whole(b);
         }
         if self.stamp.is_some() && Stamp::of_path(&self.path) != self.stamp {
-            return Box::default();
+            return Some(Box::default());
         }
         self.shared.count_read();
-        face_coverage(&self.path, index)
+        face_coverage(&self.path, index).or_else(|| whole(&self.read().ok()?))
     }
 }
 

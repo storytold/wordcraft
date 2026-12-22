@@ -102,9 +102,10 @@ pub struct FontFace {
     /// Basic Multilingual Plane coverage bitset, built on first use.
     pub(super) bmp: std::sync::OnceLock<Box<[u64]>>,
     /// The code points an added font's face maps (sorted, disjoint, inclusive ranges), read from
-    /// its character map alone the first time a fallback search asks.
+    /// its character map alone the first time a fallback search asks (`None` when they are too
+    /// many to keep: the font is asked).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) ranges: std::sync::OnceLock<Box<[(u32, u32)]>>,
+    pub(super) ranges: std::sync::OnceLock<Option<Box<[(u32, u32)]>>>,
     // Some legacy CJK fonts assemble their contours with TrueType instructions.
     pub(super) outline_hinter: std::sync::OnceLock<Option<HintingInstance>>,
     /// The autohinter's analysis of the font for screen hinting, made once for every size.
@@ -398,10 +399,11 @@ impl FontFace {
     pub fn covers(&self, c: char) -> bool {
         let cp = c as u32;
         #[cfg(not(target_arch = "wasm32"))]
-        if let FontBytes::File(file) = &self.bytes {
+        if let FontBytes::File(file) = &self.bytes
+            && let Some(ranges) = self.ranges.get_or_init(|| file.coverage(self.index))
+        {
             // An added font's face: its character map alone, so fallback searches over hundreds of
             // added fonts don't read them whole.
-            let ranges = self.ranges.get_or_init(|| file.coverage(self.index));
             return !file.failed() && super::fallback_data::ranges_hold(ranges, cp);
         }
         if cp < 0x1_0000 {
