@@ -19,7 +19,7 @@ impl<'a> SymbolRun<'a> {
     }
 
     /// The character drawn for `c`.
-    pub(super) fn show(&self, c: char) -> char {
+    pub(super) fn show(&self, db: &wordcraft_fonts::FontDb, c: char) -> char {
         if self.installed {
             if self.face.covers(c) {
                 return c;
@@ -40,7 +40,7 @@ impl<'a> SymbolRun<'a> {
             '\u{2B9A}' => Some('\u{27A2}'),
             _ => None,
         };
-        let has = |ch: char| self.face.covers(ch) || wordcraft_fonts::FontDb::global().fallback_for(ch, self.face.id()).is_some();
+        let has = |ch: char| self.face.covers(ch) || db.fallback_for(ch, self.face.id()).is_some();
         match alt {
             Some(a) if !has(u) && has(a) => a,
             _ => u,
@@ -52,12 +52,12 @@ impl<'a> SymbolRun<'a> {
 /// its font isn't installed (or lacks it) and it isn't a symbol-font code with a Unicode
 /// equivalent. Private-use codes mean something different in every font, so another face's
 /// glyph there is an unrelated icon, not a bullet.
-pub(super) fn undrawable_bullet(text: &str, lvl: &Level, rc: &ResolvedChar) -> bool {
+pub(super) fn undrawable_bullet(db: &wordcraft_fonts::FontDb, text: &str, lvl: &Level, rc: &ResolvedChar) -> bool {
     let private = |c: char| matches!(u32::from(c), 0xE000..=0xF8FF | 0xF0000..=0x10FFFF);
     lvl.format == NumFormat::Bullet
         && text.chars().any(|c| {
             private(c) && wordcraft_doc::symbol_fonts::symbol_char(&rc.font, c).is_none() && {
-                let r = wordcraft_fonts::word::resolve(&rc.font, rc.bold, rc.italic);
+                let r = wordcraft_fonts::word::resolve_in(db, &rc.font, rc.bold, rc.italic);
                 r.substituted || !r.face.covers(c)
             }
         })
@@ -424,8 +424,8 @@ pub struct ParaEnv<'a> {
     pub read_line_spacing: Option<f32>,
     /// The section's document grid (`Grid::default()`: none).
     pub grid: Grid,
-    /// Shrink inline drawings wider than the line to fit it: in text boxes, which don't clip what
-    /// runs past their sides. Elsewhere such a drawing keeps its size and the page edge clips it.
+    /// Shrink inline drawings wider than the line to fit it in text boxes or reading columns.
+    /// Elsewhere such a drawing keeps its size and the page edge clips it.
     pub fit_objects: bool,
     /// Heights of the paragraph's inline text boxes that resize to fit their text, by object
     /// index: they take these instead of their saved heights.
