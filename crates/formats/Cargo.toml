@@ -25,6 +25,7 @@ craft-odf = { workspace = true }
 craft-markdown = { workspace = true }
 craft-html = { workspace = true }
 craft-latex = { workspace = true }
+craft-epub = { workspace = true }
 craft-math = { workspace = true }
 craft-mime = { workspace = true }
 craft-sheet = { workspace = true }

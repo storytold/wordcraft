@@ -187,6 +187,33 @@ fn imported_word_save_asks_for_docx_and_preserves_the_original() {
     }
 }
 
+/// #3117: Save on an opened EPUB asks for a document's name too, and leaves the book as it was.
+#[test]
+fn imported_epub_save_asks_for_docx_and_preserves_the_original() {
+    let container = r#"<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="b.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+    let package = r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata/><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#;
+    let mut z = craft_zip::Writer::new();
+    for (name, data) in [("META-INF/container.xml", container), ("b.opf", package), ("c.xhtml", "<html><body><p>Once upon a time</p></body></html>")]
+    {
+        z.add(name, data.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    }
+    let bytes = z.finish().unwrap();
+    let dir = scratch("imported-epub");
+    let original = dir.join("novella.epub");
+    std::fs::write(&original, &bytes).unwrap();
+    let (mut a, files) = async_app();
+    a.run("file.open", json!({"path": original.to_string_lossy()})).unwrap();
+    a.run("text.insert", json!({"text": "Revised "})).unwrap();
+    assert_eq!(a.run("file.save", json!({})).unwrap()["pending"], "saveAs");
+    assert_eq!(request(&files, 0).file_name.as_deref(), Some("novella.docx"));
+    let saved = dir.join("novella.docx");
+    answer(&files, Some(&saved.to_string_lossy()));
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["saved"], true);
+    assert!(saved_text(&saved).contains("Revised Once upon a time"));
+    assert_eq!(std::fs::read(&original).unwrap(), bytes);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn imported_word_close_waits_for_save_as_and_keeps_failed_or_cancelled_drafts() {
     let dir = scratch("imported-close");

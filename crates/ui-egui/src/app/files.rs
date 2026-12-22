@@ -92,9 +92,9 @@ impl WordApp {
                         self.cancel_closing();
                         return Err(error);
                     }
-                    // A new document or an import-only Word file: ask where through Save As. The
+                    // A new document or an import-only file (Word 97-2003, EPUB): ask where through Save As. The
                     // guard goes on once that has saved, on a later frame (#94).
-                    if (self.session.path.is_none() || self.legacy_word_path()) && !self.browser_saves() {
+                    if (self.session.path.is_none() || self.import_only_path()) && !self.browser_saves() {
                         return match self.save_as(file_dialogs::AfterSave::Closing) {
                             // PLAN: assumed `AfterSave::Closing` (no fields: the state is `WordApp::closing`)
                             file_dialogs::Asked::Done(r) => r,
@@ -692,7 +692,7 @@ impl WordApp {
         if !self.document_unsaved() {
             return Ok(None);
         }
-        if self.session.path.is_none() || self.legacy_word_path() {
+        if self.session.path.is_none() || self.import_only_path() {
             return Err("the document has no file to save to: use file.saveAs first, or pass {\"force\": true} to discard it".into());
         }
         match self.save_for_prompt()? {
@@ -704,19 +704,19 @@ impl WordApp {
     }
 
     /// These paths have readers but no writer, so an interactive save needs another format.
-    pub(super) fn legacy_word_path(&self) -> bool {
+    pub(super) fn import_only_path(&self) -> bool {
         self.session
             .path
             .as_ref()
             .and_then(|p| p.extension())
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("doc") || e.eq_ignore_ascii_case("dot"))
+            .is_some_and(|e| ["doc", "dot", "epub"].iter().any(|x| e.eq_ignore_ascii_case(x)))
     }
 
     /// The name a browser Save or Export without a name uses. An export is named after the
     /// document (`report.pdf`, not `report.docx.pdf`). A host page that keeps the files
     /// gets Save back under the opened file's own name and format, as
-    /// the desktop app writes it, except an import-only Word 97–2003 file (#2445) and a format
+    /// the desktop app writes it, except an import-only file (Word 97–2003, #2445; EPUB, #3117) and a format
     /// that doesn't keep everything (.md, .txt, .html): the browser can only export those, so Save
     /// goes to a new .docx instead of overwriting the opened file with a lossy copy (#8349).
     pub(super) fn web_save_name(&self, id: &str) -> String {
@@ -727,7 +727,7 @@ impl WordApp {
         }
         if id == "file.save"
             && self.browser_saves()
-            && !self.legacy_word_path()
+            && !self.import_only_path()
             && let Some(name) = self.session.path.as_ref().and_then(|p| p.file_name())
             && keeps_everything(&name.to_string_lossy())
         {

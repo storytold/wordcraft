@@ -541,12 +541,12 @@ impl WordApp {
     /// User commands can ask for a supported Save As target or an opening password (#55).
     /// Scripts and agents use [`WordApp::execute`], which never opens these dialogs.
     pub(crate) fn execute_user(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        // Legacy Word files are import-only (#2445). Only a user's implicit Save asks for
+        // Legacy Word files (#2445) and EPUB books (#3117) are import-only. Only a user's implicit Save asks for
         // a supported target; scripts and explicitly supplied paths keep their normal errors.
         if id == "file.save"
             && params.get("path").and_then(Value::as_str).is_none()
             && self.has_document()
-            && self.legacy_word_path()
+            && self.import_only_path()
             && !self.browser_saves()
         {
             return match self.save_as(file_dialogs::AfterSave::Nothing) {
