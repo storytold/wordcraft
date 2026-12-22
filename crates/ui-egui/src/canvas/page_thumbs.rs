@@ -103,7 +103,14 @@ impl ThumbSource<(u64, usize)> for PageThumbs<'_> {
 
 /// Paints the thumbnail of `page` in `rect`, asked for at the size it is painted: the store's placeholder while the
 /// picture is not there, the sunken tile when it has none.
-pub(crate) fn paint(cx: &ContentPainterCx, rect: egui::Rect, store: &Thumbnails<(u64, usize)>, source: &dyn ThumbSource<(u64, usize)>, window: u64, page: usize) {
+pub(crate) fn paint(
+    cx: &ContentPainterCx,
+    rect: egui::Rect,
+    store: &Thumbnails<(u64, usize)>,
+    source: &dyn ThumbSource<(u64, usize)>,
+    window: u64,
+    page: usize,
+) {
     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), cx.pixels_per_point());
     let state = store.state(cx.painter.ctx(), source, &(window, page), &request, Priority::VISIBLE);
     // The page's own paper is in its picture; the white under it shows while the picture comes.
