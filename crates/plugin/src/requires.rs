@@ -285,7 +285,7 @@ fn own_blockers(n: &Node, host: &HostInfo) -> Vec<Blocker> {
         }
     }
     for r in &n.requires.addins {
-        if r.range().is_err() {
+        if !r.optional && r.range().is_err() {
             out.push(Blocker::new(
                 Some(&r.id),
                 Kind::Range,

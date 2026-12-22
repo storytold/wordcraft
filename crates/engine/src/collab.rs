@@ -398,6 +398,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
     let (previous_doc, previous_path, previous_name, previous_dirty, previous_password) =
         (s.doc.clone(), s.path.clone(), s.file_name.clone(), s.dirty, s.password.clone());
     let previous_undo = s.undo_state();
+    let previous_md_file = s.md_file.clone();
     let previous_replacement = s.replacement_state();
     let previous_settings = crate::cmd::office::document_settings(previous_id);
     match (&path, mode) {
@@ -490,6 +491,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
                 s.password = previous_password;
                 s.restore_undo(previous_undo);
                 if path.is_none() {
+                    s.md_file = previous_md_file;
                     s.restore_replacement_state(previous_replacement);
                     s.sel.anchor = s.doc.clamp(&s.sel.anchor);
                     s.sel.focus = s.doc.clamp(&s.sel.focus);
@@ -1067,7 +1069,8 @@ impl Session {
     /// Whether this person is typing in the chat: others see "Name is typing…" (awareness
     /// `typing: true`). The chat panel calls it as the draft changes; sending ends it.
     pub fn chat_typing(&mut self, on: bool) {
-        let Some(r) = self.collab.room.as_mut() else { return };
+        let doc = self.document_id();
+        let Some(r) = self.collab.room.as_mut().filter(|r| r.document == doc) else { return };
         if r.typing == on {
             return;
         }
@@ -1083,15 +1086,15 @@ impl Session {
 
     /// The people typing in the chat now (none outside a live session).
     pub fn chat_typing_names(&self) -> Vec<String> {
-        self.collab.room.as_ref().map(Room::typing).unwrap_or_default()
+        self.collab.room.as_ref().filter(|r| r.document == self.document_id()).map(Room::typing).unwrap_or_default()
     }
 
     /// The chat's own user id: the room's user in a live session, the app's own user otherwise
     /// (`None` before one was made).
     pub fn chat_user_id(&self) -> Option<String> {
         match &self.collab.room {
-            Some(r) => Some(r.user.id.clone()),
-            None => Some(self.prefs.collab_user_id.clone()).filter(|id| !id.is_empty()),
+            Some(r) if r.document == self.document_id() => Some(r.user.id.clone()),
+            _ => Some(self.prefs.collab_user_id.clone()).filter(|id| !id.is_empty()),
         }
     }
 

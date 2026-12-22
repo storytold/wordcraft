@@ -684,7 +684,10 @@ fn main() -> eframe::Result {
                 }
                 None => missing_value = Some("--control-token-file"),
             },
-            "--plugin" => plugin_dirs.extend(args.next().map(std::path::PathBuf::from)),
+            "--plugin" => match args.next() {
+                Some(path) => plugin_dirs.push(std::path::PathBuf::from(path)),
+                None => missing_value = Some("--plugin"),
+            },
             "--sample" => sample = true,
             "--version" => {
                 // A nightly build reported its channel line before this parser ran.

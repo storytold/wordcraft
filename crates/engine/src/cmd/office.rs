@@ -870,7 +870,7 @@ fn load(s: &mut Session, addin: &str, obj: &Obj, props: &[String]) -> R<Value> {
                         LineSpacing::Multiple(m) => m * 12.0,
                         LineSpacing::AtLeast(pt) | LineSpacing::Exactly(pt) => pt,
                     }),
-                    "isListItem" => json!(para.props.numbering.is_some()),
+                    "isListItem" => json!(r.numbering.is_some_and(|n| n.num != 0)),
                     _ => return Err(invalid(format!("Paragraph has no property `{p}`"))),
                 }
             }

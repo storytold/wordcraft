@@ -399,7 +399,10 @@ mod native {
                     let text = err.get("message").and_then(Json::as_str).map(str::to_string).unwrap_or_else(|| err.to_string());
                     return Err(RequestError { message: text, fatal: false });
                 }
-                return Ok(msg.get("result").cloned().unwrap_or(Json::Null));
+                if let Some(result) = msg.get("result") {
+                    return Ok(result.clone());
+                }
+                return Err(RequestError { message: "the add-in's reply has neither result nor error".into(), fatal: false });
             }
         }
 
