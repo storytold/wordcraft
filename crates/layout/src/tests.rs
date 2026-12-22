@@ -17735,6 +17735,98 @@ fn paragraphs_with_the_same_frame_stack_in_it() {
     assert!((other - name).abs() < 0.5, "another frame keeps its own position: {other} vs {name}");
 }
 
+/// A page frame at the top left, its width and height from its text unless a test sets them.
+fn shared_frame() -> wordcraft_doc::props::TextFrame {
+    wordcraft_doc::props::TextFrame {
+        x: 100.0,
+        y: 100.0,
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "around".into(),
+        ..Default::default()
+    }
+}
+
+/// A document of paragraphs `texts` in one `frame`, then body text.
+fn framed_doc(texts: &[&str], frame: &wordcraft_doc::props::TextFrame) -> Document {
+    let mut d = Document::from_text(&format!("{}\nBody", texts.join("\n")));
+    for i in 0..texts.len() {
+        d.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.frame = Some(frame.clone());
+    }
+    d
+}
+
+/// A frame aligned to the page's bottom or middle is placed from the height of all its
+/// paragraphs, not the first one's: a bottom frame's last line ends where a lone one would.
+#[test]
+fn an_aligned_shared_frame_is_placed_from_all_its_paragraphs() {
+    let tops = |texts: &[&str], align: &str| {
+        let l = lay(&framed_doc(texts, &wordcraft_doc::props::TextFrame { w: Some(300.0), y_align: Some(align.into()), ..shared_frame() }));
+        (0..texts.len()).map(|i| l.caret(&Pos::body(i, 0)).unwrap().top).collect::<Vec<_>>()
+    };
+    let (one, three) = (tops(&["One"], "bottom"), tops(&["One", "Two", "Three"], "bottom"));
+    assert!((three[2] - one[0]).abs() < 0.5, "the last line is where a lone one is: {three:?} vs {one:?}");
+    assert!(three[0] < three[1] && three[1] < three[2], "{three:?}");
+    let (one, three) = (tops(&["One"], "center"), tops(&["One", "Two", "Three"], "center"));
+    assert!((three[1] - one[0]).abs() < 0.5, "the middle line is where a lone one is: {three:?} vs {one:?}");
+}
+
+/// A frame with no width is as wide as the widest paragraph in it: a longer one after a short
+/// one isn't broken at the short one's width.
+#[test]
+fn a_shared_frame_without_a_width_fits_its_widest_paragraph() {
+    let l = lay(&framed_doc(&["Name", "Jane Smith, Director of Operations"], &shared_frame()));
+    let lines: usize = l.pages[0]
+        .items
+        .iter()
+        .map(|i| {
+            if let Placed::Lines { path, l0, l1, .. } = i
+                && path.0 == [1]
+            {
+                l1 - l0
+            } else {
+                0
+            }
+        })
+        .sum();
+    assert_eq!(lines, 1, "the longer paragraph keeps to one line");
+}
+
+/// The space between two paragraphs of a frame is the larger of the space after and the space
+/// before, as between body paragraphs, not their sum.
+#[test]
+fn the_space_between_paragraphs_of_a_shared_frame_is_merged() {
+    let gap = |after: f32, before: f32| {
+        let mut d = framed_doc(&["One", "Two"], &wordcraft_doc::props::TextFrame { w: Some(300.0), ..shared_frame() });
+        for (i, (b, a)) in [(0.0, after), (before, 0.0)].into_iter().enumerate() {
+            let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+            (p.props.space_before, p.props.space_after) = (Some(b), Some(a));
+        }
+        let l = lay(&d);
+        l.caret(&Pos::body(1, 0)).unwrap().top - l.caret(&Pos::body(0, 0)).unwrap().top
+    };
+    let after = gap(12.0, 0.0);
+    assert!(after > gap(0.0, 0.0) + 11.0, "the space after counts");
+    assert!((gap(12.0, 12.0) - after).abs() < 0.1, "12 pt after and 12 pt before leave 12 pt");
+    assert!(gap(12.0, 20.0) > after + 7.0, "a larger space before wins");
+}
+
+/// A later paragraph of a shared frame wraps around its own floating object, as the first does.
+#[test]
+fn a_later_paragraph_of_a_shared_frame_wraps_around_its_floats() {
+    crate::test_fonts();
+    let mut d = framed_doc(
+        &["One", "Text that runs over a few lines of the frame beside its picture."],
+        &wordcraft_doc::props::TextFrame { w: Some(200.0), ..shared_frame() },
+    );
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, ..page_float(100.0, 100.0) };
+    d.insert_object(&Pos::body(1, 0), rect_shape(80.0, 80.0, float), &Default::default()).unwrap();
+    let l = lay(&d);
+    let (first, second) = (l.caret(&Pos::body(0, 0)).unwrap(), l.caret(&Pos::body(1, 1)).unwrap());
+    assert!(second.x >= 180.0, "the text starts right of the picture: {second:?}");
+    assert!(second.top > first.top, "and stays below the first paragraph: {second:?} {first:?}");
+}
+
 /// Word has no frames inside a text box: a paragraph there whose style carries a frame (a
 /// letterhead's "Weld" and "Governor" styles, framed at the page's left) runs in the box's text
 /// like any other. WordCraft placed each one apart at the frame's offset, so two of them in a row

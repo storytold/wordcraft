@@ -21,12 +21,17 @@ pub(crate) struct FrameRun {
     /// The top-level block of the paragraph last placed in it, and the page it went on.
     pub(crate) block: usize,
     pub(crate) page: usize,
-    /// The frame's left edge and width, and where the next paragraph's text starts: below the
-    /// last one's lines and space after.
+    /// The frame's left edge and width, the bottom of the last paragraph's text, and how that
+    /// paragraph ends, for the space below it.
     pub(crate) x: f32,
     pub(crate) w: f32,
-    pub(crate) next_y: f32,
+    pub(crate) bottom: f32,
+    pub(crate) end: ParaEnd,
 }
+
+/// How a paragraph ends, for the space between it and the next: its style, whether it has
+/// contextual spacing, its space after, whether that is automatic, and whether it has a list label.
+pub(crate) type ParaEnd = (String, bool, f32, bool, bool);
 
 #[derive(Clone)]
 pub(crate) struct PageBuilder<'a> {
@@ -58,7 +63,7 @@ pub(crate) struct PageBuilder<'a> {
     pub(crate) orig_bottom: f32,
     /// The paragraph above: its style, contextual spacing, space after, whether that is automatic
     /// and whether it is a list item.
-    pub(crate) prev: Option<(String, bool, f32, bool, bool)>,
+    pub(crate) prev: Option<ParaEnd>,
     /// The previous paragraph ended with a page break (its mark stayed with the break): the next
     /// paragraph, first on the new page, gets no space before (Word).
     pub(crate) after_break_mark: bool,

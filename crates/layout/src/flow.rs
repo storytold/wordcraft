@@ -6,7 +6,7 @@ use super::floats::{
     drawing_wrap, drawn_size, fitting, float_rect, floating, late_floats, left_out_objects, place_late, place_objects, rel_exclusions, wrap_area,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
-use super::page::{FrameColumn, FrameRun, PageBuilder, PageFrame, item_bottom};
+use super::page::{FrameColumn, FrameRun, PageBuilder, PageFrame, ParaEnd, item_bottom};
 use super::placed::Placed;
 use super::table_flow::table_start_need;
 use super::{
@@ -136,31 +136,43 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     let eq_start = ctx.eq_count;
     let mut pl = ctx.para_labelled(p, initial_width, None, &[], 0.0, label.clone());
     // With no explicit width, fit the text before positioning an aligned frame on the page.
-    let width = if run.is_some() { initial_width } else { fr.w.map_or_else(|| natural_width(&pl).clamp(1.0, 1584.0), |_| initial_width) };
+    // The frame is as wide as the widest of the paragraphs that share it.
+    let width = if run.is_some() || fr.w.is_some() {
+        initial_width
+    } else {
+        natural_width(&pl).max(frame_run_ahead(ctx, block, &fr, initial_width, frame_para_end(&pl, label.is_some())).0).clamp(1.0, 1584.0)
+    };
     if (width - initial_width).abs() > 0.01 {
         pl = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &[], 0.0, label.clone()));
     }
+    // A frame placed from its height is placed from that of all its paragraphs.
+    let below =
+        if run.is_none() && float.v_align.is_some() { frame_run_ahead(ctx, block, &fr, width, frame_para_end(&pl, label.is_some())).1 } else { 0.0 };
     // In the frame of the paragraph before: at its left edge, below its text and the space
-    // between the two.
-    let mut rect = match &run {
-        Some(r) => Rect { x: r.x, y: r.next_y + ctx.resolve_spaced(&p.props).space_before, w: width, h: pl.height },
-        None => float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height), &float),
+    // between the two, which stays put whatever this one's height.
+    let continued = run.as_ref().map(|r| {
+        let (after, before) = gap_between(&r.end, &pl.rp, (pl.rp.space_before, label.is_some()), ctx.doc.settings.sum_paragraph_spacing);
+        (r.x, r.bottom + after + before)
+    });
+    let place = |pb: &PageBuilder, text: f32| match continued {
+        Some((x, y)) => Rect { x, y, w: width, h: text },
+        None => float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(text + below), &float),
     };
+    let mut rect = place(pb, pl.height);
     let plain_top = pl.lines.first().map_or(0.0, |l| l.top);
     // Its floating objects, placed from the frame: its own text goes around them as their
     // wrapping says, as the body text after it does.
     // A frame placed from its height (aligned to the bottom or the middle) moves when its text
     // does, and its floats with it: laid out again until it stays put (a few times at most).
     let mut own = frame_float_areas(ctx, p, page, rect, width);
-    // One placed below another's text doesn't move with its own height.
-    let mut settled = own.is_empty() || run.is_some();
+    let mut settled = own.is_empty();
     for _ in 0..MAX_FRAME_RELAYOUTS {
         if settled {
             break;
         }
         let excl = rel_exclusions(&own, rect.x, rect.y, 0.0);
         pl = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &excl, 0.0, label.clone()));
-        let moved = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height), &float);
+        let moved = place(pb, pl.height);
         settled = (moved.y - rect.y).abs() < 0.01 && (moved.x - rect.x).abs() < 0.01;
         rect = moved;
         own = frame_float_areas(ctx, p, page, rect, width);
@@ -170,8 +182,8 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     // body text after it keeps clear of all its lines.
     if !settled {
         let excl = rel_exclusions(&own, rect.x, rect.y, 0.0);
-        pl = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &excl, 0.0, label));
-        rect.h = height(pl.height);
+        pl = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &excl, 0.0, label.clone()));
+        rect.h = height(pl.height + below);
     }
     // A float above the first line (wrapped top and bottom) moves the text down in the frame, as
     // the flow's lead does: the lines start that much further below the frame's top.
@@ -216,12 +228,85 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         pb.framed.push(area.0);
         pb.excl.push(area);
     }
-    let next_y = bottom + ctx.resolve_spaced(&p.props).space_after;
-    pb.frame_run = Some(FrameRun { frame: fr, block, page: pb.pages.len(), x: rect.x, w: width, next_y });
+    pb.frame_run = Some(FrameRun { frame: fr, block, page: pb.pages.len(), x: rect.x, w: width, bottom, end: frame_para_end(&pl, label.is_some()) });
     // They obstruct the page's top as the frame does: a page they reach into is not fresh.
     pb.framed.extend(own.iter().map(|a| a.0));
     pb.excl.extend(own);
     true
+}
+
+/// What the paragraph below one laid out as `pl` in a shared frame needs to know of it.
+fn frame_para_end(pl: &ParaLayout, listed: bool) -> ParaEnd {
+    (pl.rp.style.clone(), pl.rp.contextual_spacing, pl.rp.space_after, pl.rp.after_auto, listed)
+}
+
+/// The paragraphs after `block` that go in its frame `fr` too (up to the end of its section), at
+/// `width`: the widest one's natural width, and the height they add below the first paragraph,
+/// which ended as `end`, the space between them included. Counts no labels or equations.
+fn frame_run_ahead(ctx: &mut Ctx, block: usize, fr: &TextFrame, width: f32, mut end: ParaEnd) -> (f32, f32) {
+    let doc = ctx.doc;
+    let mut counters = ctx.counters.clone();
+    let (mut widest, mut height) = (0.0f32, 0.0);
+    if doc.body.get(block).and_then(|b| b.as_para()).is_none_or(|p| p.section.is_some()) {
+        return (widest, height);
+    }
+    again(ctx, ctx.eq_count, |ctx| {
+        for q in doc.body.iter().skip(block + 1).map_while(|b| b.as_para()) {
+            if doc.styles.resolve_para_in(&q.props, None).frame.as_ref() != Some(fr) {
+                break;
+            }
+            let label = q
+                .props
+                .numbering
+                .or_else(|| doc.styles.resolve_para(&q.props).numbering)
+                .filter(|n| n.num != 0)
+                .and_then(|n| counters.next_label_indexed(&ctx.numbering, n.num, n.level));
+            let listed = label.is_some();
+            let pl = ctx.para_labelled(q, width, None, &[], 0.0, label);
+            let (after, before) = gap_between(&end, &pl.rp, (pl.rp.space_before, listed), doc.settings.sum_paragraph_spacing);
+            widest = widest.max(natural_width(&pl));
+            height += after + before + pl.height;
+            end = frame_para_end(&pl, listed);
+            if q.section.is_some() {
+                break;
+            }
+        }
+    });
+    (widest, height)
+}
+
+/// The space between a paragraph that ended as `prev` and the next one (`rp`, with `before` as its
+/// space before, `listed` when it has a list label): what stays of the first's space after, and what the second's space before adds.
+fn gap_between(prev: &ParaEnd, rp: &wordcraft_doc::resolve::ResolvedPara, (before, listed): (f32, bool), sum: bool) -> (f32, f32) {
+    let (style, ctxl, after, after_auto, prev_listed) = prev;
+    let (mut before, mut after) = (before, *after);
+    // Contextual spacing suppresses each paragraph's own side of the gap. (`drops_space_after`
+    // makes the same tests for the previous paragraph's side.)
+    if *style == rp.style {
+        if *ctxl {
+            before = (before - after).max(0.0);
+            after = 0.0;
+        }
+        if rp.contextual_spacing {
+            before = 0.0;
+        }
+    }
+    // Automatic spacing: none between two list items (as in an HTML list; measured in Word:
+    // any two items, of one list or two, at any level).
+    if *prev_listed && listed {
+        if *after_auto {
+            after = 0.0;
+        }
+        if rp.before_auto {
+            before = 0.0;
+        }
+    }
+    // The space between two paragraphs is the larger of the first's space after and the
+    // second's space before, not their sum.
+    if before > 0.0 && after > 0.0 && !sum {
+        before = (before - after).max(0.0);
+    }
+    (after, before)
 }
 
 /// Where a page-anchored body frame that stays in the flow goes across: at its x offset or x
@@ -632,37 +717,10 @@ impl<'a> Flow<'a> {
     }
 
     /// `before`, the space before the paragraph, with the previous paragraph (`prev`) taken into account.
-    fn merge_gap(&self, ctx: &Ctx, pb: &mut PageBuilder, mut before: f32, prev: (String, bool, f32, bool, bool)) -> f32 {
-        let (style, ctxl, mut after, after_auto, listed) = prev;
-        let rp = &self.pl.rp;
-        // Contextual spacing suppresses each paragraph's own side of the gap. (`drops_space_after`
-        // makes the same tests for the previous paragraph's side.)
-        if style == rp.style {
-            if ctxl {
-                pb.y -= after;
-                before = (before - after).max(0.0);
-                after = 0.0;
-            }
-            if rp.contextual_spacing {
-                before = 0.0;
-            }
-        }
-        // Automatic spacing: none between two list items (as in an HTML list; measured in Word:
-        // any two items, of one list or two, at any level).
-        if listed && self.label.is_some() {
-            if after_auto {
-                pb.y -= after;
-                after = 0.0;
-            }
-            if rp.before_auto {
-                before = 0.0;
-            }
-        }
-        // The space between two paragraphs is the larger of the first's space after and the
-        // second's space before, not their sum.
-        if before > 0.0 && after > 0.0 && !ctx.doc.settings.sum_paragraph_spacing {
-            before = (before - after).max(0.0);
-        }
+    fn merge_gap(&self, ctx: &Ctx, pb: &mut PageBuilder, before: f32, prev: ParaEnd) -> f32 {
+        let (after, before) = gap_between(&prev, &self.pl.rp, (before, self.label.is_some()), ctx.doc.settings.sum_paragraph_spacing);
+        // What comes off its space after, which the flow has already left below it.
+        pb.y -= prev.2 - after;
         before
     }
 
@@ -1486,7 +1544,7 @@ fn mirror_shift(rp: &wordcraft_doc::resolve::ResolvedPara, number: u32, web: boo
 /// Whether a paragraph (resolved as `rp`, `labelled` when it gets a list label) takes away the
 /// space after of the paragraph above it (`above`, as in `PageBuilder::prev`): same-style
 /// contextual spacing the one above asks for, or automatic spacing between two list items. The
-/// tests `Flow::merge_gap` makes.
+/// tests [`gap_between`] makes.
 fn drops_space_after(above: &(String, bool, f32, bool, bool), rp: &wordcraft_doc::resolve::ResolvedPara, labelled: bool) -> bool {
     let (style, ctxl, _, after_auto, listed) = above;
     (*style == rp.style && *ctxl) || (*listed && labelled && *after_auto)
