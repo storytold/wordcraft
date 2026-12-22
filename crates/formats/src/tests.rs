@@ -1596,3 +1596,17 @@ fn odt_export_gives_header_positional_tabs_a_stop() {
     let tabs = first_tabs(&header.blocks);
     assert!(tabs.iter().any(|t| (t.pos - width).abs() < 1.0 && t.align == wordcraft_doc::props::TabAlign::Right), "{tabs:?}");
 }
+
+/// A transparent paragraph over a filled default style stays unfilled when an ODT is opened, saved and reopened.
+#[test]
+fn odt_transparent_paragraph_overrides_the_default_background() {
+    let fodt = r##"<?xml version="1.0" encoding="UTF-8"?><office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" office:version="1.3" office:mimetype="application/vnd.oasis.opendocument.text"><office:styles><style:style style:name="Standard" style:family="paragraph"><style:paragraph-properties fo:background-color="#ffff00"/></style:style></office:styles><office:automatic-styles><style:style style:name="P1" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:background-color="transparent"/></style:style></office:automatic-styles><office:body><office:text><text:p text:style-name="Standard">filled</text:p><text:p text:style-name="P1">clear</text:p></office:text></office:body></office:document>"##;
+    let fills = |d: &wordcraft_doc::Document| -> Vec<_> {
+        d.body.iter().filter_map(|b| b.as_para()).map(|p| d.styles.resolve_para(&p.props).shading.map(|c| c.hex())).collect()
+    };
+    let expected = vec![Some("FFFF00".to_string()), None];
+    let d = crate::odt::import_flat(fodt.as_bytes()).unwrap();
+    assert_eq!(fills(&d), expected);
+    let again = crate::odt::import(&crate::odt::export(&d).unwrap()).unwrap();
+    assert_eq!(fills(&again), expected, "saved and reopened");
+}

@@ -26,6 +26,7 @@ mod malformed;
 mod missing_pictures;
 mod nested_block_controls;
 mod note_comments;
+mod para_shading;
 mod passthrough;
 mod picture_links;
 mod positional_tabs;
