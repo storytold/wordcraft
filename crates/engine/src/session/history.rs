@@ -116,6 +116,41 @@ impl Session {
         core.revision = core.revision.saturating_add(1);
     }
 
+    /// The document is saved: its file holds the document as it is now, or `written` when the save
+    /// left something out. For a caller that has set `path`, `disk_stamp` and `password` for it.
+    pub fn mark_saved(&mut self, written: Option<Document>) {
+        let doc = written.unwrap_or_else(|| self.doc.clone());
+        self.saved = Some(super::SavedFile { doc, password: self.password.clone(), unconfirmed: None });
+        self.dirty = false;
+    }
+
+    /// The browser was handed a file to write. It may be any open document's and can't be looked at
+    /// again, so what their files hold is no longer known. `ticket` is this document's own save,
+    /// with no other file being written: [`Self::save_written`] says when its file holds it.
+    pub fn save_handed_over(&mut self, ticket: Option<u64>) {
+        for d in &mut self.others {
+            d.saved = None;
+        }
+        self.saved = ticket.map(|t| super::SavedFile { doc: self.doc.clone(), password: self.password.clone(), unconfirmed: Some(t) });
+    }
+
+    /// The browser wrote the file of the save `ticket` ([`Self::save_handed_over`]).
+    pub fn save_written(&mut self, ticket: u64) {
+        for file in self.saved.iter_mut().chain(self.others.iter_mut().filter_map(|d| d.saved.as_mut())) {
+            if file.unconfirmed == Some(ticket) {
+                file.unconfirmed = None;
+            }
+        }
+    }
+
+    /// Whether the document is what its file holds: the content, password and Markdown text are the
+    /// same, and nothing else has written the file since (the check AutoSave makes, #7069).
+    fn is_saved(&self) -> bool {
+        self.saved.as_ref().is_some_and(|f| f.unconfirmed.is_none() && f.password == self.password && f.doc.same_content(&self.doc))
+            && crate::cmd::md_source::text_is_saved(self)
+            && self.path.as_deref().and_then(crate::io::file_stamp) == self.disk_stamp
+    }
+
     /// Whether typing is still collecting into one undo step (no other command since).
     pub fn typing_open(&self) -> bool {
         self.typing_open
@@ -230,6 +265,7 @@ impl Session {
     /// Undoes the newest step: closes typing, records an AutoCorrect exception when the undone step
     /// was its automatic capital, swaps the document, selection, pending formatting and column with
     /// the redo snapshot, replaces the body identity, refreshes equation editing and touches layout.
+    /// Back at what the file holds, the document has nothing to save.
     pub fn undo(&mut self) -> bool {
         self.typing_open = false;
         // Undoing the automatic capitalisation's own step makes its word an exception; any
@@ -252,6 +288,7 @@ impl Session {
         self.note_body_replaced();
         self.refresh_math_session();
         self.touch();
+        self.dirty = !self.is_saved();
         true
     }
 
@@ -262,7 +299,8 @@ impl Session {
     }
 
     /// Redoes the newest undone step by swapping the snapshots back, replacing the body identity,
-    /// refreshing equation editing and touching layout.
+    /// refreshing equation editing and touching layout. Back at what the file holds, the document
+    /// has nothing to save.
     pub fn redo(&mut self) -> bool {
         self.typing_open = false;
         let Some(u) = self.redo.pop().map(Arc::unwrap_or_clone) else { return false };
@@ -278,6 +316,7 @@ impl Session {
         self.note_body_replaced();
         self.refresh_math_session();
         self.touch();
+        self.dirty = !self.is_saved();
         true
     }
 

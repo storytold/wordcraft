@@ -361,6 +361,9 @@ impl WordApp {
             // PLAN: assumed `self.host.files()` is the app's `craft::host::Files`.
             let request = PickRequest::save("document").file_name(name.clone()).save_as(marked_saved && new_file);
             let ticket = self.host.files().save(request, bytes);
+            // With another file still being written, either can end last: what they hold isn't known.
+            let alone = self.saves_in_flight.is_empty();
+            self.session.save_handed_over((marked_saved && alone).then_some(ticket.0));
             if marked_saved {
                 self.session.dirty = false;
                 // PLAN(shell-w8): `settle_saves` sets `session.path` when the answer's `records_file()` is true (S-L159).

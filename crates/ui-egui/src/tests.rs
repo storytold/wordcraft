@@ -3075,6 +3075,94 @@ fn web_picker_save_ending_after_the_document_changed_leaves_the_new_one_alone() 
     }
 }
 
+/// A file `name` of one word as the page sends it, in an app whose saves the browser holds.
+fn web_file(name: &str) -> (WordApp, WebSaves) {
+    let files = Arc::new(ScriptedFiles::held().in_browser());
+    let mut a = app_with_files(files.clone());
+    let doc = wordcraft_doc::Document::from_text("Opened");
+    let bytes = wordcraft_engine::io::save_bytes_with(name, &doc, None, &Default::default()).unwrap();
+    a.execute("file.open", json!({"path": name, "data": wordcraft_engine::cmd::insert::base64_encode(&bytes)})).unwrap();
+    (a, WebSaves(files))
+}
+
+/// #10653 in the browser: Undo back to the file that was opened, or to what a save wrote there.
+#[test]
+fn web_undo_to_what_the_file_holds_leaves_nothing_to_save() {
+    let (mut a, saves) = web_file("novel.docx");
+    let id = a.session.document_id();
+    a.execute("text.insert", json!({"text": "New "})).unwrap();
+    a.execute("edit.undo", json!({})).unwrap();
+    assert!(!a.session.dirty, "as it was opened");
+    // Written while the user edits on, then while another document is shown.
+    for elsewhere in [false, true] {
+        a.execute("text.newParagraph", json!({})).unwrap();
+        a.execute("file.save", json!({})).unwrap();
+        a.execute("text.newParagraph", json!({})).unwrap();
+        a.execute("edit.undo", json!({})).unwrap();
+        assert!(a.session.dirty, "the browser hasn't written it yet");
+        a.execute("edit.redo", json!({})).unwrap();
+        if elsewhere {
+            a.execute("file.new", json!({})).unwrap();
+        }
+        saves.finish(saves.last(), Ended::Saved);
+        a.settle_saves();
+        a.run("view.switchWindows", json!({"id": id})).unwrap();
+        a.execute("edit.undo", json!({})).unwrap();
+        assert!(!a.session.dirty, "as it was saved, elsewhere: {elsewhere}");
+    }
+    a.execute("edit.undo", json!({})).unwrap();
+    assert!(a.session.dirty, "saved over since");
+}
+
+/// The browser's file can't be looked at again. Once it may hold something else than the document
+/// had at a step of its history, no step counts as saved.
+#[test]
+fn web_undo_stays_unsaved_when_the_file_may_hold_something_else() {
+    let cases: [(&str, &str, fn(&mut WordApp, &WebSaves)); 4] = [
+        ("a cancelled save", "novel.docx", |a, saves| {
+            a.execute("file.save", json!({})).unwrap();
+            saves.finish(saves.last(), Ended::Cancelled);
+        }),
+        ("two saves at once, the older written last", "novel.docx", |a, saves| {
+            a.execute("file.save", json!({})).unwrap();
+            let older = saves.last();
+            a.execute("text.newParagraph", json!({})).unwrap();
+            a.execute("file.save", json!({})).unwrap();
+            saves.finish(saves.last(), Ended::Saved);
+            a.settle_saves();
+            saves.finish(older, Ended::Saved);
+        }),
+        ("a format that doesn't keep everything", "novel.txt", |a, saves| {
+            a.execute("file.save", json!({})).unwrap();
+            saves.finish(saves.last(), Ended::Saved);
+        }),
+        ("another document saved under its name", "novel.docx", |a, saves| {
+            let first = a.session.document_id();
+            a.execute("file.new", json!({})).unwrap();
+            a.execute("text.insert", json!({"text": "Other"})).unwrap();
+            a.execute("file.saveAs", json!({"path": "novel.docx"})).unwrap();
+            saves.finish(saves.last(), Ended::Saved);
+            a.run("view.switchWindows", json!({"id": first})).unwrap();
+        }),
+    ];
+    for (what, name, save) in cases {
+        let (mut a, saves) = web_file(name);
+        a.execute("text.insert", json!({"text": "New "})).unwrap();
+        save(&mut a, &saves);
+        a.settle_saves();
+        while a.session.can_undo() {
+            a.execute("edit.undo", json!({})).unwrap();
+            assert!(a.session.dirty, "{what}: undone to {:?}", body_text(&a));
+        }
+        while a.session.can_redo() {
+            a.execute("edit.redo", json!({})).unwrap();
+            assert!(a.session.dirty, "{what}: redone to {:?}", body_text(&a));
+        }
+        a.run("file.close", json!({})).unwrap();
+        assert_eq!(prompt(&a), Some("saveChanges"), "{what}");
+    }
+}
+
 /// A new document has no path: Save goes through Save As, and cancelling that cancels the Close.
 #[test]
 fn save_as_cancelled_keeps_the_document() {

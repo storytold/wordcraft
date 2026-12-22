@@ -18,4 +18,5 @@ mod reproducible_pdf;
 mod strict;
 mod styles;
 mod text_tracked;
+mod undo_to_the_file;
 mod wrote_on_stdout;

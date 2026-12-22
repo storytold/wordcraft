@@ -1,0 +1,199 @@
+//! Undo and Redo back to what the document's file holds leave nothing to save (#10653), and
+//! nothing else they reach does.
+
+use std::path::Path;
+
+use serde_json::json;
+use wordcraft_doc::Document;
+
+use super::{run, scratch_dir, text};
+use crate::Session;
+
+const OPENED: &str = "The words that the file held when it was opened";
+
+/// A file holding `words`, opened in a session of its own.
+fn opened(path: &Path, words: &str) -> Session {
+    run(&mut Session::new(Document::from_text(words)), "file.save", json!({"path": path.to_string_lossy()}));
+    let mut s = Session::new(Document::new());
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    assert!(!s.dirty);
+    s
+}
+
+fn edit_and_undo(s: &mut Session) {
+    run(s, "text.insert", json!({"text": "x"}));
+    assert!(s.dirty);
+    run(s, "edit.undo", json!({}));
+}
+
+#[test]
+fn undo_and_redo_to_what_the_file_holds_leave_nothing_to_save() {
+    let mut s = opened(&scratch_dir("saved-undo").join("a.docx"), OPENED);
+    edit_and_undo(&mut s);
+    assert!(!s.dirty, "as it was opened");
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.dirty);
+    // The file holds this once it is saved, and no longer what was opened.
+    run(&mut s, "file.save", json!({}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.dirty, "as it was saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text(&s), OPENED);
+    assert!(s.dirty, "saved over since");
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.run("file.closeDocument", &json!({})).is_ok(), "closes without asking");
+}
+
+/// The file can be written by something other than the document's own save. Undo back to the words
+/// it held then must not let Close drop them.
+#[test]
+fn undo_stays_unsaved_once_something_else_wrote_the_file() {
+    let dir = scratch_dir("saved-overwritten");
+    let cases: [(&str, fn(&mut Session, &str)); 6] = [
+        ("a copy of the document", |s, path| {
+            run(s, "file.saveAs", json!({"path": path, "copy": true}));
+        }),
+        ("the document as a template", |s, path| {
+            run(s, "file.saveTemplate", json!({"path": path}));
+        }),
+        ("a mail merge", |s, path| {
+            run(s, "mailings.recipients", json!({"rows": [{"Name": "Ada"}]}));
+            run(s, "mailings.finish", json!({"path": path}));
+        }),
+        ("another open document", |s, path| {
+            let first = s.document_id();
+            run(s, "file.new", json!({}));
+            run(s, "text.insert", json!({"text": "Other"}));
+            run(s, "file.saveAs", json!({"path": path}));
+            s.activate(first).unwrap();
+        }),
+        ("another program", |_, path| std::fs::write(path, "Theirs").unwrap()),
+        ("a move to another folder", |_, path| std::fs::rename(path, format!("{path}.moved")).unwrap()),
+    ];
+    for (i, (what, write)) in cases.into_iter().enumerate() {
+        let path = dir.join(format!("{i}.dotx"));
+        let mut s = opened(&path, OPENED);
+        run(&mut s, "document.setText", json!({"text": "Short"}));
+        write(&mut s, &path.to_string_lossy());
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(text(&s), OPENED, "{what}");
+        assert!(s.dirty, "{what}");
+        assert!(s.run("file.closeDocument", &json!({})).is_err(), "{what}: Close asks");
+    }
+}
+
+#[test]
+fn writing_elsewhere_or_failing_to_write_keeps_what_the_file_holds() {
+    let dir = scratch_dir("saved-elsewhere");
+    let at = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let mut s = opened(&dir.join("a.docx"), OPENED);
+    run(&mut s, "text.insert", json!({"text": "New "}));
+    let unsaved = text(&s);
+    run(&mut s, "file.saveAs", json!({"path": at("copy.docx"), "copy": true}));
+    run(&mut s, "file.saveAs", json!({"path": at("copy.txt")}));
+    assert!(s.run("file.save", &json!({"path": at("no such folder/a.docx")})).is_err());
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "text.insert", json!({"text": "Later "}));
+    run(&mut s, "edit.undoTo", json!({"count": 2}));
+    assert_eq!(text(&s), unsaved);
+    assert!(s.dirty, "the words that no save wrote to the file");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.dirty, "the words that it still holds");
+}
+
+#[test]
+fn undo_does_not_hide_a_change_made_outside_the_history() {
+    let dir = scratch_dir("saved-outside");
+    let mut s = opened(&dir.join("title.docx"), OPENED);
+    s.doc.core.title = "Set directly".into();
+    edit_and_undo(&mut s);
+    assert!(s.dirty, "the title is not in the file");
+
+    let mut s = opened(&dir.join("password.docx"), OPENED);
+    run(&mut s, "file.encrypt", json!({"password": "fixture"}));
+    edit_and_undo(&mut s);
+    assert!(s.dirty, "the file has no password");
+    run(&mut s, "file.save", json!({}));
+    edit_and_undo(&mut s);
+    assert!(!s.dirty, "now it has");
+}
+
+/// A code block's language is only in a Markdown file's own text. Undo brings the document back, not
+/// that text, which a save would write.
+#[test]
+fn markdown_text_that_undo_leaves_changed_is_unsaved() {
+    let path = scratch_dir("saved-markdown").join("a.md");
+    std::fs::write(&path, "```rust\nsample\n```\n").unwrap();
+    let open = || {
+        let mut s = Session::new(Document::new());
+        run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+        s
+    };
+    for (typed, undone) in [("```rust\nother\n```\n", true), ("```text\nsample\n```\n", false)] {
+        let mut s = open();
+        run(&mut s, "view.markdownSource", json!({"value": true}));
+        run(&mut s, "view.markdownSourceText", json!({"text": typed}));
+        run(&mut s, "view.markdownSource", json!({"value": false}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.dirty, !undone, "{typed:?}");
+    }
+    // Text still waiting in the view is not in the document yet.
+    let mut s = open();
+    run(&mut s, "text.insert", json!({"text": "x"}));
+    run(&mut s, "view.markdownSource", json!({"value": true}));
+    run(&mut s, "view.markdownSourceText", json!({"text": "waiting"}));
+    s.undo();
+    assert!(s.dirty);
+}
+
+/// A header made and left empty is not written (#960), so the file does not hold it.
+#[test]
+fn a_part_that_a_save_left_out_is_unsaved() {
+    let mut s = opened(&scratch_dir("saved-header").join("a.docx"), OPENED);
+    run(&mut s, "insert.createHeader", json!({}));
+    run(&mut s, "file.save", json!({}));
+    run(&mut s, "insert.closeHeader", json!({}));
+    run(&mut s, "insert.header", json!({"text": ""}));
+    edit_and_undo(&mut s);
+    assert!(s.dirty);
+}
+
+#[test]
+fn undo_in_a_document_that_was_never_saved_stays_unsaved() {
+    let path = scratch_dir("saved-never").join("a.dotx");
+    let mut s = opened(&path, OPENED);
+    run(&mut s, "file.newFromTemplate", json!({"path": path.to_string_lossy()}));
+    edit_and_undo(&mut s);
+    assert!(s.dirty, "a new document with a saved one's words");
+
+    // One put in the place of a document that came from a host's bytes, with no file to look at.
+    let bytes = crate::cmd::insert::base64_encode(&std::fs::read(&path).unwrap());
+    let mut s = Session::new(Document::new());
+    run(&mut s, "file.open", json!({"path": "a host's name.dotx", "data": bytes}));
+    edit_and_undo(&mut s);
+    assert!(!s.dirty);
+    s.set_document(s.doc.clone());
+    s.dirty = true;
+    edit_and_undo(&mut s);
+    assert!(s.dirty);
+}
+
+#[test]
+fn each_open_document_knows_what_its_own_file_holds() {
+    let dir = scratch_dir("saved-each");
+    let second = dir.join("b.docx");
+    opened(&second, "The words of the second file");
+    let mut s = opened(&dir.join("a.docx"), OPENED);
+    let first = s.document_id();
+    run(&mut s, "text.insert", json!({"text": "x"}));
+    run(&mut s, "file.open", json!({"path": second.to_string_lossy()}));
+    run(&mut s, "text.insert", json!({"text": "x"}));
+    let second = s.document_id();
+    s.activate(first).unwrap();
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.dirty && s.document_dirty(second));
+    s.activate(second).unwrap();
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.dirty);
+}
