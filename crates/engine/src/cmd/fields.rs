@@ -174,8 +174,11 @@ fn set_locked(s: &mut Session, value: bool) -> CmdResult {
     if fields.is_empty() {
         return Err(none_selected());
     }
+    let page_field = |f: &&FieldAt| value && !f.locked && f.end.is_none() && wordcraft_layout::fields::keeps_locked_result(&f.instr);
+    let kept: Vec<FieldAt> = fields.iter().filter(page_field).cloned().collect();
+    let mut texts = kept.iter().map(|f| f.at.clone()).zip(shown_texts(s, &kept)?).peekable();
     for f in &fields {
-        let shown = (value && !f.locked && f.end.is_none() && wordcraft_layout::fields::keeps_locked_result(&f.instr)).then(|| shown_text(s, f));
+        let shown = texts.next_if(|(at, _)| *at == f.at).map(|(_, text)| text);
         with_field(s, &f.at, |o| match o {
             InlineObject::Field { locked, result, .. } => {
                 *locked = value;
@@ -190,16 +193,61 @@ fn set_locked(s: &mut Session, value: bool) -> CmdResult {
     Ok(json!({"fields": fields.len(), "locked": value}))
 }
 
-/// The text a simple field shows now (page numbers from the current layout).
-fn shown_text(s: &mut Session, f: &FieldAt) -> String {
+/// The text each of the simple fields `fields` shows as its result now. A field whose text comes
+/// from the page it lands on is read from the pages as they are laid out, so it is what layout
+/// draws: the field's own section's number and pages where sections share a page, the page a
+/// repeated header or footer is being edited on, the page of a header's `PAGEREF` bookmark.
+fn shown_texts(s: &mut Session, fields: &[FieldAt]) -> Result<Vec<String>, CmdError> {
+    let paged = |f: &&FieldAt| !f.locked && wordcraft_layout::fields::keeps_locked_result(&f.instr);
+    if !fields.iter().any(|f| paged(&f)) {
+        return Ok(fields.iter().map(|f| field_text(s, f, None)).collect());
+    }
+    // The pages show a field's code in place of its result where codes show (View › Field Codes,
+    // or the field's own switch): those are laid out showing results meanwhile, as a revision of
+    // its own so that these pages are not taken for the document's.
+    let codes = std::mem::take(&mut s.view.field_codes);
+    let coded: Vec<&FieldAt> = fields.iter().filter(paged).filter(|f| f.code).collect();
+    let show_code = |s: &mut Session, value: bool| {
+        coded.iter().try_for_each(|f| {
+            with_field(s, &f.at, |o| {
+                if let InlineObject::Field { code, .. } = o {
+                    *code = value;
+                }
+            })
+        })
+    };
+    let hidden = show_code(s, false);
+    if !coded.is_empty() {
+        s.touch();
+    }
+    let hint = s.page_hint;
+    let l = s.page_layout();
+    let texts = fields.iter().map(|f| field_text(s, f, paged(&f).then(|| l.shown_at(&f.at, hint)).flatten())).collect();
+    let restored = show_code(s, true);
+    if !coded.is_empty() {
+        s.touch();
+    }
+    s.view.field_codes = codes;
+    hidden.and(restored)?;
+    Ok(texts)
+}
+
+/// The text a simple field shows as its result: `drawn`, what layout draws for it, when it has
+/// that; else worked out here (a page field that is not laid out, as in hidden text, takes the
+/// page its paragraph is on).
+fn field_text(s: &mut Session, f: &FieldAt, drawn: Option<&str>) -> String {
     let Some(InlineObject::Field { instr, result, locked, .. }) = s.doc.para_at(&f.at).and_then(|p| p.object_at(f.at.off)).cloned() else {
         return String::new();
     };
     if locked && wordcraft_layout::fields::keeps_locked_result(&instr) {
         return result;
     }
-    let l = s.layout();
-    let page = l.caret(&f.at).and_then(|c| l.pages.get(c.page));
+    if let Some(drawn) = drawn {
+        return drawn.to_string();
+    }
+    let hint = s.page_hint;
+    let l = s.page_layout();
+    let page = l.caret_on(&f.at, hint).and_then(|c| l.pages.get(c.page));
     let section = page.map(|p| (p.section + 1) as u32).unwrap_or(1);
     let section_pages = page
         .map(|p| l.pages.iter().filter(|pg| pg.section == p.section).count() as u32)
@@ -236,7 +284,9 @@ fn unlink(s: &mut Session, _: &Value) -> CmdResult {
         let end = Pos { off: end.off.saturating_add(width), ..end.clone() };
         super::controls::check_edit(s, &f.at, &end)?;
     }
-    let texts: Vec<String> = fields.iter().map(|f| if f.end.is_none() { shown_text(s, f) } else { String::new() }).collect();
+    let simple: Vec<FieldAt> = fields.iter().filter(|f| f.end.is_none()).cloned().collect();
+    let mut shown = shown_texts(s, &simple)?.into_iter();
+    let texts: Vec<String> = fields.iter().map(|f| if f.end.is_none() { shown.next().unwrap_or_default() } else { String::new() }).collect();
     // Markers to remove and text to put in their place, last first so earlier positions hold.
     let mut edits: Vec<(Pos, String)> = Vec::new();
     for (f, t) in fields.iter().zip(texts) {
@@ -508,5 +558,74 @@ mod tests {
         s.run("select.all", &json!({})).unwrap();
         s.run("fields.unlink", &json!({})).unwrap();
         assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).trim(), "2");
+    }
+
+    /// The results of a story's simple fields, in order.
+    fn results(s: &Session, story: wordcraft_doc::StoryRef) -> Vec<String> {
+        let paths = s.doc.para_paths(story);
+        let paras = paths.iter().filter_map(|p| s.doc.para(story, p));
+        paras
+            .flat_map(|p| p.objects.iter().filter_map(|o| if let InlineObject::Field { result, .. } = o { Some(result.clone()) } else { None }))
+            .collect()
+    }
+
+    /// A section that starts on the page of the one before it (a continuous break) and runs onto
+    /// a page of its own: its `SECTION` on the shared page and its `SECTIONPAGES` lock to what
+    /// they show, the section's own number and both of its pages, not the shared page's owner's.
+    #[test]
+    fn locking_keeps_a_continuous_sections_number_and_pages() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("text.insert", &json!({"text": "One"})).unwrap();
+        s.run("layout.break", &json!({"kind": "continuous"})).unwrap();
+        s.run("insert.field", &json!({"instr": "SECTION"})).unwrap();
+        s.run("layout.break", &json!({"kind": "page"})).unwrap();
+        s.run("insert.field", &json!({"instr": "SECTIONPAGES"})).unwrap();
+        let l = s.layout();
+        assert_eq!((l.pages.len(), l.pages.first().map(|p| p.section)), (2, Some(0)), "the second section starts on the first one's page");
+        s.run("select.all", &json!({})).unwrap();
+        s.run("fields.lock", &json!({})).unwrap();
+        assert_eq!(results(&s, wordcraft_doc::StoryRef::Body), ["2", "2"]);
+    }
+
+    /// A footer repeats: its `PAGE` locks to the number on the page it is edited on, and its
+    /// `PAGEREF` to the page of its bookmark, which the footer shows, not to the result stored.
+    #[test]
+    fn locking_a_footer_field_keeps_what_the_edited_page_shows() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("text.insert", &json!({"text": "One"})).unwrap();
+        s.run("layout.break", &json!({"kind": "page"})).unwrap();
+        s.run("text.insert", &json!({"text": "Two"})).unwrap();
+        s.run("layout.break", &json!({"kind": "page"})).unwrap();
+        s.run("text.insert", &json!({"text": "Three"})).unwrap();
+        s.run("caret.docStart", &json!({})).unwrap();
+        s.run("insert.bookmark", &json!({"name": "Mark"})).unwrap();
+        let story = wordcraft_doc::StoryRef::Part(s.run("insert.editFooter", &json!({"page": 2})).unwrap()["story"].as_u64().unwrap() as u32);
+        s.run("insert.field", &json!({"instr": "PAGE"})).unwrap();
+        s.run("insert.field", &json!({"instr": "PAGEREF Mark"})).unwrap();
+        // The stored results are not what the footer shows.
+        for o in &mut s.doc.para_mut(story, &wordcraft_doc::Path::top(0)).unwrap().objects {
+            if let InlineObject::Field { result, .. } = o {
+                *result = "9".into();
+            }
+        }
+        s.touch();
+        s.run("select.all", &json!({})).unwrap();
+        s.run("fields.lock", &json!({})).unwrap();
+        assert_eq!(results(&s, story), ["3", "1"]);
+    }
+
+    /// Fields showing their codes lock to the results they would show, not to the codes.
+    #[test]
+    fn locking_under_field_codes_keeps_the_results() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("layout.break", &json!({"kind": "page"})).unwrap();
+        s.run("insert.field", &json!({"instr": "PAGE"})).unwrap();
+        s.run("insert.field", &json!({"instr": "NUMPAGES"})).unwrap();
+        s.run("fields.toggleCode", &json!({})).unwrap();
+        s.run("view.fieldCodes", &json!({"value": true})).unwrap();
+        s.run("select.all", &json!({})).unwrap();
+        s.run("fields.lock", &json!({})).unwrap();
+        assert_eq!(results(&s, wordcraft_doc::StoryRef::Body), ["2", "2"]);
+        assert!(s.view.field_codes, "the view is as it was");
     }
 }
