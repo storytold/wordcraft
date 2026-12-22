@@ -318,6 +318,38 @@ const PNGSUITE_MAX_ARCHIVE: u64 = 1 << 20;
 const PNGSUITE_MAX_ENTRIES: usize = 1000;
 const PNGSUITE_MAX_EXTRACTED: u64 = 16 << 20;
 
+/// Makes every directory under `dir` (and `dir`) owner-writable, so a read-only directory that tar
+/// restored from the archive doesn't stop the removal of the tree.
+#[cfg(unix)]
+fn make_dirs_writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(m) = std::fs::symlink_metadata(&d) else { continue };
+        if !m.is_dir() {
+            continue;
+        }
+        let mut perms = m.permissions();
+        perms.set_mode(perms.mode() | 0o700);
+        let _ = std::fs::set_permissions(&d, perms);
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            stack.extend(rd.flatten().map(|e| e.path()));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn make_dirs_writable(_dir: &Path) {}
+
+/// Removes the tree at `path` (nothing to do when it is absent), first making its directories writable.
+fn remove_tree(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    make_dirs_writable(path);
+    std::fs::remove_dir_all(path)
+}
+
 /// Bytes of the files under `dir`; `u64::MAX` when any part of it cannot be read, so the caller refuses it.
 fn dir_bytes(dir: &std::path::Path) -> u64 {
     let mut total = 0u64;
@@ -482,9 +514,13 @@ Tests that use a corpus skip cleanly when it is absent.
         Ok(false) => return refuse(format!("the PngSuite archive expands to more than {PNGSUITE_MAX_EXTRACTED} bytes; nothing was extracted")),
         Err(e) => return refuse(e),
     }
-    let _ = std::fs::remove_dir_all(&staging);
+    if let Err(e) = remove_tree(&staging) {
+        return refuse(format!("remove the stale {}: {e}", staging.display()));
+    }
     let discard = |why: String| {
-        let _ = std::fs::remove_dir_all(&staging);
+        if let Err(e) = remove_tree(&staging) {
+            eprintln!("warning: could not remove {}: {e}", staging.display());
+        }
         refuse(why)
     };
     if let Err(e) = std::fs::create_dir_all(&staging) {
@@ -499,23 +535,33 @@ Tests that use a corpus skip cleanly when it is absent.
     if dir_bytes(&staging) > PNGSUITE_MAX_EXTRACTED {
         return discard(format!("the PngSuite archive expanded to more than {PNGSUITE_MAX_EXTRACTED} bytes; {} is unchanged", dest.display()));
     }
-    let n = std::fs::read_dir(&staging).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "png")).count()).unwrap_or(0);
+    let n = std::fs::read_dir(&staging)
+        .map(|d| d.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file()) && e.path().extension().is_some_and(|x| x == "png")).count())
+        .unwrap_or(0);
     if n == 0 {
         return discard(format!("no PNG files extracted; {} is unchanged", dest.display()));
     }
     // Swap the checked copy in; the old one is put back if that fails.
-    let _ = std::fs::remove_dir_all(&backup);
+    if let Err(e) = remove_tree(&backup) {
+        return discard(format!("remove the stale {}: {e}", backup.display()));
+    }
     let had_old = dest.exists();
     if had_old && let Err(e) = std::fs::rename(&dest, &backup) {
         return discard(format!("move {} aside: {e}", dest.display()));
     }
     if let Err(e) = std::fs::rename(&staging, &dest) {
-        if had_old {
-            let _ = std::fs::rename(&backup, &dest);
+        if had_old && let Err(re) = std::fs::rename(&backup, &dest) {
+            return discard(format!(
+                "move the extracted PngSuite into {}: {e}; the prior corpus remains at {} ({re})",
+                dest.display(),
+                backup.display()
+            ));
         }
         return discard(format!("move the extracted PngSuite into {}: {e}", dest.display()));
     }
-    let _ = std::fs::remove_dir_all(&backup);
+    if let Err(e) = remove_tree(&backup) {
+        eprintln!("warning: could not remove the old corpus at {}: {e}", backup.display());
+    }
     println!("PngSuite: {n} PNG files in {}", dest.display());
     Ok(())
 }
@@ -582,6 +628,20 @@ mod corpus_tests {
         assert!(tar_listing(&tgz, false).is_err());
         assert!(tar_listing(&tgz, true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tree_with_a_read_only_directory_is_removed() {
+        let dir = std::env::temp_dir().join(format!("wc-xtask-readonly-{}", std::process::id()));
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("a.png"), b"x").unwrap();
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&locked, perms).unwrap();
+        assert!(remove_tree(&dir).is_ok());
+        assert!(!dir.exists());
+        assert!(remove_tree(&dir).is_ok(), "an absent tree is not an error");
     }
 
     #[test]
