@@ -230,6 +230,8 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolve
     // A click or Tab into the card's text picks its comment, so its range is outlined on the page (#10108).
     pick_while_focused(app, ui, field, id);
     if !editable {
+        // A read-only card takes the keyboard too, so it holds Ctrl+Enter as well, with nothing to send.
+        command_enter(ui.ctx(), field);
         return;
     }
     for event in out.events.iter() {

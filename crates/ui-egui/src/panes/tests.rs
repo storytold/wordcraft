@@ -1055,6 +1055,22 @@ mod comment_replies {
         assert_eq!(body(&h), before, "no page break in the body");
     }
 
+    /// A resolved comment's text is read-only, but it takes the keyboard, to select and copy it (#11351). Ctrl+Enter has
+    /// nothing to send there, and the document's Page Break doesn't run either.
+    #[test]
+    fn ctrl_enter_in_a_resolved_comments_text_leaves_the_body_alone() {
+        let mut h = commented_pane();
+        let before = body(&h);
+        let root = *h.state().session.doc.comments.keys().next().expect("the parent comment");
+        h.state_mut().run("review.resolveComment", serde_json::json!({"id": root})).unwrap();
+        crate::test_harness::frames(&mut h, 4);
+        let field = h.get_by_role_and_label(Role::MultilineTextInput, "Comment").rect().center();
+        click_at(&mut h, field);
+        assert!(has_keyboard(&h, "Comment"), "the resolved comment's text has the keyboard");
+        press_key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
+        assert_eq!(body(&h), before, "no page break in the body");
+    }
+
     /// A reply field left open when the pane closed under it doesn't keep the balloons from writing back: an edit typed
     /// in a balloon of that thread survives the pane opening again and an edit then typed in another comment there.
     #[test]
