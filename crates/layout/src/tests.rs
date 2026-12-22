@@ -9304,6 +9304,36 @@ fn a_nested_table_sized_by_its_columns_is_narrowed_to_its_cell() {
     assert!(c.w < 100.0 && d.w < 200.0 && d.w > c.w, "the nested columns are {} and {} pt wide", c.w, d.w);
 }
 
+/// A nested table whose own width is 0 (or 0%) has none: layout sizes it by its columns
+/// (`table_frame`), and measuring the cell around it does too, as for a table without a width.
+#[test]
+fn a_nested_table_with_a_zero_width_is_measured_by_its_columns() {
+    let text = |s: &str| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(s, Default::default()));
+    // The cell's margins (5.4 pt a side) and the halves of the nested table's outer lines.
+    let around = 2.0 * 5.4 + 0.5;
+    for (what, width, pct) in [("no width", None, None), ("a width of 0", Some(0.0), None), ("a width of 0%", None, Some(0.0))] {
+        let mut inner = Table::new(1, 3, 310.0);
+        inner.grid = vec![50.0, 60.0, 200.0];
+        (inner.props.width, inner.props.width_pct) = (width, pct);
+        for (c, w) in inner.rows[0].cells.iter_mut().zip([50.0, 60.0, 200.0]) {
+            c.props.width = Some(w);
+            c.blocks = vec![text("A")];
+        }
+        let mut outer = Table::new(1, 1, 150.0);
+        outer.rows[0].cells[0].props.width = None;
+        outer.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(inner)), text("")];
+        let mut d = Document::from_text("After");
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(outer)).unwrap();
+        let l = lay(&d);
+        let outer_cell = l.pages[0]
+            .items
+            .iter()
+            .find_map(|i| if let Placed::Cell { rect, table, .. } = i { (table.0.len() == 1).then_some(rect.w) } else { None })
+            .expect("the outer cell is laid out");
+        assert!((outer_cell - 310.0 - around).abs() < 0.05, "{what}: the cell is {outer_cell} pt wide");
+    }
+}
+
 #[test]
 fn an_inherited_footer_sizes_its_percentage_table_by_its_own_section() {
     crate::test_fonts();

@@ -1557,7 +1557,9 @@ fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth
                     (width, width)
                 } else {
                     let style = table_style(ctx, nt);
-                    let by_columns = nt.props.width.is_none() && nt.props.width_pct.is_none() && !nt.props.fixed && !is_automatic(nt);
+                    // As `table_frame` decides it: a width of zero or less, or no number, is none.
+                    let own_width = nt.props.width_pct.is_some_and(|p| p > 0.0) || nt.props.width.is_some_and(|w| w > 0.0);
+                    let by_columns = !own_width && !nt.props.fixed && !no_cell_widths(nt);
                     let own = if by_columns { cell_widths(nt, grid_cols(nt).max(1)) } else { None };
                     let weights = own.unwrap_or_else(|| preferred_grid(nt, width));
                     let cols = column_content(ctx, nt, style.as_ref(), depth + 1, &weights).unwrap_or_default();
