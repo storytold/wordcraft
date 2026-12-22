@@ -5392,6 +5392,64 @@ fn split_row_rejects_a_hostile_cut() {
     assert!(split_row(&r, 100.0).is_some());
 }
 
+/// The least height of a row's part grows the row's own cells down: a shaded or bordered
+/// paragraph, or a nested cell, that ends at the part's bottom keeps its height.
+#[test]
+fn growing_a_split_part_stretches_only_its_own_cells() {
+    use crate::table::{CellPart, RowLayout, grow_to_floor};
+    use wordcraft_geom::Rect;
+    let cell = |rect: Rect, table: Vec<u32>| Placed::Cell {
+        rect,
+        covered: false,
+        table: wordcraft_doc::Path(table),
+        row: 0,
+        cell: 0,
+        story: StoryRef::Body,
+        clip: false,
+    };
+    let fill = |rect: Rect| Placed::Fill { rect, color: wordcraft_doc::props::Rgb(200, 200, 200) };
+    let rule = |x0: f32, x1: f32| Placed::Rule { x0, y0: 40.0, x1, y1: 40.0, border: Border::single(0.5) };
+    // The part that goes on, 40 pt: its cell's shading, a shaded paragraph with a bottom border
+    // and a nested cell ending at its bottom, its own bottom border and its cell.
+    let (own, inner) = (Rect::new(0.0, 0.0, 200.0, 40.0), Rect::new(5.4, 0.0, 189.2, 40.0));
+    let mut row = RowLayout {
+        edge: 0.0,
+        floor: 100.0,
+        height: 40.0,
+        items: vec![fill(own), fill(inner), rule(5.4, 194.6), cell(inner, vec![1, 0, 0, 0]), rule(0.0, 200.0), cell(own, vec![1])],
+        bottom: 0.0,
+        cells: vec![CellPart { top: 0.0, items: 0..6, end: Some(40.0), align: None }],
+    };
+    grow_to_floor(&mut row, 500.0);
+    let ends: Vec<f32> = row
+        .items
+        .iter()
+        .map(|it| match it {
+            Placed::Fill { rect, .. } | Placed::Cell { rect, .. } => rect.bottom(),
+            Placed::Rule { y0, .. } => *y0,
+            _ => f32::NAN,
+        })
+        .collect();
+    assert_eq!(ends, vec![100.0, 40.0, 40.0, 40.0, 100.0, 100.0], "only the cell's own shading, border and area grow");
+}
+
+/// A NaN least height or room, or an infinite least height, leaves the part that goes on as it
+/// is (`f32::min` returns the other side of a NaN).
+#[test]
+fn grow_to_floor_leaves_the_part_alone_for_a_nan_floor_or_room() {
+    use crate::table::{RowLayout, grow_to_floor};
+    let part = |floor: f32| RowLayout { edge: 0.0, floor, height: 40.0, items: Vec::new(), bottom: 0.0, cells: Vec::new() };
+    for (floor, room) in [(f32::NAN, 500.0), (100.0, f32::NAN), (f32::NAN, f32::NAN), (f32::INFINITY, 500.0)] {
+        let mut row = part(floor);
+        grow_to_floor(&mut row, room);
+        assert!((row.height - 40.0).abs() < 0.01, "floor {floor}, room {room}: {}", row.height);
+    }
+    // A finite one still grows the part, as far as the room allows.
+    let mut row = part(100.0);
+    grow_to_floor(&mut row, 80.0);
+    assert!((row.height - 80.0).abs() < 0.01, "{}", row.height);
+}
+
 #[test]
 fn repeated_header_is_followed_by_the_next_row_even_when_it_overflows() {
     crate::test_fonts();
