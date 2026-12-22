@@ -1274,3 +1274,22 @@ fn a_font_removed_while_its_file_is_checked_stays_removed() {
     assert!(catalog::read(&dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_catalogue_too_large_to_be_read_back_is_not_kept() {
+    // A font with more faces than the catalogue has room for (its limit is lower in tests) joins
+    // one it describes: that description stays, so later starts read only the font that joined.
+    let dir = temp_dir("too-large");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    restart(&dir);
+    let styles: Vec<String> = (0..200).map(|i| format!("Style {i}")).collect();
+    let instances: Vec<(&str, u16)> = styles.iter().map(|s| (s.as_str(), 400)).collect();
+    let vars = with_named_instances(&renamed("SourceSans3-Regular.ttf", "Userfont Vars"), "Userfont Vars", &instances);
+    std::fs::write(dir.join("vars.ttf"), vars).unwrap();
+    for start in 1..=2 {
+        let (db, loaded, _) = restart(&dir);
+        assert_eq!((reads(&db), loaded.len()), (1, 2), "start {start}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

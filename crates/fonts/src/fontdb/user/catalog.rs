@@ -49,9 +49,9 @@ pub(super) const CATALOG_FILE: &str = ".catalog.json";
 /// Format 2's stamp for −1.25 s would now match a file modified at −0.75 s.
 const FORMAT: u32 = 3;
 
-/// The largest catalogue read (a face takes a few hundred bytes; 1,000 fonts of 256 faces each
-/// would be about 80 MB).
-const MAX_CATALOG_BYTES: u64 = 128 << 20;
+/// The largest catalogue written or read (in tests, a smaller one): a face takes a few hundred
+/// bytes, so 1,000 fonts of 256 faces each would be about 80 MB.
+const MAX_CATALOG_BYTES: u64 = if cfg!(test) { 64 << 10 } else { 128 << 20 };
 
 /// A temporary catalogue this old belongs to a write that never finished (its process stopped).
 const ABANDONED: Duration = Duration::from_secs(60 * 60);
@@ -323,8 +323,13 @@ pub(super) fn read(dir: &Path) -> HashMap<OsString, Entry> {
 pub(super) fn write(dir: &Path, entries: &[Entry]) -> std::io::Result<()> {
     let body =
         serde_json::to_vec(&CatalogOut { format: FORMAT, version: env!("CARGO_PKG_VERSION"), files: entries }).map_err(std::io::Error::other)?;
+    let text = [format!("{:016x}\n", seal(&body)).as_bytes(), &body].concat();
+    // `read` would cut a longer one short and find it damaged: the old one serves better.
+    if text.len() as u64 > MAX_CATALOG_BYTES {
+        return Err(std::io::Error::other("it is too large"));
+    }
     let (tmp, mut file) = own_temporary(dir)?;
-    let written = file.write_all(format!("{:016x}\n", seal(&body)).as_bytes()).and_then(|()| file.write_all(&body));
+    let written = file.write_all(&text);
     drop(file);
     if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, dir.join(CATALOG_FILE))) {
         let _ = std::fs::remove_file(&tmp);
