@@ -144,6 +144,8 @@ Regular-expression Find can match a paragraph break with `\n`. Matches can span 
 
 Find selects the Results tab, including when it prefills selected text. Editing the search query also reveals matching or empty results. Manual Headings and Pages navigation remains available until the next search action. Result ranges refresh after document edits, Undo and Redo, without moving the caret or changing the document or edit history (#4891). The search keeps its original story and options; selection-limited Advanced Find keeps its original absolute range bounds. Clearing Navigation results keeps them empty after later edits. Unchanged frames reuse the current ranges. A replacement rejected by protected-region checks refreshes matches against the restored text. Successful replacement and moving past an unmatched selection also retain selection-limited bounds or cleared Navigation results.
 
+Enter in the search field goes to the next result and Shift+Enter to the previous one, round at the ends, as Find Next and Find Previous do. The field keeps the keyboard, and Enter in an empty field does nothing (#5019).
+
 Footnote and endnote editing keeps body and note text at normal opacity, on light and dark pages. Headers and footers still dim outside their editing context (#2545).
 
 Protected typing at editable-region boundaries (#3614) walks consecutive permission starts or ends without repeated paragraph-prefix counts or ID-vector searches. Existing author matching, start-before-end movement, typing and Enter behavior, refusals and saved content remain unchanged. Native desktop behavior has not been newly tested.
