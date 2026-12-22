@@ -49,6 +49,9 @@ fn word_count_splits_into_non_asian_and_asian_korean() {
     let halfwidth = count_words_split("\u{FFA1}A");
     assert_eq!((halfwidth.non_asian, halfwidth.asian_korean), (0, 1));
     assert_eq!(halfwidth.words(), count_words("\u{FFA1}A"));
+    // An unassigned code point in the same block (U+FFBF) is not Hangul.
+    let reserved = count_words_split("A\u{FFBF}");
+    assert_eq!((reserved.non_asian, reserved.asian_korean), (1, 0));
     assert_eq!(count_words_split(""), WordCountSplit::default());
     // A document's split is per story, and adds up to its word count.
     let d = Document::from_text("Hello, world!\nThis is — a test 42.\n\n");

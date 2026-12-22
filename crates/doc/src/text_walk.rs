@@ -93,7 +93,8 @@ fn is_cjk_word(c: char) -> bool {
     ) && c.is_alphanumeric()
 }
 
-/// A Hangul letter or syllable (Korean), which Word counts as a Korean word by token.
+/// A Hangul letter or syllable (Korean), which Word counts as a Korean word by token. The
+/// alphanumeric guard leaves out the unassigned code points inside the block ranges.
 fn is_hangul(c: char) -> bool {
     matches!(c,
         '\u{1100}'..='\u{11FF}' // Jamo
@@ -101,7 +102,7 @@ fn is_hangul(c: char) -> bool {
         | '\u{A960}'..='\u{A97F}' // Jamo extended-A
         | '\u{AC00}'..='\u{D7FF}' // syllables and Jamo extended-B
         | '\u{FFA0}'..='\u{FFDC}' // halfwidth Jamo
-    )
+    ) && c.is_alphanumeric()
 }
 
 /// Characters in `s`, as the Word Count dialog counts them ("Characters (with spaces)"):
