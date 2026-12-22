@@ -5222,7 +5222,11 @@ fn link_to_previous_keeps_the_first_sections_header_and_footer() {
         assert_eq!(s.last_command, last_before, "a refused Link to Previous is not what Repeat repeats");
         s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Part(header.unwrap_or_default())));
         s.page_hint = 0;
+        let last_before = s.last_command.clone();
+        s.recording = Some(("m".into(), Vec::new()));
         assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err(), "refused in the first section's header");
+        assert_eq!(s.last_command, last_before, "a refusal in the header is not what Repeat repeats");
+        assert!(s.recording.take().is_some_and(|(_, steps)| steps.is_empty()), "nor a step of the macro being recorded");
     }
     assert_eq!(s.doc.sections()[0].1.headers.default, header);
     assert_eq!(s.doc.sections()[0].1.footers.default, footer);
