@@ -741,9 +741,10 @@ impl FontDb {
     /// Is `face` fit to hand out? A face of an added font's file, listed from the catalogue or from
     /// what this start read, is checked against the file the first time one of the file's faces
     /// is handed out ([`FontDb::face`], also when it makes a style at other axis values from one,
-    /// and the fallback searches), which reads the file: when its faces aren't the ones listed,
-    /// they are made again from its bytes (or dropped, when it can't be used any more), the
-    /// catalogue is corrected, and the answer is no, so the caller looks again.
+    /// and the fallback searches), which reads the file: when its faces aren't the ones listed, or
+    /// don't map what a fallback search read of them before, they are made again from its bytes (or
+    /// dropped, when it can't be used any more), the catalogue is corrected, and the answer is no,
+    /// so the caller looks again.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn checked(&self, face: &super::FontFace) -> bool {
         // Faces made from the bytes (named instances, or faces a check made again) fit them.
@@ -752,7 +753,12 @@ impl FontDb {
             let real = check_faces(FontBytes::File(file.clone()));
             let records: Option<Vec<catalog::FaceRecord>> = real.as_ref().ok().map(|faces| faces.iter().map(catalog::FaceRecord::of).collect());
             let name = file.path().file_name().map(OsStr::to_os_string);
-            let fits = records.as_ref().is_some_and(|r| self.read_user().entries.iter().any(|e| e.name() == name && e.faces == *r));
+            let maps_fit = |f: &super::FontFace| match (&f.bytes, f.ranges.get()) {
+                (FontBytes::File(of), Some(read)) if Arc::ptr_eq(of, file) => *read == file.coverage(f.index),
+                _ => true,
+            };
+            let fits = records.as_ref().is_some_and(|r| self.read_user().entries.iter().any(|e| e.name() == name && e.faces == *r))
+                && self.read_faces().iter().all(|f| maps_fit(f));
             if !fits {
                 self.refresh(file, real, records);
             }

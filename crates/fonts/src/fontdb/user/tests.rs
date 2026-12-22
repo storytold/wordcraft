@@ -1371,3 +1371,43 @@ fn removing_a_family_deletes_no_file_that_holds_another() {
     assert!(!paths[0].exists() && paths[1].exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Exchange the folders `a` and `b`. The files in them keep their stamps.
+fn exchange(a: &Path, b: &Path) {
+    let aside = a.with_extension("aside");
+    for (from, to) in [(a, aside.as_path()), (b, a), (aside.as_path(), b)] {
+        std::fs::rename(from, to).unwrap();
+    }
+}
+
+#[test]
+fn a_font_read_whole_is_a_fallback_for_what_it_maps() {
+    // A fallback search reads a face's character map before the font's file is read whole, and
+    // finds other contents there under the same stamp, as before a rewrite in place that Windows
+    // can't tell (here another folder is in the font folder's place meanwhile). Once a face of the
+    // file is used, each is a fallback for the characters that it maps in the file as read.
+    let (dir, before) = (temp_dir("map"), temp_dir("map-before"));
+    for (folder, n) in [(&dir, 1), (&before, 2)] {
+        std::fs::create_dir_all(folder).unwrap();
+        let faces = [("SourceSans3-Regular.ttf", 1), ("SourceSans3-Bold.ttf", n)].map(|(f, n)| mapping_apart(&renamed(f, FAMILY), n));
+        std::fs::write(folder.join("a.ttc"), super::super::tests::sysfonts::collection(&faces)).unwrap();
+    }
+    restart(&dir);
+    for changed in [false, true] {
+        let (db, _, _) = restart(&dir);
+        let bold = db.find(FAMILY, "Bold").unwrap();
+        if changed {
+            let (dir, before) = (dir.clone(), before.clone());
+            *db.files.read_hook.lock().unwrap() = Some(Box::new(move || exchange(&dir, &before)));
+        }
+        assert_eq!(bold.covers('\u{50002}'), changed);
+        if changed {
+            exchange(&dir, &before);
+        }
+        db.face(FAMILY, "Regular");
+        assert!(db.fallback_for('\u{50002}', u32::MAX).is_none(), "the file read maps no such character");
+        assert_eq!(db.find(FAMILY, "Bold").unwrap().id() == bold.id(), !changed, "faces that fit stay");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&before);
+}
