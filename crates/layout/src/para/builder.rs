@@ -12,6 +12,8 @@ use wordcraft_fonts::{ShapeContext, word};
 pub(super) struct Builder<'a> {
     pub(super) env: &'a ParaEnv<'a>,
     pub(super) db: &'a wordcraft_fonts::FontDb,
+    /// The paragraph's lines have an exact height, whatever they hold.
+    pub(super) exact_lines: bool,
     pub(super) styles: Vec<StyleRun>,
     /// Hash of a style's format → (index in `styles`, small caps, twin fallback height), see `style`.
     pub(super) style_index: std::collections::HashMap<u64, Vec<(u32, bool, bool)>>,
@@ -305,8 +307,14 @@ impl<'a> Builder<'a> {
         // (16 pt → 13, 14 → 11, 12 → 9.5, #7062).
         let size = if small { (rc.draw_size() * 0.8 * 2.0).round() / 2.0 } else { rc.draw_size() };
         // A symbol font that isn't installed, or is installed one em tall (Apple's Symbol), takes
-        // the height Word gives it.
-        let (a, d) = match wordcraft_fonts::word::symbol_line(&rc.font, &r) {
+        // the height Word gives it. A check box's font has a line of its own too, but not at exact
+        // spacing, which holds "regardless of the size of the contents" (ECMA-376 Part 1 §17.18.48),
+        // nor for text of the run that is drawn in another East Asian font.
+        let font_line = word::symbol_line(&rc.font, &r).or_else(|| {
+            let other_font = face_override.is_some_and(|f| f.is_east_asian());
+            word::check_box_font_line(&rc.font, &r).filter(|_| !self.exact_lines && !other_font)
+        });
+        let (a, d) = match font_line {
             Some((a, d)) => (a * face.upem, d * face.upem),
             // A character Times New Roman's metric twin lacks that Times New Roman covers: Word
             // sets it in Times New Roman, so the line is as tall as the twin's, not the taller
