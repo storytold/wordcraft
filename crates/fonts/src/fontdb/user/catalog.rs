@@ -440,7 +440,8 @@ pub(crate) struct FileShared {
     /// Font files read, whole or in part (tests).
     #[cfg(test)]
     pub(super) reads: std::sync::atomic::AtomicUsize,
-    /// Run once, as the next read of a font file begins (tests).
+    /// Run once, as the next read of a font file begins, or as a removal is about to delete its files
+    /// (tests).
     #[cfg(test)]
     pub(super) read_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -450,11 +451,16 @@ impl FileShared {
         #[cfg(test)]
         {
             self.reads.fetch_add(1, Ordering::Relaxed);
-            // Taken out first: a font file may be read while it runs.
-            let hook = self.read_hook.lock().unwrap_or_else(PoisonError::into_inner).take();
-            if let Some(hook) = hook {
-                hook();
-            }
+            self.run_hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_hook(&self) {
+        // Taken out first: a font file may be read while it runs.
+        let hook = self.read_hook.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 }

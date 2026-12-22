@@ -1495,6 +1495,32 @@ fn faces_left_out_for_one_described_wrongly_are_listed_once_that_is_corrected() 
     }
 }
 
+#[test]
+fn a_font_removed_while_another_is_corrected_is_not_listed_again() {
+    // A whole catalogue gives a.ttf's font the names of one of the two in b.ttc, which is left out.
+    // The other is removed, and b.ttc with it. Just before the file is deleted, a lookup finds that
+    // a.ttf holds another font, so that the names it had are free.
+    let dir = temp_dir("removed-corrected");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    let both = [FAMILY, "Userfont Coll"].map(|family| renamed("SourceSans3-Regular.ttf", family));
+    std::fs::write(dir.join("b.ttc"), super::super::tests::sysfonts::collection(&both)).unwrap();
+    restart(&dir);
+    edit_catalogue(&dir, |json| json.replace("Userfont 00001", FAMILY).replacen("\"Italic\"", "\"Regular\"", 1));
+    catalog::reseal(&dir);
+    let db = Arc::new(restart(&dir).0);
+    // Read and checked here, so that the removal reads nothing.
+    assert_eq!(db.face("Userfont Coll", "Regular").family, "Userfont Coll");
+    let meanwhile = db.clone();
+    *db.files.read_hook.lock().unwrap() = Some(Box::new(move || {
+        meanwhile.face(FAMILY, "Regular");
+    }));
+    db.remove_user_font("Userfont Coll").unwrap();
+    let listed: Vec<(String, Vec<String>)> = db.user_fonts().into_iter().map(|u| (u.file.clone(), u.families())).collect();
+    assert_eq!(listed, [("a.ttf".to_string(), vec!["Userfont 00001".to_string()])]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_named_pipe_in_a_files_place_is_not_waited_on() {
