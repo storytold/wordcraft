@@ -3462,7 +3462,7 @@ fn web_undo_to_what_the_file_holds_leaves_nothing_to_save() {
 /// had at a step of its history, no step counts as saved.
 #[test]
 fn web_undo_stays_unsaved_when_the_file_may_hold_something_else() {
-    let cases: [(&str, &str, fn(&mut WordApp, &WebSaves)); 4] = [
+    let cases: [(&str, &str, fn(&mut WordApp, &WebSaves)); 5] = [
         ("a cancelled save", "novel.docx", |a, saves| {
             a.execute("file.save", json!({})).unwrap();
             saves.finish(saves.last(), Ended::Cancelled);
@@ -3487,6 +3487,11 @@ fn web_undo_stays_unsaved_when_the_file_may_hold_something_else() {
             a.execute("file.saveAs", json!({"path": "novel.docx"})).unwrap();
             saves.finish(saves.last(), Ended::Saved);
             a.run("view.switchWindows", json!({"id": first})).unwrap();
+        }),
+        ("an embedded object's file saved over it", "novel.docx", |a, saves| {
+            let bytes = Arc::new(b"workbook".to_vec());
+            a.save_embedded_file_dialog(wordcraft_engine::cmd::objects::EmbeddedFile { part: String::new(), name: "Budget.xlsx".into(), bytes });
+            saves.finish(saves.last(), Ended::Saved);
         }),
     ];
     for (what, name, save) in cases {
