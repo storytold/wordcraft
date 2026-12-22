@@ -391,15 +391,60 @@ mod comment_replies {
         assert!(crate::panes::has_comment_drafts(h.state()), "the typed reply is a draft");
     }
 
-    /// Enter posts the reply once; leaving the field afterwards posts nothing more.
+    /// Enter starts a new line in the reply and posts nothing; leaving the field posts both lines, once.
     #[test]
-    fn enter_posts_a_pane_reply_once() {
+    fn enter_starts_a_new_line_in_a_pane_reply_and_leaving_posts_it_once() {
         let mut h = commented_pane();
+        let depth = h.state().session.undo_depth();
         type_reply(&mut h);
         press_key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
-        assert_eq!(replies(&h), [REPLY], "Enter posted it once");
+        h.event(egui::Event::Text("Second line.".into()));
+        crate::test_harness::frames(&mut h, 4);
+        assert_eq!(replies(&h), Vec::<String>::new(), "Enter posted nothing");
+        click_page(&mut h);
+        assert_eq!(replies(&h), [format!("{REPLY}\nSecond line.")], "leaving the field posted both lines, once");
+        assert_eq!(h.state().session.undo_depth(), depth + 1, "as one undo step");
+    }
+
+    /// Escape throws the typed reply away: neither it nor a click on the page afterwards posts anything.
+    #[test]
+    fn escape_discards_a_pane_reply() {
+        let mut h = commented_pane();
+        type_reply(&mut h);
+        press_key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+        click_page(&mut h);
+        assert_eq!(replies(&h), Vec::<String>::new(), "nothing is posted");
+        assert!(!crate::panes::has_comment_drafts(h.state()), "no draft is left for a save to post");
+    }
+
+    /// A save posts the reply that is still being typed (#1348); leaving the field afterwards doesn't post it again.
+    #[test]
+    fn leaving_a_pane_reply_that_a_save_posted_posts_nothing_more() {
+        let mut h = commented_pane();
+        type_reply(&mut h);
+        crate::panes::flush_comment_drafts(h.state_mut()).unwrap();
+        crate::test_harness::frames(&mut h, 4);
+        assert_eq!(replies(&h), [REPLY], "the save posted it");
         click_page(&mut h);
         assert_eq!(replies(&h), [REPLY], "nothing more was posted");
+    }
+
+    /// A reply typed on a reply's own card is a draft of the same thread, so it too is posted once, when it is sent.
+    #[test]
+    fn a_pane_reply_to_a_reply_is_posted_once() {
+        let mut h = commented_pane();
+        let root = *h.state().session.doc.comments.keys().next().expect("the parent comment");
+        h.state_mut().run("review.reply", serde_json::json!({"id": root, "text": "First reply."})).unwrap();
+        crate::test_harness::frames(&mut h, 4);
+        let buttons = h.query_all_by_role_and_label(Role::Button, "Reply").map(|n| n.rect());
+        let lowest = buttons.max_by(|a, b| a.min.y.total_cmp(&b.min.y)).expect("the reply's card").center();
+        click_at(&mut h, lowest);
+        assert!(has_keyboard(&h, "Reply"), "the reply field has the keyboard");
+        h.event(egui::Event::Text(REPLY.into()));
+        crate::test_harness::frames(&mut h, 4);
+        assert_eq!(replies(&h), ["First reply."], "nothing is posted while the reply is typed");
+        press_key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
+        assert_eq!(replies(&h), ["First reply.", REPLY], "Ctrl+Enter posted it once");
     }
 
     /// Ctrl+Enter (Cmd+Enter on a Mac) posts the reply once. While the field has the keyboard the chord is the field's:
@@ -463,7 +508,8 @@ mod comment_replies {
         app.run("select.text", serde_json::json!({"text": "Beta"})).unwrap();
         let second = app.run("review.newComment", serde_json::json!({"text": "Second comment."})).unwrap()["id"].as_u64().unwrap() as u32;
         app.run("view.commentsPane", serde_json::json!({"value": true})).unwrap();
-        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        // Steps short enough for two clicks to make a double click.
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(0.08).build_ui_state(
             |ui, app: &mut crate::WordApp| {
                 let ctx = ui.ctx().clone();
                 app.logic(&ctx);
@@ -483,8 +529,15 @@ mod comment_replies {
         // The pane closes under the open field, which is not drawn again to notice.
         h.state_mut().run("view.commentsPane", serde_json::json!({"value": false})).unwrap();
         crate::test_harness::frames(&mut h, 4);
+        // A double click on the balloon opens its own edit.
         let balloon = h.state().canvas.balloon_rects.iter().find(|(id, _)| *id == first).map(|(_, r)| *r).expect("the first balloon");
-        click_at(&mut h, balloon.left_top() + egui::vec2(30.0, 8.0));
+        let pos = balloon.left_top() + egui::vec2(30.0, 8.0);
+        h.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false, true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            crate::test_harness::frame(&mut h);
+        }
+        crate::test_harness::frames(&mut h, 3);
         let edit = [Role::MultilineTextInput, Role::TextInput]
             .into_iter()
             .find_map(|role| h.query_by_role_and_label(role, "Edit").map(|n| n.rect().center()));
