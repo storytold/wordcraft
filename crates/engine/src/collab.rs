@@ -1192,6 +1192,9 @@ mod room_file {
     pub fn renew_lease(_: &Path, _: &str, _: u64, _: u64) -> Result<(), String> {
         Ok(())
     }
+    pub fn renew_lease_locked(_: &Path, _: &str, _: u64, _: u64) -> Result<(), String> {
+        Ok(())
+    }
     pub fn drop_lease(_: &Path, _: &str, _: u64) -> bool {
         true
     }

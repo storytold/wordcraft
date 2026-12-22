@@ -96,7 +96,16 @@ fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, p: Pushed) {
     q.push_back(p);
     *bytes = bytes.saturating_add(size);
     for (plugin, generation) in lost_collab {
-        q.push_back(Pushed { plugin, incoming: Incoming::SyncLost, generation });
+        let marker = Pushed { plugin, incoming: Incoming::SyncLost, generation };
+        if q.iter().any(|p| matches!(p.incoming, Incoming::SyncLost) && p.plugin == marker.plugin && p.generation == marker.generation) {
+            continue;
+        }
+        let marker_size = queued_size(&marker);
+        if q.len() >= MAX_QUEUED || bytes.saturating_add(marker_size) > MAX_QUEUED_BYTES {
+            continue;
+        }
+        q.push_back(marker);
+        *bytes = bytes.saturating_add(marker_size);
     }
 }
 
