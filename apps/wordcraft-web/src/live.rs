@@ -974,12 +974,14 @@ impl Live {
                 r.view_only = false;
             }
         }
+        let had_unsent = !self.queue.is_empty();
         for f in std::mem::take(&mut self.queue) {
             self.out.push(Action::Send(f));
         }
         self.queued_bytes = 0;
         self.engine_status(s, "online");
-        self.set_modified(s, modified && seeded);
+        // The drained frames still count as local work until the server acknowledges them.
+        self.set_modified(s, (modified && seeded) || had_unsent);
     }
 
     fn set_modified(&mut self, s: &mut Session, modified: bool) {

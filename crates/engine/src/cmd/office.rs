@@ -1238,23 +1238,21 @@ fn delete(s: &mut Session, a: &Pos, b: &Pos) -> R<()> {
 
 fn delete_paragraph(s: &mut Session, path: &Path) -> R<()> {
     let len = para_len(s, path);
-    if s.doc.next_para(StoryRef::Body, path).is_some() || s.doc.prev_para(StoryRef::Body, path).is_some() {
-        // Deleting with Track Changes keeps the paragraph mark, so the saved selection must not
-        // move; an ordinary deletion removes the paragraph and the selection follows it (#8297).
-        if s.doc.settings.track_changes {
-            note(Edit::Reset);
-        } else {
-            note(Edit::DeletePara(path.clone()));
-        }
-    }
+    let before = paths(s).len();
     if let Some(next) = s.doc.next_para(StoryRef::Body, path) {
         let (a, b) = (Pos::new(StoryRef::Body, path.clone(), 0), Pos::new(StoryRef::Body, next, 0));
-        return on_range(s, &a, &b, "text.delete", json!({}));
+        let r = on_range(s, &a, &b, "text.delete", json!({}));
+        // Derive the selection move from the actual structure: a tracked or cross-container
+        // delete can keep the paragraph mark, while an ordinary delete removes it (#8297).
+        note(if paths(s).len() < before { Edit::DeletePara(path.clone()) } else { Edit::Reset });
+        return r;
     }
     if let Some(prev) = s.doc.prev_para(StoryRef::Body, path) {
         let plen = para_len(s, &prev);
         let (a, b) = (Pos::new(StoryRef::Body, prev, plen), Pos::new(StoryRef::Body, path.clone(), len));
-        return on_range(s, &a, &b, "text.delete", json!({}));
+        let r = on_range(s, &a, &b, "text.delete", json!({}));
+        note(if paths(s).len() < before { Edit::DeletePara(path.clone()) } else { Edit::Reset });
+        return r;
     }
     // The only paragraph: its text goes; a document always has one paragraph.
     delete(s, &Pos::new(StoryRef::Body, path.clone(), 0), &Pos::new(StoryRef::Body, path.clone(), len))
