@@ -399,12 +399,9 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"encrypted": s.password.is_some()}))
 }
 
-/// Executes `file.save`: writes the document or text to disk, preserving exact file text for
-/// unedited Markdown files, and updating session path and dirty state.
 fn check_copy_destination(s: &Session, output: &std::path::Path) -> Result<(), CmdError> {
     if let Some(source) = s.path.as_deref() {
-        let same_path = source == output
-            || crate::io::canonical(source).is_some_and(|source| crate::io::canonical(output).as_ref() == Some(&source));
+        let same_path = source == output || crate::io::canonical(source).is_some_and(|source| crate::io::canonical(output).as_ref() == Some(&source));
         #[cfg(unix)]
         let same_path = same_path || {
             use std::os::unix::fs::MetadataExt;
@@ -418,6 +415,8 @@ fn check_copy_destination(s: &Session, output: &std::path::Path) -> Result<(), C
     Ok(())
 }
 
+/// Executes `file.save`: writes the document or text to disk, preserving exact file text for
+/// unedited Markdown files, and updating session path and dirty state.
 fn save(s: &mut Session, v: &Value) -> CmdResult {
     // A copy (File › Export, #6131) is written and nothing else: the document keeps its own file,
     // its unsaved changes and its save stamps, so the next Save still goes to the original.
