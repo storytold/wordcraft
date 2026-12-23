@@ -166,7 +166,7 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
                 refocus_canvas(app, ui);
             }
         }
-        item(app, ui, "Ignore Once", "review.ignoreOnce", json!({}));
+        item(app, ui, "Ignore Once", "review.ignoreOnce", json!({"start": issue["start"], "end": issue["end"]}));
         if issue.get("kind").and_then(|k| k.as_str()) == Some("spelling") {
             item(app, ui, "Ignore All", "review.ignoreAll", json!({}));
             item(app, ui, "Add to Dictionary", "review.addToDictionary", json!({}));

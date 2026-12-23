@@ -108,7 +108,9 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"word"?: string}"#)
         .pure(),
-        CommandSpec::new("review.ignoreOnce", "Ignore Once", "Review › Proofing", ignore_once).pure(),
+        CommandSpec::new("review.ignoreOnce", "Ignore Once", "Review › Proofing", ignore_once)
+            .params(r#"{"start"?: Pos, "end"?: Pos}"#)
+            .pure(),
         CommandSpec::new("review.ignoreAll", "Ignore All", "Review › Proofing", |s, v| {
             let w = match p::str(v, "word") {
                 Some(w) => w.to_string(),

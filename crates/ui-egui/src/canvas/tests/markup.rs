@@ -1350,8 +1350,8 @@ fn the_context_menu_rows_follow_the_target() {
     assert_eq!(paras.last().map(String::as_str), Some("Figure 1"), "{paras:?}");
 }
 
-/// Ignore Once in the context menu takes the mark off the misspelled word that was right-clicked;
-/// the same word further on keeps its mark.
+/// Ignore Once in the context menu takes the mark off the misspelled word that was right-clicked,
+/// also when the caret is at another one by then; the same word further on keeps its mark.
 #[test]
 fn context_menu_ignore_once_unmarks_only_the_word_clicked() {
     let (word, text) = ("gardn", "The gate to the gardn is open, and so is the gardn shed.");
@@ -1369,6 +1369,7 @@ fn context_menu_ignore_once_unmarks_only_the_word_clicked() {
     assert_eq!(marks(&mut h), [mark(first), mark(second)]);
     let at = caret_point(&mut h, &Pos::body(0, first + 2));
     right_click(&mut h, at);
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::body(0, second + 2)));
     pick(&mut h, &["Ignore Once"]);
     assert_eq!(marks(&mut h), [mark(second)]);
 }

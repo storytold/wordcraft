@@ -128,12 +128,17 @@ pub(super) fn suggestions(s: &mut Session, v: &Value) -> CmdResult {
     }
 }
 
-/// Ignore Once: the issue at the caret, or the selected one, stays unmarked until its text is
-/// edited or the document is closed; the same word elsewhere is still marked. Not an edit, like
-/// Ignore All: there is nothing to undo or to save, and the paragraph keeps its change stamp, by
-/// which Paste links a text box again to one that was cut.
-pub(super) fn ignore_once(s: &mut Session, _: &Value) -> CmdResult {
-    let Some((a, b, issue)) = issue_at(s, &s.sel.focus) else {
+/// Ignore Once: the issue from `start` to `end`, else the selected one or the one at the caret,
+/// stays unmarked until its text is edited or the document is closed; the same word elsewhere is
+/// still marked. Not an edit, like Ignore All: there is nothing to undo or to save, and the
+/// paragraph keeps its change stamp, by which Paste links a text box again to one that was cut.
+pub(super) fn ignore_once(s: &mut Session, v: &Value) -> CmdResult {
+    let pos = |key: &str| v.get(key).and_then(crate::cmd::parse_pos);
+    let issue = match (pos("start"), pos("end")) {
+        (Some(start), Some(end)) => para_issues(s, start.story, &start.path).into_iter().find(|(a, b, _)| *a == start && *b == end),
+        _ => issue_at(s, &s.sel.focus),
+    };
+    let Some((a, b, issue)) = issue else {
         return Err(CmdError::Failed("there is no spelling or grammar issue here".into()));
     };
     let para = s.doc.para_mut(a.story, &a.path)?;
