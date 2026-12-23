@@ -49,6 +49,18 @@ fn clear_formatting_keeps_paragraph_properties_for_partial_text() {
 }
 
 #[test]
+fn clear_formatting_keeps_paragraph_properties_when_selecting_the_first_word() {
+    let mut session = styled_paragraphs(SECOND);
+    let before = para(&session, 0).props.clone();
+    let end = FIRST.find(' ').unwrap();
+    select(&mut session, Pos::body(0, 0), Pos::body(0, end));
+    run(&mut session, "format.clear", json!({}));
+    assert_eq!(para(&session, 0).props, before);
+    assert_eq!(para(&session, 0).props_of_char(0).bold, None);
+    assert_eq!(para(&session, 0).props_of_char(end).bold, Some(true));
+}
+
+#[test]
 fn clear_formatting_keeps_paragraph_properties_for_partial_text_with_its_break() {
     let mut session = styled_paragraphs(SECOND);
     let before = para(&session, 0).props.clone();
