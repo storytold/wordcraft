@@ -283,18 +283,25 @@ fn editor_of(app: &mut WordApp, module: Option<&str>, plugin: Option<&str>) -> E
     let params = plugin.map_or_else(|| json!({}), |p| json!({"plugin": p}));
     match app.session.run("developer.modules", &params) {
         Ok(r) => {
-            e.modules = r
-                .get("modules")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|m| {
-                    let s = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                    (s("name"), s("kind"), s("source"))
-                })
-                .collect();
-            e.plugin = r.get("plugin").and_then(Value::as_str).map(str::to_string).or_else(|| plugin.map(str::to_string));
-            e.loaded = true;
+            let entries = r.get("modules").and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut modules = Vec::with_capacity(entries.len());
+            let mut bad = None;
+            for m in entries {
+                match (m.get("name").and_then(Value::as_str), m.get("kind").and_then(Value::as_str), m.get("source").and_then(Value::as_str)) {
+                    (Some(name), Some(kind), Some(source)) => modules.push((name.to_string(), kind.to_string(), source.to_string())),
+                    _ => {
+                        bad = Some("a module entry is missing a string name, kind or source".to_string());
+                        break;
+                    }
+                }
+            }
+            if let Some(bad) = bad {
+                e.error = Some(bad);
+            } else {
+                e.modules = modules;
+                e.plugin = r.get("plugin").and_then(Value::as_str).map(str::to_string).or_else(|| plugin.map(str::to_string));
+                e.loaded = true;
+            }
         }
         Err(err) => e.error = Some(err.to_string()),
     }
@@ -618,14 +625,21 @@ fn create_macro(app: &mut WordApp, name: &str, err: &mut Option<String>) -> Opti
             return None;
         }
     };
-    let existing = read
+    let module1 = read
         .get("modules")
         .and_then(Value::as_array)
         .cloned()
-        .and_then(|m| m.into_iter().find(|x| x.get("name").and_then(Value::as_str) == Some("Module1")))
-        .and_then(|m| m.get("source").and_then(Value::as_str).map(str::to_string))
-        .map(|t| format!("{}\r\n\r\n", t.trim_end()))
-        .unwrap_or_default();
+        .and_then(|m| m.into_iter().find(|x| x.get("name").and_then(Value::as_str) == Some("Module1")));
+    let existing = match module1 {
+        None => String::new(),
+        Some(m) => match m.get("source").and_then(Value::as_str) {
+            Some(t) => format!("{}\r\n\r\n", t.trim_end()),
+            None => {
+                *err = Some("the Module1 entry is missing a string source".into());
+                return None;
+            }
+        },
+    };
     let source = format!("{existing}Sub {name}()\r\n\r\nEnd Sub\r\n");
     if let Err(e) = app.run("developer.saveModule", json!({"name": module, "source": source})) {
         *err = Some(e);

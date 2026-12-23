@@ -78,7 +78,8 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     }
     typing_options(s, text);
     if literal {
-        crate::cmd::paste_text(s, text)?;
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        crate::cmd::paste_text(s, &text)?;
         return sel_result(s);
     }
     let smart_quote = if raw { None } else { autoformat(s, text) };

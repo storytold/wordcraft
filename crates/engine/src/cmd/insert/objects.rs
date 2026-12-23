@@ -77,6 +77,8 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
     let mut buf = 0u32;
     let mut n = 0;
+    let mut saw = false;
+    let mut padding = false;
     for c in s.bytes() {
         let v = match c {
             b'A'..=b'Z' => c - b'A',
@@ -84,9 +86,17 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
             b'0'..=b'9' => c - b'0' + 52,
             b'+' | b'-' => 62,
             b'/' | b'_' => 63,
-            b'=' | b' ' | b'\n' | b'\r' | b'\t' => continue,
+            b'=' => {
+                padding = true;
+                continue;
+            }
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
             _ => return None,
         } as u32;
+        if padding {
+            return None;
+        }
+        saw = true;
         buf = (buf << 6) | v;
         n += 6;
         if n >= 8 {
@@ -94,6 +104,9 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
             out.push((buf >> n) as u8);
             buf &= (1 << n) - 1;
         }
+    }
+    if n == 6 || (!saw && s.bytes().any(|c| c == b'=')) {
+        return None;
     }
     Some(out)
 }

@@ -54,11 +54,13 @@ pub fn start() {
         let unsent = Rc::new(Cell::new(false));
         let retained = Rc::new(Cell::new(false));
         let doc_dirty = Rc::new(Cell::new(false));
+        let draft_dirty = Rc::new(Cell::new(false));
         let refused = Rc::new(Cell::new(false));
         let guarded: Box<dyn Fn() -> bool> = if live.is_some() {
-            let (unsent, retained, refused, dirty, doc_dirty) = (unsent.clone(), retained.clone(), refused.clone(), dirty.clone(), doc_dirty.clone());
+            let (unsent, retained, refused, dirty, doc_dirty, draft_dirty) =
+                (unsent.clone(), retained.clone(), refused.clone(), dirty.clone(), doc_dirty.clone(), draft_dirty.clone());
             let _ = (&retained, &refused);
-            Box::new(move || unsent.get() || (dirty.get() && (!retained.get() || !doc_dirty.get())))
+            Box::new(move || unsent.get() || draft_dirty.get() || (dirty.get() && (!retained.get() || !doc_dirty.get())))
         } else {
             let dirty = dirty.clone();
             Box::new(move || dirty.get())

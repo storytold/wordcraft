@@ -1032,7 +1032,7 @@ impl Live {
                 r.view_only = false;
             }
         }
-        let had_unsent = !self.queue.is_empty();
+        let had_unsent = self.queue.iter().any(|f| matches!(f, Frame::Update(_)));
         for f in std::mem::take(&mut self.queue) {
             self.out.push(Action::Send(f));
         }

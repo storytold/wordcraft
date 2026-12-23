@@ -479,11 +479,8 @@ fn record_macro(s: &mut Session, v: &Value) -> CmdResult {
         return Ok(json!({"recording": true}));
     }
     let Some((_, steps)) = s.recording.clone() else { return Ok(json!({"recording": false})) };
-    let steps: Vec<Value> = steps
-        .into_iter()
-        .filter(|(id, _)| !id.starts_with("developer.") && !id.starts_with("tools."))
-        .map(|(id, p)| json!({"command": id, "params": p}))
-        .collect();
+    let steps: Vec<Value> =
+        steps.into_iter().filter(|(id, _)| !id.starts_with("developer.")).map(|(id, p)| json!({"command": id, "params": p})).collect();
     let (plugin, _) = macro_plugin(v)?;
     let code = call(s, "Record Macro", &plugin, "macros/record", json!({"steps": steps}))?;
     let source = code.get("source").and_then(Value::as_str).unwrap_or("").to_string();

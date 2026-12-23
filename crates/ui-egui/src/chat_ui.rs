@@ -169,6 +169,7 @@ pub fn has_button(app: &WordApp) -> bool {
 /// The title bar's chat button with its unread count. Called in the title bar's right-to-left
 /// layout, between the Share button and the people.
 pub fn button(app: &mut WordApp, ui: &mut Ui, control_h: f32) {
+    track(app);
     let t = Tokens::get(ui.ctx());
     let now = crate::now_ms();
     let unread = app.collab.chat.unread;

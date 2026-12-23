@@ -888,7 +888,11 @@ fn flush(s: &mut Session, r: &mut Room, join: bool) {
         r.synced_rev = s.rev();
         return;
     }
-    match r.replica.commit(&s.doc, join) {
+    let committed = r.replica.commit(&s.doc, join);
+    if committed.is_ok() {
+        s.doc.set_id_space(r.replica.id_space());
+    }
+    match committed {
         Ok(Some(update)) => {
             if r.message.as_deref().is_some_and(|m| m.starts_with("this change can't be shared:")) {
                 r.message = None;
