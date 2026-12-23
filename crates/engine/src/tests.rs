@@ -3431,6 +3431,36 @@ fn new_table_rows_type_in_the_rows_font() {
     assert_eq!(typed(&s, 4, 0), courier("tab"));
 }
 
+/// A new row types in the font of the first character of the cell it was copied from. A bookmark's
+/// or a comment's start in front of it is no character and has no font, and a content control's
+/// placeholder doesn't pass on its style.
+#[test]
+fn new_table_rows_type_in_the_font_of_the_first_character() {
+    // What is done to the "A2" of a cell "A2 sum" after it is set in Courier New.
+    for (case, steps) in [
+        ("a bookmark and a comment on it", vec![("insert.bookmark", json!({"name": "Total"})), ("review.newComment", json!({"text": "Check"}))]),
+        ("a field in its place", vec![("insert.field", json!({"instr": "AUTHOR", "result": "Ann"}))]),
+        ("an empty content control in its place", vec![("developer.datePicker", json!({}))]),
+    ] {
+        let mut s = table_doc();
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1, 1, 0, 0], "off": 2}}));
+        run(&mut s, "text.insert", json!({"text": " sum"}));
+        run(&mut s, "select.text", json!({"text": "A2"}));
+        run(&mut s, "format.font", json!({"name": "Courier New"}));
+        for (cmd, params) in steps {
+            run(&mut s, "select.text", json!({"text": "A2"}));
+            run(&mut s, cmd, params);
+        }
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1, 1, 1, 0], "off": 2}}));
+        run(&mut s, "text.tab", json!({}));
+        run(&mut s, "text.insert", json!({"text": "new"}));
+        let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+        let p = t.rows[2].cells[0].blocks[0].as_para().unwrap();
+        let typed = (p.plain_text(), p.props_at(0).font.clone(), p.props_at(0).style.clone());
+        assert_eq!(typed, ("new".to_string(), Some("Courier New".to_string()), None), "{case}");
+    }
+}
+
 fn body_table_cells(s: &Session) -> Vec<Vec<String>> {
     s.doc
         .body
