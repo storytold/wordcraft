@@ -7170,7 +7170,10 @@ fn compare_revised_only_header_strips_foreign_fmt_and_num_revision_ids() {
     for i in 0..5 {
         rev_doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, format!("RevAuthor{i}"), "2026-01-01T00:00:00Z"));
     }
-    let mut hp = Paragraph::with_text("New header", CharProps { fmt_change: wordcraft_doc::props::PropChange::boxed(4, CharProps::default()), ..Default::default() });
+    let mut hp = Paragraph::with_text(
+        "New header",
+        CharProps { fmt_change: wordcraft_doc::props::PropChange::boxed(4, CharProps::default()), ..Default::default() },
+    );
     hp.props.fmt_change = wordcraft_doc::props::PropChange::boxed(4, wordcraft_doc::props::ParaProps::default());
     hp.props.num_change = Some(Box::new(wordcraft_doc::props::NumChange { rev: 4, original: "1.".into() }));
     hp.mark.fmt_change = wordcraft_doc::props::PropChange::boxed(4, CharProps::default());
