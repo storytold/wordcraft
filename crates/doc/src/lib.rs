@@ -254,7 +254,7 @@ impl IdSpace {
         }
         let end = self.start.saturating_add(Self::BLOCK);
         let lo = self.start.max(self.floor);
-        let mut start =
+        let start =
             taken.iter().copied().filter(|id| (self.start..end).contains(id)).max().map(|m| m.saturating_add(1)).unwrap_or(lo).max(lo).max(floor);
         if u64::from(start).saturating_add(n as u64 - 1) < u64::from(end) {
             let mut out = Vec::with_capacity(n);

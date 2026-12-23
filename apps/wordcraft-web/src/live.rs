@@ -1240,6 +1240,9 @@ impl Live {
                 if v.get("copy").and_then(Json::as_str).is_some() {
                     self.copied = true;
                     self.saved(true);
+                } else {
+                    // A successful overwrite (or ordinary save) settles the earlier copy.
+                    self.copied = false;
                 }
             }
             Ok((status, body)) => {
@@ -1266,7 +1269,6 @@ impl Live {
             msg["force"] = json!(true);
         }
         if self.welcomed && self.send_now(&Frame::Control(msg)) {
-            self.copied = false;
             self.save_asked = true;
             self.out.push(Action::Status(tl!("Saving to Nextcloud…").to_string()));
         } else {

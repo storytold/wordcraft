@@ -522,8 +522,11 @@ impl Document {
     /// [`IdSpace::default`]).
     pub fn set_id_space(&mut self, space: IdSpace) {
         self.id_space = space;
-        // Copy-on-write: a numbering shared with an undo snapshot is copied first.
-        Arc::make_mut(&mut self.numbering).id_space = space;
+        // Copy-on-write only when the numbering allocation state changes.
+        if self.numbering.id_space.start != space.start || self.numbering.id_space.floor != space.floor {
+            let numbering = Arc::make_mut(&mut self.numbering);
+            numbering.id_space = space;
+        }
     }
 
     /// Count words like Word's status bar ([`crate::count_words`], plus generated numbered-list labels).

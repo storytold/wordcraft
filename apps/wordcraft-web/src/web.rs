@@ -52,12 +52,12 @@ pub fn start() {
         // (before it starts, after it ends) unsaved changes count as usual. [`LiveShell::step`]
         // sets both flags.
         let unsent = Rc::new(Cell::new(false));
-        let in_room = Rc::new(Cell::new(false));
+        let retained = Rc::new(Cell::new(false));
         let refused = Rc::new(Cell::new(false));
         let guarded: Box<dyn Fn() -> bool> = if live.is_some() {
-            let (unsent, in_room, refused, dirty) = (unsent.clone(), in_room.clone(), refused.clone(), dirty.clone());
-            let _ = (&in_room, &refused);
-            Box::new(move || unsent.get() || dirty.get())
+            let (unsent, retained, refused, dirty) = (unsent.clone(), retained.clone(), refused.clone(), dirty.clone());
+            let _ = (&retained, &refused);
+            Box::new(move || unsent.get() || (dirty.get() && !retained.get()))
         } else {
             let dirty = dirty.clone();
             Box::new(move || dirty.get())
@@ -154,7 +154,7 @@ pub fn start() {
                                 HostRequest::Close => wordcraft_web::live::Event::Close,
                             })
                         }));
-                        LiveShell { io: live_io::LiveIo::new(events), live: None, config, started: false, unsent, in_room, refused }
+                        LiveShell { io: live_io::LiveIo::new(events), live: None, config, started: false, unsent, retained, refused }
                     });
                     // Pasted pictures wait apart from dropped files; the app inserts one only when the page is the edit target (#1349).
                     app.autosave = false;
@@ -241,8 +241,8 @@ struct LiveShell {
     started: bool,
     /// Edits wait for the connection: the leave-page guard asks.
     unsent: Rc<Cell<bool>>,
-    /// The document is in a live room: its unsaved changes are the room's, not the guard's.
-    in_room: Rc<Cell<bool>>,
+    /// The healthy room has retained the current revision: its unsaved changes are the room's.
+    retained: Rc<Cell<bool>>,
     /// The room refused the local edit: the dirty document holds work nobody else has.
     refused: Rc<Cell<bool>>,
 }
@@ -250,9 +250,8 @@ struct LiveShell {
 impl LiveShell {
     /// Feeds what happened to the session and carries out what it asks.
     fn step(&mut self, app: &mut WordApp, events: Vec<wordcraft_web::live::Event>) {
-        let was_in_room = self.in_room.get();
         self.run(app, events);
-        self.in_room.set(app.session.active_room().is_some());
+        self.retained.set(app.session.active_room().is_some_and(|r| r.retains_rev(app.session.rev())));
         self.refused.set(app.session.active_room().is_some_and(|r| r.refused.is_some()));
         // The page owns the live room's document once that room joins (the initial join replaces
         // the startup blank with a new document id). Another page-created room is not ours.
