@@ -34,21 +34,34 @@ pub(super) fn context_suggestions(app: &mut WordApp, clicked: Option<Pos>) {
     app.canvas.context_click = clicked;
 }
 
+/// What a right click at a point is for, with a selection.
+enum Clicked {
+    /// The menu is for what is selected, or for the caret's word: no click in the selection, table
+    /// cells, an object, or one proofing issue exactly, as F7 selects it (a longer issue may cover it).
+    Selection,
+    /// The word at this place in the selection.
+    Word(Pos),
+    /// A selection of spaces and line breaks only: there is no word in it, so no proofing rows.
+    NoWord,
+}
+
 /// Where in the text a right click at `p` landed inside the selection (on the selection's end, the
-/// character before it): one that misses the selection has moved the caret there. `None` where the
-/// menu is for what is selected: table cells, an object, or one proofing issue exactly, as F7
-/// selects it (a longer issue may cover it).
-fn clicked_in_selection(app: &mut WordApp, p: Pos2) -> Option<Pos> {
+/// character before it): one that misses the selection has moved the caret there.
+fn clicked_in_selection(app: &mut WordApp, p: Pos2) -> Clicked {
     let s = &mut app.session;
     if s.sel.is_collapsed() || s.cell_range().is_some() || wordcraft_engine::cmd::objects::object_selection(s).is_some() {
-        return None;
+        return Clicked::Selection;
     }
     let (from, to) = s.sel.ordered();
     let issue = s.run("review.suggestions", &json!({})).unwrap_or_default();
     if issue["start"] == json!(from) && issue["end"] == json!(to) {
-        return None;
+        return Clicked::Selection;
     }
-    let at = super::pos_from_screen(app, p)?;
+    let text = s.selected_text();
+    if !text.is_empty() && text.chars().all(char::is_whitespace) {
+        return Clicked::NoWord;
+    }
+    let Some(at) = super::pos_from_screen(app, p) else { return Clicked::Selection };
     // The selection's end is also where the next word starts (a double-click takes the spaces after
     // a word): a point on the end is for the selected text before it, so step back one character
     // and then over the spaces before that, to the end of the word, but not out of the selection.
@@ -58,9 +71,9 @@ fn clicked_in_selection(app: &mut WordApp, p: Pos2) -> Option<Pos> {
     {
         let floor = if from.story == at.story && from.path == at.path { from.off } else { 0 };
         let end = if before.get(prev..) == Some(" ") { before.get(..prev).unwrap_or("").trim_end_matches(' ').len().max(floor) } else { prev };
-        return Some(Pos { off: end, ..at });
+        return Clicked::Word(Pos { off: end, ..at });
     }
-    Some(at)
+    Clicked::Word(at)
 }
 
 /// Hands the keyboard back to the page from a menu action, in this same pass, and asks for a
@@ -99,12 +112,14 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
             app.canvas.context_menu_at = Some(p);
             // The equation strip's menu is the equation's own: it has no proofing rows.
             if app.session.math.is_none() {
-                let clicked = clicked_in_selection(app, p);
-                if clicked.is_none() && wordcraft_engine::cmd::objects::selected(&app.session).is_some() {
-                    app.canvas.context_issue = None;
-                    app.canvas.context_synonyms = None;
-                } else {
-                    context_suggestions(app, clicked);
+                match clicked_in_selection(app, p) {
+                    Clicked::Word(at) => context_suggestions(app, Some(at)),
+                    Clicked::Selection if wordcraft_engine::cmd::objects::selected(&app.session).is_none() => context_suggestions(app, None),
+                    Clicked::Selection | Clicked::NoWord => {
+                        app.canvas.context_issue = None;
+                        app.canvas.context_synonyms = None;
+                        app.canvas.context_click = None;
+                    }
                 }
             }
             open = true;

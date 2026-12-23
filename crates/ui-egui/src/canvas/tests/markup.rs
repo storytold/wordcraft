@@ -1483,6 +1483,22 @@ fn the_right_half_of_two_selected_trailing_spaces_is_for_the_selected_word() {
     assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "A fine  big dog.");
 }
 
+/// A selection of spaces only has no word in it: the right click on it has no proofing rows, and no
+/// Synonyms for the words around it.
+#[test]
+fn a_selection_of_spaces_has_no_synonyms() {
+    let mut h = text_window("A good  big dog.");
+    let sel = wordcraft_engine::Selection { anchor: Pos::body(0, 6), focus: Pos::body(0, 7) };
+    h.state_mut().session.set_selection(sel.clone());
+    steps(&mut h, 2);
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    right_click(&mut h, at);
+    assert!(h.state().canvas.context_menu_open, "the menu is open");
+    assert_eq!(h.state().session.sel, sel, "the selection is kept");
+    assert!(menu_entry(&h, "Cut").is_some(), "the menu's rows are shown");
+    assert!(menu_entry(&h, "Synonyms").is_none(), "but not Synonyms");
+}
+
 /// A suggestion the engine refuses (a read-only document) leaves the selection as it was.
 #[test]
 fn a_refused_suggestion_keeps_the_selection() {
