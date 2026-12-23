@@ -63,6 +63,7 @@ fn drop_stale_rows(app: &mut WordApp, ui: &Ui) {
     app.canvas.context_issue.take_if(|now| replaced || issue.as_ref() != Some(now));
     app.canvas.context_synonyms.take_if(|now| elsewhere || replaced || synonyms.as_ref() != Some(now));
     // If the keyboard was on a row that has gone, `show` gives it another in the next pass.
+    app.canvas.context_rows_went = app.canvas.context_issue != issue || app.canvas.context_synonyms != synonyms;
     ui.ctx().request_repaint();
 }
 
@@ -132,6 +133,7 @@ pub(crate) fn issue_heading(issue: &serde_json::Value) -> String {
 /// opening, and this menu opens by the app's one ask.
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Option<ContextAsk>) {
     let mut open = app.canvas.context_menu_open;
+    let rows_went = std::mem::take(&mut app.canvas.context_rows_went);
     match ask {
         Some(ContextAsk::AtCaret) => {
             context_suggestions(app, None);
@@ -186,8 +188,8 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         let menu = if bar_visible { menu.companion(&mut bar) } else { menu };
         let _ = menu.show(ui, |ui, _cx| {
             if let Ok(mut app) = cell.try_borrow_mut() {
-                // The keyboard was on a row that has gone: the first one left gets it. An opening menu takes it by itself.
-                if ask.is_none() && !craft::ui::runtime::focus::has_any(ui.ctx()) {
+                // The keyboard was on a row that has gone: the first one left gets it.
+                if rows_went && !craft::ui::runtime::focus::has_any(ui.ctx()) {
                     let ctx = ui.ctx().clone();
                     let (page, _) = craft::ui::runtime::focus::request_first_in(&ctx, || {
                         rows(&mut app, ui);

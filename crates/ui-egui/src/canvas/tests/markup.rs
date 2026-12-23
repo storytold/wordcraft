@@ -1543,6 +1543,22 @@ fn the_keyboards_menu_keeps_the_keyboard_when_its_rows_go() {
     assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "The helo and wrld there.y");
 }
 
+/// After a button on the bar the page has the keyboard, and a press on a row takes it from there until
+/// the row runs. No row has gone, so the first one does not get it: a long menu would scroll back to
+/// that one under the pressed pointer.
+#[test]
+fn a_press_on_a_row_gives_no_other_row_the_keyboard() {
+    let mut h = text_window("The helo and wrld there.");
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    right_click(&mut h, at);
+    pick(&mut h, &["Bold"]);
+    let row = menu_entry(&h, "Paragraph…").expect("the row");
+    h.event(egui::Event::PointerMoved(row));
+    h.event(button(row, egui::PointerButton::Primary, true));
+    steps(&mut h, 3);
+    assert!(h.query_all_by_role(egui::accesskit::Role::MenuItem).all(|n| !n.is_focused()), "no row has the keyboard");
+}
+
 /// The menu from the keyboard has no pointer: in a selection it is for the word at the caret, also
 /// after a right click on another word of it.
 #[test]

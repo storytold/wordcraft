@@ -222,6 +222,8 @@ pub struct CanvasState {
     /// The document's layout and the selection when the proofing rows were looked up: while the layout is still the
     /// same, so are the text and its proofing marks.
     context_basis: (std::sync::Weak<DocLayout>, wordcraft_engine::Selection),
+    /// Proofing rows went from the open context menu in the last pass: one of them may have had the keyboard.
+    context_rows_went: bool,
     /// The right-click context menu is open (the mini toolbar stands down while it is).
     pub context_menu_open: bool,
     /// Where the open context menu is anchored: the framework keeps an anchor only for a context opening, and this menu opens by the app's one ask.
@@ -523,6 +525,7 @@ impl Default for CanvasState {
             context_click: None,
             context_text: None,
             context_basis: Default::default(),
+            context_rows_went: false,
             context_menu_open: false,
             context_menu_at: None,
             mini_anchor: None,
