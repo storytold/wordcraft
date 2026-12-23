@@ -297,6 +297,12 @@ fn endnote_queue(ctx: &Ctx) -> VecDeque<(u32, usize)> {
     ids.into_iter().map(|(_, id, sect)| (id, sect)).collect()
 }
 
+/// The properties section `si` (`sect`) is laid out with: its own turned ones when it is vertical
+/// (`turned`), else those every section has in a reflowed view (`reflow`), its start included.
+fn laid_out_as<'a>(turned: &'a [Option<SectionProps>], reflow: Option<&'a SectionProps>, si: usize, sect: &'a SectionProps) -> &'a SectionProps {
+    turned.get(si).and_then(Option::as_ref).or(reflow).unwrap_or(sect)
+}
+
 /// Vertical sections are laid out on their pages turned on their side (see `vertical`).
 fn turned_sections(ctx: &mut Ctx, sections: &[(usize, &SectionProps)], web: bool) -> Vec<Option<SectionProps>> {
     sections
@@ -445,10 +451,8 @@ fn continue_page(pb: &mut PageBuilder, sect: &SectionProps, (block, noted): (usi
 /// the builder needs to know about the sections after it. Newspaper columns are balanced when the
 /// next section starts on the same page (a continuous break), as in Word. That page is laid out
 /// again from the start of the block that reaches it, with shorter columns.
-fn prepare_section_end(pb: &mut PageBuilder, sections: &[(usize, &SectionProps)], (si, mode): (usize, Mode)) -> bool {
-    let web = mode.web;
-    // A reflowed view lays every section out as the first one, its start included.
-    let next = sections.get(si + 1).map(|(_, s)| if mode.reflow { pb.sect.start } else { s.start });
+/// `next` is how the section after it starts, as it is laid out ([`laid_out_as`]).
+fn prepare_section_end(pb: &mut PageBuilder, next: Option<SectionStart>, web: bool) -> bool {
     // An ODF section may ask for balanced columns at the end of the document too, or for none.
     let follows = match pb.sect.balance_columns {
         None => next == Some(SectionStart::Continuous),
@@ -680,11 +684,7 @@ pub(crate) fn layout_pass(
     for (si, (end, sect)) in sections.iter().enumerate() {
         let page_format = sect.page_num_format;
         let turn = if mode.reflow { TextDirection::Horizontal } else { sect.text_direction };
-        let sect: &SectionProps = match turned.get(si) {
-            Some(Some(t)) => t,
-            _ if mode.reflow => sect_ref,
-            _ => sect,
-        };
+        let sect = laid_out_as(&turned, web_sect.as_ref(), si, sect);
         let start = if si == 0 { SectionStart::NextPage } else { sect.start };
         if !mode.web && !pb.pages.is_empty() && (start != SectionStart::Continuous || turn != prev_turn) {
             // The page the section before ends on is finished with its own margins and footnote
@@ -711,7 +711,8 @@ pub(crate) fn layout_pass(
         prev_turn = turn;
         pb.foot_top = sec.tops.foot;
         let last = (*end).min(doc.body.len().saturating_sub(1));
-        let balance = prepare_section_end(&mut pb, sections, (si, mode));
+        let next = sections.get(si + 1).map(|(_, s)| laid_out_as(&turned, web_sect.as_ref(), si + 1, s).start);
+        let balance = prepare_section_end(&mut pb, next, mode.web);
         pb.section_notes =
             ctx.doc.note_options(sect, true).pos == wordcraft_doc::section::NotePos::SectEnd && endnotes.front().is_some_and(|(_, s)| *s <= si);
         let (next, discarded) = place_section_blocks(&mut ctx, &mut pb, &outline, (block, last), (balance, sec.tops.body));
