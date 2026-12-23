@@ -317,6 +317,13 @@ pub(crate) const PROP_DUP_NAME: RuleSpec = RuleSpec { id: "PROP-DUP-NAME", sever
 /// archived in `reubgr/word-oracles` `archive/8425-boundary-artifacts` `f6bdbf7830ea7b0eaa342f45c94ef349976625f5`).
 /// Values outside each carrier's measured table abstain without a finding.
 pub(crate) const COREPROP_TIMESTAMP: RuleSpec = RuleSpec { id: "COREPROP-TIMESTAMP", severity: Severity::Error, evidence: Evidence::Observed };
+/// `NUM-MARK-FINAL-PICTURE-BULLETS`: an established custom-properties part sets `_MarkAsFinal`
+/// to boolean `true` and the established main numbering part contains two or more `w:numPicBullet`
+/// elements. Observed (Windows-only, #8261): Word for Windows 16.0.20625.20232 refuses to open
+/// this combination (`0x800A16A0`) while opening a single picture bullet cleanly; the same shape
+/// opens clean on Word for Mac, so the grade rests solely on the Windows oracle measurements.
+pub(crate) const NUM_MARK_FINAL_PICTURE_BULLETS: RuleSpec =
+    RuleSpec { id: "NUM-MARK-FINAL-PICTURE-BULLETS", severity: Severity::Error, evidence: Evidence::Observed };
 /// `NUM-DANGLING`: a list-numbering reference or abstract-number reference with no definition, or a
 /// duplicate definition. Inferred (the compare/merge residue class).
 pub(crate) const NUM_DANGLING: RuleSpec = RuleSpec { id: "NUM-DANGLING", severity: Severity::Warning, evidence: Evidence::Inferred };
@@ -466,6 +473,7 @@ pub(crate) const RULES: &[&RuleSpec] = &[
     &FONT_DUP_NAME,
     &PROP_DUP_NAME,
     &COREPROP_TIMESTAMP,
+    &NUM_MARK_FINAL_PICTURE_BULLETS,
     &NUM_DANGLING,
     &COMMENTEX_LINK,
     &FLD_UNBALANCED,

@@ -995,3 +995,53 @@ than a duplicate.
     up to the 256-byte cap.
     (7) `modified` all-space length (`"   "` measured) and newline-wrapped space-indent count
     (`0, 2, 4, 8` spaces measured).
+
+## NUM-MARK-FINAL-PICTURE-BULLETS — Windows desktop open refusal (#8261)
+
+Word for Windows refuses to open a package whose established custom-properties
+part sets `_MarkAsFinal` to boolean `true` and whose established main
+numbering part contains two or more `w:numPicBullet` elements (`0x800A16A0`,
+“The file appears to be corrupted.”). The threshold is exactly two: one
+picture bullet opens cleanly. The refusal is **Windows-only** — the same
+minimal shape opens clean on Word for Mac — so the `Error` / `Observed` grade
+rests solely on the Windows oracle measurements below (no Mac record is cited
+for this grade).
+
+### Anchored Windows measurement records (`reubgr/word-oracles`, 2026-12-23)
+
+Both packages below were built by the recorded transplant method from real
+corpus donors (including corpus file `acdf18f5411794c0bc4dbde4bb33419825fd89b7393fdd8b8f2429406bbb97b8`,
+which carries `_MarkAsFinal=true` and seven `w:numPicBullet` elements with
+image parts) and measured on **Word for Windows `16.0.20625.20232`** using
+stock probe v2 (`word-com-probe2.ps1`, SHA-256
+`00cf21d18e8640a3bb08616227da7365e882b5bbc2a21d07c87442d9e2a541c6`):
+
+- **Iteration 2 — diagnostic package (LEG VALID):** branch
+  `build/8261-transplant-iter2`, commit `f288ba7c9a5b99f58dd1ca5e91f0a56e841f8232`,
+  record at `measurements/8261-markfinal-picbullets-diag/windows-leg-2026-12-23/MANIFEST.md`,
+  run `verdicts2-a8261d-20261223-193622`, verdicts JSONL SHA-256
+  `de1150bdde692c9e25f34806bc265d1d607207fa64d187a6d32d15b2bb18e423`. All
+  seeded controls passed (`CONTROL.docx` opened, `C0-base-control.docx` opened,
+  `M1-markfinal-2bullets.docx` SHA-256
+  `98413d2a2ef6a5dd2ddb492d3db95c05af8554a8cf16f775d0d6e55714cabe28` refused
+  `0x800A16A0`; `M3c-markfinal-nonumbering.docx` opened; `M3a` and `M3d`
+  without the dangling level reference opened). Iteration 2 also resolved
+  iteration 1's `M3` anomaly as a side observation: a dangling
+  `<w:lvlPicBulletId w:val="0"/>` refuses on its own regardless of
+  `_MarkAsFinal` (`M3`/`M3b` refused; `M3a`/`M3d` opened). That dangling
+  reference is **not** part of `NUM-MARK-FINAL-PICTURE-BULLETS`.
+- **Iteration 1 — transplant package (LEG VOID due to `M3` control failure,
+  preserved for cell-boundary context):** branch `build/8261-transplant-package`,
+  package commits `02a586e` + review `02d9073` (SOUND), leg record commit
+  `636ade7a0e66f023f8dbac83cdcd20edf321293d` at
+  `measurements/8261-markfinal-picbullets-transplant/windows-leg-2026-12-23/`.
+  Outcomes on the threshold and negative cells: `M1` (`true` + 2 bullets)
+  refused `0x800A16A0`; `M2` (`true` + 1 bullet) opened; `M4` (unrelated
+  property + 2 bullets) opened; `M5` (`false` + 2 bullets) opened; `M6` (true
+  orphan custom-properties part with no package relationship and no
+  `[Content_Types].xml` Override + 2 bullets) opened; `C0` opened.
+
+The transplant `.docx` fixtures contain third-party corpus text, images, and
+document metadata and are therefore not committed to this repository; the
+regression tests in `tests/it/mark_final_picture_bullets.rs` assemble original
+synthetic OOXML packages in memory under the repository licence.
