@@ -198,6 +198,28 @@ fn undo_in_a_document_that_was_never_saved_stays_unsaved() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Rename moves the document's own file. In the browser there is none to move: what was opened keeps
+/// the old name.
+#[test]
+fn undo_after_rename_is_saved_only_where_the_file_was_renamed_too() {
+    let dir = scratch_dir("saved-renamed");
+    let mut s = opened(&dir.join("a.docx"), OPENED);
+    run(&mut s, "file.rename", json!({"name": "b"}));
+    edit_and_undo(&mut s);
+    assert!(!s.dirty, "the file has the new name too");
+
+    let path = dir.join("b.docx");
+    let bytes = crate::cmd::insert::base64_encode(&std::fs::read(&path).unwrap());
+    let mut s = Session::new(Document::new());
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy(), "data": bytes}));
+    run(&mut s, "file.rename", json!({"name": "c"}));
+    // Outside the browser Rename needs a file to move: take it away before Undo looks for it.
+    std::fs::remove_file(dir.join("c.docx")).unwrap();
+    edit_and_undo(&mut s);
+    assert!(s.dirty, "no file has the new name");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn each_open_document_knows_what_its_own_file_holds() {
     let dir = scratch_dir("saved-each");

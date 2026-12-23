@@ -72,6 +72,11 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
             // Renamed, the file is the same one, with the same size and modified time: the stamp
             // taken when it was read or saved still says whether another program changed it.
             s.path = Some(destination);
+            // Without a stamp (in the browser) only the document has the new name: what was opened
+            // or saved keeps the old one, so Undo back to it stays unsaved.
+            if s.disk_stamp.is_none() {
+                s.saved = None;
+            }
             s.relayout();
         }
     } else {
