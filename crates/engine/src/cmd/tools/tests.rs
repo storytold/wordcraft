@@ -4478,3 +4478,369 @@ fn compare_explicit_word_level_is_honoured_for_cjk_paragraphs() {
     assert!(inserted.contains("四"), "the revised paragraph is inserted as one word, got {inserted:?}");
     assert!(!unmarked.contains("会议"), "word level leaves no character-matched fragment unmarked, got {unmarked:?}");
 }
+
+#[test]
+fn compare_revised_only_inheriting_style_resolves_against_merged_base_without_orphan_list() {
+    let mut original = Document::from_text("Item");
+    let num_orig = Arc::make_mut(&mut original.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    Arc::make_mut(&mut original.styles).styles.push(wordcraft_doc::Style {
+        id: "Base".into(),
+        name: "Base".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: num_orig, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    let orig_nums_before = original.numbering.nums.len();
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-rev-inherit-orig-{}.json", std::process::id()));
+    std::fs::write(&orig_path, serde_json::to_vec(&original).unwrap()).unwrap();
+
+    let mut revised = Document::from_text("Item");
+    let num_rev = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Bullet);
+    {
+        let styles = Arc::make_mut(&mut revised.styles);
+        styles.styles.push(wordcraft_doc::Style {
+            id: "Base".into(),
+            name: "Base".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: num_rev, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+        styles.styles.push(wordcraft_doc::Style {
+            id: "Child".into(),
+            name: "Child".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            based_on: Some("Base".into()),
+            para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: num_rev, level: 1 }), ..Default::default() },
+            numbering_from_base: true,
+            ..Default::default()
+        });
+    }
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-rev-inherit-rev-{}.json", std::process::id()));
+    std::fs::write(&rev_path, serde_json::to_vec(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy(), "formatting": false})).unwrap();
+    let child = s.doc.styles.get("Child").expect("revised-only Child added");
+    assert!(child.numbering_from_base);
+    assert_eq!(child.para.numbering, Some(wordcraft_doc::props::NumRef { num: num_orig, level: 1 }));
+    assert_eq!(s.doc.numbering.nums.len(), orig_nums_before, "inheriting revised-only style must not import an orphan list");
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
+
+#[test]
+fn compare_revised_only_style_shares_remapped_body_list() {
+    let mut original = Document::from_text("Orig");
+    let _orig_num = Arc::make_mut(&mut original.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-rev-shared-orig-{}.json", std::process::id()));
+    std::fs::write(&orig_path, serde_json::to_vec(&original).unwrap()).unwrap();
+
+    let mut revised = Document::from_text("Body item");
+    let rev_num = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Bullet);
+    if let wordcraft_doc::Block::Para(p) = Arc::make_mut(&mut revised.body[0]) {
+        p.props.numbering = Some(wordcraft_doc::props::NumRef { num: rev_num, level: 0 });
+    }
+    Arc::make_mut(&mut revised.styles).styles.push(wordcraft_doc::Style {
+        id: "RevListStyle".into(),
+        name: "RevListStyle".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: rev_num, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-rev-shared-rev-{}.json", std::process::id()));
+    std::fs::write(&rev_path, serde_json::to_vec(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy(), "formatting": false})).unwrap();
+    let body_num = s.doc.body.iter().filter_map(|b| b.as_para()).find_map(|p| p.props.numbering.map(|n| n.num)).expect("remapped body list");
+    let st = s.doc.styles.get("RevListStyle").expect("revised-only style added");
+    assert_eq!(st.para.numbering.map(|n| n.num), Some(body_num), "revised-only style must reuse remapped body list");
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
+
+/// A revised-only style takes the list its table paragraph was given, and a list only a style uses stays apart.
+#[test]
+fn compare_revised_only_style_reuses_list_of_table_paragraph() {
+    use wordcraft_doc::numbering::ListKind;
+    let mut original = Document::from_text("Orig");
+    Arc::make_mut(&mut original.numbering).add_list(ListKind::Numbered);
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-rev-table-orig-{}.json", std::process::id()));
+    std::fs::write(&orig_path, serde_json::to_vec(&original).unwrap()).unwrap();
+
+    let mut revised = Document::from_text("Orig");
+    let (in_table, style_only) = {
+        let n = Arc::make_mut(&mut revised.numbering);
+        (n.add_list(ListKind::Bullet), n.add_list(ListKind::Bullet))
+    };
+    let mut p = wordcraft_doc::Paragraph::with_text("cell", Default::default());
+    p.props.numbering = Some(wordcraft_doc::props::NumRef { num: in_table, level: 0 });
+    let mut t = wordcraft_doc::table::Table::new(1, 1, 100.0);
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    revised.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+    for (id, num) in [("InTable", in_table), ("StyleOnly", style_only)] {
+        Arc::make_mut(&mut revised.styles).styles.push(wordcraft_doc::Style {
+            id: id.into(),
+            name: id.into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+    }
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-rev-table-rev-{}.json", std::process::id()));
+    std::fs::write(&rev_path, serde_json::to_vec(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy(), "formatting": false})).unwrap();
+    let cell_num = s
+        .doc
+        .body
+        .iter()
+        .find_map(|b| match &**b {
+            wordcraft_doc::Block::Table(t) => t.rows[0].cells[0].blocks[0].as_para().and_then(|p| p.props.numbering).map(|n| n.num),
+            _ => None,
+        })
+        .expect("table paragraph keeps a list");
+    let num_of = |id: &str| s.doc.styles.get(id).and_then(|st| st.para.numbering).map(|n| n.num);
+    assert_eq!(num_of("InTable"), Some(cell_num), "the style reuses the table paragraph's list");
+    assert!(num_of("StyleOnly").is_some_and(|n| n != 0 && n != cell_num), "a style-only list stays apart");
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
+
+/// Only the first of the styles that share an id is imported, so a list only a later one names is
+/// not copied: the result would hold a list nothing refers to.
+#[test]
+fn compare_copies_no_list_for_a_repeated_style_id() {
+    use wordcraft_doc::numbering::ListKind;
+    let mut revised = Document::from_text("Orig");
+    let (first, repeated) = {
+        let n = Arc::make_mut(&mut revised.numbering);
+        (n.add_list(ListKind::Bullet), n.add_list(ListKind::Numbered))
+    };
+    for num in [first, repeated] {
+        Arc::make_mut(&mut revised.styles).styles.push(wordcraft_doc::Style {
+            id: "Twice".into(),
+            name: "Twice".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-rev-twice-{}.json", std::process::id()));
+    std::fs::write(&path, serde_json::to_vec(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::from_text("Orig"));
+    let lists = s.doc.numbering.nums.len();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let style = s.doc.styles.get("Twice").and_then(|st| st.para.numbering).map(|n| n.num).expect("the first style keeps its list");
+    assert_eq!(s.doc.numbering.nums.len(), lists + 1, "a list was copied for the style that is not imported");
+    assert!(s.doc.numbering.nums.iter().any(|n| n.id == style));
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn compare_style_numbering_failed_import_and_missing_base_cache() {
+    use wordcraft_doc::numbering::{ListKind, Num};
+    use wordcraft_doc::props::{NumRef, ParaProps};
+    use wordcraft_doc::{Style, StyleKind};
+
+    let mut original = Document::from_text("Orig");
+    let orig_num = Arc::make_mut(&mut original.numbering).add_list(ListKind::Numbered);
+    Arc::make_mut(&mut original.styles).styles.push(Style {
+        id: "Base".into(),
+        name: "Base".into(),
+        kind: StyleKind::Paragraph,
+        para: ParaProps { numbering: Some(NumRef { num: orig_num, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-rev-edge-orig-{}.json", std::process::id()));
+    std::fs::write(&orig_path, serde_json::to_vec(&original).unwrap()).unwrap();
+
+    let mut revised = Document::from_text("Orig");
+    // Dangling num 8 (missing abstract 42) in revised.
+    Arc::make_mut(&mut revised.numbering).nums.push(Num {
+        id: 8,
+        abstract_id: 42,
+        start_overrides: Default::default(),
+        level_overrides: Default::default(),
+    });
+    {
+        let styles = Arc::make_mut(&mut revised.styles);
+        // Explicitly references missing num 9 while based on numbered Base -> must become num 0.
+        styles.styles.push(Style {
+            id: "MissingNum".into(),
+            name: "MissingNum".into(),
+            kind: StyleKind::Paragraph,
+            based_on: Some("Base".into()),
+            para: ParaProps { numbering: Some(NumRef { num: 9, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+        // Explicitly references dangling num 8 (missing abstract) while based on Base -> num 0.
+        styles.styles.push(Style {
+            id: "MissingAbs".into(),
+            name: "MissingAbs".into(),
+            kind: StyleKind::Paragraph,
+            based_on: Some("Base".into()),
+            para: ParaProps { numbering: Some(NumRef { num: 8, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+        // Genuinely inherits numbering (None) from Base -> stays None (inherits Base's list).
+        styles.styles.push(Style {
+            id: "GenuineInherit".into(),
+            name: "GenuineInherit".into(),
+            kind: StyleKind::Paragraph,
+            based_on: Some("Base".into()),
+            para: ParaProps { numbering: None, ..Default::default() },
+            ..Default::default()
+        });
+        // Cached inherited numbering with a missing based_on style -> cache cleared to None.
+        styles.styles.push(Style {
+            id: "OrphanInherit".into(),
+            name: "OrphanInherit".into(),
+            kind: StyleKind::Paragraph,
+            based_on: Some("DoesNotExist".into()),
+            para: ParaProps { numbering: Some(NumRef { num: orig_num, level: 1 }), ..Default::default() },
+            numbering_from_base: true,
+            ..Default::default()
+        });
+    }
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-rev-edge-rev-{}.json", std::process::id()));
+    std::fs::write(&rev_path, serde_json::to_vec(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy(), "formatting": false})).unwrap();
+
+    assert_eq!(s.doc.styles.get("MissingNum").unwrap().para.numbering, Some(NumRef { num: 0, level: 0 }));
+    assert_eq!(s.doc.styles.get("MissingAbs").unwrap().para.numbering, Some(NumRef { num: 0, level: 0 }));
+    assert_eq!(s.doc.styles.get("GenuineInherit").unwrap().para.numbering, None);
+    assert_eq!(s.doc.styles.get("OrphanInherit").unwrap().para.numbering, None);
+    // Resolved numbering for MissingNum / MissingAbs must not inherit Base's list.
+    assert_eq!(s.doc.styles.para_style_props("MissingNum").0.numbering, Some(NumRef { num: 0, level: 0 }));
+    assert_eq!(s.doc.styles.para_style_props("GenuineInherit").0.numbering, Some(NumRef { num: orig_num, level: 0 }));
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
+
+#[test]
+fn compare_paired_note_numbering_is_remapped_and_cannot_bind_to_imported_style_list() {
+    use wordcraft_doc::numbering::ListKind;
+    use wordcraft_doc::props::{NumRef, ParaProps};
+    use wordcraft_doc::{PartKind, Style, StyleKind};
+
+    let tmp = TempTestDir::new("wc-compare-paired-note-num");
+
+    // Original: empty numbering and an unnumbered footnote.
+    let mut orig_s = Session::new(Document::from_text("Body"));
+    orig_s.run("caret.set", &json!({"pos": Pos::body(0, "Body".len())})).unwrap();
+    orig_s.run("references.footnote", &json!({"text": "Note text"})).unwrap();
+    let orig_fn = orig_s.doc.parts.iter().find(|(_, p)| p.kind == PartKind::Footnote).map(|(&id, _)| id).unwrap();
+    let orig_path = tmp.path("orig.json");
+    std::fs::write(&orig_path, serde_json::to_vec(&orig_s.doc).unwrap()).unwrap();
+
+    // Revised: same-text paired footnote with undefined num 1 + revised-only style S with valid num 2.
+    let mut rev_s = Session::new(Document::from_text("Body"));
+    rev_s.run("caret.set", &json!({"pos": Pos::body(0, "Body".len())})).unwrap();
+    rev_s.run("references.footnote", &json!({"text": "Note text"})).unwrap();
+    let rev_fn = rev_s.doc.parts.iter().find(|(_, p)| p.kind == PartKind::Footnote).map(|(&id, _)| id).unwrap();
+    let rev_style_num = {
+        let n = Arc::make_mut(&mut rev_s.doc.numbering);
+        let first = n.add_list(ListKind::Bullet);
+        let second = n.add_list(ListKind::Numbered);
+        n.nums.retain(|m| m.id == second);
+        assert_ne!(first, second);
+        second
+    };
+    if let Some(part) = rev_s.doc.parts.get_mut(&rev_fn)
+        && let Some(Block::Para(p)) = part.blocks.get_mut(0).map(Arc::make_mut)
+    {
+        p.props.numbering = Some(NumRef { num: 1, level: 0 }); // undefined in revised
+    }
+    Arc::make_mut(&mut rev_s.doc.styles).styles.push(Style {
+        id: "RevStyle".into(),
+        name: "RevStyle".into(),
+        kind: StyleKind::Paragraph,
+        para: ParaProps { numbering: Some(NumRef { num: rev_style_num, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    let rev_path = tmp.path("rev.json");
+    std::fs::write(&rev_path, serde_json::to_vec(&rev_s.doc).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy(), "formatting": false})).unwrap();
+
+    let style_num = s.doc.styles.get("RevStyle").and_then(|st| st.para.numbering).map(|n| n.num).expect("RevStyle imported");
+    assert_ne!(style_num, 0);
+    let note_num = s.doc.parts.get(&orig_fn).and_then(|p| p.blocks[0].as_para()).and_then(|p| p.props.numbering).map(|n| n.num);
+    assert_eq!(note_num, Some(0), "undefined paired-note num 1 must remap to 0 rather than binding to RevStyle's list {style_num}");
+}
+
+#[test]
+fn compare_clears_source_revisions_in_imported_table_style_parts() {
+    use wordcraft_doc::props::{CharProps, PropChange};
+    use wordcraft_doc::styles::{PartFormat, TablePart, TableStyleParts};
+    use wordcraft_doc::{Style, StyleKind};
+
+    let tmp = TempTestDir::new("wc-compare-rev-table-style-revs");
+
+    let original = Document::from_text("Old text");
+    let orig_path = tmp.path("orig.json");
+    std::fs::write(&orig_path, serde_json::to_vec(&original).unwrap()).unwrap();
+
+    let dirty_chr = |bold: bool| CharProps {
+        bold: Some(bold),
+        ins: Some(0),
+        del: Some(0),
+        fmt_change: Some(Box::new(PropChange { rev: 0, old: CharProps { bold: Some(!bold), ..Default::default() } })),
+        ..Default::default()
+    };
+
+    let mut revised = Document::from_text("New text");
+    revised.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "SourceAuthor", ""));
+    let mut parts = TableStyleParts {
+        header_chr: dirty_chr(true),
+        band_chr: dirty_chr(false),
+        first_col_chr: dirty_chr(true),
+        total_chr: dirty_chr(true),
+        last_col_chr: dirty_chr(false),
+        col_band_chr: dirty_chr(false),
+        ..Default::default()
+    };
+    parts.regions.insert(TablePart::NeCell, PartFormat { chr: dirty_chr(true), ..Default::default() });
+    Arc::make_mut(&mut revised.styles).styles.push(Style {
+        id: "RevTableStyle".into(),
+        name: "RevTableStyle".into(),
+        kind: StyleKind::Table,
+        chr: dirty_chr(false),
+        table: Some(parts),
+        ..Default::default()
+    });
+    let rev_path = tmp.path("rev.json");
+    std::fs::write(&rev_path, serde_json::to_vec(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy()})).unwrap();
+
+    let imported = s.doc.styles.get("RevTableStyle").expect("revised-only table style imported");
+    let assert_clean = |c: &CharProps, expected_bold: bool, label: &str| {
+        assert_eq!(c.bold, Some(expected_bold), "{label} formatting preserved");
+        assert!(c.ins.is_none() && c.del.is_none() && c.fmt_change.is_none(), "{label} revisions cleared: {c:?}");
+    };
+    assert_clean(&imported.chr, false, "style.chr");
+    let tbl = imported.table.as_ref().expect("table parts preserved");
+    assert_clean(&tbl.header_chr, true, "header_chr");
+    assert_clean(&tbl.band_chr, false, "band_chr");
+    assert_clean(&tbl.first_col_chr, true, "first_col_chr");
+    assert_clean(&tbl.total_chr, true, "total_chr");
+    assert_clean(&tbl.last_col_chr, false, "last_col_chr");
+    assert_clean(&tbl.col_band_chr, false, "col_band_chr");
+    assert_clean(&tbl.regions.get(&TablePart::NeCell).expect("NeCell region preserved").chr, true, "regions[NeCell].chr");
+
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(s.doc.revisions.is_empty(), "Accept All must not retain comparison revisions via imported table style parts");
+}
