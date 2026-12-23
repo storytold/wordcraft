@@ -287,6 +287,13 @@ pub struct Session {
 }
 
 impl Session {
+    /// A platform open passed the bytes with a lossy display name. Restore the
+    /// actual filesystem path so exports also protect aliases of that file.
+    pub fn restore_backing_path(&mut self, path: std::path::PathBuf) {
+        self.path = Some(path);
+        self.display_path_only = false;
+    }
+
     /// File name of the persisted custom dictionary inside the settings folder.
     pub const USER_DICT_FILE: &str = "custom-dictionary.txt";
 
