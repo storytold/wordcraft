@@ -1941,6 +1941,38 @@ fn split_paragraph_keeps_the_drop_cap_on_the_first_paragraph_only() {
     assert_eq!((drop_cap(&d, 0), drop_cap(&d, 1)), (cap.clone(), cap));
 }
 
+/// Pasting a picture this document already has, under another key, points the pasted content (an
+/// inline picture and a cell's background) at the stored copy instead of storing it again.
+#[test]
+fn adopt_fragment_reuses_media_with_the_same_bytes() {
+    let mut d = doc(&["destination"]);
+    d.media.insert("image1.png".into(), Arc::new(vec![1, 1, 1]));
+
+    let mut p = Paragraph::with_text(&crate::para::OBJ.to_string(), CharProps::default());
+    p.objects.push(InlineObject::Image {
+        media: "image99.png".into(),
+        w: 10.0,
+        h: 10.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    });
+    let mut t = Table::new(1, 1, 100.0);
+    t.rows[0].cells[0].props.picture = Some(Box::new(crate::props::CellPicture { media: "image99.png".into(), ..Default::default() }));
+    t.rows[0].cells[0].blocks = vec![para_block(p)];
+    let media = std::collections::BTreeMap::from([("image99.png".to_string(), Arc::new(vec![1, 1, 1]))]);
+
+    let out = d.adopt_fragment(&Fragment { blocks: vec![Block::Table(t)], media, ..Default::default() });
+    assert_eq!(d.media.len(), 1, "the same bytes are not stored twice");
+    let Block::Table(t) = &out[0] else { panic!("the table came through") };
+    let cell = &t.rows[0].cells[0];
+    let inline = &cell.blocks[0].as_para().unwrap().objects[0];
+    assert!(matches!(inline, InlineObject::Image { media, .. } if d.media.contains_key(media)));
+    assert!(d.media.contains_key(&cell.props.picture.as_ref().unwrap().media), "the background still resolves");
+}
+
 /// #6900: `adopt_lists` maps another document's list references onto this document's lists: a
 /// list with the same definition takes this document's id, one this document lacks is copied in
 /// with a fresh id (its definition reused when there is one), and a reference to no list of the

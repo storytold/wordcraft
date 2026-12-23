@@ -1080,13 +1080,28 @@ fn remap_media_object(o: &mut InlineObject, map: &BTreeMap<String, String>, dept
     }
 }
 
-/// Remap media references in a block.
+/// Remap media references in a block, cell background pictures included.
 fn remap_media_block(b: &mut Block, map: &BTreeMap<String, String>) {
-    each_para_mut(b, 0, &mut |p| {
-        for o in &mut p.objects {
-            remap_media_object(o, map, 0);
+    let mut todo = vec![b];
+    while let Some(b) = todo.pop() {
+        match b {
+            Block::Para(p) => {
+                for o in &mut p.objects {
+                    remap_media_object(o, map, 0);
+                }
+            }
+            Block::Table(t) => {
+                for cell in t.rows.iter_mut().flat_map(|r| &mut r.cells) {
+                    if let Some(pic) = &mut cell.props.picture
+                        && let Some(k) = map.get(&pic.media)
+                    {
+                        pic.media = k.clone();
+                    }
+                    todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
+                }
+            }
         }
-    });
+    }
 }
 
 /// Remaps media references across `blocks` and any text box stories in `parts`.
@@ -2315,7 +2330,7 @@ impl Document {
     }
 
     /// Copies `media` into `self.media`, returning a remap for keys whose bytes differ from an
-    /// existing entry under the same key.
+    /// existing entry under the same key or match an existing entry under another key.
     fn adopt_media(&mut self, media: &BTreeMap<String, Arc<Vec<u8>>>) -> BTreeMap<String, String> {
         let mut media_remap = BTreeMap::new();
         for (k, v) in media {
@@ -2325,8 +2340,10 @@ impl Document {
                     let new_key = self.add_media((**v).clone(), ext);
                     media_remap.insert(k.clone(), new_key);
                 }
+            } else if let Some(existing_key) = self.find_media(v) {
+                media_remap.insert(k.clone(), existing_key);
             } else {
-                self.media.insert(k.clone(), v.clone());
+                self.insert_media(k.clone(), v.clone());
             }
         }
         media_remap
