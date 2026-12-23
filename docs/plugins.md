@@ -84,8 +84,9 @@ wordcraft-cli --plugin ~/addins/example run --cmd 'text.insert={"text":"quiet wo
 **Trust.** An add-in is a program running with your permissions, like any app you install.
 Install add-ins only from people you trust; WordCraft doesn't sandbox them. While automation is
 confined to folders (`wordcraft-cli mcp --automation-read-root … --automation-write-root …`),
-agents can't load, install or turn on add-ins: a program would reach past the roots. Add-ins
-loaded with `--plugin` before that keep working.
+agents can't load, install, run (`plugins.run`) or turn on add-ins: a program would reach past the
+roots. Add-ins loaded with `--plugin` before that may still receive document events, but their
+commands are refused.
 
 ## The manifest
 

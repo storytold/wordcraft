@@ -152,7 +152,7 @@ impl Windows {
     }
 
     /// Unsaved Visual Basic module drafts in parked windows for one document.
-    pub(crate) fn dirty_vba_sources(&self, doc: u64) -> Vec<(String, String)> {
+    pub(crate) fn dirty_vba_sources(&self, doc: u64) -> Vec<(Option<String>, String, String)> {
         let mut out = Vec::new();
         for (_, w) in self.list.iter() {
             if w.doc != doc {

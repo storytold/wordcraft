@@ -150,9 +150,9 @@ config works across the suite) keep the agent to the folders you give it:
   folder. A save replaces
   the name it is given, so that name must be inside the write root as well as what it leads to:
   a link outside the root pointing in is refused (#3735).
-- Add-ins are programs, so with either root given `plugins.load`, `plugins.install`,
+- Add-ins are programs, so with either root given `plugins.load`, `plugins.run`, `plugins.install`,
   `plugins.installMissing` and turning an add-in on (`plugins.setEnabled`) are refused. Add-ins loaded with `--plugin` or named by `WORDCRAFT_PLUGIN_PATH` before the server
-  starts still run ([plugins.md](plugins.md)); the environment path is loaded without `--plugin`.
+  starts may still receive document events, but `plugins.run` commands are refused ([plugins.md](plugins.md)); the environment path is loaded without `--plugin`.
 - Read and write access are separate. Give the same folder twice for both; a root left out grants
   none of its access at the engine level. A headless `wordcraft-cli mcp` needs both flags and
   refuses to start with one or neither.

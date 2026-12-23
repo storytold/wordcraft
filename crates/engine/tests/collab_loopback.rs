@@ -39,8 +39,14 @@ fn main() {
     };
     let dir = std::env::temp_dir().join(format!("wordcraft-loopback-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let raw = std::path::PathBuf::from(&exe);
+    let resolved = if raw.components().count() > 1 || raw.is_absolute() {
+        std::fs::canonicalize(&raw).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&raw))
+    } else {
+        raw
+    };
     let manifest = json!({
-        "id": PLUGIN, "name": "Live (Loopback)", "run": {"command": std::path::PathBuf::from(&exe).display().to_string()},
+        "id": PLUGIN, "name": "Live (Loopback)", "run": {"command": resolved.display().to_string()},
         "commands": [{"id": "share", "label": "Share"}, {"id": "join", "label": "Join"}, {"id": "dismiss", "label": "Close"}],
         "collab": {"transport": "loopback", "label": "Live (Loopback)"},
     });

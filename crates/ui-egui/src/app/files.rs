@@ -671,15 +671,16 @@ impl WordApp {
     pub(crate) fn commit_vba_drafts(&mut self) -> Result<(), String> {
         let doc = self.session.document_id();
         // Two editors on one document must not overwrite each other's unsaved copy of a module.
-        let mut seen = std::collections::HashMap::<String, String>::new();
-        let mut check = |sources: Vec<(String, String)>| -> Result<(), String> {
-            for (name, source) in sources {
-                if let Some(prev) = seen.get(&name) {
+        let mut seen = std::collections::HashMap::<(Option<String>, String), String>::new();
+        let mut check = |sources: Vec<(Option<String>, String, String)>| -> Result<(), String> {
+            for (plugin, name, source) in sources {
+                let key = (plugin, name.clone());
+                if let Some(prev) = seen.get(&key) {
                     if prev != &source {
                         return Err(format!("two Visual Basic editors have unsaved changes to module {name}; save or close one first"));
                     }
                 } else {
-                    seen.insert(name, source);
+                    seen.insert(key, source);
                 }
             }
             Ok(())

@@ -14,7 +14,7 @@
 //! macOS (WKWebView content rule lists need Objective-C calls, which this crate can't make
 //! without `unsafe`), so there the bootstrap is the only guard.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -103,7 +103,7 @@ struct View {
     visible: bool,
     /// Scripts waiting for the page (answers, function commands, events).
     scripts: Rc<RefCell<Vec<String>>>,
-    closed: bool,
+    closed: Rc<Cell<bool>>,
 }
 
 #[derive(Default)]
@@ -148,6 +148,7 @@ impl Host {
                 let inbox = inbox.clone();
                 let nav_allowed = view.allowed.clone();
                 let trusted_page = view.page.clone();
+                let closed = view.closed.clone();
                 let scripts = view.scripts.clone();
                 let nav_inbox = inbox.clone();
                 let nav_key = key.clone();
@@ -163,6 +164,9 @@ impl Host {
                     // As in Office: the pane stays on the add-in's origin and its `<AppDomains>`
                     // (the page there gets the document); any other link opens in the browser.
                     .with_navigation_handler(move |url| {
+                        if closed.get() {
+                            return true;
+                        }
                         if url == "about:blank" || office_pane::origin_allowed(&url, &nav_allowed.borrow()) {
                             // Only a real navigation invalidates the old page's queued replies
                             // and ready state.
@@ -177,6 +181,9 @@ impl Host {
                         false
                     })
                     .with_ipc_handler(move |req: wry::http::Request<String>| {
+                        if closed.get() {
+                            return;
+                        }
                         // Only the add-in's own page may talk to the document: an `<AppDomain>` the
                         // page navigated to (an identity flow, say) is not the add-in.
                         if req.body().len() > office_pane::MAX_MESSAGE_BYTES {
@@ -250,7 +257,7 @@ fn call(function: &str, arg: &str) -> String {
 impl OfficeHost for Host {
     fn show(&mut self, key: &str, url: &str, allowed: &[String], rect: egui::Rect, pixels_per_point: f32) {
         let mut inner = self.0.borrow_mut();
-        if inner.views.get(key).is_some_and(|v| v.closed) {
+        if inner.views.get(key).is_some_and(|v| v.closed.get()) {
             inner.views.remove(key);
         }
         let view = inner.views.entry(key.to_string()).or_insert_with(|| View {
@@ -262,7 +269,7 @@ impl OfficeHost for Host {
             scale: pixels_per_point.max(0.01),
             visible: true,
             scripts: Rc::new(RefCell::new(Vec::new())),
-            closed: false,
+            closed: Rc::new(Cell::new(false)),
         });
         *view.allowed.borrow_mut() = allowed.to_vec();
         *view.page.borrow_mut() = url.to_string();
@@ -282,14 +289,18 @@ impl OfficeHost for Host {
         }
     }
     fn close(&mut self, key: &str) {
+        let inbox = self.0.borrow().inbox.clone();
         if let Some(v) = self.0.borrow_mut().views.get_mut(key) {
-            v.closed = true;
+            v.closed.set(true);
             v.visible = false;
+        }
+        if let Ok(mut q) = inbox.lock() {
+            q.retain(|(k, _)| k != key);
         }
     }
     fn load_hidden(&mut self, key: &str, url: &str, allowed: &[String]) {
         let mut inner = self.0.borrow_mut();
-        if inner.views.get(key).is_some_and(|v| v.closed) {
+        if inner.views.get(key).is_some_and(|v| v.closed.get()) {
             inner.views.remove(key);
         }
         inner.views.entry(key.to_string()).or_insert_with(|| View {
@@ -301,7 +312,7 @@ impl OfficeHost for Host {
             scale: 1.0,
             visible: false,
             scripts: Rc::new(RefCell::new(Vec::new())),
-            closed: false,
+            closed: Rc::new(Cell::new(false)),
         });
     }
     fn call(&mut self, key: &str, entry: &str, json: &str) {
