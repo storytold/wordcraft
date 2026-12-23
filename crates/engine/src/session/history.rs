@@ -33,6 +33,15 @@ impl Session {
         self.history.pop();
     }
 
+    /// A shared Undo reverted the newest typed content; retire the matching local typing
+    /// checkpoint so local formatting steps underneath remain reachable.
+    pub(crate) fn retire_typing_checkpoint_after_shared_undo(&mut self) {
+        if self.history.last().is_some_and(|u| u.label == "Typing") {
+            self.history.pop();
+            self.typing_open = false;
+        }
+    }
+
     /// Record `doc`/`sel` as their own undo step after the fact and close the typing group, so
     /// Undo right after an automatic change (AutoFormat, AutoCorrect) reverts only that change.
     pub fn push_undo(&mut self, label: &str, doc: Document, sel: Selection) {

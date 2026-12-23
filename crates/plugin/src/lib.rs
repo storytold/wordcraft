@@ -572,16 +572,33 @@ impl Plugin {
         let expired = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
         if expired() {
             let msg = format!("plugin {}: the request timed out before it could start", self.manifest.id);
-            let mut guard = lock(&self.state);
-            let (state, failures) = &mut *guard;
-            *failures += 1;
-            if *failures >= MAX_FAILURES {
-                *state = State::Failed(format!("stopped after {failures} failures: {msg}"));
-                self.mark_failed();
+            if let Ok(mut guard) = self.state.try_lock() {
+                let (state, failures) = &mut *guard;
+                *failures += 1;
+                if *failures >= MAX_FAILURES {
+                    *state = State::Failed(format!("stopped after {failures} failures: {msg}"));
+                    self.mark_failed();
+                }
             }
             return Err(msg);
         }
-        let mut guard = lock(&self.state);
+        let mut guard = if let Some(d) = deadline {
+            loop {
+                match self.state.try_lock() {
+                    Ok(g) => break g,
+                    Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        if std::time::Instant::now() >= d {
+                            return Err(format!("plugin {}: the request timed out while waiting for its lock", self.manifest.id));
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+        } else {
+            lock(&self.state)
+        };
         if expired() {
             let msg = format!("plugin {}: the request timed out while waiting for its lock", self.manifest.id);
             let (state, failures) = &mut *guard;

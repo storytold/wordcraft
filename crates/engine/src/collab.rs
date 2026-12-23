@@ -515,29 +515,29 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         if mode == "join" {
             // Put the original document back by identity; a join with `path` may have opened
             // or activated another document, which must not inherit these fields.
-            if s.document_id() != previous_id && path.is_some() {
-                let _ = s.switch_document(previous_id);
+            let original_active = if path.is_some() && s.document_id() != previous_id {
+                s.switch_document(previous_id).is_ok()
+            } else {
+                s.document_id() == previous_id || path.is_none()
+            };
+            s.doc = previous_doc;
+            s.bib_style = crate::doc_state::doc_bib_style(&s.doc);
+            s.path = previous_path;
+            s.file_name = previous_name;
+            s.dirty = previous_dirty;
+            s.password = previous_password;
+            s.restore_undo(previous_undo);
+            if path.is_none() || !original_active {
+                s.md_file = previous_md_file;
+                s.restore_replacement_state(previous_replacement);
+                s.sel.anchor = s.doc.clamp(&s.sel.anchor);
+                s.sel.focus = s.doc.clamp(&s.sel.focus);
+                crate::cmd::office::restore_document_settings(previous_id, previous_settings);
             }
-            if s.document_id() == previous_id || path.is_none() {
-                s.doc = previous_doc;
-                s.bib_style = crate::doc_state::doc_bib_style(&s.doc);
-                s.path = previous_path;
-                s.file_name = previous_name;
-                s.dirty = previous_dirty;
-                s.password = previous_password;
-                s.restore_undo(previous_undo);
-                if path.is_none() {
-                    s.md_file = previous_md_file;
-                    s.restore_replacement_state(previous_replacement);
-                    s.sel.anchor = s.doc.clamp(&s.sel.anchor);
-                    s.sel.focus = s.doc.clamp(&s.sel.focus);
-                    crate::cmd::office::restore_document_settings(previous_id, previous_settings);
-                }
-                s.touch();
-                // `touch` marks the document changed; a failed join must not dirty the restored
-                // document beyond what it was.
-                s.dirty = previous_dirty;
-            }
+            s.touch();
+            // `touch` marks the document changed; a failed join must not dirty the restored
+            // document beyond what it was.
+            s.dirty = previous_dirty;
         }
         return Err(CmdError::Failed(e));
     }
@@ -792,6 +792,9 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
         match step {
             Ok(Some(update)) => {
                 did += 1;
+                if undo {
+                    s.retire_typing_checkpoint_after_shared_undo();
+                }
                 send_update(&r, &update);
                 if undo && s.formatting_redo_available() {
                     r.redo_shared_first = true;
