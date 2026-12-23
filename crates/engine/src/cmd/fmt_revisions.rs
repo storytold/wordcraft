@@ -264,19 +264,20 @@ impl Recorder<'_> {
                     // grid differs, the same spans and vertical merges too.
                     let aligned = rb.cells.len() == ra.cells.len()
                         && (tb.grid == ta.grid
-                            || rb.cells.iter().zip(&ra.cells).all(|(x, y)| x.props.span == y.props.span && x.props.vmerge == y.props.vmerge));
+                            || rb.cells.iter().zip(&ra.cells).all(|(x, y)| x.span() == y.span() && x.props.vmerge == y.props.vmerge));
                     if !aligned {
                         continue;
                     }
                     for (cb, ca) in rb.cells.iter().zip(ra.cells.iter_mut()) {
                         // Merges are structure, not formatting: span and vertical merge stay out.
-                        // Where the grid differs, a cell's width follows it (a resized column) and is not a
-                        // formatting change; the snapshot keeps the live width so Reject leaves it alone.
+                        // Where the grid differs, a cell's width (absolute or percentage) follows it (a
+                        // resized column) and is not a formatting change; the snapshot keeps the live
+                        // widths so Reject leaves them alone.
                         let regridded = tb.grid != ta.grid;
                         let strip = if regridded { strip_cell_ungridded } else { strip_cell };
                         if let Some(Replacement(mut w)) = self.change(&cb.props, &ca.props, strip, |c| &c.fmt_change) {
                             if let Some(ch) = w.as_mut().filter(|_| regridded) {
-                                ch.old.width = ca.props.width;
+                                (ch.old.width, ch.old.width_pct) = (ca.props.width, ca.props.width_pct);
                             }
                             ca.props.fmt_change = w;
                         }
@@ -425,9 +426,10 @@ pub(crate) fn with_row_offsets(mut snapshot: RowProps, live: &RowProps) -> RowPr
 fn strip_cell(c: &CellProps) -> CellProps {
     CellProps { fmt_change: None, merge_change: None, span: 0, vmerge: VMerge::None, ..c.clone() }
 }
-/// [`strip_cell`] for cells of a table whose grid changed: their preferred width follows the grid.
+/// [`strip_cell`] for cells of a table whose grid changed: their preferred width, absolute or as a
+/// percentage, follows the grid.
 fn strip_cell_ungridded(c: &CellProps) -> CellProps {
-    CellProps { width: None, ..strip_cell(c) }
+    CellProps { width: None, width_pct: None, ..strip_cell(c) }
 }
 fn strip_section(s: &SectionProps) -> SectionProps {
     SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..s.clone() }

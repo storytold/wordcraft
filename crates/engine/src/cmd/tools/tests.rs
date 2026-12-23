@@ -3827,6 +3827,34 @@ fn compare_records_property_changes_of_a_matched_table_whose_grid_differs() {
     assert_eq!(t.grid, revised_grid, "the revised grid stays");
 }
 
+/// Where the grid differs, cells pair by effective span: a native cell that omits `span` (0) lines
+/// up with one that says 1, so its shading change is still recorded. The percentage width follows
+/// the grid like the absolute one: Reject restores the shading and leaves the revised widths.
+#[test]
+fn compare_regridded_cells_pair_by_effective_span_and_keep_the_revised_widths() {
+    use wordcraft_doc::props::Rgb;
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let doc = |grid: f32, span: u32, pct: f32, shading: Option<Rgb>| {
+        let mut cell = Cell::with_text("A");
+        cell.props.span = span;
+        cell.props.width_pct = Some(pct);
+        cell.props.shading = shading;
+        let t = Table { grid: vec![grid], rows: vec![Row { cells: vec![cell], ..Default::default() }], ..Default::default() };
+        let mut d = Document::from_text("x");
+        d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+        d
+    };
+    let (mut s, r) = compare_saved_json("regrid_span_pct", doc(100.0, 1, 50.0, None), &doc(120.0, 0, 75.0, Some(Rgb(0xFF, 0, 0))), json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    let cell = &s.doc.body[0].as_table().unwrap().rows[0].cells[0];
+    assert!(cell.props.fmt_change.is_some(), "the shading change is tracked");
+    let widths = (cell.props.width, cell.props.width_pct);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let cell = &s.doc.body[0].as_table().unwrap().rows[0].cells[0];
+    assert_eq!(cell.props.shading, None, "Reject restores the original shading");
+    assert_eq!((cell.props.width, cell.props.width_pct), widths, "the revised widths stay with the revised grid");
+}
+
 /// A shading-only change on a cell that spans columns lists the shading, not the span (a merge is
 /// structure; a Compare record stores it stripped).
 #[test]
