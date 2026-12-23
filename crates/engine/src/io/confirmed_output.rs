@@ -40,6 +40,7 @@ mod native {
     pub(super) struct Captured {
         directory: File,
         entry: Option<CapturedEntry>,
+        pub(super) password_loss_confirmed: bool,
     }
     fn entry(path: &Path) -> io::Result<Option<EntryFacts>> {
         match fs::symlink_metadata(path) {
@@ -71,7 +72,7 @@ mod native {
         if identity(&fs::metadata(parent)?) != identity(&directory.metadata()?) {
             return Err(io::Error::other("The output directory changed"));
         }
-        Ok(Captured { directory, entry })
+        Ok(Captured { directory, entry, password_loss_confirmed: false })
     }
     impl Captured {
         fn validate(&self, directory: &File, target: &Path) -> io::Result<()> {
@@ -143,25 +144,46 @@ mod native {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         let exchange = || renameat_with(CWD, stage, CWD, target, RenameFlags::EXCHANGE).map_err(io::Error::from);
         exchange()?;
-        let matches = fs::symlink_metadata(stage).is_ok_and(|meta| {
-            let mut displaced = EntryFacts::from(&meta);
-            displaced.changed = old.facts.changed;
-            displaced == old.facts
-        });
+        let matches = || {
+            fs::symlink_metadata(stage).is_ok_and(|meta| {
+                let mut displaced = EntryFacts::from(&meta);
+                displaced.changed = old.facts.changed;
+                displaced == old.facts
+            })
+        };
         if !owns(target, owned) {
             return Err(io::Error::other("The output changed during publication. The displaced file was retained for recovery."));
         }
-        if !matches || !selected() {
+        if !matches() || !selected() {
             exchange()?;
             return Err(io::Error::other("The confirmed output changed during publication"));
         }
         // The exchange committed the new document. A cleanup failure must not
         // tell the caller to restore the old save stamp.
-        if let Err(error) = cleanup(stage) {
+        // The old inode may still be open for writing after the exchange.
+        let cleaned = if matches() { cleanup(stage) } else { Err(io::Error::other("displaced entry changed")) };
+        if let Err(error) = cleaned {
             let location = stage.parent().and_then(|p| fs::read_link(p).ok()).map(|p| p.join("document")).unwrap_or_else(|| stage.to_owned());
             log::warn!("Saved document but could not remove displaced entry at {}: {error}", location.display());
         }
         Ok(())
+    }
+
+    // Never unlink the public name after a separate identity check. Move
+    // the entry into the pinned private directory and inspect what moved.
+    fn withdraw_link(target: &Path, private: &Path, owned: (u64, u64)) -> io::Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let move_exclusive = |from: &Path, to: &Path| renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from);
+        move_exclusive(target, private)?;
+        if owns(private, owned) {
+            return fs::remove_file(private);
+        }
+        // A successor won the race. Restore it without replacing a newer
+        // arrival. If that fails, leave it intact for recovery.
+        move_exclusive(private, target).map_err(|error| {
+            let location = fs::read_link(private.parent().unwrap_or(private)).unwrap_or_else(|_| private.to_owned());
+            io::Error::other(format!("Could not restore changed output. Retained rollback entry in {}: {error}", location.display()))
+        })
     }
 
     pub(super) fn publish_captured(path: &Path, bytes: &[u8], captured: &Captured) -> io::Result<fs::Metadata> {
@@ -198,8 +220,9 @@ mod native {
         }
         // A link's own mode does not describe the privacy of its target.
         // Replace the entry without following it and keep the new file private.
+        let private_output = captured.is_some_and(|c| c.password_loss_confirmed);
         let permissions = match fs::symlink_metadata(&target) {
-            Ok(info) if info.is_symlink() => {
+            Ok(info) if info.is_symlink() || private_output => {
                 use std::os::unix::fs::PermissionsExt;
                 Some(fs::Permissions::from_mode(0o600))
             }
@@ -211,10 +234,13 @@ mod native {
         let temporary = PathBuf::from(format!("/proc/self/fd/{}/document", stage.dir.as_raw_fd()));
         // New documents inherit the normal creation mode, umask and default ACL.
         // The directory keeps the contents private throughout preparation.
-        let mode = if permissions.is_some() { 0o600 } else { 0o666 };
+        let mode = if private_output || permissions.is_some() { 0o600 } else { 0o666 };
         let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(&temporary)?;
         let owned = identity(&file.metadata()?);
         let result = (|| {
+            if private_output && file.metadata()?.mode() & 0o077 != 0 {
+                return Err(io::Error::other("This folder cannot keep an unencrypted output private"));
+            }
             file.write_all(bytes)?;
             if let Some(permissions) = permissions {
                 super::super::safe_save::preserve_permissions(&file, permissions)?;
@@ -243,6 +269,9 @@ mod native {
             }
             let selected = || owns(path, owned) && fs::metadata(parent).is_ok_and(|info| identity(&info) == identity(&parent_info));
             let prepared = file.metadata()?;
+            if private_output && prepared.mode() & 0o077 != 0 {
+                return Err(io::Error::other("The unencrypted output is no longer private"));
+            }
             if let Some(old) = existing {
                 exchange_checked(&temporary, &target, owned, old, selected, |p| fs::remove_file(p))?;
             } else if captured.is_some() {
@@ -252,9 +281,7 @@ mod native {
                 let descriptor = format!("/proc/self/fd/{}", file.as_raw_fd());
                 linkat(CWD, descriptor.as_str(), &directory, name, AtFlags::SYMLINK_FOLLOW).map_err(io::Error::from)?;
                 if !selected() {
-                    if owns(&target, owned) {
-                        fs::remove_file(&target)?;
-                    }
+                    withdraw_link(&target, &temporary.with_file_name("rollback"), owned)?;
                     return Err(io::Error::other("The selected output changed during publication"));
                 }
             } else {
@@ -579,6 +606,69 @@ mod native {
         }
 
         #[test]
+        fn password_loss_publishes_only_private_files() {
+            for existing in [true, false] {
+                let root = Fixture::new();
+                let path = root.path("copy");
+                if existing {
+                    fs::write(&path, b"old").unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+                let output = super::super::capture_output(&path).unwrap().confirm_password_loss();
+                super::super::write_captured(&output, b"private").unwrap();
+                assert_eq!(fs::metadata(&path).unwrap().mode() & 0o077, 0);
+            }
+        }
+
+        #[test]
+        fn withdrawing_a_new_output_preserves_a_successor() {
+            for replaced in [true, false] {
+                let root = Fixture::new();
+                let stage = root.path("stage");
+                let target = root.path("output");
+                let rollback = root.path("rollback");
+                fs::write(&stage, b"ours").unwrap();
+                let owned = identity(&fs::metadata(&stage).unwrap());
+                fs::hard_link(&stage, &target).unwrap();
+                if replaced {
+                    fs::remove_file(&target).unwrap();
+                    fs::write(&target, b"successor").unwrap();
+                }
+                withdraw_link(&target, &rollback, owned).unwrap();
+                assert!(!rollback.exists());
+                assert_eq!(target.exists(), replaced);
+                if replaced {
+                    assert_eq!(fs::read(target).unwrap(), b"successor");
+                }
+            }
+        }
+
+        #[test]
+        fn an_edit_to_the_displaced_file_survives_cleanup() {
+            let root = Fixture::new();
+            let path = root.path("copy");
+            let stage = root.path("staging");
+            fs::write(&path, b"old").unwrap();
+            let captured = capture(&path).unwrap();
+            fs::write(&stage, b"new").unwrap();
+            let id = identity(&fs::metadata(&stage).unwrap());
+            exchange_checked(
+                &stage,
+                &path,
+                id,
+                captured.entry.as_ref().unwrap(),
+                || {
+                    fs::write(&stage, b"late edit").unwrap();
+                    true
+                },
+                |p| fs::remove_file(p),
+            )
+            .unwrap();
+            assert_eq!(fs::read(stage).unwrap(), b"late edit");
+            assert_eq!(fs::read(path).unwrap(), b"new");
+        }
+
+        #[test]
         fn exchange_restores_an_unexpected_displaced_file() {
             let root = Fixture::new();
             let path = root.path("copy");
@@ -666,15 +756,18 @@ pub struct CapturedOutput {
     path: std::path::PathBuf,
     #[cfg(target_os = "linux")]
     captured: native::Captured,
-    #[cfg(target_os = "linux")]
-    pub(crate) password_loss_confirmed: bool,
 }
 impl CapturedOutput {
     /// Authorize just this one selected output after the explicit password-loss warning.
     #[cfg(target_os = "linux")]
     pub fn confirm_password_loss(mut self) -> Self {
-        self.password_loss_confirmed = true;
+        self.captured.password_loss_confirmed = true;
         self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn password_loss_confirmed(&self) -> bool {
+        self.captured.password_loss_confirmed
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -686,7 +779,7 @@ pub fn capture_output(path: &std::path::Path) -> Result<CapturedOutput, String> 
     {
         crate::file_access::check_write(&path.to_string_lossy())?;
         native::capture(path)
-            .map(|captured| CapturedOutput { path: path.to_owned(), captured, password_loss_confirmed: false })
+            .map(|captured| CapturedOutput { path: path.to_owned(), captured })
             .map_err(|error| format!("{}: {error}", path.display()))
     }
     #[cfg(not(target_os = "linux"))]

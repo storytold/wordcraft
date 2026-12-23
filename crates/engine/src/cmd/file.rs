@@ -474,7 +474,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         s.password = Some(crate::io::Password::new(pw));
     }
     #[cfg(target_os = "linux")]
-    let confirmed_loss = confirmed.as_ref().is_some_and(|out| out.path() == path && out.password_loss_confirmed)
+    let confirmed_loss = confirmed.as_ref().is_some_and(|out| out.path() == path && out.password_loss_confirmed())
         && s.password.is_some()
         && !crate::io::can_encrypt(&name());
     #[cfg(not(target_os = "linux"))]

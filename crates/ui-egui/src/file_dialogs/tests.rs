@@ -1823,3 +1823,31 @@ fn format_prompt_only_controls_its_own_close() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_format_prompt_cannot_consume_another_windows_close_marker() {
+    for confirm in [true, false] {
+        let dir = scratch(&format!("format-owner-{confirm}"));
+        let path = dir.join("converted.odt");
+        let (mut app, _) = async_app();
+        typed(&mut app);
+        let output = wordcraft_engine::io::confirmed_output::capture_output(&path).unwrap();
+        let id = crate::dialogs::prompts::open_save_format_loss(&mut app, AfterSave::Nothing, output, false);
+        app.run("file.close", json!({})).unwrap();
+        // Reproduce a parked window's host assigning the same local ID.
+        let close = app.closing.as_mut().unwrap();
+        close.window = close.window.wrapping_add(1);
+        close.format_prompt = Some(id);
+        let context = egui::Context::default();
+        if confirm {
+            app.dialog_host.confirm_by_id(&context, id);
+        } else {
+            app.dialog_host.cancel_by_id(&context, id);
+        }
+        crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+        assert_eq!(app.closing.as_ref().and_then(|c| c.format_prompt), Some(id));
+        assert_eq!(path.exists(), confirm);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
