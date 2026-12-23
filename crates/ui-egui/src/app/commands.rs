@@ -487,9 +487,17 @@ impl WordApp {
         self.after_command(id, r.is_ok() && stroke_history_keeps_view);
         panes::after_comment_command(self, id, r.is_ok());
         if let Err(e) = &r {
-            self.status(e.clone());
+            self.report_command_error(id, e.clone());
         }
         r
+    }
+
+    fn report_command_error(&mut self, id: &str, error: String) {
+        if matches!(id, "file.save" | "file.saveAs") {
+            self.status_error(error);
+        } else {
+            self.status(error);
+        }
     }
 
     fn stroke_history_keeps_view(&self, id: &str, params: &Value) -> bool {

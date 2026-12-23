@@ -38,7 +38,13 @@ impl WordApp {
         let recent_fonts = recent_fonts_from(self.ui.font_picker.recent.iter().map(String::as_str));
         self.ui.font_picker.recent = recent_fonts;
         let mut seen_recent = std::collections::HashSet::with_capacity(self.ui.recent.len());
-        self.ui.recent = self.ui.recent.iter().map(|p| crate::prefs::expand_recent_path(p)).filter(|p| seen_recent.insert(p.clone())).collect();
+        self.ui.recent = self
+            .ui
+            .recent
+            .iter()
+            .map(|p| crate::portal_path::resolve_open_path(&crate::prefs::expand_recent_path(p)))
+            .filter(|p| seen_recent.insert(p.clone()))
+            .collect();
         // Settings from before the theme setting: their dark-mode switch picks Dark or Light.
         if let Some(dark) = self.ui.legacy_dark.take() {
             self.ui.theme = if dark { theme::Appearance::Dark } else { theme::Appearance::Light };
@@ -174,7 +180,12 @@ impl WordApp {
     /// dictionary file.
     fn take_merged_lists(&mut self, merged: Prefs) {
         let mut seen_recent = std::collections::HashSet::with_capacity(merged.recent.len());
-        self.ui.recent = merged.recent.iter().map(|p| crate::prefs::expand_recent_path(p)).filter(|p| seen_recent.insert(p.clone())).collect();
+        self.ui.recent = merged
+            .recent
+            .iter()
+            .map(|p| crate::portal_path::resolve_open_path(&crate::prefs::expand_recent_path(p)))
+            .filter(|p| seen_recent.insert(p.clone()))
+            .collect();
         self.ui.recent_symbols = merged.recent_symbols;
         self.ui.recent_colors = merged.recent_colors;
         self.ui.font_picker.recent = recent_fonts_from(merged.font_picker.recent.iter().map(String::as_str));

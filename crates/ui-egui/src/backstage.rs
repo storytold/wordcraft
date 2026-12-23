@@ -377,11 +377,19 @@ pub(crate) fn go_to_page(app: &mut WordApp, id: &str) {
         }
         "save" => {
             let r = if app.user_origin { app.run("file.save", json!({})) } else { app.execute("file.save", json!({})) };
-            if r.is_ok_and(|v| v.get("saved").and_then(serde_json::Value::as_bool) == Some(true) || v.get("downloaded").is_some()) {
-                app.ui.backstage = false;
-                app.canvas.focus_page_after_pass();
-            } else if app.user_origin {
-                app.ui.backstage_page = "saveAs".into();
+            match &r {
+                Ok(v) if v.get("saved").and_then(serde_json::Value::as_bool) == Some(true) || v.get("downloaded").is_some() => {
+                    app.ui.backstage = false;
+                    app.canvas.focus_page_after_pass();
+                }
+                Err(error) if app.user_origin => {
+                    app.fail_save_as(error);
+                    app.ui.backstage_page = "saveAs".into();
+                }
+                Ok(_) if app.user_origin => {
+                    app.ui.backstage_page = "saveAs".into();
+                }
+                _ => {}
             }
         }
         "saveAs" => {
