@@ -141,6 +141,9 @@ pub struct Ctx {
     /// Stamp of the newest confirmed write/load for each property; older delayed replies must
     /// not replace a newer confirmed baseline.
     confirmed_at: std::collections::HashMap<(String, String), u64>,
+    /// Optimistic values of writes still awaiting their batch, by property and stamp. A rejected
+    /// later batch restores the newest surviving earlier write rather than the confirmed baseline.
+    pending_writes: std::collections::HashMap<(String, String), Vec<(u64, Json)>>,
     stamp: u64,
     queue: Vec<Json>,
     loads: Vec<(usize, Path, Option<Named>, u64)>,
@@ -315,6 +318,7 @@ impl Ctx {
         self.push(action);
         self.stamp = stamp;
         self.set_at.insert((k.clone(), prop.to_string()), stamp);
+        self.pending_writes.entry((k.clone(), prop.to_string())).or_default().push((stamp, value.clone()));
         self.cache.entry(k).or_default().insert(prop.to_string(), value);
     }
 
@@ -481,6 +485,12 @@ impl Ctx {
         let mut possible = Vec::new();
         for (k, prop, stamp, _old, value) in pending.optimistic {
             let kp = (k, prop);
+            if let Some(pending) = self.pending_writes.get_mut(&kp) {
+                pending.retain(|(s, _)| *s != stamp);
+                if pending.is_empty() {
+                    self.pending_writes.remove(&kp);
+                }
+            }
             // A later sync may already have confirmed this property; never replace its baseline
             // with an older timed-out write.
             if self.confirmed_at.get(&kp).is_some_and(|s| *s > stamp) {
@@ -505,13 +515,25 @@ impl Ctx {
     /// Restores the pre-batch value for optimistic sets that still own the cache entry.
     fn rollback_optimistic(&mut self, optimistic: Vec<(String, String, u64, Option<Json>, Json)>) {
         let mut baselines: HashMap<(String, String), (Option<Json>, u64)> = HashMap::new();
+        let mut rejected: HashMap<(String, String), Vec<u64>> = HashMap::new();
         for (k, prop, stamp, old, _) in optimistic {
-            baselines.entry((k, prop)).and_modify(|(_, last)| *last = stamp).or_insert((old, stamp));
+            let kp = (k, prop);
+            baselines.entry(kp.clone()).and_modify(|(_, last)| *last = stamp).or_insert((old, stamp));
+            rejected.entry(kp).or_default().push(stamp);
         }
-        for ((k, prop), (old, last)) in baselines {
-            let target = self.baseline.get(&(k.clone(), prop.clone())).cloned().unwrap_or(old);
-            if self.set_at.get(&(k.clone(), prop.clone())) == Some(&last) {
-                self.set_at.remove(&(k.clone(), prop.clone()));
+        for ((k, prop), stamps) in rejected {
+            let kp = (k.clone(), prop.clone());
+            if let Some(pending) = self.pending_writes.get_mut(&kp) {
+                pending.retain(|(stamp, _)| !stamps.contains(stamp));
+                if pending.is_empty() {
+                    self.pending_writes.remove(&kp);
+                }
+            }
+            let (old, last) = baselines.remove(&kp).unwrap_or((None, 0));
+            let surviving = self.pending_writes.get(&kp).and_then(|p| p.iter().max_by_key(|(s, _)| *s).map(|(_, v)| v.clone()));
+            let target = surviving.or_else(|| self.baseline.get(&kp).cloned().unwrap_or(old));
+            if self.set_at.get(&kp) == Some(&last) {
+                self.set_at.remove(&kp);
                 if let Some(old) = target.clone() {
                     self.cache.entry(k.clone()).or_default().insert(prop.clone(), old);
                 } else if let Some(map) = self.cache.get_mut(&k) {
@@ -521,7 +543,7 @@ impl Ctx {
                     }
                 }
             }
-            self.baseline.insert((k, prop), target);
+            self.baseline.insert(kp, target);
         }
     }
 
@@ -639,6 +661,12 @@ impl Ctx {
         if touched {
             for (k, prop, stamp, ..) in &pending.optimistic {
                 let kp = (k.clone(), prop.clone());
+                if let Some(pending) = self.pending_writes.get_mut(&kp) {
+                    pending.retain(|(s, _)| s != stamp);
+                    if pending.is_empty() {
+                        self.pending_writes.remove(&kp);
+                    }
+                }
                 if self.confirmed_at.get(&kp).is_none_or(|s| *stamp >= *s) {
                     self.baseline.remove(&kp);
                     self.confirmed_at.insert(kp, *stamp);
@@ -1090,6 +1118,23 @@ mod tests {
         let (_, second) = c.take();
         assert!(c.apply(second, &json!({"error": {"code": "ItemNotFound"}})).is_err());
         assert_eq!(c.get(&at, "bold"), Some(&json!(true)), "host may have committed the timed-out write");
+    }
+
+    #[test]
+    fn rejecting_newer_write_restores_older_pending_write_overlay() {
+        let at = body();
+        let mut c = Ctx::new();
+        c.set(&at, "bold", json!(false));
+        let (_, loaded) = c.take();
+        c.apply(loaded, &json!({"results": []})).unwrap();
+        c.set(&at, "bold", json!(true));
+        let (_, older) = c.take();
+        c.set(&at, "bold", json!(false));
+        let (_, newer) = c.take();
+        assert!(c.apply(newer, &json!({"error": {"code": "ItemNotFound"}})).is_err());
+        assert_eq!(c.get(&at, "bold"), Some(&json!(true)), "older pending write remains visible");
+        c.apply(older, &json!({"results": []})).unwrap();
+        assert_eq!(c.get(&at, "bold"), Some(&json!(true)), "older write success keeps its value");
     }
 
     #[test]
