@@ -152,7 +152,9 @@ impl Session {
         self.doc.settings.track_changes |= forced_tracking;
         // What Repeat and the macro being recorded held before this command noted itself: a
         // command that fails and is rolled back leaves no trace in either.
-        let noted_before = (self.last_command.clone(), self.recording.as_ref().map(|(_, steps)| steps.len()));
+        // Only a mutating command is ever put back (`forget_note`), so the Repeat record, which
+        // holds the last command's whole parameters, is copied for those alone.
+        let noted_before = (self.last_command.as_ref().filter(|_| spec.mutates).cloned(), self.recording.as_ref().map(|(_, steps)| steps.len()));
         self.note_for_macro_and_repeat(id, spec.mutates, params);
         // Capture the math state and caret before `leave_math_for_command` runs, so a failed
         // command that leaves an equation puts both (and `math_left`) back as they were.
