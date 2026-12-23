@@ -109,21 +109,16 @@ impl std::fmt::Debug for Password {
     }
 }
 
-/// Does this open error mean the file is password-protected and no password was given?
+/// Does this open error mean the file is password-protected and no password was given? Only the
+/// readers' whole error counts (after `ODT: ` for OpenDocument): another one, which may quote a
+/// file name holding the same words, does not.
 pub fn needs_password(err: &str) -> bool {
-    err.contains(wordcraft_docx::PASSWORD_REQUIRED)
+    err.strip_prefix("ODT: ").unwrap_or(err) == wordcraft_docx::PASSWORD_REQUIRED
 }
 
-/// Does this open error mean the password given was wrong?
+/// Does this open error mean the password given was wrong? Matched as [`needs_password`] is.
 pub fn wrong_password(err: &str) -> bool {
-    err.contains(wordcraft_docx::WRONG_PASSWORD)
-}
-
-/// Is a reader's whole error a missing or wrong password? Unlike [`needs_password`], not misled
-/// by another error that quotes a file name holding those words.
-pub(crate) fn is_password_error(err: &str) -> bool {
-    let err = err.strip_prefix("ODT: ").unwrap_or(err);
-    err == wordcraft_docx::PASSWORD_REQUIRED || err == wordcraft_docx::WRONG_PASSWORD
+    err.strip_prefix("ODT: ").unwrap_or(err) == wordcraft_docx::WRONG_PASSWORD
 }
 
 /// Is the file at `path` empty, zero bytes long? File Explorer's New › Microsoft Word Document

@@ -214,7 +214,7 @@ fn load_other(name: &str, data: Option<&str>, password: Option<&str>, base: Opti
 }
 
 fn read_error(e: String) -> CmdError {
-    if crate::io::is_password_error(&e) { CmdError::Password(e) } else { CmdError::Failed(e) }
+    if crate::io::needs_password(&e) || crate::io::wrong_password(&e) { CmdError::Password(e) } else { CmdError::Failed(e) }
 }
 
 /// A template reference as a local path: a `file:` URL (percent-encoded) becomes a path, a

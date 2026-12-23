@@ -647,6 +647,7 @@ mod tests {
         // Nor can it open the prompt, under a name of its choosing, for the person to answer.
         let ask = |then: &str| json!({"name": "password", "then": then, "params": {}});
         assert!(h.state_mut().execute("ui.dialog", ask("tools.updateStyles")).is_err());
+        assert!(h.state_mut().execute("ui.dialog", ask("styles.organizer")).is_err());
         assert!(h.state().dialog_host.is_empty());
         h.state_mut().execute("ui.dialog", ask("file.open")).unwrap();
         h.run_steps(4);
@@ -688,6 +689,57 @@ mod tests {
         answer(&mut h, "sesame");
         assert!(h.state().dialog_host.is_empty());
         assert!(h.state().session.doc.styles.get("Elsewhere").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #11787: a prompt opened in an agent's folders keeps them for its answer, and only a
+    /// password error asks for one, also when a file's name reads like one.
+    #[test]
+    fn a_password_prompt_keeps_the_folders_it_was_opened_in() {
+        use wordcraft_engine::file_access::{AutomationRoots, confine};
+        let (dir, inside) = protected_template("roots");
+        let (outside_dir, outside) = protected_template("roots-outside");
+        let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap();
+        let mut h = app();
+
+        let named = outside_dir.join("this document is protected with a password.dotx").to_string_lossy().into_owned();
+        let refused = confine(roots.as_ref(), || h.state_mut().run("tools.updateStyles", json!({"path": named})));
+        assert!(refused.is_err());
+        assert!(h.state().dialog_host.is_empty());
+        confine(roots.as_ref(), || open_organizer(h.state_mut(), &named, None));
+        h.run_steps(4);
+        assert!(asked(&h).is_none());
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        assert!(h.state().dialog_host.is_empty());
+
+        confine(roots.as_ref(), || h.state_mut().run("tools.updateStyles", json!({"path": inside}))).unwrap();
+        h.run_steps(4);
+        answer(&mut h, "sesame");
+        assert!(h.state().dialog_host.is_empty());
+        assert!(h.state().session.doc.styles.get("Memo").is_some());
+
+        let ask = json!({"name": "password", "then": "file.open", "params": {"path": outside}});
+        confine(roots.as_ref(), || h.state_mut().execute("ui.dialog", ask)).unwrap();
+        h.run_steps(4);
+        answer(&mut h, "sesame");
+        assert!(h.state().dialog_host.is_empty());
+        assert_eq!(h.state().session.path, None, "the file outside stays closed");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    /// #11787: a failure another password can't mend closes the prompt and says why.
+    #[test]
+    fn a_failure_after_the_right_password_closes_the_prompt() {
+        let (dir, p) = protected_template("failure");
+        let mut h = app();
+        h.state_mut().run("styles.copyFrom", json!({"path": p, "styles": ["Absent"]})).unwrap();
+        h.run_steps(4);
+        answer(&mut h, "sesame");
+        assert!(h.state().dialog_host.is_empty());
+        let status = format!("{:?}", h.state().status_message().expect("a status").text);
+        assert!(status.contains("Absent"), "{status}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

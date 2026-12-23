@@ -3,6 +3,7 @@
 //! embedded object's file.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, PromptChoice, StackDialog, StandardPrompt, dialog_id};
 use craft::ui::patterns::form_dialogs::{PasswordDialog, PasswordPurpose, Secret};
@@ -10,6 +11,7 @@ use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use wordcraft_engine::cmd::objects::EmbeddedFile;
 use wordcraft_engine::cmd::templates::local_path;
+use wordcraft_engine::file_access::{self, AutomationRoots};
 use wordcraft_engine::io::Password;
 
 use super::dialogs_templates::{FileSource, file_source, load_protected};
@@ -18,12 +20,13 @@ use crate::WordApp;
 
 /// Opens `password`, `encryptPassword` or `discardRecovery` by name; `None` for any other.
 /// `password` reads `name`, `then` and `params`, `discardRecovery` reads `id` and `name`.
-/// `password` is `None` for a `then` that reads another file's styles into the document: only
-/// [`open_password`] asks for those, so the prompt names the file that is read.
+/// `password` is `None` for a `then` that reads another file's styles: into the document (only
+/// [`open_password`] asks for those, so the prompt names the file that is read), or for the
+/// Organizer's query, which takes a password only from the Organizer's own prompt.
 pub(super) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or("");
     match name {
-        "password" if !reads_styles(text("then")) => {
+        "password" if !reads_styles(text("then")) && text("then") != "styles.organizer" => {
             let ask = Ask::Open {
                 name: text("name").to_owned(),
                 then: text("then").to_owned(),
@@ -78,12 +81,16 @@ pub(crate) fn source_of(app: &WordApp, then: &str, params: &Value) -> Option<Sou
 pub(super) struct PasswordReply {
     secret: Secret,
     ask: Ask,
+    roots: Option<Arc<AutomationRoots>>,
 }
 
 /// A password prompt on the dialog host. Its fields never include the typed secret.
 pub(super) struct PasswordPrompt {
     ask: Ask,
     error: Option<String>,
+    /// The folders in force when it was opened, which its answer keeps (an agent's request: the
+    /// answer arrives with nothing in force).
+    roots: Option<Arc<AutomationRoots>>,
 }
 
 impl PasswordPrompt {
@@ -118,7 +125,7 @@ impl StackDialog for PasswordPrompt {
         }
         let out = dialog.show(ui);
         match (out.answer, out.closed) {
-            (Some(answer), _) => Some(DialogResult::Ok(PasswordReply { secret: answer.secret, ask: self.ask.clone() })),
+            (Some(answer), _) => Some(DialogResult::Ok(PasswordReply { secret: answer.secret, ask: self.ask.clone(), roots: self.roots.clone() })),
             (None, Some(_)) => Some(DialogResult::Cancel),
             (None, None) => None,
         }
@@ -134,7 +141,7 @@ impl StackDialog for PasswordPrompt {
 }
 
 fn open_prompt(app: &mut WordApp, parent: Option<DialogId>, ask: Ask, error: Option<String>) -> DialogId {
-    open_with(app, parent, PasswordPrompt { ask, error }, DialogHooks { prepare: None, settle: settle_password })
+    open_with(app, parent, PasswordPrompt { ask, error, roots: file_access::current() }, DialogHooks { prepare: None, settle: settle_password })
 }
 
 /// Asks for the password of `name`; once given, `then` runs again with `params` and the password.
@@ -170,9 +177,14 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
     let Some(result) = app.dialog_host.take_by_id::<PasswordPrompt>(id) else {
         return Settle::Keep;
     };
-    let DialogResult::Ok(PasswordReply { secret, ask }) = result else {
+    let DialogResult::Ok(PasswordReply { secret, ask, roots }) = result else {
         return Settle::Done;
     };
+    file_access::confine(roots.as_ref(), || answer_password(app, secret, ask))
+}
+
+/// Does what the prompt asked `ask`'s password for.
+fn answer_password(app: &mut WordApp, secret: Secret, ask: Ask) -> Settle {
     // A reopened prompt has the same id, so its hooks take this entry's place: keep the entry, or
     // `host::settle` drops both and the next answer is never taken.
     match ask {
@@ -188,10 +200,18 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
             // asked runs again, so a protected template still starts a new document (#3433).
             match app.execute(&then, p) {
                 Ok(_) => app.ui.backstage = false,
-                Err(e) => {
-                    let error = if wordcraft_engine::io::wrong_password(&e) { wrong_password_message() } else { e };
-                    open_prompt(app, None, Ask::Open { name, then, params, source }, Some(error));
+                Err(e) if wordcraft_engine::io::wrong_password(&e) => {
+                    open_prompt(app, None, Ask::Open { name, then, params, source }, Some(wrong_password_message()));
                     return Settle::Keep;
+                }
+                // Another password won't help. `execute` put the error on the status bar; a
+                // failed open also names the file (#1103), where Backstage doesn't hide it.
+                Err(e) => {
+                    if matches!(then.as_str(), "file.open" | "file.newFromTemplate") {
+                        let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+                        app.report_open_failure(path, &e);
+                        app.ui.backstage = false;
+                    }
                 }
             }
         }
