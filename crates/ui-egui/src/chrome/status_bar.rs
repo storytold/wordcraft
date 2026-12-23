@@ -289,7 +289,7 @@ fn controls(app: &mut WordApp, ui: &mut Ui, fit: usize) -> Option<egui::Rect> {
                 let slider = Slider::new(Bind::bound(&mut value), range)
                     .size(ControlSize::Md)
                     .scale(if reading { SliderScale::Linear } else { SliderScale::Log })
-                    .step(0.01)
+                    .pointer_model_step(0.01)
                     // A plain rail, as the old zoom slider's (prod `chrome.rs:911`): no fill up to the thumb.
                     .fill(false)
                     .label(name.to_string())
