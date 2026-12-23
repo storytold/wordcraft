@@ -39,7 +39,8 @@ pub struct Paragraph {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<Box<SectionProps>>,
     /// Spelling and grammar issues ignored once: (byte start, byte end, grammar?). They move with
-    /// their text and are dropped when it is edited. Not content: not saved, nor part of equality.
+    /// their text and are dropped when it is edited. Not content: not saved, not in a copy
+    /// ([`crate::edit::Fragment::new`]), nor part of equality.
     #[serde(skip)]
     pub ignored_issues: Vec<(usize, usize, bool)>,
     /// Change counter for caches (not part of equality).

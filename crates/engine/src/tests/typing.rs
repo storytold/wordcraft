@@ -4483,6 +4483,53 @@ fn change_case_has_an_ignored_word_checked_again() {
     assert_eq!(squiggles(&mut s, 0), ["Helo"]);
 }
 
+/// Pasted text is new text: a word ignored once is checked again in it, in every paragraph, table
+/// cell and text box, and stays unmarked where it was copied from.
+#[test]
+fn a_pasted_copy_of_an_ignored_word_is_marked() {
+    let ignore = |s: &mut Session, at: Pos| {
+        s.sel = crate::Selection::caret(at);
+        run(s, "review.ignoreOnce", json!({}));
+    };
+    let mut s = typed("One helo \nTwo helo \nSix helo ");
+    for i in 0..3 {
+        ignore(&mut s, Pos::body(i, 8));
+        assert_eq!(squiggles(&mut s, i), Vec::<String>::new());
+    }
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    typ(&mut s, "\n");
+    run(&mut s, "edit.paste", json!({}));
+    let marked: Vec<usize> = (0..6).filter(|&i| squiggles(&mut s, i) == ["helo"]).collect();
+    assert_eq!(marked, [3, 4, 5]);
+    // Cut is no different: what it takes can be pasted any number of times.
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 9)}));
+    run(&mut s, "edit.cut", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    assert_eq!(squiggles(&mut s, 0), ["helo"]);
+
+    let mut s = self::s();
+    let id = s.run("insert.textBox", &json!({"text": "The helo there"})).unwrap()["story"].as_u64().unwrap() as u32;
+    ignore(&mut s, Pos { story: StoryRef::Part(id), path: wordcraft_doc::Path::top(0), off: 8 });
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    run(&mut s, "text.insert", json!({"text": "The helo there"}));
+    let cell = Pos { off: 8, ..s.sel.focus.clone() };
+    ignore(&mut s, cell);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    let pasted = *s.doc.parts.keys().find(|k| **k != id).unwrap();
+    // How many paragraphs of a story have "helo" marked.
+    let marked = |story: StoryRef| {
+        let at = s.doc.para_paths(story).into_iter().map(|path| Pos { story, path, off: 6 });
+        at.filter(|at| s.run("review.suggestions", &json!({"pos": at})).unwrap()["text"] == "helo").count()
+    };
+    assert_eq!([StoryRef::Body, StoryRef::Part(id), StoryRef::Part(pasted)].map(marked), [1, 0, 1]);
+}
+
 #[test]
 fn typing_over_backward_selection_keeps_its_font() {
     // As in Word, text typed over a selection takes the first selected character's formatting,
