@@ -21,7 +21,7 @@ const W16CID_NS: &str = "http://schemas.microsoft.com/office/word/2016/wordml/ci
 const DS_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
 
 /// Every rule id a minimal, fully checkable package runs, in the documented order.
-/// `COMMENTEX-LINK` and `DML-COORDINATE` require their respective input markup.
+/// `COMMENTEX-LINK`, `COREPROP-TIMESTAMP`, and `DML-COORDINATE` require their respective input parts/markup.
 const ALL_CHECKS: &[&str] = &[
     "PKG-NOT-ZIP",
     "PKG-DUP-ENTRY",

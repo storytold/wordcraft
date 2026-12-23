@@ -311,6 +311,12 @@ pub(crate) const FONT_DUP_NAME: RuleSpec = RuleSpec { id: "FONT-DUP-NAME", sever
 /// `PROP-DUP-NAME`: the same custom-property name twice in `docProps/custom.xml`, compared
 /// case-insensitively (ECMA-376 §22.3; MS-OI29500 §22.3.2.2(g)).
 pub(crate) const PROP_DUP_NAME: RuleSpec = RuleSpec { id: "PROP-DUP-NAME", severity: Severity::Error, evidence: Evidence::ByConstruction };
+/// `COREPROP-TIMESTAMP`: a `dcterms:modified` or `dcterms:created` element typed
+/// `dcterms:W3CDTF` in the package-relationship-selected core-properties part whose verbatim
+/// (untrimmed) value falls in its carrier's measured refusal table (Windows Word, `word-com-probe2.ps1`,
+/// archived in `reubgr/word-oracles` `archive/8425-boundary-artifacts` `f6bdbf7830ea7b0eaa342f45c94ef349976625f5`).
+/// Values outside each carrier's measured table abstain without a finding.
+pub(crate) const COREPROP_TIMESTAMP: RuleSpec = RuleSpec { id: "COREPROP-TIMESTAMP", severity: Severity::Error, evidence: Evidence::Observed };
 /// `NUM-DANGLING`: a list-numbering reference or abstract-number reference with no definition, or a
 /// duplicate definition. Inferred (the compare/merge residue class).
 pub(crate) const NUM_DANGLING: RuleSpec = RuleSpec { id: "NUM-DANGLING", severity: Severity::Warning, evidence: Evidence::Inferred };
@@ -405,7 +411,7 @@ pub(crate) const CUSTOMXML_SCHEMA: RuleSpec = RuleSpec { id: "CUSTOMXML-SCHEMA",
 /// `Inferred` until drawing target selection is one predicate over resolved relationship state.
 pub(crate) const MEDIA_MAGIC: RuleSpec = RuleSpec { id: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Inferred };
 
-/// Every default-graded rule (all 59 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
+/// Every default-graded rule (all 60 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
 /// through [`DOCTYPE_CELLS`] and [`XML_DOCTYPE_UNMEASURED`] and has no `RuleSpec` at all).
 pub(crate) const RULES: &[&RuleSpec] = &[
     &PKG_NOT_ZIP,
@@ -459,6 +465,7 @@ pub(crate) const RULES: &[&RuleSpec] = &[
     &STYLE_ID_LENGTH,
     &FONT_DUP_NAME,
     &PROP_DUP_NAME,
+    &COREPROP_TIMESTAMP,
     &NUM_DANGLING,
     &COMMENTEX_LINK,
     &FLD_UNBALANCED,
