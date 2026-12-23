@@ -32,7 +32,7 @@ Tables, headers, footers, notes and text boxes aren't checked. Text you have del
 
 ## The cards
 
-Each card shows the kind of problem, the old words in red and struck through, the new words in green and bold, some text around them, and a short reason.
+Each card shows the kind of problem, the suggestion in its sentence, and a short reason. Only the words that change are marked: the ones that go are red and struck through, the ones that come in are green and bold.
 
 | Action | What it does |
 |---|---|
@@ -110,6 +110,7 @@ The code is in `crates/ui-egui/src/ai_check.rs` and `ai_check/`:
 
 - `text.rs`: which paragraphs a check covers, the parts they are sent in, and reading the model's answer. The answer is untrusted: a suggestion becomes a card only if its words are in its paragraph exactly once.
 - `connection.rs`: the model list, the API key and the wording of errors. Requests use `craft-ai`; keys use `craft-suite-account` ([RFC-0025](https://github.com/storytold/craft-contrib/blob/main/rfcs/0025-suite-accounts-and-tokens.md)).
+- `changes.rs`: which words of a suggestion differ.
 - `halt.rs`: Stop.
 - `servers.rs`: Find.
 - `pane.rs`: the pane and the connection settings it shares with File › Options › Models (`models.rs`).

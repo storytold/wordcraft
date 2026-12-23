@@ -13,6 +13,7 @@ use wordcraft_doc::{Pos, StoryRef};
 
 use crate::{WordApp, i18n};
 
+mod changes;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod connection;
 mod halt;
@@ -151,6 +152,8 @@ impl Drop for Check {
 pub(crate) struct Card {
     id: u64,
     fix: Fix,
+    /// The suggestion word by word, for the card.
+    changes: Vec<(changes::Change, String)>,
     /// The person is changing the suggested words.
     editing: bool,
 }
@@ -198,6 +201,7 @@ impl AiCheck {
         let mut all: Vec<String> = Vec::new();
         for card in &self.cards {
             let (before, after) = card.fix.para.around(&card.fix.quote, pane::AROUND);
+            all.extend(card.changes.iter().map(|(_, text)| text.clone()));
             all.extend([before, after, card.fix.quote.clone(), card.fix.fix.clone(), card.fix.kind.clone(), card.fix.why.clone()]);
         }
         all
@@ -377,7 +381,8 @@ pub(crate) fn tick(app: &mut WordApp) {
                         check.dropped += dropped;
                         for fix in fixes {
                             app.ai_check.last_id += 1;
-                            app.ai_check.cards.push(Card { id: app.ai_check.last_id, fix, editing: false });
+                            let changes = changes::changes(&fix.quote, &fix.fix);
+                            app.ai_check.cards.push(Card { id: app.ai_check.last_id, fix, changes, editing: false });
                         }
                     }
                     None => check.unread += 1,
@@ -443,6 +448,7 @@ fn finish(app: &mut WordApp, check: &Check, how: &str, bad: bool) {
 fn edit(app: &mut WordApp, id: u64, text: &str) {
     if let Some(card) = app.ai_check.cards.iter_mut().find(|c| c.id == id) {
         card.fix.fix = one_line(text);
+        card.changes = changes::changes(&card.fix.quote, &card.fix.fix);
     }
 }
 

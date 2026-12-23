@@ -23,6 +23,7 @@ use serde_json::json;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::Search;
+use super::changes::Change;
 #[cfg(not(target_arch = "wasm32"))]
 use super::connection::{KeyChange, Listing, OPENROUTER, list};
 use super::{AiCheck, in_the_clear, stays_here};
@@ -174,19 +175,28 @@ fn show_card(card: &super::Card, ui: &mut Ui) -> Option<Pressed> {
     let mut pressed = None;
     let fix = &card.fix;
     let (before, after) = fix.para.around(&fix.quote, AROUND);
-    let new = if fix.fix.is_empty() { tl!("(remove)").to_string() } else { fix.fix.clone() };
-    // The old words in red and struck through, the new ones in green and bold.
+    // Only what changes is marked: words that go in red and struck through, words that come in in green and bold.
     let tokens = std::sync::Arc::clone(&Env::of(ui).tokens);
     let (color, size) = (&tokens.color, tokens.typography.body.size);
     let run = |text: String, ink| DocRun::new(text, FontRef::proportional(), size, DataColor::new(rgba_color(ink)));
-    Text::spans(&[
-        run(before, color.text.normal),
-        run(fix.quote.clone(), color.status.bad.fg).strikethrough(),
-        run(" ".into(), color.text.normal),
-        run(new, color.status.good.fg).bold(),
-        run(after, color.text.normal),
-    ])
-    .show(ui);
+    let mut runs = vec![run(before, color.text.normal)];
+    let mut gone = false;
+    for (change, text) in &card.changes {
+        match change {
+            Change::Same => runs.push(run(text.clone(), color.text.normal)),
+            Change::Old => runs.push(run(text.clone(), color.status.bad.fg).strikethrough()),
+            Change::New => {
+                // Apart from the words it replaces.
+                if gone && text.starts_with(char::is_alphanumeric) {
+                    runs.push(run(" ".into(), color.text.normal));
+                }
+                runs.push(run(text.clone(), color.status.good.fg).bold());
+            }
+        }
+        gone = *change == Change::Old && !text.ends_with(char::is_whitespace);
+    }
+    runs.push(run(after, color.text.normal));
+    Text::spans(&runs).show(ui);
     if !fix.why.is_empty() {
         Text::new(fix.why.clone()).shade(Shade::Muted).show(ui);
     }
