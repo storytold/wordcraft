@@ -106,8 +106,16 @@ fn rgb_of(c: Srgba) -> Rgb {
     Rgb(q(r), q(g), q(b))
 }
 
-fn color32(c: Rgb) -> Color32 {
+pub(crate) fn color32(c: Rgb) -> Color32 {
     Color32::from_rgb(c.0, c.1, c.2)
+}
+
+/// `icon` with a bar in `color`, the colour its button has now; a button without one has no bar.
+pub(crate) fn with_bar(icon: IconSpec<'static>, color: Option<Color32>) -> IconSpec<'static> {
+    match color {
+        Some(color) => icon.with_mark(IconMark::bar(DataColor::new(color))),
+        None => icon,
+    }
 }
 
 /// The Standard tab's honeycomb: axial cell coordinates `(q, r)` and their colours, rows top first
@@ -518,10 +526,7 @@ fn split_with(
 fn color_split(ui: &mut Ui, app: &mut WordApp, label: Label, target: Target, above: Above) -> ColorPick {
     let cmd = target.cmd_id().unwrap_or_default().to_string();
     let colour = remembered(app, &target);
-    let mut icon = crate::icons::for_command(&cmd);
-    if let Some(c) = colour {
-        icon = icon.with_mark(IconMark::bar(DataColor::new(color32(c))));
-    }
+    let icon = with_bar(crate::icons::for_command(&cmd), colour.map(color32));
     let main = match (&target, colour) {
         (Target::Run { .. }, Some(c)) => {
             let (id, params) = target.command(&c.hex()).unwrap_or_else(|| (cmd.clone(), json!({})));
@@ -577,6 +582,22 @@ pub(crate) fn highlight_button_appearance(name: &str) -> (&'static str, Option<C
     let highlight = wordcraft_doc::props::Highlight::from_ooxml(name);
     let icon = if highlight == wordcraft_doc::props::Highlight::None { "highlightNoColor" } else { "highlight" };
     (icon, highlight.rgb().map(color32), highlight.ooxml())
+}
+
+/// The icon of command `id`'s button where the button only runs the command (the Quick Access Toolbar, custom groups):
+/// Highlight and Highlighter have a bar in the colour that a click applies. For Highlight that is the session's last
+/// colour, shared by all windows, not the window's own, which the ribbon's button applies. Shading has no bar, since
+/// there a click takes shading off: only the ribbon's button gives its command a colour.
+pub(crate) fn command_icon(app: &WordApp, id: &str) -> IconSpec<'static> {
+    let (id, color) = match id {
+        "format.highlight" => match app.session.last_highlight.rgb() {
+            None => ("format.highlightNoColor", None),
+            color => (id, color),
+        },
+        "draw.highlighter" => (id, Some(app.session.view.draw.highlighter.color)),
+        _ => (id, None),
+    };
+    with_bar(crate::icons::for_command(id), color.map(color32))
 }
 
 /// The highlight drop-down: the highlight colours five to a row, then No Color. A pick, No Color

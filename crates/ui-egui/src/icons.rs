@@ -1,5 +1,7 @@
-//! WordCraft's icon set: SVG documents on a 20×20 view box, registered as the app icon set beside
-//! the framework's catalog, plus the Insert › Icons library glyph.
+//! WordCraft's icon set: SVG documents, registered as the app icon set beside the framework's
+//! catalog, plus the Insert › Icons library glyph. Most are the redraw from #500 on its 16×16 grid
+//! (one stroke weight, round caps and corners, one accent detail); the Insert › Shapes tiles, the
+//! File menu's `rail` icons and a few others keep a 20×20 view box.
 
 use std::borrow::Cow;
 
@@ -363,16 +365,11 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("zoomOut", include_bytes!("../icons/zoomOut.svg")),
 ];
 
-/// The app icon set. Every document is drawn with the pen width 1.25 of the 20-unit view box,
-/// which the framework scales to its own stroke, except `railBack` and `railBackRtl`: the Back
-/// arrow is drawn 1.6 times larger, so they use 0.8 to keep the same weight on screen. The Format
-/// Painter's yellow bar is a fill drawn under the icon, so its outline keeps its full stroke
-/// instead of the fixed layer covering it.
-pub static WORDCRAFT_ICONS: AppIcons = AppIcons::new("wordcraft", Some(1.25), WORDCRAFT_ICONS_TABLE).with_fills(&[(
-    "painter",
-    include_bytes!("../icons/painter-fill.svg"),
-    [0xF2, 0xC8, 0x11, 0xFF],
-)]);
+/// The app icon set. Every document draws its lines 1.25 units of its view box wide, the set's
+/// declared pen, which the framework scales to its own icon stroke; thinner and heavier details keep
+/// their ratio to it. `railBack` and `railBackRtl` use 0.8: the Back arrow is drawn 1.6 times larger,
+/// so it keeps the same weight on screen.
+pub static WORDCRAFT_ICONS: AppIcons = AppIcons::new("wordcraft", Some(1.25), WORDCRAFT_ICONS_TABLE);
 
 /// Registers the app icon set beside the framework's catalog; runs before the first pass.
 pub fn register() {
