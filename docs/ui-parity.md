@@ -130,7 +130,7 @@ Table Sort refuses a table containing vertically merged cells before reordering 
 
 ## Paragraph Sort selection (#5572)
 
-Home › Sort opens the Sort Paragraphs dialog, which asks for the order, Ascending or Descending, and sorts on OK, as in Word. `para.sort` with `descending`, and scripts and agents, sort without it. OK refuses if the selection has moved, or the selected text has changed, since the dialog opened, as an agent or Read Aloud can move the selection and an agent can edit the text.
+Home › Sort opens the Sort Paragraphs dialog, which asks for the order, Ascending or Descending, and sorts on OK, as in Word. `para.sort` with `descending`, and scripts and agents, sort without it. OK refuses if the selection has moved, or the text of a paragraph it would sort has changed, since the dialog opened, as an agent or Read Aloud can move the selection and an agent or another window on the document can edit the text.
 
 Paragraph Sort refuses selected cross-paragraph content-control boundaries before mutation (#5578), preserving the form, selection and Undo/Redo. It still sorts complete single-paragraph controls and selected interior paragraphs when their enclosing control boundaries stay outside the sorted range.
 

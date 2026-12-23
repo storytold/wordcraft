@@ -129,16 +129,23 @@ fn radio_set(ui: &mut Ui, label: Label, labels: &[Label], current: usize) -> Opt
 struct ParagraphSortForm {
     descending: bool,
     /// The selection that the dialog opened over; OK sorts no other.
+    #[serde(skip)]
     selection: Selection,
-    /// A stamp of the text selected then ([`text_stamp`]): the same positions can hold other paragraphs after an edit.
+    /// A stamp of the paragraphs selected then ([`text_stamp`]): the same positions can hold others after an edit.
+    #[serde(skip)]
     text: u64,
 }
 
-/// A stamp of `text`, equal for equal text within one run.
-fn text_stamp(text: &str) -> u64 {
+/// A stamp of the text of the paragraphs that `para.sort` sorts, equal for equal text within one run: whole paragraphs,
+/// also where the selection covers a part, but not one that it only ends at the start of.
+fn text_stamp(app: &WordApp) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
+    let (a, b) = app.session.sel.ordered();
+    let end = b.path.last() + usize::from(b.off > 0);
     let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
+    for block in app.session.doc.container(a.story, &a.path).into_iter().flatten().take(end).skip(a.path.last()) {
+        block.as_para().map(|p| p.plain_text()).hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -160,12 +167,17 @@ impl WordForm for ParagraphSortForm {
     }
 
     /// The page takes no input behind the dialog, but an agent or Read Aloud can still move the selection, and an agent
-    /// can edit the text under it.
+    /// or another window on the document can edit the text under it.
     fn check(&self, app: &WordApp) -> Result<(), Label> {
-        if self.selection == app.session.sel && self.text == text_stamp(&app.session.selected_text()) {
+        if self.selection == app.session.sel && self.text == text_stamp(app) {
             return Ok(());
         }
         Err(word(tl!("The selection changed while this dialog was open. Cancel, select the paragraphs and sort again.")))
+    }
+
+    fn keep_on_set(&mut self, before: &Self) {
+        self.selection = before.selection.clone();
+        self.text = before.text;
     }
 
     fn commands(&self) -> Vec<(String, Value)> {
@@ -178,7 +190,7 @@ impl WordForm for ParagraphSortForm {
 pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     let tab = match name {
         "paragraphSort" => {
-            let form = ParagraphSortForm { descending: false, selection: app.session.sel.clone(), text: text_stamp(&app.session.selected_text()) };
+            let form = ParagraphSortForm { descending: false, selection: app.session.sel.clone(), text: text_stamp(app) };
             return Some(open_form(app, parent, form));
         }
         "tabs" => {
@@ -729,6 +741,8 @@ mod tests {
         h.run_steps(2);
         let ctx = h.ctx.clone();
         h.state_mut().dialog_host.set_json_field(&ctx, id, "descending", json!(true)).expect("the order is a field");
+        let fields = h.state().dialog_host.open_dialogs().pop().and_then(|dialog| dialog.fields);
+        assert_eq!(fields, Some(json!({"descending": true})), "the only one: what OK is checked against can't be set");
 
         h.state_mut().execute("select.range", lines(3, 4)).expect("an agent selects the last two lines");
         confirm(&mut h, id);
@@ -740,7 +754,8 @@ mod tests {
         assert_eq!(body(&h), "Cedar\nBirch\nAlder\nPine\nWillow");
     }
 
-    /// The same positions can hold other paragraphs after an edit behind the dialog: OK then sorts nothing.
+    /// The same positions can hold other paragraphs after an edit behind the dialog: OK then sorts nothing. Here
+    /// Cedarwood takes Cedar's place, which leaves the selected letters as they were.
     #[test]
     fn sort_paragraphs_refuses_text_edited_under_the_selection() {
         let body = |h: &egui_kittest::Harness<'static, WordApp>| h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
@@ -754,7 +769,7 @@ mod tests {
         let ctx = h.ctx.clone();
         h.state_mut().dialog_host.set_json_field(&ctx, id, "descending", json!(true)).expect("the order is a field");
 
-        h.state_mut().execute("edit.replaceAll", json!({"text": "Alder", "with": "Alder^pZulu"})).expect("an agent adds a paragraph");
+        h.state_mut().execute("edit.replaceAll", json!({"text": "Cedar", "with": "Cedarwood^pCedar"})).expect("an agent adds a paragraph");
         let edited = body(&h);
         assert_ne!(edited, text, "the text changed");
         confirm(&mut h, id);
