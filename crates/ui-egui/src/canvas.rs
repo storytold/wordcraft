@@ -602,7 +602,13 @@ fn update_viewport(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side
 /// The layout the pass shows, after the viewport sizes are settled.
 fn prepare_layout(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side: f32, ui: &Ui) -> Arc<DocLayout> {
     let reflow_anchor = update_viewport(app, full, metrics, side, ui);
+    let asked = (app.canvas.table_preview, app.canvas.command_preview.clone());
     let layout = shown_layout(app);
+    // `shown_layout` takes the preview that Insert › Table's grid or the mini toolbar asked for, and neither asks again
+    // before the real run. A measuring run puts the request back: without that, the page lost the preview for a frame.
+    if ui.is_sizing_pass() {
+        (app.canvas.table_preview, app.canvas.command_preview) = asked;
+    }
     if let Some(anchor) = reflow_anchor
         && let Some(page) = reading_anchor_page(&layout, &anchor)
     {

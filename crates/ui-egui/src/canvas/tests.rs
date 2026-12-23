@@ -4218,6 +4218,40 @@ fn a_measuring_run_leaves_the_page_as_the_window_shows_it() {
     assert!(next_frame(&h) > Duration::ZERO, "a real pass after a measuring run asks for no frame at once: {:?}", next_frame(&h));
 }
 
+/// A pass that measures the page first, as one with a new window size does, runs it twice: in a measuring run, then in
+/// the run the window shows. Insert › Table's grid and the mini toolbar ask for a preview once a pass, so the first run
+/// leaves the request to the second.
+#[test]
+fn a_measuring_run_leaves_the_preview_to_the_run_the_window_shows() {
+    let app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Lanterns")), Default::default());
+    let asked = std::cell::Cell::new(None::<fn(&mut CanvasState)>);
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            // In every pass, not once a frame: a test beside this one can change the dictionary, which is one for the
+            // whole process, and the frame then takes a second pass.
+            if let Some(ask) = asked.get() {
+                ask(&mut app.canvas);
+            }
+            app.ui(ui);
+        },
+        app,
+    );
+    crate::test_harness::frames(&mut h, 6);
+    let mut previews_at = |height: f32, ask: fn(&mut CanvasState)| {
+        asked.set(Some(ask));
+        h.set_size(egui::vec2(1440.0, height));
+        h.app_frame();
+        page_doc(h.state()) != &h.state().session.doc
+    };
+    assert!(previews_at(890.0, |canvas| canvas.table_preview = Some((2, 2))), "the page shows the table the grid previews");
+    assert!(
+        previews_at(880.0, |canvas| canvas.command_preview = Some(("para.alignRight".into(), json!({})))),
+        "the page shows what the mini toolbar previews"
+    );
+}
+
 /// #8451: when the caret does not animate (software drawing under System, or the caret animation
 /// option off), a blink change schedules only the 530 ms blink timer, never 16 ms fade frames.
 #[test]
