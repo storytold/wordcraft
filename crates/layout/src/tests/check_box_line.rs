@@ -9,7 +9,6 @@ use wordcraft_doc::props::LineSpacing;
 use wordcraft_doc::{CharProps, Paragraph};
 use wordcraft_fonts::FontDb;
 
-const SANS: &[u8] = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf");
 /// Has no check box characters.
 const INTER: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
 
@@ -26,10 +25,18 @@ fn table(font: &[u8], tag: &[u8; 4]) -> usize {
     u32::from_be_bytes(font[entry + 8..entry + 12].try_into().unwrap()) as usize
 }
 
-/// The bundled test fonts with MS Gothic installed: a face that is one em tall, as that font is,
-/// by its hhea ascender and descender.
+/// A font with the East Asian character U+3FF21 and the Japanese code page.
+fn east_asian_font() -> Vec<u8> {
+    let (mut font, _) = diagram_test_font("", 0x3FF21, 0x3FF22);
+    let os2 = table(&font, b"OS/2");
+    font[os2 + 78..os2 + 82].copy_from_slice(&(1u32 << 17).to_be_bytes());
+    font
+}
+
+/// The bundled test fonts with MS Gothic installed: an East Asian face that is one em tall, as that
+/// font is, by its hhea ascender and descender.
 fn with_ms_gothic() -> FontDb {
-    let mut font = SANS.to_vec();
+    let mut font = east_asian_font();
     let hhea = table(&font, b"hhea");
     font[hhea + 4..hhea + 6].copy_from_slice(&860i16.to_be_bytes());
     font[hhea + 6..hhea + 8].copy_from_slice(&(-140i16).to_be_bytes());
@@ -89,13 +96,31 @@ fn a_check_box_leaves_exactly_spaced_lines_evenly_spaced() {
 #[test]
 fn text_in_another_east_asian_font_keeps_that_fonts_line() {
     crate::test_fonts();
-    // An installed font with an East Asian character and the Japanese code page.
-    let (mut font, family) = diagram_test_font("Other Gothic", 0x3FF21, 0x3FF22);
-    let os2 = table(&font, b"OS/2");
-    font[os2 + 78..os2 + 82].copy_from_slice(&(1u32 << 17).to_be_bytes());
-    let db = fonts_and(font, &family);
+    let family = "Other Gothic";
+    let db = fonts_and(east_asian_font(), family);
     // A run that names MS Gothic for its Latin text only, and one that names the other font for all.
-    let latin_only = CharProps { font_ea: Some(family.clone()), ..chars("MS Gothic") };
+    let latin_only = CharProps { font_ea: Some(family.into()), ..chars("MS Gothic") };
     let line = |chr: CharProps| first_line(&db, &Paragraph::with_text("\u{3FF21}", chr));
-    assert_eq!(line(latin_only).height, line(chars(&family)).height);
+    assert_eq!(line(latin_only).height, line(chars(family)).height);
+}
+
+#[test]
+fn east_asian_text_in_the_boxs_own_font_shares_its_line() {
+    crate::test_fonts();
+    let db = with_ms_gothic();
+    // The font has two names here: the font table gives MS Gothic as the alternate of the other.
+    let mut doc = Document::new();
+    doc.settings.font_alt_names = vec![("ＭＳ ゴシック".into(), "MS Gothic".into())];
+    let fields = FieldCtx::default();
+    let chr = CharProps { font_ea: Some("ＭＳ ゴシック".into()), ..chars("MS Gothic") };
+    let height = |text: &str| {
+        let mut para = Paragraph::with_text("Item", chars("Inter"));
+        para.insert_text(0, text, &chr).unwrap();
+        layout_para_in(&para, &test_env(&doc, &fields), &db).lines[0].height
+    };
+    // In either order: the pieces of a run that one face draws share the first one's style (or the
+    // paragraph mark's, where that has the run's format).
+    for text in ["\u{3FF21}☐", "☐\u{3FF21}"] {
+        assert_eq!(height(text), height("☐"), "{text:?}");
+    }
 }

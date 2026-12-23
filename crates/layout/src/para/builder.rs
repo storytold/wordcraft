@@ -309,9 +309,10 @@ impl<'a> Builder<'a> {
         // A symbol font that isn't installed, or is installed one em tall (Apple's Symbol), takes
         // the height Word gives it. A check box's font has a line of its own too, but not at exact
         // spacing, which holds "regardless of the size of the contents" (ECMA-376 Part 1 §17.18.48),
-        // nor for text of the run that is drawn in another East Asian font.
+        // nor for text of the run that is drawn in another East Asian font. Faces are compared, not
+        // names: a run can name one font twice, in English for its Latin text and in Japanese.
         let font_line = word::symbol_line(&rc.font, &r).or_else(|| {
-            let other_font = face_override.is_some_and(|f| f.is_east_asian());
+            let other_font = face != r.face && face.is_east_asian();
             word::check_box_font_line(&rc.font, &r).filter(|_| !self.exact_lines && !other_font)
         });
         let (a, d) = match font_line {
