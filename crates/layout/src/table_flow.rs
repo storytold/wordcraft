@@ -190,9 +190,12 @@ fn nested_keep_cut(doc: &wordcraft_doc::Document, row: &table::RowLayout, room: 
             shift.get_mut(cell.content.clone()).into_iter().flatten().for_each(|d| *d = al.dy);
         }
     }
+    let below = row.bottom.clamp(0.0, room.max(0.0));
+    let clips = table::ClippedCells::new(row.items.iter().zip(shift.iter().copied()), own.unwrap_or(usize::MAX));
     for (it, &dy) in row.items.iter().zip(&shift) {
         let Placed::Cell { rect, table, row: r, story, .. } = it else { continue };
-        if Some(table.0.len()) <= own {
+        // One in a nested cell that cuts it off above the cut stays with that cell.
+        if Some(table.0.len()) <= own || clips.around(*story, &table.0).is_some_and(|bottom| bottom <= room - below + 0.01) {
             continue;
         }
         let rect = Rect { y: rect.y - dy, ..*rect };
@@ -204,7 +207,6 @@ fn nested_keep_cut(doc: &wordcraft_doc::Document, row: &table::RowLayout, room: 
             *bottom = bottom.min(rect.bottom());
         }
     }
-    let below = row.bottom.clamp(0.0, room.max(0.0));
     let mut bands: Vec<(f32, f32)> = bands.into_values().flatten().collect();
     // From the lowest top up: once the cut moves up to a row, the rows starting below it are
     // wholly under it, and a row the old cut ran through still runs through the new one.
@@ -629,15 +631,10 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let moves_on = first_part && short_of_min(ri, room);
             // A row that fits the room but for the border below it is still placed whole.
             let too_tall_to_keep = splits_when_too_tall && !first_part && cur.height > room + 0.01;
-            // Its first lines can't move on from here to get more room.
-            if !first_part
-                && !obstructed
-                && (splittable || too_tall_to_keep)
-                && let Some(raised) = table::raise_first_lines(cur, room)
-            {
-                rest = Some(raised);
-            }
-            let cur = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
+            // Its first lines can't move on from here to get more room. Raised for the room on this
+            // page only: a row that moves on after all starts the next one as it was.
+            let raised = if !first_part && !obstructed && (splittable || too_tall_to_keep) { table::raise_first_lines(cur, room) } else { None };
+            let cur = raised.as_ref().unwrap_or(cur);
             let split = match ((splittable || too_tall_to_keep) && !(moves_on || defer_kept || defer_merge), first_part) {
                 (false, _) => None,
                 (true, true) => split_keeping_nested(ctx.doc, cur, room),
@@ -653,7 +650,10 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 // Like Word, a row that does not fit on an empty page, or under the header rows
                 // repeated there, can run into the bottom margin. A drawing boundary requires
                 // another fragment before the rest of the row can be placed.
-                None if !obstructed && (pb.at_top() || fresh) => break,
+                None if !obstructed && (pb.at_top() || fresh) => {
+                    rest = raised.or(rest);
+                    break;
+                }
                 None => {}
             }
             let next = rest.as_ref().unwrap_or(row);

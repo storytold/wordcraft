@@ -2,7 +2,7 @@
 //! in Word for Windows 16.0 (compatibility modes 14 and 15) and written down as a behaviour
 //! specification; the tables here are our own.
 use crate::*;
-use wordcraft_doc::props::{LineSpacing, VMerge};
+use wordcraft_doc::props::{BorderStyle, Borders, HeightRule, LineSpacing, Rgb, TextDirection, VAlign, VMerge};
 use wordcraft_doc::{Table, para_block};
 
 /// Every line is this tall, so 36 of them fill a page.
@@ -68,20 +68,24 @@ type Pages = Vec<Vec<(String, f32)>>;
 /// `None`) and the line `Z1` below it. Whatever the spacing, each line but a repeated header's
 /// `H` is on one page only, and inside its text area.
 fn pages(mode: u32, room: Option<f32>, t: Table) -> Pages {
-    crate::test_fonts();
-    let mut d = Document::from_text("");
-    d.settings.compat_mode = Some(mode);
+    let (d, laid) = lay_table(mode, room, t);
     let height = d.last_section.text_height();
-    d.body = vec![Arc::new(Block::Table(t)), para("Z", 1).block()];
-    if let Some(room) = room {
-        let mut filler = Paragraph::default();
-        filler.props.line_spacing = Some(LineSpacing::Exactly(height - room));
-        filler.props.space_after = Some(0.0);
-        d.body.insert(0, para_block(filler));
+    let out = page_lines(&d, &laid);
+    let mut names: Vec<&str> = out.iter().flatten().map(|(name, _)| name.as_str()).filter(|name| !name.starts_with('H')).collect();
+    let placed = names.len();
+    names.sort_unstable();
+    names.dedup();
+    let written = d.body.iter().map(|b| count_lines(b)).sum::<usize>();
+    assert_eq!((placed, names.len()), (written, written), "each line once: {out:?}");
+    for (name, y) in out.iter().flatten() {
+        assert!(*y >= -0.01 && y + LINE <= height + 0.02, "{name} runs off the text area: {out:?}");
     }
-    let laid = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
-    let out: Pages = laid
-        .pages
+    out
+}
+
+/// The lines `laid` has on each page.
+fn page_lines(d: &Document, laid: &DocLayout) -> Pages {
+    laid.pages
         .iter()
         .map(|page| {
             let mut lines = Vec::new();
@@ -99,24 +103,30 @@ fn pages(mode: u32, room: Option<f32>, t: Table) -> Pages {
             lines.sort_by(|a, b| a.0[..1].cmp(&b.0[..1]).then(a.1.total_cmp(&b.1)));
             lines
         })
-        .collect();
-    let mut names: Vec<&str> = out.iter().flatten().map(|(name, _)| name.as_str()).filter(|name| !name.starts_with('H')).collect();
-    let placed = names.len();
-    names.sort_unstable();
-    names.dedup();
-    let written = d.body.iter().map(|b| count_lines(b)).sum::<usize>();
-    assert_eq!((placed, names.len()), (written, written), "each line once: {out:?}");
-    for (name, y) in out.iter().flatten() {
-        assert!(*y >= -0.01 && y + LINE <= height + 0.02, "{name} runs off the text area: {out:?}");
+        .collect()
+}
+
+fn lay_table(mode: u32, room: Option<f32>, t: Table) -> (Document, DocLayout) {
+    crate::test_fonts();
+    let mut d = Document::from_text("");
+    d.settings.compat_mode = Some(mode);
+    let height = d.last_section.text_height();
+    d.body = vec![Arc::new(Block::Table(t)), para("Z", 1).block()];
+    if let Some(room) = room {
+        let mut filler = Paragraph::default();
+        filler.props.line_spacing = Some(LineSpacing::Exactly(height - room));
+        filler.props.space_after = Some(0.0);
+        d.body.insert(0, para_block(filler));
     }
-    out
+    let laid = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    (d, laid)
 }
 
 /// The lines of a block's text, a header's `H` left out.
 fn count_lines(b: &Block) -> usize {
     match b {
         Block::Para(p) if p.text.is_empty() || p.text.starts_with('H') => 0,
-        Block::Para(p) => p.text.split(wordcraft_doc::para::LINE_BREAK).count(),
+        Block::Para(p) => p.text.split(wordcraft_doc::para::LINE_BREAK).filter(|line| !line.is_empty()).count(),
         Block::Table(t) => t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).map(|b| count_lines(b)).sum(),
     }
 }
@@ -305,5 +315,353 @@ fn nested_spacing_taller_than_a_page_loses_no_line() {
             let p = pages(mode, Some(3.0 * LINE), t);
             assert!(p.len() <= 8, "mode {mode}: {} pages", p.len());
         }
+    }
+}
+
+/// `block`, a paragraph, changed by `f`.
+fn with_para(mut block: Arc<Block>, f: impl FnOnce(&mut Paragraph)) -> Arc<Block> {
+    if let Block::Para(p) = Arc::make_mut(&mut block) {
+        f(p);
+    }
+    block
+}
+
+/// The room a [`boxed`] paragraph's border takes above and below its lines.
+const EDGE: f32 = 3.0;
+
+/// `p` with shading and a 1 pt border on every side, 2 pt from its text.
+fn boxed(p: &Para) -> Arc<Block> {
+    with_para(p.block(), |p| {
+        let line = Some(Border { style: BorderStyle::Single, width: 1.0, color: None, space: 2.0 });
+        p.props.borders = Some(Borders { top: line, left: line, bottom: line, right: line, ..Default::default() });
+        p.props.shading = Some(Rgb(200, 0, 0));
+    })
+}
+
+/// What a page shows of the boxes of [`boxed`] paragraphs, from the top of the text area: the top
+/// and bottom of each shading, the place of each line across and the reach of each line down.
+#[derive(Debug, Default)]
+struct Boxes {
+    shades: Vec<(f32, f32)>,
+    across: Vec<f32>,
+    down: Vec<(f32, f32)>,
+}
+
+impl Boxes {
+    fn is_empty(&self) -> bool {
+        self.shades.is_empty() && self.across.is_empty() && self.down.is_empty()
+    }
+
+    /// Whether these are just one paragraph's: its shading from `top` to `bottom`, its lines
+    /// across there where `closed` and its two sides.
+    fn is_box(&self, (top, bottom): (f32, f32), closed: [bool; 2]) -> bool {
+        let across: Vec<f32> = [(closed[0], top + 0.5), (closed[1], bottom - 0.5)].iter().filter(|(shown, _)| *shown).map(|(_, y)| *y).collect();
+        let reaches = |(a, b): (f32, f32), slack: f32| (a - top).abs() <= slack && (b - bottom).abs() <= slack;
+        self.shades.len() == 1
+            && reaches(self.shades[0], 0.05)
+            && self.down.len() == 2
+            && self.down.iter().all(|&side| reaches(side, 0.55))
+            && self.across.len() == across.len()
+            && self.across.iter().zip(&across).all(|(a, b)| (a - b).abs() < 0.55)
+    }
+}
+
+fn boxes(laid: &DocLayout) -> Vec<Boxes> {
+    let page_boxes = |page: &Page| {
+        let mut found = Boxes::default();
+        for item in &page.items {
+            match item {
+                Placed::Fill { rect, color: Rgb(200, 0, 0) } => found.shades.push((rect.y - page.body.y, rect.bottom() - page.body.y)),
+                Placed::Rule { y0, y1, .. } if near(*y0, *y1) => found.across.push(y0 - page.body.y),
+                Placed::Rule { y0, y1, .. } => found.down.push((y0 - page.body.y, y1 - page.body.y)),
+                _ => {}
+            }
+        }
+        found
+    };
+    laid.pages.iter().map(page_boxes).collect()
+}
+
+/// A first line raised into the room of one page isn't raised on the next, where the row goes when
+/// nothing of it can stay after all.
+#[test]
+fn a_first_line_is_raised_only_for_the_page_it_is_on() {
+    let header = |n: usize| paras("H", n);
+    let row_under = |headers: usize, b: Arc<Block>| {
+        let mut t = table(&[&[header(headers)], &[Vec::new()]]);
+        t.rows[0].props.header = true;
+        t.rows[1].cells[0].blocks = vec![b];
+        t
+    };
+    for mode in [14, 15] {
+        // Taller than the room under the header: raised as far as its space before goes, once.
+        let tall = with_para(para("B", 1).before(30.0).block(), |p| p.props.line_spacing = Some(LineSpacing::Exactly(640.0)));
+        let p = pages(mode, None, row_under(1, tall));
+        assert!(near(top(&p, "B1"), LINE), "mode {mode}: right under the header: {p:?}");
+        // The header isn't repeated on the next page (its cost is over the limit), so the line has
+        // room for all of its space there.
+        crate::headers::HEADER_ITEMS_CAP.with(|c| c.set(0));
+        let p = pages(mode, None, row_under(3, para("B", 1).before(600.0).block()));
+        crate::headers::HEADER_ITEMS_CAP.with(|c| c.set(crate::headers::MAX_HEADER_ITEMS));
+        assert!(near(top(&p, "B1"), 600.0), "mode {mode}: {p:?}");
+    }
+}
+
+/// A raised paragraph takes its shading and its borders along, over all of its lines; those of a
+/// nested table around it stay.
+#[test]
+fn a_raised_paragraph_keeps_its_box() {
+    for mode in [14, 15] {
+        for lines in [1, 3] {
+            for nested in [false, true] {
+                let what = format!("mode {mode}, {lines} lines, nested {nested}");
+                let b = boxed(&Para { lines, ..para("B", 1).before(700.0) });
+                let mut t = table(&[&[Vec::new(), paras("C", 40)]]);
+                if nested {
+                    let mut inner = table(&[&[Vec::new()]]);
+                    inner.rows[0].cells[0].blocks = vec![b];
+                    t.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(inner)), para("E", 1).block()];
+                } else {
+                    t.rows[0].cells[0].blocks = vec![b];
+                }
+                let (_, laid) = lay_table(mode, None, t);
+                let found = boxes(&laid);
+                // The first line ends with the page, so the box is open there unless that's all of it.
+                let first = 648.0 - LINE;
+                assert!(found[0].is_box((first - EDGE, 648.0), [true, lines == 1]), "{what}: {found:?}");
+                if lines == 1 {
+                    assert!(found[1..].iter().all(Boxes::is_empty), "{what}: {found:?}");
+                } else {
+                    assert!(found[1].is_box((0.0, 2.0 * LINE + EDGE), [false, true]), "{what}: {found:?}");
+                }
+            }
+        }
+    }
+}
+
+/// So does one in a cell aligned to the middle or bottom, and one that starts its cell's part of a
+/// page the row goes on to.
+#[test]
+fn a_raised_paragraph_keeps_its_box_in_aligned_and_continued_cells() {
+    let first = 648.0 - LINE;
+    for mode in [14, 15] {
+        for valign in [VAlign::Center, VAlign::Bottom] {
+            let mut t = table(&[&[Vec::new(), paras("C", 45)]]);
+            t.rows[0].cells[0].blocks = vec![boxed(&para("B", 1).before(700.0))];
+            t.rows[0].cells[0].props.valign = Some(valign);
+            let found = boxes(&lay_table(mode, None, t).1);
+            assert!(found[0].is_box((first - EDGE, 648.0), [true, true]) && found[1].is_empty(), "mode {mode}, {valign:?}: {found:?}");
+        }
+        let mut t = table(&[&[paras("B", 1), paras("C", 45)]]);
+        t.rows[0].cells[0].blocks.push(boxed(&para("B", 2).before(700.0)));
+        let found = boxes(&lay_table(mode, Some(2.0 * LINE), t).1);
+        assert!(found[1].is_box((first - EDGE, 648.0), [true, true]), "mode {mode}: {found:?}");
+        assert!(found[0].is_empty() && found[2].is_empty(), "mode {mode}: {found:?}");
+    }
+}
+
+/// A paragraph's shading and borders go to the next page with its lines, also the part of them
+/// that had room on the page before.
+#[test]
+fn a_paragraph_moving_on_takes_its_box_along() {
+    for mode in [14, 15] {
+        let split = |blocks: Vec<Arc<Block>>, room: f32| {
+            let mut t = table(&[&[Vec::new(), paras("C", 9)]]);
+            t.rows[0].cells[0].blocks = blocks;
+            boxes(&lay_table(mode, Some(room), t).1).split_off(0)
+        };
+        // Its line and its box fit, the space after them doesn't.
+        let found = split(vec![para("B", 1).block(), boxed(&para("B", 2).after(20.0))], 3.0 * LINE + 6.0);
+        assert!(found[0].is_empty() && found[1].is_box((0.0, LINE + 2.0 * EDGE), [true, true]), "mode {mode}: {found:?}");
+        // The space before it and its top border fit, its line doesn't.
+        let found = split(vec![para("B", 1).block(), boxed(&para("B", 2).before(10.0))], 2.0 * LINE + 10.0);
+        assert!(found[0].is_empty() && found[1].is_box((10.0, 10.0 + LINE + 2.0 * EDGE), [true, true]), "mode {mode}: {found:?}");
+        // Two of its three lines stay: the box stays open below them and closes on the next page.
+        let found = split(vec![boxed(&Para { lines: 3, ..para("B", 1).after(20.0) })], 4.0 * LINE);
+        let above = 648.0 - 4.0 * LINE;
+        assert!(found[0].is_box((above, above + EDGE + 2.0 * LINE), [true, false]), "mode {mode}: {found:?}");
+        assert!(found[1].is_box((0.0, LINE + EDGE), [false, true]), "mode {mode}: {found:?}");
+        // The second of two paragraphs in one box: nothing of it is left behind.
+        let found = split(vec![boxed(&para("B", 1).after(8.0)), boxed(&para("B", 2).after(26.0))], 4.0 * LINE);
+        let above = 648.0 - 4.0 * LINE;
+        assert!(found[0].is_box((above, above + EDGE + LINE), [true, false]), "mode {mode}: {found:?}");
+        assert!(found[1].is_box((0.0, LINE + EDGE), [false, true]), "mode {mode}: {found:?}");
+    }
+}
+
+/// Beside lines kept in the next cell of a nested table, below where the space before it starts,
+/// it still goes on with all of its box.
+#[test]
+fn a_box_moving_on_beside_kept_lines_is_whole() {
+    for mode in [14, 15] {
+        let mut inner = table(&[&[Vec::new(), paras("K", 4)]]);
+        inner.rows[0].cells[0].blocks = vec![para("B", 1).block(), boxed(&para("B", 2).before(10.0))];
+        let mut t = table(&[&[Vec::new()]]);
+        t.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(inner)), para("E", 1).block()];
+        let (d, laid) = lay_table(mode, Some(2.0 * LINE + 4.0), t);
+        assert_eq!(names(&page_lines(&d, &laid))[0], "B1 K1 K2", "mode {mode}");
+        let found = boxes(&laid);
+        assert!(found[0].is_empty() && found[1].is_box((0.0, LINE + 2.0 * EDGE), [true, true]), "mode {mode}: {found:?}");
+    }
+}
+
+/// Turned text goes on as a whole, its shading and borders with it.
+#[test]
+fn turned_text_moving_on_takes_its_box_along() {
+    for mode in [14, 15] {
+        // As long as a page, under the table's header.
+        let text = "Turned text ".repeat(100);
+        let mut p = Paragraph::with_text(&text, Default::default());
+        if let Block::Para(like) = &*boxed(&para("B", 1)) {
+            p.props = like.props.clone();
+        }
+        let mut t = table(&[&[paras("H", 1), Vec::new()], &[Vec::new(), paras("C", 40)]]);
+        t.rows[0].props.header = true;
+        t.rows[1].cells[0].blocks = vec![para_block(p)];
+        t.rows[1].cells[0].props.text_direction = TextDirection::Down;
+        let (d, laid) = lay_table(mode, None, t);
+        assert!(names(&page_lines(&d, &laid))[0].contains("C35"), "mode {mode}: the row splits");
+        let turned = laid.pages.iter().position(|page| page.items.iter().any(|it| it.turned_bounds().is_some())).expect("turned text");
+        assert!(turned > 0, "mode {mode}: it goes on");
+        for (i, found) in boxes(&laid).iter().enumerate() {
+            let parts = (found.shades.len(), found.across.len() + found.down.len());
+            assert_eq!(parts, if i == turned { (1, 4) } else { (0, 0) }, "mode {mode}, page {i} (the text is on {turned}): {found:?}");
+        }
+    }
+}
+/// A table of one cell with `blocks`, its row exactly one line tall.
+fn one_line_table(blocks: Vec<Arc<Block>>) -> Table {
+    let mut t = table(&[&[Vec::new()]]);
+    t.rows[0].props.height = Some(LINE);
+    t.rows[0].props.height_rule = HeightRule::Exact;
+    t.rows[0].cells[0].blocks = blocks;
+    t
+}
+
+/// What an exact row of a nested table cuts off needs no room at the end of the page: neither the
+/// spacing nor the lines of its text take it to the next page without its cell.
+#[test]
+fn text_an_exact_nested_row_cuts_off_stays_with_its_cell() {
+    for mode in [14, 15] {
+        for (what, b) in [
+            ("spacing", para("B", 1).after(100.0)),
+            ("lines", Para { lines: 3, ..para("B", 1) }),
+            ("lines kept together", Para { lines: 3, widow: true, ..para("B", 1) }),
+        ] {
+            // Room for the paragraph after the nested table too, and not.
+            for room in [100.0, 2.0 * LINE + 4.0] {
+                let what = format!("mode {mode}, {what}, room {room}");
+                let mut t = table(&[&[paras("T", 1), paras("D", 40), paras("V", 1)]]);
+                t.rows[0].cells[0].blocks.push(Arc::new(Block::Table(one_line_table(vec![b.block()]))));
+                t.rows[0].cells[0].blocks.push(para("E", 1).before(10.0).block());
+                t.rows[0].cells[2].props.valign = Some(VAlign::Center);
+                let (d, laid) = lay_table(mode, Some(room), t);
+                let p = page_lines(&d, &laid);
+                let on_first = |name: &str| p[0].iter().any(|(n, _)| n == name);
+                assert!(on_first("T1") && on_first("B1") && (b.lines == 1 || on_first("B3")), "{what}: {p:?}");
+                assert_eq!(on_first("E1"), room == 100.0, "{what}: {p:?}");
+                if !on_first("E1") {
+                    assert!(near(top(&p, "E1"), 10.0), "{what}: it keeps its space before: {p:?}");
+                    // Centred in what the other cells show there, two lines.
+                    assert!(near(top(&p, "V1"), 648.0 - room + LINE / 2.0), "{what}: {p:?}");
+                }
+            }
+        }
+    }
+}
+
+/// So does a table inside such a cell, its rows, borders and shading, can't-split rows too.
+#[test]
+fn a_table_an_exact_nested_row_cuts_off_stays_with_its_cell() {
+    for mode in [14, 15] {
+        // The cut through its second row, and through its first, a line taller than the room.
+        for (cant_split, first_line, room) in
+            [(false, LINE, 3.0 * LINE + 4.0), (true, LINE, 3.0 * LINE + 4.0), (false, 40.0, 2.0 * LINE), (true, 40.0, 2.0 * LINE)]
+        {
+            let what = format!("mode {mode}, can't split {cant_split}, first line {first_line}");
+            let mut deep = table(&[&[paras("G", 1)], &[paras("K", 2)], &[paras("M", 1)]]);
+            let tall = |p: &mut Paragraph| p.props.line_spacing = Some(LineSpacing::Exactly(first_line));
+            deep.rows[0].cells[0].blocks = vec![with_para(para("G", 1).block(), tall)];
+            let line = Some(Border { style: BorderStyle::Single, width: 0.5, color: None, space: 0.0 });
+            deep.props.borders = Some(Borders { top: line, left: line, bottom: line, right: line, inside_v: line, between: line });
+            for row in &mut deep.rows {
+                row.props.cant_split = cant_split;
+                row.cells[0].props.shading = Some(Rgb(200, 0, 0));
+            }
+            let mut t = table(&[&[paras("T", 1), paras("D", 40)]]);
+            let empty = Para { lines: 0, ..para("", 1) }.block();
+            t.rows[0].cells[0].blocks.push(Arc::new(Block::Table(one_line_table(vec![Arc::new(Block::Table(deep)), empty]))));
+            t.rows[0].cells[0].blocks.push(para("E", 1).block());
+            let (_, laid) = lay_table(mode, Some(room), t);
+            let (deep_cells, found) =
+                (|page: &Page| page.items.iter().filter(|it| matches!(it, Placed::Cell { table, .. } if table.0.len() > 4)).count(), boxes(&laid));
+            assert_eq!((deep_cells(&laid.pages[0]), deep_cells(&laid.pages[1])), (3, 0), "{what}");
+            assert!(found[0].shades.len() == 3 && found[1].is_empty(), "{what}: {found:?}");
+        }
+    }
+}
+
+/// How tall `t`'s first cell is on each page.
+fn cell_heights(t: Table) -> Vec<f32> {
+    let (_, laid) = lay_table(15, None, t);
+    let cell = |page: &Page| page.items.iter().find_map(|it| if let Placed::Cell { rect, .. } = it { Some(rect.h) } else { None });
+    laid.pages.iter().filter_map(cell).collect()
+}
+
+/// A row's "at least" height holds over the pages whatever made the row that tall; what its
+/// spacing alone adds past the end of the page doesn't go on.
+#[test]
+fn an_at_least_height_holds_over_the_pages_beside_spacing_that_ends_with_it() {
+    let height = |least: Option<f32>, after: f32| {
+        let mut t = table(&[&[vec![para("B", 1).after(after)], paras("C", 37)]]);
+        t.rows[0].props.height = least;
+        t.rows[0].props.height_rule = HeightRule::AtLeast;
+        cell_heights(t)
+    };
+    let is = |parts: Vec<f32>, expected: &[f32]| {
+        assert!(parts.len() == expected.len() && parts.iter().zip(expected).all(|(a, b)| near(*a, *b)), "{parts:?}, not {expected:?}");
+    };
+    is(height(Some(1000.0), 1000.0 - LINE), &[648.0, 352.0]);
+    is(height(Some(1000.0), 0.0), &[648.0, 352.0]);
+    // Taller by its spacing than its minimum: only the minimum goes on.
+    is(height(Some(800.0), 1000.0 - LINE), &[648.0, 152.0]);
+    is(height(Some(1400.0), 1400.0 - LINE), &height(Some(1400.0), 0.0));
+    // The spacing starts on the second page: the minimum still holds on the third.
+    let mut d = paras("D", 37);
+    d[36].after = 1000.0;
+    let mut t = table(&[&[d, paras("C", 74)]]);
+    t.rows[0].props.height = Some(1400.0);
+    t.rows[0].props.height_rule = HeightRule::AtLeast;
+    is(cell_heights(t), &[648.0, 648.0, 104.0]);
+    // No minimum, or one the first page holds: the other cell's last line.
+    is(height(None, 1000.0 - LINE), &[648.0, LINE]);
+    is(height(Some(300.0), 1000.0 - LINE), &[648.0, LINE]);
+}
+
+/// A hidden end-of-cell mark on the line after a closing break drops its paragraph's space after,
+/// not the space before.
+#[test]
+fn a_paragraph_with_a_hidden_cell_mark_keeps_its_space_before() {
+    let ending = |p: Para| {
+        let mut ending = Paragraph::with_text(&format!("{}{}{}", p.name, p.from, wordcraft_doc::para::LINE_BREAK), Default::default());
+        if let Block::Para(like) = &*p.block() {
+            ending.props = like.props.clone();
+        }
+        para_block(ending)
+    };
+    for mode in [14, 15] {
+        let mut t = table(&[&[paras("B", 1), paras("C", 3)]]);
+        t.rows[0].cells[0].blocks.push(ending(para("B", 2).before(25.0).after(30.0)));
+        t.rows[0].cells[0].props.hide_mark = true;
+        let p = pages(mode, Some(LINE + 14.0), t);
+        assert_eq!(names(&p), ["B1 C1", "B2 C2 C3 Z1"], "mode {mode}");
+        assert!(near(top(&p, "B2"), 25.0) && near(top(&p, "C2"), 0.0), "mode {mode}: {p:?}");
+        assert!(near(top(&p, "Z1"), 25.0 + LINE), "mode {mode}: no room for the mark or the space after: {p:?}");
+        // At the top of a page it is raised into it.
+        let mut t = table(&[&[Vec::new(), paras("C", 40)]]);
+        t.rows[0].cells[0].blocks = vec![ending(para("B", 1).before(700.0))];
+        t.rows[0].cells[0].props.hide_mark = true;
+        let p = pages(mode, None, t);
+        assert!(p[0].iter().any(|(name, _)| name == "B1"), "mode {mode}: {p:?}");
     }
 }

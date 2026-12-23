@@ -5,7 +5,7 @@ use super::floats::{
 };
 use super::flow::again;
 use super::page::{PageFrame, margin_y};
-use super::placed::Placed;
+use super::placed::{Placed, unturn_point};
 use super::table_flow::below;
 use super::{
     Anchor, Arc, Block, Blocks, Border, Document, Float, FloatAlign, HashMap, ParaLayout, Paragraph, Path, Rect, StoryRef, TableFloat, TextDirection,
@@ -1114,6 +1114,54 @@ pub(crate) fn push_para(
         box_rules(items, (cl, ty, cr, by), [tb, bb, b.left, b.right], [e.joined[0] || shared, e.joined[1]]);
     }
     y + h
+}
+
+/// What [`push_para`] draws around a paragraph's lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParaEdge {
+    Shade,
+    Top,
+    Bottom,
+    Side,
+}
+
+/// The shading and borders [`push_para`] placed around the lines at `items[k]`, each given to
+/// `found` with its index: the shading right before the lines, the borders right after them. Those
+/// of a nested table's cell can follow, so a top or bottom border is known by its place.
+pub(crate) fn para_edges(items: &[Placed], k: usize, mut found: impl FnMut(usize, ParaEdge)) {
+    let Some(Placed::Lines { para: pl, l0, l1, x, y, turn, .. }) = items.get(k) else { return };
+    if pl.rp.shading.is_none() && pl.rp.borders.is_none() {
+        return;
+    }
+    let shared = *l0 == 0 && pl.shares_line();
+    let (Some(first), Some(last)) = (pl.lines.get(*l0), l1.checked_sub(1).and_then(|k| pl.lines.get(k))) else { return };
+    let Some(own) = pl.lines.get(if shared { 1 } else { *l0 }).filter(|_| !shared || *l1 > 1) else { return };
+    if let Some(shade) = pl.rp.shading
+        && let Some(i) = k.checked_sub(1)
+        && matches!(items.get(i), Some(Placed::Fill { color, .. }) if *color == shade)
+    {
+        found(i, ParaEdge::Shade);
+    }
+    let Some(b) = pl.rp.borders else { return };
+    let out = |b: Border| b.space + b.width / 2.0;
+    let sides = [
+        (b.top, ParaEdge::Top, b.top.map(|b| own.top - first.top - out(b))),
+        (b.bottom, ParaEdge::Bottom, b.bottom.map(|b| last.top + last.height - first.top + out(b))),
+        (b.left, ParaEdge::Side, None),
+        (b.right, ParaEdge::Side, None),
+    ];
+    let mut i = k + 1;
+    for (side, edge, at) in sides {
+        let Some(side) = side.filter(Border::is_visible) else { continue };
+        let Some(Placed::Rule { x0, y0, x1, y1, border }) = items.get(i) else { return };
+        // Along the lines and down from the first of them, turned text's too.
+        let ((u0, v0), (u1, v1)) = (unturn_point(*turn, *x, *y, *x0, *y0), unturn_point(*turn, *x, *y, *x1, *y1));
+        let here = at.map_or((u0 - u1).abs() < 0.01, |at| (v0 - at).abs() < 0.05 && (v1 - at).abs() < 0.05);
+        if here && *border == side {
+            found(i, edge);
+            i += 1;
+        }
+    }
 }
 
 /// Neighbouring paragraphs with the same shading are one band, as Word draws them (#10496): a
