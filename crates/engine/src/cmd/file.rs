@@ -273,6 +273,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     }
     s.path = Some(path.into());
     s.disk_stamp = disk_stamp;
+    s.display_path_only = p::str(v, "data").is_some();
     // A Markdown file's own text, for the view to show and Save to write back as it is.
     if super::md_source::is_markdown_file(std::path::Path::new(path)) {
         s.md_file = markdown_file_text(path, v);
@@ -399,6 +400,7 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
 
 fn check_copy_destination(s: &Session, output: &std::path::Path) -> Result<(), CmdError> {
     if let Some(source) = s.path.as_deref()
+        && !s.display_path_only
         && crate::io::copy_aliases_source(source, output).map_err(CmdError::Params)?
     {
         return Err(CmdError::Params("An export copy cannot replace the working document".into()));
@@ -591,6 +593,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
             s.note_password_change();
         }
         s.path = Some(path.clone());
+        s.display_path_only = false;
         // The file this save wrote, not whatever is there by the time it is looked at again.
         s.disk_stamp = Some(stamp);
         s.dirty = false;

@@ -18563,6 +18563,23 @@ fn nested_group_text_box_survives_mutating_session_commands() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn inline_document_name_becomes_protected_only_after_an_adopting_save() {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("wordcraft-inline-{}-{nonce}.txt", std::process::id()));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "file.open", json!({"path": path, "data": "aGk="}));
+    run(&mut s, "text.insert", json!({"text": "edited"}));
+    run(&mut s, "file.saveAs", json!({"path": path, "copy": true}));
+    assert!(std::fs::read_to_string(&path).unwrap().contains("edited"));
+    assert!(s.dirty && s.disk_stamp.is_none());
+    run(&mut s, "file.save", json!({"path": path}));
+    assert!(s.disk_stamp.is_some());
+    assert!(s.run("file.saveAs", &json!({"path": path, "copy": true})).is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn an_export_copy_cannot_replace_the_working_document_or_an_alias() {
