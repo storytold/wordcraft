@@ -994,36 +994,41 @@ fn diff_notes(
     }
 }
 
-/// The issues ignored once in the paragraphs `old`: the number of letters before each, its text and
-/// whether it's one of grammar.
-fn ignored_issues<'a>(old: &[&'a Paragraph]) -> Vec<(usize, &'a str, bool)> {
-    let (mut issues, mut letters) = (Vec::new(), 0);
+/// An issue ignored once: its place ([`places`]), its [`own_text`] and whether it's one of grammar.
+type IgnoredIssue<'a> = ((usize, usize), (&'a str, bool), bool);
+
+/// The issues ignored once in the paragraphs `old`, in the order of their places.
+fn ignored_issues<'a>(old: &[&'a Paragraph]) -> Vec<IgnoredIssue<'a>> {
+    let (mut issues, mut at) = (Vec::new(), (0, 0));
     if old.iter().all(|p| p.ignored_issues.is_empty()) {
         return issues;
     }
     for p in old {
-        for (off, before) in letters_before(p, &[], &mut letters) {
-            let here = p.ignored_issues.iter().filter(|i| i.0 == off);
-            issues.extend(here.filter_map(|&(start, end, grammar)| Some((before, p.text.get(start..end)?, grammar))));
-        }
+        let chars: Vec<_> = places(p, &[], &mut at).collect();
+        issues.extend(p.ignored_issues.iter().filter_map(|&(start, end, grammar)| {
+            let (_, place) = chars.get(chars.partition_point(|c| c.0 < start))?;
+            Some((*place, own_text(p, start, end, &[])?, grammar))
+        }));
     }
+    issues.sort_unstable();
     issues
 }
 
 /// Leaves the original's `issues` ([`ignored_issues`]) ignored in `p`, the comparison's paragraph
 /// for their text. Besides the byte ranges `insertions` it has the same text as compared, but white
 /// space, letter case, the place of an object and a table's division into paragraphs can differ. So
-/// an issue is found again by the number of letters before it (`letters` of them before `p`), and it
-/// stays ignored only where its own text is unchanged.
-fn keep_ignored_issues(p: &mut Paragraph, issues: &[(usize, &str, bool)], insertions: &[std::ops::Range<usize>], letters: &mut usize) {
+/// an issue is found again by its place (`at` is the one before `p`), and it stays ignored only where
+/// its own text is unchanged.
+fn keep_ignored_issues(p: &mut Paragraph, issues: &[IgnoredIssue<'_>], insertions: &[std::ops::Range<usize>], at: &mut (usize, usize)) {
     if issues.is_empty() {
         return;
     }
     let mut kept = Vec::new();
-    for (off, before) in letters_before(p, insertions, letters) {
-        for &(_, text, grammar) in issues.iter().filter(|i| i.0 == before) {
-            let end = off + text.len();
-            if p.text.get(off..end) == Some(text) && insertions.iter().all(|r| end <= r.start || r.end <= off) {
+    for (off, place) in places(p, insertions, at) {
+        let first = issues.partition_point(|i| i.0 < place);
+        for &(_, text, grammar) in issues.iter().skip(first).take_while(|i| i.0 == place) {
+            let end = off + text.0.len();
+            if own_text(p, off, end, insertions) == Some(text) {
                 kept.push((off, end, grammar));
             }
         }
@@ -1031,23 +1036,37 @@ fn keep_ignored_issues(p: &mut Paragraph, issues: &[(usize, &str, bool)], insert
     p.ignored_issues = kept;
 }
 
+/// The text `start..end` of `p`, and whether it is part of a longer run of spaces, which is an issue
+/// only as a whole. An inserted space beside it isn't part of its run. `None` if one of `insertions`
+/// is in the text.
+fn own_text<'a>(p: &'a Paragraph, start: usize, end: usize, insertions: &[std::ops::Range<usize>]) -> Option<(&'a str, bool)> {
+    let next = insertions.partition_point(|r| r.end <= start);
+    let from = next.checked_sub(1).and_then(|last| insertions.get(last)).map_or(0, |r| r.end);
+    let to = insertions.get(next).map_or(p.text.len(), |r| r.start);
+    let (before, text, after) = (p.text.get(from..start)?, p.text.get(start..end)?, p.text.get(end..to)?);
+    let part = text.trim_matches(' ').is_empty() && (before.ends_with(' ') || after.starts_with(' '));
+    Some((text, part))
+}
+
 /// [`keep_ignored_issues`] for whole blocks: `new` stands for `old`, with the same text as compared.
 fn keep_ignored_issues_in(new: &mut [Arc<Block>], old: &[Arc<Block>]) {
     let mut paras = Vec::new();
     for_each_para(old, |p| paras.push(p));
-    let (issues, mut letters) = (ignored_issues(&paras), 0);
+    let (issues, mut at) = (ignored_issues(&paras), (0, 0));
     if issues.is_empty() {
         return;
     }
     for b in new {
-        crate::cmd::paste::each_para(Arc::make_mut(b), 0, &mut |p| keep_ignored_issues(p, &issues, &[], &mut letters));
+        crate::cmd::paste::each_para(Arc::make_mut(b), 0, &mut |p| keep_ignored_issues(p, &issues, &[], &mut at));
     }
 }
 
-/// The byte offset of each character of `p` outside `insertions`, with the number of letters before
-/// it. They are counted as [`CompareOptions::key`] compares them, without white space and in lower
-/// case, which can have more of them, and an object counts as its text.
-fn letters_before(p: &Paragraph, insertions: &[std::ops::Range<usize>], letters: &mut usize) -> impl Iterator<Item = (usize, usize)> {
+/// The byte offset of each character of `p` outside `insertions`, with its place: the number of
+/// letters up to it, and that of white space characters after the last of them, which tells the runs
+/// of spaces between two words apart. `at` is the place before `p`, then the one at its end. Letters
+/// are counted as [`CompareOptions::key`] compares them, in lower case, which can have more of them,
+/// and an object counts as its text.
+fn places(p: &Paragraph, insertions: &[std::ops::Range<usize>], at: &mut (usize, usize)) -> impl Iterator<Item = (usize, (usize, usize))> {
     let mut objects = p.objects.iter();
     p.text.char_indices().filter_map(move |(off, c)| {
         let object = if c == OBJ { objects.next() } else { None };
@@ -1060,9 +1079,11 @@ fn letters_before(p: &Paragraph, insertions: &[std::ops::Range<usize>], letters:
             Some(o) => o.plain_text(),
             None => c.encode_utf8(&mut buf),
         };
-        let before = *letters;
-        *letters += text.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).count();
-        Some((off, before))
+        match text.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).count() {
+            0 => at.1 += usize::from(c.is_whitespace()),
+            letters => *at = (at.0 + letters, 0),
+        }
+        Some((off, *at))
     })
 }
 
@@ -1288,7 +1309,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         // `revised.revisions` is not imported into `doc.revisions`, so source
                         // revision marks must be cleared before formatting comparison or output.
                         strip_para_revisions(&mut p, ctx.preserve_del);
-                        keep_ignored_issues(&mut p, &ignored_issues(&[pa]), &[], &mut 0);
+                        keep_ignored_issues(&mut p, &ignored_issues(&[pa]), &[], &mut (0, 0));
                         if ctx.preserve_del.is_some() && preserve_base_para_pending_deletions(pa, &mut p, ctx.opts) {
                             ctx.changes = ctx.changes.saturating_add(1);
                         }
@@ -4069,7 +4090,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     }
     p.normalize();
     p.touch();
-    keep_ignored_issues(&mut p, &ignored_issues(&[a]), &insertions, &mut 0);
+    keep_ignored_issues(&mut p, &ignored_issues(&[a]), &insertions, &mut (0, 0));
     p
 }
 
