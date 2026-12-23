@@ -297,12 +297,14 @@ pub fn symbol_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
 /// measurements of a proprietary word processor's output of one of our own documents.
 pub fn check_box_font_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
     // The font's English and Japanese names. Japanese documents use the second.
-    if !["MS Gothic", "ＭＳ ゴシック"].iter().any(|name| family.trim().eq_ignore_ascii_case(name)) {
+    const NAMES: [&str; 2] = ["MS Gothic", "ＭＳ ゴシック"];
+    if !NAMES.iter().any(|name| family.trim().eq_ignore_ascii_case(name)) {
         return None;
     }
-    // A document can embed another face under this name: one that isn't one em tall keeps its line.
+    // A document can embed another face under either name (the font table's alternate can map one
+    // to the other): one that isn't one em tall keeps its line.
     let face = &resolved.face;
-    (!face.named(family) || one_em(line_metrics(face), face.upem)).then_some((1.01, 0.29))
+    (!NAMES.iter().any(|name| face.named(name)) || one_em(line_metrics(face), face.upem)).then_some((1.01, 0.29))
 }
 
 /// Is a line's (ascent, descent) one `upem` em tall?
@@ -1162,6 +1164,8 @@ mod tests {
         assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "MS Gothic".to_owned())]), 1);
         let embedded = resolve_with_db(&db, "MS Gothic", false, false);
         assert_eq!(check_box_font_line("MS Gothic", &embedded), None);
+        // By the Japanese name too, when a font table alternate maps it to the embedded face.
+        assert_eq!(check_box_font_line("ＭＳ ゴシック", &embedded), None);
     }
 
     #[test]
