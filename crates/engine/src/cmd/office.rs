@@ -1184,9 +1184,16 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
         at_owned = r.content_start();
         to_owned = r.end.clone();
     }
+    select(s, &at_owned, &to_owned)?;
+    if at_owned == to_owned {
+        crate::cmd::controls::prepare_edit(s).map_err(|e| OfficeError("AccessDenied", e.to_string()))?;
+        if s.sel.focus != at_owned {
+            at_owned = s.sel.focus.clone();
+            to_owned = at_owned.clone();
+        }
+    }
     let (at, to) = (&at_owned, &to_owned);
     let paras_before = paths(s).len();
-    select(s, at, to)?;
     if at.path != to.path {
         // Replacing across paragraphs can merge their topology: reject ids handed out before it
         // instead of letting a later reference name the wrong paragraph (#8297).
@@ -1448,13 +1455,18 @@ fn call(s: &mut Session, addin: &str, obj: &Obj, method: &str, args: &[Value]) -
             let had_break = text.contains(['\n', '\r', '\u{2029}']);
             run(s, "edit.pasteText", json!({"text": text}))?;
             if body {
-                let (a, b) = (before.anchor.clone().min(before.focus.clone()), before.anchor.max(before.focus));
+                let (a, b) = (before.anchor.clone().min(before.focus.clone()), before.anchor.clone().max(before.focus.clone()));
                 if had_break || a != b || a.path != b.path {
                     // A replacement (or a new paragraph) can make an earlier range name different
                     // text; reject it rather than shifting only its endpoints (#8297).
                     note(Edit::Reset);
                 } else if !text.is_empty() {
-                    note(Edit::Text(paste_at.path, paste_at.off, text.len() as isize));
+                    let start = if before.anchor == before.focus && s.sel.focus.path == paste_at.path && s.sel.focus.off >= text.len() {
+                        Pos { off: s.sel.focus.off - text.len(), ..s.sel.focus.clone() }
+                    } else {
+                        paste_at
+                    };
+                    note(Edit::Text(start.path, start.off, text.len() as isize));
                 }
             }
             Ok(Value::Null)
