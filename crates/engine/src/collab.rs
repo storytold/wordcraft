@@ -112,6 +112,12 @@ pub struct Peer {
 }
 
 /// The shared document's live session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RedoKind {
+    Local,
+    Shared,
+}
+
 pub struct Room {
     pub room: String,
     pub plugin: String,
@@ -146,9 +152,8 @@ pub struct Room {
     synced_rev: u64,
     /// The selection as Yjs relative positions, while remote changes are applied.
     pinned: Option<(Vec<u8>, Vec<u8>)>,
-    /// A shared Undo moved a content action to redo while a local formatting redo waited:
-    /// shared redo must run first to preserve action order.
-    redo_shared_first: bool,
+    /// Order of shared and formatting-only steps moved to redo by local Undo, newest last.
+    redo_order: std::collections::VecDeque<RedoKind>,
     outbox: RefCell<Vec<Json>>,
     in_memory: bool,
     /// Status-bar messages not shown yet ([`Session::collab_take_notices`]).
@@ -506,7 +511,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         exited_at: None,
         synced_rev: s.rev(),
         pinned: None,
-        redo_shared_first: false,
+        redo_order: std::collections::VecDeque::new(),
         outbox: Default::default(),
         in_memory,
         notices: vec![],
@@ -772,15 +777,14 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
         return Some(Err(CmdError::Disabled(format!("{id}: {why}"))));
     }
     // Formatting-only local steps (pending caret formatting changed without document content)
-    // belong to the local history; undo/redo them without touching the shared replica, consuming
-    // up to the requested count before any shared steps.
+    // belong to the local history; undo them before shared steps and record their redo position.
     let mut local_did = 0u64;
-    if undo || !r.redo_shared_first {
+    if undo {
         for _ in 0..steps {
-            let done = if undo { s.undo_formatting_only() } else { s.redo_formatting_only() };
-            if !done {
+            if !s.undo_formatting_only() {
                 break;
             }
+            r.redo_order.push_back(RedoKind::Local);
             local_did += 1;
         }
     }
@@ -803,17 +807,44 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
     for _ in 0..steps {
         if undo {
             if s.undo_formatting_only() {
+                r.redo_order.push_back(RedoKind::Local);
                 did += 1;
                 continue;
             }
-        } else if !r.redo_shared_first && s.redo_formatting_only() {
-            did += 1;
-            continue;
+        } else {
+            while let Some(kind) = r.redo_order.back().copied() {
+                let valid = match kind {
+                    RedoKind::Local => s.formatting_redo_available(),
+                    RedoKind::Shared => r.replica.can_redo(),
+                };
+                if valid {
+                    break;
+                }
+                r.redo_order.pop_back();
+            }
+            let local_next = match r.redo_order.back().copied() {
+                Some(RedoKind::Local) => true,
+                Some(RedoKind::Shared) => false,
+                None => s.formatting_redo_available(),
+            };
+            if local_next {
+                if s.redo_formatting_only() {
+                    r.redo_order.pop_back();
+                    did += 1;
+                    continue;
+                }
+                r.redo_order.pop_back();
+            }
         }
         let step = if undo { r.replica.undo() } else { r.replica.redo() };
         match step {
             Ok(Some(update)) => {
                 did += 1;
+                if undo {
+                    r.redo_order.push_back(RedoKind::Shared);
+                } else if r.redo_order.back() == Some(&RedoKind::Shared) {
+                    r.redo_order.pop_back();
+                }
                 send_update(&r, &update);
                 if undo {
                     if let Ok(Some(out)) = r.replica.refresh(&s.doc) {
@@ -824,14 +855,13 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
                     }
                     s.retire_checkpoint_after_shared_undo(1);
                 }
-                if undo && s.formatting_redo_available() {
-                    r.redo_shared_first = true;
-                }
-                if !undo && s.formatting_redo_available() {
-                    r.redo_shared_first = false;
-                }
             }
-            Ok(None) => break,
+            Ok(None) => {
+                if !undo && r.redo_order.back() == Some(&RedoKind::Shared) {
+                    r.redo_order.pop_back();
+                }
+                break;
+            }
             Err(e) => {
                 if matches!(e, CollabError::TooLarge(_)) {
                     too_large(&mut r);
@@ -840,9 +870,6 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
                 break;
             }
         }
-    }
-    if !undo && r.redo_shared_first && !r.replica.can_redo() {
-        r.redo_shared_first = false;
     }
     if did > 0 {
         match r.replica.refresh(&s.doc) {

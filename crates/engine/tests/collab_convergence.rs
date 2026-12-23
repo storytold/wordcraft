@@ -323,3 +323,26 @@ fn joining_is_read_only_and_undo_is_per_person() {
     // The caret stayed with its text while the others typed.
     assert_eq!(peers[1].s.sel.focus.off, "zero ".len());
 }
+
+#[test]
+fn redo_preserves_alternating_local_formatting_and_shared_steps() {
+    let mut s = Session::new(wordcraft_engine::doc::Document::from_text("hello world"));
+    s.collab_join_in_memory(json!({"room": "redo-order", "mode": "share"})).unwrap();
+    let para_text = |s: &Session| s.doc.para(StoryRef::Body, &wordcraft_engine::doc::Path::top(0)).map(|p| p.text.clone()).unwrap_or_default();
+    s.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 5}})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "X"})).unwrap();
+    s.run("format.italic", &json!({})).unwrap();
+    assert_eq!(para_text(&s), "helloX world");
+    for _ in 0..3 {
+        s.run("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(para_text(&s), "hello world");
+    s.run("edit.redo", &json!({})).unwrap();
+    assert_eq!(para_text(&s), "hello world", "first redo restores the older local Bold, not shared text");
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["bold"], json!(true));
+    s.run("edit.redo", &json!({})).unwrap();
+    assert_eq!(para_text(&s), "helloX world");
+    s.run("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["italic"], json!(true));
+}

@@ -40,7 +40,7 @@ fn main() {
     let exe = std::env::current_exe().unwrap();
     let manifest = json!({
         "id": PLUGIN, "name": "Relay", "run": {"command": exe.display().to_string(), "args": ["--serve-transport"]},
-        "commands": [{"id": "share", "label": "Share"}],
+        "commands": [{"id": "share", "label": "Share"}, {"id": "barrier", "label": "Barrier"}],
         "collab": {"transport": "relay", "label": "Live (test relay)"},
     });
     std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
@@ -114,6 +114,7 @@ fn serve() {
                     init = p["host"].clone();
                     json!({"protocolVersion": 1})
                 }
+                "commands/run" if p["params"]["command"] == "barrier" => json!({"result": {"barrier": true}}),
                 "commands/run" => {
                     json!({"collab": {"join": {"room": "relay:a", "mode": "share", "user": {"id": "u-a", "name": "Ann Lee", "color": "#3B7DD8"}, "invitation": "craft+relay:a"}}, "result": {"init": init}})
                 }
@@ -267,10 +268,10 @@ fn two_sessions_edit_through_the_transport() {
     wait(&mut a, &mut b, "the leave", |_, b| b.active_room().and_then(|r| r.message.clone()).as_deref() == Some("the other left"));
     caret(&mut a, 0, 0);
     a.run("text.insert", &json!({"text": "Alone: "})).unwrap();
-    for _ in 0..20 {
-        pump(&mut a, &mut b, 99_000);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // Relay barrier: this request travels on the same ordered plugin channel after the edit and
+    // leave, so its answer proves the relay processed and forwarded everything before we inspect B.
+    a.run("plugins.run", &json!({"plugin": PLUGIN, "command": "barrier"})).unwrap();
+    pump(&mut a, &mut b, 99_000);
     assert!(text(&a, 0).starts_with("Alone: "));
     assert!(!text(&b, 0).starts_with("Alone"));
 }
