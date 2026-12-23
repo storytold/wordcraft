@@ -1852,6 +1852,46 @@ fn replacement_format_prompt_ignores_the_previous_openings_cancel() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn standalone_format_prompt_replacing_close_keeps_its_own_answer() {
+    let dir = scratch("format-standalone-replacement");
+    let path = dir.join("converted.odt");
+    let (mut app, _) = async_app();
+    typed(&mut app);
+    app.run("file.close", json!({})).unwrap();
+    let output = || wordcraft_engine::io::confirmed_output::capture_output(&path).unwrap();
+    let id = crate::dialogs::prompts::open_save_format_loss(&mut app, AfterSave::Closing, output(), false);
+    assert_eq!(crate::dialogs::prompts::open_save_format_loss(&mut app, AfterSave::Nothing, output(), false), id);
+    let context = egui::Context::default();
+    let settle = crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+    assert!(app.closing.is_none());
+    assert!(matches!(settle, crate::dialogs::host::Settle::Keep));
+    app.dialog_host.confirm_by_id(&context, id);
+    crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+    assert!(path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_autosave_off_while_format_warning_is_open_wins() {
+    let dir = scratch("format-autosave-off");
+    let path = dir.join("converted.odt");
+    let (mut app, _) = async_app();
+    typed(&mut app);
+    let output = wordcraft_engine::io::confirmed_output::capture_output(&path).unwrap();
+    let id = crate::dialogs::prompts::open_save_format_loss(&mut app, AfterSave::AutoSave, output, false);
+    app.run("file.autosave", json!({"value": false})).unwrap();
+    let context = egui::Context::default();
+    app.dialog_host.confirm_by_id(&context, id);
+    crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+    assert!(path.exists());
+    assert!(!app.autosave && !app.session.autosave);
+    assert_eq!(app.autosave_choice, Some(false));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn standalone_format_prompt_cannot_consume_another_windows_close_marker() {
     for confirm in [true, false] {
         let dir = scratch(&format!("format-owner-{confirm}"));

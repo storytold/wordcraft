@@ -131,6 +131,15 @@ mod native {
         }
     }
 
+    // The staging path uses a pinned directory descriptor which closes on
+    // return. Report the directory's current name while it is still open.
+    fn recovery_path(stage: &Path) -> PathBuf {
+        match (stage.parent().and_then(|p| fs::read_link(p).ok()), stage.file_name()) {
+            (Some(dir), Some(name)) => dir.join(name),
+            _ => stage.to_owned(),
+        }
+    }
+
     // EXCHANGE keeps the displaced entry available for inspection and rollback. The
     // exchange itself updates ctime, so compare all other captured facts afterwards.
     fn exchange_checked(
@@ -152,23 +161,34 @@ mod native {
             })
         };
         if !owns(target, owned) {
-            return Err(io::Error::other("The output changed during publication. The displaced file was retained for recovery."));
+            return Err(io::Error::other(format!(
+                "The output changed during publication. The displaced file was retained at {}",
+                recovery_path(stage).display()
+            )));
         }
         if !matches() || !selected() {
             // Selection checks may have raced a replacement. Do not move
             // a known successor out of the public name during rollback.
             if !owns(target, owned) {
-                return Err(io::Error::other("The output changed before rollback. The displaced file was retained for recovery."));
+                return Err(io::Error::other(format!(
+                    "The output changed before rollback. The displaced file was retained at {}",
+                    recovery_path(stage).display()
+                )));
             }
-            exchange()?;
-            return Err(io::Error::other("The confirmed output changed during publication"));
+            exchange().map_err(|err| {
+                io::Error::other(format!("Rollback failed. Check {} for the displaced entry. {err}", recovery_path(stage).display()))
+            })?;
+            return Err(io::Error::other(format!(
+                "The confirmed output changed during publication. A changed entry may be retained at {}",
+                recovery_path(stage).display()
+            )));
         }
         // The exchange committed the new document. A cleanup failure must not
         // tell the caller to restore the old save stamp.
         // The old inode may still be open for writing after the exchange.
         let cleaned = if matches() { cleanup(stage) } else { Err(io::Error::other("displaced entry changed")) };
         if let Err(error) = cleaned {
-            let location = stage.parent().and_then(|p| fs::read_link(p).ok()).map(|p| p.join("document")).unwrap_or_else(|| stage.to_owned());
+            let location = recovery_path(stage);
             log::warn!("Saved document but could not remove displaced entry at {}: {error}", location.display());
         }
         Ok(())
@@ -706,7 +726,7 @@ mod native {
                 },
                 |p| fs::remove_file(p),
             );
-            assert!(result.is_err());
+            assert!(result.unwrap_err().to_string().contains(&stage.display().to_string()));
             assert_eq!(fs::read(path).unwrap(), b"successor");
             assert_eq!(fs::read(stage).unwrap(), b"old");
         }
@@ -747,7 +767,8 @@ mod native {
             let id = identity(&fs::metadata(&stage).unwrap());
             fs::remove_file(&path).unwrap();
             fs::write(&path, b"competing save").unwrap();
-            assert!(exchange_checked(&stage, &path, id, captured.entry.as_ref().unwrap(), || true, |p| fs::remove_file(p)).is_err());
+            let error = exchange_checked(&stage, &path, id, captured.entry.as_ref().unwrap(), || true, |p| fs::remove_file(p)).unwrap_err();
+            assert!(error.to_string().contains(&stage.display().to_string()));
             assert_eq!(fs::read(path).unwrap(), b"competing save");
             assert_eq!(fs::read(stage).unwrap(), b"prepared");
         }

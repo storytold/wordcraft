@@ -209,6 +209,7 @@ impl WordApp {
             // Per document: the shown document's, swapped with `parked` on a document switch.
             autosave_path: _,
             autosave_choice: _,
+            autosave_off_revision: _,
             read_from: _,
             parked: _,
             // Per window.

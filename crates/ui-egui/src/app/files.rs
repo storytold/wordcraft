@@ -846,6 +846,9 @@ impl WordApp {
         if on && let Some(block) = self.autosave_switch_block() {
             return Err(block.reason());
         }
+        if !on {
+            self.autosave_off_revision = self.autosave_off_revision.wrapping_add(1);
+        }
         self.autosave_choice = Some(on);
         self.autosave = on;
         self.session.autosave = on;

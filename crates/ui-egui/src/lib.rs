@@ -574,6 +574,8 @@ pub struct WordApp {
     /// The document's explicit AutoSave switch choice. None follows the shared preference
     /// once the document has been saved here.
     autosave_choice: Option<bool>,
+    /// An explicit switch-off supersedes earlier requests to enable AutoSave after Save As.
+    autosave_off_revision: u64,
     /// The file on disk the document was read from or saved to. A document opened from bytes
     /// (`file.open` with `data`) only names a file, so the AutoSave switch can't cover it.
     read_from: Option<std::path::PathBuf>,
