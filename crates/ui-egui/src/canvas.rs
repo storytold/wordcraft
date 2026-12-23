@@ -222,7 +222,8 @@ pub struct CanvasState {
     /// The document's layout and the selection when the proofing rows were looked up: while the layout is still the
     /// same, so are the text and its proofing marks.
     context_basis: (std::sync::Weak<DocLayout>, wordcraft_engine::Selection),
-    /// Proofing rows went from the open context menu in the last pass: one of them may have had the keyboard.
+    /// Proofing rows went from the open context menu when it was last shown: a press on a row is forgotten then, and the
+    /// keyboard may have been on one.
     context_rows_went: bool,
     /// The right-click context menu is open (the mini toolbar stands down while it is).
     pub context_menu_open: bool,

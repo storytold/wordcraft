@@ -31,7 +31,9 @@ pub(super) fn context_suggestions(app: &mut WordApp, clicked: Option<Pos>) {
         let (a, b) = wordcraft_engine::cmd::review::thesaurus_word(&app.session, at)?;
         app.session.doc.para_at(&a)?.text.get(a.off..b.off).map(str::to_string)
     });
-    app.canvas.context_synonyms = app.session.run("review.thesaurus", &json!({"word": word})).ok().and_then(|v| v.get("synonyms").cloned());
+    let synonyms = app.session.run("review.thesaurus", &json!({"word": word})).ok().and_then(|v| v.get("synonyms").cloned());
+    // A word without synonyms has no row, so none can go.
+    app.canvas.context_synonyms = synonyms.filter(|words| words.as_array().is_some_and(|words| !words.is_empty()));
     app.canvas.context_text = paragraph_text(app, clicked.as_ref().unwrap_or(&app.session.sel.focus));
     app.canvas.context_click = clicked;
     app.canvas.context_basis = (Arc::downgrade(&app.session.layout()), app.session.sel.clone());
@@ -188,8 +190,12 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         let menu = if bar_visible { menu.companion(&mut bar) } else { menu };
         let _ = menu.show(ui, |ui, _cx| {
             if let Ok(mut app) = cell.try_borrow_mut() {
-                // The keyboard was on a row that has gone: the first one left gets it.
-                if rows_went && !craft::ui::runtime::focus::has_any(ui.ctx()) {
+                if app.canvas.context_rows_went {
+                    // A release runs the row with the pressed id, and the ids follow the order of the rows: that may be another
+                    // row by now. Other ids in this one pass, which egui runs again as the menu shrinks, make it forget the press.
+                    ui.push_id("rows went", |ui| rows(&mut app, ui));
+                } else if rows_went && !craft::ui::runtime::focus::has_any(ui.ctx()) {
+                    // The keyboard was on a row when some of them went: the first one left gets it.
                     let ctx = ui.ctx().clone();
                     let (page, _) = craft::ui::runtime::focus::request_first_in(&ctx, || {
                         rows(&mut app, ui);

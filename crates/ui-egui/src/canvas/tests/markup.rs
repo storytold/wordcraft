@@ -1559,6 +1559,55 @@ fn a_press_on_a_row_gives_no_other_row_the_keyboard() {
     assert!(h.query_all_by_role(egui::accesskit::Role::MenuItem).all(|n| !n.is_focused()), "no row has the keyboard");
 }
 
+/// Rows go from the menu between the press on a row and the release, or in the very pass of the
+/// release: the row that has the pressed one's place in the order by then does not run.
+#[test]
+fn a_press_on_a_row_runs_no_other_row_when_rows_go() {
+    let mut ran = Vec::new();
+    for row in ["hello", "Add to Dictionary", "Cut"] {
+        for at_once in [false, true] {
+            let mut h = text_window("The helo and wrld there.");
+            h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 4), focus: Pos::body(0, 17) });
+            h.state_mut().run("edit.copy", json!({})).unwrap();
+            let at = caret_point(&mut h, &Pos::body(0, 6));
+            right_click(&mut h, at);
+            let at = menu_entry(&h, row).expect("the row");
+            h.event(egui::Event::PointerMoved(at));
+            h.event(button(at, egui::PointerButton::Primary, true));
+            steps(&mut h, 2);
+            h.state_mut().run("edit.replaceAll", json!({"text": "helo", "with": "hello"})).unwrap();
+            if !at_once {
+                steps(&mut h, 2);
+            }
+            h.event(button(at, egui::PointerButton::Primary, false));
+            steps(&mut h, 3);
+            assert_menu(&h, &["hello", "Add to Dictionary"], false);
+            if !h.state().canvas.context_menu_open {
+                ran.push((row, at_once));
+            }
+        }
+    }
+    assert!(ran.is_empty(), "another row ran: {ran:?}");
+}
+
+/// A change that takes no row from the menu leaves a press on one alone: the word has no synonyms.
+#[test]
+fn a_press_on_a_row_counts_when_no_row_goes() {
+    let mut h = text_window("The dog and there it was.");
+    let at = caret_point(&mut h, &Pos::body(0, 13));
+    right_click(&mut h, at);
+    assert_menu(&h, &["Synonyms", "Ignore All"], false);
+    let at = menu_entry(&h, "Font…").expect("the row");
+    h.event(egui::Event::PointerMoved(at));
+    h.event(button(at, egui::PointerButton::Primary, true));
+    steps(&mut h, 2);
+    h.state_mut().run("edit.replaceAll", json!({"text": "it was", "with": "they were"})).unwrap();
+    steps(&mut h, 2);
+    h.event(button(at, egui::PointerButton::Primary, false));
+    steps(&mut h, 3);
+    assert!(h.state().modal_open(), "Font… ran");
+}
+
 /// The menu from the keyboard has no pointer: in a selection it is for the word at the caret, also
 /// after a right click on another word of it.
 #[test]
