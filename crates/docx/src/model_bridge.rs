@@ -502,6 +502,7 @@ fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
         }
     }
     let manifest = doc.passthrough.get(EMBEDDED_PARTS).cloned();
+    let custom_xml = doc.passthrough.get("wordcraft:customXml.roots").cloned();
     let referenced_elsewhere = |part: &str, ribbon_rel: bool| {
         let manifest_hit = manifest.as_deref().is_some_and(|m| {
             String::from_utf8_lossy(m).lines().any(|l| {
@@ -522,7 +523,13 @@ fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
                 !(f[0] == "P" && f[1] == wordcraft_doc::chat::RELATIONSHIP)
             }
         });
-        manifest_hit || roots_hit
+        let custom_xml_hit = custom_xml.as_deref().is_some_and(|m| {
+            String::from_utf8_lossy(m).lines().any(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                f.len() >= 3 && f[2] == part && (f[0] == "P" || f[0] == "D")
+            })
+        });
+        manifest_hit || roots_hit || custom_xml_hit
     };
     // The document chat (craft-collab `docs/chat.md`): modelled, never kept as a part as well.
     if let Some(target) = chat {
@@ -642,11 +649,11 @@ fn keep_modelled_part(
     content_type: &str,
     relationship: &str,
 ) -> Result<(), DocxError> {
-    let relationships = document
-        .passthrough
-        .get(crate::custom_ui::UNMODELLED_ROOTS)
+    let relationships: usize = [crate::custom_ui::UNMODELLED_ROOTS, "wordcraft:customXml.roots"]
+        .iter()
+        .filter_map(|key| document.passthrough.get(*key))
         .map(|v| String::from_utf8_lossy(v).lines().filter(|line| line.starts_with("P\t")).count())
-        .unwrap_or(0);
+        .sum();
     if relationships >= 1024 {
         return Err(DocxError::Xml(format!(
             "the writer would omit {part}: the root-relationship manifest already has {relationships} package relationships (limit 1024)"

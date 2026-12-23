@@ -264,6 +264,21 @@ mod install {
     }
 
     #[test]
+    fn publish_staged_refuses_to_replace_a_non_plugin_directory() {
+        let scratch = Scratch::new("publish-nonplugin");
+        let root = scratch.path().to_path_buf();
+        let live = root.join("notes.nonplugin");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("important.docx"), b"keep me").unwrap();
+        let new = br#"{"id":"notes.nonplugin","name":"New","run":{"command":"run.sh"}}"#.to_vec();
+        let staging = crate::install::stage(&zip(&[("plugin.json", &new, 0o644)]), &root).unwrap();
+        let err = crate::install::publish_staged(&staging).unwrap_err();
+        assert!(err.contains("not a plugin folder"), "{err}");
+        assert_eq!(std::fs::read(live.join("important.docx")).unwrap(), b"keep me");
+        assert!(staging.exists(), "refused publication leaves its staging folder");
+    }
+
+    #[test]
     fn publish_staged_refuses_when_another_writer_holds_the_swap_lock() {
         let scratch = Scratch::new("publish-contention");
         let root = scratch.path().to_path_buf();

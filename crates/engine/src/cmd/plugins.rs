@@ -211,7 +211,9 @@ pub fn install_requirements(s: &mut Session, plugin: &str, root: &std::path::Pat
                 wordcraft_plugin::install::clear_pending_consent(&dir)?;
                 let loaded = load_from(s, &dir).map_err(|e| e.to_string());
                 if loaded.is_err() {
-                    wordcraft_plugin::install::settle_update(&dir, false, token.as_deref());
+                    if wordcraft_plugin::install::settle_update(&dir, false, token.as_deref()) {
+                        let _ = load_from(s, &dir);
+                    }
                 }
                 loaded?;
                 Ok(json!({"id": m.id, "name": got.name, "version": got.version, "release": fetched.release}))
@@ -497,6 +499,7 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
     let start_doc = s.document_id();
     let baseline_doc = s.doc.clone();
     let baseline_sel = s.sel.clone();
+    let start_undo = s.undo_state();
     let command_undo_mark = s.undo_mark();
     let plugin = p::req_str(v, "plugin")?;
     let command = p::req_str(v, "command")?;
@@ -570,7 +573,9 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
         if is_switch && i + 1 == reply.commands.len() && s.document_id() == home && s.rev() != start_rev && !s.last_checkpoint_matches(&baseline_doc)
         {
             // Host edits made by the plugin before its reply, or by earlier reply commands, belong
-            // to the document being left: record the pre-command undo snapshot before the switch.
+            // to the document being left: replace any intermediate checkpoints with the single
+            // pre-command undo snapshot before the switch.
+            s.restore_undo(start_undo.clone());
             s.push_undo("Run Add-in Command", baseline_doc.clone(), baseline_sel.clone());
         }
         if let Err(e) = s.run(id, &params) {

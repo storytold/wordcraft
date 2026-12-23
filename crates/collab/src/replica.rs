@@ -532,6 +532,7 @@ impl Replica {
     /// Shares `doc`: builds the shared document from it (one transaction, origin `seed`).
     /// Returns the update (the whole document).
     pub fn seed(&mut self, doc: &Document, title: &str) -> Result<Vec<u8>, CollabError> {
+        reject_reserved_style_ids(doc)?;
         if !crate::schema::nesting_ok(doc) {
             return Err(CollabError::Other(format!("tables are nested deeper than the protocol's {}-level limit", crate::schema::MAX_DEPTH)));
         }
@@ -568,6 +569,7 @@ impl Replica {
     /// local origin. `join`: the change continues the last undo step (typing). Returns the update
     /// to send, `None` when nothing shared changed.
     pub fn commit(&mut self, cur: &Document, join: bool) -> Result<Option<Vec<u8>>, CollabError> {
+        reject_reserved_style_ids(cur)?;
         if !crate::schema::nesting_ok(cur) {
             return Err(CollabError::Other(format!("tables are nested deeper than the protocol's {}-level limit", crate::schema::MAX_DEPTH)));
         }
@@ -1508,6 +1510,13 @@ fn write_comments(txn: &mut TransactionMut, base: Option<&Document>, cur: &Docum
             }
         }
     }
+}
+
+fn reject_reserved_style_ids(doc: &Document) -> Result<(), CollabError> {
+    if doc.styles.styles.iter().any(|s| s.id == STYLE_DEFAULTS) {
+        return Err(CollabError::Other(format!("style id `{STYLE_DEFAULTS}` is reserved for document defaults")));
+    }
+    Ok(())
 }
 
 fn write_styles(txn: &mut TransactionMut, base: Option<&Document>, cur: &Document) {

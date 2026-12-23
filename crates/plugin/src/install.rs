@@ -287,10 +287,10 @@ pub fn publish_staged(staging: &Path) -> Result<PathBuf, String> {
     let had_target = target.exists();
     if had_target {
         let existing = std::fs::read_to_string(target.join("plugin.json")).ok().and_then(|t| Manifest::parse(&t).ok());
-        if let Some(existing) = existing
-            && existing.id != manifest.id
-        {
-            return Err(format!("{} already holds plugin {} (not {})", target.display(), existing.id, manifest.id));
+        match existing {
+            Some(existing) if existing.id == manifest.id => {}
+            Some(existing) => return Err(format!("{} already holds plugin {} (not {})", target.display(), existing.id, manifest.id)),
+            None => return Err(format!("{} is not a plugin folder; refusing to replace it", target.display())),
         }
         // Retire the predecessor registration before the live folder changes identity, so a
         // concurrent start cannot mix the old manifest with replacement files.
@@ -374,6 +374,12 @@ pub fn publication_token(dir: &Path) -> Option<String> {
     read_publication(dir).map(|(token, _)| token)
 }
 
+/// Whether this publication's startup was already recorded successful (cleanup may still be
+/// pending after lock contention).
+pub fn publication_settled(dir: &Path, token: &str) -> bool {
+    dir.parent().is_some_and(|root| root.join(format!(".settled-{token}")).exists())
+}
+
 /// Removes the pending-consent marker after the install decision commits loading the candidate.
 pub fn clear_pending_consent(dir: &Path) -> Result<(), String> {
     match std::fs::remove_file(dir.join(PENDING_CONSENT)) {
@@ -422,26 +428,94 @@ pub fn update_backup_exists(dir: &Path) -> bool {
 
 /// Settles the copy an update replaced: after a successful load remove it, after a failed one
 /// put it back (#8297). Binds settlement to the exact publication token under the swap lock, so a
-/// successor publication is never discarded or overwritten.
+/// successor publication is never discarded or overwritten. Records success/failure markers so a
+/// busy root lock defers cleanup/rollback to discovery instead of losing the obligation.
 pub fn settle_update(dir: &Path, loaded: bool, token: Option<&str>) -> bool {
-    let (Some(root), Some(_name)) = (dir.parent(), dir.file_name()) else { return false };
-    let Some(_swap) = swap_lock(root) else { return false };
+    let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else { return false };
     let Some((current, backup)) = read_publication(dir) else { return false };
     if token != Some(current.as_str()) {
         return false;
     }
-    let old = root.join(backup);
+    let old = root.join(&backup);
+    let settled = root.join(format!(".settled-{current}"));
+    let rollback = root.join(format!(".rollback-{current}"));
+    if loaded {
+        // Record the successful startup independently of backup cleanup.
+        let _ = std::fs::write(&settled, format!("{}\t{backup}", name.to_string_lossy()));
+        if let Some(_swap) = swap_lock_wait(root, std::time::Duration::from_secs(2)) {
+            if old.exists() {
+                let _ = std::fs::remove_dir_all(&old);
+            }
+            if !old.exists() {
+                let _ = std::fs::remove_file(&settled);
+            }
+        }
+        return false;
+    }
+    if settled.exists() {
+        // Startup already succeeded; never roll a later failure back over it, only retry cleanup.
+        if let Some(_swap) = swap_lock_wait(root, std::time::Duration::from_secs(2)) {
+            let _ = std::fs::remove_dir_all(&old);
+            if !old.exists() {
+                let _ = std::fs::remove_file(&settled);
+            }
+        }
+        return false;
+    }
     if !old.exists() {
         return false;
     }
-    if loaded {
-        let _ = std::fs::remove_dir_all(&old);
-        false
-    } else {
+    if let Some(_swap) = swap_lock_wait(root, std::time::Duration::from_secs(2)) {
         if dir.exists() {
             let _ = std::fs::remove_dir_all(dir);
         }
-        std::fs::rename(&old, dir).is_ok()
+        let ok = std::fs::rename(&old, dir).is_ok();
+        if ok {
+            let _ = std::fs::remove_file(&rollback);
+            let _ = std::fs::remove_file(&settled);
+        }
+        ok
+    } else {
+        let _ = std::fs::write(&rollback, format!("{}\t{backup}\t{current}", name.to_string_lossy()));
+        false
+    }
+}
+
+/// Processes deferred settlement markers under the held root swap lock.
+pub(crate) fn recover_settlements(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for e in entries.flatten() {
+        let fname = e.file_name();
+        let Some(fname) = fname.to_str() else { continue };
+        let (kind, token) = if let Some(t) = fname.strip_prefix(".settled-") {
+            (true, t)
+        } else if let Some(t) = fname.strip_prefix(".rollback-") {
+            (false, t)
+        } else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(e.path()) else {
+            let _ = std::fs::remove_file(e.path());
+            continue;
+        };
+        let parts: Vec<&str> = text.trim().split('\t').collect();
+        let (Some(id), Some(backup)) = (parts.first(), parts.get(1)) else {
+            let _ = std::fs::remove_file(e.path());
+            continue;
+        };
+        let target = root.join(id);
+        if let Some((current, _)) = read_publication(&target) {
+            if current == token {
+                let old = root.join(backup);
+                if kind {
+                    let _ = std::fs::remove_dir_all(&old);
+                } else if old.exists() {
+                    let _ = std::fs::remove_dir_all(&target);
+                    let _ = std::fs::rename(&old, &target);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(e.path());
     }
 }
 

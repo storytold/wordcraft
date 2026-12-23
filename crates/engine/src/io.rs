@@ -975,6 +975,15 @@ fn publish_no_replace(temp: &std::path::Path, path: &std::path::Path) -> std::io
     }
 }
 
+#[cfg(unix)]
+fn same_open_file(path: &std::path::Path, file: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(path), file.metadata()) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn write_checked_source(
     path: &std::path::Path,
@@ -1006,7 +1015,13 @@ fn write_checked_source(
         static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-        let temp = dir.join(format!(".wc-save-{}-{seq}.tmp", std::process::id()));
+        let mut random = [0u8; 8];
+        let suffix = if wordcraft_collab::random_bytes(&mut random).is_ok() {
+            random.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        } else {
+            format!("{seq:016x}")
+        };
+        let temp = dir.join(format!(".wc-save-{}-{suffix}.tmp", std::process::id()));
         let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(f) => f,
             Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -1021,11 +1036,22 @@ fn write_checked_source(
                 return Err(format!("{}: {e}", path.display()));
             }
         };
+        #[cfg(not(unix))]
         drop(file);
         let published = publish_no_replace(&temp, path);
         let _ = std::fs::remove_file(&temp);
         match published {
-            Ok(()) => return Ok(FileStamp::of(&meta)),
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    let same = same_open_file(path, &file);
+                    drop(file);
+                    if !same {
+                        return Err(format!("{}: the staged file was replaced before publication", path.display()));
+                    }
+                }
+                return Ok(FileStamp::of(&meta));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{} already exists", path.display())),
             Err(_) => {
                 // Last resort on filesystems without atomic no-replace rename or hard links

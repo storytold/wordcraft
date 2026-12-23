@@ -420,7 +420,7 @@ pub struct Plugin {
     /// Startup rollback restored the replaced files; reload the registration from them.
     rollback_reload: AtomicBool,
     /// This plugin was loaded over a replaced backup and owns settling that update.
-    update_backup: bool,
+    update_backup: AtomicBool,
     publication: Option<String>,
 }
 
@@ -438,8 +438,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Plugin {
     fn new(manifest: Manifest, dir: PathBuf) -> Plugin {
-        let update_backup = crate::install::update_backup_exists(&dir);
         let publication = crate::install::publication_token(&dir);
+        let update_backup =
+            crate::install::update_backup_exists(&dir) && !publication.as_deref().is_some_and(|t| crate::install::publication_settled(&dir, t));
         Plugin {
             manifest,
             state: Mutex::new((State::Idle, 0)),
@@ -452,7 +453,7 @@ impl Plugin {
             last_exited: AtomicU64::new(0),
             failure_counted: AtomicU64::new(0),
             rollback_reload: AtomicBool::new(false),
-            update_backup,
+            update_backup: AtomicBool::new(update_backup),
             publication,
         }
     }
@@ -702,7 +703,7 @@ impl Plugin {
 
     /// Starts the process and sends `initialize`. A failure counts.
     fn start(&self, failures: &mut u32, deadline: Option<std::time::Instant>) -> Result<Connection, String> {
-        let candidate = self.update_backup
+        let candidate = self.update_backup.load(Ordering::Relaxed)
             && self.publication.is_some()
             && self.is_update_candidate()
             && crate::install::publication_token(&self.dir) == self.publication;
@@ -755,6 +756,7 @@ impl Plugin {
         // First executable startup proof succeeded: only this loaded update candidate may settle
         // its backup; an old registration starting after unpack must leave it for the candidate.
         if candidate {
+            self.update_backup.store(false, Ordering::Relaxed);
             crate::install::settle_update(&self.dir, true, self.publication.as_deref());
         }
         Ok(conn)
@@ -1470,6 +1472,9 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
                 }
                 let _ = std::fs::rename(&backup, &target);
             }
+        }
+        if swap_guard.is_some() {
+            crate::install::recover_settlements(&root);
         }
         let Ok(entries) = std::fs::read_dir(&root) else { continue };
         let mut dirs: Vec<PathBuf> = entries
