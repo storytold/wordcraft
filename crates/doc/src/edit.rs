@@ -1051,32 +1051,32 @@ fn box_ids(p: &Paragraph) -> impl Iterator<Item = u32> + '_ {
     p.objects.iter().flat_map(InlineObject::text_boxes)
 }
 
-/// Remap media references in an inline object.
-fn remap_media_object(o: &mut InlineObject, map: &BTreeMap<String, String>, depth: usize) {
-    match o {
-        InlineObject::Image { media, .. } => {
-            if let Some(k) = map.get(media.as_str()) {
-                *media = k.clone();
+/// Remap media references in an inline object and in every group nested in it, however deep: a
+/// reference left on a key that was not adopted would name no media.
+fn remap_media_object(o: &mut InlineObject, map: &BTreeMap<String, String>) {
+    let mut todo = vec![o];
+    while let Some(o) = todo.pop() {
+        match o {
+            InlineObject::Image { media, .. } => {
+                if let Some(k) = map.get(media.as_str()) {
+                    *media = k.clone();
+                }
             }
-        }
-        InlineObject::Graphic { graphic, .. } => {
-            let mapped = |m: &str| map.get(m).filter(|k| k.as_str() != m);
-            if graphic.items.iter().any(|i| matches!(i, crate::graphic::GraphicItem::Image { media, .. } if mapped(media).is_some())) {
-                for i in &mut Arc::make_mut(graphic).items {
-                    if let crate::graphic::GraphicItem::Image { media, .. } = i
-                        && let Some(k) = map.get(media.as_str())
-                    {
-                        *media = k.clone();
+            InlineObject::Graphic { graphic, .. } => {
+                let mapped = |m: &str| map.get(m).filter(|k| k.as_str() != m);
+                if graphic.items.iter().any(|i| matches!(i, crate::graphic::GraphicItem::Image { media, .. } if mapped(media).is_some())) {
+                    for i in &mut Arc::make_mut(graphic).items {
+                        if let crate::graphic::GraphicItem::Image { media, .. } = i
+                            && let Some(k) = map.get(media.as_str())
+                        {
+                            *media = k.clone();
+                        }
                     }
                 }
             }
+            InlineObject::Group { children, .. } => todo.extend(children.iter_mut().map(|c| &mut c.obj)),
+            _ => {}
         }
-        InlineObject::Group { children, .. } if depth < MAX_BOX_DEPTH => {
-            for child in children {
-                remap_media_object(&mut child.obj, map, depth + 1);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -1101,7 +1101,7 @@ fn remap_media_block(b: &mut Block, map: &BTreeMap<String, String>) {
         match b {
             Block::Para(p) => {
                 for o in &mut p.objects {
-                    remap_media_object(o, map, 0);
+                    remap_media_object(o, map);
                 }
             }
             Block::Table(t) => {

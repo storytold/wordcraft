@@ -1977,6 +1977,48 @@ fn adopt_fragment_reuses_media_with_the_same_bytes() {
     assert!(d.media.contains_key(&tracked.media), "the picture a rejected change restores still resolves");
 }
 
+/// A picture inside groups nested deeper than the box depth limit is remapped like any other, so
+/// it does not name a key that was not adopted.
+#[test]
+fn adopt_fragment_remaps_pictures_in_deeply_nested_groups() {
+    let mut d = doc(&["destination"]);
+    d.media.insert("image1.png".into(), Arc::new(vec![1, 1, 1]));
+    let image = || InlineObject::Image {
+        media: "image99.png".into(),
+        w: 10.0,
+        h: 10.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    let mut nested = image();
+    for _ in 0..12 {
+        nested = InlineObject::Group {
+            w: 10.0,
+            h: 10.0,
+            ch_w: 10.0,
+            ch_h: 10.0,
+            float: Default::default(),
+            children: vec![crate::para::GroupChild { x: 0.0, y: 0.0, obj: nested }],
+            canvas: None,
+        };
+    }
+    let mut p = Paragraph::with_text(&format!("{0}{0}", crate::para::OBJ), CharProps::default());
+    p.objects.push(image());
+    p.objects.push(nested);
+    let media = std::collections::BTreeMap::from([("image99.png".to_string(), Arc::new(vec![1, 1, 1]))]);
+
+    let out = d.adopt_fragment(&Fragment { blocks: vec![Block::Para(p)], media, ..Default::default() });
+    assert_eq!(d.media.len(), 1, "the same bytes are not stored twice");
+    let mut o = &out[0].as_para().unwrap().objects[1];
+    while let InlineObject::Group { children, .. } = o {
+        o = &children[0].obj;
+    }
+    assert!(matches!(o, InlineObject::Image { media, .. } if d.media.contains_key(media)), "the deepest picture resolves");
+}
+
 /// #6900: `adopt_lists` maps another document's list references onto this document's lists: a
 /// list with the same definition takes this document's id, one this document lacks is copied in
 /// with a fresh id (its definition reused when there is one), and a reference to no list of the
