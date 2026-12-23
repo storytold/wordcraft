@@ -4,7 +4,7 @@ use super::diagram_test_font;
 use super::times_twin_fallback::test_env;
 use crate::Document;
 use crate::fields::FieldCtx;
-use crate::para::{Line, layout_para_in};
+use crate::para::{Grid, Line, ParaEnv, layout_para_in};
 use wordcraft_doc::props::LineSpacing;
 use wordcraft_doc::{CharProps, Paragraph};
 use wordcraft_fonts::FontDb;
@@ -138,5 +138,25 @@ fn the_boxs_font_has_the_same_line_by_its_other_names() {
             let got = height(&db, font);
             assert!((got - want).abs() < 0.01, "{font}, {case}: a line of {got} pt, {want} pt as MS Gothic");
         }
+    }
+}
+
+/// Japanese documents set body text and headings in the font too, often on a document grid.
+#[test]
+fn plain_text_in_the_boxs_font_has_the_boxs_line() {
+    crate::test_fonts();
+    let db = with_ms_gothic("ＭＳ ゴシック");
+    let (doc, fields) = (Document::new(), FieldCtx::default());
+    let height = |text: &str, font: &str, size: f32, grid: Grid| {
+        let mut para = Paragraph::with_text(text, CharProps { size: Some(size), ..chars(font) });
+        para.props.line_spacing = Some(LineSpacing::Multiple(1.0));
+        layout_para_in(&para, &ParaEnv { grid, ..test_env(&doc, &fields) }, &db).lines[0].height
+    };
+    let row = 18.0;
+    // On the grid a line takes whole rows. The font's one em would fit in one row at both sizes.
+    for (size, rows) in [(11.0, 1.0), (14.0, 2.0)] {
+        let text = |grid| height("\u{3FF21}", "ＭＳ ゴシック", size, grid);
+        assert_eq!(text(Grid::default()), height("☐", "MS Gothic", size, Grid::default()), "{size} pt");
+        assert_eq!(text(Grid { line: Some(row), ..Default::default() }), rows * row, "{size} pt, on a grid with rows of {row} pt");
     }
 }

@@ -141,8 +141,8 @@ font (MS Gothic by default, [MS-DOCX] 2.6.3.28) isn't installed changed font whe
 (#7863). Without a listed face that has all three, the ordinary fallback is unchanged. In bold or
 italic text, the family's bold or italic face draws the boxes only when it has all three too. In
 its line, a box in MS Gothic (ＭＳ ゴシック in Japanese documents) counts as 1.3 em tall, whichever
-face draws it and also where that font is installed (`tests::check_box_line`). A face the document
-embeds under either name that isn't one em tall keeps its own metrics. Exactly spaced lines, and
+face draws it and also where that font is installed (`tests::check_box_line`). A face embedded or
+installed under either name that isn't one em tall keeps its own metrics. Exactly spaced lines, and
 boxes in another font, take the metrics of the face that draws the box. Chart and SmartArt
 labels use the same symbol face as body text when only ballot boxes are missing across the graphic.
 If any other character is missing, the graphic uses its usual fallback ranking (#8506).
@@ -714,7 +714,7 @@ The front-of-text opt-out is retained from the earlier implementation; this patc
 | 2026-12-03 | trivial | The check for an installed East Asian font without ideographs (#6591) reads a run's `w:eastAsiaTheme` slot over an inherited `w:eastAsia` name, so a theme slot no longer inherits the named font's lack of ideographs (#8697). Not measured in Word |
 | 2026-10-15 | trivial | Mixed-direction lines: Latin text with digits, hyphens, spaces, full stops and commas after a Persian or Arabic word reads as typed ("2-naphthol", "Windows 11"), as in Word, in right-to-left and left-to-right paragraphs, instead of "naphthol-2" (#2150) |
 | 2026-11-03 | trivial | Before compatibility mode 15, a start-aligned, non-floating table nested in a cell places its edge at the cell's text as in mode 15, offset by its indent plus half its left border's width (measured in Word for Windows, modes 14 and 15); a left-to-right floating one placed without horizontal alignment still moves out by its margin (unverified in Word), centre- or end-aligned ones follow their alignment; a table outside cells, a text box's too, still moves out by its first cell's margin (`layout::tests::nested_table`) |
-| 2026-12-22 | trivial | Text in MS Gothic (ＭＳ ゴシック in Japanese documents), the font of a check box's symbols, has a line of 1.3 em whether or not the font is installed, except at exact spacing, for text drawn in another East Asian font, and for a face the document embeds under that name that isn't one em tall. The line took the height of the face that drew the box, so a form's lines stood closer together or further apart depending on the computer's symbol fonts. Tuned against measurements of a proprietary word processor's output of one of our own documents (`tests::check_box_line`) |
+| 2026-12-22 | trivial | Text in MS Gothic (ＭＳ ゴシック in Japanese documents), the font of a check box's symbols, counts as 1.3 em tall in its line, before line spacing and the document grid, whether or not the font is installed, except at exact spacing, for text drawn in another East Asian font, and for a face embedded or installed under either name that isn't one em tall. The line took the height of the face that drew the box, so a form's lines stood closer together or further apart depending on the computer's symbol fonts. Tuned against measurements of a proprietary word processor's output of one of our own documents (`tests::check_box_line`) |
 
 Maintenance on 2026-10-12 retains current tracked-deletion, endnote, footer-total, text-box
 and balloon layout while supplying explicit cell identity at every box call. The native Word
