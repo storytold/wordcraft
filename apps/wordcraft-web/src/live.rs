@@ -1331,6 +1331,10 @@ impl Live {
             self.out.push(Action::Status(tl!("This document is view only").to_string()));
             return;
         }
+        if matches!(self.phase, Phase::Closed | Phase::Expired) {
+            self.out.push(Action::Status(tl!("This live session has ended: use File > Save As to keep this document").to_string()));
+            return;
+        }
         let mut msg = json!({"type": "saveNow"});
         if self.copied {
             msg["force"] = json!(true);

@@ -283,9 +283,15 @@ fn editor_of(app: &mut WordApp, module: Option<&str>, plugin: Option<&str>) -> E
     let params = plugin.map_or_else(|| json!({}), |p| json!({"plugin": p}));
     match app.session.run("developer.modules", &params) {
         Ok(r) => {
-            let entries = r.get("modules").and_then(Value::as_array).cloned().unwrap_or_default();
+            let entries = match r.get("modules").and_then(Value::as_array) {
+                Some(a) => a.clone(),
+                None => {
+                    e.error = Some("the provider returned a malformed module list".into());
+                    Vec::new()
+                }
+            };
             let mut modules = Vec::with_capacity(entries.len());
-            let mut bad = None;
+            let mut bad = r.get("modules").and_then(Value::as_array).is_none().then(|| "the provider returned a malformed module list".to_string());
             for m in entries {
                 match (m.get("name").and_then(Value::as_str), m.get("kind").and_then(Value::as_str), m.get("source").and_then(Value::as_str)) {
                     (Some(name), Some(kind), Some(source)) => modules.push((name.to_string(), kind.to_string(), source.to_string())),

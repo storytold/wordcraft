@@ -122,7 +122,7 @@ impl Ribbon {
             for gi in emptied.into_iter().rev() {
                 t.groups.remove(gi);
             }
-            if touched && t.groups.is_empty() {
+            if touched && t.groups.is_empty() && !(t.builtin.is_some() && !t.label.is_empty()) {
                 empty_tabs.push(ti);
             }
         }

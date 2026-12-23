@@ -1581,6 +1581,7 @@ fn handle(s: &mut Session, p: Pushed) -> bool {
                 method.as_str()
             };
             let sync2 = method == "collab/sync2";
+            let had_changes = r.replica.has_changes();
             match unseal(r, sealed_as, text).and_then(|u| if sync2 { r.replica.apply_sync2(&u) } else { r.replica.apply_update(&u) }) {
                 Ok(()) => true,
                 Err(e) => {
@@ -1593,7 +1594,7 @@ fn handle(s: &mut Session, p: Pushed) -> bool {
                         }
                         CollabError::TooLarge(_) => {
                             too_large(r);
-                            if !sync2 {
+                            if !sync2 || had_changes {
                                 r.refresh_on_refusal = true;
                             }
                         }

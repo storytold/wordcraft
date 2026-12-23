@@ -322,8 +322,13 @@ fn fragment_unrepresentable<T: ReadTxn, F: XmlFragment>(txn: &T, f: &F, depth: u
     for (_, el) in block_slots(txn, f) {
         match tag_of(&el) {
             Some("p") => {
+                let mut texts = 0;
                 for c in el.children(txn) {
                     let XmlOut::Text(t) = c else { continue };
+                    texts += 1;
+                    if texts > 1 {
+                        return true;
+                    }
                     for d in t.diff(txn, YChange::identity) {
                         match d.insert {
                             Out::Any(Any::String(s)) => {
@@ -332,7 +337,7 @@ fn fragment_unrepresentable<T: ReadTxn, F: XmlFragment>(txn: &T, f: &F, depth: u
                                 }
                             }
                             Out::Any(other) if from_json::<InlineObject>(to_json(&other)).is_none() => return true,
-                            _ => {}
+                            _ => return true,
                         }
                     }
                 }

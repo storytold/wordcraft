@@ -512,6 +512,15 @@ impl Session {
             {
                 std::sync::Arc::make_mut(last).formatting_only = true;
             }
+            if !no_op
+                && !pushed
+                && let Some((doc, ..)) = before_doc
+                && self.document_id == document_id_before
+                && !doc.same_content(&self.doc)
+                && let Some(last) = self.history.last_mut()
+            {
+                std::sync::Arc::make_mut(last).formatting_only = false;
+            }
         }
         self.clamp_selection();
         let mut ime_outcome = self.ime_edit_outcome;

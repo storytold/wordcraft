@@ -501,15 +501,33 @@ fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
             }
         }
     }
+    let manifest = doc.passthrough.get(EMBEDDED_PARTS).cloned();
+    let referenced_elsewhere = |part: &str, ribbon_rel: bool| {
+        let manifest_hit = manifest.as_deref().is_some_and(|m| {
+            String::from_utf8_lossy(m).lines().any(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                f.len() >= 5 && f[0] == "R" && f[4] == part && !(ribbon_rel && crate::custom_ui::is_ribbon_rel(f[3]))
+            })
+        });
+        let roots_hit = String::from_utf8_lossy(&roots).lines().any(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            f.len() >= 3 && f[0] == "P" && f[2] == part && !(ribbon_rel && crate::custom_ui::is_ribbon_rel(f[1]))
+        });
+        manifest_hit || roots_hit
+    };
     // The document chat (craft-collab `docs/chat.md`): modelled, never kept as a part as well.
     if let Some(target) = chat {
-        if let Some(bytes) = doc.passthrough.get(&target) {
-            match wordcraft_doc::chat::Chat::from_part_bytes(bytes) {
-                Ok(chat) => doc.chat = Arc::new(chat),
-                Err(e) => log::warn!("docx: ignoring the chat part {target}: {e}"),
+        if referenced_elsewhere(&target, false) {
+            log::info!("docx: keeping chat part {target} opaque: another relationship also targets it");
+        } else {
+            if let Some(bytes) = doc.passthrough.get(&target) {
+                match wordcraft_doc::chat::Chat::from_part_bytes(bytes) {
+                    Ok(chat) => doc.chat = Arc::new(chat),
+                    Err(e) => log::warn!("docx: ignoring the chat part {target}: {e}"),
+                }
             }
+            drop_kept_part(doc, &target);
         }
-        drop_kept_part(doc, &target);
     }
     if ribbons.is_empty() {
         return;
@@ -517,7 +535,6 @@ fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
     // The document's ribbon (tabs, groups, macro buttons), modelled when that is all it holds:
     // the Office 2010 part wins over the Office 2007 one. A part with relationships of its own
     // (pictures) isn't only tabs, groups and buttons.
-    let manifest = doc.passthrough.get(EMBEDDED_PARTS).cloned();
     let own_rels = |part: &str| {
         manifest
             .as_deref()
@@ -525,20 +542,7 @@ fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
     };
     // A ribbon part targeted by any non-ribbon relationship elsewhere in the package cannot be
     // removed without losing that relationship: keep every ribbon in passthrough in that case.
-    let referenced_elsewhere = |part: &str| {
-        let manifest_hit = manifest.as_deref().is_some_and(|m| {
-            String::from_utf8_lossy(m).lines().any(|l| {
-                let f: Vec<&str> = l.split('\t').collect();
-                f.len() >= 5 && f[0] == "R" && f[4] == part && !crate::custom_ui::is_ribbon_rel(f[3])
-            })
-        });
-        let roots_hit = String::from_utf8_lossy(&roots).lines().any(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
-            f.len() >= 3 && f[0] == "P" && f[2] == part && !crate::custom_ui::is_ribbon_rel(f[1])
-        });
-        manifest_hit || roots_hit
-    };
-    if ribbons.iter().any(|p| referenced_elsewhere(p)) {
+    if ribbons.iter().any(|p| referenced_elsewhere(p, true)) {
         return;
     }
     let chosen = ribbons.iter().find(|t| doc.passthrough.get(t.as_str()).is_some_and(|b| crate::custom_ui::is_v14(b))).or_else(|| ribbons.first());
@@ -551,6 +555,10 @@ fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
         None => return,
     };
     let Some(ribbon) = ribbon else { return };
+    // Removing any other ribbon copy must not discard content the model cannot represent.
+    if ribbons.iter().any(|part| part != chosen && doc.passthrough.get(part.as_str()).is_some_and(|b| crate::custom_ui::parse_exact(b).is_none())) {
+        return;
+    }
     if !ribbon.is_empty() {
         doc.ribbon = Some(ribbon);
     }

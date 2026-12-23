@@ -142,7 +142,7 @@ fn shift_pos(pos: &mut Pos, edit: &Edit, at_end: bool) {
         if pos.path == *from {
             pos.path = at.clone();
             pos.off = if pos.off < *from_off { *at_start } else { *at_after + (pos.off - *from_off) };
-        } else if pos.path == *at && pos.off >= *at_start && pos.off < *from_off {
+        } else if pos.path == *at && pos.off >= *at_start {
             pos.off = *at_start;
         }
     }

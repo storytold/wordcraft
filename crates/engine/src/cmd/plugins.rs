@@ -416,6 +416,7 @@ fn context(s: &Session) -> Value {
 fn refused(id: &str) -> bool {
     id.starts_with("plugins.")
         || id.starts_with("office.")
+        || id.starts_with("collab.")
         || matches!(
             id,
             "edit.undo"
