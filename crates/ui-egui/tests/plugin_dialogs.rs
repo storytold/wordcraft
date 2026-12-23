@@ -48,9 +48,14 @@ fn main() {
         }
     }
     if std::env::args().any(|a| a == "--list") {
-        for (name, _) in tests {
-            println!("{name}: test");
+        if !std::env::args().any(|a| a == "--ignored") {
+            for (name, _) in tests {
+                println!("{name}: test");
+            }
         }
+        return;
+    }
+    if std::env::args().any(|a| a == "--ignored") {
         return;
     }
     for (name, t) in tests {

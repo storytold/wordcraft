@@ -100,7 +100,7 @@ pub fn track(app: &mut WordApp) {
     let (seen_doc, seen_last, seen_cleared) = st.seen.clone();
     if seen_doc != doc || seen_cleared != cleared {
         let switching = seen_doc != doc;
-        if switching && seen_doc != 0 && seen_cleared == cleared {
+        if switching && seen_doc != 0 {
             st.states.insert(seen_doc, (st.seen.clone(), st.seen_ids.clone(), st.unread, st.flash_until));
         }
         // Another document, or the chat was cleared: restore that document's state or start
@@ -622,7 +622,7 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     if std::mem::take(&mut app.collab.chat.focus_input) {
         resp.request_focus();
     }
-    if app.collab.chat.draft != before && !app.collab.chat.draft.is_empty() {
+    if app.collab.chat.draft != before && !app.collab.chat.draft.is_empty() && app.session.active_room().is_some() {
         if app.collab.chat.typed_at == 0.0 {
             let _ = app.session.run("chat.typing", &json!({"typing": true}));
         }

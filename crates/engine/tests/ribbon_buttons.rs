@@ -30,6 +30,7 @@ fn main() {
     let mut want: Option<String> = None;
     let mut option: Option<String> = None;
     let mut skips: Vec<String> = Vec::new();
+    let mut exact = false;
     for a in std::env::args().skip(1) {
         if let Some(opt) = option.take() {
             if opt == "--skip" {
@@ -37,6 +38,8 @@ fn main() {
             }
         } else if let Some(name) = a.strip_prefix("--skip=") {
             skips.push(name.to_string());
+        } else if a == "--exact" {
+            exact = true;
         } else if a.starts_with('-') {
             if matches!(a.as_str(), "--test-threads" | "--skip" | "--format" | "--color" | "--logfile") {
                 option = Some(a);
@@ -45,7 +48,10 @@ fn main() {
             want = Some(a);
         }
     }
-    let selected = |name: &str| want.as_deref().is_none_or(|w| w == name) && !skips.iter().any(|s| s == name);
+    let selected = |name: &str| {
+        want.as_deref().is_none_or(|w| if exact { w == name } else { name.contains(w) })
+            && !skips.iter().any(|s| if exact { s == name } else { name.contains(s) })
+    };
     // Discovery, not a run: nextest's `--list --ignored` asks which tests are ignored, and none of
     // these are, so that listing answers empty instead of marking them all skipped (#8297).
     if std::env::args().any(|a| a == "--list") {
@@ -63,7 +69,7 @@ fn main() {
         return;
     }
     for (name, t) in tests {
-        if want.as_deref().is_some_and(|w| w != name) || skips.iter().any(|s| s == name) {
+        if !selected(name) {
             continue;
         }
         t();
