@@ -37,7 +37,7 @@ pub(crate) enum Command {
     Info(FileArgs),
     /// The plain text
     #[command(after_help = EXIT_STATUS)]
-    Text(FileArgs),
+    Text(TextArgs),
     /// The document structure (JSON)
     #[command(after_help = EXIT_STATUS)]
     Inspect(FileArgs),
@@ -105,6 +105,15 @@ pub(crate) struct FileArgs {
     pub(crate) file: PathBuf,
     #[command(flatten)]
     pub(crate) open: Password,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct TextArgs {
+    #[command(flatten)]
+    pub(crate) input: FileArgs,
+    /// Include active headers and footers, their visible text boxes, and comments, with labels.
+    #[arg(long)]
+    pub(crate) include_stories: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -375,7 +384,8 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Cli, clap::Error> {
 fn password_precedence(command: &mut Command, sub: &ArgMatches) -> Result<(), clap::Error> {
     let open = match command {
         Command::Convert(a) => &mut a.open,
-        Command::Info(a) | Command::Text(a) | Command::Inspect(a) => &mut a.open,
+        Command::Info(a) | Command::Inspect(a) => &mut a.open,
+        Command::Text(a) => &mut a.input.open,
         Command::Render(a) => &mut a.open,
         Command::Run(a) => &mut a.open,
         _ => return Ok(()),

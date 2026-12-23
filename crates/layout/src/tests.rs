@@ -14,6 +14,7 @@ mod combining_marks;
 mod complex;
 mod float_space_before;
 mod float_top;
+mod footer_legacy_float;
 mod grid;
 mod header_legacy_float;
 mod inline_table_wrap;
@@ -1323,6 +1324,81 @@ fn reading_layout_reflows_into_viewport_height_pages_without_changing_print_layo
     assert!(spaced.pages.len() > read.pages.len(), "reader-only line spacing repaginates text");
     let invalid = layout(&d, &mut LayoutCache::new(), &LayoutOptions { web_width: f32::NAN, read_height: f32::INFINITY, ..opts });
     assert!(invalid.pages.iter().all(|p| p.w.is_finite() && p.h.is_finite()));
+}
+
+/// A wide inline diagram fits a reading column, including the drawing at its far edge (#4606).
+#[test]
+fn reading_layout_fits_a_wide_inline_diagram() {
+    crate::test_fonts();
+    use wordcraft_doc::graphic::{Graphic, GraphicItem, GraphicKind};
+    use wordcraft_doc::props::Rgb;
+    let (w, h) = (420.0, 210.0);
+    let graphic = Graphic {
+        kind: GraphicKind::Diagram,
+        w,
+        h,
+        items: vec![GraphicItem::Shape {
+            rect: [w - 60.0, 0.0, 60.0, h],
+            kind: wordcraft_doc::para::ShapeKind::Rectangle,
+            fill: Some(Rgb::BLACK),
+            stroke: None,
+            stroke_width: 0.0,
+        }],
+        ..Default::default()
+    };
+    let mut doc = Document::from_text("\n\nAfter the diagram.");
+    let at = Pos::body(0, 0);
+    doc.insert_object(
+        &at,
+        InlineObject::Graphic { w, h, alt: "Diagram".into(), float: Default::default(), graphic: Arc::new(graphic) },
+        &Default::default(),
+    )
+    .unwrap();
+    // A picture that already fits should keep its size.
+    let small = Pos::body(1, 0);
+    doc.insert_object(&small, picture(90.0, 45.0, Default::default()), &Default::default()).unwrap();
+    let original = doc.clone();
+    let print = lay(&doc);
+    let authored = print.object(&at, 0).unwrap().rect;
+    let opts = LayoutOptions { view: ViewMode::Read, web_width: 300.0, read_height: 600.0, ..Default::default() };
+    let read = layout(&doc, &mut LayoutCache::new(), &opts);
+    let fitted = read.object(&at, 0).unwrap().rect;
+    let body = read.pages[0].body;
+    assert!(fitted.x >= body.x - 0.5 && fitted.right() <= body.right() + 0.5, "diagram {fitted:?} inside column {body:?}");
+    assert!(fitted.w < authored.w && (fitted.w / fitted.h - authored.w / authored.h).abs() < 0.01);
+    let drawn = flat(display::page_display(&doc, &read.pages[0], &Default::default()));
+    let edge = drawn.iter().find_map(|draw| if let display::Draw::Shape { rect, .. } = draw { Some(*rect) } else { None }).unwrap();
+    assert!((edge.right() - fitted.right()).abs() < 0.5 && edge.right() <= body.right() + 0.5, "diagram's last shape is visible: {edge:?}");
+    assert_eq!(read.object_at(0, edge.x + edge.w / 2.0, edge.y + edge.h / 2.0, 0.0).unwrap().pos(), at);
+    let small_print = print.object(&small, 0).unwrap().rect;
+    let small_read = read.object(&small, 0).unwrap().rect;
+    assert_eq!((small_read.w, small_read.h), (small_print.w, small_print.h));
+    let after = read.caret(&Pos::body(2, 0)).unwrap();
+    assert!(after.page > 0 || after.top >= small_read.bottom() - 0.5);
+    assert_eq!(doc, original);
+}
+
+/// The same-width Print and Read layouts must not reuse one another's sized inline objects.
+#[test]
+fn reading_layout_refits_inline_pictures_when_switching_views() {
+    crate::test_fonts();
+    let mut doc = Document::new();
+    doc.last_section.page_w = 300.0;
+    doc.last_section.margin_left = 18.0;
+    doc.last_section.margin_right = 18.0;
+    let at = Pos::body(0, 0);
+    doc.insert_object(&at, picture(420.0, 210.0, Default::default()), &Default::default()).unwrap();
+    let mut cache = LayoutCache::new();
+    let print = layout(&doc, &mut cache, &Default::default());
+    let print_rect = print.object(&at, 0).unwrap().rect;
+    let opts = LayoutOptions { view: ViewMode::Read, web_width: 300.0, read_height: 600.0, ..Default::default() };
+    let read = layout(&doc, &mut cache, &opts);
+    let fitted = read.object(&at, 0).unwrap().rect;
+    assert_eq!(read.pages[0].body.w, print.pages[0].body.w);
+    assert!(print_rect.right() > print.pages[0].body.right(), "oversized authored picture crosses the print margin");
+    assert!(fitted.right() <= read.pages[0].body.right() + 0.5 && fitted.w < print_rect.w);
+    let printed_again = layout(&doc, &mut cache, &Default::default()).object(&at, 0).unwrap().rect;
+    assert_eq!(printed_again, print_rect);
 }
 
 #[test]
@@ -11318,6 +11394,32 @@ fn top_and_bottom_float_pushes_its_own_first_line_down() {
     assert!((c.top - top).abs() < 2.0, "{c:?} vs {top}");
 }
 
+/// #6352: top and bottom effect extents leave the same vertical room for text as equal
+/// distances from text, even when the shape is fixed on the page rather than moving with text.
+#[test]
+fn floating_effect_extents_keep_text_clear_above_and_below() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    let positions = |wrap, mode, top, bottom, effect| {
+        let mut d = Document::from_text(&"Text near a floating object. ".repeat(80));
+        d.settings.compat_mode = Some(mode);
+        let width = d.last_section.text_width();
+        let f =
+            Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Page, y: 170.0, dist_top: top, dist_bottom: bottom, effect, ..Default::default() };
+        d.insert_object(&Pos::body(0, 0), rect_shape(width, 100.0, f), &Default::default()).unwrap();
+        lines_on(&lay(&d), 0)
+    };
+    for wrap in [Wrap::Square, Wrap::TopAndBottom] {
+        for mode in [14, wordcraft_doc::COMPAT_MODE_CURRENT] {
+            let plain = positions(wrap, mode, 0.0, 0.0, [0.0; 4]);
+            let distances = positions(wrap, mode, 17.0, 21.0, [0.0; 4]);
+            let extents = positions(wrap, mode, 0.0, 0.0, [0.0, 17.0, 0.0, 21.0]);
+            assert_ne!(plain, distances, "{wrap:?}, mode {mode}: vertical clearance changes the layout");
+            assert_eq!(extents, distances, "{wrap:?}, mode {mode}: effect extents require the same clearance as distances");
+        }
+    }
+}
+
 /// #7143: a Top-and-Bottom rectangle anchored to one paragraph that ends inside the *next*
 /// paragraph's space before (or reaches into its first line) pushes that paragraph down to the
 /// rectangle's bottom **plus** the space before. A rectangle in the previous paragraph's space
@@ -12445,6 +12547,28 @@ fn wrap_area_uses_each_distance() {
     let (r, tb, ..) = wrap_area(Rect::new(0.0, 0.0, 10.0, 10.0), &hostile, None).unwrap();
     assert!(r.w.is_finite() && r.h.is_finite() && tb, "{r:?}");
     assert!(wrap_area(Rect::new(0.0, 0.0, 10.0, 10.0), &Float { wrap: Wrap::BehindText, ..Default::default() }, None).is_none());
+}
+
+/// #6352: square and top-and-bottom wrap areas include the stored effect extents on each
+/// side, in addition to the distances from text. Tight and Through still follow their contour.
+#[test]
+fn floating_effect_extents_extend_only_rectangular_wrapping() {
+    use wordcraft_doc::para::{Float, Wrap};
+    let rect = Rect::new(30.0, 40.0, 100.0, 50.0);
+    let effect = [7.0, 13.0, 17.0, 19.0];
+    for wrap in [Wrap::Square, Wrap::TopAndBottom, Wrap::Tight, Wrap::Through] {
+        let plain = Float { wrap, dist: 9.0, dist_top: 3.0, dist_bottom: 5.0, ..Default::default() };
+        let base = wrap_area(rect, &plain, None).unwrap().0;
+        let expanded = wrap_area(rect, &Float { effect, ..plain }, None).unwrap().0;
+        if matches!(wrap, Wrap::Square | Wrap::TopAndBottom) {
+            assert!((base.x - expanded.x - effect[0]).abs() < 0.01);
+            assert!((base.y - expanded.y - effect[1]).abs() < 0.01);
+            assert!((expanded.right() - base.right() - effect[2]).abs() < 0.01);
+            assert!((expanded.bottom() - base.bottom() - effect[3]).abs() < 0.01);
+        } else {
+            assert_eq!(expanded, base, "{wrap:?} ignores the effect extent");
+        }
+    }
 }
 
 #[test]
@@ -14221,6 +14345,64 @@ fn autofit_sizes_columns_by_their_content() {
     assert_eq!(n, 1, "the word is broken over {n} lines");
 }
 
+/// #11535: empty unnumbered paragraphs contribute margins, but their indents alone
+/// cannot squeeze adjacent text columns. A labelled empty list item still needs room.
+#[test]
+fn autofit_empty_cell_indents_do_not_squeeze_text_columns() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{NumRef, ParaProps};
+    use wordcraft_doc::styles::{Style, StyleKind};
+
+    let dimensions = |indent: f32, listed: bool, label: &str| {
+        let mut d = Document::from_text("After");
+        let mut t = Table::new(1, 4, 468.0);
+        let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+        Arc::make_mut(&mut d.styles).upsert(Style {
+            id: "CalendarList".into(),
+            name: "Calendar List".into(),
+            kind: StyleKind::Paragraph,
+            para: ParaProps { numbering: Some(NumRef { num, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+        for (i, cell) in t.rows[0].cells.iter_mut().enumerate() {
+            cell.props.width = None;
+            let mut p = Paragraph::with_text(if i == 3 { label } else { "" }, Default::default());
+            if i < 3 {
+                p.props.indent_left = Some(indent);
+                p.props.indent_right = Some(indent / 2.0);
+                if listed {
+                    p.props.style = Some("CalendarList".into());
+                }
+            }
+            cell.blocks = vec![wordcraft_doc::para_block(p)];
+        }
+        let measured = crate::measure_table_columns(&d, &t);
+        d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+        let layout = lay(&d);
+        let widths: Vec<_> = layout.pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Placed::Cell { rect, table, .. } if table == &Path::top(0) => Some(rect.w),
+                _ => None,
+            })
+            .collect();
+        let lines = para_at(&layout, &[0, 0, 3, 0])[0].2;
+        (widths, lines, measured)
+    };
+
+    let label = "A calendar label that should fit on one line";
+    let baseline = dimensions(0.0, false, label);
+    let indented = dimensions(120.0, false, label);
+    assert_eq!(baseline.1, 1, "the label fits on an ordinary table");
+    assert_eq!(indented.0, baseline.0, "empty cells have the same laid-out widths with or without indents");
+    assert_eq!(indented.1, baseline.1, "the label continues to fit");
+    assert_eq!(indented.2, baseline.2, "AutoFit to Contents uses the same content widths");
+    assert_eq!(dimensions(120.0, false, "").0, dimensions(0.0, false, "").0, "an entirely empty table keeps its grid");
+    let listed = dimensions(120.0, true, label);
+    assert!(listed.0[0] > indented.0[0] && listed.2[0].0 > indented.2[0].0, "empty numbered cells still need room for their label and indent");
+}
+
 #[test]
 fn autofit_handles_spanning_cells_long_words_and_empty_tables() {
     crate::test_fonts();
@@ -15568,12 +15750,13 @@ fn tight_wrap_follows_an_ellipse() {
 /// #6316: how many of seven empty paragraphs (the first anchoring a 200pt-tall rectangle at the
 /// column's left with `wrap`) go in the `free` points it leaves on its right (column edge to its
 /// wrap area, 9pt from text included), in compatibility mode `mode`.
-fn empty_lines_beside(wrap: wordcraft_doc::para::Wrap, free: f32, mode: u32) -> usize {
+fn empty_lines_beside(wrap: wordcraft_doc::para::Wrap, free: f32, mode: u32, right_effect: f32) -> usize {
     use wordcraft_doc::para::{Anchor, Float, ShapeKind};
     let w = 468.0 - 9.0 - free;
     let mut d = Document::from_text("");
     d.settings.compat_mode = Some(mode);
-    let float = Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: 9.0, ..Default::default() };
+    let float =
+        Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: 9.0, effect: [0.0, 0.0, right_effect, 0.0], ..Default::default() };
     let shape = InlineObject::Shape {
         kind: ShapeKind::Rectangle,
         w,
@@ -15607,8 +15790,8 @@ fn text_goes_beside_a_float_in_an_18pt_gap() {
     use wordcraft_doc::para::Wrap;
     let current = wordcraft_doc::COMPAT_MODE_CURRENT;
     for wrap in [Wrap::Square, Wrap::Tight, Wrap::Through] {
-        assert_eq!(empty_lines_beside(wrap, 18.1, current), 7, "{wrap:?} 18.1");
-        assert_eq!(empty_lines_beside(wrap, 17.9, current), 0, "{wrap:?} 17.9");
+        assert_eq!(empty_lines_beside(wrap, 18.1, current, 0.0), 7, "{wrap:?} 18.1");
+        assert_eq!(empty_lines_beside(wrap, 17.9, current, 0.0), 0, "{wrap:?} 17.9");
     }
 }
 
@@ -15619,12 +15802,71 @@ fn tight_wrap_needs_only_9pt_beside_it_before_word_2013_layout() {
     crate::test_fonts();
     use wordcraft_doc::para::Wrap;
     for wrap in [Wrap::Tight, Wrap::Through] {
-        assert_eq!(empty_lines_beside(wrap, 9.1, 14), 7, "{wrap:?} 9.1");
-        assert_eq!(empty_lines_beside(wrap, 8.9, 14), 0, "{wrap:?} 8.9");
-        assert_eq!(empty_lines_beside(wrap, 9.1, wordcraft_doc::COMPAT_MODE_CURRENT), 0, "{wrap:?} 9.1 in mode 15");
+        assert_eq!(empty_lines_beside(wrap, 9.1, 14, 0.0), 7, "{wrap:?} 9.1");
+        assert_eq!(empty_lines_beside(wrap, 8.9, 14, 0.0), 0, "{wrap:?} 8.9");
+        assert_eq!(empty_lines_beside(wrap, 9.1, wordcraft_doc::COMPAT_MODE_CURRENT, 0.0), 0, "{wrap:?} 9.1 in mode 15");
     }
-    assert_eq!(empty_lines_beside(Wrap::Square, 17.9, 14), 0);
-    assert_eq!(empty_lines_beside(Wrap::Square, 18.1, 14), 7);
+    assert_eq!(empty_lines_beside(Wrap::Square, 17.9, 14, 0.0), 0);
+    assert_eq!(empty_lines_beside(Wrap::Square, 18.1, 14, 0.0), 7);
+}
+
+/// #6352: an effect extent of 9 pt consumes 9 pt of the available side gap, even if the
+/// drawing has no visible shadow. This is the same gap threshold as an ordinary square wrap.
+#[test]
+fn a_square_wrapped_float_needs_clearance_for_its_effect_extent() {
+    crate::test_fonts();
+    use wordcraft_doc::para::Wrap;
+    for mode in [14, wordcraft_doc::COMPAT_MODE_CURRENT] {
+        assert_eq!(empty_lines_beside(Wrap::Square, 26.9, mode, 0.0), 7);
+        assert_eq!(empty_lines_beside(Wrap::Square, 26.9, mode, 9.0), 0);
+        assert_eq!(empty_lines_beside(Wrap::Square, 27.1, mode, 9.0), 7);
+    }
+}
+
+/// #6353: a paragraph's left, right and first-line indents position its text inside a gap,
+/// but the gap threshold is measured from the column edge, not the indent.
+#[test]
+fn float_wrap_gap_is_measured_from_the_column_edges() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    let first = |mode, gap: f32, left, right, first_indent, gap_on_left: bool| {
+        let mut d = Document::from_text("x");
+        d.settings.compat_mode = Some(mode);
+        let width = d.last_section.text_width();
+        let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut d.body[0]) else { panic!("expected a paragraph") };
+        p.props.indent_left = Some(left);
+        p.props.indent_right = Some(right);
+        p.props.indent_first = Some(first_indent);
+        let f = Float {
+            wrap: Wrap::Square,
+            h_rel: Anchor::Column,
+            v_rel: Anchor::Page,
+            x: if gap_on_left { gap } else { 0.0 },
+            y: d.last_section.margin_top,
+            ..Default::default()
+        };
+        d.insert_object(&Pos::body(0, 0), rect_shape(width - gap, 100.0, f), &Default::default()).unwrap();
+        let l = lay(&d);
+        let r = shapes(&l.pages[0].items)[0];
+        let (top, left, _) = lines_on(&l, 0)[0];
+        (top < r.bottom() - 0.01, left)
+    };
+    for mode in [14, wordcraft_doc::COMPAT_MODE_CURRENT] {
+        for (left, first_indent) in [(0.0, 0.0), (6.0, 0.0), (0.0, 6.0), (12.0, -12.0), (-6.0, 0.0)] {
+            let (beside, x) = first(mode, 18.1, left, 0.0, first_indent, true);
+            assert!(beside, "mode {mode}, left {left}, first {first_indent}: the column gap fits");
+            assert!((x - (left + first_indent)).abs() < 0.01, "the text keeps its indent: {x}");
+            assert!(
+                !first(mode, 17.9, left, 0.0, first_indent, true).0,
+                "mode {mode}, left {left}, first {first_indent}: the column gap is too narrow"
+            );
+        }
+        assert!(first(mode, 18.1, 0.0, 6.0, 0.0, false).0, "right indent in mode {mode}");
+        assert!(!first(mode, 17.9, 0.0, -6.0, 0.0, false).0, "negative right indent in mode {mode}");
+    }
+    let modern = wordcraft_doc::COMPAT_MODE_CURRENT;
+    assert!(first(modern, 34.0, 24.0, 0.0, 0.0, true).0, "the word fits after the indent");
+    assert!(!first(modern, 25.1, 24.0, 0.0, 0.0, true).0, "the modern layout still needs room for the first word");
 }
 
 #[test]
@@ -24529,6 +24771,395 @@ fn turned_cell_float_keeps_its_along_text_offset() {
         let reference = place(direction, true);
         assert!((confined.y - reference.y).abs() < 0.01, "{direction:?}: {confined:?} vs {reference:?}");
     }
+}
+
+/// A keep-with-next chain longer than a page fills the page from the top and breaks at its
+/// bottom, as an unkept run of the same lines would (#6593). WordCraft broke it well short of
+/// the bottom and carried the tail to the next page.
+#[test]
+fn keep_with_next_chain_longer_than_the_page_breaks_at_the_bottom() {
+    crate::test_fonts();
+    let pages = |keep: bool| -> Vec<usize> {
+        let mut d = Document::new();
+        let plain = ParaProps {
+            space_before: Some(0.0),
+            space_after: Some(0.0),
+            line_spacing: Some(wordcraft_doc::props::LineSpacing::Multiple(1.0)),
+            ..Default::default()
+        };
+        let para = |text: &str, p: &ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = p.clone();
+            wordcraft_doc::para_block(x)
+        };
+        let kept = ParaProps { keep_next: Some(keep), ..plain.clone() };
+        d.body.push(para("Text on page 1.", &plain));
+        d.body.push(para("Heading on page 2", &ParaProps { page_break_before: Some(true), ..kept.clone() }));
+        d.body.extend((0..69).map(|i| para(&format!("Line {i}"), &kept)));
+        d.body.push(para("Last line", &plain));
+        let l = lay(&d);
+        (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect()
+    };
+    let plain = pages(false);
+    assert!(plain.contains(&2), "the run is longer than a page: {plain:?}");
+    assert_eq!(pages(true), plain, "a chain too long for a page breaks where unkept lines do");
+}
+
+/// The second case of #6593: a kept heading starting a page, a kept list that fits below it,
+/// then a picture too tall to share the page. The chain does not fit on one page, so Word keeps
+/// the whole list below the heading and moves only the picture over; WordCraft carried the last
+/// items over with the picture. And a kept empty paragraph before the heading stays at the bottom
+/// of its page: the heading starts a new page anyway, so nothing after it needs room there.
+/// WordCraft moved it, leaving it alone on a blank page.
+#[test]
+fn keep_with_next_chain_before_a_tall_picture_keeps_its_list_on_the_page() {
+    crate::test_fonts();
+    // Pages of the body lines, the empty kept paragraph, the heading, each item and the picture.
+    let pages = |body: usize| -> Vec<usize> {
+        let mut d = Document::new();
+        let plain = ParaProps {
+            space_before: Some(0.0),
+            space_after: Some(0.0),
+            line_spacing: Some(wordcraft_doc::props::LineSpacing::Multiple(1.0)),
+            ..Default::default()
+        };
+        let kept = ParaProps { keep_next: Some(true), keep_lines: Some(true), ..plain.clone() };
+        let para = |text: &str, p: &ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = p.clone();
+            x
+        };
+        d.body = (0..body).map(|i| wordcraft_doc::para_block(para(&format!("Body {i}"), &plain))).collect();
+        d.body.push(wordcraft_doc::para_block(para("", &kept)));
+        d.body.push(wordcraft_doc::para_block(para("Heading", &ParaProps { page_break_before: Some(true), ..kept.clone() })));
+        d.body.extend((1..=30).map(|i| wordcraft_doc::para_block(para(&format!("Item {i}"), &kept))));
+        let mut pic = para("", &kept);
+        pic.insert_object(0, picture(400.0, 500.0, Default::default()), &Default::default()).unwrap();
+        d.body.push(wordcraft_doc::para_block(pic));
+        let l = lay(&d);
+        (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect()
+    };
+    let expect = |body: usize| -> Vec<usize> { [vec![0; body + 1], vec![1; 31], vec![2]].concat() };
+    assert_eq!(pages(36), expect(36), "the empty kept paragraph stays on the first page");
+    assert_eq!(pages(5), expect(5), "the list stays below its heading; the picture goes over");
+}
+
+/// A keep-with-next chain that fits on a fresh page once paragraph spacing collapses (merged
+/// before/after gaps, contextual spacing, and dropped fresh-page space before) moves together
+/// instead of being misclassified as overflowing (#6593). When spacing is additive and the chain
+/// genuinely exceeds a page, it still breaks at the page bottom.
+#[test]
+fn keep_with_next_chain_that_fits_with_collapsed_spacing_moves_together() {
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    let pages = |room: f32, filler_h: f32, contextual: bool, sum_spacing: bool| -> Vec<usize> {
+        let mut d = Document::new();
+        d.last_section.margin_top = 50.0;
+        d.last_section.margin_bottom = 50.0;
+        d.last_section.page_h = room + 100.0;
+        d.settings.sum_paragraph_spacing = sum_spacing;
+        let para = |text: &str, props: ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = props;
+            wordcraft_doc::para_block(x)
+        };
+        let filler = ParaProps {
+            style: Some("Heading 1".into()),
+            space_before: Some(0.0),
+            space_after: Some(0.0),
+            line_spacing: Some(LineSpacing::Exactly(filler_h)),
+            ..Default::default()
+        };
+        let item = ParaProps {
+            style: Some("Normal".into()),
+            space_before: Some(10.0),
+            space_after: Some(10.0),
+            contextual_spacing: Some(contextual),
+            line_spacing: Some(LineSpacing::Exactly(20.0)),
+            ..Default::default()
+        };
+        let kept = ParaProps { keep_next: Some(true), ..item.clone() };
+        d.body = vec![para("Filler", filler), para("A", kept.clone()), para("B", kept), para("C", item)];
+        let l = lay(&d);
+        (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect()
+    };
+    // Merged spacing: A/B/C need 20 + 10 + 20 + 10 + 20 = 80 pt on a fresh page (110 pt if both
+    // sides of each gap and A's space before were summed).
+    assert_eq!(pages(100.0, 30.0, false, false), vec![0, 1, 1, 1], "merged gaps fit in 100 pt");
+    // Fresh-page spacing drops A's 10 pt space before, so 80 pt fits in 85 pt (90 pt would not).
+    assert_eq!(pages(85.0, 30.0, false, false), vec![0, 1, 1, 1], "fresh-page spacing drops leading space before");
+    // Contextual spacing drops both sides of A-B and B-C, so A/B/C need 60 pt and fit in 70 pt.
+    assert_eq!(pages(70.0, 20.0, true, false), vec![0, 1, 1, 1], "contextual spacing collapses same-style gaps");
+    // Additive spacing: 20 + 20 + 20 + 20 + 20 = 100 pt genuinely overflows 95 pt, so A and B stay
+    // on page 1 and only C goes over.
+    assert_eq!(pages(95.0, 20.0, false, true), vec![0, 0, 0, 1], "additive spacing still breaks an overlong chain");
+}
+
+/// A keep-with-next chain of more than eight paragraphs that fits on a fresh page but not in what
+/// is left of this one moves over whole: its first paragraph is not left alone at the bottom
+/// (#6593 review). The look-ahead stopped after eight kept paragraphs, so with paragraph spacing merged
+/// rather than summed it undercounted the chain, and the first paragraph stayed while the rest
+/// moved.
+#[test]
+fn keep_with_next_chain_longer_than_the_look_ahead_moves_whole() {
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    // Pages of the filler and of the twelve chain paragraphs, kept with next but for the last.
+    let pages = |fill: f32, keep: bool| -> Vec<usize> {
+        let mut d = Document::new();
+        d.last_section.margin_top = 50.0;
+        d.last_section.margin_bottom = 50.0;
+        d.last_section.page_h = 280.0; // 180 pt of room below the top margin
+        let para = |text: &str, props: ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = props;
+            wordcraft_doc::para_block(x)
+        };
+        let filler =
+            ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(fill)), ..Default::default() };
+        let item =
+            ParaProps { space_before: Some(2.0), space_after: Some(2.0), line_spacing: Some(LineSpacing::Exactly(10.0)), ..Default::default() };
+        let kept = ParaProps { keep_next: Some(keep), ..item.clone() };
+        d.body = vec![para("Filler", filler)];
+        d.body.extend((0..11).map(|i| para(&format!("P{i}"), kept.clone())));
+        d.body.push(para("Last", item));
+        let l = lay(&d);
+        (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect()
+    };
+    // The chain fits on a fresh page, so it stays there.
+    assert!(pages(1.0, true)[1..].iter().all(|&page| page == 0), "the chain fits on a fresh page");
+    // A filler that leaves less room than the whole chain needs takes the whole chain over: no
+    // filler height may leave the first paragraph behind.
+    for fill in 1..=60 {
+        let found = pages(fill as f32, true);
+        assert!(found[1..].windows(2).all(|pair| pair[0] == pair[1]), "a filler of {fill} pt splits the chain: {found:?}");
+    }
+    assert!(pages(60.0, true)[1..].iter().all(|&page| page == 1), "a tall filler takes the whole chain over");
+}
+
+/// A keep-with-next chain ends at a kept paragraph that ends in a page break: what follows the
+/// break is on the next page, and the paragraph's space after is not laid out above it here, so
+/// neither takes room from the chain on this page (#6593 review). Counting them moved the chain's
+/// first paragraph to the next page although the chain up to the break fitted.
+#[test]
+fn keep_with_next_chain_ends_at_a_page_break_in_a_kept_paragraph() {
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    // Pages of the filler, the kept paragraph, the kept paragraph ending in a page break and the
+    // paragraph after the break.
+    let pages = |after: f32| -> Vec<usize> {
+        let mut d = Document::new();
+        d.last_section.margin_top = 50.0;
+        d.last_section.margin_bottom = 50.0;
+        d.last_section.page_h = 280.0; // 180 pt of room below the top margin
+        let para = |text: &str, props: ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = props;
+            wordcraft_doc::para_block(x)
+        };
+        let plain =
+            |h: f32| ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(h)), ..Default::default() };
+        let kept = ParaProps { keep_next: Some(true), ..plain(10.0) };
+        d.body = vec![
+            para("Filler", plain(100.0)),
+            para("Kept", kept.clone()),
+            para(&format!("Break{}", wordcraft_doc::para::PAGE_BREAK), ParaProps { space_after: Some(after), ..kept }),
+            para("After the break", plain(10.0)),
+        ];
+        let l = lay(&d);
+        (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect()
+    };
+    assert_eq!(pages(0.0), vec![0, 0, 0, 1], "the chain up to the break fits below the filler");
+    assert_eq!(pages(60.0), pages(0.0), "the space after the break's paragraph takes no room here");
+}
+
+/// #6593 review: a kept paragraph ending in a page break keeps with nothing on its page, so it
+/// stays where it fits even when the paragraph after the break would not.
+#[test]
+fn a_kept_paragraph_ending_in_a_page_break_stays_where_it_fits() {
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    let mut d = Document::new();
+    d.last_section.margin_top = 50.0;
+    d.last_section.margin_bottom = 50.0;
+    d.last_section.page_h = 280.0; // 180 pt of room below the top margin
+    let para = |text: &str, props: ParaProps| {
+        let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        x.props = props;
+        wordcraft_doc::para_block(x)
+    };
+    let plain =
+        |h: f32| ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(h)), ..Default::default() };
+    let kept = ParaProps { keep_next: Some(true), ..plain(10.0) };
+    // 45 pt left below the filler: room for both kept paragraphs, not for them and the next one too.
+    d.body = vec![
+        para("Filler", plain(135.0)),
+        para("Kept", kept.clone()),
+        para(&format!("Break{}", wordcraft_doc::para::PAGE_BREAK), kept),
+        para("After the break", plain(30.0)),
+    ];
+    let l = lay(&d);
+    let pages: Vec<usize> = (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect();
+    assert_eq!(pages, vec![0, 0, 0, 1], "the paragraph after the break starts the next page");
+}
+
+/// #6593 review: a keep-with-next chain starts again after a kept paragraph ending in a page
+/// break, so one too long for a page is measured from there and breaks at the page bottom.
+#[test]
+fn a_keep_with_next_chain_after_a_kept_page_break_is_measured_from_the_break() {
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    let mut d = Document::new();
+    d.last_section.margin_top = 50.0;
+    d.last_section.margin_bottom = 50.0;
+    d.last_section.page_h = 200.0; // 100 pt of room: five of the 20 pt paragraphs
+    let para = |text: &str, props: ParaProps| {
+        let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        x.props = props;
+        wordcraft_doc::para_block(x)
+    };
+    let plain =
+        |h: f32| ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(h)), ..Default::default() };
+    let kept = ParaProps { keep_next: Some(true), ..plain(20.0) };
+    d.body = vec![para(&format!("Break{}", wordcraft_doc::para::PAGE_BREAK), kept.clone())];
+    d.body.extend((1..=5).map(|k| para(&format!("Kept {k}"), kept.clone())));
+    d.body.push(para("Last", plain(20.0)));
+    let l = lay(&d);
+    let pages: Vec<usize> = (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect();
+    assert_eq!(pages, vec![0, 1, 1, 1, 1, 1, 2], "the chain after the break fills its page and breaks at the bottom");
+}
+
+/// #6593 review: a kept paragraph in a frame placed at its page position is out of the flow, so a
+/// short kept chain after it moves to the next page whole, as it does when the frame isn't kept.
+#[test]
+fn a_kept_page_positioned_frame_takes_no_room_in_a_keep_with_next_chain() {
+    use wordcraft_doc::props::{LineSpacing, TextFrame};
+    crate::test_fonts();
+    let pages = |frame_kept: bool| -> Vec<usize> {
+        let mut d = Document::new();
+        d.last_section.margin_top = 50.0;
+        d.last_section.margin_bottom = 50.0;
+        d.last_section.page_h = 200.0; // 100 pt of room: five of the 20 pt paragraphs
+        let para = |text: &str, props: ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = props;
+            wordcraft_doc::para_block(x)
+        };
+        let plain =
+            |h: f32| ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(h)), ..Default::default() };
+        let kept = ParaProps { keep_next: Some(true), ..plain(20.0) };
+        // Taller than the page, in front of the text, so it takes no room from the body.
+        let frame = TextFrame { y: 5.0, w: Some(40.0), h_anchor: "page".into(), v_anchor: "page".into(), wrap: "none".into(), ..Default::default() };
+        let framed = ParaProps { frame: Some(frame), keep_next: Some(frame_kept), ..plain(150.0) };
+        // 40 pt left below the filler: not enough for the 80 pt chain, which fits on a page.
+        d.body = vec![para("Filler", plain(60.0)), para("Frame", framed)];
+        d.body.extend((0..3).map(|k| para(&format!("Kept {k}"), kept.clone())));
+        d.body.push(para("Last", plain(20.0)));
+        let l = lay(&d);
+        (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect()
+    };
+    let unkept = pages(false);
+    assert!(unkept[2] > unkept[0], "the chain moves to the next page: {unkept:?}");
+    assert_eq!(pages(true), unkept, "the frame's keep with next doesn't count it in the chain");
+}
+
+/// #6593 review: a page break before on a paragraph in a frame placed at its page position
+/// breaks nothing, so it doesn't start a keep-with-next chain: the kept paragraph before the frame
+/// is still in the chain, which is too long for a page.
+#[test]
+fn a_page_break_before_on_a_page_positioned_frame_does_not_start_a_chain() {
+    use wordcraft_doc::props::{LineSpacing, TextFrame};
+    crate::test_fonts();
+    let pages = |break_before: bool| -> Vec<usize> {
+        let mut d = Document::new();
+        d.last_section.margin_top = 50.0;
+        d.last_section.margin_bottom = 50.0;
+        d.last_section.page_h = 200.0; // 100 pt of room: five of the 20 pt paragraphs
+        let para = |text: &str, props: ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = props;
+            wordcraft_doc::para_block(x)
+        };
+        let plain =
+            |h: f32| ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(h)), ..Default::default() };
+        let kept = ParaProps { keep_next: Some(true), ..plain(20.0) };
+        let frame = TextFrame { y: 5.0, w: Some(40.0), h_anchor: "page".into(), v_anchor: "page".into(), wrap: "none".into(), ..Default::default() };
+        let framed = ParaProps { frame: Some(frame), keep_next: Some(true), page_break_before: Some(break_before), ..plain(20.0) };
+        // The kept paragraph, the frame and four more kept ones, then the last: 120 pt in all, but
+        // only 100 pt from the frame on.
+        d.body = vec![para("Filler", plain(60.0)), para("Kept", kept.clone()), para("Frame", framed)];
+        d.body.extend((0..4).map(|k| para(&format!("Kept {k}"), kept.clone())));
+        d.body.push(para("Last", plain(20.0)));
+        let l = lay(&d);
+        (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect()
+    };
+    assert_eq!(pages(true), pages(false), "the frame's page break before changes nothing");
+}
+
+/// #6593 review: a kept-together paragraph ending a keep-with-next chain counts its bottom border
+/// room, as it does when it is placed: the chain, which fits a page, moves whole instead of
+/// leaving its first paragraph behind.
+#[test]
+fn a_chain_ending_in_a_kept_paragraph_with_a_bottom_border_moves_whole() {
+    use wordcraft_doc::props::{Border, Borders, LineSpacing};
+    crate::test_fonts();
+    let mut d = Document::new();
+    d.last_section.margin_top = 50.0;
+    d.last_section.margin_bottom = 50.0;
+    d.last_section.page_h = 200.0; // 100 pt of room
+    let para = |text: &str, props: ParaProps| {
+        let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        x.props = props;
+        wordcraft_doc::para_block(x)
+    };
+    let plain =
+        |h: f32| ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(h)), ..Default::default() };
+    let border = Border { space: 10.0, ..Border::single(1.0) };
+    let tail = ParaProps { keep_lines: Some(true), borders: Some(Borders { bottom: Some(border), ..Default::default() }), ..plain(40.0) };
+    // 35 pt used: the 70 pt chain (20 + 40 + the border's room) fits a page but not the 65 pt left.
+    d.body = vec![para("Filler", plain(35.0)), para("A", ParaProps { keep_next: Some(true), ..plain(20.0) }), para("B", tail)];
+    let l = lay(&d);
+    let page = |k: usize| l.caret(&Pos::body(k, 0)).unwrap().page;
+    assert_eq!(page(1), page(2), "the chain stays together");
+    assert!(page(1) > page(0), "and moves over whole");
+}
+
+/// #6593 review: a page break in hidden text doesn't break the page, so it doesn't end a
+/// keep-with-next chain either: a chain too long for a page breaks at the page bottom, as it does
+/// without the break, instead of leaving its first paragraph alone there.
+#[test]
+fn a_hidden_page_break_does_not_end_a_keep_with_next_chain() {
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    let pages = |hidden_break: bool| -> Vec<usize> {
+        let mut d = Document::new();
+        d.last_section.margin_top = 50.0;
+        d.last_section.margin_bottom = 50.0;
+        d.last_section.page_h = 200.0; // 100 pt of room: five of the 20 pt paragraphs
+        let para = |text: &str, props: ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = props;
+            x
+        };
+        let plain =
+            |h: f32| ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(h)), ..Default::default() };
+        let kept = ParaProps { keep_next: Some(true), ..plain(20.0) };
+        let mut first = para("Kept 0", kept.clone());
+        if hidden_break {
+            let hidden = wordcraft_doc::CharProps { hidden: Some(true), ..Default::default() };
+            first.insert_text(first.len(), &wordcraft_doc::para::PAGE_BREAK.to_string(), &hidden).unwrap();
+        }
+        // Five kept paragraphs and the one ending the chain: 120 pt, more than a page; from its
+        // second paragraph on it would fit.
+        d.body = vec![wordcraft_doc::para_block(para("Filler", plain(40.0))), wordcraft_doc::para_block(first)];
+        d.body.extend((1..5).map(|k| wordcraft_doc::para_block(para(&format!("Kept {k}"), kept.clone()))));
+        d.body.push(wordcraft_doc::para_block(para("Last", plain(20.0))));
+        let l = lay(&d);
+        (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect()
+    };
+    let plain = pages(false);
+    assert_eq!(plain[2], plain[1], "without the break the chain breaks at the page bottom: {plain:?}");
+    assert_eq!(pages(true), plain, "the hidden break leaves the chain as it is");
 }
 
 /// #6567: when a wrapping float (such as a page-tall `wrapTopAndBottom` frame) pushes its anchor

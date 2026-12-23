@@ -531,6 +531,80 @@ fn autocorrect_as_you_type() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "½ cup. iPhone. See readme.txt ");
 }
 
+/// #11595: an IME commits a Vietnamese word together with its finishing delimiter.
+#[test]
+fn ime_word_boundary_runs_sentence_autocorrect_and_has_its_own_undo() {
+    for ending in [" ", ".", "!", ". ", "! ", "?! ", "  "] {
+        let mut s = s();
+        s.set_editing_language(Some("vi-VN"));
+        let before = "Xin chào. ";
+        run(&mut s, "text.insert", json!({"text": before}));
+        s.run_ime("text.insert", &json!({"text": format!("đây{ending}")})).unwrap();
+        let expected = format!("{before}Đây{ending}");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), expected);
+        assert_eq!(s.sel.focus.off, expected.len());
+        assert!(s.ime_edit_outcome().transformed, "the capitalization is an application change");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{before}đây{ending}"));
+    }
+}
+
+/// Multiple finishing delimiters in an IME commit have the same AutoCorrect effect as
+/// typing the word and delimiters individually, including replacement and ellipsis handling.
+#[test]
+fn ime_finishing_delimiters_match_typed_word_boundaries() {
+    for commit in ["teh! ", "wait... "] {
+        let before = "I said. ";
+        let mut keyboard = s();
+        let mut ime = s();
+        for session in [&mut keyboard, &mut ime] {
+            session.set_editing_language(Some("en-US"));
+            run(session, "text.insert", json!({"text": before}));
+        }
+        typ(&mut keyboard, commit);
+        ime.run_ime("text.insert", &json!({"text": commit})).unwrap();
+        assert_eq!(ime.doc.plain_text(StoryRef::Body), keyboard.doc.plain_text(StoryRef::Body));
+        assert_eq!(ime.sel, keyboard.sel);
+        assert!(ime.ime_edit_outcome().transformed);
+        run(&mut ime, "edit.undo", json!({}));
+        assert_eq!(ime.doc.plain_text(StoryRef::Body), format!("{before}{commit}"));
+        assert_eq!(ime.sel.focus.off, before.len() + commit.len());
+    }
+}
+
+#[test]
+fn ime_word_boundary_respects_preferences_and_literal_insertions() {
+    for (before, ime, raw, capitals, commit) in [
+        ("Xin chào. ", false, false, true, "đây "), // ordinary bulk insertion
+        ("Xin chào. ", true, true, true, "đây "),   // explicit raw insertion
+        ("Xin chào. ", true, false, false, "đây "), // sentence capitals off
+        ("Xin chào. ", true, false, false, "đây! "),
+        ("Xin chào. ", true, true, true, "đây! "),
+        ("Xin chào. ", false, false, true, "đây! "),
+        ("Hỏi Dr. ", true, false, true, "đây! "),
+        ("Hỏi Dr. ", true, false, true, "đây "),  // abbreviation
+        ("Xin chào ", true, false, true, "đây "), // mid-sentence
+        ("Xin chào. ", true, false, true, "đây"), // word still being typed
+    ] {
+        let mut s = s();
+        s.set_editing_language(Some("vi-VN"));
+        run(&mut s, "tools.autocorrect", json!({"capSentences": capitals}));
+        run(&mut s, "text.insert", json!({"text": before}));
+        let params = json!({"text": commit, "raw": raw});
+        if ime {
+            s.run_ime("text.insert", &params).unwrap();
+        } else {
+            s.run("text.insert", &params).unwrap();
+        }
+        assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{before}{commit}"));
+        assert!(!s.ime_edit_outcome().transformed);
+        if !commit.ends_with(' ') {
+            typ(&mut s, " ");
+            assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{before}Đây "));
+        }
+    }
+}
+
 #[test]
 fn smart_quotes_nested_and_opening_delimiters() {
     let s = typed("\"'nested'\" '\"inner\"' (\"'parens'\")");
@@ -1705,6 +1779,56 @@ fn typing_at_either_end_of_a_link_is_not_linked() {
     typ(&mut s, "\nmore");
     assert_eq!(texts(&s), ["see a sixte", "more! now"]);
     assert_eq!(links(&s), [("sixte".into(), false), (String::new(), false)]);
+}
+
+/// Plain text pasted inside a hyperlink follows that link in the current paragraph, but a
+/// pasted paragraph break, like Enter, ends the link for the newly inserted text (#4560).
+#[test]
+fn plain_text_paste_does_not_extend_hyperlink_across_paragraphs() {
+    for (command, params) in [
+        ("edit.pasteText", json!({"text": "X\nY\nZ"})),
+        ("edit.pasteSpecial", json!({"as": "text", "text": "X\nY\nZ"})),
+        ("edit.paste", json!({"text": "X\nY\nZ"})),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("site tail\nfollowing"));
+        run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 4)}));
+        run(&mut s, "format.bold", json!({"value": true}));
+        run(&mut s, "insert.link", json!({"url": "https://example.org/"}));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 2)}));
+        let before = s.doc.clone();
+        run(&mut s, command, params);
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "siX\nY\nZte tail\nfollowing", "{command}");
+        assert_eq!(links(&s), [("siX".into(), false), (String::new(), false), ("te".into(), false), (String::new(), false)], "{command}");
+        // Destination character formatting survives the break even though the hyperlink does not.
+        for block in [1, 2] {
+            let p = s.doc.para_at(&Pos::body(block, 0)).unwrap();
+            assert_eq!(p.props_of_char(0).bold, Some(true));
+            assert_ne!(p.props_of_char(0).style.as_deref(), Some("Hyperlink"));
+        }
+        assert_eq!(s.sel.focus, Pos::body(2, 1));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before);
+        assert_eq!(s.sel.focus, Pos::body(0, 2));
+    }
+}
+
+#[test]
+fn plain_text_paste_ends_a_pending_hyperlink_at_a_paragraph_break() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("site"));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "insert.link", json!({"url": "https://example.org/"}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 2)}));
+    // Highlight is a character format that waits at the caret, including the link it is in.
+    run(&mut s, "format.highlight", json!({"color": "yellow"}));
+    assert!(s.caret_props().link.is_some());
+    run(&mut s, "edit.pasteText", json!({"text": "X\nY"}));
+    run(&mut s, "text.insert", json!({"text": "Z", "raw": true}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "siX\nYZte");
+    assert_eq!(links(&s), [("siX".into(), false), ("te".into(), false)]);
+    let p = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    for off in [0, 1] {
+        assert_eq!(p.props_of_char(off).highlight, Some(wordcraft_doc::props::Highlight::Yellow));
+    }
 }
 
 #[test]

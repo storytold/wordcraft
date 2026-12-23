@@ -257,18 +257,19 @@ choice still wins; its Automatic entry follows the region again.
 Where the region comes from:
 - **File › Options › Advanced › Region** (saved; agents: `file.options {"region": "pl-PL"}`, `auto`
   returns to the system's);
-- else `WORDCRAFT_REGION` or `LC_ALL`;
-- else, on Unix, each convention from its own locale: numbers from `LC_NUMERIC` (else `LANG`),
-  paper from `LC_PAPER`, measurement from `LC_MEASUREMENT`;
-- else the platform's preferred locale: the macOS preferred locale (`en-PL`), the browser's
-  language on the web, and on Windows the home location (Settings › Time & language › Region)
-  with the display language. Word follows Windows' regional format instead, so an en-US format
-  set by someone living in Germany gives A4 and a decimal comma here; reading the regional format
-  needs Win32 calls that are `unsafe` in Rust, which WordCraft forbids.
+- else `WORDCRAFT_REGION`;
+- else, on Linux and the BSDs (and for the command line and headless agent sessions on every
+  platform), `LC_ALL`, then each convention from its own locale: numbers from `LC_NUMERIC` (else
+  `LANG`), paper from `LC_PAPER`, measurement from `LC_MEASUREMENT`;
+- else the platform's own region: in the window, on Windows the regional format (Settings › Time &
+  language › Region), on macOS the current locale (its Region setting), on the web the browser's
+  language; the command line and headless agent sessions take the platform's preferred locale.
 
-Runs without preferences (`WORDCRAFT_NO_PREFS`) stay `en-US` unless `WORDCRAFT_REGION` is set, so
-agents and screenshots give the same result on every machine. The decimal separator belongs to
-the language's own number format (CLDR): a decimal-comma language uses a comma everywhere except
+Window runs without preferences (`WORDCRAFT_NO_PREFS`) stay `en-US` unless `WORDCRAFT_REGION` is
+set, so screenshots give the same result on every machine. When the platform's region is used, the
+decimal mark of the Windows or macOS regional format (customised or not) is the one lengths are written
+with, in the window and in headless sessions alike (#11597, #11602). Otherwise the decimal separator
+belongs to the language's own number format (CLDR): a decimal-comma language uses a comma everywhere except
 where CLDR says otherwise (`de-CH`), and English, whose `en-XX` locales follow the territory, uses a
 comma in decimal-comma territories (`en-DE`, `en-PL`). Other decimal-point languages keep the point
 in any territory (`ja-PL` is `2.54 cm`), as CLDR's fallback to the language gives.
