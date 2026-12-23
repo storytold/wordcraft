@@ -42,7 +42,14 @@ pub(crate) fn resolve_save_path(path: &str) -> String {
 #[cfg(target_os = "linux")]
 fn resolve_path(path: &str, mode: AccessMode) -> String {
     let resolved = resolve_with(Path::new(path), mode, in_sandbox(), lookup_host_path, |root| root.is_dir(), host_accessible);
-    resolved.to_string_lossy().into_owned()
+    lossless_or_original(path, &resolved)
+}
+
+/// Returns `resolved` only when it is valid UTF-8; otherwise keeps `original` unchanged so callers
+/// never receive a lossy `U+FFFD` path different from what `host_accessible` probed.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub(crate) fn lossless_or_original(original: &str, resolved: &Path) -> String {
+    resolved.to_str().unwrap_or(original).to_string()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -144,8 +151,10 @@ where
 fn lookup_host_path(doc_id: &str) -> Option<PathBuf> {
     use std::collections::HashMap;
     use std::os::unix::ffi::OsStrExt;
+    use std::time::Duration;
 
-    let connection = zbus::blocking::Connection::session().ok()?;
+    const DBUS_TIMEOUT: Duration = Duration::from_millis(250);
+    let connection = zbus::blocking::connection::Builder::session().ok()?.method_timeout(DBUS_TIMEOUT).build().ok()?;
     let reply = connection
         .call_method(
             Some("org.freedesktop.portal.Documents"),
@@ -165,14 +174,14 @@ fn lookup_host_path(doc_id: &str) -> Option<PathBuf> {
 #[cfg(target_os = "linux")]
 fn host_accessible(path: &Path, mode: AccessMode) -> bool {
     match mode {
-        AccessMode::Open => std::fs::File::open(path).is_ok(),
-        AccessMode::Save => {
-            if path.exists() {
-                path.is_file() && std::fs::OpenOptions::new().write(true).open(path).is_ok()
-            } else {
-                path.parent().is_some_and(|parent| parent.is_dir())
+        AccessMode::Open => std::fs::metadata(path).ok().is_some_and(|meta| meta.is_file()) && std::fs::File::open(path).is_ok(),
+        AccessMode::Save => match std::fs::metadata(path) {
+            Ok(meta) => meta.is_file() && std::fs::OpenOptions::new().write(true).open(path).is_ok(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                path.parent().and_then(|parent| std::fs::metadata(parent).ok()).is_some_and(|meta| meta.is_dir() && !meta.permissions().readonly())
             }
-        }
+            Err(_) => false,
+        },
     }
 }
 
@@ -242,6 +251,20 @@ mod tests {
 
         let regular = Path::new("/mnt/d/Work/report.docx");
         assert_eq!(resolve_with(regular, AccessMode::Open, false, |_| Some(host), |_| false, |_, _| true), regular);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_host_path_falls_back_to_original_portal_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let portal = "/run/user/1000/doc/abc123/report.docx";
+        let non_utf8 = Path::new(OsStr::from_bytes(b"/mnt/data/report-\xff.docx"));
+        assert_eq!(lossless_or_original(portal, non_utf8), portal);
+
+        let valid_utf8 = Path::new("/mnt/data/report.docx");
+        assert_eq!(lossless_or_original(portal, valid_utf8), "/mnt/data/report.docx");
     }
 
     #[cfg(target_os = "linux")]
