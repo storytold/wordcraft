@@ -474,7 +474,8 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) -> Result<(), 
             app.session.dirty |= was_dirty;
         }
         if let Err(e) = joined {
-            app.status(e);
+            app.status(e.clone());
+            return Err(e);
         }
     }
     let dialog = result.get("dialog").filter(|d| !d.is_null()).cloned();

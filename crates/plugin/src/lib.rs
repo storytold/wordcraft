@@ -563,11 +563,26 @@ impl Plugin {
         }
         let expired = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
         if expired() {
-            return Err(format!("plugin {}: the request timed out before it could start", self.manifest.id));
+            let msg = format!("plugin {}: the request timed out before it could start", self.manifest.id);
+            let mut guard = lock(&self.state);
+            let (state, failures) = &mut *guard;
+            *failures += 1;
+            if *failures >= MAX_FAILURES {
+                *state = State::Failed(format!("stopped after {failures} failures: {msg}"));
+                self.mark_failed();
+            }
+            return Err(msg);
         }
         let mut guard = lock(&self.state);
         if expired() {
-            return Err(format!("plugin {}: the request timed out while waiting for its lock", self.manifest.id));
+            let msg = format!("plugin {}: the request timed out while waiting for its lock", self.manifest.id);
+            let (state, failures) = &mut *guard;
+            *failures += 1;
+            if *failures >= MAX_FAILURES {
+                *state = State::Failed(format!("stopped after {failures} failures: {msg}"));
+                self.mark_failed();
+            }
+            return Err(msg);
         }
         // Checked under the lock: turning off stores the flag, then stops the process under it.
         if !self.enabled() {
@@ -580,7 +595,13 @@ impl Plugin {
         }
         if !matches!(state, State::Running(_)) {
             if expired() {
-                return Err(format!("plugin {}: the request timed out before starting it", self.manifest.id));
+                let msg = format!("plugin {}: the request timed out before starting it", self.manifest.id);
+                *failures += 1;
+                if *failures >= MAX_FAILURES {
+                    *state = State::Failed(format!("stopped after {failures} failures: {msg}"));
+                    self.mark_failed();
+                }
+                return Err(msg);
             }
             match self.start(failures) {
                 Ok(conn) => {
@@ -601,7 +622,13 @@ impl Plugin {
             Some(deadline) => {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
-                    return Err(format!("plugin {}: the request timed out while waiting for it", self.manifest.id));
+                    let msg = format!("plugin {}: the request timed out while waiting for it", self.manifest.id);
+                    *failures += 1;
+                    if *failures >= MAX_FAILURES {
+                        *state = State::Failed(format!("stopped after {failures} failures: {msg}"));
+                        self.mark_failed();
+                    }
+                    return Err(msg);
                 }
                 left
             }
