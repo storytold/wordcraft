@@ -3,9 +3,10 @@
 //! by id lands in that document whichever one is active.
 
 use serde_json::{Value, json};
-use wordcraft_doc::StoryRef;
+use wordcraft_doc::{Document, Pos, StoryRef};
 
-use crate::Session;
+use crate::cmd::canvas::selected_member;
+use crate::{Selection, Session};
 
 fn s() -> Session {
     Session::new(wordcraft_doc::Document::new())
@@ -196,6 +197,35 @@ fn with_document_works_on_the_given_document_and_keeps_the_active_one() {
     assert_eq!(s.document_id(), a);
 }
 
+/// Insert a drawing canvas with two shapes in it; the canvas is selected.
+fn insert_canvas(s: &mut Session) {
+    run(s, "insert.canvas", json!({}));
+    for kind in ["rectangle", "ellipse"] {
+        run(s, "insert.shape", json!({"kind": kind}));
+    }
+}
+
+/// The index of the shape picked in the selected drawing canvas.
+fn picked(s: &Session) -> Option<usize> {
+    selected_member(s).map(|(_, i, _)| i)
+}
+
+/// A shape picked in a drawing canvas belongs to its document, as the rest of the selection does
+/// (#11742): it is still picked after another document was shown, which doesn't get the pick
+/// though its own canvas is selected at the same place.
+#[test]
+fn a_shape_picked_in_a_canvas_stays_with_its_document() {
+    let mut s = s();
+    let a = s.document_id();
+    insert_canvas(&mut s);
+    run(&mut s, "select.member", json!({"index": 1}));
+    run(&mut s, "file.new", json!({}));
+    insert_canvas(&mut s);
+    assert_eq!(picked(&s), None, "nothing is picked in the other document");
+    s.activate(a).unwrap();
+    assert_eq!(picked(&s), Some(1));
+}
+
 /// A Read Aloud reading names its document: switching documents stops it, and turning citation
 /// skipping on in another document doesn't restart it at the first document's positions there.
 #[test]
@@ -344,6 +374,61 @@ fn two_views_of_one_document_keep_their_own_caret_and_share_undo() {
     drop(b);
 }
 
+#[test]
+fn switching_back_after_a_header_or_footer_is_pruned_restores_the_body_caret() {
+    for open in ["insert.editHeader", "insert.editFooter"] {
+        for remove in ["insert.closeHeader", "edit.undo"] {
+            let mut s = Session::new(Document::from_text("Earlier\nReturnHere"));
+            let body_caret = Selection::caret(Pos::body(1, 4));
+            s.sel = body_caret.clone();
+            run(&mut s, open, json!({"page": 0}));
+            assert!(s.in_header_footer());
+            assert_eq!(s.hf_section, Some(0));
+            let story = s.sel.focus.story;
+
+            let second = s.copy_view();
+            let first = s.take_view();
+            s.put_view(second);
+            run(&mut s, remove, json!({}));
+            assert!(s.doc.story(story).is_none(), "{open}, {remove} must remove the story");
+            let _second = s.take_view();
+            s.put_view(first);
+
+            assert_eq!(s.sel, body_caret, "{open}, {remove}");
+            assert!(s.hf_return.is_none());
+            assert!(s.hf_section.is_none());
+            assert_eq!(text(&s), "Earlier\nReturnHere");
+        }
+    }
+}
+
+#[test]
+fn switching_back_to_a_surviving_header_keeps_its_selection_and_body_return() {
+    let mut s = Session::new(Document::from_text("Earlier\nReturnHere"));
+    let body_caret = Selection::caret(Pos::body(1, 4));
+    s.sel = body_caret.clone();
+    run(&mut s, "insert.editHeader", json!({"page": 0}));
+    run(&mut s, "text.insert", json!({"text": "Keep this header"}));
+    let header_selection = s.sel.clone();
+
+    let second = s.copy_view();
+    let first = s.take_view();
+    let saved_rev = s.rev();
+    s.put_view(second);
+    run(&mut s, "insert.closeHeader", json!({}));
+    s.sel = Selection::caret(Pos::body(0, 0));
+    run(&mut s, "text.insert", json!({"text": "Changed "}));
+    assert_ne!(s.rev(), saved_rev, "exercise a stale view");
+    let _second = s.take_view();
+    s.put_view(first);
+
+    assert!(s.in_header_footer());
+    assert_eq!(s.sel, header_selection);
+    assert_eq!(s.hf_section, Some(0));
+    run(&mut s, "insert.closeHeader", json!({}));
+    assert_eq!(s.sel, body_caret);
+}
+
 /// An input method's promise that the next insertion joins its replacement belongs to the
 /// window that made it: another window on the document typing at the same place gets an undo
 /// step of its own.
@@ -359,6 +444,54 @@ fn input_method_joins_stay_with_their_window() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(text(&s).trim(), "Hello", "B's typing is its own undo step");
     drop(a);
+}
+
+/// Each window on a document has its own shape picked in a drawing canvas; a new window starts with
+/// the same one. An edit made in another window ends the pick: its index can be another shape's
+/// now, and Delete would take that one.
+#[test]
+fn a_shape_picked_in_a_canvas_stays_with_its_window_until_another_window_edits() {
+    let mut s = s();
+    insert_canvas(&mut s);
+    run(&mut s, "select.member", json!({"index": 0}));
+    let second = s.copy_view();
+    let first = s.take_view();
+    s.put_view(second);
+    assert_eq!(picked(&s), Some(0), "the new window has the same selection");
+    run(&mut s, "select.member", json!({"index": 1}));
+    let second = s.take_view();
+    s.put_view(first);
+    assert_eq!(picked(&s), Some(0), "the first window keeps its own pick");
+    let first = s.take_view();
+    s.put_view(second);
+    assert_eq!(picked(&s), Some(1), "and the second its own");
+
+    run(&mut s, "canvas.member", json!({"index": 0, "delete": true}));
+    let _second = s.take_view();
+    s.put_view(first);
+    assert_eq!(picked(&s), None, "the second window took that shape out");
+}
+
+/// A password set in one window is no edit to the text: another window on the document comes
+/// back with its extra selections, which an edit would drop (#8349 review).
+#[test]
+fn a_password_change_keeps_another_windows_selection() {
+    for edit in [false, true] {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": "Hello world"}));
+        s.also_selected = vec![s.doc.start_of(StoryRef::Body)];
+        let b = s.take_view();
+        if edit {
+            run(&mut s, "text.insert", json!({"text": "!"}));
+        } else {
+            run(&mut s, "file.encrypt", json!({"password": "correct horse"}));
+            assert!(s.dirty, "the password isn't saved yet");
+        }
+        let a = s.take_view();
+        s.put_view(b);
+        assert_eq!(s.also_selected.is_empty(), edit, "edit: {edit}");
+        drop(a);
+    }
 }
 
 /// Check spelling as you type is one setting for the app, not one per open document (#5740):

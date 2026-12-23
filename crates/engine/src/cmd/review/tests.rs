@@ -820,6 +820,39 @@ fn a_file_date_is_written_as_read() {
     }
 }
 
+/// #10076: the Reviewing Pane calls text and paragraph marks carrying both indices insertions.
+#[test]
+fn accepting_a_listed_insertion_keeps_doubly_marked_text_and_mark() {
+    use wordcraft_doc::{Path, Revision, RevisionKind, StoryRef};
+
+    let mut doc = Document::from_text("North\nInserted then deleted\nSouth");
+    doc.revisions = vec![Revision::new(RevisionKind::Insert, "Ada", ""), Revision::new(RevisionKind::Delete, "Bea", "")];
+    let para = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    let len = para.len();
+    let mark_both = |props: &mut wordcraft_doc::CharProps| {
+        props.ins = Some(0);
+        props.del = Some(1);
+    };
+    para.format(0, len, &mark_both).unwrap();
+    mark_both(&mut para.mark);
+
+    let mut s = Session::new(doc.clone());
+    for remaining in [1, 0] {
+        let changes = s.run("review.changes", &json!({})).unwrap();
+        assert_eq!(changes[0]["kind"], "insert");
+        s.run("review.nextChange", &json!({})).unwrap();
+        s.run("review.accept", &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "North\nInserted then deleted\nSouth");
+        assert_eq!(s.run("review.changes", &json!({})).unwrap().as_array().unwrap().len(), remaining);
+    }
+
+    for command in ["review.acceptAll", "review.rejectAll"] {
+        let mut s = Session::new(doc.clone());
+        s.run(command, &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "North\nSouth", "{command}");
+    }
+}
+
 /// Accept and Move to Next, Reject and Move to Next: the change at the caret is resolved and
 /// the next one is selected; without `next` the caret stays where the change was.
 #[test]
@@ -1023,6 +1056,18 @@ fn anchors(s: &Session) -> Vec<(wordcraft_doc::StoryRef, u32)> {
     ids
 }
 
+#[test]
+fn overlong_comment_edits_preserve_the_original() {
+    let mut s = Session::new(Document::from_text("Review"));
+    let id = s.run("review.newComment", &json!({"text": "Original"})).unwrap()["id"].as_u64().unwrap() as u32;
+    let story = wordcraft_doc::StoryRef::Part(s.doc.comments[&id].part);
+    let too_long = "line\n".repeat(10_000);
+    assert!(matches!(s.run("review.editComment", &json!({"id": id, "text": too_long})), Err(crate::CmdError::Params(_))));
+    assert_eq!(s.doc.plain_text(story), "Original");
+    s.run("review.editComment", &json!({"id": id, "text": "First\r\nSecond"})).unwrap();
+    assert_eq!(s.doc.plain_text(story), "First\nSecond");
+}
+
 /// #1345: deleting a comment anchored in a header removes its anchors there, not just in the
 /// body; Undo brings the comment and its anchors back.
 #[test]
@@ -1041,6 +1086,17 @@ fn deleting_a_header_comment_removes_its_anchors() {
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(anchors(&s), in_header);
     assert!(s.doc.comments.contains_key(&id));
+}
+
+#[test]
+fn deleting_a_missing_parent_preserves_orphan_replies() {
+    let mut s = Session::new(Document::from_text("Review"));
+    let id = s.run("review.newComment", &json!({"text": "Keep me"})).unwrap()["id"].as_u64().unwrap() as u32;
+    let missing = id + 1;
+    s.doc.comments.get_mut(&id).unwrap().parent = Some(missing);
+    assert!(matches!(s.run("review.deleteComment", &json!({"id": missing})), Err(crate::CmdError::Params(_))));
+    assert!(s.doc.comments.contains_key(&id));
+    assert_eq!(s.run("review.deleteComment", &json!({"id": id})).unwrap()["deleted"], json!([id]));
 }
 
 /// #1345: deleting a comment deletes the whole thread below it, replies to replies included,
@@ -2458,4 +2514,57 @@ fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
     inline.run("select.text", &json!({"text": "target"})).unwrap();
     inline.run("review.newComment", &json!({})).unwrap();
     assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
+}
+
+/// #11724: new, replied and edited comments take the comment text style, adding it once if the
+/// document has none, and reusing the document's own whatever its id.
+#[test]
+fn comment_paragraphs_take_the_comment_text_style() {
+    use wordcraft_doc::{StoryRef, Style, StyleKind};
+    fn styles_of(s: &Session, id: u64) -> Vec<Option<String>> {
+        let story = StoryRef::Part(s.doc.comments[&(id as u32)].part);
+        s.doc.para_paths(story).iter().filter_map(|path| s.doc.para(story, path)).map(|p| p.props.style.clone()).collect()
+    }
+    let named = |s: &Session| s.doc.styles.styles.iter().filter(|st| st.name == "annotation text").count();
+
+    let mut s = Session::new(Document::from_text("target"));
+    let id = s.run("review.newComment", &json!({"text": "note"})).unwrap()["id"].as_u64().unwrap();
+    let reply = s.run("review.reply", &json!({"id": id, "text": "answer"})).unwrap()["id"].as_u64().unwrap();
+    s.run("review.editComment", &json!({"id": id, "text": "one\ntwo"})).unwrap();
+    let style = Some("CommentText".to_string());
+    assert_eq!(styles_of(&s, id), vec![style.clone(), style.clone()]);
+    assert_eq!(styles_of(&s, reply), vec![style]);
+    assert_eq!(named(&s), 1);
+
+    let mut d = Document::from_text("target");
+    std::sync::Arc::make_mut(&mut d.styles).upsert(Style { id: "a7".into(), name: "annotation text".into(), ..Default::default() });
+    let mut s = Session::new(d);
+    let id = s.run("review.newComment", &json!({"text": "note"})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(styles_of(&s, id), vec![Some("a7".to_string())]);
+    assert_eq!(named(&s), 1);
+
+    // Adding the style neither replaces one that has the id nor defines one the text names.
+    let mut d = Document::from_text("target");
+    std::sync::Arc::make_mut(&mut d.styles).upsert(Style { id: "CommentText".into(), kind: StyleKind::Character, ..Default::default() });
+    let body = StoryRef::Body;
+    let path = d.para_paths(body)[0].clone();
+    d.para_mut(body, &path).unwrap().props.style = Some("CommentText1".into());
+    let mut s = Session::new(d);
+    s.run("review.restrict", &json!({"mode": "comments"})).unwrap();
+    let id = s.run("review.newComment", &json!({"text": "note"})).unwrap()["id"].as_u64().unwrap();
+    let added = styles_of(&s, id)[0].clone().unwrap();
+    assert!(added != "CommentText" && added != "CommentText1", "{added}");
+    assert_eq!(s.doc.styles.get("CommentText").unwrap().kind, StyleKind::Character);
+    assert!(s.doc.styles.get("CommentText1").is_none());
+
+    // Formatting limited to the document's styles: a locked comment style isn't applied.
+    let mut s = Session::new(Document::from_text("target"));
+    let id = s.run("review.newComment", &json!({"text": "note"})).unwrap()["id"].as_u64().unwrap();
+    s.run("review.restrict", &json!({"formatting": true, "lockedStyles": ["CommentText"]})).unwrap();
+    let reply = s.run("review.reply", &json!({"id": id, "text": "answer"})).unwrap()["id"].as_u64().unwrap();
+    let second = s.run("review.newComment", &json!({"text": "more"})).unwrap()["id"].as_u64().unwrap();
+    s.run("review.editComment", &json!({"id": id, "text": "edited"})).unwrap();
+    for id in [id, reply, second] {
+        assert_eq!(styles_of(&s, id), vec![None]);
+    }
 }
