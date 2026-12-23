@@ -495,6 +495,8 @@ pub struct Live {
     save_rev: Option<u64>,
     /// Whether the browser transport still buffers or requeues outbound frames.
     transport_unsent: bool,
+    /// Whether an unsent frame is a document update (awareness/control alone are not edits).
+    document_unsent: bool,
     /// Revision acknowledged by a save while transport frames were still buffered.
     saved_rev: Option<u64>,
     /// Terminal save results that could not be sent because the socket was down.
@@ -536,6 +538,7 @@ impl Live {
             inflight: 0,
             save_rev: None,
             transport_unsent: false,
+            document_unsent: false,
             saved_rev: None,
             pending_save_results: Vec::new(),
             save_when_ready: false,
@@ -938,7 +941,8 @@ impl Live {
                 let had_save_req = save_req.is_some();
                 let newer = save_req.is_some_and(|r| s.rev() != r);
                 let server_modified = b("modified");
-                let kept = self.transport_unsent || !self.queue.is_empty() || (s.dirty && s.active_room().is_some_and(|r| r.refused.is_some()));
+                let queued_document = self.queue.iter().any(|b| matches!(Frame::decode(b), Some(Frame::Update(_))));
+                let kept = self.document_unsent || queued_document || (s.dirty && s.active_room().is_some_and(|r| r.refused.is_some()));
                 let modified = server_modified || newer;
                 if self.message.take().is_some() {
                     self.engine_status(s, "online");
@@ -1059,9 +1063,14 @@ impl Live {
         self.transport_unsent = unsent;
     }
 
+    /// Records whether a buffered/requeued frame is a document update.
+    pub fn set_document_unsent(&mut self, unsent: bool) {
+        self.document_unsent = unsent;
+    }
+
     fn set_modified(&mut self, s: &mut Session, modified: bool) {
-        let modified =
-            modified || self.transport_unsent || !self.queue.is_empty() || (s.dirty && s.active_room().is_some_and(|r| r.refused.is_some()));
+        let queued_document = self.queue.iter().any(|b| matches!(Frame::decode(b), Some(Frame::Update(_))));
+        let modified = modified || self.document_unsent || queued_document || (s.dirty && s.active_room().is_some_and(|r| r.refused.is_some()));
         if !modified && self.queue.is_empty() && self.queued_bytes == 0 && s.active_room().is_some_and(|r| r.refused.is_none()) {
             // The file in Nextcloud has every shared edit; a refused room's local-only edits
             // are not there, so keep the document dirty.

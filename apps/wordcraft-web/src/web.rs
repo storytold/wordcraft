@@ -332,6 +332,7 @@ impl LiveShell {
             live.start(&mut app.session, now);
         }
         live.set_transport_unsent(self.io.events.has_unsent() || self.io.buffered());
+        live.set_document_unsent(self.io.events.has_unsent_document());
         live.handle_all(&mut app.session, events, now);
         live.tick(&mut app.session, now);
         let actions = live.take_actions();

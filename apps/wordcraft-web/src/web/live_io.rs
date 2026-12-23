@@ -10,7 +10,7 @@ use wasm_bindgen::JsCast as _;
 use wasm_bindgen::closure::Closure;
 use wordcraft_ui_egui::WordApp;
 
-use wordcraft_web::live::{Action, Event};
+use wordcraft_web::live::{Action, Event, Frame};
 
 /// Events waiting for the next frame, and who to wake when one arrives.
 #[derive(Clone, Default)]
@@ -44,6 +44,10 @@ impl Events {
     /// until then it counts as unsent too, so the page isn't left meanwhile.
     pub fn has_unsent(&self) -> bool {
         self.queue.borrow().iter().any(|e| matches!(e, Event::Unsent(_)))
+    }
+    /// Whether an unsent queued frame carries a document update (not only awareness/control).
+    pub fn has_unsent_document(&self) -> bool {
+        self.queue.borrow().iter().any(|e| matches!(e, Event::Unsent(b) if matches!(Frame::decode(b), Some(Frame::Update(_)))))
     }
     pub fn set_context(&self, ctx: egui::Context) {
         *self.ctx.borrow_mut() = Some(ctx);
