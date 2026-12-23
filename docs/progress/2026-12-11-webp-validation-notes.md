@@ -1,0 +1,1 @@
+- 2026-12-11 · When DOCX validation checks WebP data in a mislabeled image, the coverage note now identifies failures in the allocation probe and frame header check (#8187).

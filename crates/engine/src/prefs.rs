@@ -29,6 +29,10 @@ pub struct Prefs {
     pub default_language: Option<String>,
     /// Typing over a selection replaces it; off, the typed text goes in front of it.
     pub typing_replaces_selection: bool,
+    /// Paste adds the space missing between a sentence's punctuation and the words pasted after
+    /// it (`word3.` + `word4` → `word3. word4`, #6931), as Word does with its paste spacing option
+    /// on. Off, pasted text goes in exactly as copied, which suits code, addresses and data.
+    pub paste_adjusts_spacing: bool,
     /// The Insert key switches overtype on and off.
     pub insert_key_overtype: bool,
     /// Overtype: typed characters replace the ones after the caret.
@@ -52,6 +56,9 @@ pub struct Prefs {
     /// Template starts in (File › Options › Advanced › File locations, #2852). `None`: the app's
     /// own `Templates` folder in its settings folder.
     pub user_templates_folder: Option<String>,
+    /// The folder Open and Save As start in when nothing names a better one (File › Options ›
+    /// Save › Default local file location, #6721). `None`: the system dialog's own choice.
+    pub default_file_location: Option<String>,
     /// Formatting marks shown even while Show/Hide ¶ is off.
     pub marks: wordcraft_layout::display::FormattingMarks,
     /// Mark grammar errors as you type (with Check spelling as you type on).
@@ -81,6 +88,7 @@ impl Default for Prefs {
             markup: Default::default(),
             print_markup: false,
             typing_replaces_selection: true,
+            paste_adjusts_spacing: true,
             insert_key_overtype: false,
             overtype: false,
             units: Default::default(),
@@ -88,6 +96,7 @@ impl Default for Prefs {
             dictionaries_folder: None,
             custom_dictionary: None,
             user_templates_folder: None,
+            default_file_location: None,
             marks: Default::default(),
             mark_grammar: true,
             check_spelling: true,
