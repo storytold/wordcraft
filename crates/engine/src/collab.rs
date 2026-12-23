@@ -129,6 +129,9 @@ pub struct Room {
     pub message: Option<String>,
     /// Another app's or schema's room: nothing syncs.
     pub refused: Option<String>,
+    /// Accepted updates were already integrated when a later update refused the room: display
+    /// that accepted prefix once before completing the refusal.
+    refresh_on_refusal: bool,
     /// The invitation link the transport gave, for Copy Invitation.
     pub invitation: Option<String>,
     key: Option<Key>,
@@ -492,6 +495,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         listed: vec![],
         message: None,
         refused: None,
+        refresh_on_refusal: false,
         invitation,
         key,
         awareness: Awareness::new(client_id),
@@ -1067,7 +1071,7 @@ impl Session {
             changed |= handle(self, p);
         }
         if let Some(mut r) = self.collab.room.take() {
-            if r.refused.is_none() && r.replica.has_changes() {
+            if (r.refused.is_none() || r.refresh_on_refusal) && r.replica.has_changes() {
                 let doc = self.doc.clone();
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.replica.refresh(&doc)));
                 match res {
@@ -1101,6 +1105,7 @@ impl Session {
                     }
                 }
             }
+            r.refresh_on_refusal = false;
             r.pinned = None;
             if r.replica.has_gaps() && r.state == RoomState::Online {
                 sync1(&r);
@@ -1586,7 +1591,10 @@ fn handle(s: &mut Session, p: Pushed) -> bool {
                             r.message = Some(e.to_string());
                             r.notices.push(e.to_string());
                         }
-                        CollabError::TooLarge(_) => too_large(r),
+                        CollabError::TooLarge(_) => {
+                            too_large(r);
+                            r.refresh_on_refusal = true;
+                        }
                         e => r.message = Some(e.to_string()),
                     }
                     true

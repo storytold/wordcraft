@@ -545,6 +545,9 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
     let recording = s.recording.take();
     let last = s.last_command.clone();
     let home = s.document_id();
+    let start_doc = s.doc.clone();
+    let start_sel = s.sel.clone();
+    let start_rev = s.rev();
     let mut failure = None;
     let mut switched = false;
     for (i, (id, params)) in reply.commands.iter().enumerate() {
@@ -557,6 +560,11 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
         let before = s.document_id();
         let before_rev = s.rev();
         let is_switch = switches(id);
+        if is_switch && i + 1 == reply.commands.len() && s.document_id() == home && s.rev() != start_rev {
+            // Host edits made by earlier commands belong to the document being left: record
+            // their undo snapshot before the final switch moves history to the new document.
+            s.push_undo("Run Add-in Command", start_doc.clone(), start_sel.clone());
+        }
         if let Err(e) = s.run(id, &params) {
             failure = Some(format!("{id}: {e}"));
             break;
