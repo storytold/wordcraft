@@ -33,12 +33,20 @@ impl Session {
         self.history.pop();
     }
 
-    /// A shared Undo reverted the newest typed content; retire the matching local typing
-    /// checkpoint so local formatting steps underneath remain reachable.
-    pub(crate) fn retire_typing_checkpoint_after_shared_undo(&mut self) {
-        if self.history.last().is_some_and(|u| u.label == "Typing") {
+    /// A shared Undo reverted one or more content steps; retire matching local checkpoints so
+    /// formatting steps underneath remain reachable.
+    pub(crate) fn retire_checkpoint_after_shared_undo(&mut self, undone: u64) {
+        let mut left = undone;
+        while left > 0 {
+            let Some(u) = self.history.last() else { break };
+            let mut current = self.doc.clone();
+            current.chat = u.doc.chat.clone();
+            if current != u.doc {
+                break;
+            }
             self.history.pop();
             self.typing_open = false;
+            left -= 1;
         }
     }
 
@@ -213,6 +221,7 @@ impl Session {
                         d.dirty = dirty || chat_changed;
                         d.column = column;
                         d.column_mode = column_mode;
+                        d.password = password;
                         d.rev = d.rev.saturating_add(1);
                         d.made_rev = d.rev;
                     }

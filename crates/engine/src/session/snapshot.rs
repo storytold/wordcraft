@@ -17,6 +17,7 @@ pub(crate) struct ReplacementState {
     versions: Vec<(String, String, Document)>,
     pending: Option<CharProps>,
     pending_at: Option<Pos>,
+    collapsed: Vec<(usize, u64)>,
 }
 
 impl Session {
@@ -34,6 +35,7 @@ impl Session {
             versions: self.versions.clone(),
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
+            collapsed: self.view.outline.collapsed.clone(),
         }
     }
 
@@ -52,6 +54,7 @@ impl Session {
         self.versions = state.versions;
         self.pending = state.pending;
         self.pending_at = state.pending_at;
+        self.view.outline.collapsed = state.collapsed;
     }
 
     /// Replace the document (open/new).

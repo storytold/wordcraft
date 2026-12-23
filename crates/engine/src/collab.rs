@@ -464,6 +464,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         s.doc.set_id_space(replica.id_space());
     } else if key.is_none()
         && path.is_none()
+        && !view_only
         && let Some((state, owner)) = read_recovery(s, &plugin_id, &room, client_id)
     {
         // Our own edits from before a crash: merged with the room's when it answers.
@@ -792,9 +793,6 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
         match step {
             Ok(Some(update)) => {
                 did += 1;
-                if undo {
-                    s.retire_typing_checkpoint_after_shared_undo();
-                }
                 send_update(&r, &update);
                 if undo && s.formatting_redo_available() {
                     r.redo_shared_first = true;
@@ -818,6 +816,9 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
             Ok(Some(out)) => apply_refreshed(s, &mut r, out, false),
             Ok(None) => {}
             Err(e) => result = Err(e),
+        }
+        if undo && did > local_did {
+            s.retire_checkpoint_after_shared_undo(did - local_did);
         }
     }
     r.pinned = None;
@@ -1218,7 +1219,7 @@ impl Session {
         } else {
             self.collab.room.as_ref().map(Room::client_id).unwrap_or(0)
         };
-        let merge_existing = self.collab.room.as_ref().is_some_and(|r| r.recovery_owned || r.merge_checkpoint);
+        let merge_existing = self.collab.room.as_ref().is_some_and(|r| !r.view_only && (r.recovery_owned || r.merge_checkpoint));
         let mut pinned = self
             .collab
             .room

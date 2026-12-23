@@ -925,9 +925,17 @@ impl Live {
             return;
         }
         let b = |k: &str| v.get(k).and_then(Json::as_bool).unwrap_or(false);
+        let modified_field = |k: &str| match v.get(k) {
+            None => Some(false),
+            Some(Json::Bool(b)) => Some(*b),
+            Some(_) => None,
+        };
         let text = |k: &str| v.get(k).and_then(Json::as_str).map(|t| clean(t, 600)).unwrap_or_default();
         match v.get("type").and_then(Json::as_str).unwrap_or("") {
-            "welcome" => self.welcome(s, b("seed"), b("seeded"), b("modified")),
+            "welcome" => match modified_field("modified") {
+                Some(modified) => self.welcome(s, b("seed"), b("seeded"), modified),
+                None => log::warn!("craft-live: ignored a welcome with a non-Boolean `modified`"),
+            },
             "peers" => {
                 self.others = v.get("peers").and_then(Json::as_array).map(|a| a.iter().take(MAX_PEERS).cloned().collect()).unwrap_or_default();
                 self.post_peers(s);
@@ -940,7 +948,10 @@ impl Live {
                 let save_req = self.save_rev.take();
                 let had_save_req = save_req.is_some();
                 let newer = save_req.is_some_and(|r| s.rev() != r);
-                let server_modified = b("modified");
+                let Some(server_modified) = modified_field("modified") else {
+                    log::warn!("craft-live: ignored a saved message with a non-Boolean `modified`");
+                    return;
+                };
                 let queued_document = self.queue.iter().any(|b| matches!(Frame::decode(b), Some(Frame::Update(_))));
                 let kept = self.document_unsent || queued_document || (s.dirty && s.active_room().is_some_and(|r| r.refused.is_some()));
                 let modified = server_modified || newer;
@@ -972,7 +983,10 @@ impl Live {
                 }
                 self.prepare_at = None;
                 self.prepare_attempts = 0;
-                self.set_modified(s, b("modified"));
+                match modified_field("modified") {
+                    Some(modified) => self.set_modified(s, modified),
+                    None => log::warn!("craft-live: ignored a seeded message with a non-Boolean `modified`"),
+                }
             }
             "notice" => {
                 let t = text("text");

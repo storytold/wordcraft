@@ -115,6 +115,7 @@ impl Session {
         // command is rolled back to: put it back here, so a refused edit (a Backspace into a
         // locked content control) leaves it as it was.
         let document_before = self.document_id;
+        let typing_before = self.typing_open;
         let waiting_before = (self.pending.clone(), self.pending_at.clone());
         let sel_before = self.sel.clone();
         // Typing that goes on (and the later frames of a drag) is one undo step, in a room too.
@@ -139,7 +140,7 @@ impl Session {
         if result.is_ok() {
             self.settle_carried(carried_before);
         } else if self.document_id == document_before {
-            (self.pending, self.pending_at) = waiting_before;
+            (self.pending, self.pending_at) = waiting_before.clone();
         }
         let other_room = room_document.is_some_and(|d| d != self.document_id());
         if self.depth == 0 && !self.ime_batch && self.collab.room.is_some() && !self.temporary_document && !(id.starts_with("chat.") && other_room) {
@@ -148,7 +149,11 @@ impl Session {
                 && let Some(e) = self.collab.flush_error.take()
             {
                 self.restore_undo(undo_before);
+                self.typing_open = typing_before;
                 self.sel = sel_before.clone();
+                if self.document_id == document_before {
+                    (self.pending, self.pending_at) = waiting_before;
+                }
                 self.dirty = dirty_before || self.doc.chat != chat_before;
                 return Err(CmdError::Failed(e));
             }

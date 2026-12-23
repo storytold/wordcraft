@@ -403,7 +403,7 @@ fn split_args(
                         Some("--control" | "--control-token" | "--control-token-file")
                     ) =>
             {
-                return Err((i, format!("--plugin needs a folder, not {a}"), false));
+                return Err((i + 1, format!("--plugin needs a folder, not {a}"), false));
             }
             Ok(a)
                 if !ended

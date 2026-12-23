@@ -20,6 +20,7 @@ use wasm_bindgen::JsCast as _;
 use wordcraft_engine::Session;
 use wordcraft_ui_egui::prefs::Prefs;
 use wordcraft_ui_egui::{HostRequest, Services, WordApp};
+use wordcraft_web::live::Event;
 mod font_store;
 mod live_io;
 const CANVAS_ID: &str = "wordcraft_canvas";
@@ -331,8 +332,12 @@ impl LiveShell {
         if live.phase == Phase::Idle {
             live.start(&mut app.session, now);
         }
-        live.set_transport_unsent(self.io.events.has_unsent() || self.io.buffered());
-        live.set_document_unsent(self.io.events.has_unsent_document());
+        let drained_unsent = events.iter().any(|e| matches!(e, Event::Unsent(_)));
+        let drained_document = events
+            .iter()
+            .any(|e| matches!(e, Event::Unsent(b) if matches!(wordcraft_web::live::Frame::decode(b), Some(wordcraft_web::live::Frame::Update(_)))));
+        live.set_transport_unsent(self.io.events.has_unsent() || self.io.buffered() || drained_unsent);
+        live.set_document_unsent(self.io.events.has_unsent_document() || drained_document);
         live.handle_all(&mut app.session, events, now);
         live.tick(&mut app.session, now);
         let actions = live.take_actions();
