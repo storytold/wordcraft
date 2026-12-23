@@ -1209,6 +1209,27 @@ fn status_bar_view_mode_toggles_and_zoom_slider_proportions() {
     assert!(has_14pt_knob, "Zoom slider should paint a {glyph_md} pt thumb (ControlSize::Md) matching 14 pt IconButton icons inside {slider:?}");
 }
 
+/// #11667: clicking the text in the closed field must open the palette. Previously the
+/// text accepted input while the list stayed closed and Enter did nothing.
+#[test]
+fn clicking_command_search_lists_matches_and_runs_the_typed_command() {
+    use crate::test_harness::frames;
+    use egui::accesskit::Role;
+
+    let mut h = integrated_harness(new_app());
+    let field = h.get_by_role_and_label(Role::TextInput, "Search commands and help").rect();
+    click_at(&mut h, field.center(), egui::PointerButton::Primary);
+    assert!(h.query_by_label_contains("Word Count").is_some(), "a click shows suggestions");
+
+    h.event(egui::Event::Text("word count".into()));
+    frames(&mut h, 3);
+    let field = h.get_by_role_and_label(Role::TextInput, "Search commands and help");
+    assert_eq!(field.value().as_deref(), Some("word count"));
+    h.key_press(egui::Key::Enter);
+    frames(&mut h, 5);
+    assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("wordCount")), "Enter opens the matching dialog");
+}
+
 /// The title bar's command search keeps its entries and their index between passes: building the index folds every
 /// command's labels, and an idle window repaints for its caret (#7674). New commands, or another interface language,
 /// build it again.
