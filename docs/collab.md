@@ -31,10 +31,11 @@ name and colour, and for a new session whether it's encrypted end to end; joinin
   without live sessions: File › Export, a copy to send. Joining replaces the open document with the room's,
   so a document with unsaved changes asks first ("Discard my unsaved changes").
 
-The `collab_ui::share_button` session popover (state dot and Copy Invitation / Leave) is not
-currently wired into the ribbon Share button: the ribbon Share button dispatches `ui.backstage`
-and opens Export/Share. The Share dialog starts or joins a live session, and commands/scripts can
-still use `collab.share` / `collab.leave`.
+When a transport is loaded or a room is active, the command board's Share control opens the
+live-session dialog; otherwise it dispatches `ui.backstage` (Export/Share). The separate
+`collab_ui::share_button` renderer with the state dot and popover is still unused. The Share
+dialog starts or joins a live session, and commands/scripts can still use `collab.share` /
+`collab.leave`.
 
 At the right end of the title bar, the people in the session are overlapping circles with their initials on
 their colour, the others first and then you, at most four and then "+N" (hovering lists the rest).

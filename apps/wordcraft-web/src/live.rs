@@ -1292,9 +1292,13 @@ impl Live {
 
     fn save_result(&mut self, id: u64, error: &str) {
         let msg = json!({"type": "saveResult", "id": id, "ok": false, "error": clean(error, 300)});
-        if !self.send_now(&Frame::Control(msg.clone())) {
-            // A terminal upload result must not be lost if the socket is down; deliver it on
-            // the next welcome.
+        // The server must have welcomed this socket before room-level control messages: an upload
+        // finishing during reconnect must not send its result to an unwelcomed socket.
+        if self.socket == Socket::Open && self.welcomed {
+            self.out.push(Action::Send(Frame::Control(msg).encode()));
+        } else {
+            // A terminal upload result must not be lost if the socket is down or not welcomed;
+            // deliver it on the next welcome.
             self.pending_save_results.push(msg);
         }
     }

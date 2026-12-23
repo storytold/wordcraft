@@ -449,6 +449,7 @@ fn refused(id: &str) -> bool {
 /// only answers (a dialog's step, a message) neither marks the document as changed nor adds a
 /// step. Repeat and a recorded macro repeat the add-in command when it changed something.
 fn run(s: &mut Session, v: &Value) -> CmdResult {
+    check_unconfined("plugins.run")?;
     let mut edited = false;
     let mark = s.undo_mark();
     let r = s.one_step("Run Add-in Command", |s| run_step(s, v, &mut edited));

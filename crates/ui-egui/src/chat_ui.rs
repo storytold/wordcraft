@@ -114,6 +114,7 @@ pub fn track(app: &mut WordApp) {
         // Another document, or the chat was cleared: restore that document's state or start
         // counting from here.
         let restored = if switching { st.states.remove(&doc).filter(|(seen, _, _, _)| seen.2 == cleared) } else { None };
+        let composition_current = restored.is_some() || !switching;
         if let Some((seen, ids, unread, flash)) = restored {
             st.seen = seen;
             st.seen_ids = ids;
@@ -131,9 +132,17 @@ pub fn track(app: &mut WordApp) {
                 st.compositions.insert(seen_doc, old);
             }
             if let Some((draft, reply, edit)) = st.compositions.remove(&doc) {
-                st.draft = draft;
-                st.reply_to = reply;
-                st.editing = edit;
+                if composition_current {
+                    st.draft = draft;
+                    st.reply_to = reply;
+                    st.editing = edit;
+                } else {
+                    // The chat was cleared while this document was inactive: stale edit/reply
+                    // targets must not return; keep an ordinary draft only.
+                    st.draft = if edit.is_some() { String::new() } else { draft };
+                    st.reply_to = None;
+                    st.editing = None;
+                }
             }
             st.confirm_clear = false;
         }

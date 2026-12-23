@@ -128,6 +128,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
         // A hidden user tab stays hidden when an add-in contributes a group with the same name.
         let hidden = user_tabs.iter().any(|e| e.hidden && e.name.eq_ignore_ascii_case(&tab));
         if tab != "File"
+            && !tab.eq_ignore_ascii_case("Outlining")
             && !wordcraft_engine::ribbon::CONTEXTUAL_TABS.iter().any(|c| c.eq_ignore_ascii_case(&tab))
             && !hidden
             && !names.iter().any(|(n, _)| n.eq_ignore_ascii_case(&tab))
@@ -348,9 +349,9 @@ fn addin_groups(row: &mut RibbonRow<'_>, tab: &str) {
 
 /// Draws the document's own ribbon groups for `tab` (its macro buttons), after the tab's own.
 fn book_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, tab: &str) {
-    for g in crate::dialogs_developer::book_groups(app, tab) {
+    for (gi, g) in crate::dialogs_developer::book_groups(app, tab).into_iter().enumerate() {
         let title = if g.label.trim().is_empty() { g.id.clone() } else { g.label.clone() };
-        let group = RibbonGroup::new(("document", tab, g.id.as_str()), title, crate::icons::spec("macros"));
+        let group = RibbonGroup::new(("document", tab, g.id.as_str(), gi), title, crate::icons::spec("macros"));
         row.group(group, |ui| {
             let mut sized = Vec::with_capacity(g.buttons.len());
             for b in &g.buttons {
