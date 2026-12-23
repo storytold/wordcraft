@@ -571,7 +571,9 @@ impl Ctx {
             }
         }
         if touched {
-            self.baseline.clear();
+            for (k, prop, ..) in &pending.optimistic {
+                self.baseline.remove(&(k.clone(), prop.clone()));
+            }
         }
         Ok(Json::Array(results.to_vec()))
     }

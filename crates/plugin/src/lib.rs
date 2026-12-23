@@ -698,6 +698,7 @@ impl Plugin {
         let mut no_host = |_: &str, _: &Json| Err(HostError { code: -32601, message: "not available during initialize".into(), data: Json::Null });
         if let Err(e) = conn.request_bounded("initialize", init, INIT_TIMEOUT, true, &mut no_host) {
             *failures += 1;
+            conn.shutdown();
             if self.update_backup && crate::install::settle_update(&self.dir, false) {
                 self.rollback_reload.store(true, Ordering::Relaxed);
             }

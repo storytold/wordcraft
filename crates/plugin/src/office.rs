@@ -436,6 +436,14 @@ pub fn parse_manifest(text: &str, host: &str) -> Result<Manifest, String> {
     } else {
         https_url(&source_text).ok_or_else(|| format!("{MANIFEST_FILE}: <SourceLocation> `{}` is not an https:// URL", source_text.trim()))?
     };
+    let set_count = app.child("Requirements").and_then(|r| r.child("Sets")).map_or(0, |s| s.children("Set").count());
+    if set_count > MAX_REQUIREMENTS {
+        return Err(format!("{MANIFEST_FILE}: too many requirement sets ({set_count}; limit {MAX_REQUIREMENTS})"));
+    }
+    let method_count = app.child("Requirements").and_then(|r| r.child("Methods")).map_or(0, |m| m.children("Method").count());
+    if method_count > MAX_REQUIREMENTS {
+        return Err(format!("{MANIFEST_FILE}: too many requirement methods ({method_count}; limit {MAX_REQUIREMENTS})"));
+    }
     let mut office = OfficeInfo {
         office_id,
         permissions,

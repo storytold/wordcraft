@@ -321,7 +321,7 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
     if let crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(mut e)) = dialog {
         if e.document != Some(doc) {
             app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
-            return Ok(());
+            return Err("this Visual Basic editor belongs to another document: open that document to save its drafts".into());
         }
         let mut save = |e: &mut Editor, name: String, source: String| -> Result<(), String> {
             let mut params = json!({"name": name, "source": source});

@@ -31,12 +31,10 @@ name and colour, and for a new session whether it's encrypted end to end; joinin
   without live sessions: File › Export, a copy to send. Joining replaces the open document with the room's,
   so a document with unsaved changes asks first ("Discard my unsaved changes").
 
-In a session, the button carries a dot for the session's state (green: live; amber: connecting or
-joining; red: offline, editing goes on here) and opens the session popover: the state and room,
-whether it's encrypted, the transport's message, the people here (circle, name, "(you)"; click
-one to go to their caret), **Copy Invitation** when the transport gave a link, and **Leave Live
-Session** (the document stays open with every edit, as an ordinary document; not saved
-automatically).
+The `collab_ui::share_button` session popover (state dot and Copy Invitation / Leave) is not
+currently wired into the ribbon Share button: the ribbon Share button dispatches `ui.backstage`
+and opens Export/Share. The Share dialog starts or joins a live session, and commands/scripts can
+still use `collab.share` / `collab.leave`.
 
 At the right end of the title bar, the people in the session are overlapping circles with their initials on
 their colour, the others first and then you, at most four and then "+N" (hovering lists the rest).
@@ -45,8 +43,8 @@ where theirs is).
 
 On the page, others' carets are bars in their colours with a name tag, their selections are
 shaded in their colours, and paragraphs they change carry a fading amber mark in the margin for
-two seconds. The status bar shows "Live session", how many others are there, the state, and the
-room's problems ("Wrong room key?", "This room is for gridcraft 1").
+two seconds. Room state and problems ("Wrong room key?", "This room is for gridcraft 1") are
+shown in the Share dialog; the separate status-bar renderer is not currently called.
 
 Undo and Redo, while in a session, undo **your** changes only; typing that goes on is one step,
 as outside a session. Others' edits never enter your undo history. Saving works as usual: each

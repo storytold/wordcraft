@@ -449,7 +449,7 @@ labels unambiguous. Those extra-number assignments have not been compared with W
 | 2026-10-27 | trivial | File › Options › Proofing › AutoCorrect Options opens its dialog with no document open (Start screen); it did nothing there (#4585) |
 | 2026-10-19 | trivial | Empty window (#3126): with no document open (Esc on the Start screen, File › Close), the page area says no document is open and offers Blank document, Browse… and Home; Home goes back to the Start screen without making a document |
 | 2026-10-14 | trivial | Add-ins: the Add-ins dialog (Insert › Add-ins › Get Add-ins, Developer › Add-ins), File › Options › Add-ins, add-ins' ribbon groups, tabs and right-click items ([plugins.md](plugins.md)); 55 modal dialogs |
-| 2026-10-15 | trivial | Title bar: Share at the right end (the Share dialog to start or join a live session through a transport add-in; in a session a state dot and a popover with the room, the people, Copy Invitation and Leave) and, to its left, the people in the session as overlapping initials circles (four, then "+N"; click to go to their caret); others' carets and selections on the page in their colours with name tags ([collab.md](collab.md)) |
+| 2026-10-15 | trivial | Title bar: Share at the right end opens Export; the Share dialog starts or joins a live session through a transport add-in, while the in-session state dot/popover (room, people, Copy Invitation, Leave) is not yet wired into that button; to its left are the people in the session as overlapping initials circles (four, then "+N"; click to go to their caret); others' carets and selections on the page in their colours with name tags ([collab.md](collab.md)) |
 
 ### Format Painter integration refresh, 2026-10-30
 

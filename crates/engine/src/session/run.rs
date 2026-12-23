@@ -148,6 +148,7 @@ impl Session {
                 && let Some(e) = self.collab.flush_error.take()
             {
                 self.restore_undo(undo_before);
+                self.sel = sel_before.clone();
                 self.dirty = dirty_before || self.doc.chat != chat_before;
                 return Err(CmdError::Failed(e));
             }

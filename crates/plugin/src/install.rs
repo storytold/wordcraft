@@ -320,9 +320,10 @@ pub fn settle_update(dir: &Path, loaded: bool) -> bool {
         let _ = std::fs::remove_dir_all(&old);
         false
     } else {
-        let _ = std::fs::remove_dir_all(dir);
-        let _ = std::fs::rename(&old, dir);
-        true
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        std::fs::rename(&old, dir).is_ok()
     }
 }
 
