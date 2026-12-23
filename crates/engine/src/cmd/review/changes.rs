@@ -1194,7 +1194,10 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
             })
         });
     if ranged && !own_text {
-        for path in &paths {
+        // A range that only reaches the start of its last paragraph has nothing of that cell in
+        // it, unless whole cells are selected (an empty cell ends where it starts).
+        let reaches_end = b.off > 0 || a.path == b.path || s.cell_range().is_some();
+        for path in paths.iter().filter(|path| reaches_end || **path != b.path) {
             pick_inserted(s, a.story, path)?;
         }
     }

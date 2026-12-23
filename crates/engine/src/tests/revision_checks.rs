@@ -713,9 +713,7 @@ fn one_cell_resolves_the_whole_inserted_column() {
                 }
                 "caret" => caret_in(&mut s, 1, 1, 0),
                 _ => {
-                    let at = |r| Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, r, 1, 0]), off: 0 };
-                    s.sel = Selection { anchor: at(1), focus: at(1) };
-                    s.sel.anchor = Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, 1, 0, 0]), off: 0 };
+                    crate::cmd::table::select_range(&mut s, StoryRef::Body, &wordcraft_doc::Path(vec![0]), (1, 1), (0, 1)).unwrap();
                 }
             }
             run(&mut s, command, json!({}));
@@ -726,6 +724,29 @@ fn one_cell_resolves_the_whole_inserted_column() {
             } else {
                 assert_eq!(table_shape(t), before, "{how}");
             }
+        }
+    }
+}
+
+/// A range that stops at the start of an inserted cell has none of it: the column stays pending.
+/// One that takes in some of the cell's text resolves the column.
+#[test]
+fn a_range_ending_at_the_start_of_an_inserted_cell_leaves_the_column() {
+    for command in ["review.accept", "review.reject"] {
+        for (text, off, resolved) in [("", 0, false), ("new", 0, false), ("new", 1, true)] {
+            let mut s = table_session();
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+            run(&mut s, "table.insertColumnRight", json!({}));
+            run(&mut s, "review.trackChanges", json!({"value": false}));
+            caret_in(&mut s, 1, 1, 0);
+            if !text.is_empty() {
+                run(&mut s, "text.insert", json!({"text": text}));
+            }
+            let before = shape_of(&s);
+            let at = |c, off| Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, 1, c, 0]), off };
+            s.sel = Selection { anchor: at(0, 0), focus: at(1, off) };
+            run(&mut s, command, json!({}));
+            assert_eq!(shape_of(&s) != before, resolved, "{command} {text:?} {off}");
         }
     }
 }

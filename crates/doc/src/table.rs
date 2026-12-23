@@ -107,7 +107,7 @@ impl Table {
         for _ in 0..=MAX_COLS.saturating_add(1) {
             let (mut nlo, mut nhi, mut found) = (lo, hi, false);
             for row in kept() {
-                let mut g = 0usize;
+                let mut g = row.first_grid();
                 for cell in &row.cells {
                     let end = g.saturating_add(cell.span());
                     if g < hi && end > lo {
@@ -135,7 +135,7 @@ impl Table {
         let (lo, hi, any) = self.slice_bounds(rows, cols);
         let mut out_rows = Vec::new();
         for row in kept() {
-            let mut g = 0usize;
+            let mut g = row.first_grid();
             let mut cells = Vec::new();
             for cell in &row.cells {
                 let end = g.saturating_add(cell.span());
@@ -145,7 +145,17 @@ impl Table {
                 g = end;
             }
             if !cells.is_empty() {
-                out_rows.push(Row { props: row.props.clone(), cells, controls: ControlWrap::default() });
+                let mut props = row.props.clone();
+                // Of the gaps at the row's ends, only the columns copied.
+                let before = row.first_grid().saturating_sub(lo);
+                if before != row.first_grid() {
+                    resize_span(&mut props.grid_before, &mut props.w_before, &self.grid, lo, before);
+                }
+                let after = g.saturating_add(row.grid_after()).min(hi).saturating_sub(g);
+                if after != row.grid_after() {
+                    resize_span(&mut props.grid_after, &mut props.w_after, &self.grid, g, after);
+                }
+                out_rows.push(Row { props, cells, controls: ControlWrap::default() });
             }
         }
         if let Some(first) = out_rows.first_mut() {
@@ -825,6 +835,32 @@ mod tests {
         // Both rows kept: the merge is kept as it is.
         let t = merged().slice((1, 2), (2, 2));
         assert_eq!((t.rows[0].cells[0].props.vmerge, t.rows[1].cells[0].props.vmerge), (VMerge::Restart, VMerge::Continue));
+    }
+
+    /// A row that starts after a gap is copied from the columns its cells are in, with only the
+    /// part of its gaps that was copied.
+    #[test]
+    fn slice_counts_the_gaps_at_a_rows_ends() {
+        let mut t = Table::new(2, 4, 400.0);
+        let row = &mut t.rows[1];
+        row.cells.drain(..2);
+        row.cells[0].props.shading = Some(crate::props::Rgb(1, 2, 3));
+        (row.props.grid_before, row.props.w_before) = (2, Some(200.0));
+        let marked = t.rows[1].cells[0].clone();
+        let one = t.slice((1, 1), (2, 2));
+        assert_eq!(one.rows[0].cells, std::slice::from_ref(&marked));
+        assert_eq!((one.cols(), one.rows[0].first_grid(), one.rows[0].props.w_before), (1, 0, None));
+        let part = t.slice((0, 1), (1, 2));
+        assert_eq!(part.rows[1].cells, [marked]);
+        assert_eq!((part.cols(), part.rows[1].first_grid(), part.rows[1].props.w_before), (2, 1, Some(100.0)));
+        assert!(!t.slice_bounds((1, 1), (0, 1)).2, "only the gap");
+        // The same gap at the other end.
+        let row = &mut t.rows[1];
+        (row.props.grid_after, row.props.w_after) = (row.props.grid_before, row.props.w_before.take());
+        row.props.grid_before = 0;
+        let part = t.slice((0, 1), (1, 2));
+        assert_eq!((part.cols(), part.rows[1].cells.len(), part.rows[1].grid_after(), part.rows[1].props.w_after), (2, 1, 1, Some(100.0)));
+        assert_eq!(t.slice((0, 1), (0, 3)), t, "the whole table keeps its gaps");
     }
 
     /// #1744 review: part of the columns is as wide as they are; content controls around rows
