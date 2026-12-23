@@ -34,9 +34,10 @@ pub(super) fn context_suggestions(app: &mut WordApp, clicked: Option<Pos>) {
     app.canvas.context_click = clicked;
 }
 
-/// Where in the text a right click at `p` landed inside the selection: one that misses the selection
-/// has moved the caret there. `None` where the menu is for what is selected: table cells, an object,
-/// or one proofing issue exactly, as F7 selects it (a longer issue may cover it).
+/// Where in the text a right click at `p` landed inside the selection (on the selection's end, the
+/// character before it): one that misses the selection has moved the caret there. `None` where the
+/// menu is for what is selected: table cells, an object, or one proofing issue exactly, as F7
+/// selects it (a longer issue may cover it).
 fn clicked_in_selection(app: &mut WordApp, p: Pos2) -> Option<Pos> {
     let s = &mut app.session;
     if s.sel.is_collapsed() || s.cell_range().is_some() || wordcraft_engine::cmd::objects::object_selection(s).is_some() {
@@ -47,7 +48,15 @@ fn clicked_in_selection(app: &mut WordApp, p: Pos2) -> Option<Pos> {
     if issue["start"] == json!(from) && issue["end"] == json!(to) {
         return None;
     }
-    super::pos_from_screen(app, p)
+    let at = super::pos_from_screen(app, p)?;
+    // The selection's end is also where the next word starts (a double-click takes the space after
+    // a word): a point on the end is for the selected text before it, so step back one character.
+    if at == to
+        && let Some(prev) = app.session.doc.para_at(&at).and_then(|para| para.text.get(..at.off)).and_then(|before| before.char_indices().next_back())
+    {
+        return Some(Pos { off: prev.0, ..at });
+    }
+    Some(at)
 }
 
 /// Hands the keyboard back to the page from a menu action, in this same pass, and asks for a

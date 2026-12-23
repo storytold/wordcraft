@@ -1453,6 +1453,21 @@ fn the_synonyms_of_a_double_clicked_word_are_its_own() {
     assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "A fine big dog.");
 }
 
+/// The right half of the space a double-click selected hits the selection's end, where the next
+/// word starts: the Synonyms are still those of the selected word.
+#[test]
+fn the_right_half_of_a_double_clicked_trailing_space_is_for_the_selected_word() {
+    let a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A good big dog.")), Default::default());
+    let mut h = window_dt(a, Some(1.0 / 60.0));
+    let word = caret_point(&mut h, &Pos::body(0, 4));
+    double_click_at(&mut h, word);
+    assert_eq!(h.state().session.sel.focus, Pos::body(0, 7), "the selection ends at the next word");
+    let end = caret_point(&mut h, &Pos::body(0, 7));
+    right_click(&mut h, end - egui::vec2(3.0, 0.0));
+    pick(&mut h, &["Synonyms", "fine"]);
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "A fine big dog.");
+}
+
 /// With just the caret in a cell, right-click › Delete › Delete Table removes the table, in
 /// one undo step (#1198: the menu offered only Delete Cells there).
 #[test]
