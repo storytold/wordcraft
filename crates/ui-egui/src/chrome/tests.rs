@@ -695,6 +695,9 @@ fn status_bar_controls_width_cache_is_per_window_and_avoids_discard_loops() {
     let host = Host::builder(crate::APP).i18n(crate::i18n::catalogs()).lang(craft::i18n::Lang::EN).jobs(jobs).build();
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default())
         .with_host(Arc::new(host));
+    // A font catalog that is scanned already, for the same reason: at 1200 pt the ribbon has room for its font box,
+    // which would scan the system's fonts on a thread, and the end of that scan asks for a frame at once.
+    a.font_catalog = Some(crate::test_harness::fixed_catalog());
 
     let win1 = a.windows.shown();
     a.new_window();
