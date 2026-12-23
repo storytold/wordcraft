@@ -1200,6 +1200,12 @@ impl Session {
             self.collab.room.as_ref().map(Room::client_id).unwrap_or(0)
         };
         let merge_existing = self.collab.room.as_ref().is_some_and(|r| r.recovery_owned || r.merge_checkpoint);
+        let mut pinned = self
+            .collab
+            .room
+            .as_ref()
+            .filter(|r| r.document == self.document_id() && r.replica.is_ready())
+            .and_then(|r| r.replica.sticky(&self.sel.anchor).zip(r.replica.sticky(&self.sel.focus)));
         let result = room_file::update(&dir, &recovery_name(&plugin, &room), |old| {
             let name = recovery_name(&plugin, &room);
             let _ = room_file::renew_lease_locked(&dir, &name, lease, 120_000);
@@ -1212,6 +1218,9 @@ impl Session {
                 let Some(r) = self.collab.room.as_mut() else { return Err("the room is gone".into()) };
                 if r.replica.apply_update(&update).is_err() {
                     return Err("can't merge the stored checkpoint".into());
+                }
+                if let Some(selection) = pinned.take() {
+                    r.pinned = Some(selection);
                 }
                 state = r.replica.full_state();
                 r.replica.reset_state_bytes();

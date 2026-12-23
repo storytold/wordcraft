@@ -127,6 +127,8 @@ pub struct Pending {
     loads: Vec<(usize, Path, Option<Named>, u64)>,
     refs: Vec<(usize, usize)>,
     listings: Vec<(usize, Path, Named, u64)>,
+    /// Optimistic set entries in this batch: cache key, property, stamp, previous value.
+    optimistic: Vec<(String, String, u64, Option<Json>)>,
 }
 
 #[derive(Default)]
@@ -293,10 +295,17 @@ impl Ctx {
 
     /// Queues setting a property; the new value is known at once.
     pub fn set(&mut self, path: &[Json], prop: &str, value: Json) {
-        self.push(json!({"op": "set", "path": path, "prop": prop, "value": value.clone()}));
-        self.stamp += 1;
-        self.set_at.insert((key(path), prop.to_string()), self.stamp);
-        self.cache.entry(key(path)).or_default().insert(prop.to_string(), value);
+        let k = key(path);
+        let old = self.cache.get(&k).and_then(|m| m.get(prop)).cloned();
+        let stamp = self.stamp + 1;
+        let mut action = json!({"op": "set", "path": path, "prop": prop, "value": value.clone(), "__stamp": stamp});
+        if let Some(old) = old {
+            action["__old"] = old;
+        }
+        self.push(action);
+        self.stamp = stamp;
+        self.set_at.insert((k.clone(), prop.to_string()), stamp);
+        self.cache.entry(k).or_default().insert(prop.to_string(), value);
     }
 
     /// Queues a method called for its effect.
@@ -393,9 +402,15 @@ impl Ctx {
                 x.action = Some(new);
             }
         }
+        let mut optimistic = Vec::new();
         for a in &mut ready {
-            if let Some(path) = a.get("path").and_then(Json::as_array) {
-                let path = path.to_vec();
+            let orig = a.get("path").and_then(Json::as_array).cloned();
+            let stamp = a.as_object_mut().and_then(|o| o.remove("__stamp")).and_then(|v| v.as_u64());
+            let old = a.as_object_mut().and_then(|o| o.remove("__old"));
+            if let (Some(path), Some(stamp), Some(prop)) = (orig.as_ref(), stamp, a.get("prop").and_then(Json::as_str).map(str::to_string)) {
+                optimistic.push((key(path), prop, stamp, old));
+            }
+            if let Some(path) = orig {
                 a["path"] = Json::Array(self.wire(&path));
             }
         }
@@ -418,7 +433,7 @@ impl Ctx {
             refs.push((r, new));
         }
         self.queue = held;
-        let pending = Pending { loads: std::mem::take(&mut self.loads), refs, listings: std::mem::take(&mut self.listings) };
+        let pending = Pending { loads: std::mem::take(&mut self.loads), refs, listings: std::mem::take(&mut self.listings), optimistic };
         (ready, pending)
     }
 
@@ -493,7 +508,8 @@ impl Ctx {
             Ok(r) => r,
             Err(e) => {
                 // The batch was rejected whole: the objects it was to create name nothing, and
-                // nothing waits for them (#8297).
+                // nothing waits for them. Undo optimistic writes whose stamp still owns the cache
+                // entry, preserving writes queued after this batch (#8297).
                 for (r, _) in &pending.refs {
                     if let Some(x) = self.refs.get_mut(*r) {
                         x.inflight = false;
@@ -501,6 +517,19 @@ impl Ctx {
                         // become terminal failures.
                         if x.nav.is_none() {
                             x.failed = true;
+                        }
+                    }
+                }
+                for (k, prop, stamp, old) in pending.optimistic {
+                    if self.set_at.get(&(k.clone(), prop.clone())) == Some(&stamp) {
+                        self.set_at.remove(&(k.clone(), prop.clone()));
+                        if let Some(old) = old {
+                            self.cache.entry(k).or_default().insert(prop, old);
+                        } else if let Some(map) = self.cache.get_mut(&k) {
+                            map.remove(&prop);
+                            if map.is_empty() {
+                                self.cache.remove(&k);
+                            }
                         }
                     }
                 }
@@ -920,5 +949,22 @@ mod tests {
         assert!(!is_set_supported("WordApi", Some("1.4")));
         assert!(!is_set_supported("Settings", Some("1.2")) && !is_set_supported("ExcelApi", Some("1.1")));
         assert_eq!(id_string(&json!(3)), Some("3".into()));
+    }
+
+    #[test]
+    fn a_rejected_batch_invalidates_only_its_optimistic_writes() {
+        let at = body();
+        let mut c = Ctx::new();
+        c.set(&at, "bold", json!(true));
+        let (_, pending) = c.take();
+        c.set(&at, "bold", json!(false));
+        assert!(c.apply(pending, &json!({"error": {"code": "ItemNotFound"}})).is_err());
+        assert_eq!(c.get(&at, "bold"), Some(&json!(false)), "newer write survives");
+
+        let mut c = Ctx::new();
+        c.set(&at, "bold", json!(true));
+        let (_, pending) = c.take();
+        assert!(c.apply(pending, &json!({"error": {"code": "ItemNotFound"}})).is_err());
+        assert_eq!(c.get(&at, "bold"), None, "rejected write is discarded");
     }
 }
