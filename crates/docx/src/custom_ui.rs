@@ -22,7 +22,11 @@ pub const PART_CUSTOM_UI14: &str = "customUI/customUI14.xml";
 
 /// Whether a relationship type is a ribbon customisation (either Office version).
 pub fn is_ribbon_rel(kind: &str) -> bool {
-    kind.ends_with("/ui/extensibility")
+    matches!(
+        kind,
+        "http://schemas.microsoft.com/office/2007/relationships/ui/extensibility"
+            | "http://schemas.microsoft.com/office/2006/relationships/ui/extensibility"
+    )
 }
 
 /// Whether the part is the Office 2010 flavour (preferred when a file holds both).

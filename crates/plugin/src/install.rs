@@ -387,7 +387,9 @@ impl Fetched {
 /// Downloads the plugin in a GitHub repository and unpacks it into `root` (see the module docs).
 /// Returns its folder; load it with [`crate::load`].
 pub fn from_github(url: &str, root: &Path) -> Result<PathBuf, String> {
-    fetch(url, None)?.unpack(root)
+    let dir = fetch(url, None)?.unpack(root)?;
+    clear_pending_consent(&dir)?;
+    Ok(dir)
 }
 
 /// Downloads the plugin in a GitHub repository (see the module docs) without unpacking it. With

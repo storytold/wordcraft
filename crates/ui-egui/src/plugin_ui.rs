@@ -373,7 +373,13 @@ fn load_unpacked(app: &mut WordApp, dir: &std::path::Path, force: bool) -> Resul
     wordcraft_plugin::install::clear_pending_consent(dir)?;
     // Ordinary installs keep the engine's conflict check; only conflicts confirmed against the
     // current state bypass it. Newly appeared conflicts get a separate prompt before loading.
-    app.run("plugins.load", json!({"path": dir, "force": force}))
+    let result = app.run("plugins.load", json!({"path": dir, "force": force}));
+    if result.is_err() && !wordcraft_plugin::install::update_backup_exists(dir) {
+        // A rejected first install has no backup to restore: remove the candidate instead of
+        // leaving it discoverable after restart.
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    result
 }
 
 /// What follows an add-in's `open` request once its document has actually opened: its dialog

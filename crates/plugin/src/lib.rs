@@ -1342,6 +1342,27 @@ pub fn discover(extra: &[PathBuf]) -> Vec<PathBuf> {
     discover_folders(&env, extra)
 }
 
+/// Restores the `.replaced-<id>-<pid>` predecessor beside a directly named pending root.
+fn restore_direct_root(root: &Path, is_plugin: &impl Fn(&Path) -> bool) {
+    let (Some(parent), Some(name)) = (root.parent(), root.file_name().and_then(|n| n.to_str())) else { return };
+    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    for e in entries.flatten() {
+        let fname = e.file_name();
+        let Some(fname) = fname.to_str() else { continue };
+        let Some(rest) = fname.strip_prefix(".replaced-") else { continue };
+        let Some((id, pid)) = rest.rsplit_once('-') else { continue };
+        if id != name || pid.parse::<u32>().is_err() {
+            continue;
+        }
+        let backup = e.path();
+        if is_plugin(&backup) {
+            let _ = std::fs::remove_dir_all(root);
+            let _ = std::fs::rename(&backup, root);
+            break;
+        }
+    }
+}
+
 /// [`discover`] from the environment folders given outright, without reading [`PATH_ENV`]: a
 /// test of discovery itself can then say exactly what discovery sees (#8297).
 pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
@@ -1351,6 +1372,9 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
     let is_plugin = |p: &Path| p.join(MANIFEST).is_file() || p.join(office::MANIFEST_FILE).is_file();
     for root in roots {
         if is_plugin(&root) {
+            if root.join(crate::install::PENDING_CONSENT).exists() {
+                restore_direct_root(&root, &is_plugin);
+            }
             if !root.join(crate::install::PENDING_CONSENT).exists() {
                 out.push(root);
             }

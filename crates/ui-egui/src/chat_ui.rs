@@ -100,6 +100,14 @@ pub fn track(app: &mut WordApp) {
     let (seen_doc, seen_last, seen_cleared) = st.seen.clone();
     if seen_doc != doc || seen_cleared != cleared {
         let switching = seen_doc != doc;
+        if !switching && seen_cleared != cleared {
+            // The chat was cleared (locally or remotely): targets pointing at removed messages
+            // are stale, and an active edit draft belongs to the removed message.
+            if st.editing.take().is_some() {
+                st.draft.clear();
+            }
+            st.reply_to = None;
+        }
         if switching && seen_doc != 0 {
             st.states.insert(seen_doc, (st.seen.clone(), st.seen_ids.clone(), st.unread, st.flash_until));
         }

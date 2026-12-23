@@ -309,6 +309,9 @@ impl Config {
         let s = |k: &str| v.get(k).and_then(Json::as_str).unwrap_or("").trim().to_string();
         let ws = s("ws");
         let rest = ws.strip_prefix("ws://").and_then(|rest| rest.split(['/', '?']).next()).unwrap_or("");
+        if rest.contains('@') {
+            return Err("craft-live: `ws` must not include userinfo".into());
+        }
         let host = if rest.starts_with('[') { rest.split(']').next().map(|h| format!("{h}]")) } else { rest.split(':').next().map(str::to_string) };
         let loopback = host.as_deref() == Some("127.0.0.1") || host.as_deref() == Some("localhost") || host.as_deref() == Some("[::1]");
         if !(ws.starts_with("wss://") || loopback) || ws.len() > 4096 {

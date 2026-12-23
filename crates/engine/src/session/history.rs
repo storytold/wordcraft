@@ -112,6 +112,7 @@ impl Session {
                     d.sel.clone(),
                     d.pending.clone(),
                     d.pending_at.clone(),
+                    d.pending_move.clone(),
                     d.dirty,
                     d.column.clone(),
                     d.column_mode,
@@ -122,6 +123,7 @@ impl Session {
         let column = self.column.clone();
         let pending = self.pending.clone();
         let pending_at = self.pending_at.clone();
+        let pending_move = self.pending_move.clone();
         let document_before = self.document_id;
         let (rev, dirty) = (self.rev, self.dirty);
         self.typing_open = false;
@@ -176,6 +178,7 @@ impl Session {
                     self.sel = sel;
                     self.pending = pending.clone();
                     self.pending_at = pending_at.clone();
+                    self.pending_move = pending_move.clone();
                     self.column = column;
                     self.history = history;
                     self.redo = redo;
@@ -185,7 +188,9 @@ impl Session {
                     self.rev = self.rev.wrapping_add(1);
                     self.dirty = dirty || chat_changed;
                 }
-                for (id, doc, history, redo, evicted, typing, sel, pending, pending_at, dirty, column, column_mode, password) in others_before {
+                for (id, doc, history, redo, evicted, typing, sel, pending, pending_at, pending_move, dirty, column, column_mode, password) in
+                    others_before
+                {
                     if !switched_back && id == active_id {
                         // The starting document is gone; restore the document that took over
                         // from its own pre-closure snapshot instead of installing A's state in B.
@@ -197,6 +202,7 @@ impl Session {
                         self.sel = sel;
                         self.pending = pending;
                         self.pending_at = pending_at;
+                        self.pending_move = pending_move;
                         self.column = column;
                         self.history = history;
                         self.redo = redo;
@@ -218,6 +224,7 @@ impl Session {
                         d.sel = sel;
                         d.pending = pending;
                         d.pending_at = pending_at;
+                        d.pending_move = pending_move;
                         d.dirty = dirty || chat_changed;
                         d.column = column;
                         d.column_mode = column_mode;

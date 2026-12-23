@@ -14,7 +14,7 @@ use wordcraft_doc::para::{OBJ, Run};
 use wordcraft_doc::table::{Cell, Row, Table};
 use wordcraft_doc::{Block, Blocks, CharProps, InlineObject, Paragraph, PartKind};
 use yrs::types::text::{Diff, YChange};
-use yrs::{Any, Out, ReadTxn, Text, TransactionMut, Xml, XmlElementPrelim, XmlElementRef, XmlFragment, XmlOut, XmlTextPrelim, XmlTextRef};
+use yrs::{Any, Map, Out, ReadTxn, Text, TransactionMut, Xml, XmlElementPrelim, XmlElementRef, XmlFragment, XmlOut, XmlTextPrelim, XmlTextRef};
 
 use crate::json::{attrs_delta, attrs_exact, attrs_object, from_json, from_object, object_of, to_any, to_json};
 
@@ -318,7 +318,7 @@ pub(crate) fn read_blocks<T: ReadTxn, F: XmlFragment>(txn: &T, f: &F, hint: Opti
 /// Whether the shared document holds text units that the model cannot represent (an embed
 /// that isn't an `InlineObject`, or a literal object marker in text). Such content would be
 /// silently dropped and shift model offsets against Yrs, so updates carrying it are rejected.
-fn fragment_unrepresentable<T: ReadTxn, F: XmlFragment>(txn: &T, f: &F) -> bool {
+fn fragment_unrepresentable<T: ReadTxn, F: XmlFragment>(txn: &T, f: &F, depth: usize) -> bool {
     for (_, el) in block_slots(txn, f) {
         match tag_of(&el) {
             Some("p") => {
@@ -337,15 +337,16 @@ fn fragment_unrepresentable<T: ReadTxn, F: XmlFragment>(txn: &T, f: &F) -> bool 
                     }
                 }
             }
-            Some("table") => {
+            Some("table") if depth < MAX_DEPTH => {
                 for (_, tr) in children_tagged(txn, &el, "tr") {
                     for (_, tc) in children_tagged(txn, &tr, "tc") {
-                        if fragment_unrepresentable(txn, &tc) {
+                        if fragment_unrepresentable(txn, &tc, depth + 1) {
                             return true;
                         }
                     }
                 }
             }
+            Some("table") => return true,
             _ => {}
         }
     }
@@ -354,7 +355,19 @@ fn fragment_unrepresentable<T: ReadTxn, F: XmlFragment>(txn: &T, f: &F) -> bool 
 
 /// Whether any story root holds text the model cannot represent.
 pub(crate) fn has_unrepresentable<T: ReadTxn>(txn: &T) -> bool {
-    ["body"].into_iter().chain(STORY_ROOTS).any(|root| txn.get_xml_fragment(root).is_some_and(|f| fragment_unrepresentable(txn, &f)))
+    if txn.get_xml_fragment("body").is_some_and(|f| fragment_unrepresentable(txn, &f, 0)) {
+        return true;
+    }
+    let map_content = |map: &yrs::MapRef| {
+        map.iter(txn).any(|(_, v)| match v {
+            Out::YMap(m) => match m.get(txn, "content") {
+                Some(Out::YXmlFragment(f)) => fragment_unrepresentable(txn, &f, 0),
+                _ => false,
+            },
+            _ => false,
+        })
+    };
+    STORY_ROOTS.iter().copied().chain(std::iter::once("comments")).any(|root| txn.get_map(root).is_some_and(|m| map_content(&m)))
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -404,10 +404,6 @@ fn split_args(
                 // looks like another option or a `--` filename (#8297).
                 args.push(a);
             }
-            Ok(a) if !ended && matches!(a.as_str(), "--control" | "--control-token" | "--control-token-file") => {
-                expects_control_value = true;
-                args.push(a);
-            }
             Ok(a) if plugin_folder && !ended && a == "--" => {
                 // A separator is not a plugin folder: keep it for the option parser.
                 ended = true;
@@ -419,6 +415,10 @@ fn split_args(
             Ok(a) if plugin_folder && !ended => {
                 args.pop();
                 plugins.push(a.into());
+            }
+            Ok(a) if !ended && matches!(a.as_str(), "--control" | "--control-token" | "--control-token-file") => {
+                expects_control_value = true;
+                args.push(a);
             }
             Ok(a) if !ended && a == "--plugin" => {
                 expects_plugin_folder = true;
