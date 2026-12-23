@@ -23,6 +23,9 @@ pub(crate) struct Closing {
     pub params: Value,
     /// The open Save Changes prompt, when the guard waits for an answer.
     pub prompt: Option<DialogId>,
+    /// Only this format warning may resume or cancel this close.
+    #[cfg(target_os = "linux")]
+    pub format_prompt: Option<DialogId>,
 }
 
 impl WordApp {
@@ -60,7 +63,16 @@ impl WordApp {
         }
         let guard = CloseGuard::new(scope, documents);
         let step = guard.current().copied().map_or(GuardStep::Finished, GuardStep::Ask);
-        self.closing = Some(Closing { guard, then, params, prompt: None, window: self.windows.shown(), document: self.session.document_id() });
+        self.closing = Some(Closing {
+            guard,
+            then,
+            params,
+            prompt: None,
+            #[cfg(target_os = "linux")]
+            format_prompt: None,
+            window: self.windows.shown(),
+            document: self.session.document_id(),
+        });
         self.drive_guard(step, None)
     }
 

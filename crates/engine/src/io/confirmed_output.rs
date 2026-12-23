@@ -132,7 +132,14 @@ mod native {
 
     // EXCHANGE keeps the displaced entry available for inspection and rollback. The
     // exchange itself updates ctime, so compare all other captured facts afterwards.
-    fn exchange_checked(stage: &Path, target: &Path, owned: (u64, u64), old: &CapturedEntry) -> io::Result<()> {
+    fn exchange_checked(
+        stage: &Path,
+        target: &Path,
+        owned: (u64, u64),
+        old: &CapturedEntry,
+        selected: impl FnOnce() -> bool,
+        cleanup: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         let exchange = || renameat_with(CWD, stage, CWD, target, RenameFlags::EXCHANGE).map_err(io::Error::from);
         exchange()?;
@@ -144,11 +151,17 @@ mod native {
         if !owns(target, owned) {
             return Err(io::Error::other("The output changed during publication. The displaced file was retained for recovery."));
         }
-        if !matches {
+        if !matches || !selected() {
             exchange()?;
             return Err(io::Error::other("The confirmed output changed during publication"));
         }
-        fs::remove_file(stage)
+        // The exchange committed the new document. A cleanup failure must not
+        // tell the caller to restore the old save stamp.
+        if let Err(error) = cleanup(stage) {
+            let location = stage.parent().and_then(|p| fs::read_link(p).ok()).map(|p| p.join("document")).unwrap_or_else(|| stage.to_owned());
+            log::warn!("Saved document but could not remove displaced entry at {}: {error}", location.display());
+        }
+        Ok(())
     }
 
     pub(super) fn publish_captured(path: &Path, bytes: &[u8], captured: &Captured) -> io::Result<fs::Metadata> {
@@ -183,7 +196,17 @@ mod native {
         if let Some(captured) = captured {
             captured.validate(&directory, &target)?;
         }
-        let permissions = fs::symlink_metadata(&target).ok().filter(|info| info.is_file()).map(|info| info.permissions());
+        // A link's own mode does not describe the privacy of its target.
+        // Replace the entry without following it and keep the new file private.
+        let permissions = match fs::symlink_metadata(&target) {
+            Ok(info) if info.is_symlink() => {
+                use std::os::unix::fs::PermissionsExt;
+                Some(fs::Permissions::from_mode(0o600))
+            }
+            Ok(info) => Some(info.permissions()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
         let stage = Stage::create(&anchored)?;
         let temporary = PathBuf::from(format!("/proc/self/fd/{}/document", stage.dir.as_raw_fd()));
         // New documents inherit the normal creation mode, umask and default ACL.
@@ -218,21 +241,26 @@ mod native {
             if identity(&fs::metadata(parent)?) != identity(&parent_info) {
                 return Err(io::Error::other("The output directory changed"));
             }
+            let selected = || owns(path, owned) && fs::metadata(parent).is_ok_and(|info| identity(&info) == identity(&parent_info));
+            let prepared = file.metadata()?;
             if let Some(old) = existing {
-                exchange_checked(&temporary, &target, owned, old)?;
+                exchange_checked(&temporary, &target, owned, old, selected, |p| fs::remove_file(p))?;
             } else if captured.is_some() {
                 // Linking the open descriptor publishes exactly these bytes and atomically
                 // refuses an intervening entry. A substituted staging name is never used.
                 use rustix::fs::{AtFlags, CWD, linkat};
                 let descriptor = format!("/proc/self/fd/{}", file.as_raw_fd());
                 linkat(CWD, descriptor.as_str(), &directory, name, AtFlags::SYMLINK_FOLLOW).map_err(io::Error::from)?;
+                if !selected() {
+                    if owns(&target, owned) {
+                        fs::remove_file(&target)?;
+                    }
+                    return Err(io::Error::other("The selected output changed during publication"));
+                }
             } else {
                 fs::rename(&temporary, &target)?;
             }
-            if !owns(path, owned) || identity(&fs::metadata(parent)?) != identity(&parent_info) {
-                return Err(io::Error::other("The selected output changed during publication"));
-            }
-            file.metadata()
+            Ok(file.metadata().unwrap_or(prepared))
         })();
         if owns(&temporary, owned) {
             let _ = fs::remove_file(&temporary);
@@ -512,6 +540,45 @@ mod native {
         }
 
         #[test]
+        fn exchange_rolls_back_a_moved_selection_but_cleanup_errors_are_nonfatal() {
+            for selected in [false, true] {
+                let root = Fixture::new();
+                let path = root.path("copy");
+                fs::write(&path, b"old").unwrap();
+                let captured = capture(&path).unwrap();
+                let stage = root.path("staging");
+                fs::write(&stage, b"new").unwrap();
+                let id = identity(&fs::metadata(&stage).unwrap());
+                let result = exchange_checked(
+                    &stage,
+                    &path,
+                    id,
+                    captured.entry.as_ref().unwrap(),
+                    || selected,
+                    |_| Err(io::ErrorKind::PermissionDenied.into()),
+                );
+                assert_eq!(result.is_ok(), selected);
+                assert_eq!(fs::read(path).unwrap(), if selected { b"new" } else { b"old" });
+                assert_eq!(fs::read(stage).unwrap(), if selected { b"old" } else { b"new" });
+            }
+        }
+
+        #[test]
+        fn replacing_a_link_keeps_the_document_private() {
+            let root = Fixture::new();
+            let path = root.path("copy");
+            let original = root.path("original");
+            fs::write(&original, b"private").unwrap();
+            fs::set_permissions(&original, fs::Permissions::from_mode(0o600)).unwrap();
+            symlink(&original, &path).unwrap();
+            let captured = capture(&path).unwrap();
+            publish_captured(&path, b"new", &captured).unwrap();
+            assert_eq!(fs::read(&original).unwrap(), b"private");
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+        }
+
+        #[test]
         fn exchange_restores_an_unexpected_displaced_file() {
             let root = Fixture::new();
             let path = root.path("copy");
@@ -522,7 +589,7 @@ mod native {
             let id = identity(&fs::metadata(&stage).unwrap());
             fs::remove_file(&path).unwrap();
             fs::write(&path, b"competing save").unwrap();
-            assert!(exchange_checked(&stage, &path, id, captured.entry.as_ref().unwrap()).is_err());
+            assert!(exchange_checked(&stage, &path, id, captured.entry.as_ref().unwrap(), || true, |p| fs::remove_file(p)).is_err());
             assert_eq!(fs::read(path).unwrap(), b"competing save");
             assert_eq!(fs::read(stage).unwrap(), b"prepared");
         }

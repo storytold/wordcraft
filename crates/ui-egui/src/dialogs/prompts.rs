@@ -237,6 +237,7 @@ pub(crate) fn open_save_format_loss(
     if loses_password {
         prompt = prompt.paragraph(tl!("The saved file will not be password protected."));
     }
+    let closing = matches!(after, crate::file_dialogs::AfterSave::Closing);
     let prompt = prompt.tag(SaveFormatLoss {
         after,
         document: app.session.document_id(),
@@ -248,7 +249,11 @@ pub(crate) fn open_save_format_loss(
         roots: wordcraft_engine::file_access::current(),
         output,
     });
-    open_with(app, None, Keyed::new("saveFormatLoss", prompt), DialogHooks { prepare: None, settle: settle_save_format_loss })
+    let id = open_with(app, None, Keyed::new("saveFormatLoss", prompt), DialogHooks { prepare: None, settle: settle_save_format_loss });
+    if closing && let Some(close) = &mut app.closing {
+        close.format_prompt = Some(id);
+    }
+    id
 }
 
 #[cfg(target_os = "linux")]
@@ -256,9 +261,13 @@ pub(crate) fn settle_save_format_loss(app: &mut WordApp, _ctx: &egui::Context, i
     let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
         return Settle::Keep;
     };
+    let owns_close = app.closing.as_mut().is_some_and(|close| close.format_prompt.take_if(|prompt| *prompt == id).is_some());
     if let DialogResult::Ok(mut answer) = result
         && let Some(pending) = answer.take_tag::<SaveFormatLoss>()
     {
+        if matches!(pending.after, crate::file_dialogs::AfterSave::Closing) && !owns_close {
+            return Settle::Done;
+        }
         let write = matches!(answer.choice, PromptChoice::Proceed)
             && pending.document == app.session.document_id()
             && pending.revision == app.session.rev()
@@ -275,7 +284,7 @@ pub(crate) fn settle_save_format_loss(app: &mut WordApp, _ctx: &egui::Context, i
             None
         };
         let _ = app.finish_save_as(pending.after, result);
-    } else {
+    } else if owns_close {
         let _ = app.continue_after_save(None, false);
     }
     Settle::Done

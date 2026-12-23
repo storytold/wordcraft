@@ -1791,3 +1791,35 @@ fn save_as_format_loss_checks_pending_markdown_and_password_consent() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn format_prompt_only_controls_its_own_close() {
+    for action in ["standalone", "replaced", "own"] {
+        let dir = scratch(&format!("format-close-{action}"));
+        let path = dir.join("converted.odt");
+        let (mut app, _) = async_app();
+        typed(&mut app);
+        if action != "standalone" {
+            app.run("file.close", json!({})).unwrap();
+        }
+        let after = if action == "standalone" { AfterSave::Nothing } else { AfterSave::Closing };
+        let output = wordcraft_engine::io::confirmed_output::capture_output(&path).unwrap();
+        let id = crate::dialogs::prompts::open_save_format_loss(&mut app, after, output, false);
+        if action != "own" {
+            app.closing = None;
+            app.run("file.close", json!({})).unwrap();
+        }
+        assert!(app.closing.is_some());
+        let context = egui::Context::default();
+        if action == "replaced" {
+            app.dialog_host.confirm_by_id(&context, id);
+        } else {
+            app.dialog_host.cancel_by_id(&context, id);
+        }
+        crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+        assert_eq!(app.closing.is_none(), action == "own");
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
